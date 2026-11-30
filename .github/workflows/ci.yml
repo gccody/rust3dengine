@@ -19,7 +19,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: System packages
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev libdbus-1-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -38,7 +38,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev mesa-vulkan-drivers
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev libdbus-1-dev mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@v2
       # GPU tests run on Mesa's software Vulkan (lavapipe) on Linux and skip
       # gracefully where no adapter is available.

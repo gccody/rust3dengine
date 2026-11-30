@@ -404,10 +404,16 @@ fn thousands_of_draws() {
     }
     let per_frame = start.elapsed() / frames;
     eprintln!("3600 draws: {per_frame:?} per frame (including readback)");
-    assert!(
-        per_frame.as_millis() < 250,
-        "rendering 3600 draws took {per_frame:?}"
-    );
+    // The performance bound only applies to hardware adapters; CI runners
+    // render with software rasterizers (WARP, lavapipe) that are orders of
+    // magnitude slower but must still produce a correct image.
+    let software = ctx.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    if !software {
+        assert!(
+            per_frame.as_millis() < 250,
+            "rendering 3600 draws took {per_frame:?}"
+        );
+    }
     // Colors from the instance data reach the image (both red and green gradients).
     let mut has_red = false;
     let mut has_green = false;

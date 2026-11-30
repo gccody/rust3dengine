@@ -23,7 +23,7 @@ without a human at the keyboard.
 
 ```sh
 # Requirements: Rust (stable), a Vulkan/Metal/DX12 GPU.
-# Linux packages: libasound2-dev libudev-dev libxkbcommon-dev
+# Linux packages: pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev libdbus-1-dev
 cargo build --release
 
 # Open the feature showcase / test scene in the editor
