@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ember_runtime::core::glam::Vec2;
+use ember_runtime::hud::scale_commands;
 use ember_runtime::render::{SceneRenderer, game_camera};
 use ember_runtime::renderer::{GpuContext, wgpu};
 
@@ -120,6 +122,16 @@ pub fn capture_with(
         ),
         None => (&core.world, &core.settings, &[][..]),
     };
+    // The game HUD belongs to the game camera view; rescale it from the
+    // game view size to the screenshot size.
+    let ui = match (&core.play, camera) {
+        (Some(p), CameraChoice::Game) => scale_commands(
+            &p.sim.state.ui,
+            p.sim.state.screen_size,
+            Vec2::new(width as f32, height as f32),
+        ),
+        _ => Vec::new(),
+    };
     let cam = match camera {
         CameraChoice::Game => game_camera(world),
         CameraChoice::Editor => core.editor_camera.desc(),
@@ -132,6 +144,7 @@ pub fn capture_with(
             core.assets.as_ref(),
             cam,
             lines,
+            &ui,
             width,
             height,
         )

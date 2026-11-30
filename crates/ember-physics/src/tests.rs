@@ -650,3 +650,28 @@ fn child_body_with_lower_id_than_parent_body() {
     let g = w.global_transform(child).translation();
     assert!((g.x - 5.0).abs() < 1e-3 && g.y < 11.0 && g.y > 10.0, "{g}");
 }
+
+#[test]
+fn force_at_point_spins_and_point_velocity() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    p.add_force_at_point(b, Vec3::new(0.0, 0.0, 50.0), Vec3::new(0.5, 0.0, 0.0));
+    step(&mut p, &mut w, 1);
+    assert!(
+        p.angular_velocity(b).unwrap().y.abs() > 1e-3,
+        "off-centre force creates torque"
+    );
+    assert!(p.linear_velocity(b).unwrap().z > 0.0);
+    p.apply_impulse_at_point(b, Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO);
+    step(&mut p, &mut w, 1);
+    let c = w.global_transform(b).translation();
+    let v_center = p.velocity_at_point(b, c).unwrap();
+    assert!((v_center - p.linear_velocity(b).unwrap()).length() < 1e-3);
+    let v_edge = p.velocity_at_point(b, c + Vec3::X).unwrap();
+    assert!(
+        (v_edge - v_center).length() > 1e-4,
+        "rotation adds tangential velocity"
+    );
+    assert!(p.velocity_at_point(EntityId(999), Vec3::ZERO).is_none());
+}

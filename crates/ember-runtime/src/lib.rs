@@ -8,6 +8,7 @@
 pub mod bindings;
 pub mod display;
 pub mod export;
+pub mod hud;
 pub mod input_map;
 pub mod log;
 pub mod render;

@@ -98,7 +98,7 @@ fn sandbox_scene_passes_api_test() {
         (0.5..2.0).contains(&y),
         "player rests on the floor, y = {y}"
     );
-    assert!(sim.state.debug_lines.is_empty() || sim.state.time.frame > 1);
+    assert!(!sim.state.ui.is_empty(), "the API test draws a HUD every frame");
 }
 
 /// Every ```spark block in the user-facing docs must compile against the

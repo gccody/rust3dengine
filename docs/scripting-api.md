@@ -91,6 +91,9 @@ nothing matches; check with `e.valid()`.
 | `remove_component(name: str)` | | |
 | `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field. Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. |
 | `play_sound()` / `stop_sound()` / `is_playing_sound()` | | Play the entity's `audio_source`. |
+| `apply_force_at_point(force: vec3, point: vec3)` | | Force at a world point (adds torque), e.g. wheel suspension. |
+| `apply_impulse_at_point(impulse: vec3, point: vec3)` | | Instant version. |
+| `velocity_at_point(point: vec3)` | `vec3` | Velocity of the body at a world point. |
 
 ## `world`
 
@@ -123,6 +126,8 @@ Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`
 | `input.mouse_position()` | `vec2` — pixels from the top-left |
 | `input.mouse_delta()` | `vec2` — movement this frame |
 | `input.scroll()` | `vec2` — wheel movement this frame |
+| `input.lock_cursor(locked: bool)` | Hide and lock the cursor for mouse-look (`mouse_delta` keeps reporting motion). |
+| `input.cursor_locked()` | `bool` |
 
 ## `time`
 
@@ -150,6 +155,34 @@ Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids.
 (spatial), `audio.play_looped(path, volume: float) -> int`,
 `audio.stop(voice)`, `audio.is_playing(voice) -> bool`,
 `audio.set_volume(voice, volume)`, `audio.set_master_volume(volume)`.
+
+## `ui` (HUD)
+
+Drawn over the game view every frame (commands are cleared at the start of
+each frame, so draw from `on_update`). Positions are pixels from the top-left
+of the view; colors are display RGB in 0..1.
+
+| Function | Description |
+|----------|-------------|
+| `ui.screen_size() -> vec2` | Size of the game view in pixels. |
+| `ui.text(text: str, pos: vec2, size: float, color: vec3)` | Text with its top-left at `pos`; `size` is the font height in pixels. |
+| `ui.text_centered(...)` / `ui.text_right(...)` | Same, anchored at the top-centre / top-right. |
+| `ui.rect(pos: vec2, size: vec2, color: vec3, alpha: float)` | Filled rectangle. |
+| `ui.line(a: vec2, b: vec2, width: float, color: vec3)` | Line segment. |
+| `ui.circle(center: vec2, radius: float, color: vec3, alpha: float)` | Filled circle. |
+| `ui.ring(center: vec2, radius: float, width: float, color: vec3)` | Circle outline. |
+
+## `camera`
+
+The active game camera (the primary `camera` component).
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `camera.position()` | `vec3` | World position. |
+| `camera.forward()` | `vec3` | View direction. |
+| `camera.screen_ray(pixel: vec2)` | `vec3` | Direction of the ray through a view pixel (it starts at `camera.position()`); use with `physics.raycast` for mouse picking. |
+| `camera.world_to_screen(p: vec3)` | `vec2` | Pixel position of a world point (`(-1, -1)` if behind the camera). |
+| `camera.is_visible(p: vec3)` | `bool` | Point is in front of the camera and inside the view. |
 
 ## `scene`, `game`, `debug`
 

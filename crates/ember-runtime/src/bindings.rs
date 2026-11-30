@@ -8,7 +8,7 @@
 //! See `docs/scripting-api.md` for the user-facing reference.
 
 use ember_audio::{PlayParams, VoiceId};
-use ember_core::glam::{Quat, Vec3};
+use ember_core::glam::{Quat, Vec2, Vec3, Vec4};
 use ember_core::input::{Key, MouseButton};
 use ember_core::{
     BodyType, Collider, ColliderShape, ComponentKind, DirectionalLight, EntityId, FieldValue,
@@ -17,6 +17,8 @@ use ember_core::{
 };
 use spark::{HostRegistry, StandardHooks, Type, Value};
 
+use crate::hud::{MAX_UI_COMMANDS, MAX_UI_TEXT, TextAlign, UiCommand};
+use crate::render::{game_camera, screen_ray, world_to_screen};
 use crate::state::{DebugLine, GameState};
 
 type R = Result<Value, String>;
@@ -334,6 +336,8 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_physics(&mut r)?;
     register_audio(&mut r)?;
     register_misc(&mut r)?;
+    register_ui(&mut r)?;
+    register_camera(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -630,6 +634,46 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             }
         ));
     }
+    for (name, impulse) in [
+        ("apply_force_at_point", false),
+        ("apply_impulse_at_point", true),
+    ] {
+        reg!(r.method(
+            e.clone(),
+            name,
+            &[Type::Vec3, Type::Vec3],
+            Type::Unit,
+            move |s: &mut GameState, a: &[Value]| {
+                let id = entity(a, 0)?;
+                alive(s, id)?;
+                if !s.world.has::<RigidBody>(id) {
+                    return Err(format!("entity {id} has no rigid_body"));
+                }
+                let v = finite3(vec3(a, 1)?, "vector")?;
+                let p = finite3(vec3(a, 2)?, "point")?;
+                if impulse {
+                    s.physics.apply_impulse_at_point(id, v, p);
+                } else {
+                    s.physics.add_force_at_point(id, v, p);
+                }
+                unit()
+            }
+        ));
+    }
+    reg!(r.method(
+        e.clone(),
+        "velocity_at_point",
+        &[Type::Vec3],
+        Type::Vec3,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let p = finite3(vec3(a, 1)?, "point")?;
+            Ok(Value::Vec3(
+                s.physics.velocity_at_point(id, p).unwrap_or(Vec3::ZERO),
+            ))
+        }
+    ));
     reg!(r.readonly_property(
         e.clone(),
         "mass",
@@ -1267,6 +1311,23 @@ fn register_input(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     ));
     reg!(r.function(
         "input",
+        "lock_cursor",
+        &[Type::Bool],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            s.cursor_locked = boolean(a, 0)?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "cursor_locked",
+        &[],
+        Type::Bool,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Bool(s.cursor_locked)) }
+    ));
+    reg!(r.function(
+        "input",
         "scroll",
         &[],
         Type::Vec2,
@@ -1590,6 +1651,211 @@ fn register_misc(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let msg = string(a, 0)?.to_string();
             s.log.warn("script", msg);
             unit()
+        }
+    ));
+    Ok(())
+}
+
+fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
+    let v = args
+        .get(i)
+        .and_then(Value::as_vec2)
+        .ok_or_else(|| format!("argument {i} must be a vec2"))?;
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(format!("argument {i} must be finite, got {v}"))
+    }
+}
+
+fn color4(args: &[Value], i: usize, alpha: f32) -> Result<Vec4, String> {
+    Ok(finite3(vec3(args, i)?, "color")?.extend(alpha))
+}
+
+fn push_ui(s: &mut GameState, cmd: UiCommand) -> R {
+    if s.ui.len() < MAX_UI_COMMANDS {
+        s.ui.push(cmd);
+    }
+    unit()
+}
+
+fn ui_text(s: &mut GameState, a: &[Value], align: TextAlign) -> R {
+    let mut text = string(a, 0)?.to_string();
+    if text.len() > MAX_UI_TEXT {
+        let mut cut = MAX_UI_TEXT;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
+    let cmd = UiCommand::Text {
+        text,
+        pos: vec2(a, 1)?,
+        size: finite_f32(float(a, 2)?, "size")?,
+        color: color4(a, 3, 1.0)?,
+        align,
+    };
+    push_ui(s, cmd)
+}
+
+fn register_ui(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "ui",
+        "screen_size",
+        &[],
+        Type::Vec2,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Vec2(s.screen_size)) }
+    ));
+    let text_params = [Type::Str, Type::Vec2, Type::Float, Type::Vec3];
+    reg!(r.function(
+        "ui",
+        "text",
+        &text_params,
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| { ui_text(s, a, TextAlign::Left) }
+    ));
+    reg!(r.function(
+        "ui",
+        "text_centered",
+        &text_params,
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| { ui_text(s, a, TextAlign::Center) }
+    ));
+    reg!(r.function(
+        "ui",
+        "text_right",
+        &text_params,
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| { ui_text(s, a, TextAlign::Right) }
+    ));
+    reg!(r.function(
+        "ui",
+        "rect",
+        &[Type::Vec2, Type::Vec2, Type::Vec3, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let alpha = finite_f32(float(a, 3)?, "alpha")?;
+            let cmd = UiCommand::Rect {
+                pos: vec2(a, 0)?,
+                size: vec2(a, 1)?,
+                color: color4(a, 2, alpha)?,
+            };
+            push_ui(s, cmd)
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "line",
+        &[Type::Vec2, Type::Vec2, Type::Float, Type::Vec3],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let cmd = UiCommand::Line {
+                a: vec2(a, 0)?,
+                b: vec2(a, 1)?,
+                width: finite_f32(float(a, 2)?, "width")?,
+                color: color4(a, 3, 1.0)?,
+            };
+            push_ui(s, cmd)
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "circle",
+        &[Type::Vec2, Type::Float, Type::Vec3, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let alpha = finite_f32(float(a, 3)?, "alpha")?;
+            let cmd = UiCommand::Circle {
+                center: vec2(a, 0)?,
+                radius: finite_f32(float(a, 1)?, "radius")?,
+                color: color4(a, 2, alpha)?,
+                outline: None,
+            };
+            push_ui(s, cmd)
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "ring",
+        &[Type::Vec2, Type::Float, Type::Float, Type::Vec3],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let cmd = UiCommand::Circle {
+                center: vec2(a, 0)?,
+                radius: finite_f32(float(a, 1)?, "radius")?,
+                color: color4(a, 3, 1.0)?,
+                outline: Some(finite_f32(float(a, 2)?, "width")?),
+            };
+            push_ui(s, cmd)
+        }
+    ));
+    Ok(())
+}
+
+fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "camera",
+        "position",
+        &[],
+        Type::Vec3,
+        |s: &mut GameState, _a: &[Value]| {
+            s.world.update_global_transforms();
+            Ok(Value::Vec3(game_camera(&s.world).position))
+        }
+    ));
+    reg!(r.function(
+        "camera",
+        "forward",
+        &[],
+        Type::Vec3,
+        |s: &mut GameState, _a: &[Value]| {
+            s.world.update_global_transforms();
+            let cam = game_camera(&s.world);
+            Ok(Value::Vec3(
+                cam.view
+                    .inverse()
+                    .transform_vector3(Vec3::NEG_Z)
+                    .normalize_or_zero(),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "camera",
+        "screen_ray",
+        &[Type::Vec2],
+        Type::Vec3,
+        |s: &mut GameState, a: &[Value]| {
+            let p = vec2(a, 0)?;
+            s.world.update_global_transforms();
+            let (_, dir) = screen_ray(&game_camera(&s.world), p, s.screen_size);
+            Ok(Value::Vec3(dir))
+        }
+    ));
+    reg!(r.function(
+        "camera",
+        "world_to_screen",
+        &[Type::Vec3],
+        Type::Vec2,
+        |s: &mut GameState, a: &[Value]| {
+            let p = finite3(vec3(a, 0)?, "point")?;
+            s.world.update_global_transforms();
+            let v = world_to_screen(&game_camera(&s.world), p, s.screen_size)
+                .unwrap_or(Vec2::splat(-1.0));
+            Ok(Value::Vec2(v))
+        }
+    ));
+    reg!(r.function(
+        "camera",
+        "is_visible",
+        &[Type::Vec3],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let p = finite3(vec3(a, 0)?, "point")?;
+            s.world.update_global_transforms();
+            let size = s.screen_size;
+            let visible = world_to_screen(&game_camera(&s.world), p, size)
+                .is_some_and(|q| q.x >= 0.0 && q.y >= 0.0 && q.x <= size.x && q.y <= size.y);
+            Ok(Value::Bool(visible))
         }
     ));
     Ok(())

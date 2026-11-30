@@ -985,6 +985,8 @@ name = "ember-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "egui",
+ "egui-wgpu",
  "ember-audio",
  "ember-core",
  "ember-physics",

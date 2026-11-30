@@ -570,6 +570,7 @@ fn forward_game_input(
     viewport: Rect,
 ) {
     let Some(play) = &mut core.play else { return };
+    let locked = play.sim.state.cursor_locked;
     let input = &mut play.sim.state.input;
     ctx.input(|i| {
         for e in &i.events {
@@ -628,10 +629,13 @@ fn forward_game_input(
         }
         if let Some(p) = i.pointer.latest_pos() {
             let ppp = i.pixels_per_point;
-            input.set_mouse_position(Vec2::new(
-                (p.x - viewport.min.x) * ppp,
-                (p.y - viewport.min.y) * ppp,
-            ));
+            let pos = Vec2::new((p.x - viewport.min.x) * ppp, (p.y - viewport.min.y) * ppp);
+            // While the game holds the cursor, motion arrives as raw deltas.
+            if locked {
+                input.set_mouse_position_only(pos);
+            } else {
+                input.set_mouse_position(pos);
+            }
         }
     });
 }

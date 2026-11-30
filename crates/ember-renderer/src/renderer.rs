@@ -789,6 +789,26 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
+        self.render_to_rgba_with_overlay(ctx, frame, width, height, &mut |_, _, _, _| {})
+    }
+
+    /// Like [`Self::render_to_rgba`], letting `overlay` encode extra passes
+    /// (e.g. a 2D HUD) into the frame's color target before readback. The
+    /// overlay receives the context, the frame's encoder, the target view
+    /// and its format; it must load (not clear) the existing contents.
+    pub fn render_to_rgba_with_overlay(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        width: u32,
+        height: u32,
+        overlay: &mut dyn FnMut(
+            &GpuContext,
+            &mut wgpu::CommandEncoder,
+            &wgpu::TextureView,
+            wgpu::TextureFormat,
+        ),
+    ) -> Result<Vec<u8>, RenderError> {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidInput(format!(
                 "cannot render a {width}x{height} image"
@@ -822,6 +842,7 @@ impl Renderer {
             width,
             height,
         );
+        overlay(ctx, &mut encoder, &readback.view, Readback::FORMAT);
         encoder.copy_texture_to_buffer(
             readback.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {

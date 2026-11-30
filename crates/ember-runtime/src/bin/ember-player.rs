@@ -26,10 +26,10 @@ use ember_runtime::render::{SceneRenderer, game_camera};
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 struct Gfx {
     window: Arc<Window>,
@@ -39,6 +39,8 @@ struct Gfx {
 }
 
 struct Player {
+    /// Cursor lock currently applied to the window.
+    cursor_applied: bool,
     manifest: ProjectManifest,
     sim: Simulation,
     gfx: Option<Gfx>,
@@ -73,9 +75,14 @@ impl Player {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = now;
+        if let Some(gfx) = &self.gfx {
+            let (w, h) = gfx.surface.size();
+            self.sim.state.screen_size = Vec2::new(w as f32, h as f32);
+        }
         // Script output and errors are forwarded to the `log` crate by the
         // engine log, so they appear on stderr via env_logger.
         self.sim.frame(dt);
+        self.apply_cursor_lock();
         if self.sim.state.quit_requested {
             event_loop.exit();
             return;
@@ -93,6 +100,7 @@ impl Player {
                     game_camera(&state.world),
                     &state.debug_lines,
                     &[],
+                    &state.ui,
                     frame.view(),
                     width,
                     height,
@@ -109,7 +117,44 @@ impl Player {
     }
 }
 
+impl Player {
+    /// Mirrors the script-requested cursor lock onto the window.
+    fn apply_cursor_lock(&mut self) {
+        let want = self.sim.state.cursor_locked;
+        let Some(gfx) = &self.gfx else { return };
+        if want == self.cursor_applied {
+            return;
+        }
+        if want {
+            let grabbed = gfx
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| gfx.window.set_cursor_grab(CursorGrabMode::Confined));
+            if let Err(e) = grabbed {
+                log::warn!("cannot lock the cursor: {e}");
+            }
+        } else {
+            let _ = gfx.window.set_cursor_grab(CursorGrabMode::None);
+        }
+        gfx.window.set_cursor_visible(!want);
+        self.cursor_applied = want;
+    }
+}
+
 impl ApplicationHandler for Player {
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        // Raw motion drives mouse-look while the cursor is locked (the
+        // cursor position no longer changes then).
+        if let DeviceEvent::MouseMotion { delta } = event
+            && self.cursor_applied
+        {
+            self.sim
+                .state
+                .input
+                .add_mouse_motion(Vec2::new(delta.0 as f32, delta.1 as f32));
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gfx.is_none()
             && let Err(e) = self.init_graphics(event_loop)
@@ -133,7 +178,15 @@ impl ApplicationHandler for Player {
                     gfx.surface.resize(&gfx.ctx, size.width, size.height);
                 }
             }
-            WindowEvent::Focused(false) => input.reset(),
+            WindowEvent::Focused(false) => {
+                input.reset();
+                // Give the cursor back while unfocused; re-applied on focus.
+                if let Some(gfx) = &self.gfx {
+                    let _ = gfx.window.set_cursor_grab(CursorGrabMode::None);
+                    gfx.window.set_cursor_visible(true);
+                }
+                self.cursor_applied = false;
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key
                     && let Some(key) = map_key(code)
@@ -145,7 +198,12 @@ impl ApplicationHandler for Player {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                input.set_mouse_position(Vec2::new(position.x as f32, position.y as f32));
+                let p = Vec2::new(position.x as f32, position.y as f32);
+                if self.cursor_applied {
+                    input.set_mouse_position_only(p);
+                } else {
+                    input.set_mouse_position(p);
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(b) = map_mouse_button(button) {
@@ -235,6 +293,7 @@ fn main() -> Result<()> {
     let event_loop = EventLoop::new().context("creating event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut player = Player {
+        cursor_applied: false,
         manifest,
         sim,
         gfx: None,

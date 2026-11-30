@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ember_audio::{Audio, VoiceId};
 use ember_core::assets::AssetSource;
-use ember_core::glam::{Vec3, Vec4};
+use ember_core::glam::{Vec2, Vec3, Vec4};
 use ember_core::input::InputState;
 use ember_core::scene::{Prefab, SceneSettings};
 use ember_core::time::Time;
@@ -54,6 +54,12 @@ pub struct GameState {
     pub assets: Arc<dyn AssetSource>,
     /// Debug lines requested this frame.
     pub debug_lines: Vec<DebugLine>,
+    /// HUD commands recorded by scripts this frame.
+    pub ui: Vec<crate::hud::UiCommand>,
+    /// Size of the game view in physical pixels (set by the host every frame).
+    pub screen_size: Vec2,
+    /// Scripts want the cursor hidden and locked for mouse-look.
+    pub cursor_locked: bool,
     /// Scene requested via `scene.load`, applied at the end of the frame.
     pub requested_scene: Option<String>,
     /// Set by `game.quit()`.
@@ -96,6 +102,9 @@ impl GameState {
             log: EngineLog::default(),
             assets,
             debug_lines: Vec::new(),
+            ui: Vec::new(),
+            screen_size: Vec2::new(1280.0, 720.0),
+            cursor_locked: false,
             requested_scene: None,
             quit_requested: false,
             instances: BTreeMap::new(),

@@ -111,6 +111,7 @@ impl Simulation {
             self.start();
         }
         self.state.debug_lines.clear();
+        self.state.ui.clear();
         self.state.time.advance(real_dt);
         let steps = self.stepper.advance(self.state.time.delta);
         for _ in 0..steps {

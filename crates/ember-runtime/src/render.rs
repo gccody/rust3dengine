@@ -21,6 +21,7 @@ use ember_renderer::{
     RenderError, RenderSettings, Renderer, TextureHandle, Tonemapper,
 };
 
+use crate::hud::{HudRenderer, UiCommand};
 use crate::simulation::active_camera;
 use crate::state::DebugLine;
 
@@ -82,6 +83,39 @@ pub fn game_camera(world: &World) -> CameraDesc {
         })
 }
 
+/// A world-space ray through a view pixel. `pos` is relative to the view's
+/// top-left corner and `size` is the view size (same units). Independent of
+/// the renderer's depth convention: every perspective pixel ray passes
+/// through the eye.
+pub fn screen_ray(camera: &CameraDesc, pos: Vec2, size: Vec2) -> (Vec3, Vec3) {
+    let ndc = Vec2::new(
+        pos.x / size.x.max(1.0) * 2.0 - 1.0,
+        1.0 - pos.y / size.y.max(1.0) * 2.0,
+    );
+    let aspect = size.x.max(1.0) / size.y.max(1.0);
+    let inv = (camera.projection(aspect) * camera.view).inverse();
+    let through = inv.project_point3(ndc.extend(0.5));
+    (
+        camera.position,
+        (through - camera.position).normalize_or_zero(),
+    )
+}
+
+/// Projects a world point to view pixels (top-left origin); `None` for
+/// points behind the camera.
+pub fn world_to_screen(camera: &CameraDesc, point: Vec3, size: Vec2) -> Option<Vec2> {
+    let aspect = size.x.max(1.0) / size.y.max(1.0);
+    let clip = camera.projection(aspect) * camera.view * point.extend(1.0);
+    if clip.w <= 1e-5 {
+        return None;
+    }
+    let ndc = clip.truncate() / clip.w;
+    Some(Vec2::new(
+        (ndc.x + 1.0) * 0.5 * size.x,
+        (1.0 - ndc.y) * 0.5 * size.y,
+    ))
+}
+
 /// Builds the mesh of a primitive in the engine's canonical sizes (unit
 /// cube, radius-0.5 sphere, 1×1 plane, radius-0.5/height-1 cylinder and
 /// cone, radius-0.5/height-2 capsule).
@@ -108,6 +142,7 @@ pub struct SceneRenderer {
     draws: Vec<DrawItem>,
     point_lights: Vec<PointLightDesc>,
     lines: Vec<RDebugLine>,
+    hud: HudRenderer,
 }
 
 impl std::fmt::Debug for SceneRenderer {
@@ -136,6 +171,7 @@ impl SceneRenderer {
             draws: Vec::new(),
             point_lights: Vec::new(),
             lines: Vec::new(),
+            hud: HudRenderer::new(),
         })
     }
 
@@ -420,6 +456,7 @@ impl SceneRenderer {
         camera: CameraDesc,
         lines: &[DebugLine],
         overlay: &[RDebugLine],
+        ui: &[UiCommand],
         target: &ember_renderer::wgpu::TextureView,
         width: u32,
         height: u32,
@@ -436,6 +473,8 @@ impl SceneRenderer {
             settings: &render_settings,
         };
         self.renderer.render(ctx, &frame, target, width, height);
+        let format = self.renderer.output_format();
+        self.hud.render(ctx, target, format, (width, height), ui);
     }
 
     /// Renders to an RGBA8 image (top row first).
@@ -448,6 +487,7 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         camera: CameraDesc,
         lines: &[DebugLine],
+        ui: &[UiCommand],
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
@@ -461,7 +501,16 @@ impl SceneRenderer {
             debug_lines: &self.lines,
             settings: &render_settings,
         };
-        self.renderer.render_to_rgba(ctx, &frame, width, height)
+        let hud = &mut self.hud;
+        self.renderer.render_to_rgba_with_overlay(
+            ctx,
+            &frame,
+            width,
+            height,
+            &mut |ctx, encoder, view, format| {
+                hud.encode(ctx, encoder, view, format, (width, height), ui);
+            },
+        )
     }
 
     /// Local-space bounds of an entity's mesh, if it has one loaded.

@@ -115,39 +115,7 @@ impl EditorCamera {
     }
 }
 
-/// A world-space ray through a viewport pixel. `pos` is relative to the
-/// viewport's top-left corner; `size` is the viewport size (same units).
-pub fn screen_ray(camera: &CameraDesc, pos: Vec2, size: Vec2) -> (Vec3, Vec3) {
-    let ndc = Vec2::new(
-        pos.x / size.x.max(1.0) * 2.0 - 1.0,
-        1.0 - pos.y / size.y.max(1.0) * 2.0,
-    );
-    let aspect = size.x.max(1.0) / size.y.max(1.0);
-    let inv = (camera.projection(aspect) * camera.view).inverse();
-    // For a perspective camera every pixel ray passes through the eye, so
-    // unprojecting any depth gives the direction. This is independent of
-    // the renderer's depth convention (it uses reverse-Z).
-    let through = inv.project_point3(ndc.extend(0.5));
-    (
-        camera.position,
-        (through - camera.position).normalize_or_zero(),
-    )
-}
-
-/// Projects a world point to viewport pixels (top-left origin). Returns
-/// `None` for points behind the camera.
-pub fn world_to_screen(camera: &CameraDesc, point: Vec3, size: Vec2) -> Option<Vec2> {
-    let aspect = size.x.max(1.0) / size.y.max(1.0);
-    let clip = camera.projection(aspect) * camera.view * point.extend(1.0);
-    if clip.w <= 1e-5 {
-        return None;
-    }
-    let ndc = clip.truncate() / clip.w;
-    Some(Vec2::new(
-        (ndc.x + 1.0) * 0.5 * size.x,
-        (1.0 - ndc.y) * 0.5 * size.y,
-    ))
-}
+pub use ember_runtime::render::{screen_ray, world_to_screen};
 
 #[cfg(test)]
 mod tests {

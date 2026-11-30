@@ -71,6 +71,8 @@ struct App {
     last_frame: Instant,
     last_reload_check: Instant,
     error: Option<String>,
+    /// The window cursor is grabbed for a game's mouse-look.
+    cursor_grabbed: bool,
 }
 
 fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
@@ -366,7 +368,12 @@ impl App {
         self.last_frame = now;
 
         // Simulation and automation.
+        if let Some(play) = &mut self.core.play {
+            let (w, h) = self.ui.viewport_pixels;
+            play.sim.state.screen_size = glam::Vec2::new(w as f32, h as f32);
+        }
         self.core.tick(dt);
+        self.sync_cursor_grab();
         if self
             .core
             .play
@@ -446,10 +453,15 @@ impl App {
                 ),
                 None => (&self.core.world, &self.core.settings, &[][..]),
             };
-            let camera = if self.core.is_playing() && self.ui.game_camera {
+            let game_view = self.core.is_playing() && self.ui.game_camera;
+            let camera = if game_view {
                 game_camera(world)
             } else {
                 self.core.editor_camera.desc()
+            };
+            let ui_cmds = match (&self.core.play, game_view) {
+                (Some(p), true) => p.sim.state.ui.as_slice(),
+                _ => &[][..],
             };
             gpu.scene.render(
                 &gpu.ctx,
@@ -459,6 +471,7 @@ impl App {
                 camera,
                 lines,
                 &overlay,
+                ui_cmds,
                 &vp.view,
                 vp.size.0,
                 vp.size.1,
@@ -538,7 +551,59 @@ impl App {
     }
 }
 
+impl App {
+    /// Grabs and hides the cursor while a running game asked for mouse-look
+    /// and owns the input; releases it otherwise.
+    fn sync_cursor_grab(&mut self) {
+        let want = self.ui.game_input
+            && self
+                .core
+                .play
+                .as_ref()
+                .is_some_and(|p| p.sim.state.cursor_locked);
+        let Some(gpu) = &self.gpu else { return };
+        if want == self.cursor_grabbed {
+            return;
+        }
+        if want {
+            let grabbed = gpu
+                .window
+                .set_cursor_grab(winit::window::CursorGrabMode::Locked)
+                .or_else(|_| {
+                    gpu.window
+                        .set_cursor_grab(winit::window::CursorGrabMode::Confined)
+                });
+            if let Err(e) = grabbed {
+                log::warn!("cannot lock the cursor: {e}");
+            }
+        } else {
+            let _ = gpu
+                .window
+                .set_cursor_grab(winit::window::CursorGrabMode::None);
+        }
+        gpu.window.set_cursor_visible(!want);
+        self.cursor_grabbed = want;
+    }
+}
+
 impl ApplicationHandler for App {
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let winit::event::DeviceEvent::MouseMotion { delta } = event
+            && self.cursor_grabbed
+            && let Some(play) = &mut self.core.play
+        {
+            play.sim
+                .state
+                .input
+                .add_mouse_motion(glam::Vec2::new(delta.0 as f32, delta.1 as f32));
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none()
             && let Err(e) = self.init(event_loop)
@@ -587,6 +652,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         last_frame: Instant::now(),
         last_reload_check: Instant::now(),
         error: None,
+        cursor_grabbed: false,
     };
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     remove_session(&project_dir);

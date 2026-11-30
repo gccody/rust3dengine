@@ -237,6 +237,12 @@ impl InputState {
         self.mouse_position = position;
     }
 
+    /// Sets the cursor position without producing movement (used while the
+    /// cursor is locked, when motion comes from raw device deltas instead).
+    pub fn set_mouse_position_only(&mut self, position: Vec2) {
+        self.mouse_position = position;
+    }
+
     /// Adds raw relative motion (e.g. from a locked cursor).
     pub fn add_mouse_motion(&mut self, delta: Vec2) {
         self.mouse_delta += delta;
@@ -349,6 +355,13 @@ mod tests {
         i.add_mouse_motion(Vec2::new(1.0, 0.0));
         assert_eq!(i.mouse_delta(), Vec2::new(6.0, 2.0));
         i.add_scroll(Vec2::new(0.0, 1.0));
+        i.set_mouse_position_only(Vec2::new(100.0, 100.0));
+        assert_eq!(
+            i.mouse_delta(),
+            Vec2::new(6.0, 2.0),
+            "no delta from absolute-only updates"
+        );
+        i.set_mouse_position_only(Vec2::new(15.0, 12.0));
         i.press_mouse(MouseButton::Right);
         assert!(i.mouse_down(MouseButton::Right) && i.mouse_pressed(MouseButton::Right));
         i.end_frame();

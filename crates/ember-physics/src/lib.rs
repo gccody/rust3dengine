@@ -107,6 +107,8 @@ struct ColliderState {
 
 #[derive(Clone, Copy, Debug)]
 enum Command {
+    ForceAtPoint(Vec3, Vec3),
+    ImpulseAtPoint(Vec3, Vec3),
     Force(Vec3),
     Impulse(Vec3),
     Torque(Vec3),
@@ -557,6 +559,8 @@ impl Physics {
             return false;
         };
         match cmd {
+            Command::ForceAtPoint(f, p) => body.add_force_at_point(to_rp(f), to_rp(p), true),
+            Command::ImpulseAtPoint(i, p) => body.apply_impulse_at_point(to_rp(i), to_rp(p), true),
             Command::Force(f) => body.add_force(to_rp(f), true),
             Command::Impulse(i) => body.apply_impulse(to_rp(i), true),
             Command::Torque(t) => body.add_torque(to_rp(t), true),
@@ -580,6 +584,26 @@ impl Physics {
     /// Applies an instantaneous impulse.
     pub fn apply_impulse(&mut self, id: EntityId, impulse: Vec3) {
         self.command(id, Command::Impulse(impulse));
+    }
+
+    /// Adds a continuous force at a world-space point (produces torque),
+    /// e.g. for wheel suspension. Cleared after each step.
+    pub fn add_force_at_point(&mut self, id: EntityId, force: Vec3, point: Vec3) {
+        self.command(id, Command::ForceAtPoint(force, point));
+    }
+
+    /// Applies an instantaneous impulse at a world-space point.
+    pub fn apply_impulse_at_point(&mut self, id: EntityId, impulse: Vec3, point: Vec3) {
+        self.command(id, Command::ImpulseAtPoint(impulse, point));
+    }
+
+    /// Velocity of the body's material point at `point` (world space).
+    pub fn velocity_at_point(&self, id: EntityId, point: Vec3) -> Option<Vec3> {
+        let s = self.bodies.get(&id)?;
+        self.world
+            .bodies
+            .get(s.handle)
+            .map(|b| from_rp(b.velocity_at_point(to_rp(point))))
     }
 
     /// Adds a continuous torque (cleared after each step).
