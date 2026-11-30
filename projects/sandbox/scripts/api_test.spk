@@ -173,6 +173,7 @@ fn on_start() {
     check(not physics.raycast(vec3(0, 50, 0), vec3(0, 1, 0), 10.0), "raycast miss")
     check(physics.overlap_sphere(vec3(0, 0, 0), 1.0).len() >= 1, "overlap_sphere")
     check(physics.gravity().y < 0.0, "gravity")
+    check(physics.substeps() == 4, "substeps (project default)")
 
     // ---- time & input (no input in headless runs)
     check(time.fixed_delta() > 0.0, "fixed_delta")

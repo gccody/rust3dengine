@@ -675,3 +675,50 @@ fn force_at_point_spins_and_point_velocity() {
     );
     assert!(p.velocity_at_point(EntityId(999), Vec3::ZERO).is_none());
 }
+
+/// Position after `steps` steps of a constant unit acceleration from rest
+/// with the given number of solver substeps.
+fn displacement_under_constant_force(substeps: Option<u32>, steps: usize) -> f32 {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    if let Some(n) = substeps {
+        p.set_solver_substeps(n);
+    }
+    let b = ball(&mut w, Vec3::ZERO);
+    w.update_global_transforms();
+    p.sync_from_world(&w);
+    let m = p.mass(b).unwrap();
+    for _ in 0..steps {
+        p.add_force(b, Vec3::new(m, 0.0, 0.0));
+        step(&mut p, &mut w, 1);
+    }
+    w.get::<Transform>(b).unwrap().translation.x
+}
+
+#[test]
+fn solver_substeps_set_how_forces_integrate() {
+    let k = 10.0f32;
+    // Default: 4 substeps, x = dt^2 * (k(k-1)/2 + k * 5/8).
+    assert_eq!(Physics::default().solver_substeps(), 4);
+    let four = displacement_under_constant_force(None, 10);
+    let expected4 = DT * DT * (k * (k - 1.0) / 2.0 + k * 5.0 / 8.0);
+    assert!((four - expected4).abs() < 1e-6, "{four} vs {expected4}");
+    // One substep: symplectic Euler, x = dt^2 * k(k+1)/2.
+    let one = displacement_under_constant_force(Some(1), 10);
+    let expected1 = DT * DT * k * (k + 1.0) / 2.0;
+    assert!((one - expected1).abs() < 1e-6, "{one} vs {expected1}");
+}
+
+#[test]
+fn solver_substeps_are_clamped_and_survive_clear() {
+    let mut p = Physics::default();
+    p.set_solver_substeps(0);
+    assert_eq!(p.solver_substeps(), 1);
+    p.set_solver_substeps(1000);
+    assert_eq!(p.solver_substeps(), 16);
+    p.set_solver_substeps(2);
+    p.set_gravity(Vec3::new(0.0, -1.0, 0.0));
+    p.clear();
+    assert_eq!(p.solver_substeps(), 2);
+    assert_eq!(p.gravity(), Vec3::new(0.0, -1.0, 0.0));
+}

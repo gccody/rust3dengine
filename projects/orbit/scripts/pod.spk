@@ -1,0 +1,357 @@
+// A seed pod: flies under the System's gravity, then roots, burns or splats.
+//
+// * Touching a barren target world (`on_collision`) roots the pod: it is
+//   moved onto the surface, aligned with the surface normal and parented to
+//   the planet, then grows a procedural tree - a recursive branching
+//   structure of cylinder segments with glowing leaf spheres - as children
+//   of the pod, so the whole tree spins and orbits with its world. Growth is
+//   animated by scaling each segment out of its parent's tip.
+// * Touching a star burns it up in an emissive flash.
+// * Touching any other body (a gas giant, an already seeded world) splats.
+//
+// The pod entity itself has no mesh (its child "Seed" is the visible
+// sphere) so its scale stays 1 and tree coordinates are world units.
+
+export var state: int = 0          // 0 flying, 1 rooted, 2 burning, 3 splatted
+export var planet: entity          // the world this pod rooted on
+export var segments: int = 0       // tree segments spawned so far
+export var leaves: int = 0         // leaves spawned so far
+export var grown: bool = false     // the tree has finished growing
+export var max_flight: float = 40.0
+
+let MAX_DEPTH = 4
+let TRAIL = 36
+
+var age = 0.0
+var fx_t = 0.0
+var seed_mesh: entity
+var none: entity
+var trail: [vec3] = []
+var leaf_color = vec3(0.35, 1.0, 0.5)
+var barren_color = vec3(0.5, 0.5, 0.5)   // the planet's colour before it bloomed
+
+// Tree description (pod-local space, +Y = surface normal).
+var s_base: [vec3] = []
+var s_dir: [vec3] = []
+var s_len: [float] = []
+var s_rad: [float] = []
+var s_start: [float] = []
+var s_dur: [float] = []
+var s_ent: [entity] = []
+var s_done: [bool] = []
+var l_pos: [vec3] = []
+var l_size: [float] = []
+var l_start: [float] = []
+var l_ent: [entity] = []
+var l_done: [bool] = []
+var l_tint: [float] = []
+var grow_t = 0.0
+
+fn on_start() {
+    let kids = self.children()
+    if kids.len() > 0 {
+        seed_mesh = kids[0]
+    }
+}
+
+fn on_collision(other: entity) {
+    if state != 0 or not other.has_tag("body") {
+        return   // asteroids and other pods simply bounce
+    }
+    if other.has_tag("star") {
+        burn()
+    } else if other.has_tag("target") and not other.has_tag("seeded") {
+        root(other)
+    } else {
+        splat()
+    }
+}
+
+fn on_update(dt: float) {
+    age += dt
+    if state == 0 {
+        fly(dt)
+    } else if state == 1 {
+        if not grown {
+            grow(dt)
+        }
+    } else {
+        fade(dt)
+    }
+}
+
+// ------------------------------------------------------------ flight
+
+fn stop_flying() {
+    self.remove_tag("free")
+    self.remove_component("rigid_body")
+    self.remove_component("collider")
+}
+
+fn fly(dt: float) {
+    let p = self.position
+    trail.push(p)
+    if trail.len() > TRAIL {
+        trail.remove(0)
+    }
+    let n = trail.len()
+    for i in 1..n {
+        let f = float(i) / float(n)
+        let a = trail[i - 1]
+        let b = trail[i]
+        let col = vec3(0.3, 1.0, 0.55) * (f * f * 1.2)
+        let side = (b - a).cross(vec3(0.0, 1.0, 0.0)).normalized() * (0.06 * f)
+        debug.line(a, b, col)
+        debug.line(a + side, b + side, col * 0.6)
+        debug.line(a - side, b - side, col * 0.6)
+    }
+    if seed_mesh.valid() {
+        let pulse = 2.5 + math.sin(age * 12.0) * 1.0
+        seed_mesh.emissive = vec3(0.35, 1.0, 0.45) * pulse
+    }
+    if age > max_flight {
+        splat()
+    }
+}
+
+fn burn() {
+    state = 2
+    fx_t = 0.0
+    stop_flying()
+    audio.play_at("assets/audio/burn.wav", self.position)
+    let sys = world.find("System")
+    if sys.valid() {
+        sys.set_int("burned", sys.get_int("burned") + 1)
+    }
+}
+
+fn splat() {
+    state = 3
+    fx_t = 0.0
+    stop_flying()
+    audio.play_at("assets/audio/splat.wav", self.position)
+}
+
+// Burning (state 2) and splatting (state 3) flashes, then removal.
+fn fade(dt: float) {
+    fx_t += dt
+    var life = 0.35
+    if state == 2 {
+        life = 0.7
+    }
+    let a = math.min(fx_t / life, 1.0)
+    if seed_mesh.valid() {
+        if state == 2 {
+            seed_mesh.emissive = vec3(40.0, 14.0, 3.0) * (1.0 - a)
+            let s = 0.6 + a * 2.5
+            seed_mesh.scale = vec3(s, s, s)
+        } else {
+            seed_mesh.emissive = vec3(2.0, 2.0, 2.0) * (1.0 - a)
+            seed_mesh.color = vec3(0.3, 0.3, 0.3)
+            let s = 0.6 + a * 0.8
+            seed_mesh.scale = vec3(s, s * (1.0 - a * 0.8), s)
+        }
+    }
+    if state == 2 {
+        flare(a)
+    }
+    if fx_t >= life {
+        world.destroy(self)
+    }
+}
+
+// A burst of rays: the seed itself vanishes against the star's white disc,
+// so the flare is drawn as lines lifted above the star toward the camera.
+fn flare(a: float) {
+    let c = self.position + vec3(0.0, 3.2, 0.0)
+    let col = vec3(1.0, 0.55, 0.15) * (1.0 - a)
+    let len = 0.6 + a * 3.5
+    for k in 0..18 {
+        let ang = math.tau() * float(k) / 18.0 + a
+        let d = vec3(math.cos(ang), 0.0, math.sin(ang))
+        debug.line(c + d * (len * 0.3), c + d * len, col)
+    }
+}
+
+// ------------------------------------------------------------ rooting
+
+// Rotation that turns +Y onto n.
+fn up_to(n: vec3) -> quat {
+    let up = vec3(0.0, 1.0, 0.0)
+    let d = math.clamp(up.dot(n), -1.0, 1.0)
+    if d < -0.9999 {
+        return quat.from_axis_angle(vec3(1.0, 0.0, 0.0), math.pi())
+    }
+    return quat.from_axis_angle(up.cross(n), math.acos(d))
+}
+
+fn root(world_body: entity) {
+    state = 1
+    planet = world_body
+    stop_flying()
+    world_body.add_tag("seeded")
+    leaf_color = world_body.get_vec3("bloom_color")
+    barren_color = world_body.color
+    let c = world_body.position
+    var n = self.position - c
+    if n.length() < 0.0001 {
+        n = vec3(0.0, 0.0, 1.0)
+    }
+    n = n.normalized()
+    let r = world_body.scale.x * 0.5
+    // Align with the surface normal, sink slightly into the ground, and
+    // attach to the planet (the parent assignment keeps this world pose).
+    self.position = c + n * (r * 0.96)
+    self.rotation = up_to(n)
+    self.scale = vec3(1.0, 1.0, 1.0)
+    self.parent = world_body
+    if seed_mesh.valid() {
+        seed_mesh.emissive = leaf_color * 0.6
+        seed_mesh.color = vec3(0.35, 0.25, 0.15)
+        seed_mesh.scale = vec3(0.4, 0.25, 0.4)
+    }
+    build_tree(r)
+    audio.play_at("assets/audio/grow.wav", self.position)
+}
+
+// ------------------------------------------------------------ tree
+
+// A direction tilted from `dir` by `tilt` radians, around azimuth `az`.
+fn tilted(dir: vec3, tilt: float, az: float) -> vec3 {
+    var other = vec3(0.0, 1.0, 0.0)
+    if math.abs(dir.y) > 0.9 {
+        other = vec3(1.0, 0.0, 0.0)
+    }
+    let u = dir.cross(other).normalized()
+    let w = dir.cross(u)
+    let side = u * math.cos(az) + w * math.sin(az)
+    // Branches lean slightly away from the ground (phototropism).
+    return (dir * math.cos(tilt) + side * math.sin(tilt) + vec3(0.0, 0.18, 0.0)).normalized()
+}
+
+fn add_leaf(p: vec3, size: float, start: float) {
+    l_pos.push(p)
+    l_size.push(size)
+    l_start.push(start)
+    l_ent.push(none)
+    l_done.push(false)
+    l_tint.push(math.random_range(0.7, 1.3))
+}
+
+fn branch(base: vec3, dir: vec3, len: float, rad: float, depth: int, t0: float) {
+    let dur = 0.3 + len * 0.45
+    s_base.push(base)
+    s_dir.push(dir)
+    s_len.push(len)
+    s_rad.push(rad)
+    s_start.push(t0)
+    s_dur.push(dur)
+    s_ent.push(none)
+    s_done.push(false)
+    let tip = base + dir * len
+    let next_t = t0 + dur * 0.8
+    if depth >= MAX_DEPTH {
+        add_leaf(tip, math.random_range(0.17, 0.27), t0 + dur)
+        return
+    }
+    var kids = 2
+    if depth > 0 and math.random() < 0.3 {
+        kids = 3
+    }
+    let az0 = math.random() * math.tau()
+    for k in 0..kids {
+        let az = az0 + math.tau() * float(k) / float(kids) + math.random_range(-0.4, 0.4)
+        let tilt = math.radians(math.random_range(24.0, 44.0))
+        let shrink = math.random_range(0.64, 0.8)
+        branch(tip, tilted(dir, tilt, az), len * shrink, rad * 0.66, depth + 1, next_t)
+    }
+    if depth >= 2 and math.random() < 0.5 {
+        add_leaf(tip, math.random_range(0.13, 0.22), next_t + dur)
+    }
+}
+
+fn build_tree(planet_radius: float) {
+    let trunk = 0.75 + planet_radius * 0.3
+    branch(vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), trunk, 0.1 + planet_radius * 0.03, 0, 0.15)
+}
+
+fn spawn_part(shape: str, name: str) -> entity {
+    let e = world.spawn_primitive(shape, self.world_position)
+    e.name = name
+    e.add_tag("tree")
+    e.parent = self
+    return e
+}
+
+fn ease_out(g: float) -> float {
+    let h = 1.0 - g
+    return 1.0 - h * h * h
+}
+
+// Overshooting ease for leaves popping open.
+fn ease_back(g: float) -> float {
+    let c = 1.7
+    let h = g - 1.0
+    return 1.0 + (c + 1.0) * h * h * h + c * h * h
+}
+
+fn grow(dt: float) {
+    grow_t += dt
+    var busy = false
+    // The world slowly greens as its first tree takes hold.
+    if planet.valid() {
+        let k = math.min(grow_t / 5.0, 1.0) * 0.6
+        planet.color = barren_color.lerp(vec3(0.16, 0.42, 0.2), k)
+    }
+    for i in 0..s_len.len() {
+        if not s_done[i] {
+            busy = true
+            let g = (grow_t - s_start[i]) / s_dur[i]
+            if g > 0.0 {
+                var e = s_ent[i]
+                if not e.valid() {
+                    e = spawn_part("cylinder", "Branch")
+                    e.rotation = up_to(s_dir[i])
+                    e.color = vec3(0.32, 0.2, 0.12)
+                    e.roughness = 0.9
+                    s_ent[i] = e
+                    segments += 1
+                }
+                let k = ease_out(math.min(g, 1.0))
+                let l = math.max(s_len[i] * k, 0.001)
+                let w = s_rad[i] * 2.0 * (0.4 + 0.6 * k)
+                e.position = s_base[i] + s_dir[i] * (l * 0.5)
+                e.scale = vec3(w, l, w)
+                if g >= 1.0 {
+                    s_done[i] = true
+                }
+            }
+        }
+    }
+    for i in 0..l_pos.len() {
+        if not l_done[i] {
+            busy = true
+            let g = (grow_t - l_start[i]) / 0.6
+            if g > 0.0 {
+                var e = l_ent[i]
+                if not e.valid() {
+                    e = spawn_part("sphere", "Leaf")
+                    e.position = l_pos[i]
+                    e.color = leaf_color * 0.35
+                    e.emissive = leaf_color * (0.9 * l_tint[i])
+                    e.roughness = 0.6
+                    l_ent[i] = e
+                    leaves += 1
+                }
+                let s = l_size[i] * 2.0 * math.max(ease_back(math.min(g, 1.0)), 0.001)
+                e.scale = vec3(s, s * 0.85, s)
+                if g >= 1.0 {
+                    l_done[i] = true
+                }
+            }
+        }
+    }
+    if not busy {
+        grown = true
+    }
+}

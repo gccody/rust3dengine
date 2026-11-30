@@ -457,3 +457,31 @@ fn script_master_volume_is_not_overridden_by_listener() {
     assert!((s.state.audio.listener_volume() - 0.5).abs() < 1e-6);
     assert!((s.state.audio.output_volume() - 0.1).abs() < 1e-6);
 }
+
+#[test]
+fn physics_substeps_setting_reaches_physics_and_scripts() {
+    let src = "export var n: int = 0\nfn on_update(dt: float) { n = physics.substeps() }";
+    let scene = scene_with(|w| {
+        scripted(w, "Probe", "a.spk");
+    });
+    let settings = SimulationSettings {
+        physics_substeps: 2,
+        ..SimulationSettings::default()
+    };
+    let mut s = Simulation::new(
+        &scene,
+        assets(&[("a.spk", src)]),
+        Audio::silent(),
+        &settings,
+    )
+    .unwrap();
+    s.step_frames(1, DT);
+    assert_eq!(s.state.physics.solver_substeps(), 2);
+    let probe = s.state.world.find_by_name("Probe").unwrap();
+    assert_eq!(s.state.script_export(probe, "n"), Some(Value::Int(2)));
+    // Loading another scene keeps the project setting.
+    s.load_scene(&scene);
+    s.step_frames(1, DT);
+    assert_eq!(s.state.physics.solver_substeps(), 2);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}

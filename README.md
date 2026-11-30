@@ -116,7 +116,11 @@ cargo bench -p spark-lang
 type, rendering feature and the entire Spark API (`scripts/api_test.spk`).
 `cargo test -p ember-runtime --test sandbox` runs it headless and checks the
 results. `projects/tetris` is a complete game written in Spark; its test plays
-it through simulated input until game over.
+it through simulated input until game over. `projects/orbit` (Seedfall
+Orbit) is an orbital-mechanics puzzle: script-driven N-body gravity, a
+trajectory predictor that integrates exactly like the physics step, and
+procedurally grown trees; `--test orbit` beats every level with aims found
+by the game's own predictor.
 
 ## License
 

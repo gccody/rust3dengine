@@ -53,6 +53,7 @@ impl Simulation {
         let mut state = GameState::new(world, scene.settings.clone(), assets, audio);
         let fixed = 1.0 / settings.fixed_hz.clamp(1.0, 1000.0);
         state.time.fixed_delta = fixed;
+        state.physics.set_solver_substeps(settings.physics_substeps);
         let scripts = ScriptRuntime::new(settings.script_instruction_budget.max(1000))?;
         Ok(Self {
             state,

@@ -195,10 +195,30 @@ impl Physics {
         self.bodies.contains_key(&id)
     }
 
-    /// Removes every body and collider.
+    /// Removes every body and collider (gravity and solver substeps are
+    /// kept).
     pub fn clear(&mut self) {
         let gravity = self.gravity();
+        let substeps = self.solver_substeps();
         *self = Physics::new(gravity);
+        self.set_solver_substeps(substeps);
+    }
+
+    /// Solver substeps per [`Physics::step`] (default 4).
+    pub fn solver_substeps(&self) -> u32 {
+        self.world.integration_parameters.num_solver_iterations as u32
+    }
+
+    /// Sets the solver substeps per step, clamped to `1..=16`.
+    ///
+    /// Rapier splits each step into this many substeps and integrates
+    /// external forces in each, so a constant force `f` on a body of mass
+    /// `m` advances it by `v*dt + (f/m)*dt*dt*(n+1)/(2n)` per step. With one
+    /// substep the step is exactly symplectic Euler, which conserves the
+    /// energy of orbits driven by position-dependent forces (script gravity)
+    /// over long runs; more substeps make contacts and stacks stiffer.
+    pub fn set_solver_substeps(&mut self, substeps: u32) {
+        self.world.integration_parameters.num_solver_iterations = substeps.clamp(1, 16) as usize;
     }
 
     fn body_entity_for(world: &World, id: EntityId) -> Option<EntityId> {

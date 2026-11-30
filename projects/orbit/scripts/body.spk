@@ -1,0 +1,21 @@
+// Data for one celestial body (star, planet or moon).
+//
+// Bodies are moved on analytic circular "rails" by the System script
+// (scripts/system.spk) so their future positions are known exactly, which
+// is what lets the trajectory predictor aim at moving targets. This script
+// has no behaviour of its own: it only carries the per-body parameters,
+// editable per entity in the inspector and the scene file.
+//
+// Tags on the entity decide the role:  "body" (required), "star" (burns
+// pods), "target" (a barren world to seed).
+
+export var mu: float = 0.0              // gravitational parameter G*M (units^3/s^2); 0 = massless
+export var orbit_parent: entity         // body this one circles (invalid: circles `orbit_center`)
+export var orbit_center: vec3           // centre of the orbit when there is no parent
+export var orbit_radius: float = 0.0    // 0 = the body sits still at the centre
+export var orbit_period: float = 0.0    // seconds per revolution (negative: clockwise)
+export var orbit_phase: float = 0.0     // starting angle in degrees
+export var spin_period: float = 0.0     // seconds per rotation about the local Y axis (0: none)
+export var label: str = ""              // name shown on the HUD
+export var ring_color: vec3 = vec3(0.25, 0.3, 0.45)   // orbit ring drawn with debug lines
+export var bloom_color: vec3 = vec3(0.35, 1.0, 0.5)   // glow of the leaves of trees grown here

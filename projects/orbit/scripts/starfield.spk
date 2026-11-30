@@ -1,0 +1,43 @@
+// A deterministic starfield of tiny emissive spheres on a distant shell.
+//
+// The camera looks down onto the orbital plane, so most stars are placed
+// below and around it. Colors follow a rough blackbody spread (blue-white
+// to orange) and the brightest ones bloom.
+
+export var count: int = 420
+export var radius: float = 190.0
+export var seed: int = 7
+
+fn tint() -> vec3 {
+    let r = math.random()
+    if r < 0.15 {
+        return vec3(1.0, 0.7, 0.45)    // orange
+    } else if r < 0.4 {
+        return vec3(0.65, 0.78, 1.0)   // blue
+    }
+    return vec3(1.0, 0.96, 0.9)        // white
+}
+
+fn on_start() {
+    math.seed(seed)
+    for i in 0..count {
+        // Uniform direction on the sphere, folded mostly below the plane.
+        let z = math.random_range(-1.0, 1.0)
+        let a = math.random() * math.tau()
+        let ring = math.sqrt(1.0 - z * z)
+        var d = vec3(math.cos(a) * ring, z, math.sin(a) * ring)
+        if d.y > 0.2 {
+            d.y = -d.y
+        }
+        let e = world.spawn_primitive("sphere", d * (radius * math.random_range(0.8, 1.15)))
+        e.name = "Distant Star"
+        let s = math.random_range(0.35, 0.95)
+        e.scale = vec3(s, s, s)
+        e.color = vec3(0.0, 0.0, 0.0)
+        var glow = math.random_range(1.2, 4.0)
+        if math.random() < 0.06 {
+            glow = 14.0
+        }
+        e.emissive = tint() * glow
+    }
+}
