@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use ember_runtime::core::glam::{Mat4, Vec3, Vec4};
 use ember_runtime::core::{Collider, ColliderShape};
+use ember_runtime::display::{display_configured, no_display_message};
 use ember_runtime::render::{SceneRenderer, game_camera, instantiate_model, line, model_nodes};
 use ember_runtime::renderer::{DebugLine, GpuContext, WindowSurface, wgpu};
-use ember_runtime::window::{create_window_gpu, missing_display_hint};
+use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -265,8 +266,8 @@ impl App {
             .with_title(format!("Ember Editor — {}", self.core.manifest.name))
             .with_inner_size(LogicalSize::new(1600.0, 960.0));
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
-        let (ctx, surface) =
-            create_window_gpu(event_loop, window.clone(), true).map_err(|e| e.to_string())?;
+        let (ctx, surface) = create_window_gpu(event_loop, window.clone(), true, false)
+            .map_err(|e| e.to_string())?;
         let egui_renderer = egui_wgpu::Renderer::new(
             &ctx.device,
             surface.format(),
@@ -567,8 +568,8 @@ impl ApplicationHandler for App {
 pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     // Open the event loop first: without a display there is nothing to
     // run, and no session file should be left behind.
-    if let Some(hint) = missing_display_hint() {
-        return Err(hint);
+    if !display_configured() {
+        return Err(no_display_message());
     }
     let event_loop = EventLoop::new().map_err(|e| format!("cannot open a window: {e}"))?;
     let server = start_server(&core.project_dir, port, auth)

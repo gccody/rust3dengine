@@ -50,7 +50,10 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   `Debug`, `print_stdout`, `dbg!`, `todo!`, `unused_qualifications`.
 * **No `unsafe`.** If FFI or a measured hot path ever requires it, isolate it
   in one module, `#[allow(unsafe_code)]` only there, and document every block
-  with a `// SAFETY:` comment explaining the invariants.
+  with a `// SAFETY:` comment explaining the invariants. The only current
+  use: `ember_runtime::display::apply_env` (process-start environment setup
+  so the editor/player find the desktop session without user-set variables),
+  called once as the first statement of each binary's `main`.
 * Libraries return typed errors (`thiserror`); `anyhow` only in binaries.
   Never `unwrap`/`expect`/`panic!` on data that comes from users, files,
   scripts or the network. Tests may unwrap.

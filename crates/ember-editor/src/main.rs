@@ -20,6 +20,7 @@ use ember_editor::core::EditorCore;
 use ember_editor::gui::run_gui;
 use ember_editor::host::run_headless;
 use ember_runtime::core::project::create_project;
+use ember_runtime::display;
 use ember_runtime::export::default_player_binary;
 
 const USAGE: &str = "\
@@ -147,11 +148,29 @@ fn run(a: Args) -> Result<(), String> {
     }
 }
 
+/// Fills in desktop-session variables missing from the environment (the
+/// display, `XDG_RUNTIME_DIR` for audio, the D-Bus address) when launched
+/// from e.g. an IDE terminal, so end users never configure anything.
+/// Must be the first call in `main`, before any thread is spawned.
+#[allow(unsafe_code)]
+fn configure_session_env() -> Vec<(&'static str, String)> {
+    let vars = display::detect_session_env();
+    // SAFETY: only called as the first statement of `main`, while the
+    // process is still single-threaded (no logger, audio, GPU or RPC
+    // threads exist yet), which is `apply_env`'s requirement.
+    unsafe { display::apply_env(&vars) };
+    vars
+}
+
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
-    )
+    let session_env = configure_session_env();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
+        "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,sctk_adwaita=error,arboard=error",
+    ))
     .init();
+    for (k, v) in &session_env {
+        log::info!("{k} was not set; using the desktop session's {k}={v}");
+    }
     let args = match parse() {
         Ok(a) => a,
         Err(e) => {

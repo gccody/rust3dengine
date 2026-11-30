@@ -173,12 +173,27 @@ impl WindowSurface {
         height: u32,
         vsync: bool,
     ) -> Result<Self, RenderError> {
+        Self::with_srgb_preference(ctx, surface, width, height, vsync, true)
+    }
+
+    /// Like [`Self::new`], choosing an sRGB format when `prefer_srgb` and a
+    /// non-sRGB (gamma-space) format otherwise — UI toolkits such as egui
+    /// blend in gamma space and want the latter. The renderer handles both
+    /// (it encodes sRGB in the shader for non-sRGB targets).
+    pub fn with_srgb_preference(
+        ctx: &GpuContext,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+        vsync: bool,
+        prefer_srgb: bool,
+    ) -> Result<Self, RenderError> {
         let caps = surface.get_capabilities(&ctx.adapter);
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(wgpu::TextureFormat::is_srgb)
+            .find(|f| f.is_srgb() == prefer_srgb)
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| {
                 RenderError::Surface("surface is not supported by the adapter".into())

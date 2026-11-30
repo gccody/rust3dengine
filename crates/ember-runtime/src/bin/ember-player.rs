@@ -19,10 +19,11 @@ use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::Vec2;
 use ember_runtime::core::pak::PakAssetSource;
 use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest};
+use ember_runtime::display;
 use ember_runtime::export::bundle_for_executable;
 use ember_runtime::input_map::{map_key, map_mouse_button};
 use ember_runtime::render::{SceneRenderer, game_camera};
-use ember_runtime::window::{create_window_gpu, missing_display_hint};
+use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
@@ -56,8 +57,8 @@ impl Player {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = Arc::new(event_loop.create_window(attrs).context("creating window")?);
-        let (ctx, surface) =
-            create_window_gpu(event_loop, window.clone(), w.vsync).context("initializing GPU")?;
+        let (ctx, surface) = create_window_gpu(event_loop, window.clone(), w.vsync, true)
+            .context("initializing GPU")?;
         let renderer = SceneRenderer::new(&ctx, surface.format()).context("creating renderer")?;
         self.gfx = Some(Gfx {
             window,
@@ -194,10 +195,25 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
     )?))
 }
 
+/// Fills in desktop-session variables missing from the environment (the
+/// display, `XDG_RUNTIME_DIR` for audio, the D-Bus address) when launched
+/// from e.g. an IDE terminal, so end users never configure anything.
+/// Must be the first call in `main`, before any thread is spawned.
+#[allow(unsafe_code)]
+fn configure_session_env() -> Vec<(&'static str, String)> {
+    let vars = display::detect_session_env();
+    // SAFETY: only called as the first statement of `main`, while the
+    // process is still single-threaded (no logger, audio, GPU or RPC
+    // threads exist yet), which is `apply_env`'s requirement.
+    unsafe { display::apply_env(&vars) };
+    vars
+}
+
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
-    )
+    let session_env = configure_session_env();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
+        "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,sctk_adwaita=error,arboard=error",
+    ))
     .init();
     let assets = open_assets()?;
     let manifest = ProjectManifest::from_ron(&assets.read_string(PROJECT_FILE)?)
@@ -210,8 +226,11 @@ fn main() -> Result<()> {
     )
     .map_err(anyhow::Error::msg)
     .context("loading startup scene")?;
-    if let Some(hint) = missing_display_hint() {
-        bail!("{hint}");
+    for (k, v) in &session_env {
+        log::info!("{k} was not set; using the desktop session's {k}={v}");
+    }
+    if !display::display_configured() {
+        bail!("{}", display::no_display_message());
     }
     let event_loop = EventLoop::new().context("creating event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
