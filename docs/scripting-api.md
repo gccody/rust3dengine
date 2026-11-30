@@ -146,6 +146,7 @@ gameplay time).
 | `physics.hit_distance()` | `float` | -1 when the last ray missed. |
 | `physics.overlap_sphere(center: vec3, radius: float)` | `[entity]` | Colliders overlapping a sphere. |
 | `physics.gravity()` / `physics.set_gravity(g: vec3)` | | |
+| `physics.substeps()` | `int` | Solver substeps per physics step (project setting `simulation.physics_substeps`, default 4). A constant force `f` on mass `m` moves a body by `v*dt + (f/m)*dt*dt*(n+1)/(2n)` per step, so trajectory previews can integrate exactly like the engine. With 1 substep the step is symplectic Euler, which keeps orbits under script gravity from gaining energy. |
 
 ## `audio`
 

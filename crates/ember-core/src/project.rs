@@ -76,6 +76,13 @@ pub struct SimulationSettings {
     pub max_steps_per_frame: u32,
     /// Instruction budget for one script hook invocation.
     pub script_instruction_budget: u64,
+    /// Solver substeps per physics step (rapier's `num_solver_iterations`,
+    /// clamped to 1..=16). More substeps stabilize stacks and joints; a
+    /// single substep makes the step plain symplectic Euler
+    /// (`v += a*dt; x += v*dt`), which keeps orbits under script-applied
+    /// gravity forces from gaining energy. A constant force over `n`
+    /// substeps moves a body by `v*dt + a*dt*dt*(n+1)/(2n)` per step.
+    pub physics_substeps: u32,
 }
 
 impl Default for SimulationSettings {
@@ -84,6 +91,7 @@ impl Default for SimulationSettings {
             fixed_hz: 60.0,
             max_steps_per_frame: 8,
             script_instruction_budget: 10_000_000,
+            physics_substeps: 4,
         }
     }
 }
@@ -241,6 +249,17 @@ mod tests {
         assert_eq!(partial.name, "Tetris");
         assert_eq!(partial.window.width, 1280);
         assert!(ProjectManifest::from_ron("(name: 5)").is_err());
+    }
+
+    #[test]
+    fn physics_substeps_default_and_override() {
+        assert_eq!(SimulationSettings::default().physics_substeps, 4);
+        let m = ProjectManifest::from_ron(r#"(simulation: (physics_substeps: 1))"#).unwrap();
+        assert_eq!(m.simulation.physics_substeps, 1);
+        assert_eq!(
+            m.simulation.fixed_hz, 60.0,
+            "other fields keep their defaults"
+        );
     }
 
     #[test]

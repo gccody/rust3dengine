@@ -334,6 +334,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_input(&mut r)?;
     register_time(&mut r)?;
     register_physics(&mut r)?;
+    register_physics_solver(&mut r)?;
     register_audio(&mut r)?;
     register_misc(&mut r)?;
     register_ui(&mut r)?;
@@ -1488,6 +1489,21 @@ fn register_physics(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             s.physics.set_gravity(g);
             s.settings.gravity = g;
             unit()
+        }
+    ));
+    Ok(())
+}
+
+/// Solver introspection, so scripts that predict motion (trajectory
+/// previews) can mirror exactly how the physics step integrates forces.
+fn register_physics_solver(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "physics",
+        "substeps",
+        &[],
+        Type::Int,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Int(i64::from(s.physics.solver_substeps())))
         }
     ));
     Ok(())

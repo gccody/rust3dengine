@@ -1,0 +1,63 @@
+// Smooth top-down-ish orbit camera that frames the system.
+//
+// F toggles following the pod in flight (the System exports `active_pod`),
+// the mouse wheel zooms, Q/E turn the view. All motion is exponentially
+// smoothed so cuts never happen, and with a zero frame time (paused game)
+// the camera holds still.
+
+export var center: vec3                  // point the camera frames
+export var distance: float = 60.0
+export var pitch: float = 62.0           // degrees above the orbital plane
+export var yaw: float = 0.0              // degrees around the vertical axis
+export var follow: bool = false
+export var auto_rotate: float = 0.0      // degrees per second (title screen)
+export var follow_distance: float = 0.4  // zoom factor while following
+export var min_distance: float = 15.0
+export var max_distance: float = 140.0
+
+var focus = vec3(0.0, 0.0, 0.0)
+var dist = 60.0
+var cur_yaw = 0.0
+var sys: entity
+
+fn on_start() {
+    focus = center
+    dist = distance
+    cur_yaw = yaw
+    sys = world.find("System")
+    place()
+}
+
+fn on_update(dt: float) {
+    if input.key_pressed("F") {
+        follow = not follow
+    }
+    let wheel = input.scroll().y
+    if wheel != 0.0 {
+        distance = math.clamp(distance * (1.0 - wheel * 0.08), min_distance, max_distance)
+    }
+    yaw += (input.axis("Q", "E") * 60.0 + auto_rotate) * dt
+
+    var target = center
+    var want = distance
+    if follow and sys.valid() {
+        let pod = sys.get_entity("active_pod")
+        if pod.valid() {
+            target = pod.world_position
+            want = distance * follow_distance
+        }
+    }
+    let k = 1.0 - math.exp(-dt * 3.0)
+    focus = focus.lerp(target, k)
+    dist = math.lerp(dist, want, k)
+    cur_yaw = math.lerp(cur_yaw, yaw, k)
+    place()
+}
+
+fn place() {
+    let pr = math.radians(pitch)
+    let yr = math.radians(cur_yaw)
+    let off = vec3(math.sin(yr) * math.cos(pr), math.sin(pr), math.cos(yr) * math.cos(pr))
+    self.position = focus + off * dist
+    self.look_at(focus)
+}

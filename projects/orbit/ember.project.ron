@@ -1,0 +1,21 @@
+(
+  name: "Seedfall Orbit",
+  version: "0.1.0",
+  startup_scene: "scenes/title.scene.ron",
+  window: (
+    title: "Seedfall Orbit",
+    width: 1280,
+    height: 720,
+    vsync: true,
+    fullscreen: false,
+    resizable: true,
+  ),
+  simulation: (
+    fixed_hz: 60.0,
+    max_steps_per_frame: 4,
+    script_instruction_budget: 10000000,
+    // One solver substep: the physics step is symplectic Euler, so orbits
+    // under the System script's gravity conserve energy (see system.spk).
+    physics_substeps: 1,
+  ),
+)

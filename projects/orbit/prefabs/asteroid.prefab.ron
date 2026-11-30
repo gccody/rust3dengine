@@ -1,0 +1,21 @@
+#![enable(implicit_some)]
+// A drifting rock: a free body that feels the System's gravity, can be
+// knocked around by pods and is destroyed when it falls into a body.
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Asteroid",
+      tags: ["asteroid", "free"],
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.6, 0.6, 0.6)),
+      mesh_renderer: (
+        mesh: Primitive(Sphere),
+        material: (base_color: (0.36, 0.33, 0.3, 1.0), metallic: 0.1, roughness: 0.95),
+      ),
+      rigid_body: (body_type: Dynamic, linear_damping: 0.0, angular_damping: 0.0, gravity_scale: 0.0, can_sleep: false),
+      collider: (shape: Sphere(radius: 0.5), friction: 0.4, restitution: 0.5, density: 2.0),
+    ),
+  ],
+)

@@ -1,0 +1,30 @@
+#![enable(implicit_some)]
+// A seed pod: the root carries physics and the script but no mesh; the
+// glowing seed is its only child, so the root keeps scale 1 and the tree it
+// grows is measured in world units.
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Pod",
+      tags: ["pod", "free"],
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      rigid_body: (body_type: Dynamic, linear_damping: 0.0, angular_damping: 0.0, gravity_scale: 0.0, can_sleep: false),
+      collider: (shape: Sphere(radius: 0.25), friction: 0.2, restitution: 0.4, density: 1.0),
+      script: (path: "scripts/pod.spk"),
+    ),
+    (
+      id: 2,
+      name: "Seed",
+      parent: 1,
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.6, 0.6, 0.6)),
+      mesh_renderer: (
+        mesh: Primitive(Sphere),
+        material: (base_color: (0.1, 0.3, 0.12, 1.0), roughness: 0.4, emissive: (0.9, 2.6, 1.2)),
+        cast_shadows: false,
+      ),
+    ),
+  ],
+)

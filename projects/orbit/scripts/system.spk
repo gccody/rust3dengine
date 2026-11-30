@@ -1,0 +1,754 @@
+// Seedfall Orbit - the star-system director.
+//
+// One System entity per level runs this script. It
+//   * moves every body (tag "body", data in scripts/body.spk) along its
+//     analytic circular rail, so positions at any future time are known;
+//   * applies softened Newtonian gravity from every massive body to every
+//     free body (tag "free": seed pods and asteroids) each fixed step;
+//   * runs the slingshot launcher: hold the left mouse button, pull back,
+//     release. While aiming it forward-integrates the very same gravity
+//     (including where the planets *will* be) to draw the predicted path;
+//   * tracks the pod budget, win/lose state, level transitions and the HUD.
+//
+// Integration must mirror the physics engine exactly for the prediction to
+// match reality: the force set in on_fixed_update acts during the next
+// physics step, and with n solver substeps (`physics.substeps()`) one step
+// of constant acceleration a is  x += v*dt + a*dt*dt*(n+1)/(2n),  v += a*dt.
+// The project runs 1 substep, which makes that plain symplectic Euler: the
+// orbits of pods and asteroids keep their energy instead of spiralling out.
+
+// ------------------------------------------------------------------ config
+export var level_name: str = "Unnamed System"
+export var level_number: int = 1
+export var scene_path: str = ""          // this level (R restarts it)
+export var next_scene: str = ""          // loaded after the level is won
+export var hint: str = ""
+export var playable: bool = true         // false on the title screen (orbits only)
+export var pods: int = 5                 // seed pods left
+export var max_speed: float = 12.0       // launch speed at full power
+export var max_drag: float = 7.0         // pull distance (world units) for full power
+export var launcher: entity              // the greenhouse satellite
+export var lost_radius: float = 75.0     // free bodies beyond this are lost
+export var softening: float = 0.35       // gravity softening length
+export var predict_steps: int = 600      // trajectory preview length (fixed steps)
+export var debris_count: int = 0         // asteroids spawned in a ring at start
+export var debris_inner: float = 0.0
+export var debris_outer: float = 0.0
+export var debris_seed: int = 1
+export var show_orbits: bool = true
+
+// ------------------------------------------------------------ live state
+export var seeded: int = 0
+export var targets: int = 0
+export var won: bool = false
+export var lost: bool = false
+export var launched: int = 0
+export var burned: int = 0
+export var lost_pods: int = 0
+export var step_count: int = 0           // fixed steps since the level started
+export var aiming: bool = false
+export var power: float = 0.0
+export var active_pod: entity
+export var free_bodies: int = 0
+export var pred_hit: entity              // body the predicted path ends on
+export var pred_steps_used: int = 0
+export var pred_sample_step: int = 90    // which predicted step pred_sample records
+export var pred_sample: vec3
+export var last_launch_step: int = 0
+export var last_pred_sample: vec3        // pred_sample frozen at the last launch
+export var last_pred_hit: entity
+export var end_timer: float = 0.0
+
+let POD_R = 0.25
+let POD_PREFAB = "prefabs/pod.prefab.ron"
+
+var dt_fixed = 1.0 / 60.0
+var substep_c = 1.0         // (n+1)/(2n) for n physics substeps
+var eps2 = 0.1225
+var none: entity
+
+// Bodies, ordered so parents come before their satellites.
+var b_ent: [entity] = []
+var b_mu: [float] = []
+var b_rad: [float] = []
+var b_parent: [int] = []
+var b_center: [vec3] = []
+var b_orad: [float] = []
+var b_omega: [float] = []
+var b_phase: [float] = []
+var b_spin: [float] = []
+var b_star: [bool] = []
+var b_target: [bool] = []
+var b_ring: [vec3] = []
+var b_label: [str] = []
+var nb = 0
+var massive: [int] = []
+var cur: [vec3] = []        // body positions at the current fixed time
+var nxt: [vec3] = []        // positions one step ahead (where bodies are placed)
+var scratch: [vec3] = []    // prediction workspace
+
+var launch_origin = vec3(0.0, 0.0, 0.0)
+var launch_dir = vec3(0.0, 0.0, -1.0)
+var recoil = 0.0
+var pred_end = vec3(0.0, 0.0, 0.0)
+var pred_end_kind = 0       // 0 none, 1 target, 2 star, 3 other body, 4 escape
+var message = ""
+var message_t = 0.0
+var ambient = -1
+var finished = false
+var lose_played = false
+var cancelled = false       // Escape cancelled an aim this frame (do not also quit)
+var fast = false            // Space held: fast-forward (time scale 3)
+var seen_burned = 0          // burns already announced
+var linger = 0.0            // seconds the camera keeps showing a just-rooted pod
+
+// Short-lived flashes (asteroid impacts).
+var fx_ent: [entity] = []
+var fx_age: [float] = []
+
+// ------------------------------------------------------------ bodies
+
+fn index_of(e: entity) -> int {
+    for i in 0..nb {
+        if b_ent[i] == e {
+            return i
+        }
+    }
+    return -1
+}
+
+fn add_body(e: entity, parent: int) {
+    b_ent.push(e)
+    b_mu.push(e.get_float("mu"))
+    b_rad.push(e.scale.x * 0.5)
+    b_parent.push(parent)
+    b_center.push(e.get_vec3("orbit_center"))
+    b_orad.push(e.get_float("orbit_radius"))
+    let period = e.get_float("orbit_period")
+    var omega = 0.0
+    if period != 0.0 {
+        omega = math.tau() / period
+    }
+    b_omega.push(omega)
+    b_phase.push(math.radians(e.get_float("orbit_phase")))
+    let spin = e.get_float("spin_period")
+    var sp = 0.0
+    if spin != 0.0 {
+        sp = math.tau() / spin
+    }
+    b_spin.push(sp)
+    b_star.push(e.has_tag("star"))
+    b_target.push(e.has_tag("target"))
+    b_ring.push(e.get_vec3("ring_color"))
+    var label = e.get_str("label")
+    if label == "" {
+        label = e.name
+    }
+    b_label.push(label)
+    cur.push(e.position)
+    nxt.push(e.position)
+    scratch.push(e.position)
+    nb += 1
+}
+
+fn collect_bodies() {
+    let all = world.find_all("body")
+    var placed: [bool] = []
+    for e in all {
+        placed.push(false)
+    }
+    // Parents first: repeatedly add bodies whose parent is already in.
+    var progress = true
+    while progress {
+        progress = false
+        for i in 0..all.len() {
+            if not placed[i] {
+                let e = all[i]
+                let p = e.get_entity("orbit_parent")
+                var pi = -1
+                if p.valid() {
+                    pi = index_of(p)
+                }
+                if not p.valid() or pi >= 0 {
+                    add_body(e, pi)
+                    placed[i] = true
+                    progress = true
+                }
+            }
+        }
+    }
+    for i in 0..all.len() {
+        if not placed[i] {
+            debug.warn("body " + all[i].name + " has an orbit_parent cycle; ignored")
+        }
+    }
+    for i in 0..nb {
+        if b_mu[i] > 0.0 {
+            massive.push(i)
+        }
+        if b_target[i] {
+            targets += 1
+        }
+    }
+}
+
+// Positions of every body at time t (seconds since the level started).
+fn positions(t: float, out: [vec3]) {
+    for i in 0..nb {
+        var c = b_center[i]
+        let p = b_parent[i]
+        if p >= 0 {
+            c = out[p]
+        }
+        let r = b_orad[i]
+        if r > 0.0 {
+            let a = b_phase[i] + b_omega[i] * t
+            c = c + vec3(math.cos(a) * r, 0.0, -math.sin(a) * r)
+        }
+        out[i] = c
+    }
+}
+
+fn place_bodies(pos: [vec3], t: float) {
+    for i in 0..nb {
+        let e = b_ent[i]
+        e.position = pos[i]
+        let s = b_spin[i]
+        if s != 0.0 {
+            e.rotation = quat.from_euler(0.0, s * t, 0.0)
+        }
+    }
+}
+
+// Softened gravitational acceleration at p from every massive body.
+fn accel(p: vec3, pos: [vec3]) -> vec3 {
+    var a = vec3(0.0, 0.0, 0.0)
+    for i in massive {
+        let d = pos[i] - p
+        let r2 = d.length_squared() + eps2
+        a += d * (b_mu[i] / (r2 * math.sqrt(r2)))
+    }
+    return a
+}
+
+// Index of the body whose sphere (grown by pad) contains p, or -1.
+fn inside(p: vec3, pos: [vec3], pad: float) -> int {
+    for i in 0..nb {
+        let r = b_rad[i] + pad
+        if (pos[i] - p).length_squared() < r * r {
+            return i
+        }
+    }
+    return -1
+}
+
+fn time_of(step: int) -> float {
+    return float(step) * dt_fixed
+}
+
+// ------------------------------------------------------------ lifecycle
+
+fn on_start() {
+    dt_fixed = time.fixed_delta()
+    let n = physics.substeps()
+    substep_c = float(n + 1) / float(2 * n)
+    eps2 = softening * softening
+    collect_bodies()
+    positions(time_of(0), cur)
+    positions(time_of(1), nxt)
+    place_bodies(nxt, time_of(1))
+    if launcher.valid() {
+        launch_origin = launcher.position
+        launch_origin.y = 0.0
+        launch_dir = (vec3(0.0, 0.0, 0.0) - launch_origin).normalized()
+    }
+    spawn_debris()
+    time.set_scale(1.0)   // a fast-forward may still be active from the previous level
+    if playable {
+        ambient = audio.play_looped("assets/audio/ambient.wav", 0.35)
+        say(hint, 8.0)
+    }
+}
+
+fn on_fixed_update(dt: float) {
+    step_count += 1
+    let t = time_of(step_count)
+    positions(t, cur)
+    let lost2 = lost_radius * lost_radius
+    let free = world.find_all("free")
+    free_bodies = free.len()
+    for e in free {
+        let p = e.position
+        e.apply_force(accel(p, cur) * e.mass)
+        if p.length_squared() > lost2 {
+            if e.has_tag("pod") {
+                lost_pods += 1
+                say("A seed pod drifted into the void.", 3.0)
+            }
+            world.destroy(e)
+        } else if e.has_tag("asteroid") {
+            let hit = inside(p, cur, 0.1)
+            if hit >= 0 {
+                impact(e, b_star[hit])
+            }
+        }
+    }
+    positions(t + dt_fixed, nxt)
+    place_bodies(nxt, t + dt_fixed)
+}
+
+fn on_update(dt: float) {
+    if show_orbits {
+        draw_orbits()
+    }
+    update_fx(dt)
+    if not playable {
+        return
+    }
+    animate_launcher(dt)
+    if not won and not lost {
+        handle_aim()
+    } else {
+        aiming = false
+    }
+    update_state(dt)
+    draw_hud(dt)
+}
+
+// ------------------------------------------------------------ debris
+
+fn spawn_debris() {
+    if debris_count <= 0 {
+        return
+    }
+    math.seed(debris_seed)
+    var mu_total = 0.0
+    for i in massive {
+        mu_total += b_mu[i]
+    }
+    for k in 0..debris_count {
+        let r = math.random_range(debris_inner, debris_outer + 0.001)
+        let a = math.random() * math.tau()
+        let p = vec3(math.cos(a) * r, 0.0, -math.sin(a) * r)
+        let e = world.instantiate("prefabs/asteroid.prefab.ron", p)
+        let s = math.random_range(0.35, 0.8)
+        e.scale = vec3(s, s * math.random_range(0.7, 1.0), s)
+        e.rotation = quat.from_euler(math.random() * 3.0, math.random() * 3.0, 0.0)
+        let speed = math.sqrt(mu_total / r) * math.random_range(0.97, 1.03)
+        e.velocity = vec3(-math.sin(a), 0.0, -math.cos(a)) * speed
+    }
+}
+
+fn impact(e: entity, star: bool) {
+    let p = e.position
+    world.destroy(e)
+    let f = world.spawn_primitive("sphere", p)
+    f.name = "Flash"
+    f.color = vec3(0.0, 0.0, 0.0)
+    if star {
+        f.emissive = vec3(30.0, 10.0, 2.0)
+    } else {
+        f.emissive = vec3(4.0, 3.0, 2.5)
+    }
+    fx_ent.push(f)
+    fx_age.push(0.0)
+}
+
+fn update_fx(dt: float) {
+    var i = 0
+    while i < fx_ent.len() {
+        fx_age[i] = fx_age[i] + dt
+        let a = fx_age[i] / 0.5
+        let e = fx_ent[i]
+        if a >= 1.0 or not e.valid() {
+            if e.valid() {
+                world.destroy(e)
+            }
+            fx_ent.remove(i)
+            fx_age.remove(i)
+        } else {
+            let s = 0.4 + a * 1.6
+            e.scale = vec3(s, s, s)
+            e.emissive = e.emissive * (1.0 - a * 0.25)
+            i += 1
+        }
+    }
+}
+
+// ------------------------------------------------------------ aiming
+
+// The cursor projected onto the orbital plane (y = 0).
+fn cursor_on_plane() -> vec3 {
+    let o = camera.position()
+    let d = camera.screen_ray(input.mouse_position())
+    if math.abs(d.y) < 0.00001 {
+        return launch_origin
+    }
+    let t = -o.y / d.y
+    if t < 0.0 {
+        return launch_origin
+    }
+    var p = o + d * t
+    p.y = 0.0
+    return p
+}
+
+// Launch velocity for the current cursor (slingshot: pull away from the
+// direction of flight). Also updates `power`.
+fn aim_velocity() -> vec3 {
+    let pull = launch_origin - cursor_on_plane()
+    power = math.clamp(pull.length() / max_drag, 0.0, 1.0)
+    if pull.length() < 0.0001 {
+        return vec3(0.0, 0.0, 0.0)
+    }
+    launch_dir = pull.normalized()
+    return launch_dir * (power * max_speed)
+}
+
+fn handle_aim() {
+    if pods <= 0 {
+        aiming = false
+        return
+    }
+    if input.mouse_pressed(0) {
+        aiming = true
+    }
+    if not aiming {
+        return
+    }
+    if input.mouse_pressed(1) or input.key_pressed("Escape") {
+        aiming = false
+        cancelled = true
+        say("Launch cancelled.", 1.5)
+        return
+    }
+    let v = aim_velocity()
+    predict(launch_origin, v)
+    if input.mouse_released(0) or not input.mouse_down(0) {
+        aiming = false
+        if power >= 0.05 {
+            launch(v)
+        }
+    }
+}
+
+fn launch(v: vec3) {
+    let pod = world.instantiate(POD_PREFAB, launch_origin)
+    pod.velocity = v
+    pod.set_int("state", 0)
+    pods -= 1
+    launched += 1
+    active_pod = pod
+    last_launch_step = step_count
+    last_pred_sample = pred_sample
+    last_pred_hit = pred_hit
+    recoil = 1.0
+    audio.play("assets/audio/launch.wav")
+}
+
+// Forward-integrates a pod launched now from x0 with velocity v0 through
+// the moving gravity field and draws the path. Mirrors the physics step
+// exactly (see the header comment): no force acts during the first step,
+// then each step uses the bodies' positions at that step's start.
+fn predict(x0: vec3, v0: vec3) {
+    var x = x0
+    var v = v0
+    var t = time_of(step_count)
+    let n = predict_steps
+    let c2 = dt_fixed * dt_fixed * substep_c
+    let lost2 = lost_radius * lost_radius
+    let fade = 1.0 / float(math.max(n, 1))
+    var prev = x0
+    var hit = -1
+    var used = n
+    pred_hit = none
+    pred_end_kind = 0
+    pred_sample = x0
+    for k in 0..n {
+        var a = vec3(0.0, 0.0, 0.0)
+        if k > 0 {
+            a = accel(x, scratch)
+        }
+        x = x + v * dt_fixed + a * c2
+        v = v + a * dt_fixed
+        t += dt_fixed
+        positions(t, scratch)
+        if k + 1 == pred_sample_step {
+            pred_sample = x
+        }
+        if k % 3 == 2 {
+            let f = 1.0 - float(k) * fade
+            var col = vec3(0.55, 1.0, 0.8)
+            if k % 6 == 5 {
+                col = vec3(0.25, 0.8, 1.0)
+            }
+            path_segment(prev, x, col * (f * f * 1.2 + 0.08))
+            prev = x
+        }
+        hit = inside(x, scratch, POD_R)
+        if hit >= 0 {
+            used = k + 1
+            break
+        }
+        if x.length_squared() > lost2 {
+            used = k + 1
+            pred_end_kind = 4
+            break
+        }
+    }
+    debug.line(prev, x, vec3(0.5, 0.9, 1.0) * 0.3)
+    pred_steps_used = used
+    pred_end = x
+    if hit >= 0 {
+        pred_hit = b_ent[hit]
+        if b_star[hit] {
+            pred_end_kind = 2
+        } else if b_target[hit] and not b_ent[hit].has_tag("seeded") {
+            pred_end_kind = 1
+        } else {
+            pred_end_kind = 3
+        }
+        var col = vec3(1.0, 0.8, 0.3)
+        if pred_end_kind == 1 {
+            col = vec3(0.4, 2.0, 0.6)
+        } else if pred_end_kind == 2 {
+            col = vec3(2.0, 0.4, 0.2)
+        }
+        draw_circle(x, 0.6, col, 16)
+    }
+}
+
+// Debug lines are one pixel wide, so the predicted path is drawn as three
+// parallel strands to read as a ribbon from the system camera.
+fn path_segment(a: vec3, b: vec3, col: vec3) {
+    let side = (b - a).cross(vec3(0.0, 1.0, 0.0)).normalized() * 0.07
+    debug.line(a, b, col)
+    debug.line(a + side, b + side, col * 0.6)
+    debug.line(a - side, b - side, col * 0.6)
+}
+
+// ------------------------------------------------------------ state
+
+fn say(text: str, seconds: float) {
+    message = text
+    message_t = seconds
+}
+
+fn update_state(dt: float) {
+    message_t -= dt
+    if burned > seen_burned {
+        seen_burned = burned
+        say("The star burned a seed pod to ash.", 3.0)
+    }
+    seeded = 0
+    for i in 0..nb {
+        if b_target[i] and b_ent[i].has_tag("seeded") {
+            seeded += 1
+        }
+    }
+    var flying = 0
+    for p in world.find_all("pod") {
+        if p.has_tag("free") {
+            flying += 1
+        }
+    }
+    // The follow camera keeps watching a pod for a few seconds after it
+    // roots, so the tree can be seen sprouting.
+    if active_pod.valid() {
+        if active_pod.has_tag("free") {
+            linger = 4.0
+        } else {
+            linger -= dt
+            if linger <= 0.0 or active_pod.get_int("state") != 1 {
+                active_pod = none
+            }
+        }
+    } else {
+        active_pod = none
+    }
+    // Hold Space to fast-forward flights (only touched on change, so other
+    // code may set the time scale too).
+    let want_fast = input.key_down("Space") and not aiming and not won
+    if want_fast != fast {
+        fast = want_fast
+        if fast {
+            time.set_scale(3.0)
+        } else {
+            time.set_scale(1.0)
+        }
+    }
+    if not won and targets > 0 and seeded >= targets {
+        won = true
+        end_timer = 0.0
+        audio.play("assets/audio/win.wav")
+    }
+    if not won and not lost and pods <= 0 and flying == 0 {
+        lost = true
+        end_timer = 0.0
+    }
+    if won or lost {
+        end_timer += dt
+    }
+    if lost and not lose_played and end_timer > 0.3 {
+        lose_played = true
+        audio.play("assets/audio/lose.wav")
+    }
+    if won and not finished {
+        let skip = end_timer > 1.0 and (input.mouse_pressed(0) or input.key_pressed("Enter") or input.key_pressed("Space"))
+        if end_timer > 5.0 or skip {
+            finished = true
+            if next_scene != "" {
+                scene.load(next_scene)
+            }
+        }
+    }
+    if input.key_pressed("R") and scene_path != "" {
+        scene.load(scene_path)
+    }
+    if input.key_pressed("Escape") and not cancelled {
+        scene.load("scenes/title.scene.ron")
+    }
+    cancelled = false
+}
+
+// ------------------------------------------------------------ drawing
+
+fn draw_circle(c: vec3, r: float, col: vec3, segs: int) {
+    var prev = c + vec3(r, 0.0, 0.0)
+    let step = math.tau() / float(segs)
+    for k in 1..(segs + 1) {
+        let a = step * float(k)
+        let p = c + vec3(math.cos(a) * r, 0.0, math.sin(a) * r)
+        debug.line(prev, p, col)
+        prev = p
+    }
+}
+
+fn draw_orbits() {
+    for i in 0..nb {
+        let r = b_orad[i]
+        if r > 0.0 {
+            var c = b_center[i]
+            let p = b_parent[i]
+            if p >= 0 {
+                c = cur[p]
+            }
+            var segs = 96
+            if r < 6.0 {
+                segs = 48
+            }
+            var col = b_ring[i]
+            if b_target[i] and b_ent[i].has_tag("seeded") {
+                col = vec3(0.15, 0.6, 0.3)
+            }
+            draw_circle(c, r, col, segs)
+        }
+    }
+}
+
+fn animate_launcher(dt: float) {
+    if not launcher.valid() {
+        return
+    }
+    recoil = math.max(0.0, recoil - dt * 3.0)
+    let up = vec3(0.0, 1.0, 0.0)
+    launcher.rotation = quat.look_rotation(launch_dir, up)
+    launcher.position = launch_origin - launch_dir * (recoil * 0.4)
+}
+
+fn draw_hud(dt: float) {
+    let s = ui.screen_size()
+    let white = vec3(0.92, 0.96, 1.0)
+    let dim = vec3(0.55, 0.62, 0.75)
+    let green = vec3(0.45, 1.0, 0.6)
+
+    // Level panel.
+    ui.rect(vec2(16.0, 14.0), vec2(380.0, 104.0), vec3(0.02, 0.04, 0.08), 0.55)
+    ui.text("SYSTEM " + str(level_number) + "  " + level_name, vec2(28.0, 22.0), 24.0, white)
+    ui.text("SEEDS", vec2(28.0, 56.0), 16.0, dim)
+    let total = pods + launched
+    for k in 0..total {
+        let c = vec2(100.0 + float(k) * 22.0, 65.0)
+        if k < pods {
+            ui.circle(c, 7.0, vec3(0.5, 1.0, 0.55), 1.0)
+        } else {
+            ui.ring(c, 7.0, 1.5, vec3(0.3, 0.4, 0.45))
+        }
+    }
+    ui.text("WORLDS IN BLOOM  " + str(seeded) + " / " + str(targets), vec2(28.0, 84.0), 16.0, green)
+
+    // Target markers.
+    for i in 0..nb {
+        if b_target[i] {
+            let p = cur[i]
+            if camera.is_visible(p) {
+                let c = camera.world_to_screen(p)
+                let edge = camera.world_to_screen(p + vec3(b_rad[i], 0.0, 0.0))
+                let r = math.max(10.0, (edge - c).length() + 8.0)
+                if b_ent[i].has_tag("seeded") {
+                    ui.ring(c, r, 2.0, vec3(0.3, 1.0, 0.5))
+                    ui.text_centered(b_label[i] + "  in bloom", c + vec2(0.0, r + 4.0), 14.0, green)
+                } else {
+                    let pulse = 0.6 + 0.4 * math.sin(time.elapsed() * 4.0)
+                    ui.ring(c, r + pulse * 3.0, 1.5, vec3(1.0, 0.75, 0.3) * pulse)
+                    ui.text_centered(b_label[i], c + vec2(0.0, r + 6.0), 14.0, vec3(1.0, 0.8, 0.45))
+                }
+            }
+        }
+    }
+
+    // Power meter and predicted outcome.
+    if aiming {
+        let w = 260.0
+        let x = s.x - w - 28.0
+        let y = 52.0
+        ui.rect(vec2(x - 12.0, 14.0), vec2(w + 24.0, 70.0), vec3(0.02, 0.04, 0.08), 0.55)
+        ui.rect(vec2(x, y), vec2(w, 16.0), vec3(0.1, 0.12, 0.16), 0.9)
+        let col = vec3(0.3 + power * 0.7, 1.0 - power * 0.6, 0.35)
+        ui.rect(vec2(x, y), vec2(w * power, 16.0), col, 0.95)
+        ui.text("LAUNCH POWER  " + str(int(power * 100.0)) + "%", vec2(x, 22.0), 18.0, white)
+        var outcome = "free orbit"
+        var oc = dim
+        if pred_end_kind == 1 {
+            outcome = "on course for " + pred_hit.get_str("label")
+            oc = green
+        } else if pred_end_kind == 2 {
+            outcome = "into the star - it will burn"
+            oc = vec3(1.0, 0.45, 0.3)
+        } else if pred_end_kind == 3 {
+            outcome = "crash course: " + pred_hit.get_str("label")
+            oc = vec3(1.0, 0.75, 0.35)
+        } else if pred_end_kind == 4 {
+            outcome = "escapes the system"
+            oc = vec3(0.7, 0.6, 1.0)
+        }
+        let m = input.mouse_position()
+        ui.text(outcome, m + vec2(18.0, 10.0), 16.0, oc)
+    }
+
+    // Hints and messages.
+    if message_t > 0.0 and message != "" {
+        ui.text(message, vec2(28.0, 128.0), 16.0, vec3(0.85, 0.9, 1.0))
+    } else {
+        ui.text_centered("hold LMB + pull back to aim  -  release to launch  -  RMB cancel  -  SPACE fast-forward  -  F follow pod  -  R restart  -  ESC menu", vec2(s.x * 0.5, s.y - 24.0), 14.0, dim)
+    }
+
+    // End screens.
+    if won {
+        let a = math.min(1.0, end_timer * 1.5)
+        ui.rect(vec2(0.0, s.y * 0.36), vec2(s.x, 150.0), vec3(0.01, 0.05, 0.03), 0.6 * a)
+        ui.text_centered("SYSTEM IN BLOOM", vec2(s.x * 0.5, s.y * 0.36 + 22.0), 56.0, green * a)
+        var sub = "every world is alive - "
+        if next_scene == "scenes/title.scene.ron" {
+            sub = sub + "the galaxy is green. thank you for playing"
+        } else {
+            sub = sub + "next system in " + str(int(math.max(0.0, 5.0 - end_timer)) + 1)
+        }
+        ui.text_centered(sub, vec2(s.x * 0.5, s.y * 0.36 + 96.0), 20.0, white * a)
+    } else if lost {
+        let a = math.min(1.0, end_timer * 1.5)
+        ui.rect(vec2(0.0, s.y * 0.36), vec2(s.x, 150.0), vec3(0.06, 0.01, 0.01), 0.6 * a)
+        ui.text_centered("OUT OF SEEDS", vec2(s.x * 0.5, s.y * 0.36 + 22.0), 56.0, vec3(1.0, 0.5, 0.4) * a)
+        ui.text_centered("press R to try again  -  ESC for the system map", vec2(s.x * 0.5, s.y * 0.36 + 96.0), 20.0, white * a)
+    }
+}
