@@ -1,5 +1,6 @@
 [package]
 name = "ember-editor"
+default-run = "ember-editor"
 description = "Ember engine editor with egui UI, transform gizmos and an AI-controllable JSON-RPC server"
 version.workspace = true
 edition.workspace = true

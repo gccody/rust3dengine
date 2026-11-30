@@ -22,7 +22,7 @@ use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest};
 use ember_runtime::export::bundle_for_executable;
 use ember_runtime::input_map::{map_key, map_mouse_button};
 use ember_runtime::render::{SceneRenderer, game_camera};
-use ember_runtime::window::create_window_gpu;
+use ember_runtime::window::{create_window_gpu, missing_display_hint};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
@@ -210,6 +210,9 @@ fn main() -> Result<()> {
     )
     .map_err(anyhow::Error::msg)
     .context("loading startup scene")?;
+    if let Some(hint) = missing_display_hint() {
+        bail!("{hint}");
+    }
     let event_loop = EventLoop::new().context("creating event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut player = Player {

@@ -41,6 +41,11 @@ cargo run --release -p ember-editor -- export --project projects/sandbox --out d
 ./dist/sandbox/ember-sandbox
 ```
 
+If a terminal (SSH, IDE or remote shell) does not inherit your desktop
+session, the editor says so and lists the displays it found, e.g.
+`WAYLAND_DISPLAY=wayland-0 cargo run --release -p ember-editor -- --project projects/sandbox`.
+Use `--headless` to run without a window.
+
 Editor controls: right-drag to orbit (hold it and use WASD/QE to fly),
 middle-drag to pan, scroll to zoom, F to frame the selection, W/E/R to switch
 gizmo modes, Ctrl to snap, Ctrl+Z/Y to undo/redo, Ctrl+S to save, Ctrl+D to
