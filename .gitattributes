@@ -1,0 +1,8 @@
+# Keep text files LF on every platform (scripts, scenes and docs are parsed
+# by the engine and tests); binary assets are never modified.
+* text=auto eol=lf
+*.hdr binary
+*.glb binary
+*.wav binary
+*.png binary
+*.jpg binary

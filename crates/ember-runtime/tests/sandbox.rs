@@ -113,7 +113,10 @@ fn documentation_examples_compile() {
         "docs/scripting-api.md",
         ".claude/skills/spark-scripting/SKILL.md",
     ] {
-        let text = std::fs::read_to_string(root.join(doc)).unwrap();
+        // Normalize line endings (Windows checkouts may use CRLF).
+        let text = std::fs::read_to_string(root.join(doc))
+            .unwrap()
+            .replace("\r\n", "\n");
         let mut rest = text.as_str();
         while let Some(start) = rest.find("```spark\n") {
             let body = &rest[start + 9..];
