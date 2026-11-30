@@ -1,0 +1,457 @@
+//! Internal wgpu helpers: shader assembly, layout entry shorthands, pipeline builders and
+//! texture upload with GPU mipmap generation.
+
+use std::collections::HashMap;
+
+use crate::error::RenderError;
+
+pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// Tonemapped, sRGB-encoded intermediate image read by FXAA.
+pub(crate) const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+pub(crate) mod src {
+    pub const FULLSCREEN: &str = include_str!("shaders/fullscreen.wgsl");
+    pub const COMMON: &str = include_str!("shaders/common.wgsl");
+    pub const MESH: &str = include_str!("shaders/mesh.wgsl");
+    pub const SKY: &str = include_str!("shaders/sky.wgsl");
+    pub const LINES: &str = include_str!("shaders/lines.wgsl");
+    pub const SSAO: &str = include_str!("shaders/ssao.wgsl");
+    pub const SSAO_BLUR: &str = include_str!("shaders/ssao_blur.wgsl");
+    pub const BLOOM: &str = include_str!("shaders/bloom.wgsl");
+    pub const TONEMAP: &str = include_str!("shaders/tonemap.wgsl");
+    pub const MIPGEN: &str = include_str!("shaders/mipgen.wgsl");
+    pub const FXAA: &str = include_str!("shaders/fxaa.wgsl");
+    pub const IBL_COMMON: &str = include_str!("shaders/ibl_common.wgsl");
+    pub const IBL_EQUIRECT: &str = include_str!("shaders/ibl_equirect.wgsl");
+    pub const IBL_DOWNSAMPLE: &str = include_str!("shaders/ibl_downsample.wgsl");
+    pub const IBL_IRRADIANCE: &str = include_str!("shaders/ibl_irradiance.wgsl");
+    pub const IBL_PREFILTER: &str = include_str!("shaders/ibl_prefilter.wgsl");
+    pub const IBL_BRDF: &str = include_str!("shaders/ibl_brdf.wgsl");
+}
+
+/// Creates a shader module from concatenated WGSL sources (WGSL has no includes).
+pub(crate) fn shader(device: &wgpu::Device, label: &str, parts: &[&str]) -> wgpu::ShaderModule {
+    let source = parts.join("\n");
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    })
+}
+
+pub(crate) fn uniform_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    dynamic: bool,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+pub(crate) fn storage_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+pub(crate) fn texture_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    sample_type: wgpu::TextureSampleType,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+pub(crate) fn float_texture(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    filterable: bool,
+) -> wgpu::BindGroupLayoutEntry {
+    texture_entry(
+        binding,
+        visibility,
+        wgpu::TextureSampleType::Float { filterable },
+        wgpu::TextureViewDimension::D2,
+    )
+}
+
+pub(crate) fn sampler_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::SamplerBindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Sampler(ty),
+        count: None,
+    }
+}
+
+pub(crate) fn storage_texture_entry(
+    binding: u32,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: HDR_FORMAT,
+            view_dimension,
+        },
+        count: None,
+    }
+}
+
+pub(crate) fn layout(
+    device: &wgpu::Device,
+    label: &str,
+    groups: &[&wgpu::BindGroupLayout],
+) -> wgpu::PipelineLayout {
+    let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(|g| Some(*g)).collect();
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &groups,
+        immediate_size: 0,
+    })
+}
+
+pub(crate) fn linear_sampler(
+    device: &wgpu::Device,
+    label: &str,
+    address: wgpu::AddressMode,
+    mipmaps: bool,
+) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some(label),
+        address_mode_u: address,
+        address_mode_v: address,
+        address_mode_w: address,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: if mipmaps {
+            wgpu::MipmapFilterMode::Linear
+        } else {
+            wgpu::MipmapFilterMode::Nearest
+        },
+        ..Default::default()
+    })
+}
+
+/// Options for [`fullscreen_pipeline`].
+pub(crate) struct FullscreenPipeline<'a> {
+    pub label: &'a str,
+    pub layout: &'a wgpu::PipelineLayout,
+    pub module: &'a wgpu::ShaderModule,
+    pub fragment: &'a str,
+    pub format: wgpu::TextureFormat,
+    pub blend: Option<wgpu::BlendState>,
+    pub depth: Option<wgpu::DepthStencilState>,
+    pub constants: &'a [(&'a str, f64)],
+}
+
+pub(crate) fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    p: &FullscreenPipeline<'_>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(p.label),
+        layout: Some(p.layout),
+        vertex: wgpu::VertexState {
+            module: p.module,
+            entry_point: Some("vs_fullscreen"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: p.depth.clone(),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: p.module,
+            entry_point: Some(p.fragment),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: p.constants,
+                ..Default::default()
+            },
+            targets: &[Some(wgpu::ColorTargetState {
+                format: p.format,
+                blend: p.blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+pub(crate) fn compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        module,
+        entry_point: Some(entry),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    })
+}
+
+/// Number of mip levels of a full chain for the given size.
+#[must_use]
+pub(crate) fn mip_count(width: u32, height: u32) -> u32 {
+    32 - width.max(height).max(1).leading_zeros()
+}
+
+/// A sampled 2D texture owned by the renderer.
+#[derive(Debug)]
+pub(crate) struct GpuTexture {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+}
+
+/// Generates mip chains for RGBA8 textures by repeated bilinear blits.
+#[derive(Debug)]
+pub(crate) struct MipGenerator {
+    layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    module: wgpu::ShaderModule,
+    sampler: wgpu::Sampler,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+}
+
+impl MipGenerator {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mipgen layout"),
+            entries: &[
+                float_texture(0, wgpu::ShaderStages::FRAGMENT, true),
+                sampler_entry(
+                    1,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::SamplerBindingType::Filtering,
+                ),
+            ],
+        });
+        let pipeline_layout = self::layout(device, "mipgen pipeline layout", &[&layout]);
+        let module = shader(device, "mipgen", &[src::FULLSCREEN, src::MIPGEN]);
+        let sampler = linear_sampler(
+            device,
+            "mipgen sampler",
+            wgpu::AddressMode::ClampToEdge,
+            false,
+        );
+        Self {
+            layout,
+            pipeline_layout,
+            module,
+            sampler,
+            pipelines: HashMap::new(),
+        }
+    }
+
+    fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        self.pipelines
+            .entry(format)
+            .or_insert_with(|| {
+                fullscreen_pipeline(
+                    device,
+                    &FullscreenPipeline {
+                        label: "mipgen pipeline",
+                        layout: &self.pipeline_layout,
+                        module: &self.module,
+                        fragment: "fs_blit",
+                        format,
+                        blend: None,
+                        depth: None,
+                        constants: &[],
+                    },
+                )
+            })
+            .clone()
+    }
+
+    /// Records commands filling mips `1..` of `texture` from mip 0.
+    pub(crate) fn generate(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) {
+        let pipeline = self.pipeline(device, texture.format());
+        let views: Vec<wgpu::TextureView> = (0..texture.mip_level_count())
+            .map(|mip| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("mip view"),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        for target in 1..views.len() {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mipgen bind group"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&views[target - 1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mipgen pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &views[target],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+/// Uploads RGBA8 pixels into a new mipmapped texture (mips generated on the GPU).
+pub(crate) fn upload_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mipgen: &mut MipGenerator,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    srgb: bool,
+    label: &str,
+) -> Result<GpuTexture, RenderError> {
+    if width == 0 || height == 0 {
+        return Err(RenderError::InvalidInput(format!(
+            "texture '{label}' has zero size ({width}x{height})"
+        )));
+    }
+    let expected = width as usize * height as usize * 4;
+    if pixels.len() != expected {
+        return Err(RenderError::InvalidInput(format!(
+            "texture '{label}': expected {expected} bytes of RGBA8 data, got {}",
+            pixels.len()
+        )));
+    }
+    let max = device.limits().max_texture_dimension_2d;
+    if width > max || height > max {
+        return Err(RenderError::LimitExceeded(format!(
+            "texture '{label}' is {width}x{height}, device maximum is {max}"
+        )));
+    }
+    let format = if srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let mips = mip_count(width, height);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    if mips > 1 {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mipgen encoder"),
+        });
+        mipgen.generate(device, &mut encoder, &texture);
+        queue.submit([encoder.finish()]);
+    }
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Ok(GpuTexture { texture, view })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mip_counts() {
+        assert_eq!(mip_count(1, 1), 1);
+        assert_eq!(mip_count(2, 1), 2);
+        assert_eq!(mip_count(256, 256), 9);
+        assert_eq!(mip_count(300, 20), 9);
+        assert_eq!(mip_count(0, 0), 1);
+    }
+}

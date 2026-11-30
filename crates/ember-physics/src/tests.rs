@@ -1,0 +1,652 @@
+use super::*;
+use ember_core::glam::Vec3;
+use ember_core::{Name, Parent};
+
+const DT: f32 = 1.0 / 60.0;
+
+fn floor(world: &mut World) -> EntityId {
+    let f = world.spawn_named("Floor");
+    world
+        .insert(f, Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)))
+        .unwrap();
+    world
+        .insert(
+            f,
+            RigidBody {
+                body_type: BodyType::Fixed,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert(
+            f,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extents: Vec3::new(20.0, 0.5, 20.0),
+                },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    f
+}
+
+fn ball(world: &mut World, at: Vec3) -> EntityId {
+    let b = world.spawn_named("Ball");
+    world.insert(b, Transform::from_translation(at)).unwrap();
+    world.insert(b, RigidBody::default()).unwrap();
+    world
+        .insert(
+            b,
+            Collider {
+                shape: ColliderShape::Sphere { radius: 0.5 },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    b
+}
+
+fn step(physics: &mut Physics, world: &mut World, steps: usize) -> Vec<ContactEvent> {
+    let mut events = Vec::new();
+    for _ in 0..steps {
+        world.update_global_transforms();
+        physics.sync_from_world(world);
+        physics.step(DT);
+        physics.write_back(world);
+        events.extend(physics.drain_events());
+    }
+    events
+}
+
+fn y(world: &World, id: EntityId) -> f32 {
+    world.get::<Transform>(id).unwrap().translation.y
+}
+
+#[test]
+fn ball_falls_and_rests_on_floor() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    let b = ball(&mut w, Vec3::new(0.0, 5.0, 0.0));
+    step(&mut p, &mut w, 10);
+    assert!(y(&w, b) < 5.0, "ball should fall");
+    assert!(w.get::<Velocity>(b).unwrap().linear.y < 0.0);
+    step(&mut p, &mut w, 240);
+    let rest = y(&w, b);
+    assert!((rest - 0.5).abs() < 0.05, "ball rests on floor, y = {rest}");
+    assert_eq!(p.body_count(), 2);
+    assert_eq!(p.collider_count(), 2);
+}
+
+#[test]
+fn collision_events_report_entities() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let f = floor(&mut w);
+    let b = ball(&mut w, Vec3::new(0.0, 2.0, 0.0));
+    let events = step(&mut p, &mut w, 120);
+    let started: Vec<_> = events.iter().filter(|e| e.started).collect();
+    assert_eq!(started.len(), 1, "{events:?}");
+    let e = started[0];
+    let pair = [e.collider_a, e.collider_b];
+    assert!(pair.contains(&f) && pair.contains(&b));
+    assert!(!e.sensor);
+
+    // Lift the ball away: a stop event follows.
+    w.insert(b, Transform::from_translation(Vec3::new(0.0, 10.0, 0.0)))
+        .unwrap();
+    let events = step(&mut p, &mut w, 2);
+    assert!(events.iter().any(|e| !e.started), "{events:?}");
+}
+
+#[test]
+fn raycast_hits_floor_before_any_step() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let f = floor(&mut w);
+    w.update_global_transforms();
+    p.sync_from_world(&w);
+    let hit = p
+        .raycast(Vec3::new(1.0, 10.0, 2.0), Vec3::NEG_Y, 100.0, None)
+        .expect("hit");
+    assert_eq!(hit.entity, f);
+    assert_eq!(hit.body, f);
+    assert!((hit.distance - 10.0).abs() < 1e-3);
+    assert!(hit.normal.abs_diff_eq(Vec3::Y, 1e-3));
+    assert!(hit.point.abs_diff_eq(Vec3::new(1.0, 0.0, 2.0), 1e-3));
+    assert!(
+        p.raycast(Vec3::new(1.0, 10.0, 2.0), Vec3::Y, 100.0, None)
+            .is_none()
+    );
+    assert!(
+        p.raycast(Vec3::new(1.0, 10.0, 2.0), Vec3::NEG_Y, 5.0, None)
+            .is_none()
+    );
+}
+
+#[test]
+fn raycast_exclude_and_all() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let f = floor(&mut w);
+    let b = ball(&mut w, Vec3::new(0.0, 3.0, 0.0));
+    w.update_global_transforms();
+    p.sync_from_world(&w);
+    let hit = p
+        .raycast(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, 50.0, Some(b))
+        .unwrap();
+    assert_eq!(hit.entity, f);
+    let hit = p
+        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 50.0, None)
+        .unwrap();
+    assert_eq!(hit.entity, b);
+    let all = p.raycast_all(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 50.0);
+    assert_eq!(all.iter().map(|h| h.entity).collect::<Vec<_>>(), vec![b, f]);
+}
+
+#[test]
+fn raycast_rejects_degenerate_input() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    w.update_global_transforms();
+    p.sync_from_world(&w);
+    assert!(p.raycast(Vec3::ZERO, Vec3::ZERO, 10.0, None).is_none());
+    assert!(p.raycast(Vec3::Y, Vec3::NEG_Y, f32::NAN, None).is_none());
+    assert!(p.raycast(Vec3::Y, Vec3::NEG_Y, -1.0, None).is_none());
+    assert!(
+        p.raycast(Vec3::splat(f32::NAN), Vec3::NEG_Y, 1.0, None)
+            .is_none()
+    );
+    assert!(p.raycast_all(Vec3::Y, Vec3::ZERO, 1.0).is_empty());
+}
+
+#[test]
+fn impulses_and_forces() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    // Queued before the body exists.
+    p.apply_impulse(b, Vec3::new(5.0, 0.0, 0.0));
+    step(&mut p, &mut w, 1);
+    let v = p.linear_velocity(b).unwrap();
+    assert!(v.x > 0.1, "impulse applied: {v}");
+    let x0 = w.get::<Transform>(b).unwrap().translation.x;
+    step(&mut p, &mut w, 10);
+    assert!(w.get::<Transform>(b).unwrap().translation.x > x0);
+
+    let before = p.linear_velocity(b).unwrap().z;
+    p.add_force(b, Vec3::new(0.0, 0.0, 100.0));
+    step(&mut p, &mut w, 1);
+    let after = p.linear_velocity(b).unwrap().z;
+    assert!(after > before);
+    // Forces are cleared after the step.
+    step(&mut p, &mut w, 5);
+    assert!((p.linear_velocity(b).unwrap().z - after).abs() < 1e-3);
+
+    p.apply_torque_impulse(b, Vec3::new(0.0, 1.0, 0.0));
+    step(&mut p, &mut w, 1);
+    assert!(p.angular_velocity(b).unwrap().y > 0.0);
+    p.add_torque(b, Vec3::new(0.0, 0.0, 10.0));
+    step(&mut p, &mut w, 1);
+    assert!(p.angular_velocity(b).unwrap().z > 0.0);
+    assert!(p.mass(b).unwrap() > 0.0);
+}
+
+#[test]
+fn transform_edits_teleport_bodies() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    step(&mut p, &mut w, 1);
+    w.get_mut::<Transform>(b).unwrap().translation = Vec3::new(3.0, 4.0, 5.0);
+    step(&mut p, &mut w, 1);
+    let t = w.get::<Transform>(b).unwrap().translation;
+    assert!(t.abs_diff_eq(Vec3::new(3.0, 4.0, 5.0), 1e-3), "{t}");
+}
+
+#[test]
+fn velocity_edits_apply() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    step(&mut p, &mut w, 1);
+    w.insert(
+        b,
+        Velocity {
+            linear: Vec3::new(0.0, 0.0, -2.0),
+            angular: Vec3::ZERO,
+        },
+    )
+    .unwrap();
+    step(&mut p, &mut w, 30);
+    let z = w.get::<Transform>(b).unwrap().translation.z;
+    assert!((z + 1.0).abs() < 0.05, "moved ~1m in 0.5s, z = {z}");
+}
+
+#[test]
+fn set_velocity_applies_immediately() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    // Before the body exists only the component changes.
+    p.set_velocity(&mut w, b, Some(Vec3::X), None);
+    assert_eq!(w.get::<Velocity>(b).unwrap().linear, Vec3::X);
+    step(&mut p, &mut w, 1);
+    assert!((p.linear_velocity(b).unwrap().x - 1.0).abs() < 1e-3);
+    p.set_velocity(&mut w, b, Some(Vec3::new(0.0, 0.0, 3.0)), Some(Vec3::Y));
+    assert_eq!(p.linear_velocity(b), Some(Vec3::new(0.0, 0.0, 3.0)));
+    assert_eq!(p.angular_velocity(b), Some(Vec3::Y));
+    assert_eq!(
+        w.get::<Velocity>(b).unwrap().linear,
+        Vec3::new(0.0, 0.0, 3.0)
+    );
+    step(&mut p, &mut w, 1);
+    assert!((p.linear_velocity(b).unwrap().z - 3.0).abs() < 1e-3);
+    // Angular-only update keeps the linear velocity.
+    p.set_velocity(&mut w, b, None, Some(Vec3::ZERO));
+    assert!((p.linear_velocity(b).unwrap().z - 3.0).abs() < 1e-3);
+}
+
+#[test]
+fn authored_initial_velocity_is_used() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    w.insert(
+        b,
+        Velocity {
+            linear: Vec3::X,
+            angular: Vec3::ZERO,
+        },
+    )
+    .unwrap();
+    step(&mut p, &mut w, 60);
+    assert!((w.get::<Transform>(b).unwrap().translation.x - 1.0).abs() < 0.05);
+}
+
+#[test]
+fn fixed_and_kinematic_bodies() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let f = floor(&mut w);
+    let k = w.spawn();
+    w.insert(
+        k,
+        RigidBody {
+            body_type: BodyType::KinematicPosition,
+            ..RigidBody::default()
+        },
+    )
+    .unwrap();
+    w.insert(k, Collider::default()).unwrap();
+    step(&mut p, &mut w, 30);
+    assert_eq!(y(&w, f), -0.5, "fixed body never moves");
+    assert_eq!(y(&w, k), 0.0, "kinematic body ignores gravity");
+    w.get_mut::<Transform>(k).unwrap().translation = Vec3::new(2.0, 1.0, 0.0);
+    step(&mut p, &mut w, 2);
+    assert!(
+        w.get::<Transform>(k)
+            .unwrap()
+            .translation
+            .abs_diff_eq(Vec3::new(2.0, 1.0, 0.0), 1e-3)
+    );
+
+    let kv = w.spawn();
+    w.insert(
+        kv,
+        RigidBody {
+            body_type: BodyType::KinematicVelocity,
+            ..RigidBody::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        kv,
+        Velocity {
+            linear: Vec3::new(0.0, 1.0, 0.0),
+            angular: Vec3::ZERO,
+        },
+    )
+    .unwrap();
+    step(&mut p, &mut w, 60);
+    assert!((y(&w, kv) - 1.0).abs() < 0.05);
+}
+
+#[test]
+fn removing_components_and_entities_cleans_up() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    let b = ball(&mut w, Vec3::new(0.0, 3.0, 0.0));
+    step(&mut p, &mut w, 1);
+    assert_eq!(p.body_count(), 2);
+    w.remove::<RigidBody>(b);
+    step(&mut p, &mut w, 1);
+    assert_eq!(p.body_count(), 1);
+    assert_eq!(p.collider_count(), 2, "collider becomes static geometry");
+    assert!(!p.has_body(b));
+    w.despawn(b).unwrap();
+    step(&mut p, &mut w, 1);
+    assert_eq!(p.collider_count(), 1);
+    p.clear();
+    assert_eq!(p.body_count(), 0);
+}
+
+#[test]
+fn authored_changes_rebuild_body() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let b = ball(&mut w, Vec3::new(0.0, 3.0, 0.0));
+    step(&mut p, &mut w, 5);
+    w.get_mut::<RigidBody>(b).unwrap().gravity_scale = 0.0;
+    step(&mut p, &mut w, 1);
+    let v = p.linear_velocity(b).unwrap();
+    assert!(v.y < 0.0, "velocity preserved across rebuild");
+    let y0 = y(&w, b);
+    w.insert(b, Velocity::default()).unwrap();
+    step(&mut p, &mut w, 30);
+    assert!((y(&w, b) - y0).abs() < 0.05, "no gravity after edit");
+}
+
+#[test]
+fn child_collider_attaches_to_ancestor_body() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    let body = w.spawn_named("Body");
+    w.insert(body, Transform::from_translation(Vec3::new(0.0, 3.0, 0.0)))
+        .unwrap();
+    w.insert(body, RigidBody::default()).unwrap();
+    let part = w.spawn_named("Part");
+    w.insert(part, Parent(body)).unwrap();
+    w.insert(part, Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)))
+        .unwrap();
+    w.insert(
+        part,
+        Collider {
+            shape: ColliderShape::Sphere { radius: 0.5 },
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    let events = step(&mut p, &mut w, 240);
+    // The body comes to rest with its child sphere touching the floor.
+    let by = y(&w, body);
+    assert!((by - 1.0).abs() < 0.06, "body y = {by}");
+    let ev = events.iter().find(|e| e.started).expect("contact");
+    assert!(ev.body_a == body || ev.body_b == body);
+    assert!(ev.collider_a == part || ev.collider_b == part);
+    assert_eq!(w.get::<Name>(part).unwrap().0, "Part");
+}
+
+#[test]
+fn scale_affects_collider_size() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let b = w.spawn();
+    w.insert(b, Transform::IDENTITY.with_scale(Vec3::splat(4.0)))
+        .unwrap();
+    w.insert(b, Collider::default()).unwrap();
+    w.update_global_transforms();
+    p.sync_from_world(&w);
+    let hit = p
+        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 20.0, None)
+        .unwrap();
+    assert!(
+        (hit.point.y - 2.0).abs() < 1e-3,
+        "scaled box top at y=2, got {}",
+        hit.point.y
+    );
+    // Changing scale rebuilds the collider.
+    w.get_mut::<Transform>(b).unwrap().scale = Vec3::ONE;
+    w.update_global_transforms();
+    p.sync_from_world(&w);
+    let hit = p
+        .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 20.0, None)
+        .unwrap();
+    assert!((hit.point.y - 0.5).abs() < 1e-3);
+}
+
+#[test]
+fn collider_offset_and_shapes() {
+    for (shape, top) in [
+        (ColliderShape::Sphere { radius: 1.0 }, 3.0),
+        (
+            ColliderShape::Capsule {
+                half_height: 1.0,
+                radius: 0.5,
+            },
+            3.5,
+        ),
+        (
+            ColliderShape::Cylinder {
+                half_height: 1.0,
+                radius: 0.5,
+            },
+            3.0,
+        ),
+    ] {
+        let mut w = World::new();
+        let mut p = Physics::default();
+        let e = w.spawn();
+        w.insert(
+            e,
+            Collider {
+                shape,
+                offset: Vec3::new(0.0, 2.0, 0.0),
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        w.update_global_transforms();
+        p.sync_from_world(&w);
+        let hit = p
+            .raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 20.0, None)
+            .unwrap();
+        assert!(
+            (hit.point.y - top).abs() < 1e-3,
+            "{shape:?}: {}",
+            hit.point.y
+        );
+    }
+}
+
+#[test]
+fn sensors_detect_without_blocking() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let s = w.spawn_named("Trigger");
+    w.insert(
+        s,
+        Collider {
+            shape: ColliderShape::Box {
+                half_extents: Vec3::new(5.0, 0.5, 5.0),
+            },
+            is_sensor: true,
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    let b = ball(&mut w, Vec3::new(0.0, 3.0, 0.0));
+    let events = step(&mut p, &mut w, 120);
+    assert!(y(&w, b) < -2.0, "ball falls through sensor");
+    let started: Vec<_> = events.iter().filter(|e| e.started).collect();
+    assert_eq!(started.len(), 1);
+    assert!(started[0].sensor);
+    assert!(events.iter().any(|e| !e.started && e.sensor), "exit event");
+    // Raycasts ignore sensors.
+    assert!(
+        p.raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 9.0, None)
+            .is_none()
+    );
+}
+
+#[test]
+fn overlap_sphere_finds_colliders() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let f = floor(&mut w);
+    let b = ball(&mut w, Vec3::new(10.0, 3.0, 0.0));
+    w.update_global_transforms();
+    p.sync_from_world(&w);
+    assert_eq!(p.overlap_sphere(Vec3::ZERO, 0.5), vec![f]);
+    assert_eq!(p.overlap_sphere(Vec3::new(10.0, 3.0, 0.0), 0.1), vec![b]);
+    assert!(p.overlap_sphere(Vec3::new(0.0, 50.0, 0.0), 1.0).is_empty());
+    assert!(p.overlap_sphere(Vec3::ZERO, -1.0).is_empty());
+}
+
+#[test]
+fn locked_rotations_stay_upright() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    w.get_mut::<RigidBody>(b).unwrap().lock_rotations = true;
+    step(&mut p, &mut w, 1);
+    p.apply_torque_impulse(b, Vec3::new(1.0, 1.0, 1.0));
+    step(&mut p, &mut w, 10);
+    let r = w.get::<Transform>(b).unwrap().rotation;
+    assert!(r.abs_diff_eq(Quat::IDENTITY, 1e-4), "{r:?}");
+}
+
+#[test]
+fn gravity_and_invalid_dt() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    step(&mut p, &mut w, 10);
+    assert_eq!(y(&w, b), 0.0);
+    p.set_gravity(Vec3::new(0.0, 9.81, 0.0));
+    assert_eq!(p.gravity(), Vec3::new(0.0, 9.81, 0.0));
+    step(&mut p, &mut w, 10);
+    assert!(y(&w, b) > 0.0);
+    let before = y(&w, b);
+    p.step(f32::NAN);
+    p.step(-1.0);
+    p.step(0.0);
+    p.write_back(&mut w);
+    assert_eq!(y(&w, b), before);
+}
+
+#[test]
+fn parented_dynamic_body_writes_local_transform() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let holder = w.spawn();
+    w.insert(
+        holder,
+        Transform::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+    )
+    .unwrap();
+    let b = ball(&mut w, Vec3::new(1.0, 0.0, 0.0));
+    w.set_parent(b, Some(holder)).unwrap();
+    step(&mut p, &mut w, 3);
+    let local = w.get::<Transform>(b).unwrap().translation;
+    assert!(local.abs_diff_eq(Vec3::new(1.0, 0.0, 0.0), 1e-3), "{local}");
+    assert!(
+        w.global_transform(b)
+            .translation()
+            .abs_diff_eq(Vec3::new(11.0, 0.0, 0.0), 1e-3)
+    );
+}
+
+#[test]
+fn simulation_is_deterministic() {
+    let run = || {
+        let mut w = World::new();
+        let mut p = Physics::default();
+        floor(&mut w);
+        let mut balls = Vec::new();
+        for i in 0..10 {
+            balls.push(ball(
+                &mut w,
+                Vec3::new(i as f32 * 0.3, 2.0 + i as f32, 0.1 * i as f32),
+            ));
+        }
+        step(&mut p, &mut w, 120);
+        balls
+            .iter()
+            .map(|b| w.get::<Transform>(*b).unwrap().translation)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(), run());
+}
+
+#[test]
+fn body_under_scaled_parent_keeps_its_scale() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let parent = w.spawn();
+    w.insert(
+        parent,
+        Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)).with_scale(Vec3::splat(2.0)),
+    )
+    .unwrap();
+    let b = ball(&mut w, Vec3::new(1.0, 0.0, 0.0));
+    w.set_parent(b, Some(parent)).unwrap();
+    let mut started = 0;
+    for _ in 0..30 {
+        started += step(&mut p, &mut w, 1).iter().filter(|e| e.started).count();
+    }
+    let t = *w.get::<Transform>(b).unwrap();
+    assert!(
+        t.scale.abs_diff_eq(Vec3::ONE, 1e-5),
+        "local scale unchanged: {}",
+        t.scale
+    );
+    assert!(
+        t.translation.abs_diff_eq(Vec3::new(1.0, 0.0, 0.0), 1e-3),
+        "{}",
+        t.translation
+    );
+    let g = w.global_transform(b).to_transform();
+    assert!(g.scale.abs_diff_eq(Vec3::splat(2.0), 1e-4));
+    assert!(g.translation.abs_diff_eq(Vec3::new(3.0, 0.0, 0.0), 1e-3));
+    assert_eq!(started, 0, "no collider churn");
+}
+
+#[test]
+fn velocity_edit_survives_body_rebuild_in_same_frame() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    step(&mut p, &mut w, 1);
+    w.get_mut::<RigidBody>(b).unwrap().linear_damping = 0.0;
+    w.insert(
+        b,
+        Velocity {
+            linear: Vec3::new(2.0, 0.0, 0.0),
+            angular: Vec3::ZERO,
+        },
+    )
+    .unwrap();
+    step(&mut p, &mut w, 1);
+    assert!((p.linear_velocity(b).unwrap().x - 2.0).abs() < 1e-3);
+}
+
+#[test]
+fn child_body_with_lower_id_than_parent_body() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::new(0.0, -9.81, 0.0));
+    let child = ball(&mut w, Vec3::new(0.0, 1.0, 0.0));
+    let parent = w.spawn();
+    w.insert(
+        parent,
+        Transform::from_translation(Vec3::new(5.0, 10.0, 0.0)),
+    )
+    .unwrap();
+    w.insert(
+        parent,
+        RigidBody {
+            body_type: BodyType::KinematicPosition,
+            ..RigidBody::default()
+        },
+    )
+    .unwrap();
+    w.set_parent(child, Some(parent)).unwrap();
+    step(&mut p, &mut w, 10);
+    let g = w.global_transform(child).translation();
+    assert!((g.x - 5.0).abs() < 1e-3 && g.y < 11.0 && g.y > 10.0, "{g}");
+}

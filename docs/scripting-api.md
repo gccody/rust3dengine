@@ -1,0 +1,159 @@
+# Spark engine API reference
+
+This is the API Ember exposes to Spark scripts (`.spk`). The language itself
+(syntax, types, builtins such as `math`, `vec3`, `quat`, arrays and strings)
+is specified in [spark/spec.md](spark/spec.md).
+
+All calls are statically type-checked at compile time. Runtime failures
+(for example using a destroyed entity or an unknown key name) stop the
+current hook with an error in the log that names the script, line and
+column; the game keeps running.
+
+## Lifecycle hooks
+
+Define any of these functions in a script; the engine calls them for each
+entity the script is attached to (in ascending entity-id order).
+
+| Hook | When |
+|------|------|
+| `fn on_start()` | Once, before the entity's first update (also for entities spawned at runtime). |
+| `fn on_update(dt: float)` | Every rendered frame. `dt` is the scaled frame time in seconds. |
+| `fn on_fixed_update(dt: float)` | Every fixed physics step (default 60 Hz). Apply forces here. |
+| `fn on_collision(other: entity)` | A collider of this entity started touching `other` (also sensors). |
+| `fn on_collision_end(other: entity)` | Contact with `other` ended. |
+| `fn on_destroy()` | Before the entity is destroyed (or the script is removed). |
+
+Script globals are per entity: each entity running the script has its own
+copy. `export var` globals appear in the editor inspector and can be
+overridden per entity in the scene file.
+
+```spark
+export var speed: float = 5.0   // editable per entity
+var timer = 0.0                 // private per-entity state
+
+fn on_update(dt: float) {
+    timer += dt
+    self.position += self.forward * speed * dt
+}
+```
+
+`self` is the entity the script runs on.
+
+## Entities
+
+`entity` values are handles. `world.find` returns an invalid entity when
+nothing matches; check with `e.valid()`.
+
+### Properties (read/write unless noted)
+
+| Property | Type | Notes |
+|----------|------|-------|
+| `name` | `str` | |
+| `position` | `vec3` | Local position (world position for root entities). `self.position.y += 1.0` works. |
+| `rotation` | `quat` | Local rotation. |
+| `scale` | `vec3` | Local scale. |
+| `world_position` | `vec3` | Read-only. |
+| `forward`, `right`, `up` | `vec3` | Read-only world-space axes (-Z, +X, +Y). |
+| `parent` | `entity` | Assigning keeps the world transform; assign an invalid entity to unparent. |
+| `velocity` | `vec3` | Linear velocity of the rigid body (m/s). |
+| `angular_velocity` | `vec3` | Angular velocity (rad/s). |
+| `mass` | `float` | Read-only body mass (0 without a body). |
+| `color` | `vec3` | Base color of the mesh material (linear RGB). |
+| `alpha` | `float` | Base color alpha. |
+| `metallic`, `roughness` | `float` | PBR parameters in [0, 1]. |
+| `emissive` | `vec3` | Emissive color (HDR, values > 1 bloom). |
+| `visible` | `bool` | Mesh visibility. |
+| `light_color` | `vec3` | Point or directional light color. |
+| `light_intensity` | `float` | Point or directional light intensity. |
+
+### Methods
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `valid()` | `bool` | Exists and is not scheduled for destruction. |
+| `id()` | `int` | Numeric id. |
+| `look_at(target: vec3)` | | Rotate so `forward` points at `target`. |
+| `translate(offset: vec3)` | | Move by an offset. |
+| `rotate(q: quat)` | | Apply a rotation. |
+| `children()` | `[entity]` | Direct children. |
+| `has_tag(tag: str)` / `add_tag(tag)` / `remove_tag(tag)` | | Tags. |
+| `apply_force(f: vec3)` | | Continuous force for the next physics step. |
+| `apply_impulse(i: vec3)` | | Instant velocity change × mass. |
+| `apply_torque(t: vec3)` / `apply_torque_impulse(t: vec3)` | | Rotational equivalents. |
+| `set_mesh(shape: str)` | | Primitive mesh: `cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`. |
+| `add_rigid_body(kind: str)` | | `dynamic`, `fixed`, `kinematic`, `kinematic_velocity`. |
+| `add_box_collider(half_extents: vec3)` | | |
+| `add_sphere_collider(radius: float)` | | |
+| `add_capsule_collider(half_height: float, radius: float)` | | |
+| `set_sensor(sensor: bool)` | | Sensors report collisions without blocking. |
+| `add_script(path: str)` | | Attach another script (starts at the end of the frame). |
+| `has_component(name: str)` | `bool` | Component names as in scene files (`rigid_body`, `mesh_renderer`, ...). |
+| `remove_component(name: str)` | | |
+| `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field. Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. |
+| `play_sound()` / `stop_sound()` / `is_playing_sound()` | | Play the entity's `audio_source`. |
+
+## `world`
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `world.spawn(name: str)` | `entity` | Empty entity with a transform. |
+| `world.spawn_primitive(shape: str, position: vec3)` | `entity` | Entity with a primitive mesh. |
+| `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`). |
+| `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). |
+| `world.destroy(e: entity)` | | Destroy at the end of the frame (`on_destroy` runs; children too). `e.valid()` is false immediately. |
+| `world.find(name: str)` | `entity` | First entity with that name (invalid if none). |
+| `world.find_all(tag: str)` | `[entity]` | All entities with a tag. |
+| `world.count()` | `int` | Number of live entities. |
+
+## `input`
+
+Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`,
+`Backspace`, `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`, `Up`,
+`Down`, `Left`, `Right`, `Shift`, `Control`, `Alt`, `Super`, `Minus`,
+`Equals`, `Comma`, `Period`, `Slash`, `Backslash`, `Semicolon`, `Quote`,
+`LeftBracket`, `RightBracket`, `Grave` (case-insensitive).
+
+| Function | Returns |
+|----------|---------|
+| `input.key_down(key: str)` | `bool` — held |
+| `input.key_pressed(key: str)` | `bool` — went down this frame |
+| `input.key_released(key: str)` | `bool` — went up this frame |
+| `input.axis(negative: str, positive: str)` | `float` — -1, 0 or 1 |
+| `input.mouse_down(button: int)` / `mouse_pressed` / `mouse_released` | `bool` — 0 left, 1 right, 2 middle, 3 back, 4 forward |
+| `input.mouse_position()` | `vec2` — pixels from the top-left |
+| `input.mouse_delta()` | `vec2` — movement this frame |
+| `input.scroll()` | `vec2` — wheel movement this frame |
+
+## `time`
+
+`time.delta()`, `time.elapsed()`, `time.frame() -> int`,
+`time.fixed_delta()`, `time.scale()`, `time.set_scale(s: float)` (0 pauses
+gameplay time).
+
+## `physics`
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `physics.raycast(origin: vec3, dir: vec3, max_dist: float)` | `bool` | Closest hit (sensors ignored). Details via `hit_*`. |
+| `physics.raycast_from(ignore: entity, origin, dir, max_dist)` | `bool` | Same, ignoring one entity's body/collider. |
+| `physics.hit_entity()` | `entity` | Body entity of the last hit. |
+| `physics.hit_point()` / `hit_normal()` | `vec3` | |
+| `physics.hit_distance()` | `float` | -1 when the last ray missed. |
+| `physics.overlap_sphere(center: vec3, radius: float)` | `[entity]` | Colliders overlapping a sphere. |
+| `physics.gravity()` / `physics.set_gravity(g: vec3)` | | |
+
+## `audio`
+
+Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids.
+
+`audio.play(path) -> int`, `audio.play_at(path, position: vec3) -> int`
+(spatial), `audio.play_looped(path, volume: float) -> int`,
+`audio.stop(voice)`, `audio.is_playing(voice) -> bool`,
+`audio.set_volume(voice, volume)`, `audio.set_master_volume(volume)`.
+
+## `scene`, `game`, `debug`
+
+* `scene.load(path: str)` — switch scenes at the end of the frame.
+* `game.quit()` — request exit (the player closes; the editor stops play).
+* `debug.line(a: vec3, b: vec3, color: vec3)` — draw a line this frame.
+* `debug.warn(message: str)` — log a warning. (`print(...)` logs info.)

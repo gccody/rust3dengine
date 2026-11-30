@@ -1,0 +1,459 @@
+//! Behavioural tests of the game loop with small in-memory projects.
+
+use std::sync::Arc;
+
+use ember_runtime::audio::Audio;
+use ember_runtime::core::assets::AssetSource;
+use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::pak::{PakAssetSource, PakWriter};
+use ember_runtime::core::project::SimulationSettings;
+use ember_runtime::core::scene::{SceneFile, SceneSettings};
+use ember_runtime::core::{
+    BodyType, Collider, ColliderShape, EntityId, FieldValue, RigidBody, Script, Transform, World,
+};
+use ember_runtime::spark::Value;
+use ember_runtime::{LogLevel, Simulation};
+
+const DT: f64 = 1.0 / 60.0;
+
+/// An in-memory asset source with the given files.
+fn assets(files: &[(&str, &str)]) -> Arc<dyn AssetSource> {
+    let mut w = PakWriter::new();
+    for (p, text) in files {
+        w.add(p, text.as_bytes().to_vec()).unwrap();
+    }
+    Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap())
+}
+
+fn scene_with(build: impl FnOnce(&mut World)) -> SceneFile {
+    let mut w = World::new();
+    build(&mut w);
+    SceneFile::from_world(&w, "Test", SceneSettings::default())
+}
+
+fn scripted(w: &mut World, name: &str, path: &str) -> EntityId {
+    let id = w.spawn_named(name);
+    w.insert(id, Script::new(path)).unwrap();
+    id
+}
+
+fn sim(scene: &SceneFile, files: &[(&str, &str)]) -> Simulation {
+    Simulation::new(
+        scene,
+        assets(files),
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap()
+}
+
+fn messages(sim: &Simulation) -> Vec<String> {
+    sim.state.log.entries().map(|e| e.message.clone()).collect()
+}
+
+fn errors(sim: &Simulation) -> Vec<String> {
+    sim.state
+        .log
+        .entries()
+        .filter(|e| e.level == LogLevel::Error)
+        .map(|e| e.message.clone())
+        .collect()
+}
+
+fn export(sim: &Simulation, id: EntityId, name: &str) -> Value {
+    sim.state
+        .script_export(id, name)
+        .unwrap_or_else(|| panic!("no export {name}"))
+}
+
+#[test]
+fn lifecycle_order_and_counts() {
+    let src = r#"
+        export var updates: int = 0
+        export var fixed: int = 0
+        fn on_start() { print("start") }
+        fn on_update(dt: float) {
+            if updates == 0 { print("first update") }
+            updates += 1
+        }
+        fn on_fixed_update(dt: float) { fixed += 1 }
+    "#;
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| id = scripted(w, "A", "a.spk"));
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.start();
+    assert_eq!(messages(&s), vec!["start"]);
+    s.step_frames(30, DT);
+    assert_eq!(export(&s, id, "updates"), Value::Int(30));
+    assert_eq!(export(&s, id, "fixed"), Value::Int(30));
+    assert_eq!(messages(&s), vec!["start", "first update"]);
+    assert_eq!(s.state.time.frame, 30);
+}
+
+#[test]
+fn field_overrides_apply_before_start() {
+    let src = "export var speed: float = 1.0\nexport var seen: float = 0.0\nfn on_start() { seen = speed }";
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        id = w.spawn();
+        let mut s = Script::new("a.spk");
+        s.fields.insert("speed".into(), FieldValue::Float(7.5));
+        s.fields.insert("missing".into(), FieldValue::Int(1));
+        w.insert(id, s).unwrap();
+    });
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.start();
+    assert_eq!(export(&s, id, "seen"), Value::Float(7.5));
+    // Unknown overrides only warn.
+    assert!(errors(&s).is_empty());
+    assert!(
+        s.state
+            .log
+            .entries()
+            .any(|e| e.level == LogLevel::Warn && e.message.contains("missing"))
+    );
+}
+
+#[test]
+fn destroy_runs_on_destroy_and_removes_children() {
+    let src = r#"
+        var t = 0
+        fn on_update(dt: float) {
+            t += 1
+            if t == 3 { world.destroy(self) }
+        }
+        fn on_destroy() { print("bye " + self.name) }
+    "#;
+    let (mut parent, mut child) = (EntityId::INVALID, EntityId::INVALID);
+    let scene = scene_with(|w| {
+        parent = scripted(w, "P", "a.spk");
+        child = w.spawn_named("C");
+        w.set_parent(child, Some(parent)).unwrap();
+    });
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.step_frames(2, DT);
+    assert!(s.state.world.contains(parent));
+    s.step_frames(1, DT);
+    assert!(!s.state.world.contains(parent));
+    assert!(!s.state.world.contains(child));
+    assert_eq!(messages(&s), vec!["bye P"]);
+}
+
+#[test]
+fn spawned_scripts_start_in_the_same_frame() {
+    let spawner = r#"
+        fn on_start() {
+            let e = world.spawn("Child")
+            e.add_script("child.spk")
+        }
+    "#;
+    let child = r#"fn on_start() { print("child started") }"#;
+    let scene = scene_with(|w| {
+        scripted(w, "Spawner", "spawner.spk");
+    });
+    let mut s = sim(&scene, &[("spawner.spk", spawner), ("child.spk", child)]);
+    s.start();
+    assert_eq!(messages(&s), vec!["child started"]);
+    assert!(s.state.world.find_by_name("Child").is_some());
+}
+
+#[test]
+fn collision_hooks_fire() {
+    let src = r#"
+        export var hits: int = 0
+        export var other_name: str = ""
+        fn on_collision(other: entity) {
+            hits += 1
+            other_name = other.name
+        }
+    "#;
+    let mut ball = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        let floor = w.spawn_named("Floor");
+        w.insert(
+            floor,
+            RigidBody {
+                body_type: BodyType::Fixed,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+        w.insert(
+            floor,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extents: Vec3::new(10.0, 0.5, 10.0),
+                },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        ball = scripted(w, "Ball", "ball.spk");
+        w.insert(ball, Transform::from_translation(Vec3::new(0.0, 3.0, 0.0)))
+            .unwrap();
+        w.insert(ball, RigidBody::default()).unwrap();
+        w.insert(
+            ball,
+            Collider {
+                shape: ColliderShape::Sphere { radius: 0.5 },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+    });
+    let mut s = sim(&scene, &[("ball.spk", src)]);
+    s.step_frames(120, DT);
+    assert_eq!(export(&s, ball, "hits"), Value::Int(1));
+    assert_eq!(export(&s, ball, "other_name"), Value::str("Floor"));
+}
+
+#[test]
+fn runtime_errors_are_logged_once_and_game_continues() {
+    let bad = r#"
+        fn on_update(dt: float) {
+            let e = world.find("nobody")
+            e.position = vec3(1, 2, 3)
+        }
+    "#;
+    let good = "export var n: int = 0\nfn on_update(dt: float) { n += 1 }";
+    let mut ok = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        scripted(w, "Bad", "bad.spk");
+        ok = scripted(w, "Good", "good.spk");
+    });
+    let mut s = sim(&scene, &[("bad.spk", bad), ("good.spk", good)]);
+    s.step_frames(10, DT);
+    let errs = errors(&s);
+    assert_eq!(errs.len(), 1, "identical errors are suppressed: {errs:?}");
+    assert!(errs[0].contains("invalid entity"), "{}", errs[0]);
+    assert!(
+        errs[0].contains(":4:"),
+        "error has a line number: {}",
+        errs[0]
+    );
+    assert_eq!(export(&s, ok, "n"), Value::Int(10));
+}
+
+#[test]
+fn infinite_loops_hit_the_instruction_budget() {
+    let src = "fn on_update(dt: float) { while true { } }";
+    let scene = scene_with(|w| {
+        scripted(w, "Loop", "loop.spk");
+    });
+    let settings = SimulationSettings {
+        script_instruction_budget: 100_000,
+        ..SimulationSettings::default()
+    };
+    let mut s = Simulation::new(
+        &scene,
+        assets(&[("loop.spk", src)]),
+        Audio::silent(),
+        &settings,
+    )
+    .unwrap();
+    s.step_frames(3, DT);
+    let errs = errors(&s);
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].contains("budget"), "{}", errs[0]);
+}
+
+#[test]
+fn compile_errors_are_reported_and_other_scripts_run() {
+    let broken = "fn on_update(dt: float) { let x: int = \"text\" }";
+    let good = "export var n: int = 0\nfn on_update(dt: float) { n += 1 }";
+    let mut ok = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        scripted(w, "Broken", "broken.spk");
+        ok = scripted(w, "Good", "good.spk");
+    });
+    let mut s = sim(&scene, &[("broken.spk", broken), ("good.spk", good)]);
+    s.step_frames(2, DT);
+    let errs = errors(&s);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("broken.spk:1:"), "{}", errs[0]);
+    assert_eq!(export(&s, ok, "n"), Value::Int(2));
+    assert_eq!(s.scripts().diagnostics("broken.spk").len(), 1);
+}
+
+#[test]
+fn hot_reload_preserves_state_and_changes_behaviour() {
+    let v1 = "export var count: int = 0\nfn on_update(dt: float) { count += 1 }";
+    let v2 = "export var count: int = 0\nvar extra = 5\nfn on_update(dt: float) { count += 10 }";
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| id = scripted(w, "A", "a.spk"));
+    let mut s = sim(&scene, &[("a.spk", v1)]);
+    s.step_frames(3, DT);
+    assert_eq!(export(&s, id, "count"), Value::Int(3));
+    let entity_count = s.state.world.len();
+    assert_eq!(s.hot_reload("a.spk", v2).unwrap(), 1);
+    s.step_frames(1, DT);
+    assert_eq!(
+        export(&s, id, "count"),
+        Value::Int(13),
+        "state kept, new code runs"
+    );
+    assert_eq!(s.state.world.len(), entity_count, "scene state untouched");
+
+    // A broken reload changes nothing.
+    let diags = s
+        .hot_reload("a.spk", "fn on_update(dt: float) { nope }")
+        .unwrap_err();
+    assert!(!diags.is_empty());
+    s.step_frames(1, DT);
+    assert_eq!(export(&s, id, "count"), Value::Int(23));
+}
+
+#[test]
+fn scene_load_switches_scenes() {
+    let a = r#"fn on_update(dt: float) { scene.load("b.scene.ron") }"#;
+    let scene_a = scene_with(|w| {
+        scripted(w, "Loader", "a.spk");
+    });
+    let scene_b = scene_with(|w| {
+        w.spawn_named("Only In B");
+    });
+    let b_text = scene_b.to_ron().unwrap();
+    let mut s = sim(&scene_a, &[("a.spk", a), ("b.scene.ron", &b_text)]);
+    s.step_frames(1, DT);
+    assert!(s.state.world.find_by_name("Only In B").is_some());
+    assert!(s.state.world.find_by_name("Loader").is_none());
+}
+
+#[test]
+fn quit_and_time_scale() {
+    let src = r#"
+        fn on_start() { time.set_scale(0.0) }
+        fn on_update(dt: float) { if dt == 0.0 { game.quit() } }
+    "#;
+    let mut ball = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        scripted(w, "A", "a.spk");
+        ball = w.spawn();
+        w.insert(ball, Transform::from_translation(Vec3::new(0.0, 5.0, 0.0)))
+            .unwrap();
+        w.insert(ball, RigidBody::default()).unwrap();
+        w.insert(ball, Collider::default()).unwrap();
+    });
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.step_frames(10, DT);
+    assert!(s.state.quit_requested);
+    let y = s.state.world.global_transform(ball).translation().y;
+    assert_eq!(y, 5.0, "physics paused with time scale 0");
+}
+
+#[test]
+fn simulation_is_deterministic() {
+    let src = r#"
+        fn on_start() {
+            for i in 0..10 {
+                let e = world.spawn_primitive("cube", vec3(math.random_range(-2.0, 2.0), 3.0 + float(i), 0.0))
+                e.add_rigid_body("dynamic")
+                e.add_box_collider(vec3(0.5, 0.5, 0.5))
+            }
+        }
+    "#;
+    let run = || {
+        let scene = scene_with(|w| {
+            scripted(w, "Spawner", "a.spk");
+            let floor = w.spawn();
+            w.insert(
+                floor,
+                RigidBody {
+                    body_type: BodyType::Fixed,
+                    ..RigidBody::default()
+                },
+            )
+            .unwrap();
+            w.insert(
+                floor,
+                Collider {
+                    shape: ColliderShape::Box {
+                        half_extents: Vec3::new(10.0, 0.1, 10.0),
+                    },
+                    ..Collider::default()
+                },
+            )
+            .unwrap();
+        });
+        let mut s = sim(&scene, &[("a.spk", src)]);
+        s.step_frames(90, DT);
+        s.state
+            .world
+            .entities()
+            .into_iter()
+            .map(|id| s.state.world.global_transform(id).translation())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(), run());
+}
+
+#[test]
+fn snapshot_reflects_runtime_changes() {
+    let src = "fn on_start() { self.position = vec3(4, 5, 6) }";
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| id = scripted(w, "A", "a.spk"));
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.start();
+    let snap = s.snapshot();
+    let rec = snap.entities.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(rec.transform.unwrap().translation, Vec3::new(4.0, 5.0, 6.0));
+}
+
+#[test]
+fn fixing_a_broken_script_starts_it_with_overrides() {
+    let broken = "export var speed: float = 1.0\nfn on_start() { nope }";
+    let fixed = "export var speed: float = 1.0\nexport var started: bool = false\nfn on_start() { started = true }";
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        id = w.spawn();
+        let mut s = Script::new("a.spk");
+        s.fields.insert("speed".into(), FieldValue::Float(9.0));
+        w.insert(id, s).unwrap();
+    });
+    let mut s = sim(&scene, &[("a.spk", broken)]);
+    s.step_frames(1, DT);
+    assert_eq!(errors(&s).len(), 1);
+    assert_eq!(s.hot_reload("a.spk", fixed).unwrap(), 1);
+    s.step_frames(1, DT);
+    assert_eq!(export(&s, id, "started"), Value::Bool(true), "on_start ran");
+    assert_eq!(
+        export(&s, id, "speed"),
+        Value::Float(9.0),
+        "field override applied"
+    );
+}
+
+#[test]
+fn failed_reload_is_not_retried_by_polling() {
+    let good = "fn on_update(dt: float) { }";
+    let scene = scene_with(|w| {
+        scripted(w, "A", "a.spk");
+    });
+    let mut s = sim(&scene, &[("a.spk", good)]);
+    s.step_frames(1, DT);
+    assert!(
+        s.hot_reload("a.spk", "fn on_update(dt: float) { nope }")
+            .is_err()
+    );
+    let errs = errors(&s).len();
+    // The asset source still holds the good text, which differs from the
+    // failed text, so polling reloads it (successfully) exactly once.
+    assert_eq!(s.reload_changed_scripts(), vec!["a.spk".to_string()]);
+    assert!(s.reload_changed_scripts().is_empty());
+    assert_eq!(errors(&s).len(), errs);
+}
+
+#[test]
+fn script_master_volume_is_not_overridden_by_listener() {
+    let src = "fn on_start() { audio.set_master_volume(0.2) }";
+    let scene = scene_with(|w| {
+        let cam = scripted(w, "Cam", "a.spk");
+        w.insert(cam, ember_runtime::core::AudioListener { volume: 0.5 })
+            .unwrap();
+    });
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.step_frames(3, DT);
+    assert!((s.state.audio.master_volume() - 0.2).abs() < 1e-6);
+    assert!((s.state.audio.listener_volume() - 0.5).abs() < 1e-6);
+    assert!((s.state.audio.output_volume() - 0.1).abs() < 1e-6);
+}

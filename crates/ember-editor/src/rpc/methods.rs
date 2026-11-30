@@ -1,0 +1,1047 @@
+//! JSON-RPC method implementations on top of [`EditorCore`].
+//!
+//! Every method takes a JSON object of named parameters and returns JSON.
+//! `rpc.methods` lists all methods with their parameter documentation; the
+//! same table is rendered in `docs/rpc.md`.
+
+use std::path::PathBuf;
+
+use ember_runtime::bindings::field_value;
+use ember_runtime::core::input::{Key, MouseButton};
+use ember_runtime::core::scene::SceneSettings;
+use ember_runtime::core::{ComponentKind, EntityId, Transform, World};
+use serde_json::{Map, Value, json};
+
+use super::server::{RpcError, codes};
+use crate::core::{EditorCore, EditorError};
+
+/// Which camera a screenshot is taken from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraChoice {
+    /// The game's active camera.
+    Game,
+    /// The editor viewport camera.
+    Editor,
+}
+
+/// Renders frames for `render.screenshot`. Implemented by the GUI and the
+/// headless renderer; `None` when no GPU is available.
+pub trait FrameCapture {
+    /// Renders the active world and returns tightly packed RGBA8 pixels.
+    fn capture(
+        &mut self,
+        core: &EditorCore,
+        width: u32,
+        height: u32,
+        camera: CameraChoice,
+    ) -> Result<Vec<u8>, String>;
+}
+
+/// Side effects a method can request from the host loop.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Effects {
+    /// The client asked the editor to quit.
+    pub quit: bool,
+}
+
+/// Method documentation entry.
+#[derive(Debug, Clone, Copy)]
+pub struct MethodDoc {
+    /// Method name.
+    pub name: &'static str,
+    /// Parameters (`name: type` list).
+    pub params: &'static str,
+    /// What it does / returns.
+    pub doc: &'static str,
+}
+
+/// All methods, in documentation order.
+pub const METHODS: &[MethodDoc] = &[
+    MethodDoc {
+        name: "session.auth",
+        params: "token: string",
+        doc: "Authenticate this connection (token from .ember/editor.json).",
+    },
+    MethodDoc {
+        name: "rpc.methods",
+        params: "",
+        doc: "List all methods with parameters and descriptions.",
+    },
+    MethodDoc {
+        name: "editor.info",
+        params: "",
+        doc: "Project, scene, play state, selection, dirty flag, entity count.",
+    },
+    MethodDoc {
+        name: "editor.quit",
+        params: "save?: bool",
+        doc: "Quit the editor (optionally saving the scene first).",
+    },
+    MethodDoc {
+        name: "project.files",
+        params: "prefix?: string",
+        doc: "List project asset paths.",
+    },
+    MethodDoc {
+        name: "asset.read",
+        params: "path: string",
+        doc: "Read a text asset. Returns {text}.",
+    },
+    MethodDoc {
+        name: "asset.write",
+        params: "path: string, text?: string, base64?: string",
+        doc: "Write a text or binary asset inside the project.",
+    },
+    MethodDoc {
+        name: "scene.info",
+        params: "",
+        doc: "Scene path, name, settings and entity count.",
+    },
+    MethodDoc {
+        name: "scene.open",
+        params: "path: string",
+        doc: "Open a scene (stops play mode).",
+    },
+    MethodDoc {
+        name: "scene.new",
+        params: "path: string, name?: string",
+        doc: "Start a new empty scene at path (unsaved).",
+    },
+    MethodDoc {
+        name: "scene.save",
+        params: "path?: string",
+        doc: "Save the edited scene. Returns {path}.",
+    },
+    MethodDoc {
+        name: "scene.get",
+        params: "format?: \"json\"|\"ron\"",
+        doc: "The whole active scene document.",
+    },
+    MethodDoc {
+        name: "scene.set_settings",
+        params: "patch: object",
+        doc: "Merge a partial SceneSettings object (gravity, environment...).",
+    },
+    MethodDoc {
+        name: "entity.list",
+        params: "name?: string, tag?: string, component?: string",
+        doc: "Entities [{id,name,parent,components}] of the active world, optionally filtered.",
+    },
+    MethodDoc {
+        name: "entity.get",
+        params: "id: int",
+        doc: "Full record of an entity (all components) plus world transform and live script fields.",
+    },
+    MethodDoc {
+        name: "entity.create",
+        params: "name?: string, parent?: int, components?: object",
+        doc: "Create an entity; components maps component name -> value (partial objects allowed). Returns {id}.",
+    },
+    MethodDoc {
+        name: "entity.delete",
+        params: "id: int",
+        doc: "Delete an entity and its children. Returns {removed}.",
+    },
+    MethodDoc {
+        name: "entity.duplicate",
+        params: "id: int",
+        doc: "Duplicate an entity subtree. Returns {id}.",
+    },
+    MethodDoc {
+        name: "entity.set_parent",
+        params: "id: int, parent: int|null",
+        doc: "Re-parent keeping the world transform.",
+    },
+    MethodDoc {
+        name: "entity.find",
+        params: "name?: string, tag?: string",
+        doc: "Ids of entities by exact name or tag.",
+    },
+    MethodDoc {
+        name: "component.list",
+        params: "",
+        doc: "All component kinds with their default values.",
+    },
+    MethodDoc {
+        name: "component.get",
+        params: "id: int, component: string",
+        doc: "Read one component.",
+    },
+    MethodDoc {
+        name: "component.set",
+        params: "id: int, component: string, value: object",
+        doc: "Replace a component (missing fields use defaults).",
+    },
+    MethodDoc {
+        name: "component.patch",
+        params: "id: int, component: string, value: object",
+        doc: "Merge fields into a component (adds it if absent).",
+    },
+    MethodDoc {
+        name: "component.remove",
+        params: "id: int, component: string",
+        doc: "Remove a component.",
+    },
+    MethodDoc {
+        name: "prefab.create",
+        params: "id: int, path: string",
+        doc: "Save an entity subtree as a prefab asset.",
+    },
+    MethodDoc {
+        name: "prefab.instantiate",
+        params: "path: string, parent?: int, position?: [x,y,z]",
+        doc: "Instantiate a prefab. Returns {id}.",
+    },
+    MethodDoc {
+        name: "script.read",
+        params: "path: string",
+        doc: "Read a Spark script.",
+    },
+    MethodDoc {
+        name: "script.write",
+        params: "path: string, source: string, force?: bool",
+        doc: "Compile and save a script (hot-reloads in play mode). Fails with diagnostics unless force.",
+    },
+    MethodDoc {
+        name: "script.check",
+        params: "path?: string, source?: string",
+        doc: "Compile without saving: one script, given source, or the whole project. Returns {diagnostics}.",
+    },
+    MethodDoc {
+        name: "script.fields",
+        params: "id: int",
+        doc: "Live exported field values of an entity's script (play mode) or its overrides.",
+    },
+    MethodDoc {
+        name: "script.api",
+        params: "",
+        doc: "The Spark engine API reference (markdown).",
+    },
+    MethodDoc {
+        name: "play.start",
+        params: "",
+        doc: "Enter play mode.",
+    },
+    MethodDoc {
+        name: "play.stop",
+        params: "",
+        doc: "Leave play mode (game state discarded).",
+    },
+    MethodDoc {
+        name: "play.pause",
+        params: "paused: bool",
+        doc: "Pause or resume real-time play.",
+    },
+    MethodDoc {
+        name: "play.step",
+        params: "frames?: int (1), dt?: float (1/60)",
+        doc: "Advance play mode deterministically (works while paused).",
+    },
+    MethodDoc {
+        name: "play.state",
+        params: "",
+        doc: "{playing, paused, frame, elapsed, entities}.",
+    },
+    MethodDoc {
+        name: "input.key",
+        params: "key: string, down: bool",
+        doc: "Press/release a key in the running game (e.g. \"W\", \"Space\").",
+    },
+    MethodDoc {
+        name: "input.mouse_button",
+        params: "button: int, down: bool",
+        doc: "Press/release a mouse button (0 left, 1 right, 2 middle).",
+    },
+    MethodDoc {
+        name: "input.mouse_move",
+        params: "x: float, y: float",
+        doc: "Move the cursor (pixels from the top-left).",
+    },
+    MethodDoc {
+        name: "log.read",
+        params: "since?: int",
+        doc: "Log entries after sequence number `since`.",
+    },
+    MethodDoc {
+        name: "log.clear",
+        params: "",
+        doc: "Clear the log.",
+    },
+    MethodDoc {
+        name: "history.undo",
+        params: "",
+        doc: "Undo the last edit.",
+    },
+    MethodDoc {
+        name: "history.redo",
+        params: "",
+        doc: "Redo.",
+    },
+    MethodDoc {
+        name: "selection.get",
+        params: "",
+        doc: "Selected entity id or null.",
+    },
+    MethodDoc {
+        name: "selection.set",
+        params: "id: int|null",
+        doc: "Select an entity.",
+    },
+    MethodDoc {
+        name: "render.screenshot",
+        params: "path?: string, width?: int, height?: int, camera?: \"game\"|\"editor\"",
+        doc: "Render the active world to a PNG (absolute or project-relative path). Returns {path}.",
+    },
+    MethodDoc {
+        name: "export.game",
+        params: "out_dir: string, player?: string",
+        doc: "Export a standalone game (player executable + .pak bundle).",
+    },
+];
+
+fn from_editor(e: EditorError) -> RpcError {
+    match e {
+        EditorError::Invalid(m) => RpcError::invalid_params(m),
+        EditorError::Script(diags) => RpcError::app(format!("script has {} error(s)", diags.len()))
+            .with_data(json!({"diagnostics": diags})),
+        other => RpcError::app(other.to_string()),
+    }
+}
+
+fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
+    params.get(name).filter(|v| !v.is_null())
+}
+
+fn req_str<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcError> {
+    param(params, name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params(format!("missing string parameter `{name}`")))
+}
+
+fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcError> {
+    match param(params, name) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a string"))),
+    }
+}
+
+fn req_bool(params: &Value, name: &str) -> Result<bool, RpcError> {
+    param(params, name)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| RpcError::invalid_params(format!("missing bool parameter `{name}`")))
+}
+
+fn req_id(params: &Value, name: &str) -> Result<EntityId, RpcError> {
+    param(params, name)
+        .and_then(Value::as_u64)
+        .map(EntityId)
+        .ok_or_else(|| RpcError::invalid_params(format!("missing entity id parameter `{name}`")))
+}
+
+fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
+    match param(params, name) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(|i| Some(EntityId(i)))
+            .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be an entity id"))),
+    }
+}
+
+fn component_kind(params: &Value) -> Result<ComponentKind, RpcError> {
+    let name = req_str(params, "component")?;
+    ComponentKind::from_name(name).ok_or_else(|| {
+        let names: Vec<&str> = ComponentKind::ALL.iter().map(|k| k.name()).collect();
+        RpcError::invalid_params(format!(
+            "unknown component `{name}`; expected one of {}",
+            names.join(", ")
+        ))
+    })
+}
+
+fn vec3_param(params: &Value, name: &str) -> Result<Option<glam::Vec3>, RpcError> {
+    match param(params, name) {
+        None => Ok(None),
+        Some(v) => serde_json::from_value::<[f32; 3]>(v.clone())
+            .map(|a| Some(glam::Vec3::from_array(a)))
+            .map_err(|_| RpcError::invalid_params(format!("`{name}` must be [x, y, z]"))),
+    }
+}
+
+fn entity_summary(world: &World, id: EntityId) -> Value {
+    json!({
+        "id": id.0,
+        "name": world.name(id),
+        "parent": world.parent(id).map(|p| p.0),
+        "components": world.component_kinds(id).unwrap_or_default().iter().map(|k| k.name()).collect::<Vec<_>>(),
+    })
+}
+
+fn require_entity(world: &World, id: EntityId) -> Result<(), RpcError> {
+    if world.contains(id) {
+        Ok(())
+    } else {
+        Err(RpcError::invalid_params(format!(
+            "entity {id} does not exist"
+        )))
+    }
+}
+
+fn script_value_json(v: &spark::Value) -> Value {
+    use spark::Value as V;
+    match v {
+        V::Unit => Value::Null,
+        V::Bool(b) => json!(b),
+        V::Int(i) => json!(i),
+        V::Float(f) => json!(f),
+        V::Vec2(v) => json!([v.x, v.y]),
+        V::Vec3(v) => json!([v.x, v.y, v.z]),
+        V::Quat(q) => json!([q.x, q.y, q.z, q.w]),
+        V::Entity(e) => json!({"entity": e}),
+        V::Str(s) => json!(s.as_ref()),
+        V::Array(a) => Value::Array(a.borrow().iter().map(script_value_json).collect()),
+    }
+}
+
+/// Decodes standard base64 (with or without padding).
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in input.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return Err(format!("invalid base64 character `{}`", c as char)),
+        };
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+/// The Spark API reference served by `script.api`.
+pub const SCRIPT_API_DOC: &str = include_str!("../../../../docs/scripting-api.md");
+
+/// Executes one method.
+pub fn dispatch(
+    core: &mut EditorCore,
+    capture: Option<&mut dyn FrameCapture>,
+    method: &str,
+    params: &Value,
+    effects: &mut Effects,
+) -> Result<Value, RpcError> {
+    let p = if params.is_null() {
+        &Value::Object(Map::new())
+    } else {
+        params
+    };
+    match method {
+        "rpc.methods" => Ok(json!(
+            METHODS
+                .iter()
+                .map(|m| json!({"name": m.name, "params": m.params, "doc": m.doc}))
+                .collect::<Vec<_>>()
+        )),
+        "editor.info" => Ok(json!({
+            "project_dir": core.project_dir.display().to_string(),
+            "project": core.manifest.name,
+            "scene_path": core.scene_path,
+            "scene_name": core.scene_name,
+            "playing": core.is_playing(),
+            "paused": core.play.as_ref().is_some_and(|p| p.paused),
+            "dirty": core.dirty,
+            "selection": core.selection.map(|s| s.0),
+            "entities": core.active_world().len(),
+            "undo": core.history.undo_label(),
+            "redo": core.history.redo_label(),
+        })),
+        "editor.quit" => {
+            if param(p, "save").and_then(Value::as_bool).unwrap_or(false) {
+                core.stop_play();
+                core.save_scene(None).map_err(from_editor)?;
+            }
+            effects.quit = true;
+            Ok(json!({"quitting": true}))
+        }
+        "project.files" => {
+            let prefix = opt_str(p, "prefix")?.unwrap_or("");
+            use ember_runtime::core::assets::AssetSource;
+            let files: Vec<String> = core
+                .assets
+                .list()
+                .into_iter()
+                .filter(|f| f.starts_with(prefix) && !f.starts_with(".ember/"))
+                .collect();
+            Ok(json!(files))
+        }
+        "asset.read" => {
+            use ember_runtime::core::assets::AssetSource;
+            let path = req_str(p, "path")?;
+            let text = core
+                .assets
+                .read_string(path)
+                .map_err(|e| RpcError::app(e.to_string()))?;
+            Ok(json!({"path": path, "text": text}))
+        }
+        "asset.write" => {
+            let path = req_str(p, "path")?;
+            if let Some(text) = opt_str(p, "text")? {
+                core.write_asset_text(path, text).map_err(from_editor)?;
+            } else if let Some(b64) = opt_str(p, "base64")? {
+                let bytes = decode_base64(b64).map_err(RpcError::invalid_params)?;
+                core.write_asset_bytes(path, &bytes).map_err(from_editor)?;
+            } else {
+                return Err(RpcError::invalid_params("provide `text` or `base64`"));
+            }
+            Ok(json!({"path": path}))
+        }
+        "scene.info" => Ok(json!({
+            "path": core.scene_path,
+            "name": core.scene_name,
+            "entities": core.active_world().len(),
+            "settings": match &core.play {
+                Some(play) => serde_json::to_value(&play.sim.state.settings),
+                None => serde_json::to_value(&core.settings),
+            }.unwrap_or(Value::Null),
+        })),
+        "scene.open" => {
+            core.open_scene(req_str(p, "path")?).map_err(from_editor)?;
+            Ok(json!({"path": core.scene_path, "entities": core.world.len()}))
+        }
+        "scene.new" => {
+            let path = req_str(p, "path")?;
+            let name = opt_str(p, "name")?.unwrap_or("New Scene");
+            core.new_scene(path, name).map_err(from_editor)?;
+            Ok(json!({"path": core.scene_path}))
+        }
+        "scene.save" => {
+            if core.is_playing() {
+                return Err(RpcError::app("stop play mode before saving the scene"));
+            }
+            let path = core.save_scene(opt_str(p, "path")?).map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "scene.get" => {
+            let scene = match &core.play {
+                Some(play) => play.sim.snapshot(),
+                None => core.scene_file(),
+            };
+            match opt_str(p, "format")?.unwrap_or("json") {
+                "ron" => {
+                    Ok(json!({"ron": scene.to_ron().map_err(|e| RpcError::app(e.to_string()))?}))
+                }
+                "json" => serde_json::to_value(&scene).map_err(|e| RpcError::app(e.to_string())),
+                other => Err(RpcError::invalid_params(format!(
+                    "unknown format `{other}`"
+                ))),
+            }
+        }
+        "scene.set_settings" => {
+            let patch = param(p, "patch")
+                .cloned()
+                .ok_or_else(|| RpcError::invalid_params("missing `patch`"))?;
+            let current = match &core.play {
+                Some(play) => play.sim.state.settings.clone(),
+                None => core.settings.clone(),
+            };
+            let mut value =
+                serde_json::to_value(&current).map_err(|e| RpcError::app(e.to_string()))?;
+            merge(&mut value, patch);
+            let settings: SceneSettings = serde_json::from_value(value)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            if let Some(play) = &mut core.play {
+                play.sim.state.physics.set_gravity(settings.gravity);
+            }
+            let s2 = settings.clone();
+            core.edit("Scene settings", move |_, s| {
+                *s = s2;
+                Ok(())
+            })
+            .map_err(from_editor)?;
+            serde_json::to_value(&settings).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "entity.list" => {
+            let world = core.active_world();
+            let name = opt_str(p, "name")?;
+            let tag = opt_str(p, "tag")?;
+            let comp =
+                match opt_str(p, "component")? {
+                    Some(c) => Some(ComponentKind::from_name(c).ok_or_else(|| {
+                        RpcError::invalid_params(format!("unknown component `{c}`"))
+                    })?),
+                    None => None,
+                };
+            let tagged = tag.map(|t| world.find_by_tag(t));
+            let list: Vec<Value> = world
+                .entities()
+                .into_iter()
+                .filter(|id| name.is_none_or(|n| world.name(*id) == n))
+                .filter(|id| tagged.as_ref().is_none_or(|t| t.contains(id)))
+                .filter(|id| comp.is_none_or(|c| world.has_component(*id, c)))
+                .map(|id| entity_summary(world, id))
+                .collect();
+            Ok(json!(list))
+        }
+        "entity.get" => {
+            let id = req_id(p, "id")?;
+            let world = core.active_world();
+            require_entity(world, id)?;
+            let record = world.record(id).map_err(|e| RpcError::app(e.to_string()))?;
+            let mut v = serde_json::to_value(&record).map_err(|e| RpcError::app(e.to_string()))?;
+            let g = world.global_transform(id).to_transform();
+            v["world_transform"] = json!({
+                "translation": g.translation.to_array(),
+                "rotation": g.rotation.to_array(),
+                "scale": g.scale.to_array(),
+            });
+            v["children"] = json!(world.children(id).iter().map(|c| c.0).collect::<Vec<_>>());
+            if let Some(play) = &core.play {
+                let fields: Map<String, Value> = play
+                    .sim
+                    .state
+                    .script_exports(id)
+                    .iter()
+                    .map(|(k, val)| (k.clone(), script_value_json(val)))
+                    .collect();
+                if !fields.is_empty() {
+                    v["script_fields"] = Value::Object(fields);
+                }
+            }
+            Ok(v)
+        }
+        "entity.create" => {
+            let name = opt_str(p, "name")?.unwrap_or("Entity").to_string();
+            let parent = opt_id(p, "parent")?;
+            if let Some(par) = parent {
+                require_entity(core.active_world(), par)?;
+            }
+            let components = param(p, "components").cloned();
+            if let Some(c) = &components
+                && !c.is_object()
+            {
+                return Err(RpcError::invalid_params("`components` must be an object"));
+            }
+            let id = core
+                .edit(&format!("Create {name}"), |w, _| {
+                    let id = w.spawn_named(&name);
+                    if let Some(par) = parent {
+                        w.set_parent(id, Some(par))
+                            .map_err(|e| EditorError::Invalid(e.to_string()))?;
+                    }
+                    if let Some(Value::Object(map)) = components {
+                        for (k, v) in map {
+                            let kind = ComponentKind::from_name(&k).ok_or_else(|| {
+                                EditorError::Invalid(format!("unknown component `{k}`"))
+                            })?;
+                            w.patch_component_json(id, kind, v)
+                                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+                        }
+                    }
+                    Ok(id)
+                })
+                .map_err(from_editor)?;
+            Ok(json!({"id": id.0}))
+        }
+        "entity.delete" => {
+            let id = req_id(p, "id")?;
+            require_entity(core.active_world(), id)?;
+            let removed = core.delete_entity(id).map_err(from_editor)?;
+            Ok(json!({"removed": removed.iter().map(|r| r.0).collect::<Vec<_>>()}))
+        }
+        "entity.duplicate" => {
+            let id = req_id(p, "id")?;
+            require_entity(core.active_world(), id)?;
+            let copy = core.duplicate_entity(id).map_err(from_editor)?;
+            Ok(json!({"id": copy.0}))
+        }
+        "entity.set_parent" => {
+            let id = req_id(p, "id")?;
+            let parent = opt_id(p, "parent")?;
+            core.set_parent(id, parent).map_err(from_editor)?;
+            Ok(json!({"id": id.0, "parent": parent.map(|p| p.0)}))
+        }
+        "entity.find" => {
+            let world = core.active_world();
+            let mut ids: Vec<u64> = Vec::new();
+            if let Some(name) = opt_str(p, "name")? {
+                ids.extend(
+                    world
+                        .entities()
+                        .into_iter()
+                        .filter(|id| world.name(*id) == name)
+                        .map(|id| id.0),
+                );
+            }
+            if let Some(tag) = opt_str(p, "tag")? {
+                ids.extend(world.find_by_tag(tag).into_iter().map(|id| id.0));
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            Ok(json!(ids))
+        }
+        "component.list" => Ok(json!(
+            ComponentKind::ALL
+                .iter()
+                .map(|k| json!({"name": k.name(), "default": World::default_component_json(*k)}))
+                .collect::<Vec<_>>()
+        )),
+        "component.get" => {
+            let id = req_id(p, "id")?;
+            let kind = component_kind(p)?;
+            core.active_world()
+                .get_component_json(id, kind)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))
+        }
+        "component.set" | "component.patch" => {
+            let id = req_id(p, "id")?;
+            let kind = component_kind(p)?;
+            let value = param(p, "value")
+                .cloned()
+                .ok_or_else(|| RpcError::invalid_params("missing `value`"))?;
+            require_entity(core.active_world(), id)?;
+            let patch = method == "component.patch";
+            core.edit(&format!("Edit {}", kind.name()), |w, _| {
+                let r = if patch {
+                    w.patch_component_json(id, kind, value)
+                } else {
+                    w.set_component_json(id, kind, value)
+                };
+                r.map_err(|e| EditorError::Invalid(e.to_string()))
+            })
+            .map_err(from_editor)?;
+            core.active_world()
+                .get_component_json(id, kind)
+                .map_err(|e| RpcError::app(e.to_string()))
+        }
+        "component.remove" => {
+            let id = req_id(p, "id")?;
+            let kind = component_kind(p)?;
+            require_entity(core.active_world(), id)?;
+            core.edit(&format!("Remove {}", kind.name()), |w, _| {
+                w.remove_component(id, kind)
+                    .map_err(|e| EditorError::Invalid(e.to_string()))
+            })
+            .map_err(from_editor)?;
+            Ok(json!({"removed": kind.name()}))
+        }
+        "prefab.create" => {
+            let id = req_id(p, "id")?;
+            require_entity(core.active_world(), id)?;
+            let path = core
+                .create_prefab(id, req_str(p, "path")?)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "prefab.instantiate" => {
+            let path = req_str(p, "path")?;
+            let parent = opt_id(p, "parent")?;
+            let transform = vec3_param(p, "position")?.map(Transform::from_translation);
+            let id = core
+                .instantiate_prefab(path, parent, transform)
+                .map_err(from_editor)?;
+            Ok(json!({"id": id.0}))
+        }
+        "script.read" => {
+            use ember_runtime::core::assets::AssetSource;
+            let path = req_str(p, "path")?;
+            let source = core
+                .assets
+                .read_string(path)
+                .map_err(|e| RpcError::app(e.to_string()))?;
+            Ok(json!({"path": path, "source": source}))
+        }
+        "script.write" => {
+            let path = req_str(p, "path")?;
+            let source = req_str(p, "source")?;
+            let force = param(p, "force").and_then(Value::as_bool).unwrap_or(false);
+            let diags = core
+                .write_script(path, source, force)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path, "diagnostics": diags}))
+        }
+        "script.check" => {
+            let diags = match (opt_str(p, "path")?, opt_str(p, "source")?) {
+                (path, Some(src)) => core.check_script_source(path.unwrap_or("inline.spk"), src),
+                (Some(path), None) => {
+                    use ember_runtime::core::assets::AssetSource;
+                    let src = core
+                        .assets
+                        .read_string(path)
+                        .map_err(|e| RpcError::app(e.to_string()))?;
+                    core.check_script_source(path, &src)
+                }
+                (None, None) => core.check_all_scripts(),
+            };
+            Ok(json!({"ok": diags.is_empty(), "diagnostics": diags}))
+        }
+        "script.fields" => {
+            let id = req_id(p, "id")?;
+            require_entity(core.active_world(), id)?;
+            let fields: Map<String, Value> = match &core.play {
+                Some(play) => play
+                    .sim
+                    .state
+                    .script_exports(id)
+                    .iter()
+                    .map(|(k, v)| (k.clone(), script_value_json(v)))
+                    .collect(),
+                None => core
+                    .world
+                    .get::<ember_runtime::core::Script>(id)
+                    .map(|s| {
+                        s.fields
+                            .iter()
+                            .map(|(k, v)| (k.clone(), script_value_json(&field_value(v))))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            Ok(Value::Object(fields))
+        }
+        "script.api" => Ok(json!({"markdown": SCRIPT_API_DOC})),
+        "play.start" => {
+            core.start_play().map_err(from_editor)?;
+            Ok(play_state(core))
+        }
+        "play.stop" => {
+            core.stop_play();
+            Ok(play_state(core))
+        }
+        "play.pause" => {
+            core.set_paused(req_bool(p, "paused")?)
+                .map_err(from_editor)?;
+            Ok(play_state(core))
+        }
+        "play.step" => {
+            let frames = param(p, "frames").and_then(Value::as_u64).unwrap_or(1);
+            if frames > 100_000 {
+                return Err(RpcError::invalid_params("at most 100000 frames per call"));
+            }
+            let dt = param(p, "dt").and_then(Value::as_f64).unwrap_or(1.0 / 60.0);
+            core.step(frames as u32, dt).map_err(from_editor)?;
+            Ok(play_state(core))
+        }
+        "play.state" => Ok(play_state(core)),
+        "input.key" => {
+            let name = req_str(p, "key")?;
+            let key = Key::from_name(name)
+                .ok_or_else(|| RpcError::invalid_params(format!("unknown key `{name}`")))?;
+            let down = req_bool(p, "down")?;
+            let play = core
+                .play
+                .as_mut()
+                .ok_or_else(|| RpcError::app("not in play mode"))?;
+            if down {
+                play.sim.state.input.press_key(key);
+            } else {
+                play.sim.state.input.release_key(key);
+            }
+            Ok(json!({"key": key.name(), "down": down}))
+        }
+        "input.mouse_button" => {
+            let idx = param(p, "button").and_then(Value::as_i64).unwrap_or(0);
+            let button = MouseButton::from_index(idx)
+                .ok_or_else(|| RpcError::invalid_params(format!("unknown mouse button {idx}")))?;
+            let down = req_bool(p, "down")?;
+            let play = core
+                .play
+                .as_mut()
+                .ok_or_else(|| RpcError::app("not in play mode"))?;
+            if down {
+                play.sim.state.input.press_mouse(button);
+            } else {
+                play.sim.state.input.release_mouse(button);
+            }
+            Ok(json!({"button": idx, "down": down}))
+        }
+        "input.mouse_move" => {
+            let x = param(p, "x")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| RpcError::invalid_params("missing `x`"))?;
+            let y = param(p, "y")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| RpcError::invalid_params("missing `y`"))?;
+            let play = core
+                .play
+                .as_mut()
+                .ok_or_else(|| RpcError::app("not in play mode"))?;
+            play.sim
+                .state
+                .input
+                .set_mouse_position(glam::Vec2::new(x as f32, y as f32));
+            Ok(json!({"x": x, "y": y}))
+        }
+        "log.read" => {
+            let since = param(p, "since").and_then(Value::as_u64).unwrap_or(0);
+            Ok(json!({"entries": core.log.since(since), "last_seq": core.log.last_seq()}))
+        }
+        "log.clear" => {
+            core.log.clear();
+            Ok(json!({"cleared": true}))
+        }
+        "history.undo" => Ok(json!({"undone": core.undo().map_err(from_editor)?})),
+        "history.redo" => Ok(json!({"redone": core.redo().map_err(from_editor)?})),
+        "selection.get" => Ok(json!({"id": core.selection.map(|s| s.0)})),
+        "selection.set" => {
+            let id = opt_id(p, "id")?;
+            if let Some(id) = id {
+                require_entity(core.active_world(), id)?;
+            }
+            core.selection = id;
+            Ok(json!({"id": id.map(|i| i.0)}))
+        }
+        "render.screenshot" => {
+            let capture = capture
+                .ok_or_else(|| RpcError::app("no GPU renderer available for screenshots"))?;
+            let width = param(p, "width")
+                .and_then(Value::as_u64)
+                .unwrap_or(1280)
+                .clamp(16, 8192) as u32;
+            let height = param(p, "height")
+                .and_then(Value::as_u64)
+                .unwrap_or(720)
+                .clamp(16, 8192) as u32;
+            let camera = match opt_str(p, "camera")?.unwrap_or("game") {
+                "game" => CameraChoice::Game,
+                "editor" => CameraChoice::Editor,
+                other => {
+                    return Err(RpcError::invalid_params(format!(
+                        "unknown camera `{other}`"
+                    )));
+                }
+            };
+            let pixels = capture
+                .capture(core, width, height, camera)
+                .map_err(RpcError::app)?;
+            let path = match opt_str(p, "path")? {
+                Some(path) if std::path::Path::new(path).is_absolute() => PathBuf::from(path),
+                Some(path) => core
+                    .assets
+                    .full_path(path)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+                None => core.project_dir.join(".ember").join("screenshot.png"),
+            };
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| RpcError::app(e.to_string()))?;
+            }
+            write_png(&path, width, height, &pixels).map_err(RpcError::app)?;
+            Ok(json!({"path": path.display().to_string(), "width": width, "height": height}))
+        }
+        "export.game" => {
+            let out = PathBuf::from(req_str(p, "out_dir")?);
+            let out = if out.is_absolute() {
+                out
+            } else {
+                core.project_dir.join(out)
+            };
+            let player = match opt_str(p, "player")? {
+                Some(p) => PathBuf::from(p),
+                None => ember_runtime::export::default_player_binary().ok_or_else(|| {
+                    RpcError::app("ember-player binary not found next to the editor; pass `player`")
+                })?,
+            };
+            let report = core.export(&out, &player).map_err(from_editor)?;
+            serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
+        }
+        _ => Err(RpcError::new(
+            codes::METHOD_NOT_FOUND,
+            format!("unknown method `{method}` (see rpc.methods)"),
+        )),
+    }
+}
+
+fn play_state(core: &EditorCore) -> Value {
+    match &core.play {
+        Some(play) => json!({
+            "playing": true,
+            "paused": play.paused,
+            "frame": play.sim.state.time.frame,
+            "elapsed": play.sim.state.time.elapsed,
+            "entities": play.sim.state.world.len(),
+            "quit_requested": play.sim.state.quit_requested,
+        }),
+        None => json!({"playing": false}),
+    }
+}
+
+fn merge(target: &mut Value, patch: Value) {
+    match (target, patch) {
+        (Value::Object(t), Value::Object(p)) => {
+            for (k, v) in p {
+                merge(t.entry(k).or_insert(Value::Null), v);
+            }
+        }
+        (t, p) => *t = p,
+    }
+}
+
+/// Writes RGBA8 pixels as a PNG.
+pub fn write_png(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
+    let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "pixel buffer size does not match dimensions".to_string())?;
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_decoding() {
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64("aGVsbG8").unwrap(), b"hello");
+        assert_eq!(decode_base64("").unwrap(), b"");
+        assert_eq!(decode_base64("AAEC/w==").unwrap(), vec![0, 1, 2, 255]);
+        assert!(decode_base64("a*b").is_err());
+    }
+
+    #[test]
+    fn method_table_is_unique_and_documented() {
+        let mut names: Vec<&str> = METHODS.iter().map(|m| m.name).collect();
+        let n = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), n, "duplicate method names");
+        for m in METHODS {
+            assert!(!m.doc.is_empty(), "{} undocumented", m.name);
+        }
+    }
+
+    #[test]
+    fn docs_list_every_method() {
+        let docs = include_str!("../../../../docs/rpc.md");
+        for m in METHODS {
+            assert!(
+                docs.contains(&format!("`{}`", m.name)),
+                "docs/rpc.md is missing {}",
+                m.name
+            );
+        }
+    }
+
+    #[test]
+    fn merge_json_objects() {
+        let mut a = json!({"x": 1, "o": {"a": 1, "b": 2}});
+        merge(&mut a, json!({"o": {"b": 3}, "y": 2}));
+        assert_eq!(a, json!({"x": 1, "y": 2, "o": {"a": 1, "b": 3}}));
+    }
+}

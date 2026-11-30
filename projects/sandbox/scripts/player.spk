@@ -1,0 +1,38 @@
+// Physics-driven character: WASD/arrow keys push the body, Space jumps when
+// a downward ray finds ground.
+export var move_force: float = 25.0
+export var jump_impulse: float = 5.0
+export var max_speed: float = 6.0
+
+var grounded = false
+
+fn on_fixed_update(dt: float) {
+    let x = input.axis("A", "D") + input.axis("Left", "Right")
+    let z = input.axis("W", "S") + input.axis("Up", "Down")
+    var dir = vec3(x, 0, z)
+    if dir.length() > 0.0 {
+        dir = dir.normalized()
+        let v = self.velocity
+        let horizontal = vec3(v.x, 0, v.z)
+        if horizontal.length() < max_speed {
+            self.apply_force(dir * move_force)
+        }
+    }
+    grounded = physics.raycast_from(self, self.world_position, vec3(0, -1, 0), 1.1)
+}
+
+fn on_update(dt: float) {
+    if grounded and input.key_pressed("Space") {
+        self.apply_impulse(vec3(0, jump_impulse, 0))
+    }
+    if self.position.y < -20.0 {
+        self.position = vec3(0, 3, 0)
+        self.velocity = vec3(0, 0, 0)
+    }
+}
+
+fn on_collision(other: entity) {
+    if other.has_tag("crate") {
+        audio.play_at("assets/audio/beep.wav", self.world_position)
+    }
+}

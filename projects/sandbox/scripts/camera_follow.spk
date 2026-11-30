@@ -1,0 +1,14 @@
+// Smoothly follows a target entity at a fixed offset.
+export var target: entity
+export var offset: vec3 = vec3(0.0, 5.0, 11.0)
+export var smoothing: float = 4.0
+
+fn on_update(dt: float) {
+    if not target.valid() {
+        return
+    }
+    let goal = target.world_position + offset
+    let t = math.clamp(smoothing * dt, 0.0, 1.0)
+    self.position = self.position.lerp(goal, t)
+    self.look_at(target.world_position + vec3(0, 1, 0))
+}

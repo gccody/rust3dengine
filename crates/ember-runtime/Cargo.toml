@@ -1,0 +1,36 @@
+[package]
+name = "ember-runtime"
+description = "Ember engine runtime: game loop, Spark script bindings, player and game export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ember-core.workspace = true
+ember-renderer.workspace = true
+ember-physics.workspace = true
+ember-audio.workspace = true
+spark.workspace = true
+glam.workspace = true
+winit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ron.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+pollster.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "ember-player"
+path = "src/bin/ember-player.rs"

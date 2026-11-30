@@ -1,0 +1,222 @@
+// Exercises the entire Spark engine API against the sandbox scene.
+//
+// The integration test `crates/ember-runtime/tests/sandbox.rs` runs this
+// scene headless for 150 frames and asserts `completed == true` and
+// `failures == 0`. Every failed check is printed as `FAIL: <what>`.
+
+export var failures: int = 0
+export var checks: int = 0
+export var completed: bool = false
+export var frames: int = 0
+
+var spawned: entity
+var collisions = 0
+
+fn check(cond: bool, what: str) {
+    checks += 1
+    if not cond {
+        failures += 1
+        print("FAIL: " + what)
+    }
+}
+
+fn near(a: float, b: float) -> bool {
+    return math.abs(a - b) < 0.001
+}
+
+fn near3(a: vec3, b: vec3) -> bool {
+    return a.distance(b) < 0.001
+}
+
+fn sum_to(n: int) -> int {
+    if n <= 0 {
+        return 0
+    }
+    return n + sum_to(n - 1)
+}
+
+fn on_start() {
+    // ---- language & math
+    check(1 + 2 * 3 == 7, "int precedence")
+    check(7 / 2 == 3 and 7 % 2 == 1, "int division")
+    check(near(7.0 / 2.0, 3.5), "float division")
+    check(sum_to(10) == 55, "recursion")
+    check(near(math.sqrt(16.0), 4.0), "math.sqrt")
+    check(near(math.clamp(5.0, 0.0, 1.0), 1.0), "math.clamp")
+    check(near(math.lerp(0.0, 10.0, 0.25), 2.5), "math.lerp")
+    let r = math.random_range(2.0, 3.0)
+    check(r >= 2.0 and r <= 3.0, "math.random_range")
+    let v = vec3(1, 2, 3)
+    check(near3(v * 2.0, vec3(2, 4, 6)), "vec3 * float")
+    check(near3(v + vec3(1, 1, 1), vec3(2, 3, 4)), "vec3 + vec3")
+    check(near(vec3(3, 0, 4).length(), 5.0), "vec3.length")
+    check(near(v.dot(vec3(1, 0, 0)), 1.0), "vec3.dot")
+    check(near3(vec3(1, 0, 0).cross(vec3(0, 1, 0)), vec3(0, 0, 1)), "vec3.cross")
+    check(near(vec2(3, 4).length(), 5.0), "vec2.length")
+    let q = quat.from_axis_angle(vec3(0, 1, 0), math.pi() / 2.0)
+    check(near3(q * vec3(1, 0, 0), vec3(0, 0, -1)), "quat * vec3")
+    let arr = [1, 2, 3]
+    arr.push(4)
+    check(arr.len() == 4 and arr[3] == 4, "arrays")
+    var total = 0
+    for i in 0..10 {
+        total += i
+    }
+    check(total == 45, "for range")
+    var n = 0
+    while n < 5 {
+        n += 1
+    }
+    check(n == 5, "while")
+    check(str(42) == "42", "str()")
+    check(int(3.9) == 3 and near(float(2), 2.0), "conversions")
+
+    // ---- self & transforms
+    check(self.valid(), "self.valid")
+    check(self.name == "API Test", "self.name")
+    self.position = vec3(0, 10, 0)
+    check(near3(self.position, vec3(0, 10, 0)), "position set/get")
+    self.position.x += 1.0
+    check(near(self.position.x, 1.0), "position.x read-modify-write")
+    self.scale = vec3(2, 2, 2)
+    check(near3(self.scale, vec3(2, 2, 2)), "scale")
+    self.rotation = quat.identity()
+    check(near3(self.forward, vec3(0, 0, -1)), "forward")
+    check(near3(self.right, vec3(1, 0, 0)), "right")
+    check(near3(self.up, vec3(0, 1, 0)), "up")
+    self.look_at(vec3(1, 10, 10))
+    check(self.forward.z > 0.99, "look_at")
+    self.translate(vec3(0, 1, 0))
+    check(near(self.position.y, 11.0), "translate")
+    self.rotation = quat.identity()
+    self.rotate(quat.from_euler(0.0, 0.5, 0.0))
+    check(not near3(self.forward, vec3(0, 0, -1)), "rotate")
+    self.rotation = quat.identity()
+    self.scale = vec3(1, 1, 1)
+    check(near3(self.world_position, vec3(1, 11, 0)), "world_position")
+
+    // ---- tags
+    self.add_tag("tested")
+    check(self.has_tag("tested"), "add_tag/has_tag")
+    self.remove_tag("tested")
+    check(not self.has_tag("tested"), "remove_tag")
+
+    // ---- world queries
+    let floor = world.find("Floor")
+    check(floor.valid(), "world.find")
+    check(not world.find("No Such Entity").valid(), "world.find missing")
+    check(world.find_all("pbr").len() >= 3, "world.find_all")
+    check(world.count() > 5, "world.count")
+
+    // ---- spawning & components
+    spawned = world.spawn_primitive("sphere", vec3(3, 5, 0))
+    check(spawned.valid(), "spawn_primitive")
+    spawned.name = "Spawned Ball"
+    check(spawned.name == "Spawned Ball", "name set")
+    spawned.color = vec3(0.1, 0.8, 0.3)
+    check(near3(spawned.color, vec3(0.1, 0.8, 0.3)), "color")
+    spawned.metallic = 1.0
+    spawned.roughness = 0.2
+    check(near(spawned.metallic, 1.0) and near(spawned.roughness, 0.2), "material params")
+    spawned.alpha = 1.0
+    spawned.emissive = vec3(0, 0, 0)
+    spawned.add_rigid_body("dynamic")
+    spawned.add_sphere_collider(0.5)
+    check(spawned.has_component("rigid_body") and spawned.has_component("collider"), "add components")
+    spawned.parent = self
+    check(spawned.parent == self, "parent set")
+    check(self.children().len() == 1, "children")
+    spawned.parent = world.find("No Such Entity")
+    check(not spawned.parent.valid(), "unparent")
+
+    let blank = world.spawn("Blank")
+    blank.set_mesh("cube")
+    check(blank.has_component("mesh_renderer"), "set_mesh")
+    blank.visible = false
+    check(not blank.visible, "visible")
+    blank.add_box_collider(vec3(0.5, 0.5, 0.5))
+    blank.set_sensor(true)
+    blank.remove_component("collider")
+    check(not blank.has_component("collider"), "remove_component")
+    world.destroy(blank)
+    check(not blank.valid(), "destroy marks invalid immediately")
+
+    let p = world.instantiate("prefabs/crate.prefab.ron", vec3(-3, 4, 0))
+    check(p.valid() and p.has_component("rigid_body"), "instantiate prefab")
+    check(p.has_tag("crate"), "prefab tags")
+
+    let model = world.spawn_model("assets/models/textured_crate.glb", vec3(-6, 0, 4))
+    check(model.valid() and model.children().len() == 1, "spawn_model root")
+    check(model.children()[0].children().len() == 2, "spawn_model hierarchy")
+    check(model.children()[0].children()[0].has_component("mesh_renderer"), "spawn_model meshes")
+
+    // ---- other scripts' fields
+    let spinner = world.find("Spinner")
+    check(spinner.valid(), "find spinner")
+    check(spinner.get_float("speed") > 0.0, "get_float field")
+    spinner.set_float("speed", 2.0)
+    check(near(spinner.get_float("speed"), 2.0), "set_float field")
+    check(spinner.get_vec3("glow").x > 0.0, "get_vec3 field")
+
+    // ---- lights
+    let lamp = world.find("Lamp A")
+    lamp.light_intensity = 12.0
+    check(near(lamp.light_intensity, 12.0), "light_intensity")
+    lamp.light_color = vec3(1, 0.5, 0.2)
+    check(near3(lamp.light_color, vec3(1, 0.5, 0.2)), "light_color")
+
+    // ---- physics queries
+    check(physics.raycast(vec3(0, 50, 0), vec3(0, -1, 0), 100.0), "raycast hits")
+    check(physics.hit_entity().valid(), "hit_entity")
+    check(physics.hit_normal().y > 0.9, "hit_normal")
+    check(physics.hit_distance() > 0.0, "hit_distance")
+    check(not physics.raycast(vec3(0, 50, 0), vec3(0, 1, 0), 10.0), "raycast miss")
+    check(physics.overlap_sphere(vec3(0, 0, 0), 1.0).len() >= 1, "overlap_sphere")
+    check(physics.gravity().y < 0.0, "gravity")
+
+    // ---- time & input (no input in headless runs)
+    check(time.fixed_delta() > 0.0, "fixed_delta")
+    check(near(time.scale(), 1.0), "time.scale")
+    check(not input.key_down("W"), "key_down")
+    check(not input.key_pressed("Space"), "key_pressed")
+    check(near(input.axis("A", "D"), 0.0), "axis")
+    check(not input.mouse_down(0), "mouse_down")
+    check(near(input.mouse_delta().x, 0.0), "mouse_delta")
+
+    // ---- audio
+    let voice = audio.play("assets/audio/beep.wav")
+    check(audio.is_playing(voice), "audio.play")
+    audio.set_volume(voice, 0.5)
+    audio.stop(voice)
+    check(not audio.is_playing(voice), "audio.stop")
+    let speaker = world.find("Speaker")
+    speaker.play_sound()
+    check(speaker.is_playing_sound(), "entity play_sound")
+
+    debug.line(vec3(0, 0, 0), vec3(0, 5, 0), vec3(1, 0, 0))
+}
+
+fn on_fixed_update(dt: float) {
+    check(near(dt, time.fixed_delta()), "fixed dt")
+}
+
+fn on_update(dt: float) {
+    frames += 1
+    if frames == 1 {
+        check(dt > 0.0, "dt positive")
+        check(time.frame() >= 1, "time.frame")
+    }
+    if frames == 120 {
+        check(spawned.position.y < 5.0, "spawned body falls")
+        spawned.velocity = vec3(1, 0, 0)
+        check(near(spawned.velocity.x, 1.0), "velocity set")
+        check(spawned.mass > 0.0, "mass")
+        spawned.apply_impulse(vec3(0, 1, 0))
+        let zone = world.find("Trigger Zone")
+        check(zone.get_int("entered") >= 1, "sensor trigger counted entries")
+        check(world.find_all("crate").len() >= 1, "crates alive")
+        check(world.find("Crate Spawner").get_int("spawned_total") >= 1, "spawner ran")
+        completed = true
+        print("API TEST: " + str(checks) + " checks, " + str(failures) + " failures")
+    }
+}

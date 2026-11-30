@@ -1,0 +1,32 @@
+// Drops crate prefabs at random positions and keeps at most `max_count`
+// alive, destroying the oldest (exercises arrays of entities).
+export var interval: float = 0.75
+export var max_count: int = 8
+export var spawned_total: int = 0
+
+var timer = 0.0
+var alive: [entity] = []
+
+fn on_update(dt: float) {
+    timer += dt
+    if timer < interval {
+        return
+    }
+    timer -= interval
+    let pos = self.world_position + vec3(math.random_range(-3.0, 3.0), 0.0, math.random_range(-3.0, 3.0))
+    let c = world.instantiate("prefabs/crate.prefab.ron", pos)
+    c.color = vec3(math.random(), math.random(), math.random())
+    alive.push(c)
+    spawned_total += 1
+    if alive.len() > max_count {
+        let oldest = alive[0]
+        if oldest.valid() {
+            world.destroy(oldest)
+        }
+        var rest: [entity] = []
+        for i in 1..alive.len() {
+            rest.push(alive[i])
+        }
+        alive = rest
+    }
+}

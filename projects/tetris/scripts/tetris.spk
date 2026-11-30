@@ -1,0 +1,250 @@
+// Tetris on a 10x20 board, rendered with a pool of cube entities.
+//
+// Controls: Left/Right move, Up rotates, Down soft-drops, Space hard-drops,
+// R restarts after game over. Game state is exported so tools and tests can
+// observe it (`ember-ctl script.fields`).
+
+export var score: int = 0
+export var lines: int = 0
+export var pieces: int = 0
+export var game_over: bool = false
+export var fall_interval: float = 0.6
+
+let W = 10
+let H = 20
+
+var board: [int] = []      // 0 = empty, otherwise piece kind + 1
+var cells: [entity] = []   // one cube per board cell
+var timer = 0.0
+var kind = 0
+var rot = 0
+var px = 3
+var py = 0                 // row of the piece's box; rows grow downward
+
+fn cell_pos(x: int, y: int) -> vec3 {
+    return vec3(float(x) - 4.5, 19.5 - float(y), 0.0)
+}
+
+fn color(k: int) -> vec3 {
+    if k == 0 { return vec3(0.1, 0.85, 0.95) }   // I
+    if k == 1 { return vec3(0.95, 0.85, 0.1) }   // O
+    if k == 2 { return vec3(0.65, 0.2, 0.9) }    // T
+    if k == 3 { return vec3(0.2, 0.85, 0.25) }   // S
+    if k == 4 { return vec3(0.9, 0.15, 0.15) }   // Z
+    if k == 5 { return vec3(0.15, 0.3, 0.95) }   // J
+    return vec3(0.95, 0.5, 0.1)                  // L
+}
+
+// Cells of a piece as flattened (x, y) pairs inside its box.
+fn base(k: int) -> [int] {
+    if k == 0 { return [0, 1, 1, 1, 2, 1, 3, 1] }
+    if k == 1 { return [1, 0, 2, 0, 1, 1, 2, 1] }
+    if k == 2 { return [1, 0, 0, 1, 1, 1, 2, 1] }
+    if k == 3 { return [1, 0, 2, 0, 0, 1, 1, 1] }
+    if k == 4 { return [0, 0, 1, 0, 1, 1, 2, 1] }
+    if k == 5 { return [0, 0, 0, 1, 1, 1, 2, 1] }
+    return [2, 0, 0, 1, 1, 1, 2, 1]
+}
+
+fn shape(k: int, r: int) -> [int] {
+    var c = base(k)
+    if k == 1 {
+        return c   // the O piece does not rotate
+    }
+    var n = 3
+    if k == 0 {
+        n = 4
+    }
+    for step in 0..(r % 4) {
+        var next: [int] = []
+        for i in 0..4 {
+            let x = c[i * 2]
+            let y = c[i * 2 + 1]
+            next.push(n - 1 - y)
+            next.push(x)
+        }
+        c = next
+    }
+    return c
+}
+
+fn fits(k: int, r: int, x: int, y: int) -> bool {
+    let c = shape(k, r)
+    for i in 0..4 {
+        let bx = x + c[i * 2]
+        let by = y + c[i * 2 + 1]
+        if bx < 0 or bx >= W or by >= H {
+            return false
+        }
+        if by >= 0 and board[by * W + bx] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn spawn_piece() {
+    kind = int(math.random() * 7.0)
+    if kind > 6 {
+        kind = 6
+    }
+    rot = 0
+    px = 3
+    py = 0
+    pieces += 1
+    if not fits(kind, rot, px, py) {
+        game_over = true
+        print("GAME OVER: score " + str(score) + ", lines " + str(lines))
+    }
+}
+
+fn clear_lines() {
+    var cleared = 0
+    var y = H - 1
+    while y >= 0 {
+        var full = true
+        for x in 0..W {
+            if board[y * W + x] == 0 {
+                full = false
+            }
+        }
+        if full {
+            cleared += 1
+            var yy = y
+            while yy > 0 {
+                for x in 0..W {
+                    board[yy * W + x] = board[(yy - 1) * W + x]
+                }
+                yy -= 1
+            }
+            for x in 0..W {
+                board[x] = 0
+            }
+        } else {
+            y -= 1
+        }
+    }
+    if cleared > 0 {
+        lines += cleared
+        let points = [0, 100, 300, 500, 800]
+        score += points[cleared]
+    }
+}
+
+fn lock_piece() {
+    let c = shape(kind, rot)
+    for i in 0..4 {
+        let bx = px + c[i * 2]
+        let by = py + c[i * 2 + 1]
+        if by >= 0 {
+            board[by * W + bx] = kind + 1
+        }
+    }
+    clear_lines()
+    spawn_piece()
+}
+
+fn step_down() {
+    if fits(kind, rot, px, py + 1) {
+        py += 1
+    } else {
+        lock_piece()
+    }
+}
+
+fn reset() {
+    for i in 0..W * H {
+        board[i] = 0
+    }
+    score = 0
+    lines = 0
+    pieces = 0
+    game_over = false
+    timer = 0.0
+    spawn_piece()
+}
+
+fn draw() {
+    for i in 0..W * H {
+        let k = board[i]
+        let c = cells[i]
+        c.visible = k != 0
+        if k != 0 {
+            c.color = color(k - 1) * 0.7
+            c.emissive = vec3(0, 0, 0)
+        }
+    }
+    if game_over {
+        return
+    }
+    let s = shape(kind, rot)
+    for i in 0..4 {
+        let bx = px + s[i * 2]
+        let by = py + s[i * 2 + 1]
+        if by >= 0 {
+            let c = cells[by * W + bx]
+            c.visible = true
+            c.color = color(kind)
+            c.emissive = color(kind) * 0.6
+        }
+    }
+}
+
+fn on_start() {
+    for i in 0..W * H {
+        board.push(0)
+        let c = world.spawn_primitive("cube", cell_pos(i % W, i / W))
+        c.name = "Cell"
+        c.scale = vec3(0.94, 0.94, 0.94)
+        c.parent = self
+        cells.push(c)
+    }
+    spawn_piece()
+    draw()
+}
+
+fn on_update(dt: float) {
+    if game_over {
+        if input.key_pressed("R") {
+            reset()
+        }
+        draw()
+        return
+    }
+    if input.key_pressed("Left") and fits(kind, rot, px - 1, py) {
+        px -= 1
+    }
+    if input.key_pressed("Right") and fits(kind, rot, px + 1, py) {
+        px += 1
+    }
+    if input.key_pressed("Up") {
+        let r = (rot + 1) % 4
+        // Simple wall kicks: try in place, then one cell left/right.
+        if fits(kind, r, px, py) {
+            rot = r
+        } else if fits(kind, r, px - 1, py) {
+            rot = r
+            px -= 1
+        } else if fits(kind, r, px + 1, py) {
+            rot = r
+            px += 1
+        }
+    }
+    if input.key_pressed("Space") {
+        while fits(kind, rot, px, py + 1) {
+            py += 1
+        }
+        score += 2
+        lock_piece()
+    }
+    var interval = fall_interval
+    if input.key_down("Down") {
+        interval = fall_interval * 0.1
+    }
+    timer += dt
+    if timer >= interval {
+        timer -= interval
+        step_down()
+    }
+    draw()
+}

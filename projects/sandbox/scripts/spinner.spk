@@ -1,0 +1,12 @@
+// Rotates the entity and pulses its emissive glow.
+export var speed: float = 1.5
+export var glow: vec3 = vec3(1.0, 0.45, 0.1)
+
+var t = 0.0
+
+fn on_update(dt: float) {
+    t += dt
+    self.rotation = self.rotation * quat.from_euler(0.0, speed * dt, 0.0)
+    let pulse = (math.sin(t * 3.0) + 1.0) * 0.5
+    self.emissive = glow * (2.0 + pulse * 6.0)
+}

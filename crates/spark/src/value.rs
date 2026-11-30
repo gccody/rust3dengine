@@ -1,0 +1,418 @@
+//! Runtime values.
+//!
+//! [`Value`] is the unit of data stored in VM registers, globals, arrays and
+//! passed across the host boundary. Scalars, vectors, quaternions and entity
+//! handles are stored inline (no heap allocation). Strings and arrays are
+//! reference counted (`Rc`), which gives deterministic, pause-free memory
+//! management: memory is released exactly when the last reference goes away.
+//! Spark's static types guarantee that an array can never (directly or
+//! indirectly) contain itself, so reference cycles — and therefore leaks —
+//! are impossible.
+
+use crate::types::Type;
+use glam::{Quat, Vec2, Vec3};
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+
+/// The handle value that denotes "no entity" (the default value of an
+/// `entity` variable). `e.valid()` is `false` exactly for this handle unless
+/// the host overrides `valid`.
+pub const INVALID_ENTITY: u64 = 0;
+
+/// Shared, mutable array storage.
+pub type ArrayRef = Rc<RefCell<Vec<Value>>>;
+
+/// A Spark runtime value.
+#[derive(Clone, Debug, Default)]
+pub enum Value {
+    /// The `unit` value.
+    #[default]
+    Unit,
+    /// `bool`
+    Bool(bool),
+    /// `int`
+    Int(i64),
+    /// `float`
+    Float(f64),
+    /// `vec2`
+    Vec2(Vec2),
+    /// `vec3`
+    Vec3(Vec3),
+    /// `quat`
+    Quat(Quat),
+    /// `entity` handle (opaque to Spark).
+    Entity(u64),
+    /// `str` (immutable, shared).
+    Str(Rc<str>),
+    /// `[T]` (mutable, shared by reference).
+    Array(ArrayRef),
+}
+
+impl Value {
+    /// Creates a string value.
+    #[must_use]
+    pub fn str(s: &str) -> Value {
+        Value::Str(Rc::from(s))
+    }
+
+    /// Creates an array value from elements.
+    #[must_use]
+    pub fn array(items: Vec<Value>) -> Value {
+        Value::Array(Rc::new(RefCell::new(items)))
+    }
+
+    /// Returns the `bool` payload.
+    #[must_use]
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the `int` payload.
+    #[must_use]
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Value::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the `float` payload (strict: an `Int` returns `None`).
+    #[must_use]
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Value::Float(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the `vec2` payload.
+    #[must_use]
+    pub fn as_vec2(&self) -> Option<Vec2> {
+        match self {
+            Value::Vec2(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the `vec3` payload.
+    #[must_use]
+    pub fn as_vec3(&self) -> Option<Vec3> {
+        match self {
+            Value::Vec3(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the `quat` payload.
+    #[must_use]
+    pub fn as_quat(&self) -> Option<Quat> {
+        match self {
+            Value::Quat(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the `entity` handle.
+    #[must_use]
+    pub fn as_entity(&self) -> Option<u64> {
+        match self {
+            Value::Entity(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the string payload.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Returns the shared array storage.
+    #[must_use]
+    pub fn as_array(&self) -> Option<&ArrayRef> {
+        match self {
+            Value::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for [`Value::Unit`].
+    #[must_use]
+    pub fn is_unit(&self) -> bool {
+        matches!(self, Value::Unit)
+    }
+
+    /// Short name of the value's runtime kind (`"int"`, `"array"`, ...).
+    #[must_use]
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Value::Unit => "unit",
+            Value::Bool(_) => "bool",
+            Value::Int(_) => "int",
+            Value::Float(_) => "float",
+            Value::Vec2(_) => "vec2",
+            Value::Vec3(_) => "vec3",
+            Value::Quat(_) => "quat",
+            Value::Entity(_) => "entity",
+            Value::Str(_) => "str",
+            Value::Array(_) => "array",
+        }
+    }
+
+    /// Checks the value's variant against `ty` without inspecting array
+    /// elements (O(1)).
+    #[must_use]
+    pub fn shallow_matches(&self, ty: &Type) -> bool {
+        matches!(
+            (self, ty),
+            (Value::Unit, Type::Unit)
+                | (Value::Bool(_), Type::Bool)
+                | (Value::Int(_), Type::Int)
+                | (Value::Float(_), Type::Float)
+                | (Value::Vec2(_), Type::Vec2)
+                | (Value::Vec3(_), Type::Vec3)
+                | (Value::Quat(_), Type::Quat)
+                | (Value::Entity(_), Type::Entity)
+                | (Value::Str(_), Type::Str)
+                | (Value::Array(_), Type::Array(_))
+        )
+    }
+
+    /// Checks the value against `ty`, recursively checking array elements.
+    #[must_use]
+    pub fn matches_type(&self, ty: &Type) -> bool {
+        match (self, ty) {
+            (Value::Array(items), Type::Array(elem)) => match items.try_borrow() {
+                Ok(items) => items.iter().all(|v| v.matches_type(elem)),
+                Err(_) => false,
+            },
+            _ => self.shallow_matches(ty),
+        }
+    }
+
+    /// Converts the value to `ty` if it matches, widening `Int` to `Float`
+    /// when a `float` is expected. Used at the host boundary.
+    #[must_use]
+    pub fn coerce_to(self, ty: &Type) -> Option<Value> {
+        match (self, ty) {
+            #[allow(clippy::cast_precision_loss)]
+            (Value::Int(v), Type::Float) => Some(Value::Float(v as f64)),
+            (v, ty) if v.matches_type(ty) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Appends the [`Display`](fmt::Display) form of the value to `out`,
+    /// stopping as soon as `out` would exceed `limit` bytes. Returns `false`
+    /// if the limit was hit (`out` then holds a truncated prefix). This
+    /// never allocates more than `limit` bytes, even for arrays containing
+    /// huge strings.
+    pub(crate) fn write_bounded(&self, out: &mut String, limit: usize) -> bool {
+        struct Bounded<'a> {
+            out: &'a mut String,
+            limit: usize,
+        }
+        impl fmt::Write for Bounded<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if self.out.len() + s.len() > self.limit {
+                    return Err(fmt::Error);
+                }
+                self.out.push_str(s);
+                Ok(())
+            }
+        }
+        fmt::write(&mut Bounded { out, limit }, format_args!("{self}")).is_ok()
+    }
+
+    fn fmt_inner(&self, f: &mut fmt::Formatter<'_>, quoted: bool) -> fmt::Result {
+        match self {
+            Value::Unit => f.write_str("()"),
+            Value::Bool(v) => write!(f, "{v}"),
+            Value::Int(v) => write!(f, "{v}"),
+            Value::Float(v) => write!(f, "{v:?}"),
+            Value::Vec2(v) => write!(f, "vec2({:?}, {:?})", v.x, v.y),
+            Value::Vec3(v) => write!(f, "vec3({:?}, {:?}, {:?})", v.x, v.y, v.z),
+            Value::Quat(q) => write!(f, "quat({:?}, {:?}, {:?}, {:?})", q.x, q.y, q.z, q.w),
+            Value::Entity(e) => write!(f, "entity({e})"),
+            Value::Str(s) if quoted => write!(f, "{:?}", &**s),
+            Value::Str(s) => f.write_str(s),
+            Value::Array(items) => {
+                let Ok(items) = items.try_borrow() else {
+                    return f.write_str("[<borrowed>]");
+                };
+                f.write_str("[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    item.fmt_inner(f, true)?;
+                }
+                f.write_str("]")
+            }
+        }
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Unit, Value::Unit) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Vec2(a), Value::Vec2(b)) => a == b,
+            (Value::Vec3(a), Value::Vec3(b)) => a == b,
+            (Value::Quat(a), Value::Quat(b)) => a == b,
+            (Value::Entity(a), Value::Entity(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Array(a), Value::Array(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return true;
+                }
+                match (a.try_borrow(), b.try_borrow()) {
+                    (Ok(a), Ok(b)) => *a == *b,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    /// Formats the value the way `print` and `str()` show it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_inner(f, false)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Self {
+        Value::Bool(v)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(v: i64) -> Self {
+        Value::Int(v)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(v: f64) -> Self {
+        Value::Float(v)
+    }
+}
+
+impl From<Vec2> for Value {
+    fn from(v: Vec2) -> Self {
+        Value::Vec2(v)
+    }
+}
+
+impl From<Vec3> for Value {
+    fn from(v: Vec3) -> Self {
+        Value::Vec3(v)
+    }
+}
+
+impl From<Quat> for Value {
+    fn from(v: Quat) -> Self {
+        Value::Quat(v)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(v: &str) -> Self {
+        Value::str(v)
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Self {
+        Value::Str(Rc::from(v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessors() {
+        assert_eq!(Value::Bool(true).as_bool(), Some(true));
+        assert_eq!(Value::Int(3).as_int(), Some(3));
+        assert_eq!(Value::Int(3).as_float(), None);
+        assert_eq!(Value::Float(2.5).as_float(), Some(2.5));
+        assert_eq!(Value::Vec2(Vec2::ONE).as_vec2(), Some(Vec2::ONE));
+        assert_eq!(Value::Vec3(Vec3::X).as_vec3(), Some(Vec3::X));
+        assert_eq!(Value::Quat(Quat::IDENTITY).as_quat(), Some(Quat::IDENTITY));
+        assert_eq!(Value::Entity(9).as_entity(), Some(9));
+        assert_eq!(Value::str("hi").as_str(), Some("hi"));
+        assert!(Value::array(vec![]).as_array().is_some());
+        assert!(Value::Unit.is_unit());
+        assert_eq!(Value::Unit.as_int(), None);
+    }
+
+    #[test]
+    fn display() {
+        assert_eq!(Value::Float(1.0).to_string(), "1.0");
+        assert_eq!(Value::Float(0.25).to_string(), "0.25");
+        assert_eq!(Value::Int(-4).to_string(), "-4");
+        assert_eq!(
+            Value::Vec3(Vec3::new(1.0, 2.5, -3.0)).to_string(),
+            "vec3(1.0, 2.5, -3.0)"
+        );
+        assert_eq!(Value::Entity(7).to_string(), "entity(7)");
+        assert_eq!(Value::str("a\"b").to_string(), "a\"b");
+        let arr = Value::array(vec![Value::Int(1), Value::str("x")]);
+        assert_eq!(arr.to_string(), "[1, \"x\"]");
+        assert_eq!(Value::Unit.to_string(), "()");
+    }
+
+    #[test]
+    fn bounded_formatting_stops_early() {
+        let big = Value::str(&"x".repeat(1000));
+        let arr = Value::array(vec![big.clone(); 1000]);
+        let mut out = String::new();
+        assert!(!arr.write_bounded(&mut out, 5000));
+        assert!(out.len() <= 5000);
+        let mut out = String::from("> ");
+        assert!(Value::Int(42).write_bounded(&mut out, 100));
+        assert_eq!(out, "> 42");
+    }
+
+    #[test]
+    fn equality() {
+        assert_eq!(Value::str("a"), Value::str("a"));
+        assert_ne!(Value::Int(1), Value::Float(1.0));
+        let a = Value::array(vec![Value::Int(1)]);
+        let b = Value::array(vec![Value::Int(1)]);
+        assert_eq!(a, b);
+        assert_eq!(a, a.clone());
+        assert_ne!(Value::Float(f64::NAN), Value::Float(f64::NAN));
+    }
+
+    #[test]
+    fn type_matching_and_coercion() {
+        let arr = Value::array(vec![Value::Int(1), Value::Float(2.0)]);
+        assert!(arr.shallow_matches(&Type::array(Type::Int)));
+        assert!(!arr.matches_type(&Type::array(Type::Int)));
+        assert_eq!(
+            Value::Int(2).coerce_to(&Type::Float),
+            Some(Value::Float(2.0))
+        );
+        assert_eq!(Value::Float(2.0).coerce_to(&Type::Int), None);
+        assert_eq!(Value::str("s").kind_name(), "str");
+        assert_eq!(Value::from(3i64), Value::Int(3));
+        assert_eq!(Value::from("x"), Value::str("x"));
+        assert_eq!(Value::from(String::from("y")), Value::str("y"));
+    }
+}

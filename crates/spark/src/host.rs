@@ -1,0 +1,628 @@
+//! The host binding registry: how the engine exposes functions, entity
+//! properties/methods and lifecycle hooks to scripts.
+//!
+//! All bindings are registered with **static signatures**. The compiler
+//! type-checks script calls against them and lowers every call to an index
+//! into the compiled module's import table, so there is no name lookup or
+//! dynamic type dispatch at runtime.
+//!
+//! The registry is generic over the host context type `C`, a value the host
+//! passes (as `&mut C`) to every script invocation and which is forwarded to
+//! every host function.
+
+use crate::builtins;
+use crate::lexer::TokenKind;
+use crate::types::Type;
+use crate::value::Value;
+use std::collections::HashMap;
+use std::fmt;
+use std::rc::Rc;
+
+/// A host function callable from scripts.
+///
+/// Receives the host context and the arguments (for methods and property
+/// accessors the receiver comes first). Returning `Err(message)` aborts the
+/// script with a [`RuntimeError`](crate::RuntimeError) located at the call.
+pub type HostFn<C> = Rc<dyn Fn(&mut C, &[Value]) -> Result<Value, String>>;
+
+/// Identifies a registered host function (or property accessor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostFnId(pub(crate) u32);
+
+impl HostFnId {
+    /// The dense index of this function within its registry.
+    #[must_use]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Identifies a declared lifecycle hook. Modules compiled against the same
+/// registry share hook ids, so the host can resolve hook names once and
+/// call [`Instance::call_hook_id`](crate::Instance::call_hook_id) every
+/// frame without any string lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HookId(pub(crate) u32);
+
+impl HookId {
+    /// The dense index of this hook within its registry.
+    #[must_use]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Errors reported when registering an invalid binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryError {
+    /// The name is not a valid Spark identifier (or is a keyword).
+    InvalidName(String),
+    /// The name collides with a builtin function, module, method or field.
+    Reserved(String),
+    /// A binding with this name already exists.
+    Duplicate(String),
+    /// A parameter or property type is not allowed (e.g. `unit` parameter).
+    InvalidType(String),
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegistryError::InvalidName(n) => write!(f, "`{n}` is not a valid identifier"),
+            RegistryError::Reserved(n) => write!(f, "`{n}` is reserved by a Spark builtin"),
+            RegistryError::Duplicate(n) => write!(f, "`{n}` is already registered"),
+            RegistryError::InvalidType(m) => write!(f, "invalid type: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+/// A registered host callable.
+pub(crate) struct HostEntry<C> {
+    /// Qualified display name, e.g. `input.key_down` or `entity.position`.
+    pub(crate) name: String,
+    /// Parameter types including the receiver for methods/accessors.
+    pub(crate) params: Vec<Type>,
+    /// Return type.
+    pub(crate) ret: Type,
+    /// The implementation.
+    pub(crate) func: HostFn<C>,
+}
+
+/// A registered property.
+#[derive(Clone, Debug)]
+pub(crate) struct PropertyEntry {
+    pub(crate) ty: Type,
+    pub(crate) getter: u32,
+    pub(crate) setter: Option<u32>,
+}
+
+/// A declared lifecycle hook signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookDecl {
+    /// Hook function name, e.g. `on_update`.
+    pub name: String,
+    /// Required parameter types.
+    pub params: Vec<Type>,
+}
+
+/// Hook ids of the standard engine hooks registered by
+/// [`HostRegistry::register_standard_hooks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandardHooks {
+    /// `fn on_start()`
+    pub on_start: HookId,
+    /// `fn on_update(dt: float)`
+    pub on_update: HookId,
+    /// `fn on_fixed_update(dt: float)`
+    pub on_fixed_update: HookId,
+    /// `fn on_collision(other: entity)`
+    pub on_collision: HookId,
+    /// `fn on_collision_end(other: entity)`
+    pub on_collision_end: HookId,
+    /// `fn on_destroy()`
+    pub on_destroy: HookId,
+}
+
+/// Registry of host bindings, generic over the host context type `C`.
+pub struct HostRegistry<C> {
+    pub(crate) entries: Vec<HostEntry<C>>,
+    globals: HashMap<String, u32>,
+    modules: HashMap<String, HashMap<String, u32>>,
+    methods: HashMap<Type, HashMap<String, u32>>,
+    properties: HashMap<Type, HashMap<String, PropertyEntry>>,
+    hooks: Vec<HookDecl>,
+    hook_map: HashMap<String, u32>,
+}
+
+impl<C> Default for HostRegistry<C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<C> fmt::Debug for HostRegistry<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+        f.debug_struct("HostRegistry")
+            .field("functions", &names)
+            .field("hooks", &self.hooks)
+            .finish()
+    }
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.bytes();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && TokenKind::keyword(name).is_none()
+}
+
+fn check_name(name: &str) -> Result<(), RegistryError> {
+    if is_identifier(name) {
+        Ok(())
+    } else {
+        Err(RegistryError::InvalidName(name.to_string()))
+    }
+}
+
+fn check_value_type(ty: &Type, what: &str) -> Result<(), RegistryError> {
+    match ty {
+        Type::Unit => Err(RegistryError::InvalidType(format!(
+            "{what} cannot have type `unit`"
+        ))),
+        Type::Array(e) => check_value_type(e, what),
+        _ => Ok(()),
+    }
+}
+
+fn check_return_type(ty: &Type) -> Result<(), RegistryError> {
+    match ty {
+        Type::Unit => Ok(()),
+        other => check_value_type(other, "a return value"),
+    }
+}
+
+impl<C> HostRegistry<C> {
+    /// Creates an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            globals: HashMap::new(),
+            modules: HashMap::new(),
+            methods: HashMap::new(),
+            properties: HashMap::new(),
+            hooks: Vec::new(),
+            hook_map: HashMap::new(),
+        }
+    }
+
+    fn push_entry(
+        &mut self,
+        name: String,
+        params: Vec<Type>,
+        ret: Type,
+        func: HostFn<C>,
+    ) -> HostFnId {
+        let id = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        self.entries.push(HostEntry {
+            name,
+            params,
+            ret,
+            func,
+        });
+        HostFnId(id)
+    }
+
+    fn check_signature(params: &[Type], ret: &Type) -> Result<(), RegistryError> {
+        for p in params {
+            check_value_type(p, "a parameter")?;
+        }
+        check_return_type(ret)
+    }
+
+    /// Registers a module function callable as `module.name(args)`.
+    ///
+    /// # Errors
+    /// Fails if a name is invalid, the module is a builtin module (`math`,
+    /// `vec2`, `vec3`, `quat`), the function already exists, or a parameter
+    /// has type `unit`.
+    pub fn function<F>(
+        &mut self,
+        module: &str,
+        name: &str,
+        params: &[Type],
+        ret: Type,
+        f: F,
+    ) -> Result<HostFnId, RegistryError>
+    where
+        F: Fn(&mut C, &[Value]) -> Result<Value, String> + 'static,
+    {
+        check_name(module)?;
+        check_name(name)?;
+        if builtins::BUILTIN_MODULES.contains(&module) {
+            return Err(RegistryError::Reserved(module.to_string()));
+        }
+        Self::check_signature(params, &ret)?;
+        let qualified = format!("{module}.{name}");
+        if self
+            .modules
+            .get(module)
+            .is_some_and(|m| m.contains_key(name))
+        {
+            return Err(RegistryError::Duplicate(qualified));
+        }
+        let id = self.push_entry(qualified, params.to_vec(), ret, Rc::new(f));
+        self.modules
+            .entry(module.to_string())
+            .or_default()
+            .insert(name.to_string(), id.0);
+        Ok(id)
+    }
+
+    /// Registers a global function callable as `name(args)`.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid, collides with a builtin function
+    /// (`print`, `vec3`, `int`, ...), already exists, or a parameter has type
+    /// `unit`.
+    pub fn global_function<F>(
+        &mut self,
+        name: &str,
+        params: &[Type],
+        ret: Type,
+        f: F,
+    ) -> Result<HostFnId, RegistryError>
+    where
+        F: Fn(&mut C, &[Value]) -> Result<Value, String> + 'static,
+    {
+        check_name(name)?;
+        if builtins::BUILTIN_FUNCTIONS.contains(&name) {
+            return Err(RegistryError::Reserved(name.to_string()));
+        }
+        Self::check_signature(params, &ret)?;
+        if self.globals.contains_key(name) {
+            return Err(RegistryError::Duplicate(name.to_string()));
+        }
+        let id = self.push_entry(name.to_string(), params.to_vec(), ret, Rc::new(f));
+        self.globals.insert(name.to_string(), id.0);
+        Ok(id)
+    }
+
+    fn check_member(&self, receiver: &Type, name: &str) -> Result<(), RegistryError> {
+        check_name(name)?;
+        check_value_type(receiver, "a receiver")?;
+        let qualified = format!("{receiver}.{name}");
+        let overrides_valid = *receiver == Type::Entity && name == "valid";
+        if (builtins::has_method(receiver, name) && !overrides_valid)
+            || builtins::component_index(receiver, name).is_some()
+        {
+            return Err(RegistryError::Reserved(qualified));
+        }
+        let taken = self
+            .methods
+            .get(receiver)
+            .is_some_and(|m| m.contains_key(name))
+            || self
+                .properties
+                .get(receiver)
+                .is_some_and(|m| m.contains_key(name));
+        if taken {
+            return Err(RegistryError::Duplicate(qualified));
+        }
+        Ok(())
+    }
+
+    /// Registers a method callable as `receiver.name(args)`. The receiver is
+    /// passed to `f` as `args[0]`; `params` lists only the explicit
+    /// arguments.
+    ///
+    /// Registering `valid` on `entity` replaces the builtin `valid()` (which
+    /// only compares against [`INVALID_ENTITY`](crate::INVALID_ENTITY)) — use
+    /// this to make `e.valid()` check liveness.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid, collides with a builtin method/field of
+    /// the receiver type or with an existing method/property, or a type is
+    /// invalid.
+    pub fn method<F>(
+        &mut self,
+        receiver: Type,
+        name: &str,
+        params: &[Type],
+        ret: Type,
+        f: F,
+    ) -> Result<HostFnId, RegistryError>
+    where
+        F: Fn(&mut C, &[Value]) -> Result<Value, String> + 'static,
+    {
+        self.check_member(&receiver, name)?;
+        Self::check_signature(params, &ret)?;
+        let mut all = Vec::with_capacity(params.len() + 1);
+        all.push(receiver.clone());
+        all.extend_from_slice(params);
+        let id = self.push_entry(format!("{receiver}.{name}"), all, ret, Rc::new(f));
+        self.methods
+            .entry(receiver)
+            .or_default()
+            .insert(name.to_string(), id.0);
+        Ok(id)
+    }
+
+    /// Registers a read-write property `receiver.name` of type `ty`.
+    ///
+    /// `getter` receives `[receiver]` and must return a value of type `ty`;
+    /// `setter` receives `[receiver, value]` and should return `Value::Unit`.
+    /// Compound assignments (`e.position += v`) and component writes
+    /// (`e.position.y = 1.0`) are compiled to get → modify → set.
+    ///
+    /// # Errors
+    /// See [`HostRegistry::method`].
+    pub fn property<G, S>(
+        &mut self,
+        receiver: Type,
+        name: &str,
+        ty: Type,
+        getter: G,
+        setter: S,
+    ) -> Result<(HostFnId, HostFnId), RegistryError>
+    where
+        G: Fn(&mut C, &[Value]) -> Result<Value, String> + 'static,
+        S: Fn(&mut C, &[Value]) -> Result<Value, String> + 'static,
+    {
+        let (get, set) =
+            self.add_property(receiver, name, ty, Rc::new(getter), Some(Rc::new(setter)))?;
+        Ok((get, set.unwrap_or(get)))
+    }
+
+    /// Registers a read-only property `receiver.name` of type `ty`.
+    /// Assigning to it is a compile error.
+    ///
+    /// # Errors
+    /// See [`HostRegistry::method`].
+    pub fn readonly_property<G>(
+        &mut self,
+        receiver: Type,
+        name: &str,
+        ty: Type,
+        getter: G,
+    ) -> Result<HostFnId, RegistryError>
+    where
+        G: Fn(&mut C, &[Value]) -> Result<Value, String> + 'static,
+    {
+        self.add_property(receiver, name, ty, Rc::new(getter), None)
+            .map(|(get, _)| get)
+    }
+
+    fn add_property(
+        &mut self,
+        receiver: Type,
+        name: &str,
+        ty: Type,
+        getter: HostFn<C>,
+        setter: Option<HostFn<C>>,
+    ) -> Result<(HostFnId, Option<HostFnId>), RegistryError> {
+        self.check_member(&receiver, name)?;
+        check_value_type(&ty, "a property")?;
+        let qualified = format!("{receiver}.{name}");
+        let get = self.push_entry(
+            qualified.clone(),
+            vec![receiver.clone()],
+            ty.clone(),
+            getter,
+        );
+        let set = setter
+            .map(|s| self.push_entry(qualified, vec![receiver.clone(), ty.clone()], Type::Unit, s));
+        self.properties.entry(receiver).or_default().insert(
+            name.to_string(),
+            PropertyEntry {
+                ty,
+                getter: get.0,
+                setter: set.map(|s| s.0),
+            },
+        );
+        Ok((get, set))
+    }
+
+    /// Declares a lifecycle hook. Scripts may define a function with this
+    /// name; if they do, its parameters must match `params` exactly and it
+    /// must return `unit`, otherwise compilation fails.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid, already declared, or a parameter type is
+    /// invalid.
+    pub fn hook(&mut self, name: &str, params: &[Type]) -> Result<HookId, RegistryError> {
+        check_name(name)?;
+        for p in params {
+            check_value_type(p, "a hook parameter")?;
+        }
+        if self.hook_map.contains_key(name) {
+            return Err(RegistryError::Duplicate(name.to_string()));
+        }
+        let id = u32::try_from(self.hooks.len()).unwrap_or(u32::MAX);
+        self.hooks.push(HookDecl {
+            name: name.to_string(),
+            params: params.to_vec(),
+        });
+        self.hook_map.insert(name.to_string(), id);
+        Ok(HookId(id))
+    }
+
+    /// Declares the standard engine hooks: `on_start()`,
+    /// `on_update(dt: float)`, `on_fixed_update(dt: float)`,
+    /// `on_collision(other: entity)`, `on_collision_end(other: entity)` and
+    /// `on_destroy()`.
+    ///
+    /// # Errors
+    /// Fails if any of them was already declared.
+    pub fn register_standard_hooks(&mut self) -> Result<StandardHooks, RegistryError> {
+        Ok(StandardHooks {
+            on_start: self.hook("on_start", &[])?,
+            on_update: self.hook("on_update", &[Type::Float])?,
+            on_fixed_update: self.hook("on_fixed_update", &[Type::Float])?,
+            on_collision: self.hook("on_collision", &[Type::Entity])?,
+            on_collision_end: self.hook("on_collision_end", &[Type::Entity])?,
+            on_destroy: self.hook("on_destroy", &[])?,
+        })
+    }
+
+    /// Looks up a declared hook by name.
+    #[must_use]
+    pub fn hook_id(&self, name: &str) -> Option<HookId> {
+        self.hook_map.get(name).map(|&i| HookId(i))
+    }
+
+    /// All declared hooks, indexed by [`HookId::index`].
+    #[must_use]
+    pub fn hooks(&self) -> &[HookDecl] {
+        &self.hooks
+    }
+
+    /// Returns `true` if a host module with this name exists.
+    #[must_use]
+    pub fn has_module(&self, module: &str) -> bool {
+        self.modules.contains_key(module)
+    }
+
+    /// Number of registered callables (functions, methods and accessors).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if nothing callable has been registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn module_names(&self) -> impl Iterator<Item = &str> {
+        self.modules.keys().map(String::as_str)
+    }
+
+    pub(crate) fn lookup_global(&self, name: &str) -> Option<u32> {
+        self.globals.get(name).copied()
+    }
+
+    pub(crate) fn lookup_module_fn(&self, module: &str, name: &str) -> Option<u32> {
+        self.modules.get(module)?.get(name).copied()
+    }
+
+    pub(crate) fn lookup_method(&self, receiver: &Type, name: &str) -> Option<u32> {
+        self.methods.get(receiver)?.get(name).copied()
+    }
+
+    pub(crate) fn lookup_property(&self, receiver: &Type, name: &str) -> Option<&PropertyEntry> {
+        self.properties.get(receiver)?.get(name)
+    }
+
+    pub(crate) fn entry(&self, id: u32) -> Option<&HostEntry<C>> {
+        self.entries.get(id as usize)
+    }
+
+    pub(crate) fn hook_decl(&self, name: &str) -> Option<(u32, &HookDecl)> {
+        let id = *self.hook_map.get(name)?;
+        self.hooks.get(id as usize).map(|h| (id, h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop(_: &mut (), _: &[Value]) -> Result<Value, String> {
+        Ok(Value::Unit)
+    }
+
+    #[test]
+    fn registration_and_lookup() {
+        let mut r: HostRegistry<()> = HostRegistry::new();
+        assert!(r.is_empty());
+        let f = r
+            .function("input", "key_down", &[Type::Str], Type::Bool, noop)
+            .unwrap();
+        assert_eq!(f.index(), 0);
+        assert_eq!(r.lookup_module_fn("input", "key_down"), Some(0));
+        assert!(r.has_module("input"));
+        let g = r.global_function("spawn", &[], Type::Entity, noop).unwrap();
+        assert_eq!(r.lookup_global("spawn"), Some(g.0));
+        let (get, set) = r
+            .property(Type::Entity, "position", Type::Vec3, noop, noop)
+            .unwrap();
+        let p = r.lookup_property(&Type::Entity, "position").unwrap();
+        assert_eq!((p.getter, p.setter), (get.0, Some(set.0)));
+        let m = r
+            .method(Type::Entity, "apply_force", &[Type::Vec3], Type::Unit, noop)
+            .unwrap();
+        assert_eq!(r.entry(m.0).unwrap().params, vec![Type::Entity, Type::Vec3]);
+        assert_eq!(r.len(), 5);
+        let h = r.hook("on_update", &[Type::Float]).unwrap();
+        assert_eq!(r.hook_id("on_update"), Some(h));
+        assert_eq!(r.hooks()[0].params, vec![Type::Float]);
+        assert!(format!("{r:?}").contains("input.key_down"));
+    }
+
+    #[test]
+    fn rejects_invalid_registrations() {
+        let mut r: HostRegistry<()> = HostRegistry::new();
+        assert_eq!(
+            r.function("math", "foo", &[], Type::Unit, noop),
+            Err(RegistryError::Reserved("math".into()))
+        );
+        assert_eq!(
+            r.function("in put", "x", &[], Type::Unit, noop),
+            Err(RegistryError::InvalidName("in put".into()))
+        );
+        assert_eq!(
+            r.global_function("if", &[], Type::Unit, noop),
+            Err(RegistryError::InvalidName("if".into()))
+        );
+        assert_eq!(
+            r.global_function("print", &[], Type::Unit, noop),
+            Err(RegistryError::Reserved("print".into()))
+        );
+        assert!(matches!(
+            r.global_function("f", &[Type::Unit], Type::Unit, noop),
+            Err(RegistryError::InvalidType(_))
+        ));
+        assert!(matches!(
+            r.method(Type::Vec3, "length", &[], Type::Float, noop),
+            Err(RegistryError::Reserved(_))
+        ));
+        assert!(matches!(
+            r.readonly_property(Type::Vec3, "x", Type::Float, noop),
+            Err(RegistryError::Reserved(_))
+        ));
+        r.global_function("f", &[], Type::Unit, noop).unwrap();
+        assert_eq!(
+            r.global_function("f", &[], Type::Unit, noop),
+            Err(RegistryError::Duplicate("f".into()))
+        );
+        r.readonly_property(Type::Entity, "name", Type::Str, noop)
+            .unwrap();
+        assert!(matches!(
+            r.method(Type::Entity, "name", &[], Type::Str, noop),
+            Err(RegistryError::Duplicate(_))
+        ));
+        // `valid` on entity may be overridden by the host.
+        assert!(
+            r.method(Type::Entity, "valid", &[], Type::Bool, noop)
+                .is_ok()
+        );
+        r.register_standard_hooks().unwrap();
+        assert!(matches!(
+            r.hook("on_start", &[]),
+            Err(RegistryError::Duplicate(_))
+        ));
+        assert!(
+            RegistryError::Reserved("x".into())
+                .to_string()
+                .contains("reserved")
+        );
+    }
+}

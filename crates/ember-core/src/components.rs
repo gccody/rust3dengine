@@ -1,0 +1,752 @@
+//! Built-in components.
+//!
+//! Every component is plain data with `serde` support so it can be stored in
+//! scene and prefab files, edited through the inspector and read or written
+//! over the JSON-RPC control server. Runtime-only state (for example the
+//! computed [`GlobalTransform`]) is not serialized.
+
+use std::collections::BTreeMap;
+
+use glam::{Affine3A, EulerRot, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
+use serde::{Deserialize, Serialize};
+
+use crate::EntityId;
+
+/// Human readable entity name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Name(pub String);
+
+/// Free-form tags used for gameplay queries (`world.find_by_tag`, `has_tag`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Tags(pub Vec<String>);
+
+impl Tags {
+    /// Returns `true` if `tag` is present.
+    pub fn contains(&self, tag: &str) -> bool {
+        self.0.iter().any(|t| t == tag)
+    }
+}
+
+/// Local transform relative to the parent entity (or the world for roots).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transform {
+    /// Translation in parent space.
+    pub translation: Vec3,
+    /// Rotation in parent space.
+    pub rotation: Quat,
+    /// Non-uniform scale.
+    pub scale: Vec3,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Transform {
+    /// The identity transform.
+    pub const IDENTITY: Transform = Transform {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+    };
+
+    /// A transform positioned at `translation`.
+    pub fn from_translation(translation: Vec3) -> Self {
+        Self {
+            translation,
+            ..Self::IDENTITY
+        }
+    }
+
+    /// Builder: sets the rotation.
+    pub fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// Builder: sets the scale.
+    pub fn with_scale(mut self, scale: Vec3) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Builder: rotates so that -Z points at `target` with the given `up`.
+    pub fn looking_at(mut self, target: Vec3, up: Vec3) -> Self {
+        self.rotation = look_rotation(target - self.translation, up).unwrap_or(self.rotation);
+        self
+    }
+
+    /// Local-to-parent matrix.
+    pub fn to_affine(&self) -> Affine3A {
+        Affine3A::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
+    }
+
+    /// Decomposes an affine matrix back into a transform.
+    pub fn from_affine(affine: &Affine3A) -> Self {
+        let (scale, rotation, translation) = affine.to_scale_rotation_translation();
+        Self {
+            translation,
+            rotation: rotation.normalize(),
+            scale,
+        }
+    }
+
+    /// Unit vector pointing forward (-Z) in parent space.
+    pub fn forward(&self) -> Vec3 {
+        self.rotation * Vec3::NEG_Z
+    }
+
+    /// Unit vector pointing right (+X) in parent space.
+    pub fn right(&self) -> Vec3 {
+        self.rotation * Vec3::X
+    }
+
+    /// Unit vector pointing up (+Y) in parent space.
+    pub fn up(&self) -> Vec3 {
+        self.rotation * Vec3::Y
+    }
+
+    /// Euler angles in degrees (YXZ order: yaw, then pitch, then roll) of
+    /// the rotation, as shown by the editor inspector.
+    pub fn euler_degrees(&self) -> Vec3 {
+        let (y, x, z) = self.rotation.to_euler(EulerRot::YXZ);
+        Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
+    }
+
+    /// Sets the rotation from inspector Euler angles in degrees (YXZ order).
+    pub fn set_euler_degrees(&mut self, degrees: Vec3) {
+        self.rotation = Quat::from_euler(
+            EulerRot::YXZ,
+            degrees.y.to_radians(),
+            degrees.x.to_radians(),
+            degrees.z.to_radians(),
+        );
+    }
+}
+
+/// Rotation whose -Z axis points along `forward` and whose +Y axis is as close
+/// to `up` as possible. Returns `None` if `forward` is zero. If `forward` is
+/// parallel to `up`, an alternative up axis is chosen.
+pub fn look_rotation(forward: Vec3, up: Vec3) -> Option<Quat> {
+    let f = forward.normalize_or_zero();
+    if f == Vec3::ZERO {
+        return None;
+    }
+    let mut right = f.cross(up);
+    if right.length_squared() < 1e-10 {
+        let alt = if f.y.abs() < 0.99 { Vec3::Y } else { Vec3::Z };
+        right = f.cross(alt);
+    }
+    let right = right.normalize();
+    let true_up = right.cross(f);
+    Some(Quat::from_mat3(&Mat3::from_cols(right, true_up, -f)).normalize())
+}
+
+/// World-space transform computed from the hierarchy each frame. Not serialized.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlobalTransform(pub Affine3A);
+
+impl Default for GlobalTransform {
+    fn default() -> Self {
+        Self(Affine3A::IDENTITY)
+    }
+}
+
+impl GlobalTransform {
+    /// World-space translation.
+    pub fn translation(&self) -> Vec3 {
+        self.0.translation.into()
+    }
+
+    /// Decomposed world transform.
+    pub fn to_transform(&self) -> Transform {
+        Transform::from_affine(&self.0)
+    }
+
+    /// World matrix.
+    pub fn matrix(&self) -> Mat4 {
+        Mat4::from(self.0)
+    }
+}
+
+/// Parent link. The child's [`Transform`] is relative to this entity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Parent(pub EntityId);
+
+/// Perspective camera. The active camera is the first enabled one with
+/// `primary = true` (or the first camera if none is primary).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Camera {
+    /// Vertical field of view in degrees.
+    pub fov_y_degrees: f32,
+    /// Near clip plane distance.
+    pub near: f32,
+    /// Far clip plane distance.
+    pub far: f32,
+    /// Preferred camera for rendering the game view.
+    pub primary: bool,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            fov_y_degrees: 60.0,
+            near: 0.1,
+            far: 500.0,
+            primary: true,
+        }
+    }
+}
+
+/// Built-in procedural mesh shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Primitive {
+    /// Unit cube centred at the origin (extent -0.5..0.5).
+    Cube,
+    /// Sphere of radius 0.5.
+    Sphere,
+    /// 1x1 plane in XZ facing +Y.
+    Plane,
+    /// Cylinder of radius 0.5 and height 1.
+    Cylinder,
+    /// Capsule of radius 0.5 and total height 2.
+    Capsule,
+    /// Cone of radius 0.5 and height 1.
+    Cone,
+}
+
+impl Primitive {
+    /// All primitives, in a stable order.
+    pub const ALL: [Primitive; 6] = [
+        Primitive::Cube,
+        Primitive::Sphere,
+        Primitive::Plane,
+        Primitive::Cylinder,
+        Primitive::Capsule,
+        Primitive::Cone,
+    ];
+}
+
+/// Where a renderable mesh comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MeshSource {
+    /// A procedural primitive.
+    Primitive(Primitive),
+    /// One node of a glTF/GLB asset (all of the node's primitives).
+    Gltf {
+        /// Project-relative asset path.
+        path: String,
+        /// Node index inside the glTF document.
+        node: usize,
+    },
+}
+
+impl Default for MeshSource {
+    fn default() -> Self {
+        Self::Primitive(Primitive::Cube)
+    }
+}
+
+/// PBR metallic-roughness material parameters.
+///
+/// For [`MeshSource::Gltf`] meshes the asset's own materials are used unless
+/// `override_asset` is set; in that case `base_color` still tints the asset
+/// material multiplicatively and `emissive` is added.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Material {
+    /// Linear RGBA base color (multiplied with the base color texture).
+    pub base_color: Vec4,
+    /// Metalness in `[0, 1]`.
+    pub metallic: f32,
+    /// Perceptual roughness in `[0, 1]`.
+    pub roughness: f32,
+    /// Linear emissive color.
+    pub emissive: Vec3,
+    /// Emissive multiplier (HDR).
+    pub emissive_strength: f32,
+    /// Optional base color texture (sRGB) asset path.
+    pub base_color_texture: Option<String>,
+    /// Optional metallic (B) / roughness (G) texture asset path.
+    pub metallic_roughness_texture: Option<String>,
+    /// Optional tangent-space normal map asset path.
+    pub normal_texture: Option<String>,
+    /// Optional ambient occlusion texture asset path.
+    pub occlusion_texture: Option<String>,
+    /// Optional emissive texture (sRGB) asset path.
+    pub emissive_texture: Option<String>,
+    /// Disable back-face culling.
+    pub double_sided: bool,
+    /// For glTF meshes: replace the asset material with this one.
+    pub override_asset: bool,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            base_color: Vec4::ONE,
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: Vec3::ZERO,
+            emissive_strength: 1.0,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+            double_sided: false,
+            override_asset: false,
+        }
+    }
+}
+
+impl Material {
+    /// A plain colored dielectric material.
+    pub fn color(rgb: Vec3) -> Self {
+        Self {
+            base_color: rgb.extend(1.0),
+            ..Self::default()
+        }
+    }
+
+    /// Iterates over the texture paths referenced by the material.
+    pub fn texture_paths(&self) -> impl Iterator<Item = &str> {
+        [
+            &self.base_color_texture,
+            &self.metallic_roughness_texture,
+            &self.normal_texture,
+            &self.occlusion_texture,
+            &self.emissive_texture,
+        ]
+        .into_iter()
+        .filter_map(|p| p.as_deref())
+    }
+}
+
+/// Renders a mesh with a material at the entity's global transform.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeshRenderer {
+    /// Mesh to draw.
+    pub mesh: MeshSource,
+    /// Material parameters.
+    pub material: Material,
+    /// Whether the mesh casts shadows from the directional light.
+    pub cast_shadows: bool,
+    /// Whether the mesh is drawn at all.
+    pub visible: bool,
+}
+
+impl Default for MeshRenderer {
+    fn default() -> Self {
+        Self {
+            mesh: MeshSource::default(),
+            material: Material::default(),
+            cast_shadows: true,
+            visible: true,
+        }
+    }
+}
+
+impl MeshRenderer {
+    /// A primitive with a material.
+    pub fn primitive(primitive: Primitive, material: Material) -> Self {
+        Self {
+            mesh: MeshSource::Primitive(primitive),
+            material,
+            ..Self::default()
+        }
+    }
+}
+
+/// Sun-like light shining along the entity's forward (-Z) axis.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DirectionalLight {
+    /// Linear RGB color.
+    pub color: Vec3,
+    /// Illuminance multiplier.
+    pub intensity: f32,
+    /// Render cascaded shadow maps for this light.
+    pub cast_shadows: bool,
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self {
+            color: Vec3::ONE,
+            intensity: 3.0,
+            cast_shadows: true,
+        }
+    }
+}
+
+/// Omnidirectional light with finite range.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PointLight {
+    /// Linear RGB color.
+    pub color: Vec3,
+    /// Intensity multiplier.
+    pub intensity: f32,
+    /// Distance at which the light fades to zero.
+    pub range: f32,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            color: Vec3::ONE,
+            intensity: 10.0,
+            range: 10.0,
+        }
+    }
+}
+
+/// How a rigid body is simulated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BodyType {
+    /// Fully simulated by forces, gravity and contacts.
+    #[default]
+    Dynamic,
+    /// Never moves.
+    Fixed,
+    /// Moved by setting its transform; pushes dynamic bodies.
+    KinematicPosition,
+    /// Moved by setting its velocity; pushes dynamic bodies.
+    KinematicVelocity,
+}
+
+/// Rigid body simulation parameters. Requires a [`Collider`] on the same entity
+/// (or on children) to interact with other bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RigidBody {
+    /// Simulation mode.
+    pub body_type: BodyType,
+    /// Additional mass in kilograms on top of collider density mass.
+    pub additional_mass: f32,
+    /// Linear velocity damping.
+    pub linear_damping: f32,
+    /// Angular velocity damping.
+    pub angular_damping: f32,
+    /// Gravity multiplier.
+    pub gravity_scale: f32,
+    /// Prevent rotation (useful for character controllers).
+    pub lock_rotations: bool,
+    /// Continuous collision detection for fast bodies.
+    pub ccd: bool,
+    /// Allow the body to fall asleep when at rest.
+    pub can_sleep: bool,
+}
+
+impl Default for RigidBody {
+    fn default() -> Self {
+        Self {
+            body_type: BodyType::Dynamic,
+            additional_mass: 0.0,
+            linear_damping: 0.0,
+            angular_damping: 0.05,
+            gravity_scale: 1.0,
+            lock_rotations: false,
+            ccd: false,
+            can_sleep: true,
+        }
+    }
+}
+
+/// Linear and angular velocity. Initial value when authored; kept in sync with
+/// the physics simulation at runtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Velocity {
+    /// Linear velocity (m/s, world space).
+    pub linear: Vec3,
+    /// Angular velocity (rad/s, world space).
+    pub angular: Vec3,
+}
+
+/// Collision shape (dimensions are scaled by the entity's global scale).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ColliderShape {
+    /// Axis-aligned box in local space.
+    Box {
+        /// Half extents.
+        half_extents: Vec3,
+    },
+    /// Sphere.
+    Sphere {
+        /// Radius.
+        radius: f32,
+    },
+    /// Y-aligned capsule.
+    Capsule {
+        /// Half height of the cylindrical part.
+        half_height: f32,
+        /// Radius.
+        radius: f32,
+    },
+    /// Y-aligned cylinder.
+    Cylinder {
+        /// Half height.
+        half_height: f32,
+        /// Radius.
+        radius: f32,
+    },
+}
+
+impl Default for ColliderShape {
+    fn default() -> Self {
+        Self::Box {
+            half_extents: Vec3::splat(0.5),
+        }
+    }
+}
+
+/// Collision geometry and surface properties.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Collider {
+    /// Shape.
+    pub shape: ColliderShape,
+    /// Offset of the shape from the entity origin (local space).
+    pub offset: Vec3,
+    /// Coulomb friction coefficient.
+    pub friction: f32,
+    /// Bounciness in `[0, 1]`.
+    pub restitution: f32,
+    /// Density used to compute mass (kg/m³).
+    pub density: f32,
+    /// Sensors detect overlaps but produce no contact forces.
+    pub is_sensor: bool,
+}
+
+impl Default for Collider {
+    fn default() -> Self {
+        Self {
+            shape: ColliderShape::default(),
+            offset: Vec3::ZERO,
+            friction: 0.5,
+            restitution: 0.0,
+            density: 1.0,
+            is_sensor: false,
+        }
+    }
+}
+
+/// A value stored in a script's exported field.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FieldValue {
+    /// Boolean.
+    Bool(bool),
+    /// 64-bit integer.
+    Int(i64),
+    /// 64-bit float.
+    Float(f64),
+    /// String.
+    Str(String),
+    /// 2D vector.
+    Vec2(Vec2),
+    /// 3D vector.
+    Vec3(Vec3),
+    /// Rotation.
+    Quat(Quat),
+    /// Entity reference (remapped on prefab instantiation).
+    Entity(EntityId),
+}
+
+/// Attaches a Spark script (`.spk`) to an entity.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Script {
+    /// Project-relative script path.
+    pub path: String,
+    /// Overrides for the script's `export` fields.
+    pub fields: BTreeMap<String, FieldValue>,
+    /// Disabled scripts are not run.
+    pub disabled: bool,
+}
+
+impl Script {
+    /// A script with no field overrides.
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Plays an audio clip from the entity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSource {
+    /// Project-relative audio file (wav, ogg, mp3, flac).
+    pub path: String,
+    /// Linear volume.
+    pub volume: f32,
+    /// Playback rate.
+    pub pitch: f32,
+    /// Loop the clip.
+    pub looping: bool,
+    /// Position the sound at the entity (3D attenuation and panning).
+    pub spatial: bool,
+    /// Start playing when play mode starts.
+    pub play_on_start: bool,
+    /// Distance at which spatial sounds become silent.
+    pub max_distance: f32,
+}
+
+impl Default for AudioSource {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            volume: 1.0,
+            pitch: 1.0,
+            looping: false,
+            spatial: true,
+            play_on_start: false,
+            max_distance: 50.0,
+        }
+    }
+}
+
+/// Marks the entity whose transform is used as the listener for spatial audio.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioListener {
+    /// Master volume applied to everything this listener hears.
+    pub volume: f32,
+}
+
+impl Default for AudioListener {
+    fn default() -> Self {
+        Self { volume: 1.0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transform_affine_round_trip() {
+        let t = Transform::from_translation(Vec3::new(1.0, 2.0, 3.0))
+            .with_rotation(Quat::from_rotation_y(0.7))
+            .with_scale(Vec3::new(2.0, 1.0, 0.5));
+        let back = Transform::from_affine(&t.to_affine());
+        assert!(back.translation.abs_diff_eq(t.translation, 1e-5));
+        assert!(back.rotation.abs_diff_eq(t.rotation, 1e-5));
+        assert!(back.scale.abs_diff_eq(t.scale, 1e-5));
+    }
+
+    #[test]
+    fn transform_directions() {
+        let t = Transform::IDENTITY;
+        assert!(t.forward().abs_diff_eq(Vec3::NEG_Z, 1e-6));
+        assert!(t.right().abs_diff_eq(Vec3::X, 1e-6));
+        assert!(t.up().abs_diff_eq(Vec3::Y, 1e-6));
+    }
+
+    #[test]
+    fn looking_at_points_forward_at_target() {
+        let t =
+            Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)).looking_at(Vec3::ZERO, Vec3::Y);
+        assert!(t.forward().abs_diff_eq(Vec3::NEG_Z, 1e-5));
+        let t =
+            Transform::from_translation(Vec3::new(3.0, 3.0, 3.0)).looking_at(Vec3::ZERO, Vec3::Y);
+        let expected = (-Vec3::new(3.0, 3.0, 3.0)).normalize();
+        assert!(t.forward().abs_diff_eq(expected, 1e-5));
+    }
+
+    #[test]
+    fn look_rotation_handles_parallel_up() {
+        let q = look_rotation(Vec3::Y, Vec3::Y).unwrap();
+        assert!((q * Vec3::NEG_Z).abs_diff_eq(Vec3::Y, 1e-5));
+        let q = look_rotation(Vec3::NEG_Y, Vec3::Y).unwrap();
+        assert!((q * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Y, 1e-5));
+        assert!(look_rotation(Vec3::ZERO, Vec3::Y).is_none());
+        let q = look_rotation(Vec3::X, Vec3::Y).unwrap();
+        assert!((q * Vec3::Y).abs_diff_eq(Vec3::Y, 1e-5));
+    }
+
+    #[test]
+    fn looking_at_own_position_keeps_rotation() {
+        let t = Transform::IDENTITY.looking_at(Vec3::ZERO, Vec3::Y);
+        assert_eq!(t.rotation, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn euler_degrees_round_trip() {
+        let mut t = Transform::IDENTITY;
+        let e = Vec3::new(30.0, 45.0, -10.0);
+        t.set_euler_degrees(e);
+        assert!(t.euler_degrees().abs_diff_eq(e, 1e-3));
+    }
+
+    #[test]
+    fn global_transform_accessors() {
+        let g = GlobalTransform(Affine3A::from_translation(Vec3::new(1.0, 2.0, 3.0)));
+        assert_eq!(g.translation(), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(g.matrix(), Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)));
+        assert!(
+            g.to_transform()
+                .translation
+                .abs_diff_eq(Vec3::new(1.0, 2.0, 3.0), 1e-6)
+        );
+    }
+
+    #[test]
+    fn material_texture_paths() {
+        let m = Material {
+            base_color_texture: Some("a.png".into()),
+            normal_texture: Some("n.png".into()),
+            ..Material::default()
+        };
+        assert_eq!(
+            m.texture_paths().collect::<Vec<_>>(),
+            vec!["a.png", "n.png"]
+        );
+    }
+
+    #[test]
+    fn tags_contains() {
+        let tags = Tags(vec!["enemy".into(), "boss".into()]);
+        assert!(tags.contains("boss"));
+        assert!(!tags.contains("player"));
+    }
+
+    #[test]
+    fn components_round_trip_ron() {
+        let mr = MeshRenderer::primitive(Primitive::Sphere, Material::color(Vec3::X));
+        let s = ron::to_string(&mr).unwrap();
+        assert_eq!(ron::from_str::<MeshRenderer>(&s).unwrap(), mr);
+
+        let c = Collider {
+            shape: ColliderShape::Capsule {
+                half_height: 0.5,
+                radius: 0.25,
+            },
+            ..Collider::default()
+        };
+        let s = ron::to_string(&c).unwrap();
+        assert_eq!(ron::from_str::<Collider>(&s).unwrap(), c);
+    }
+
+    #[test]
+    fn partial_component_uses_defaults() {
+        let rb: RigidBody = ron::from_str("(body_type: Fixed)").unwrap();
+        assert_eq!(rb.body_type, BodyType::Fixed);
+        assert_eq!(rb.gravity_scale, 1.0);
+        let cam: Camera = serde_json::from_str(r#"{"fov_y_degrees": 90.0}"#).unwrap();
+        assert_eq!(cam.fov_y_degrees, 90.0);
+        assert!(cam.primary);
+    }
+}

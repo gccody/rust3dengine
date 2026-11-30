@@ -1,0 +1,144 @@
+//! Runs the sandbox project — the scene that exercises every engine feature —
+//! headless, and checks the in-script API test results.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ember_runtime::audio::Audio;
+use ember_runtime::core::assets::{AssetSource, FsAssetSource};
+use ember_runtime::core::project::ProjectManifest;
+use ember_runtime::spark::Value;
+use ember_runtime::{LogLevel, ScriptRuntime, Simulation};
+
+fn sandbox_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox")
+}
+
+#[test]
+fn every_sandbox_script_compiles() {
+    let assets = FsAssetSource::new(sandbox_dir());
+    let runtime = ScriptRuntime::new(1_000_000).expect("registry builds");
+    let diags = runtime.check_all(&assets);
+    assert!(
+        diags.is_empty(),
+        "{}",
+        diags
+            .iter()
+            .map(|d| d.rendered.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let scripts = assets
+        .list()
+        .into_iter()
+        .filter(|p| p.ends_with(".spk"))
+        .count();
+    assert!(
+        scripts >= 8,
+        "expected the sandbox scripts, found {scripts}"
+    );
+}
+
+#[test]
+fn sandbox_scene_passes_api_test() {
+    let dir = sandbox_dir();
+    let manifest = ProjectManifest::load(&dir).unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(&dir));
+    let mut sim = Simulation::from_scene_path(
+        &manifest.startup_scene,
+        assets,
+        Audio::silent(),
+        &manifest.simulation,
+    )
+    .unwrap();
+    sim.start();
+    sim.step_frames(150, 1.0 / 60.0);
+
+    let errors: Vec<String> = sim
+        .state
+        .log
+        .entries()
+        .filter(|e| e.level == LogLevel::Error)
+        .map(|e| format!("[{}] {}", e.source, e.message))
+        .collect();
+    let prints: Vec<String> = sim.state.log.entries().map(|e| e.message.clone()).collect();
+    assert!(
+        errors.is_empty(),
+        "errors:\n{}\nlog:\n{}",
+        errors.join("\n"),
+        prints.join("\n")
+    );
+
+    let api = sim
+        .state
+        .world
+        .find_by_name("API Test")
+        .expect("API Test entity");
+    let export = |name: &str| sim.state.script_export(api, name);
+    assert_eq!(
+        export("completed"),
+        Some(Value::Bool(true)),
+        "log:\n{}",
+        prints.join("\n")
+    );
+    assert_eq!(
+        export("failures"),
+        Some(Value::Int(0)),
+        "log:\n{}",
+        prints.join("\n")
+    );
+    let checks = export("checks").and_then(|v| v.as_int()).unwrap();
+    assert!(checks > 80, "only {checks} checks ran");
+
+    // Gameplay side effects: the spawner produced crates, physics ran.
+    assert!(!sim.state.world.find_by_tag("crate").is_empty());
+    let player = sim.state.world.find_by_name("Player").unwrap();
+    let y = sim.state.world.global_transform(player).translation().y;
+    assert!(
+        (0.5..2.0).contains(&y),
+        "player rests on the floor, y = {y}"
+    );
+    assert!(sim.state.debug_lines.is_empty() || sim.state.time.frame > 1);
+}
+
+/// Every ```spark block in the user-facing docs must compile against the
+/// real engine API, so documentation can never drift from the bindings.
+#[test]
+fn documentation_examples_compile() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime = ScriptRuntime::new(1_000_000).unwrap();
+    let mut checked = 0;
+    for doc in [
+        "README.md",
+        "docs/scripting-api.md",
+        ".claude/skills/spark-scripting/SKILL.md",
+    ] {
+        let text = std::fs::read_to_string(root.join(doc)).unwrap();
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find("```spark\n") {
+            let body = &rest[start + 9..];
+            let end = body.find("```").expect("unterminated code block");
+            let code = &body[..end];
+            // Snippets listing API calls without a hook are wrapped in one.
+            let source = if code.contains("fn ") {
+                code.to_string()
+            } else {
+                format!("fn on_update(dt: float) {{\n{code}\n}}")
+            };
+            if let Err(diags) = runtime.compile(&format!("{doc}#{checked}"), &source) {
+                panic!(
+                    "example in {doc} does not compile:\n{}\n{}",
+                    source,
+                    diags
+                        .iter()
+                        .map(|d| d.rendered.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
+            checked += 1;
+            rest = &body[end + 3..];
+        }
+    }
+    assert!(checked >= 3, "found only {checked} examples");
+}

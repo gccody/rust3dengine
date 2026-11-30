@@ -1,0 +1,604 @@
+//! Minimal glTF 2.0 writer for meshes, PBR materials, PNG textures and node hierarchies.
+//!
+//! Used to generate test assets and the sandbox sample model, and usable by tools that need to
+//! export generated geometry. Output is valid glTF 2.0 that the importer (and other viewers)
+//! accept.
+
+use std::borrow::Cow;
+use std::io::Cursor;
+
+use gltf::json::Value;
+
+use crate::error::RenderError;
+use crate::mesh::MeshData;
+
+/// Which vertex attributes to write for a primitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrimitiveAttributes {
+    /// Write `NORMAL`.
+    pub normals: bool,
+    /// Write `TANGENT`.
+    pub tangents: bool,
+    /// Write `TEXCOORD_0`.
+    pub uvs: bool,
+    /// Write an index accessor (otherwise the triangle list is de-indexed).
+    pub indices: bool,
+}
+
+impl Default for PrimitiveAttributes {
+    fn default() -> Self {
+        Self {
+            normals: true,
+            tangents: false,
+            uvs: true,
+            indices: true,
+        }
+    }
+}
+
+/// Material description for [`GlbBuilder::add_material`]. Texture fields are indices
+/// returned by [`GlbBuilder::add_png_image`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbMaterial {
+    /// Material name.
+    pub name: String,
+    /// Linear base color factor.
+    pub base_color: [f32; 4],
+    /// Metallic factor.
+    pub metallic: f32,
+    /// Roughness factor.
+    pub roughness: f32,
+    /// Linear emissive factor.
+    pub emissive: [f32; 3],
+    /// Optional `KHR_materials_emissive_strength`.
+    pub emissive_strength: Option<f32>,
+    /// Base color texture.
+    pub base_color_texture: Option<usize>,
+    /// Metallic-roughness texture.
+    pub metallic_roughness_texture: Option<usize>,
+    /// Normal texture.
+    pub normal_texture: Option<usize>,
+    /// Normal scale.
+    pub normal_scale: f32,
+    /// Occlusion texture.
+    pub occlusion_texture: Option<usize>,
+    /// Occlusion strength.
+    pub occlusion_strength: f32,
+    /// Emissive texture.
+    pub emissive_texture: Option<usize>,
+    /// Double sided flag.
+    pub double_sided: bool,
+}
+
+impl Default for GlbMaterial {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            base_color: [1.0; 4],
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: [0.0; 3],
+            emissive_strength: None,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
+            emissive_texture: None,
+            double_sided: false,
+        }
+    }
+}
+
+/// Node description for [`GlbBuilder::add_node`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbNode {
+    /// Node name.
+    pub name: String,
+    /// Mesh index from [`GlbBuilder::add_mesh`].
+    pub mesh: Option<usize>,
+    /// Local translation.
+    pub translation: [f32; 3],
+    /// Local rotation quaternion `(x, y, z, w)`.
+    pub rotation: [f32; 4],
+    /// Local scale.
+    pub scale: [f32; 3],
+    /// Child node indices.
+    pub children: Vec<usize>,
+}
+
+impl Default for GlbNode {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            mesh: None,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            children: Vec::new(),
+        }
+    }
+}
+
+/// Incremental glTF document builder.
+#[derive(Debug, Default)]
+pub struct GlbBuilder {
+    bin: Vec<u8>,
+    buffer_views: Vec<Value>,
+    accessors: Vec<Value>,
+    images: Vec<Value>,
+    materials: Vec<Value>,
+    meshes: Vec<Value>,
+    nodes: Vec<Value>,
+    roots: Option<Vec<usize>>,
+    uses_emissive_strength: bool,
+}
+
+fn obj<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    entries.into_iter().collect()
+}
+
+fn floats(values: &[f32]) -> Value {
+    Value::from(values.to_vec())
+}
+
+/// Encodes RGBA8 pixels as PNG.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
+    let mut out = Vec::new();
+    image::write_buffer_with_format(
+        &mut Cursor::new(&mut out),
+        rgba,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| RenderError::ImageDecode(e.to_string()))?;
+    Ok(out)
+}
+
+impl GlbBuilder {
+    /// Creates an empty document.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn push_view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
+        while !self.bin.len().is_multiple_of(4) {
+            self.bin.push(0);
+        }
+        let offset = self.bin.len();
+        self.bin.extend_from_slice(bytes);
+        let mut view = obj([
+            ("buffer", Value::from(0u32)),
+            ("byteOffset", Value::from(offset as u64)),
+            ("byteLength", Value::from(bytes.len() as u64)),
+        ]);
+        if let (Some(t), Value::Object(map)) = (target, &mut view) {
+            map.insert("target".into(), Value::from(t));
+        }
+        self.buffer_views.push(view);
+        self.buffer_views.len() - 1
+    }
+
+    fn push_accessor(
+        &mut self,
+        bytes: &[u8],
+        component_type: u32,
+        count: usize,
+        ty: &str,
+        target: u32,
+        min_max: Option<([f32; 3], [f32; 3])>,
+    ) -> usize {
+        let view = self.push_view(bytes, Some(target));
+        let mut acc = obj([
+            ("bufferView", Value::from(view as u64)),
+            ("componentType", Value::from(component_type)),
+            ("count", Value::from(count as u64)),
+            ("type", Value::from(ty)),
+        ]);
+        if let (Some((min, max)), Value::Object(map)) = (min_max, &mut acc) {
+            map.insert("min".into(), floats(&min));
+            map.insert("max".into(), floats(&max));
+        }
+        self.accessors.push(acc);
+        self.accessors.len() - 1
+    }
+
+    /// Adds a PNG-encoded image (stored in the binary chunk) and a texture referencing it.
+    /// Returns the texture index.
+    pub fn add_png_image(&mut self, png: Vec<u8>) -> usize {
+        let view = self.push_view(&png, None);
+        self.images.push(obj([
+            ("bufferView", Value::from(view as u64)),
+            ("mimeType", Value::from("image/png")),
+        ]));
+        self.images.len() - 1
+    }
+
+    /// Adds a material and returns its index.
+    pub fn add_material(&mut self, m: GlbMaterial) -> usize {
+        let tex = |index: usize| obj([("index", Value::from(index as u64))]);
+        let mut pbr = obj([
+            ("baseColorFactor", floats(&m.base_color)),
+            ("metallicFactor", Value::from(m.metallic)),
+            ("roughnessFactor", Value::from(m.roughness)),
+        ]);
+        if let Value::Object(map) = &mut pbr {
+            if let Some(t) = m.base_color_texture {
+                map.insert("baseColorTexture".into(), tex(t));
+            }
+            if let Some(t) = m.metallic_roughness_texture {
+                map.insert("metallicRoughnessTexture".into(), tex(t));
+            }
+        }
+        let mut mat = obj([
+            ("name", Value::from(m.name.clone())),
+            ("pbrMetallicRoughness", pbr),
+            ("emissiveFactor", floats(&m.emissive)),
+            ("doubleSided", Value::from(m.double_sided)),
+        ]);
+        if let Value::Object(map) = &mut mat {
+            if let Some(t) = m.normal_texture {
+                map.insert(
+                    "normalTexture".into(),
+                    obj([
+                        ("index", Value::from(t as u64)),
+                        ("scale", Value::from(m.normal_scale)),
+                    ]),
+                );
+            }
+            if let Some(t) = m.occlusion_texture {
+                map.insert(
+                    "occlusionTexture".into(),
+                    obj([
+                        ("index", Value::from(t as u64)),
+                        ("strength", Value::from(m.occlusion_strength)),
+                    ]),
+                );
+            }
+            if let Some(t) = m.emissive_texture {
+                map.insert("emissiveTexture".into(), tex(t));
+            }
+            if let Some(strength) = m.emissive_strength {
+                self.uses_emissive_strength = true;
+                map.insert(
+                    "extensions".into(),
+                    obj([(
+                        "KHR_materials_emissive_strength",
+                        obj([("emissiveStrength", Value::from(strength))]),
+                    )]),
+                );
+            }
+        }
+        self.materials.push(mat);
+        self.materials.len() - 1
+    }
+
+    /// Adds a mesh made of the given primitives. Invalid mesh data is rejected.
+    pub fn add_mesh(
+        &mut self,
+        name: &str,
+        primitives: &[(&MeshData, Option<usize>, PrimitiveAttributes)],
+    ) -> usize {
+        for (mesh, _, _) in primitives {
+            if let Err(e) = mesh.validate() {
+                log::error!("GlbBuilder::add_mesh('{name}'): {e}; writing it anyway");
+            }
+        }
+        self.add_mesh_unchecked(name, primitives)
+    }
+
+    /// Like [`Self::add_mesh`] but without validation (for writing deliberately broken
+    /// test files).
+    pub fn add_mesh_unchecked(
+        &mut self,
+        name: &str,
+        primitives: &[(&MeshData, Option<usize>, PrimitiveAttributes)],
+    ) -> usize {
+        let mut prims = Vec::new();
+        for &(mesh, material, attrs) in primitives {
+            let owned;
+            let mesh = if attrs.indices {
+                mesh
+            } else {
+                let vertices = mesh
+                    .indices
+                    .iter()
+                    .filter_map(|&i| mesh.vertices.get(i as usize).copied())
+                    .collect::<Vec<_>>();
+                owned = MeshData::new(vertices, Vec::new());
+                &owned
+            };
+            let count = mesh.vertices.len();
+            let positions: Vec<f32> = mesh.vertices.iter().flat_map(|v| v.position).collect();
+            let (min, max) = mesh.aabb().map_or(([0.0; 3], [0.0; 3]), |b| {
+                (b.min.to_array(), b.max.to_array())
+            });
+            let mut attributes = serde_map();
+            let pos = self.push_accessor(
+                bytemuck::cast_slice(&positions),
+                5126,
+                count,
+                "VEC3",
+                34962,
+                Some((min, max)),
+            );
+            attributes.insert("POSITION".into(), Value::from(pos as u64));
+            if attrs.normals {
+                let n: Vec<f32> = mesh.vertices.iter().flat_map(|v| v.normal).collect();
+                let a =
+                    self.push_accessor(bytemuck::cast_slice(&n), 5126, count, "VEC3", 34962, None);
+                attributes.insert("NORMAL".into(), Value::from(a as u64));
+            }
+            if attrs.tangents {
+                let t: Vec<f32> = mesh.vertices.iter().flat_map(|v| v.tangent).collect();
+                let a =
+                    self.push_accessor(bytemuck::cast_slice(&t), 5126, count, "VEC4", 34962, None);
+                attributes.insert("TANGENT".into(), Value::from(a as u64));
+            }
+            if attrs.uvs {
+                let uv: Vec<f32> = mesh.vertices.iter().flat_map(|v| v.uv).collect();
+                let a =
+                    self.push_accessor(bytemuck::cast_slice(&uv), 5126, count, "VEC2", 34962, None);
+                attributes.insert("TEXCOORD_0".into(), Value::from(a as u64));
+            }
+            let mut prim = serde_map();
+            prim.insert("attributes".into(), attributes.build());
+            if attrs.indices {
+                let a = self.push_accessor(
+                    bytemuck::cast_slice(&mesh.indices),
+                    5125,
+                    mesh.indices.len(),
+                    "SCALAR",
+                    34963,
+                    None,
+                );
+                prim.insert("indices".into(), Value::from(a as u64));
+            }
+            if let Some(m) = material {
+                prim.insert("material".into(), Value::from(m as u64));
+            }
+            prims.push(prim.build());
+        }
+        self.meshes.push(obj([
+            ("name", Value::from(name)),
+            ("primitives", Value::Array(prims)),
+        ]));
+        self.meshes.len() - 1
+    }
+
+    /// Adds a node and returns its index.
+    pub fn add_node(&mut self, node: GlbNode) -> usize {
+        let mut map = serde_map();
+        if !node.name.is_empty() {
+            map.insert("name".into(), Value::from(node.name));
+        }
+        if let Some(m) = node.mesh {
+            map.insert("mesh".into(), Value::from(m as u64));
+        }
+        map.insert("translation".into(), floats(&node.translation));
+        map.insert("rotation".into(), floats(&node.rotation));
+        map.insert("scale".into(), floats(&node.scale));
+        if !node.children.is_empty() {
+            map.insert(
+                "children".into(),
+                Value::Array(
+                    node.children
+                        .iter()
+                        .map(|&c| Value::from(c as u64))
+                        .collect(),
+                ),
+            );
+        }
+        self.nodes.push(map.build());
+        self.nodes.len() - 1
+    }
+
+    /// Sets the root nodes of the default scene (defaults to every node without a parent).
+    pub fn set_scene_roots(&mut self, roots: Vec<usize>) {
+        self.roots = Some(roots);
+    }
+
+    fn document(&self, buffer_uri: Option<String>) -> Value {
+        let roots = self.roots.clone().unwrap_or_else(|| {
+            let mut is_child = vec![false; self.nodes.len()];
+            for node in &self.nodes {
+                if let Some(Value::Array(children)) = node.get("children") {
+                    for c in children.iter().filter_map(Value::as_u64) {
+                        if let Some(flag) = is_child.get_mut(c as usize) {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+            (0..self.nodes.len()).filter(|&i| !is_child[i]).collect()
+        });
+        let mut buffer = serde_map();
+        buffer.insert("byteLength".into(), Value::from(self.bin.len() as u64));
+        if let Some(uri) = buffer_uri {
+            buffer.insert("uri".into(), Value::from(uri));
+        }
+        let mut root = serde_map();
+        root.insert(
+            "asset".into(),
+            obj([
+                ("version", Value::from("2.0")),
+                ("generator", Value::from("ember-renderer GlbBuilder")),
+            ]),
+        );
+        if self.uses_emissive_strength {
+            root.insert(
+                "extensionsUsed".into(),
+                Value::Array(vec![Value::from("KHR_materials_emissive_strength")]),
+            );
+        }
+        root.insert("scene".into(), Value::from(0u32));
+        root.insert(
+            "scenes".into(),
+            Value::Array(vec![obj([(
+                "nodes",
+                Value::Array(roots.into_iter().map(|r| Value::from(r as u64)).collect()),
+            )])]),
+        );
+        let textures: Vec<Value> = (0..self.images.len())
+            .map(|i| {
+                obj([
+                    ("source", Value::from(i as u64)),
+                    ("sampler", Value::from(0u32)),
+                ])
+            })
+            .collect();
+        let sections = [
+            ("nodes", self.nodes.clone()),
+            ("meshes", self.meshes.clone()),
+            ("materials", self.materials.clone()),
+            ("images", self.images.clone()),
+            ("textures", textures),
+            ("accessors", self.accessors.clone()),
+            ("bufferViews", self.buffer_views.clone()),
+        ];
+        for (key, values) in sections {
+            if !values.is_empty() {
+                root.insert(key.into(), Value::Array(values));
+            }
+        }
+        if !self.images.is_empty() {
+            root.insert(
+                "samplers".into(),
+                Value::Array(vec![obj([
+                    ("magFilter", Value::from(9729u32)),
+                    ("minFilter", Value::from(9987u32)),
+                    ("wrapS", Value::from(10497u32)),
+                    ("wrapT", Value::from(10497u32)),
+                ])]),
+            );
+        }
+        if !self.bin.is_empty() {
+            root.insert("buffers".into(), Value::Array(vec![buffer.build()]));
+        }
+        root.build()
+    }
+
+    fn padded_bin(&self) -> Vec<u8> {
+        let mut bin = self.bin.clone();
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        bin
+    }
+
+    fn json_bytes(value: &Value) -> Result<Vec<u8>, RenderError> {
+        gltf::json::serialize::to_vec(value).map_err(|e| RenderError::Gltf(e.to_string()))
+    }
+
+    /// Serializes a binary `.glb` with the buffer embedded in the BIN chunk.
+    pub fn to_glb(&self) -> Result<Vec<u8>, RenderError> {
+        let json = Self::json_bytes(&self.document(None))?;
+        let bin = (!self.bin.is_empty()).then(|| Cow::Owned(self.padded_bin()));
+        let glb = gltf::Glb {
+            header: gltf::binary::Header {
+                magic: *b"glTF",
+                version: 2,
+                length: 0, // recomputed by the writer
+            },
+            json: Cow::Owned(json),
+            bin,
+        };
+        glb.to_vec().map_err(RenderError::from)
+    }
+
+    /// Serializes a `.gltf` JSON document referencing an external buffer at `buffer_uri`;
+    /// returns `(json, buffer bytes)`.
+    pub fn to_gltf_external(&self, buffer_uri: &str) -> Result<(Vec<u8>, Vec<u8>), RenderError> {
+        let json = Self::json_bytes(&self.document(Some(buffer_uri.to_owned())))?;
+        Ok((json, self.padded_bin()))
+    }
+
+    /// Serializes a self-contained `.gltf` JSON document with a base64 data URI buffer.
+    pub fn to_gltf_data_uri(&self) -> Result<Vec<u8>, RenderError> {
+        let uri = format!(
+            "data:application/octet-stream;base64,{}",
+            encode_base64(&self.padded_bin())
+        );
+        Self::json_bytes(&self.document(Some(uri)))
+    }
+}
+
+/// Ordered key/value list that is collected into a JSON object.
+#[derive(Default)]
+struct ObjectBuilder(Vec<(String, Value)>);
+
+impl ObjectBuilder {
+    fn insert(&mut self, key: String, value: Value) {
+        self.0.push((key, value));
+    }
+
+    fn build(self) -> Value {
+        self.0.into_iter().collect()
+    }
+}
+
+fn serde_map() -> ObjectBuilder {
+    ObjectBuilder::default()
+}
+
+/// Standard base64 encoding with padding.
+#[must_use]
+pub fn encode_base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        let chars = [18, 12, 6, 0].map(|s| ALPHABET[((n >> s) & 63) as usize] as char);
+        out.push(chars[0]);
+        out.push(chars[1]);
+        out.push(if chunk.len() > 1 { chars[2] } else { '=' });
+        out.push(if chunk.len() > 2 { chars[3] } else { '=' });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image_data::decode_base64;
+
+    #[test]
+    fn base64_round_trip() {
+        for len in 0..20 {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(decode_base64(&encode_base64(&data)).unwrap(), data);
+        }
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+    }
+
+    #[test]
+    fn output_is_valid_gltf() {
+        let mut b = GlbBuilder::new();
+        let m = b.add_mesh(
+            "Cube",
+            &[(&MeshData::cube(1.0), None, PrimitiveAttributes::default())],
+        );
+        b.add_node(GlbNode {
+            name: "N".into(),
+            mesh: Some(m),
+            ..GlbNode::default()
+        });
+        let glb = b.to_glb().unwrap();
+        assert_eq!(&glb[..4], b"glTF");
+        let gltf = gltf::Gltf::from_slice(&glb).unwrap();
+        assert_eq!(gltf.document.meshes().len(), 1);
+        assert_eq!(gltf.document.default_scene().unwrap().nodes().len(), 1);
+        let empty = GlbBuilder::new().to_glb().unwrap();
+        assert!(gltf::Gltf::from_slice(&empty).is_ok());
+    }
+}

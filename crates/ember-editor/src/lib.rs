@@ -1,0 +1,13 @@
+//! # ember-editor
+//!
+//! The Ember editor: an egui application for building games, plus a
+//! headless mode and a JSON-RPC control server so AI agents and scripts can
+//! drive every editor feature.
+
+pub mod camera;
+pub mod core;
+pub mod gizmo;
+pub mod gui;
+pub mod history;
+pub mod host;
+pub mod rpc;

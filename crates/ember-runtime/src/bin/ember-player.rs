@@ -1,0 +1,227 @@
+//! `ember-player`: runs an Ember game.
+//!
+//! * Exported games: the executable loads `<its file stem>.pak` (or
+//!   `game.pak`) from its own directory.
+//! * Development: `ember-player --project <dir>` runs a project folder.
+
+// A command-line program legitimately prints its usage text to stdout.
+#![allow(clippy::print_stdout)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use ember_renderer::{GpuContext, WindowSurface};
+use ember_runtime::Simulation;
+use ember_runtime::audio::Audio;
+use ember_runtime::core::assets::{AssetSource, FsAssetSource};
+use ember_runtime::core::glam::Vec2;
+use ember_runtime::core::pak::PakAssetSource;
+use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest};
+use ember_runtime::export::bundle_for_executable;
+use ember_runtime::input_map::{map_key, map_mouse_button};
+use ember_runtime::render::{SceneRenderer, game_camera};
+use ember_runtime::window::create_window_gpu;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::PhysicalKey;
+use winit::window::{Fullscreen, Window, WindowId};
+
+struct Gfx {
+    window: Arc<Window>,
+    ctx: GpuContext,
+    surface: WindowSurface,
+    renderer: SceneRenderer,
+}
+
+struct Player {
+    manifest: ProjectManifest,
+    sim: Simulation,
+    gfx: Option<Gfx>,
+    last_frame: Instant,
+    error: Option<anyhow::Error>,
+}
+
+impl Player {
+    fn init_graphics(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        let w = &self.manifest.window;
+        let mut attrs = Window::default_attributes()
+            .with_title(w.title.clone())
+            .with_inner_size(LogicalSize::new(w.width.max(64), w.height.max(64)))
+            .with_resizable(w.resizable);
+        if w.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        let window = Arc::new(event_loop.create_window(attrs).context("creating window")?);
+        let (ctx, surface) =
+            create_window_gpu(event_loop, window.clone(), w.vsync).context("initializing GPU")?;
+        let renderer = SceneRenderer::new(&ctx, surface.format()).context("creating renderer")?;
+        self.gfx = Some(Gfx {
+            window,
+            ctx,
+            surface,
+            renderer,
+        });
+        Ok(())
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f64();
+        self.last_frame = now;
+        // Script output and errors are forwarded to the `log` crate by the
+        // engine log, so they appear on stderr via env_logger.
+        self.sim.frame(dt);
+        if self.sim.state.quit_requested {
+            event_loop.exit();
+            return;
+        }
+        let Some(gfx) = &mut self.gfx else { return };
+        match gfx.surface.acquire(&gfx.ctx) {
+            Ok(Some(frame)) => {
+                let (width, height) = gfx.surface.size();
+                let state = &self.sim.state;
+                gfx.renderer.render(
+                    &gfx.ctx,
+                    &state.world,
+                    &state.settings,
+                    state.assets.as_ref(),
+                    game_camera(&state.world),
+                    &state.debug_lines,
+                    &[],
+                    frame.view(),
+                    width,
+                    height,
+                );
+                gfx.surface.present(&gfx.ctx, frame);
+                for err in gfx.renderer.take_errors() {
+                    log::error!("asset error: {err}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => log::error!("surface error: {e}"),
+        }
+        gfx.window.request_redraw();
+    }
+}
+
+impl ApplicationHandler for Player {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_none()
+            && let Err(e) = self.init_graphics(event_loop)
+        {
+            self.error = Some(e);
+            event_loop.exit();
+            return;
+        }
+        self.last_frame = Instant::now();
+        if let Some(gfx) = &self.gfx {
+            gfx.window.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let input = &mut self.sim.state.input;
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(gfx) = &mut self.gfx {
+                    gfx.surface.resize(&gfx.ctx, size.width, size.height);
+                }
+            }
+            WindowEvent::Focused(false) => input.reset(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && let Some(key) = map_key(code)
+                {
+                    match event.state {
+                        ElementState::Pressed => input.press_key(key),
+                        ElementState::Released => input.release_key(key),
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                input.set_mouse_position(Vec2::new(position.x as f32, position.y as f32));
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(b) = map_mouse_button(button) {
+                    match state {
+                        ElementState::Pressed => input.press_mouse(b),
+                        ElementState::Released => input.release_mouse(b),
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let d = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => Vec2::new(x, y),
+                    MouseScrollDelta::PixelDelta(p) => Vec2::new(p.x as f32, p.y as f32) / 40.0,
+                };
+                input.add_scroll(d);
+            }
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            _ => {}
+        }
+    }
+}
+
+fn open_assets() -> Result<Arc<dyn AssetSource>> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--project") {
+        let dir = PathBuf::from(args.get(i + 1).context("--project needs a directory")?);
+        if !dir.join(PROJECT_FILE).is_file() {
+            bail!("{} does not contain {PROJECT_FILE}", dir.display());
+        }
+        return Ok(Arc::new(FsAssetSource::new(dir)));
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "usage: ember-player [--project <dir>]\n\nWithout arguments the game bundle next to the executable is loaded."
+        );
+        std::process::exit(0);
+    }
+    let exe = std::env::current_exe().context("locating executable")?;
+    let bundle = bundle_for_executable(&exe).with_context(|| {
+        format!(
+            "no game bundle found next to {} (expected <name>.pak)",
+            exe.display()
+        )
+    })?;
+    Ok(Arc::new(PakAssetSource::open(&bundle).with_context(
+        || format!("opening {}", bundle.display()),
+    )?))
+}
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
+    )
+    .init();
+    let assets = open_assets()?;
+    let manifest = ProjectManifest::from_ron(&assets.read_string(PROJECT_FILE)?)
+        .context("reading project manifest")?;
+    let sim = Simulation::from_scene_path(
+        &manifest.startup_scene,
+        assets,
+        Audio::new(),
+        &manifest.simulation,
+    )
+    .map_err(anyhow::Error::msg)
+    .context("loading startup scene")?;
+    let event_loop = EventLoop::new().context("creating event loop")?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut player = Player {
+        manifest,
+        sim,
+        gfx: None,
+        last_frame: Instant::now(),
+        error: None,
+    };
+    event_loop.run_app(&mut player).context("event loop")?;
+    if let Some(e) = player.error {
+        return Err(e);
+    }
+    Ok(())
+}

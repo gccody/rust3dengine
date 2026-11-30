@@ -1,5 +1,118 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Rust3DEngine
+# Ember
 
-Created in [T3 Code](https://t3.codes).
+Ember is a 3D game engine written in Rust, with its own scripting language,
+**Spark**. It runs on Windows, macOS and Linux. It ships with an editor, a
+standalone player and an exporter, and every editor feature can be driven
+over a JSON-RPC API, so AI agents and scripts can build and test games
+without a human at the keyboard.
+
+| | |
+|---|---|
+| **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from HDRIs, cascaded shadow maps with PCF, SSAO, HDR pipeline with bloom and ACES/AgX tonemapping, glTF/GLB import |
+| **Physics** | rapier3d rigid bodies (dynamic, fixed, kinematic), box/sphere/capsule/cylinder colliders, sensors, collision events, ray casts and overlap queries; deterministic |
+| **Audio** | kira playback with spatial voices that follow entities |
+| **Scripting** | Spark: a statically typed language compiled to a register bytecode VM, with `vec2`/`vec3`/`quat`/`entity` as first-class types, lifecycle hooks, reference counting instead of a GC, and hot reload that keeps scene state |
+| **ECS** | Archetype ECS (hecs) with stable entity ids, RON scenes and prefabs |
+| **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
+| **Automation** | Localhost JSON-RPC server (48 methods), `ember-ctl` CLI client, headless mode |
+| **Shipping** | `ember-editor export` produces a standalone executable and a checksummed `.pak` asset bundle |
+
+## Quick start
+
+```sh
+# Requirements: Rust (stable), a Vulkan/Metal/DX12 GPU.
+# Linux packages: libasound2-dev libudev-dev libxkbcommon-dev
+cargo build --release
+
+# Open the feature showcase / test scene in the editor
+cargo run --release -p ember-editor -- --project projects/sandbox
+
+# New project
+cargo run --release -p ember-editor -- new games/my_game --name "My Game"
+cargo run --release -p ember-editor -- --project games/my_game
+
+# Run a project without the editor
+cargo run --release -p ember-runtime --bin ember-player -- --project projects/sandbox
+
+# Export a standalone game
+cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox
+./dist/sandbox/ember-sandbox
+```
+
+Editor controls: right-drag to orbit (hold it and use WASD/QE to fly),
+middle-drag to pan, scroll to zoom, F to frame the selection, W/E/R to switch
+gizmo modes, Ctrl to snap, Ctrl+Z/Y to undo/redo, Ctrl+S to save, Ctrl+D to
+duplicate, Del to delete. While playing, click the viewport to send input to
+the game and press Shift+Esc to release it.
+
+## A Spark script
+
+```spark
+export var speed: float = 6.0
+export var jump: float = 5.0
+
+fn on_fixed_update(dt: float) {
+    let dir = vec3(input.axis("A", "D"), 0, input.axis("W", "S"))
+    if dir.length() > 0.0 {
+        self.apply_force(dir.normalized() * speed * 4.0)
+    }
+}
+
+fn on_update(dt: float) {
+    let grounded = physics.raycast_from(self, self.world_position, vec3(0, -1, 0), 1.1)
+    if grounded and input.key_pressed("Space") {
+        self.apply_impulse(vec3(0, jump, 0))
+    }
+}
+
+fn on_collision(other: entity) {
+    if other.has_tag("coin") {
+        world.destroy(other)
+        audio.play("assets/audio/coin.wav")
+    }
+}
+```
+
+## Driving the editor from tools or AI agents
+
+```sh
+ember-editor --project games/my_game --headless &
+ember-ctl -p games/my_game entity.create '{"name": "Ball", "components": {"mesh_renderer": {"mesh": {"Primitive": "Sphere"}}}}'
+ember-ctl -p games/my_game script.write '{"path": "scripts/ball.spk"}' --file source=ball.spk
+ember-ctl -p games/my_game play.start
+ember-ctl -p games/my_game play.step '{"frames": 120}'
+ember-ctl -p games/my_game render.screenshot '{"path": "/tmp/frame.png"}'
+```
+
+See [docs/rpc.md](docs/rpc.md) for every method.
+
+## Documentation
+
+* [docs/architecture.md](docs/architecture.md): crates, data flow, determinism
+* [docs/scripting-api.md](docs/scripting-api.md): the engine API available to Spark
+* [docs/spark/spec.md](docs/spark/spec.md): the Spark language reference and grammar
+* [docs/spark/abi.md](docs/spark/abi.md): the host binding ABI
+* [docs/renderer.md](docs/renderer.md): the render pipeline
+* [docs/rpc.md](docs/rpc.md): the editor control API
+* [AGENTS.md](AGENTS.md): contributor rules and recipes; `.claude/skills/` holds the agent playbooks
+
+## Development
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo bench -p spark-lang
+```
+
+`projects/sandbox` is the test scene: it uses every component, physics body
+type, rendering feature and the entire Spark API (`scripts/api_test.spk`).
+`cargo test -p ember-runtime --test sandbox` runs it headless and checks the
+results. `projects/tetris` is a complete game written in Spark; its test plays
+it through simulated input until game over.
+
+## License
+
+MIT OR Apache-2.0. The sandbox HDRI is CC0 from [Poly Haven](https://polyhaven.com).

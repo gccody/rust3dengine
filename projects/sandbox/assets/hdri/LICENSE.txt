@@ -1,0 +1,11 @@
+kloofendal_48d_partly_cloudy_puresky_1k.hdr
+===========================================
+
+Asset:   "Kloofendal 48d Partly Cloudy (Pure Sky)" HDRI, 1k resolution (1024x512, Radiance RGBE)
+Source:  Poly Haven - https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky
+File:    https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloofendal_48d_partly_cloudy_puresky_1k.hdr
+License: CC0 1.0 Universal (Public Domain Dedication)
+         https://creativecommons.org/publicdomain/zero/1.0/
+
+All assets on Poly Haven are released under CC0: they may be used for any purpose,
+commercial or otherwise, without attribution. Credit is given here as a courtesy.

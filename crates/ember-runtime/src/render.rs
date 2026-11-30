@@ -1,0 +1,801 @@
+//! Bridge from the ECS to the wgpu renderer.
+//!
+//! [`SceneRenderer`] owns a [`Renderer`] plus caches of GPU resources
+//! created from assets (primitive meshes, glTF models, textures, the
+//! environment HDRI). Each frame it extracts draws, lights and debug lines
+//! from a [`World`] and submits one [`FrameDesc`].
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ember_core::assets::{AssetSource, resolve_relative};
+use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
+use ember_core::scene::{EnvironmentSettings, SceneSettings, Tonemapping};
+use ember_core::{
+    Camera, DirectionalLight, EntityId, GlobalTransform, Material, MeshRenderer, MeshSource, Name,
+    Parent, PointLight, Primitive, Transform, World, world::Uid,
+};
+use ember_renderer::{
+    Aabb, CameraDesc, DebugLine as RDebugLine, DirectionalLightDesc, DrawItem, EnvironmentOptions,
+    FrameDesc, GpuContext, ImportedModel, MaterialParams, MeshData, MeshHandle, PointLightDesc,
+    RenderError, RenderSettings, Renderer, TextureHandle, Tonemapper,
+};
+
+use crate::simulation::active_camera;
+use crate::state::DebugLine;
+
+/// Converts scene environment settings into renderer settings.
+pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
+    let mut s = RenderSettings {
+        exposure: env.exposure,
+        tonemapper: match env.tonemapping {
+            Tonemapping::Aces => Tonemapper::Aces,
+            Tonemapping::AgX => Tonemapper::AgX,
+            Tonemapping::None => Tonemapper::None,
+        },
+        ibl_intensity: env.ibl_intensity,
+        show_skybox: env.show_skybox,
+        clear_color: env.clear_color,
+        ..RenderSettings::default()
+    };
+    s.bloom.enabled = env.bloom.enabled;
+    s.bloom.threshold = env.bloom.threshold;
+    s.bloom.intensity = env.bloom.intensity;
+    s.ssao.enabled = env.ssao.enabled;
+    s.ssao.radius = env.ssao.radius;
+    s.ssao.intensity = env.ssao.intensity;
+    s.shadows.enabled = env.shadows.enabled;
+    s.shadows.cascades = env.shadows.cascades.clamp(1, 4);
+    s.shadows.resolution = env.shadows.resolution;
+    s.shadows.max_distance = env.shadows.max_distance;
+    s.shadows.pcf_radius = env.shadows.pcf_radius;
+    s
+}
+
+/// The camera description of a camera entity (using its world transform).
+pub fn camera_desc(world: &World, id: EntityId) -> Option<CameraDesc> {
+    let cam = *world.get::<Camera>(id)?;
+    let g = world.global_transform(id).to_transform();
+    let view = Mat4::from_rotation_translation(g.rotation, g.translation).inverse();
+    Some(CameraDesc {
+        view,
+        position: g.translation,
+        fov_y_radians: cam.fov_y_degrees.clamp(1.0, 179.0).to_radians(),
+        near: cam.near.max(1e-4),
+        far: cam.far.max(cam.near.max(1e-4) + 1e-3),
+    })
+}
+
+/// The game camera (see [`active_camera`]) or a default view when the scene
+/// has no camera.
+pub fn game_camera(world: &World) -> CameraDesc {
+    active_camera(world)
+        .and_then(|id| camera_desc(world, id))
+        .unwrap_or_else(|| {
+            CameraDesc::look_at(
+                Vec3::new(0.0, 4.0, 10.0),
+                Vec3::ZERO,
+                60f32.to_radians(),
+                0.1,
+                500.0,
+            )
+        })
+}
+
+/// Builds the mesh of a primitive in the engine's canonical sizes (unit
+/// cube, radius-0.5 sphere, 1×1 plane, radius-0.5/height-1 cylinder and
+/// cone, radius-0.5/height-2 capsule).
+pub fn primitive_mesh(p: Primitive) -> MeshData {
+    match p {
+        Primitive::Cube => MeshData::cube(1.0),
+        Primitive::Sphere => MeshData::uv_sphere(0.5, 48, 24),
+        Primitive::Plane => MeshData::plane(Vec2::ONE, 1),
+        Primitive::Cylinder => MeshData::cylinder(0.5, 1.0, 40),
+        Primitive::Capsule => MeshData::capsule(0.5, 2.0, 32, 12),
+        Primitive::Cone => MeshData::cone(0.5, 1.0, 40),
+    }
+}
+
+/// Renders worlds through a [`Renderer`] with asset caching.
+pub struct SceneRenderer {
+    /// The underlying renderer.
+    pub renderer: Renderer,
+    primitives: HashMap<Primitive, MeshHandle>,
+    models: HashMap<String, Option<Arc<ImportedModel>>>,
+    textures: HashMap<(String, bool), Option<TextureHandle>>,
+    environment: Option<(Option<String>, bool)>,
+    errors: Vec<String>,
+    draws: Vec<DrawItem>,
+    point_lights: Vec<PointLightDesc>,
+    lines: Vec<RDebugLine>,
+}
+
+impl std::fmt::Debug for SceneRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SceneRenderer")
+            .field("models", &self.models.len())
+            .field("textures", &self.textures.len())
+            .field("environment", &self.environment)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SceneRenderer {
+    /// Creates a renderer writing to targets of `format`.
+    pub fn new(
+        ctx: &GpuContext,
+        format: ember_renderer::wgpu::TextureFormat,
+    ) -> Result<Self, RenderError> {
+        Ok(Self {
+            renderer: Renderer::new(ctx, format)?,
+            primitives: HashMap::new(),
+            models: HashMap::new(),
+            textures: HashMap::new(),
+            environment: None,
+            errors: Vec::new(),
+            draws: Vec::new(),
+            point_lights: Vec::new(),
+            lines: Vec::new(),
+        })
+    }
+
+    /// Asset errors encountered since the last call (each reported once).
+    pub fn take_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.errors)
+    }
+
+    /// Drops cached assets so they reload from disk (e.g. after an asset
+    /// changed). The environment is reloaded on the next frame.
+    pub fn clear_asset_cache(&mut self) {
+        for model in self.models.drain().filter_map(|(_, m)| m) {
+            for m in &model.meshes {
+                self.renderer.destroy_mesh(*m);
+            }
+            for t in &model.textures {
+                self.renderer.destroy_texture(*t);
+            }
+        }
+        for t in self.textures.drain().filter_map(|(_, t)| t) {
+            self.renderer.destroy_texture(t);
+        }
+        self.environment = None;
+    }
+
+    fn primitive(&mut self, ctx: &GpuContext, p: Primitive) -> MeshHandle {
+        if let Some(h) = self.primitives.get(&p) {
+            return *h;
+        }
+        let h = self.renderer.create_mesh(ctx, &primitive_mesh(p));
+        self.primitives.insert(p, h);
+        h
+    }
+
+    /// Loads (and caches) a glTF/GLB model.
+    pub fn model(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        path: &str,
+    ) -> Option<Arc<ImportedModel>> {
+        if let Some(m) = self.models.get(path) {
+            return m.clone();
+        }
+        let result = assets
+            .read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                let loader = |uri: &str| -> Option<Vec<u8>> {
+                    let p = resolve_relative(path, uri).ok()?;
+                    assets.read(&p).ok()
+                };
+                self.renderer
+                    .import_gltf(ctx, &bytes, &loader)
+                    .map_err(|e| e.to_string())
+            });
+        let entry = match result {
+            Ok(m) => Some(Arc::new(m)),
+            Err(e) => {
+                self.errors.push(format!("{path}: {e}"));
+                None
+            }
+        };
+        self.models.insert(path.to_string(), entry.clone());
+        entry
+    }
+
+    fn texture(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        path: &str,
+        srgb: bool,
+    ) -> Option<TextureHandle> {
+        let key = (path.to_string(), srgb);
+        if let Some(t) = self.textures.get(&key) {
+            return *t;
+        }
+        let result = assets.read(path).map_err(|e| e.to_string()).and_then(|b| {
+            self.renderer
+                .create_texture_from_bytes(ctx, &b, srgb)
+                .map_err(|e| e.to_string())
+        });
+        let entry = match result {
+            Ok(t) => Some(t),
+            Err(e) => {
+                self.errors.push(format!("{path}: {e}"));
+                None
+            }
+        };
+        self.textures.insert(key, entry);
+        entry
+    }
+
+    fn sync_environment(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        env: &EnvironmentSettings,
+        has_sun: bool,
+    ) {
+        // With a directional light in the scene the HDRI's own sun is clamped
+        // out of the lighting so it is not counted twice.
+        let key = (env.hdri.clone(), has_sun);
+        if self.environment.as_ref() == Some(&key) {
+            return;
+        }
+        let bytes = env.hdri.as_ref().and_then(|p| match assets.read(p) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                self.errors.push(format!("{p}: {e}"));
+                None
+            }
+        });
+        let options = EnvironmentOptions {
+            max_radiance: if has_sun { 20.0 } else { f32::INFINITY },
+        };
+        if let Err(e) =
+            self.renderer
+                .set_environment_hdr_with_options(ctx, bytes.as_deref(), &options)
+        {
+            self.errors.push(format!("environment: {e}"));
+            let _ = self.renderer.set_environment_hdr(ctx, None);
+        }
+        self.environment = Some(key);
+    }
+
+    fn material(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        m: &Material,
+    ) -> MaterialParams {
+        let mut tex = |p: &Option<String>, srgb: bool| {
+            p.as_ref().and_then(|p| self.texture(ctx, assets, p, srgb))
+        };
+        MaterialParams {
+            base_color: m.base_color,
+            metallic: m.metallic.clamp(0.0, 1.0),
+            roughness: m.roughness.clamp(0.0, 1.0),
+            emissive: m.emissive,
+            emissive_strength: m.emissive_strength,
+            base_color_texture: tex(&m.base_color_texture, true),
+            metallic_roughness_texture: tex(&m.metallic_roughness_texture, false),
+            normal_texture: tex(&m.normal_texture, false),
+            occlusion_texture: tex(&m.occlusion_texture, false),
+            emissive_texture: tex(&m.emissive_texture, true),
+            double_sided: m.double_sided,
+            ..MaterialParams::default()
+        }
+    }
+
+    /// Extracts the draws, lights and lines of `world` into internal buffers.
+    fn extract(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        assets: &dyn AssetSource,
+        extra_lines: &[DebugLine],
+    ) -> Option<DirectionalLightDesc> {
+        let has_sun = world
+            .ecs()
+            .query::<&DirectionalLight>()
+            .iter()
+            .next()
+            .is_some();
+        self.sync_environment(ctx, assets, &settings.environment, has_sun);
+        self.draws.clear();
+        self.point_lights.clear();
+        self.lines.clear();
+
+        let mut renderables: Vec<(EntityId, MeshRenderer, Mat4)> = world
+            .ecs()
+            .query::<(&Uid, &MeshRenderer, Option<&GlobalTransform>)>()
+            .iter()
+            .filter(|(_, mr, _)| mr.visible)
+            .map(|(u, mr, g)| {
+                (
+                    u.0,
+                    mr.clone(),
+                    g.map(|g| g.matrix()).unwrap_or(Mat4::IDENTITY),
+                )
+            })
+            .collect();
+        renderables.sort_by_key(|(id, _, _)| *id);
+        for (_, mr, transform) in renderables {
+            match &mr.mesh {
+                MeshSource::Primitive(p) => {
+                    let mesh = self.primitive(ctx, *p);
+                    let material = self.material(ctx, assets, &mr.material);
+                    self.draws.push(DrawItem {
+                        mesh,
+                        material,
+                        transform,
+                        cast_shadows: mr.cast_shadows,
+                    });
+                }
+                MeshSource::Gltf { path, node } => {
+                    let Some(model) = self.model(ctx, assets, path) else {
+                        continue;
+                    };
+                    let Some(n) = model.nodes.get(*node) else {
+                        continue;
+                    };
+                    let override_material = mr
+                        .material
+                        .override_asset
+                        .then(|| self.material(ctx, assets, &mr.material));
+                    for (mesh, asset_material) in &n.primitives {
+                        let material = match &override_material {
+                            Some(m) => *m,
+                            None => {
+                                let mut m = *asset_material;
+                                m.base_color *= mr.material.base_color;
+                                m.emissive += mr.material.emissive * mr.material.emissive_strength;
+                                m
+                            }
+                        };
+                        self.draws.push(DrawItem {
+                            mesh: *mesh,
+                            material,
+                            transform,
+                            cast_shadows: mr.cast_shadows,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut suns: Vec<(EntityId, DirectionalLight)> = world
+            .ecs()
+            .query::<(&Uid, &DirectionalLight)>()
+            .iter()
+            .map(|(u, l)| (u.0, *l))
+            .collect();
+        suns.sort_by_key(|(id, _)| *id);
+        let sun = suns.first().map(|(id, l)| {
+            let rot = world.global_transform(*id).to_transform().rotation;
+            DirectionalLightDesc {
+                direction: rot * Vec3::NEG_Z,
+                color: l.color,
+                intensity: l.intensity,
+                cast_shadows: l.cast_shadows,
+            }
+        });
+
+        let mut lights: Vec<(EntityId, PointLight)> = world
+            .ecs()
+            .query::<(&Uid, &PointLight)>()
+            .iter()
+            .map(|(u, l)| (u.0, *l))
+            .collect();
+        lights.sort_by_key(|(id, _)| *id);
+        for (id, l) in lights {
+            self.point_lights.push(PointLightDesc {
+                position: world.global_transform(id).translation(),
+                color: l.color,
+                intensity: l.intensity,
+                range: l.range,
+            });
+        }
+        self.lines.extend(extra_lines.iter().map(|l| RDebugLine {
+            a: l.a,
+            b: l.b,
+            color: l.color,
+            depth_test: true,
+        }));
+        sun
+    }
+
+    /// Renders `world` from `camera` into `target` (a `width`×`height` view
+    /// of the renderer's output format). `overlay` lines are drawn without
+    /// depth testing (editor gizmos, selection outlines).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        assets: &dyn AssetSource,
+        camera: CameraDesc,
+        lines: &[DebugLine],
+        overlay: &[RDebugLine],
+        target: &ember_renderer::wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) {
+        let sun = self.extract(ctx, world, settings, assets, lines);
+        self.lines.extend_from_slice(overlay);
+        let render_settings = render_settings(&settings.environment);
+        let frame = FrameDesc {
+            camera,
+            sun,
+            point_lights: &self.point_lights,
+            draws: &self.draws,
+            debug_lines: &self.lines,
+            settings: &render_settings,
+        };
+        self.renderer.render(ctx, &frame, target, width, height);
+    }
+
+    /// Renders to an RGBA8 image (top row first).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_rgba(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        assets: &dyn AssetSource,
+        camera: CameraDesc,
+        lines: &[DebugLine],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, RenderError> {
+        let sun = self.extract(ctx, world, settings, assets, lines);
+        let render_settings = render_settings(&settings.environment);
+        let frame = FrameDesc {
+            camera,
+            sun,
+            point_lights: &self.point_lights,
+            draws: &self.draws,
+            debug_lines: &self.lines,
+            settings: &render_settings,
+        };
+        self.renderer.render_to_rgba(ctx, &frame, width, height)
+    }
+
+    /// Local-space bounds of an entity's mesh, if it has one loaded.
+    pub fn local_bounds(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        world: &World,
+        id: EntityId,
+    ) -> Option<Aabb> {
+        let mr = world.get::<MeshRenderer>(id)?.clone();
+        match &mr.mesh {
+            MeshSource::Primitive(p) => {
+                let h = self.primitive(ctx, *p);
+                self.renderer.mesh_bounds(h)
+            }
+            MeshSource::Gltf { path, node } => {
+                let model = self.model(ctx, assets, path)?;
+                let n = model.nodes.get(*node)?;
+                n.primitives
+                    .iter()
+                    .filter_map(|(m, _)| self.renderer.mesh_bounds(*m))
+                    .reduce(|a, b| Aabb {
+                        min: a.min.min(b.min),
+                        max: a.max.max(b.max),
+                    })
+            }
+        }
+    }
+
+    /// The closest visible mesh entity hit by a world-space ray (editor
+    /// picking). Uses each mesh's oriented bounding box.
+    pub fn pick(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        world: &World,
+        origin: Vec3,
+        dir: Vec3,
+    ) -> Option<EntityId> {
+        let mut ids: Vec<EntityId> = world
+            .ecs()
+            .query::<(&Uid, &MeshRenderer)>()
+            .iter()
+            .filter(|(_, m)| m.visible)
+            .map(|(u, _)| u.0)
+            .collect();
+        ids.sort_unstable();
+        let mut best: Option<(f32, EntityId)> = None;
+        for id in ids {
+            let Some(bounds) = self.local_bounds(ctx, assets, world, id) else {
+                continue;
+            };
+            let m = world.global_transform(id).matrix();
+            if let Some(t) = ray_obb(origin, dir, m, bounds)
+                && best.is_none_or(|(bt, _)| t < bt)
+            {
+                best = Some((t, id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+}
+
+/// Intersects a world ray with a box given in the local space of `model`.
+/// Returns the world-space distance along `dir` (normalized) to the entry
+/// point, or `None`.
+pub fn ray_obb(origin: Vec3, dir: Vec3, model: Mat4, bounds: Aabb) -> Option<f32> {
+    let dir = dir.normalize_or_zero();
+    if dir == Vec3::ZERO || model.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let inv = model.inverse();
+    let o = inv.transform_point3(origin);
+    let d = inv.transform_vector3(dir);
+    let mut tmin = f32::NEG_INFINITY;
+    let mut tmax = f32::INFINITY;
+    for axis in 0..3 {
+        let (o, d, lo, hi) = (o[axis], d[axis], bounds.min[axis], bounds.max[axis]);
+        if d.abs() < 1e-12 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let t1 = (lo - o) / d;
+            let t2 = (hi - o) / d;
+            tmin = tmin.max(t1.min(t2));
+            tmax = tmax.min(t1.max(t2));
+        }
+    }
+    if tmax < tmin.max(0.0) {
+        return None;
+    }
+    let t_local = if tmin >= 0.0 { tmin } else { tmax };
+    // `d` is not unit length in local space; map back to world distance.
+    let world_point = model.transform_point3(o + d * t_local);
+    Some((world_point - origin).length())
+}
+
+/// The node structure of a glTF model, independent of the GPU.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelNode {
+    /// Node name.
+    pub name: String,
+    /// Parent node index.
+    pub parent: Option<usize>,
+    /// Local transform.
+    pub transform: Transform,
+    /// Whether the node has geometry.
+    pub has_mesh: bool,
+}
+
+/// Node structure of a model imported into the renderer.
+pub fn model_nodes(model: &ImportedModel) -> Vec<ModelNode> {
+    model
+        .nodes
+        .iter()
+        .map(|n| ModelNode {
+            name: n.name.clone(),
+            parent: n.parent,
+            transform: Transform {
+                translation: n.translation,
+                rotation: n.rotation,
+                scale: n.scale,
+            },
+            has_mesh: !n.primitives.is_empty(),
+        })
+        .collect()
+}
+
+/// Parses a glTF/GLB asset on the CPU (no GPU needed) and returns its nodes.
+pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<Vec<ModelNode>, String> {
+    let bytes = assets.read(path).map_err(|e| e.to_string())?;
+    let loader = |uri: &str| -> Option<Vec<u8>> {
+        let p = resolve_relative(path, uri).ok()?;
+        assets.read(&p).ok()
+    };
+    let scene = ember_renderer::gltf_import::parse_gltf(&bytes, &loader)
+        .map_err(|e| format!("{path}: {e}"))?;
+    Ok(scene
+        .nodes
+        .iter()
+        .map(|n| ModelNode {
+            name: n.name.clone(),
+            parent: n.parent,
+            transform: Transform {
+                translation: n.translation,
+                rotation: n.rotation,
+                scale: n.scale,
+            },
+            has_mesh: n
+                .mesh
+                .is_some_and(|m| scene.meshes.get(m).is_some_and(|p| !p.is_empty())),
+        })
+        .collect())
+}
+
+/// Spawns entities mirroring a glTF model's node hierarchy. Every node with
+/// geometry gets a [`MeshRenderer`] referencing `path`. Returns the new root
+/// entity (all model roots are parented under it).
+pub fn instantiate_model(
+    world: &mut World,
+    nodes: &[ModelNode],
+    path: &str,
+    name: &str,
+) -> EntityId {
+    let root = world.spawn_named(name);
+    let mut ids = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        let id = world.spawn();
+        let _ = world.insert(id, Name(node.name.clone()));
+        let _ = world.insert(id, node.transform);
+        if node.has_mesh {
+            let _ = world.insert(
+                id,
+                MeshRenderer {
+                    mesh: MeshSource::Gltf {
+                        path: path.to_string(),
+                        node: i,
+                    },
+                    ..MeshRenderer::default()
+                },
+            );
+        }
+        ids.push(id);
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let parent = node
+            .parent
+            .filter(|p| *p != i)
+            .and_then(|p| ids.get(p).copied())
+            .unwrap_or(root);
+        let _ = world.insert(ids[i], Parent(parent));
+    }
+    world.update_global_transforms();
+    root
+}
+
+/// Converts a world-space debug line color helper.
+pub fn line(a: Vec3, b: Vec3, color: Vec4) -> RDebugLine {
+    RDebugLine {
+        a,
+        b,
+        color,
+        depth_test: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray_hits_unit_box() {
+        let b = Aabb {
+            min: Vec3::splat(-0.5),
+            max: Vec3::splat(0.5),
+        };
+        let t = ray_obb(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, Mat4::IDENTITY, b).unwrap();
+        assert!((t - 4.5).abs() < 1e-5);
+        assert!(ray_obb(Vec3::new(2.0, 0.0, 5.0), Vec3::NEG_Z, Mat4::IDENTITY, b).is_none());
+        assert!(ray_obb(Vec3::new(0.0, 0.0, 5.0), Vec3::Z, Mat4::IDENTITY, b).is_none());
+        // From inside the box the exit distance is returned.
+        let t = ray_obb(Vec3::ZERO, Vec3::X, Mat4::IDENTITY, b).unwrap();
+        assert!((t - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ray_hits_scaled_rotated_box() {
+        use ember_core::glam::Quat;
+        let b = Aabb {
+            min: Vec3::splat(-0.5),
+            max: Vec3::splat(0.5),
+        };
+        let m = Mat4::from_scale_rotation_translation(
+            Vec3::new(4.0, 1.0, 1.0),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(0.0, 0.0, -10.0),
+        );
+        // Rotated 90°: the 4-unit long axis now lies along Z.
+        let t = ray_obb(Vec3::new(0.0, 0.0, 0.0), Vec3::NEG_Z, m, b).unwrap();
+        assert!((t - 8.0).abs() < 1e-4, "{t}");
+        assert!(ray_obb(Vec3::ZERO, Vec3::NEG_Z, Mat4::ZERO, b).is_none());
+    }
+
+    #[test]
+    fn settings_mapping() {
+        let mut env = EnvironmentSettings {
+            tonemapping: Tonemapping::AgX,
+            exposure: 2.0,
+            ..EnvironmentSettings::default()
+        };
+        env.shadows.cascades = 9;
+        env.bloom.enabled = false;
+        let s = render_settings(&env);
+        assert_eq!(s.tonemapper, Tonemapper::AgX);
+        assert_eq!(s.exposure, 2.0);
+        assert_eq!(s.shadows.cascades, 4);
+        assert!(!s.bloom.enabled);
+    }
+
+    #[test]
+    fn camera_from_entity() {
+        let mut w = World::new();
+        let c = w.spawn();
+        w.insert(c, Camera::default()).unwrap();
+        w.insert(c, Transform::from_translation(Vec3::new(0.0, 0.0, 5.0)))
+            .unwrap();
+        w.update_global_transforms();
+        let d = camera_desc(&w, c).unwrap();
+        assert!(
+            d.view
+                .transform_point3(Vec3::ZERO)
+                .abs_diff_eq(Vec3::new(0.0, 0.0, -5.0), 1e-5)
+        );
+        assert_eq!(d.position, Vec3::new(0.0, 0.0, 5.0));
+        assert!(camera_desc(&w, EntityId(99)).is_none());
+        let g = game_camera(&w);
+        assert_eq!(g.position, d.position);
+        let empty = World::new();
+        assert!(game_camera(&empty).position.length() > 0.0);
+    }
+
+    #[test]
+    fn model_instantiation_mirrors_hierarchy() {
+        use ember_core::glam::Quat;
+        let node = |name: &str, parent, has_mesh| ModelNode {
+            name: name.into(),
+            parent,
+            transform: Transform {
+                translation: Vec3::X,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+            has_mesh,
+        };
+        let nodes = vec![node("root", None, false), node("child", Some(0), true)];
+        let mut w = World::new();
+        let root = instantiate_model(&mut w, &nodes, "m.glb", "Model");
+        let kids = w.children(root);
+        assert_eq!(kids.len(), 1);
+        assert_eq!(w.name(kids[0]), "root");
+        let grand = w.children(kids[0]);
+        assert_eq!(w.name(grand[0]), "child");
+        assert!(
+            w.global_transform(grand[0])
+                .translation()
+                .abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-5)
+        );
+        assert!(
+            !w.has::<MeshRenderer>(kids[0]),
+            "nodes without geometry have no renderer"
+        );
+        assert_eq!(
+            w.get::<MeshRenderer>(grand[0]).unwrap().mesh,
+            MeshSource::Gltf {
+                path: "m.glb".into(),
+                node: 1
+            }
+        );
+    }
+
+    #[test]
+    fn sandbox_model_loads_on_the_cpu() {
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");
+        let assets = ember_core::assets::FsAssetSource::new(dir);
+        let nodes = load_model_nodes(&assets, "assets/models/textured_crate.glb").unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes.iter().filter(|n| n.has_mesh).count(), 2);
+        assert!(load_model_nodes(&assets, "assets/models/missing.glb").is_err());
+        assert!(
+            load_model_nodes(&assets, "ember.project.ron").is_err(),
+            "not a glTF file"
+        );
+    }
+}

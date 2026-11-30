@@ -1,0 +1,331 @@
+use super::*;
+use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::{Camera, MeshRenderer};
+
+fn project() -> (tempfile::TempDir, EditorCore) {
+    let dir = tempfile::tempdir().unwrap();
+    let core = EditorCore::open(dir.path(), true).unwrap();
+    (dir, core)
+}
+
+#[test]
+fn opens_new_project_with_starter_scene() {
+    let (_dir, core) = project();
+    assert_eq!(core.scene_path, "scenes/main.scene.ron");
+    assert!(core.world.find_by_name("Main Camera").is_some());
+    assert!(!core.dirty);
+    assert!(!core.is_playing());
+}
+
+#[test]
+fn opening_missing_project_without_create_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(EditorCore::open(dir.path(), false).is_err());
+}
+
+#[test]
+fn edits_are_undoable_and_mark_dirty() {
+    let (_dir, mut core) = project();
+    let n = core.world.len();
+    let id = core
+        .create_entity("Box", None, Some(Transform::from_translation(Vec3::X)))
+        .unwrap();
+    assert!(core.dirty);
+    assert_eq!(core.world.len(), n + 1);
+    core.edit("Add camera", |w, _| {
+        w.insert(id, Camera::default())
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    assert_eq!(core.undo().unwrap().as_deref(), Some("Add camera"));
+    assert!(!core.world.has::<Camera>(id));
+    assert_eq!(core.undo().unwrap().as_deref(), Some("Create Box"));
+    assert!(!core.world.contains(id));
+    core.redo().unwrap();
+    assert!(core.world.contains(id));
+}
+
+#[test]
+fn long_edits_coalesce() {
+    let (_dir, mut core) = project();
+    let id = core.create_entity("Box", None, None).unwrap();
+    let before = core.history.undo_len();
+    core.begin_edit("Drag");
+    for i in 0..10 {
+        core.world
+            .insert(id, Transform::from_translation(Vec3::splat(i as f32)))
+            .unwrap();
+    }
+    core.end_edit();
+    assert_eq!(core.history.undo_len(), before + 1);
+    core.undo().unwrap();
+    assert_eq!(
+        core.world.get::<Transform>(id).unwrap().translation,
+        Vec3::ZERO
+    );
+}
+
+#[test]
+fn save_and_reopen_scene() {
+    let (dir, mut core) = project();
+    let id = core.create_entity("Saved", None, None).unwrap();
+    core.save_scene(None).unwrap();
+    assert!(!core.dirty);
+    let reopened = EditorCore::open(dir.path(), false).unwrap();
+    assert_eq!(reopened.world.name(id), "Saved");
+    // Save-as switches the current scene path.
+    core.save_scene(Some("scenes/copy.scene.ron")).unwrap();
+    assert_eq!(core.scene_path, "scenes/copy.scene.ron");
+    assert!(core.save_scene(Some("../escape.ron")).is_err());
+}
+
+#[test]
+fn delete_duplicate_and_reparent() {
+    let (_dir, mut core) = project();
+    let parent = core.create_entity("Parent", None, None).unwrap();
+    let child = core.create_entity("Child", Some(parent), None).unwrap();
+    core.selection = Some(child);
+    let copy = core.duplicate_entity(parent).unwrap();
+    assert_eq!(core.world.name(copy), "Parent (copy)");
+    assert_eq!(core.world.children(copy).len(), 1);
+    core.set_parent(child, None).unwrap();
+    assert_eq!(core.world.parent(child), None);
+    let removed = core.delete_entity(parent).unwrap();
+    assert_eq!(removed, vec![parent]);
+    core.delete_entity(child).unwrap();
+    assert_eq!(core.selection, None, "selection cleared when deleted");
+}
+
+#[test]
+fn prefabs_round_trip() {
+    let (_dir, mut core) = project();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    let path = core.create_prefab(cube, "prefabs/cube.prefab.ron").unwrap();
+    let inst = core
+        .instantiate_prefab(
+            &path,
+            None,
+            Some(Transform::from_translation(Vec3::new(3.0, 0.0, 0.0))),
+        )
+        .unwrap();
+    assert!(core.world.has::<MeshRenderer>(inst));
+    assert_eq!(
+        core.world.get::<Transform>(inst).unwrap().translation,
+        Vec3::new(3.0, 0.0, 0.0)
+    );
+    assert!(
+        core.instantiate_prefab("prefabs/missing.prefab.ron", None, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn scripts_are_checked_before_saving() {
+    let (_dir, mut core) = project();
+    let err = core
+        .write_script(
+            "scripts/bad.spk",
+            "fn on_update(dt: float) { x = 1 }",
+            false,
+        )
+        .unwrap_err();
+    match err {
+        EditorError::Script(d) => assert!(d[0].message.contains('x'), "{d:?}"),
+        other => panic!("{other:?}"),
+    }
+    use ember_runtime::core::assets::AssetSource;
+    assert!(!core.assets.exists("scripts/bad.spk"));
+    let diags = core
+        .write_script("scripts/bad.spk", "fn on_update(dt: float) { x = 1 }", true)
+        .unwrap();
+    assert_eq!(diags.len(), 1);
+    assert!(core.assets.exists("scripts/bad.spk"));
+    assert_eq!(core.check_all_scripts().len(), 1);
+    assert!(core.write_script("scripts/x.txt", "", false).is_err());
+}
+
+#[test]
+fn play_mode_runs_a_copy_and_supports_hot_reload() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.write_script(
+        "scripts/mover.spk",
+        "export var speed: float = 1.0\nfn on_update(dt: float) { self.position.x += speed * dt }",
+        false,
+    )
+    .unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("Add script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/mover.spk"))
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    core.start_play().unwrap();
+    assert!(core.undo().is_err(), "no undo while playing");
+    core.step(60, 1.0 / 60.0).unwrap();
+    let x = core
+        .active_world()
+        .get::<Transform>(cube)
+        .unwrap()
+        .translation
+        .x;
+    assert!((x - 1.0).abs() < 1e-3, "x = {x}");
+    // Hot reload: double speed, position state kept.
+    core.write_script(
+        "scripts/mover.spk",
+        "export var speed: float = 1.0\nfn on_update(dt: float) { self.position.x += speed * 2.0 * dt }",
+        false,
+    )
+    .unwrap();
+    core.step(60, 1.0 / 60.0).unwrap();
+    let x = core
+        .active_world()
+        .get::<Transform>(cube)
+        .unwrap()
+        .translation
+        .x;
+    assert!((x - 3.0).abs() < 1e-3, "x = {x}");
+    // Pausing stops real-time ticks but stepping still works.
+    core.set_paused(true).unwrap();
+    core.tick(1.0);
+    let x2 = core
+        .active_world()
+        .get::<Transform>(cube)
+        .unwrap()
+        .translation
+        .x;
+    assert_eq!(x, x2);
+    core.stop_play();
+    // The edited scene is untouched by play mode.
+    assert_eq!(
+        core.world.get::<Transform>(cube).unwrap().translation.x,
+        0.0
+    );
+    assert!(core.step(1, 1.0 / 60.0).is_err());
+    assert!(
+        core.log
+            .entries()
+            .any(|e| e.message.contains("hot reloaded"))
+    );
+}
+
+#[test]
+fn edits_during_play_are_not_recorded() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.start_play().unwrap();
+    let undo_before = core.history.undo_len();
+    let id = core.create_entity("Runtime Only", None, None).unwrap();
+    assert!(core.active_world().contains(id));
+    assert_eq!(core.history.undo_len(), undo_before);
+    core.stop_play();
+    assert!(!core.world.contains(id));
+}
+
+#[test]
+fn new_scene_and_open_scene() {
+    let (_dir, mut core) = project();
+    core.new_scene("scenes/level2.scene.ron", "Level 2")
+        .unwrap();
+    assert!(core.world.is_empty());
+    core.create_entity("Thing", None, None).unwrap();
+    core.save_scene(None).unwrap();
+    core.open_scene("scenes/main.scene.ron").unwrap();
+    assert!(core.world.find_by_name("Thing").is_none());
+    core.open_scene("scenes/level2.scene.ron").unwrap();
+    assert!(core.world.find_by_name("Thing").is_some());
+    assert!(core.open_scene("scenes/none.scene.ron").is_err());
+}
+
+#[test]
+fn script_exports_are_listed_and_cached() {
+    let (_dir, mut core) = project();
+    core.write_script(
+        "scripts/a.spk",
+        "export var speed: float = 2.0\nexport var name: str = \"x\"",
+        false,
+    )
+    .unwrap();
+    let e = core.script_exports("scripts/a.spk");
+    assert_eq!(
+        e.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["speed", "name"]
+    );
+    assert_eq!(
+        core.script_exports("scripts/a.spk").len(),
+        2,
+        "cached result"
+    );
+    core.write_script("scripts/a.spk", "export var speed: float = 2.0", false)
+        .unwrap();
+    assert_eq!(
+        core.script_exports("scripts/a.spk").len(),
+        1,
+        "cache invalidated by new source"
+    );
+    assert!(core.script_exports("scripts/missing.spk").is_empty());
+}
+
+#[test]
+fn failed_edits_are_rolled_back_and_not_recorded() {
+    let (_dir, mut core) = project();
+    let before = core.world.len();
+    let undo = core.history.undo_len();
+    core.dirty = false;
+    let r: EditorResult<()> = core.edit("Broken", |w, _| {
+        w.spawn_named("Half");
+        Err(EditorError::Invalid("nope".into()))
+    });
+    assert!(r.is_err());
+    assert_eq!(core.world.len(), before);
+    assert!(core.world.find_by_name("Half").is_none());
+    assert_eq!(core.history.undo_len(), undo);
+    assert!(!core.dirty);
+}
+
+#[test]
+fn duplicate_name_survives_undo_redo() {
+    let (_dir, mut core) = project();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    let copy = core.duplicate_entity(cube).unwrap();
+    core.undo().unwrap();
+    core.redo().unwrap();
+    assert_eq!(core.world.name(copy), "Cube (copy)");
+}
+
+#[test]
+fn play_mode_delete_runs_lifecycle() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.write_script(
+        "scripts/bye.spk",
+        "fn on_destroy() { print(\"bye \" + self.name) }",
+        false,
+    )
+    .unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/bye.spk"))
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    core.start_play().unwrap();
+    let removed = core.delete_entity(cube).unwrap();
+    assert_eq!(removed, vec![cube]);
+    assert!(!core.active_world().contains(cube));
+    core.tick(0.0);
+    assert!(core.log.entries().any(|e| e.message == "bye Cube"));
+    assert_eq!(core.log.error_count(), 0, "{:?}", core.log.since(0));
+    assert!(core.delete_entity(cube).is_err());
+    core.stop_play();
+    assert!(core.world.contains(cube));
+}
+
+#[test]
+fn hidden_asset_paths_are_refused() {
+    let (_dir, mut core) = project();
+    assert!(core.write_asset_text(".git/hooks/pre-commit", "x").is_err());
+    assert!(core.write_asset_text("assets/.secret", "x").is_err());
+    assert!(core.write_asset_text("../outside.txt", "x").is_err());
+    assert!(core.write_asset_text("data/ok.txt", "x").is_ok());
+}

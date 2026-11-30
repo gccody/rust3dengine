@@ -1,0 +1,169 @@
+//! `ember-editor`: the Ember game editor.
+//!
+//! ```text
+//! ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
+//! ember-editor new <dir> [--name <name>]
+//! ember-editor check [--project <dir>]
+//! ember-editor export [--project <dir>] --out <dir> [--player <path>]
+//! ```
+//!
+//! The editor always runs a JSON-RPC server on 127.0.0.1 (see `docs/rpc.md`);
+//! `--headless` runs it without a window for automation.
+
+// Usage text and command results are the program's stdout output.
+#![allow(clippy::print_stdout)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use ember_editor::core::EditorCore;
+use ember_editor::gui::run_gui;
+use ember_editor::host::run_headless;
+use ember_runtime::core::project::create_project;
+use ember_runtime::export::default_player_binary;
+
+const USAGE: &str = "\
+Ember Editor
+
+usage:
+  ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
+  ember-editor new <dir> [--name <name>]
+  ember-editor check [--project <dir>]
+  ember-editor export [--project <dir>] --out <dir> [--player <path>]
+
+options:
+  --project <dir>  project directory (default: current directory)
+  --new            create a project in <dir> if it has none
+  --headless       run without a window (JSON-RPC only)
+  --port <n>       RPC port on 127.0.0.1 (default: 0 = any free port)
+  --no-auth        do not require the session token
+  --no-gpu         headless: disable GPU screenshots
+";
+
+#[derive(Debug, Default)]
+struct Args {
+    command: Option<String>,
+    positional: Vec<String>,
+    project: Option<PathBuf>,
+    name: Option<String>,
+    out: Option<PathBuf>,
+    player: Option<PathBuf>,
+    port: u16,
+    new: bool,
+    headless: bool,
+    no_auth: bool,
+    no_gpu: bool,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut a = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--project" | "-p" => a.project = Some(PathBuf::from(value("--project")?)),
+            "--name" => a.name = Some(value("--name")?),
+            "--out" | "-o" => a.out = Some(PathBuf::from(value("--out")?)),
+            "--player" => a.player = Some(PathBuf::from(value("--player")?)),
+            "--port" => {
+                let v = value("--port")?;
+                a.port = v.parse().map_err(|_| format!("invalid port `{v}`"))?;
+            }
+            "--new" => a.new = true,
+            "--headless" => a.headless = true,
+            "--no-auth" => a.no_auth = true,
+            "--no-gpu" => a.no_gpu = true,
+            "--help" | "-h" => a.command = Some("help".into()),
+            s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
+            s if a.command.is_none() && ["new", "check", "export", "help"].contains(&s) => {
+                a.command = Some(s.into())
+            }
+            s => a.positional.push(s.into()),
+        }
+    }
+    Ok(a)
+}
+
+fn run(a: Args) -> Result<(), String> {
+    let project = a.project.clone().unwrap_or_else(|| PathBuf::from("."));
+    match a.command.as_deref() {
+        Some("help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some("new") => {
+            let dir = a.positional.first().map(PathBuf::from).unwrap_or(project);
+            let name = a
+                .name
+                .clone()
+                .or_else(|| dir.file_name().and_then(|n| n.to_str()).map(String::from))
+                .unwrap_or_else(|| "New Game".into());
+            create_project(&dir, &name).map_err(|e| e.to_string())?;
+            println!("created project `{name}` in {}", dir.display());
+            Ok(())
+        }
+        Some("check") => {
+            let core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
+            let diags = core.check_all_scripts();
+            for d in &diags {
+                println!("{}", d.rendered);
+            }
+            if diags.is_empty() {
+                println!("all scripts compile");
+                Ok(())
+            } else {
+                Err(format!("{} error(s)", diags.len()))
+            }
+        }
+        Some("export") => {
+            let out = a.out.clone().ok_or("export needs --out <dir>")?;
+            let player = a
+                .player
+                .clone()
+                .or_else(default_player_binary)
+                .ok_or("ember-player not found next to the editor; pass --player <path>")?;
+            let mut core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
+            let report = core.export(&out, &player).map_err(|e| e.to_string())?;
+            println!(
+                "exported {} and {} ({} assets, {} bytes)",
+                report.executable.display(),
+                report.bundle.display(),
+                report.asset_count,
+                report.bundle_bytes
+            );
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown command `{other}`")),
+        None => {
+            let core = EditorCore::open(&project, a.new).map_err(|e| e.to_string())?;
+            if a.headless {
+                let mut core = core;
+                core.set_audio_enabled(false);
+                run_headless(core, a.port, !a.no_auth, !a.no_gpu).map_err(|e| e.to_string())
+            } else {
+                run_gui(core, a.port, !a.no_auth)
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
+    )
+    .init();
+    let args = match parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

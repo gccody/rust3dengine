@@ -1,0 +1,929 @@
+//! Built-in functions, module functions and methods.
+//!
+//! Every builtin is identified by a [`Builtin`] variant which the compiler
+//! embeds directly in a `CallBuiltin` instruction, so dispatch is a single
+//! jump-table `match` with no name lookup. Overloads (e.g. `math.abs` on
+//! `int` vs `float`) are resolved at compile time into distinct variants.
+
+use crate::meter::Meter;
+use crate::rng::Rng;
+use crate::types::Type;
+use crate::value::{INVALID_ENTITY, Value};
+use glam::{EulerRot, Mat3, Quat, Vec2, Vec3};
+use std::rc::Rc;
+
+/// Maximum number of elements an array may hold.
+pub const MAX_ARRAY_LEN: usize = 1 << 24;
+/// Maximum length in bytes of a string produced at runtime.
+pub const MAX_STRING_LEN: usize = 1 << 24;
+
+/// Names of the built-in modules (`math.sin(x)`, `quat.identity()`, ...).
+pub(crate) const BUILTIN_MODULES: &[&str] = &["math", "vec2", "vec3", "quat"];
+
+/// Names of the built-in free functions.
+pub(crate) const BUILTIN_FUNCTIONS: &[&str] = &[
+    "print", "vec2", "vec3", "quat", "int", "float", "str", "assert",
+];
+
+/// Identifies a builtin operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Builtin {
+    // Constructors / conversions / misc.
+    Vec2New,
+    Vec3New,
+    QuatNew,
+    FloatToInt,
+    BoolToInt,
+    StrToInt,
+    BoolToFloat,
+    StrToFloat,
+    ToStr,
+    Assert,
+    AssertMsg,
+    // math
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Sqrt,
+    AbsInt,
+    AbsFloat,
+    Floor,
+    Ceil,
+    Round,
+    MinInt,
+    MinFloat,
+    MaxInt,
+    MaxFloat,
+    ClampInt,
+    ClampFloat,
+    Lerp,
+    Pow,
+    Exp,
+    Ln,
+    Log10,
+    SignInt,
+    SignFloat,
+    Radians,
+    Degrees,
+    Random,
+    RandomRangeInt,
+    RandomRangeFloat,
+    Seed,
+    // vec2 methods
+    Vec2Length,
+    Vec2LengthSq,
+    Vec2Normalized,
+    Vec2Dot,
+    Vec2Distance,
+    Vec2Lerp,
+    // vec3 methods
+    Vec3Length,
+    Vec3LengthSq,
+    Vec3Normalized,
+    Vec3Dot,
+    Vec3Cross,
+    Vec3Distance,
+    Vec3Lerp,
+    // quat
+    QuatFromEuler,
+    QuatFromAxisAngle,
+    QuatLookRotation,
+    QuatNormalized,
+    QuatInverse,
+    QuatSlerp,
+    QuatToEuler,
+    QuatRotate,
+    // str methods
+    StrLen,
+    StrContains,
+    StrStartsWith,
+    StrEndsWith,
+    StrToUpper,
+    StrToLower,
+    // array methods
+    ArrayLen,
+    ArrayPush,
+    ArrayPop,
+    ArrayClear,
+    ArrayInsert,
+    ArrayRemove,
+    ArrayContains,
+    // entity methods
+    EntityValid,
+}
+
+/// The resolved signature of a builtin call.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Sig {
+    /// A call to a builtin operation. For methods, `params` excludes the
+    /// receiver (which is passed as the first argument at runtime).
+    Call {
+        builtin: Builtin,
+        params: Vec<Type>,
+        ret: Type,
+    },
+    /// A zero-argument builtin that is a compile-time constant
+    /// (`math.pi()`, `vec3.up()`, `quat.identity()`).
+    Const(Value, Type),
+}
+
+fn call(builtin: Builtin, params: &[Type], ret: Type) -> Sig {
+    Sig::Call {
+        builtin,
+        params: params.to_vec(),
+        ret,
+    }
+}
+
+fn all_int(args: &[Type]) -> bool {
+    !args.is_empty() && args.iter().all(|t| *t == Type::Int)
+}
+
+/// Resolves a call of a free builtin function (other than `print` and the
+/// `int`/`float`/`str` conversions, which the checker handles itself).
+pub(crate) fn global_fn(name: &str, argc: usize) -> Option<Sig> {
+    use Type::{Bool, Float, Str};
+    Some(match name {
+        "vec2" => call(Builtin::Vec2New, &[Float, Float], Type::Vec2),
+        "vec3" => call(Builtin::Vec3New, &[Float, Float, Float], Type::Vec3),
+        "quat" => call(Builtin::QuatNew, &[Float, Float, Float, Float], Type::Quat),
+        "assert" if argc == 2 => call(Builtin::AssertMsg, &[Bool, Str], Type::Unit),
+        "assert" => call(Builtin::Assert, &[Bool], Type::Unit),
+        _ => return None,
+    })
+}
+
+/// Resolves `module.name(args)` for the builtin modules.
+pub(crate) fn module_fn(module: &str, name: &str, args: &[Type]) -> Option<Sig> {
+    use Type::{Float, Int};
+    let f1 = |b| call(b, &[Float], Float);
+    Some(match (module, name) {
+        ("math", "sin") => f1(Builtin::Sin),
+        ("math", "cos") => f1(Builtin::Cos),
+        ("math", "tan") => f1(Builtin::Tan),
+        ("math", "asin") => f1(Builtin::Asin),
+        ("math", "acos") => f1(Builtin::Acos),
+        ("math", "atan") => f1(Builtin::Atan),
+        ("math", "atan2") => call(Builtin::Atan2, &[Float, Float], Float),
+        ("math", "sqrt") => f1(Builtin::Sqrt),
+        ("math", "abs") if all_int(args) => call(Builtin::AbsInt, &[Int], Int),
+        ("math", "abs") => f1(Builtin::AbsFloat),
+        ("math", "floor") => f1(Builtin::Floor),
+        ("math", "ceil") => f1(Builtin::Ceil),
+        ("math", "round") => f1(Builtin::Round),
+        ("math", "min") if all_int(args) => call(Builtin::MinInt, &[Int, Int], Int),
+        ("math", "min") => call(Builtin::MinFloat, &[Float, Float], Float),
+        ("math", "max") if all_int(args) => call(Builtin::MaxInt, &[Int, Int], Int),
+        ("math", "max") => call(Builtin::MaxFloat, &[Float, Float], Float),
+        ("math", "clamp") if all_int(args) => call(Builtin::ClampInt, &[Int, Int, Int], Int),
+        ("math", "clamp") => call(Builtin::ClampFloat, &[Float, Float, Float], Float),
+        ("math", "lerp") => call(Builtin::Lerp, &[Float, Float, Float], Float),
+        ("math", "pow") => call(Builtin::Pow, &[Float, Float], Float),
+        ("math", "exp") => f1(Builtin::Exp),
+        ("math", "ln") => f1(Builtin::Ln),
+        ("math", "log10") => f1(Builtin::Log10),
+        ("math", "sign") if all_int(args) => call(Builtin::SignInt, &[Int], Int),
+        ("math", "sign") => f1(Builtin::SignFloat),
+        ("math", "radians") => f1(Builtin::Radians),
+        ("math", "degrees") => f1(Builtin::Degrees),
+        ("math", "random") => call(Builtin::Random, &[], Float),
+        ("math", "random_range") if all_int(args) => {
+            call(Builtin::RandomRangeInt, &[Int, Int], Int)
+        }
+        ("math", "random_range") => call(Builtin::RandomRangeFloat, &[Float, Float], Float),
+        ("math", "seed") => call(Builtin::Seed, &[Int], Type::Unit),
+        ("math", "pi") => Sig::Const(Value::Float(std::f64::consts::PI), Float),
+        ("math", "tau") => Sig::Const(Value::Float(std::f64::consts::TAU), Float),
+        ("math", "e") => Sig::Const(Value::Float(std::f64::consts::E), Float),
+        ("math", "infinity") => Sig::Const(Value::Float(f64::INFINITY), Float),
+        ("vec2", "zero") => Sig::Const(Value::Vec2(Vec2::ZERO), Type::Vec2),
+        ("vec2", "one") => Sig::Const(Value::Vec2(Vec2::ONE), Type::Vec2),
+        ("vec3", "zero") => Sig::Const(Value::Vec3(Vec3::ZERO), Type::Vec3),
+        ("vec3", "one") => Sig::Const(Value::Vec3(Vec3::ONE), Type::Vec3),
+        ("vec3", "up") => Sig::Const(Value::Vec3(Vec3::Y), Type::Vec3),
+        ("vec3", "down") => Sig::Const(Value::Vec3(Vec3::NEG_Y), Type::Vec3),
+        ("vec3", "left") => Sig::Const(Value::Vec3(Vec3::NEG_X), Type::Vec3),
+        ("vec3", "right") => Sig::Const(Value::Vec3(Vec3::X), Type::Vec3),
+        ("vec3", "forward") => Sig::Const(Value::Vec3(Vec3::NEG_Z), Type::Vec3),
+        ("vec3", "back") => Sig::Const(Value::Vec3(Vec3::Z), Type::Vec3),
+        ("quat", "identity") => Sig::Const(Value::Quat(Quat::IDENTITY), Type::Quat),
+        ("quat", "from_euler") => call(Builtin::QuatFromEuler, &[Float, Float, Float], Type::Quat),
+        ("quat", "from_axis_angle") => {
+            call(Builtin::QuatFromAxisAngle, &[Type::Vec3, Float], Type::Quat)
+        }
+        ("quat", "look_rotation") => call(
+            Builtin::QuatLookRotation,
+            &[Type::Vec3, Type::Vec3],
+            Type::Quat,
+        ),
+        _ => return None,
+    })
+}
+
+/// Resolves a builtin method on a receiver type. `params` exclude the
+/// receiver.
+pub(crate) fn method(receiver: &Type, name: &str) -> Option<Sig> {
+    use Type::{Bool, Float, Int, Str};
+    Some(match (receiver, name) {
+        (Type::Vec2, "length") => call(Builtin::Vec2Length, &[], Float),
+        (Type::Vec2, "length_squared") => call(Builtin::Vec2LengthSq, &[], Float),
+        (Type::Vec2, "normalized") => call(Builtin::Vec2Normalized, &[], Type::Vec2),
+        (Type::Vec2, "dot") => call(Builtin::Vec2Dot, &[Type::Vec2], Float),
+        (Type::Vec2, "distance") => call(Builtin::Vec2Distance, &[Type::Vec2], Float),
+        (Type::Vec2, "lerp") => call(Builtin::Vec2Lerp, &[Type::Vec2, Float], Type::Vec2),
+        (Type::Vec3, "length") => call(Builtin::Vec3Length, &[], Float),
+        (Type::Vec3, "length_squared") => call(Builtin::Vec3LengthSq, &[], Float),
+        (Type::Vec3, "normalized") => call(Builtin::Vec3Normalized, &[], Type::Vec3),
+        (Type::Vec3, "dot") => call(Builtin::Vec3Dot, &[Type::Vec3], Float),
+        (Type::Vec3, "cross") => call(Builtin::Vec3Cross, &[Type::Vec3], Type::Vec3),
+        (Type::Vec3, "distance") => call(Builtin::Vec3Distance, &[Type::Vec3], Float),
+        (Type::Vec3, "lerp") => call(Builtin::Vec3Lerp, &[Type::Vec3, Float], Type::Vec3),
+        (Type::Quat, "normalized") => call(Builtin::QuatNormalized, &[], Type::Quat),
+        (Type::Quat, "inverse") => call(Builtin::QuatInverse, &[], Type::Quat),
+        (Type::Quat, "slerp") => call(Builtin::QuatSlerp, &[Type::Quat, Float], Type::Quat),
+        (Type::Quat, "to_euler") => call(Builtin::QuatToEuler, &[], Type::Vec3),
+        (Type::Quat, "rotate") => call(Builtin::QuatRotate, &[Type::Vec3], Type::Vec3),
+        (Str, "len") => call(Builtin::StrLen, &[], Int),
+        (Str, "contains") => call(Builtin::StrContains, &[Str], Bool),
+        (Str, "starts_with") => call(Builtin::StrStartsWith, &[Str], Bool),
+        (Str, "ends_with") => call(Builtin::StrEndsWith, &[Str], Bool),
+        (Str, "to_upper") => call(Builtin::StrToUpper, &[], Str),
+        (Str, "to_lower") => call(Builtin::StrToLower, &[], Str),
+        (Type::Array(_), "len") => call(Builtin::ArrayLen, &[], Int),
+        (Type::Array(e), "push") => call(Builtin::ArrayPush, &[(**e).clone()], Type::Unit),
+        (Type::Array(e), "pop") => call(Builtin::ArrayPop, &[], (**e).clone()),
+        (Type::Array(_), "clear") => call(Builtin::ArrayClear, &[], Type::Unit),
+        (Type::Array(e), "insert") => call(Builtin::ArrayInsert, &[Int, (**e).clone()], Type::Unit),
+        (Type::Array(e), "remove") => call(Builtin::ArrayRemove, &[Int], (**e).clone()),
+        (Type::Array(e), "contains") => call(Builtin::ArrayContains, &[(**e).clone()], Bool),
+        (Type::Entity, "valid") => call(Builtin::EntityValid, &[], Bool),
+        _ => return None,
+    })
+}
+
+/// Names of builtin methods available on `ty` (used to reject conflicting
+/// host registrations).
+pub(crate) fn has_method(ty: &Type, name: &str) -> bool {
+    method(ty, name).is_some()
+}
+
+/// Returns `true` if `name` is a component field of `ty` (`x`, `y`, ...).
+pub(crate) fn component_index(ty: &Type, name: &str) -> Option<u8> {
+    let idx = match name {
+        "x" => 0,
+        "y" => 1,
+        "z" => 2,
+        "w" => 3,
+        _ => return None,
+    };
+    let count = ty.component_count()?;
+    (idx < count).then_some(idx)
+}
+
+impl Builtin {
+    /// Display name used in disassembly and error messages.
+    pub(crate) fn name(self) -> &'static str {
+        use Builtin as B;
+        match self {
+            B::Vec2New => "vec2",
+            B::Vec3New => "vec3",
+            B::QuatNew => "quat",
+            B::FloatToInt | B::BoolToInt | B::StrToInt => "int",
+            B::BoolToFloat | B::StrToFloat => "float",
+            B::ToStr => "str",
+            B::Assert | B::AssertMsg => "assert",
+            B::Sin => "math.sin",
+            B::Cos => "math.cos",
+            B::Tan => "math.tan",
+            B::Asin => "math.asin",
+            B::Acos => "math.acos",
+            B::Atan => "math.atan",
+            B::Atan2 => "math.atan2",
+            B::Sqrt => "math.sqrt",
+            B::AbsInt | B::AbsFloat => "math.abs",
+            B::Floor => "math.floor",
+            B::Ceil => "math.ceil",
+            B::Round => "math.round",
+            B::MinInt | B::MinFloat => "math.min",
+            B::MaxInt | B::MaxFloat => "math.max",
+            B::ClampInt | B::ClampFloat => "math.clamp",
+            B::Lerp => "math.lerp",
+            B::Pow => "math.pow",
+            B::Exp => "math.exp",
+            B::Ln => "math.ln",
+            B::Log10 => "math.log10",
+            B::SignInt | B::SignFloat => "math.sign",
+            B::Radians => "math.radians",
+            B::Degrees => "math.degrees",
+            B::Random => "math.random",
+            B::RandomRangeInt | B::RandomRangeFloat => "math.random_range",
+            B::Seed => "math.seed",
+            B::Vec2Length | B::Vec3Length => "length",
+            B::Vec2LengthSq | B::Vec3LengthSq => "length_squared",
+            B::Vec2Normalized | B::Vec3Normalized | B::QuatNormalized => "normalized",
+            B::Vec2Dot | B::Vec3Dot => "dot",
+            B::Vec3Cross => "cross",
+            B::Vec2Distance | B::Vec3Distance => "distance",
+            B::Vec2Lerp | B::Vec3Lerp => "lerp",
+            B::QuatFromEuler => "quat.from_euler",
+            B::QuatFromAxisAngle => "quat.from_axis_angle",
+            B::QuatLookRotation => "quat.look_rotation",
+            B::QuatInverse => "inverse",
+            B::QuatSlerp => "slerp",
+            B::QuatToEuler => "to_euler",
+            B::QuatRotate => "rotate",
+            B::StrLen | B::ArrayLen => "len",
+            B::StrContains | B::ArrayContains => "contains",
+            B::StrStartsWith => "starts_with",
+            B::StrEndsWith => "ends_with",
+            B::StrToUpper => "to_upper",
+            B::StrToLower => "to_lower",
+            B::ArrayPush => "push",
+            B::ArrayPop => "pop",
+            B::ArrayClear => "clear",
+            B::ArrayInsert => "insert",
+            B::ArrayRemove => "remove",
+            B::EntityValid => "valid",
+        }
+    }
+
+    /// Returns `true` if the builtin has observable side effects or depends
+    /// on VM state (used to reject it in constant initializers).
+    pub(crate) fn is_pure(self) -> bool {
+        !matches!(
+            self,
+            Builtin::Random
+                | Builtin::RandomRangeInt
+                | Builtin::RandomRangeFloat
+                | Builtin::Seed
+                | Builtin::Assert
+                | Builtin::AssertMsg
+                | Builtin::ArrayPush
+                | Builtin::ArrayPop
+                | Builtin::ArrayClear
+                | Builtin::ArrayInsert
+                | Builtin::ArrayRemove
+                | Builtin::StrToInt
+                | Builtin::StrToFloat
+        )
+    }
+}
+
+/// Error used when a register does not hold the type the compiler proved it
+/// holds. This can only happen if a host function violates its declared
+/// signature (e.g. returns an array with elements of the wrong type).
+pub(crate) const TYPE_FAULT: &str =
+    "internal type mismatch (a host function returned a value that violates its signature)";
+
+fn fault<T>() -> Result<T, String> {
+    Err(TYPE_FAULT.to_string())
+}
+
+fn f(args: &[Value], i: usize) -> Result<f64, String> {
+    match args.get(i) {
+        Some(Value::Float(v)) => Ok(*v),
+        _ => fault(),
+    }
+}
+
+fn int(args: &[Value], i: usize) -> Result<i64, String> {
+    match args.get(i) {
+        Some(Value::Int(v)) => Ok(*v),
+        _ => fault(),
+    }
+}
+
+fn boolean(args: &[Value], i: usize) -> Result<bool, String> {
+    match args.get(i) {
+        Some(Value::Bool(v)) => Ok(*v),
+        _ => fault(),
+    }
+}
+
+fn v2(args: &[Value], i: usize) -> Result<Vec2, String> {
+    match args.get(i) {
+        Some(Value::Vec2(v)) => Ok(*v),
+        _ => fault(),
+    }
+}
+
+fn v3(args: &[Value], i: usize) -> Result<Vec3, String> {
+    match args.get(i) {
+        Some(Value::Vec3(v)) => Ok(*v),
+        _ => fault(),
+    }
+}
+
+fn q(args: &[Value], i: usize) -> Result<Quat, String> {
+    match args.get(i) {
+        Some(Value::Quat(v)) => Ok(*v),
+        _ => fault(),
+    }
+}
+
+fn s(args: &[Value], i: usize) -> Result<&str, String> {
+    match args.get(i) {
+        Some(Value::Str(v)) => Ok(v),
+        _ => fault(),
+    }
+}
+
+fn arr(args: &[Value], i: usize) -> Result<&crate::value::ArrayRef, String> {
+    match args.get(i) {
+        Some(Value::Array(a)) => Ok(a),
+        _ => fault(),
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn f32_of(v: f64) -> f32 {
+    v as f32
+}
+
+/// Normalizes a quaternion; a zero or non-finite quaternion becomes identity.
+pub(crate) fn safe_normalize_quat(q: Quat) -> Quat {
+    let len_sq = q.length_squared();
+    if len_sq > 0.0 && len_sq.is_finite() {
+        q * len_sq.sqrt().recip()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Builds the rotation that turns local `-Z` towards `forward` and local
+/// `+Y` towards `up`.
+pub(crate) fn look_rotation(forward: Vec3, up: Vec3) -> Quat {
+    let f = forward.normalize_or_zero();
+    if f == Vec3::ZERO {
+        return Quat::IDENTITY;
+    }
+    let mut right = f.cross(up).normalize_or_zero();
+    if right == Vec3::ZERO {
+        // `up` is parallel to `forward`: pick any perpendicular axis.
+        let alt = if f.y.abs() < 0.999 { Vec3::Y } else { Vec3::X };
+        right = f.cross(alt).normalize_or_zero();
+    }
+    let up = right.cross(f);
+    safe_normalize_quat(Quat::from_mat3(&Mat3::from_cols(right, up, -f)))
+}
+
+fn check_str_len(len: usize) -> Result<(), String> {
+    if len > MAX_STRING_LEN {
+        Err(format!(
+            "string too large ({len} bytes; the limit is {MAX_STRING_LEN})"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Creates a string value, enforcing [`MAX_STRING_LEN`].
+pub(crate) fn make_str(s: String) -> Result<Value, String> {
+    check_str_len(s.len())?;
+    Ok(Value::Str(Rc::from(s)))
+}
+
+/// Approximate work units for comparing against `v` (string bytes / 4,
+/// array elements).
+fn value_size(v: &Value) -> usize {
+    match v {
+        Value::Str(s) => s.len() / 4,
+        Value::Array(a) => a.try_borrow().map_or(0, |a| a.len()),
+        _ => 0,
+    }
+}
+
+/// Formats a value as `str()`/`print` show it, charging the allocation and
+/// failing (without ever building an oversized string) beyond
+/// [`MAX_STRING_LEN`].
+pub(crate) fn format_value(v: &Value, meter: &mut Meter) -> Result<Value, String> {
+    let mut out = String::new();
+    if !v.write_bounded(&mut out, MAX_STRING_LEN) {
+        return Err(format!(
+            "string too large (the limit is {MAX_STRING_LEN} bytes)"
+        ));
+    }
+    meter.alloc(out.len())?;
+    Ok(Value::Str(Rc::from(out)))
+}
+
+fn index_of(i: i64, len: usize, allow_end: bool) -> Result<usize, String> {
+    let limit = if allow_end { len + 1 } else { len };
+    match usize::try_from(i) {
+        Ok(idx) if idx < limit => Ok(idx),
+        _ => Err(format!("index {i} out of bounds for array of length {len}")),
+    }
+}
+
+/// Executes a builtin. `args` holds the receiver (for methods) followed by
+/// the arguments, already coerced to the parameter types.
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss
+)]
+#[inline(never)]
+pub(crate) fn exec(
+    b: Builtin,
+    args: &[Value],
+    rng: &mut Rng,
+    meter: &mut Meter,
+) -> Result<Value, String> {
+    use Builtin as B;
+    Ok(match b {
+        B::Vec2New => Value::Vec2(Vec2::new(f32_of(f(args, 0)?), f32_of(f(args, 1)?))),
+        B::Vec3New => Value::Vec3(Vec3::new(
+            f32_of(f(args, 0)?),
+            f32_of(f(args, 1)?),
+            f32_of(f(args, 2)?),
+        )),
+        B::QuatNew => Value::Quat(Quat::from_xyzw(
+            f32_of(f(args, 0)?),
+            f32_of(f(args, 1)?),
+            f32_of(f(args, 2)?),
+            f32_of(f(args, 3)?),
+        )),
+        B::FloatToInt => Value::Int(f(args, 0)? as i64),
+        B::BoolToInt => Value::Int(i64::from(boolean(args, 0)?)),
+        B::StrToInt => {
+            let text = s(args, 0)?;
+            meter.charge_work(text.len())?;
+            match text.trim().parse::<i64>() {
+                Ok(v) => Value::Int(v),
+                Err(_) => return Err(format!("cannot convert {text:?} to int")),
+            }
+        }
+        B::BoolToFloat => Value::Float(if boolean(args, 0)? { 1.0 } else { 0.0 }),
+        B::StrToFloat => {
+            let text = s(args, 0)?;
+            meter.charge_work(text.len())?;
+            match text.trim().parse::<f64>() {
+                Ok(v) => Value::Float(v),
+                Err(_) => return Err(format!("cannot convert {text:?} to float")),
+            }
+        }
+        B::ToStr => match args.first() {
+            Some(Value::Str(v)) => Value::Str(v.clone()),
+            Some(v) => format_value(v, meter)?,
+            None => return fault(),
+        },
+        B::Assert => {
+            if !boolean(args, 0)? {
+                return Err("assertion failed".to_string());
+            }
+            Value::Unit
+        }
+        B::AssertMsg => {
+            if !boolean(args, 0)? {
+                return Err(format!("assertion failed: {}", s(args, 1)?));
+            }
+            Value::Unit
+        }
+        B::Sin => Value::Float(f(args, 0)?.sin()),
+        B::Cos => Value::Float(f(args, 0)?.cos()),
+        B::Tan => Value::Float(f(args, 0)?.tan()),
+        B::Asin => Value::Float(f(args, 0)?.asin()),
+        B::Acos => Value::Float(f(args, 0)?.acos()),
+        B::Atan => Value::Float(f(args, 0)?.atan()),
+        B::Atan2 => Value::Float(f(args, 0)?.atan2(f(args, 1)?)),
+        B::Sqrt => Value::Float(f(args, 0)?.sqrt()),
+        B::AbsInt => Value::Int(int(args, 0)?.wrapping_abs()),
+        B::AbsFloat => Value::Float(f(args, 0)?.abs()),
+        B::Floor => Value::Float(f(args, 0)?.floor()),
+        B::Ceil => Value::Float(f(args, 0)?.ceil()),
+        B::Round => Value::Float(f(args, 0)?.round()),
+        B::MinInt => Value::Int(int(args, 0)?.min(int(args, 1)?)),
+        B::MinFloat => Value::Float(f(args, 0)?.min(f(args, 1)?)),
+        B::MaxInt => Value::Int(int(args, 0)?.max(int(args, 1)?)),
+        B::MaxFloat => Value::Float(f(args, 0)?.max(f(args, 1)?)),
+        B::ClampInt => {
+            let (x, lo, hi) = (int(args, 0)?, int(args, 1)?, int(args, 2)?);
+            Value::Int(if x < lo {
+                lo
+            } else if x > hi {
+                hi
+            } else {
+                x
+            })
+        }
+        B::ClampFloat => {
+            let (x, lo, hi) = (f(args, 0)?, f(args, 1)?, f(args, 2)?);
+            Value::Float(if x < lo {
+                lo
+            } else if x > hi {
+                hi
+            } else {
+                x
+            })
+        }
+        B::Lerp => {
+            let (a, b, t) = (f(args, 0)?, f(args, 1)?, f(args, 2)?);
+            Value::Float(a + (b - a) * t)
+        }
+        B::Pow => Value::Float(f(args, 0)?.powf(f(args, 1)?)),
+        B::Exp => Value::Float(f(args, 0)?.exp()),
+        B::Ln => Value::Float(f(args, 0)?.ln()),
+        B::Log10 => Value::Float(f(args, 0)?.log10()),
+        B::SignInt => Value::Int(int(args, 0)?.signum()),
+        B::SignFloat => {
+            let x = f(args, 0)?;
+            Value::Float(if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                x
+            })
+        }
+        B::Radians => Value::Float(f(args, 0)?.to_radians()),
+        B::Degrees => Value::Float(f(args, 0)?.to_degrees()),
+        B::Random => Value::Float(rng.next_f64()),
+        B::RandomRangeInt => {
+            let (lo, hi) = (int(args, 0)?, int(args, 1)?);
+            if lo >= hi {
+                return Err(format!(
+                    "math.random_range: empty range {lo}..{hi} (the end is exclusive)"
+                ));
+            }
+            Value::Int(rng.range_int(lo, hi))
+        }
+        B::RandomRangeFloat => {
+            let (lo, hi) = (f(args, 0)?, f(args, 1)?);
+            Value::Float(lo + (hi - lo) * rng.next_f64())
+        }
+        B::Seed => {
+            *rng = Rng::new(int(args, 0)?.cast_unsigned());
+            Value::Unit
+        }
+        B::Vec2Length => Value::Float(f64::from(v2(args, 0)?.length())),
+        B::Vec2LengthSq => Value::Float(f64::from(v2(args, 0)?.length_squared())),
+        B::Vec2Normalized => Value::Vec2(v2(args, 0)?.normalize_or_zero()),
+        B::Vec2Dot => Value::Float(f64::from(v2(args, 0)?.dot(v2(args, 1)?))),
+        B::Vec2Distance => Value::Float(f64::from(v2(args, 0)?.distance(v2(args, 1)?))),
+        B::Vec2Lerp => Value::Vec2(v2(args, 0)?.lerp(v2(args, 1)?, f32_of(f(args, 2)?))),
+        B::Vec3Length => Value::Float(f64::from(v3(args, 0)?.length())),
+        B::Vec3LengthSq => Value::Float(f64::from(v3(args, 0)?.length_squared())),
+        B::Vec3Normalized => Value::Vec3(v3(args, 0)?.normalize_or_zero()),
+        B::Vec3Dot => Value::Float(f64::from(v3(args, 0)?.dot(v3(args, 1)?))),
+        B::Vec3Cross => Value::Vec3(v3(args, 0)?.cross(v3(args, 1)?)),
+        B::Vec3Distance => Value::Float(f64::from(v3(args, 0)?.distance(v3(args, 1)?))),
+        B::Vec3Lerp => Value::Vec3(v3(args, 0)?.lerp(v3(args, 1)?, f32_of(f(args, 2)?))),
+        B::QuatFromEuler => {
+            let (x, y, z) = (f(args, 0)?, f(args, 1)?, f(args, 2)?);
+            Value::Quat(Quat::from_euler(
+                EulerRot::YXZ,
+                f32_of(y),
+                f32_of(x),
+                f32_of(z),
+            ))
+        }
+        B::QuatFromAxisAngle => {
+            let axis = v3(args, 0)?.normalize_or_zero();
+            if axis == Vec3::ZERO {
+                Value::Quat(Quat::IDENTITY)
+            } else {
+                Value::Quat(Quat::from_axis_angle(axis, f32_of(f(args, 1)?)))
+            }
+        }
+        B::QuatLookRotation => Value::Quat(look_rotation(v3(args, 0)?, v3(args, 1)?)),
+        B::QuatNormalized => Value::Quat(safe_normalize_quat(q(args, 0)?)),
+        B::QuatInverse => {
+            let quat = q(args, 0)?;
+            let len_sq = quat.length_squared();
+            if len_sq > 0.0 && len_sq.is_finite() {
+                Value::Quat(quat.conjugate() * len_sq.recip())
+            } else {
+                Value::Quat(Quat::IDENTITY)
+            }
+        }
+        B::QuatSlerp => {
+            let a = safe_normalize_quat(q(args, 0)?);
+            let b = safe_normalize_quat(q(args, 1)?);
+            Value::Quat(a.slerp(b, f32_of(f(args, 2)?)))
+        }
+        B::QuatToEuler => {
+            let (y, x, z) = q(args, 0)?.to_euler(EulerRot::YXZ);
+            Value::Vec3(Vec3::new(x, y, z))
+        }
+        B::QuatRotate => Value::Vec3(q(args, 0)? * v3(args, 1)?),
+        B::StrLen => {
+            let text = s(args, 0)?;
+            meter.charge_work(text.len())?;
+            Value::Int(i64::try_from(text.chars().count()).unwrap_or(i64::MAX))
+        }
+        B::StrContains | B::StrStartsWith | B::StrEndsWith => {
+            let (hay, needle) = (s(args, 0)?, s(args, 1)?);
+            meter.charge_work(hay.len() + needle.len())?;
+            Value::Bool(match b {
+                B::StrContains => hay.contains(needle),
+                B::StrStartsWith => hay.starts_with(needle),
+                _ => hay.ends_with(needle),
+            })
+        }
+        B::StrToUpper | B::StrToLower => {
+            let text = s(args, 0)?;
+            // Charge the expected size up front, then any growth.
+            meter.alloc(text.len())?;
+            let out = if b == B::StrToUpper {
+                text.to_uppercase()
+            } else {
+                text.to_lowercase()
+            };
+            meter.alloc(out.len().saturating_sub(text.len()))?;
+            make_str(out)?
+        }
+        B::ArrayLen => {
+            let a = arr(args, 0)?;
+            let len = a.try_borrow().map_err(|_| borrow_err())?.len();
+            Value::Int(i64::try_from(len).unwrap_or(i64::MAX))
+        }
+        B::ArrayPush => {
+            let a = arr(args, 0)?;
+            let item = args.get(1).cloned().ok_or_else(|| TYPE_FAULT.to_string())?;
+            let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
+            if items.len() >= MAX_ARRAY_LEN {
+                return Err(format!(
+                    "array too large (the limit is {MAX_ARRAY_LEN} elements)"
+                ));
+            }
+            meter.alloc(size_of::<Value>())?;
+            items.push(item);
+            Value::Unit
+        }
+        B::ArrayPop => {
+            let a = arr(args, 0)?;
+            let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
+            match items.pop() {
+                Some(v) => v,
+                None => return Err("pop from an empty array".to_string()),
+            }
+        }
+        B::ArrayClear => {
+            let a = arr(args, 0)?;
+            let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
+            meter.charge_work(items.len())?;
+            items.clear();
+            Value::Unit
+        }
+        B::ArrayInsert => {
+            let a = arr(args, 0)?;
+            let i = int(args, 1)?;
+            let item = args.get(2).cloned().ok_or_else(|| TYPE_FAULT.to_string())?;
+            let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
+            let idx = index_of(i, items.len(), true)?;
+            if items.len() >= MAX_ARRAY_LEN {
+                return Err(format!(
+                    "array too large (the limit is {MAX_ARRAY_LEN} elements)"
+                ));
+            }
+            meter.charge_work(items.len() - idx)?;
+            meter.alloc(size_of::<Value>())?;
+            items.insert(idx, item);
+            Value::Unit
+        }
+        B::ArrayRemove => {
+            let a = arr(args, 0)?;
+            let i = int(args, 1)?;
+            let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
+            let idx = index_of(i, items.len(), false)?;
+            meter.charge_work(items.len() - idx)?;
+            items.remove(idx)
+        }
+        B::ArrayContains => {
+            let a = arr(args, 0)?;
+            let needle = args.get(1).ok_or_else(|| TYPE_FAULT.to_string())?;
+            let items = a.try_borrow().map_err(|_| borrow_err())?;
+            // Each comparison may itself be linear in the needle's size.
+            let per_item = 1 + value_size(needle) / 16;
+            meter.charge_work(items.len().saturating_mul(per_item))?;
+            Value::Bool(items.iter().any(|v| v == needle))
+        }
+        B::EntityValid => match args.first() {
+            Some(Value::Entity(e)) => Value::Bool(*e != INVALID_ENTITY),
+            _ => return fault(),
+        },
+    })
+}
+
+fn borrow_err() -> String {
+    "array is currently borrowed by the host".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(b: Builtin, args: &[Value]) -> Result<Value, String> {
+        exec(b, args, &mut Rng::new(1), &mut Meter::unlimited())
+    }
+
+    #[test]
+    fn overload_resolution() {
+        assert!(matches!(
+            module_fn("math", "abs", &[Type::Int]),
+            Some(Sig::Call {
+                builtin: Builtin::AbsInt,
+                ..
+            })
+        ));
+        assert!(matches!(
+            module_fn("math", "abs", &[Type::Float]),
+            Some(Sig::Call {
+                builtin: Builtin::AbsFloat,
+                ..
+            })
+        ));
+        assert!(matches!(
+            module_fn("math", "min", &[Type::Int, Type::Float]),
+            Some(Sig::Call {
+                builtin: Builtin::MinFloat,
+                ..
+            })
+        ));
+        assert!(module_fn("math", "nope", &[]).is_none());
+        assert!(matches!(
+            global_fn("assert", 2),
+            Some(Sig::Call {
+                builtin: Builtin::AssertMsg,
+                ..
+            })
+        ));
+        assert_eq!(component_index(&Type::Vec2, "z"), None);
+        assert_eq!(component_index(&Type::Quat, "w"), Some(3));
+        assert!(has_method(&Type::Entity, "valid"));
+    }
+
+    #[test]
+    fn type_faults_are_errors_not_panics() {
+        assert_eq!(run(Builtin::Sin, &[Value::Int(1)]), Err(TYPE_FAULT.into()));
+        assert_eq!(run(Builtin::ArrayPush, &[]), Err(TYPE_FAULT.into()));
+        assert_eq!(run(Builtin::ToStr, &[]), Err(TYPE_FAULT.into()));
+    }
+
+    #[test]
+    fn array_operations() {
+        let a = Value::array(vec![Value::Int(1)]);
+        run(Builtin::ArrayPush, &[a.clone(), Value::Int(2)]).unwrap();
+        run(
+            Builtin::ArrayInsert,
+            &[a.clone(), Value::Int(0), Value::Int(0)],
+        )
+        .unwrap();
+        assert_eq!(a.to_string(), "[0, 1, 2]");
+        assert_eq!(
+            run(Builtin::ArrayRemove, &[a.clone(), Value::Int(1)]),
+            Ok(Value::Int(1))
+        );
+        assert!(
+            run(Builtin::ArrayRemove, &[a.clone(), Value::Int(5)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert!(
+            run(
+                Builtin::ArrayInsert,
+                &[a.clone(), Value::Int(-1), Value::Int(0)]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            run(Builtin::ArrayContains, &[a.clone(), Value::Int(2)]),
+            Ok(Value::Bool(true))
+        );
+        run(Builtin::ArrayClear, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(
+            run(Builtin::ArrayPop, &[a]).unwrap_err(),
+            "pop from an empty array"
+        );
+    }
+
+    #[test]
+    fn quaternion_helpers() {
+        let q = look_rotation(Vec3::X, Vec3::Y);
+        assert!((q * Vec3::NEG_Z).abs_diff_eq(Vec3::X, 1e-5));
+        let q = look_rotation(Vec3::Y, Vec3::Y);
+        assert!((q * Vec3::NEG_Z).abs_diff_eq(Vec3::Y, 1e-5));
+        assert_eq!(look_rotation(Vec3::ZERO, Vec3::Y), Quat::IDENTITY);
+        assert_eq!(
+            safe_normalize_quat(Quat::from_xyzw(0.0, 0.0, 0.0, 0.0)),
+            Quat::IDENTITY
+        );
+        let r = run(
+            Builtin::QuatFromEuler,
+            &[Value::Float(0.3), Value::Float(0.5), Value::Float(-0.2)],
+        )
+        .unwrap();
+        let e = run(Builtin::QuatToEuler, &[r]).unwrap().as_vec3().unwrap();
+        assert!(e.abs_diff_eq(Vec3::new(0.3, 0.5, -0.2), 1e-5), "{e}");
+    }
+
+    #[test]
+    fn string_limits() {
+        assert!(make_str("x".repeat(MAX_STRING_LEN + 1)).is_err());
+        assert!(make_str("x".to_string()).is_ok());
+    }
+}

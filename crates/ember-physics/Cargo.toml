@@ -1,0 +1,18 @@
+[package]
+name = "ember-physics"
+description = "Ember engine physics integration built on rapier3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ember-core.workspace = true
+rapier3d.workspace = true
+glam.workspace = true
+log.workspace = true

@@ -1,0 +1,14 @@
+textured_crate.glb
+==================
+
+Provenance: generated procedurally by the Ember engine itself. No third-party content.
+
+  cargo run -p ember-renderer --example generate_sample_assets
+
+The geometry (cube with tangents), the four 256x256 PNG textures (base color, metallic-roughness,
+tangent-space normal map, ambient occlusion) and the node hierarchy (CrateStack -> CrateLarge,
+CrateSmall) are produced by `crates/ember-renderer/src/samples.rs`. A unit test
+(`samples::tests::shipped_sample_matches_generator`) verifies that this file is byte-identical
+to the generator output.
+
+License: same as the Ember engine (MIT OR Apache-2.0).

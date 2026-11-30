@@ -1,0 +1,255 @@
+//! Hosting the JSON-RPC server: request pumping, session files, GPU
+//! screenshots and the headless editor loop.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ember_runtime::render::{SceneRenderer, game_camera};
+use ember_runtime::renderer::{GpuContext, wgpu};
+
+use crate::core::EditorCore;
+use crate::rpc::methods::{CameraChoice, Effects, FrameCapture, dispatch};
+use crate::rpc::server::{RpcServer, SessionInfo, generate_token};
+
+/// Location of the session file for a project.
+pub fn session_file(project_dir: &Path) -> PathBuf {
+    project_dir.join(".ember").join("editor.json")
+}
+
+/// Writes the session file (port + token) for local clients.
+pub fn write_session(project_dir: &Path, info: &SessionInfo) -> std::io::Result<PathBuf> {
+    let path = session_file(project_dir);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = serde_json::to_string_pretty(info).map_err(std::io::Error::other)?;
+    // The token grants full control of the editor: make the file readable
+    // by the current user only. Remove any stale file first so the
+    // permissions of a newly created file apply.
+    let _ = std::fs::remove_file(&path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    Ok(path)
+}
+
+/// Removes the session file if it still belongs to this process.
+pub fn remove_session(project_dir: &Path) {
+    let path = session_file(project_dir);
+    if let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(info) = serde_json::from_str::<SessionInfo>(&text)
+        && info.pid == std::process::id()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Starts the RPC server for a project and writes its session file.
+pub fn start_server(project_dir: &Path, port: u16, auth: bool) -> std::io::Result<RpcServer> {
+    let token = auth.then(generate_token);
+    let server = RpcServer::start(port, token)?;
+    let path = write_session(project_dir, &server.session_info())?;
+    log::info!(
+        "JSON-RPC server listening on {} (session file {})",
+        server.addr(),
+        path.display()
+    );
+    Ok(server)
+}
+
+/// Handles every pending request. Returns the accumulated side effects.
+pub fn pump_requests(
+    core: &mut EditorCore,
+    server: &RpcServer,
+    mut capture: Option<&mut dyn FrameCapture>,
+) -> Effects {
+    let mut effects = Effects::default();
+    for req in server.poll() {
+        let cap: Option<&mut dyn FrameCapture> = match &mut capture {
+            Some(c) => Some(&mut **c),
+            None => None,
+        };
+        let result = dispatch(core, cap, &req.method, &req.params, &mut effects);
+        req.respond(result);
+    }
+    effects
+}
+
+/// Off-screen renderer used for screenshots when no window is available.
+pub struct HeadlessCapture {
+    ctx: GpuContext,
+    renderer: SceneRenderer,
+}
+
+impl std::fmt::Debug for HeadlessCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadlessCapture").finish_non_exhaustive()
+    }
+}
+
+impl HeadlessCapture {
+    /// Creates a headless GPU context and renderer.
+    pub fn new() -> Result<Self, String> {
+        let ctx = GpuContext::new_headless().map_err(|e| e.to_string())?;
+        let renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { ctx, renderer })
+    }
+}
+
+/// Renders the active world of `core` with a scene renderer.
+pub fn capture_with(
+    ctx: &GpuContext,
+    renderer: &mut SceneRenderer,
+    core: &EditorCore,
+    width: u32,
+    height: u32,
+    camera: CameraChoice,
+) -> Result<Vec<u8>, String> {
+    let (world, settings, lines) = match &core.play {
+        Some(p) => (
+            &p.sim.state.world,
+            &p.sim.state.settings,
+            p.sim.state.debug_lines.as_slice(),
+        ),
+        None => (&core.world, &core.settings, &[][..]),
+    };
+    let cam = match camera {
+        CameraChoice::Game => game_camera(world),
+        CameraChoice::Editor => core.editor_camera.desc(),
+    };
+    let pixels = renderer
+        .render_to_rgba(
+            ctx,
+            world,
+            settings,
+            core.assets.as_ref(),
+            cam,
+            lines,
+            width,
+            height,
+        )
+        .map_err(|e| e.to_string())?;
+    for e in renderer.take_errors() {
+        log::warn!("asset error: {e}");
+    }
+    Ok(pixels)
+}
+
+impl FrameCapture for HeadlessCapture {
+    fn capture(
+        &mut self,
+        core: &EditorCore,
+        width: u32,
+        height: u32,
+        camera: CameraChoice,
+    ) -> Result<Vec<u8>, String> {
+        capture_with(&self.ctx, &mut self.renderer, core, width, height, camera)
+    }
+}
+
+/// Runs the editor without a window until `editor.quit` is called (or the
+/// process is terminated). Play mode advances in real time.
+pub fn run_headless(mut core: EditorCore, port: u16, auth: bool, gpu: bool) -> std::io::Result<()> {
+    let server = start_server(&core.project_dir, port, auth)?;
+    let mut capture = if gpu {
+        match HeadlessCapture::new() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log::warn!("no GPU available; screenshots disabled ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut last = Instant::now();
+    let mut last_reload_check = Instant::now();
+    loop {
+        if let Some(req) = server.wait(Duration::from_millis(8)) {
+            let mut effects = Effects::default();
+            let result = dispatch(
+                &mut core,
+                capture.as_mut().map(|c| c as &mut dyn FrameCapture),
+                &req.method,
+                &req.params,
+                &mut effects,
+            );
+            req.respond(result);
+            let more = pump_requests(
+                &mut core,
+                &server,
+                capture.as_mut().map(|c| c as &mut dyn FrameCapture),
+            );
+            if effects.quit || more.quit {
+                break;
+            }
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64();
+        last = now;
+        core.tick(dt);
+        if core
+            .play
+            .as_ref()
+            .is_some_and(|p| p.sim.state.quit_requested)
+        {
+            core.stop_play();
+        }
+        if now.duration_since(last_reload_check) > Duration::from_millis(500) {
+            last_reload_check = now;
+            core.reload_changed_scripts();
+        }
+    }
+    remove_session(&core.project_dir);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_file_round_trip_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = SessionInfo {
+            port: 1234,
+            token: "secret".into(),
+            pid: std::process::id(),
+        };
+        let path = write_session(dir.path(), &info).unwrap();
+        // Overwriting works.
+        let path2 = write_session(dir.path(), &info).unwrap();
+        assert_eq!(path, path2);
+        let back: SessionInfo =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back, info);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        remove_session(dir.path());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn foreign_session_files_are_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = SessionInfo {
+            port: 1,
+            token: String::new(),
+            pid: std::process::id().wrapping_add(1),
+        };
+        let path = write_session(dir.path(), &info).unwrap();
+        remove_session(dir.path());
+        assert!(path.exists());
+    }
+}

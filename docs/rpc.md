@@ -1,0 +1,137 @@
+# Editor control API (JSON-RPC 2.0)
+
+The Ember editor — windowed or `--headless` — runs a JSON-RPC 2.0 server so
+that tools and AI agents can drive *every* editor feature: inspect and edit
+scenes, write and compile Spark scripts, run play mode deterministically with
+simulated input, take screenshots and export games.
+
+## Connecting
+
+* Transport: TCP on `127.0.0.1` only, one JSON object per line (UTF-8,
+  newline-terminated, max 16 MiB per request).
+* On start the editor writes `<project>/.ember/editor.json`:
+  `{"port": 41234, "token": "…", "pid": 1234}` (removed on exit).
+* Each connection must first call `session.auth` with that token (unless the
+  editor was started with `--no-auth`).
+* Requests are executed on the editor's main thread, one at a time, so every
+  call sees a consistent state.
+
+The `ember-ctl` client does all of this for you:
+
+```sh
+ember-editor --project my_game --headless &     # or without --headless for the GUI
+ember-ctl -p my_game editor.info
+ember-ctl -p my_game entity.create '{"name": "Ball", "components": {"mesh_renderer": {"mesh": {"Primitive": "Sphere"}}, "rigid_body": {}, "collider": {"shape": {"Sphere": {"radius": 0.5}}}}}'
+ember-ctl -p my_game play.start
+ember-ctl -p my_game play.step '{"frames": 120}'
+ember-ctl -p my_game entity.get '{"id": 5}'
+ember-ctl -p my_game render.screenshot '{"path": "/tmp/shot.png"}'
+```
+
+Raw protocol example:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "session.auth", "params": {"token": "…"}}
+{"jsonrpc": "2.0", "id": 1, "result": {"authenticated": true}}
+{"jsonrpc": "2.0", "id": 2, "method": "entity.list", "params": {"tag": "enemy"}}
+{"jsonrpc": "2.0", "id": 2, "result": [{"id": 7, "name": "Goblin", "parent": null, "components": ["name", "tags", "transform"]}]}
+```
+
+## Security model
+
+* The server only listens on the loopback interface.
+* The session file is created with permissions `0600` (owner only) on Unix;
+  holding the token is equivalent to being the user running the editor.
+  Methods that accept paths (`render.screenshot`, `export.game`) may write
+  outside the project for that reason, just like the user's own shell.
+* `asset.write`, `script.write` and `scene.save` only accept normalized
+  project-relative paths and refuse hidden files/directories (`.git`,
+  `.ember`, ...).
+* Requests are limited to 16 MiB and at most 32 connections are served at
+  once.
+
+## Errors
+
+| Code | Meaning |
+|------|---------|
+| -32700 | Parse error (invalid JSON) |
+| -32600 | Invalid request |
+| -32601 | Unknown method |
+| -32602 | Invalid params (missing/ill-typed parameter, unknown entity or component) |
+| -32603 | Internal error |
+| -32000 | Operation failed (e.g. script compile errors — `data.diagnostics` lists them with line/column) |
+| -32001 | Not authenticated |
+
+## Values
+
+* Entity ids are integers. Components use the snake_case names and JSON
+  shapes of the scene format (`transform`, `mesh_renderer`, `rigid_body`, …);
+  `component.list` returns every component with its default value.
+* Vectors are arrays (`[x, y, z]`), quaternions `[x, y, z, w]`, colors
+  `[r, g, b, a]` in linear space.
+* Enum values use externally tagged JSON: `{"Primitive": "Cube"}`,
+  `{"Box": {"half_extents": [0.5, 0.5, 0.5]}}`, `"Dynamic"`.
+* Script field values in `script.fields` / `entity.get` are plain JSON;
+  entity references appear as `{"entity": 12}`.
+
+## Play mode
+
+`play.start` copies the edited scene into a running game; edits made through
+the API while playing affect the running game only and are discarded by
+`play.stop`. `play.step` advances an exact number of frames (default dt
+1/60 s) and works while paused, which makes automated tests deterministic.
+`input.key` / `input.mouse_*` feed the game's input exactly like a keyboard:
+press a key, step frames, release it.
+
+## Methods
+
+| Method | Params | Description |
+|--------|--------|-------------|
+| `session.auth` | `token: string` | Authenticate this connection (token from .ember/editor.json). |
+| `rpc.methods` | — | List all methods with parameters and descriptions. |
+| `editor.info` | — | Project, scene, play state, selection, dirty flag, entity count. |
+| `editor.quit` | `save?: bool` | Quit the editor (optionally saving the scene first). |
+| `project.files` | `prefix?: string` | List project asset paths. |
+| `asset.read` | `path: string` | Read a text asset. Returns {text}. |
+| `asset.write` | `path: string, text?: string, base64?: string` | Write a text or binary asset inside the project. |
+| `scene.info` | — | Scene path, name, settings and entity count. |
+| `scene.open` | `path: string` | Open a scene (stops play mode). |
+| `scene.new` | `path: string, name?: string` | Start a new empty scene at path (unsaved). |
+| `scene.save` | `path?: string` | Save the edited scene. Returns {path}. |
+| `scene.get` | `format?: "json"\|"ron"` | The whole active scene document. |
+| `scene.set_settings` | `patch: object` | Merge a partial SceneSettings object (gravity, environment...). |
+| `entity.list` | `name?: string, tag?: string, component?: string` | Entities [{id,name,parent,components}] of the active world, optionally filtered. |
+| `entity.get` | `id: int` | Full record of an entity (all components) plus world transform and live script fields. |
+| `entity.create` | `name?: string, parent?: int, components?: object` | Create an entity; components maps component name -> value (partial objects allowed). Returns {id}. |
+| `entity.delete` | `id: int` | Delete an entity and its children. Returns {removed}. |
+| `entity.duplicate` | `id: int` | Duplicate an entity subtree. Returns {id}. |
+| `entity.set_parent` | `id: int, parent: int\|null` | Re-parent keeping the world transform. |
+| `entity.find` | `name?: string, tag?: string` | Ids of entities by exact name or tag. |
+| `component.list` | — | All component kinds with their default values. |
+| `component.get` | `id: int, component: string` | Read one component. |
+| `component.set` | `id: int, component: string, value: object` | Replace a component (missing fields use defaults). |
+| `component.patch` | `id: int, component: string, value: object` | Merge fields into a component (adds it if absent). |
+| `component.remove` | `id: int, component: string` | Remove a component. |
+| `prefab.create` | `id: int, path: string` | Save an entity subtree as a prefab asset. |
+| `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a prefab. Returns {id}. |
+| `script.read` | `path: string` | Read a Spark script. |
+| `script.write` | `path: string, source: string, force?: bool` | Compile and save a script (hot-reloads in play mode). Fails with diagnostics unless force. |
+| `script.check` | `path?: string, source?: string` | Compile without saving: one script, given source, or the whole project. Returns {diagnostics}. |
+| `script.fields` | `id: int` | Live exported field values of an entity's script (play mode) or its overrides. |
+| `script.api` | — | The Spark engine API reference (markdown). |
+| `play.start` | — | Enter play mode. |
+| `play.stop` | — | Leave play mode (game state discarded). |
+| `play.pause` | `paused: bool` | Pause or resume real-time play. |
+| `play.step` | `frames?: int (1), dt?: float (1/60)` | Advance play mode deterministically (works while paused). |
+| `play.state` | — | {playing, paused, frame, elapsed, entities}. |
+| `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |
+| `input.mouse_button` | `button: int, down: bool` | Press/release a mouse button (0 left, 1 right, 2 middle). |
+| `input.mouse_move` | `x: float, y: float` | Move the cursor (pixels from the top-left). |
+| `log.read` | `since?: int` | Log entries after sequence number `since`. |
+| `log.clear` | — | Clear the log. |
+| `history.undo` | — | Undo the last edit. |
+| `history.redo` | — | Redo. |
+| `selection.get` | — | Selected entity id or null. |
+| `selection.set` | `id: int\|null` | Select an entity. |
+| `render.screenshot` | `path?: string, width?: int, height?: int, camera?: "game"\|"editor"` | Render the active world to a PNG (absolute or project-relative path). Returns {path}. |
+| `export.game` | `out_dir: string, player?: string` | Export a standalone game (player executable + .pak bundle). |

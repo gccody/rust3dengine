@@ -1,0 +1,506 @@
+# Spark Host Binding ABI
+
+This document specifies how a host (the Ember engine, the editor, tests)
+embeds Spark: how it registers functions, properties, methods and lifecycle
+hooks; how values cross the boundary; the calling convention; the error
+model; and the hot-reload state migration rules. The language itself is
+specified in [`spec.md`](spec.md).
+
+All items live in the `spark` crate (package `spark-lang`).
+
+---
+
+## 1. Overview
+
+```
+HostRegistry<C> ──compile(source, path, &registry)──▶ Module<C>   (shared: Rc<Module<C>>)
+                                                         │
+                                Instance::new(module, entity) ──▶ Instance<C>  (one per entity)
+                                                         │
+                         instance.call_hook_id(&mut vm, hook, args, &mut ctx)
+                                                         │
+                                                        Vm  (register stack, RNG, print sink, limits)
+```
+
+* `C` is the **host context type** — whatever the engine wants every host
+  function to receive (`&mut C`) during a script call, e.g. a struct holding
+  `&mut World`, input state and an event queue. It is chosen by the host and
+  passed explicitly to every call; Spark never stores it.
+* A `HostRegistry<C>` holds bindings with **static signatures**. The compiler
+  type-checks every script use against them and resolves each one to an index
+  in the module's import table, so a host call at run time is an indexed
+  indirect call with no name lookup and no dynamic type dispatch.
+* A `Module<C>` is immutable compiled code. It owns clones of the host
+  function handles it uses, so it does **not** borrow the registry; it can
+  outlive it. Share one module between all instances of a script with
+  `Rc<Module<C>>`.
+* An `Instance<C>` is a module plus per-instance global variables and the
+  `self` entity handle.
+* A `Vm` executes calls. One `Vm` can run any number of modules and
+  instances, one call at a time; it reuses its register and frame stacks so
+  steady-state calls perform no allocation.
+
+Spark values use `Rc`, so modules, instances and VMs are `!Send`: use them on
+the thread that created them (one `Vm` per scripting thread).
+
+---
+
+## 2. Value representation
+
+| Spark type | `Type` | `Value` variant | Rust payload |
+|---|---|---|---|
+| `unit` | `Type::Unit` | `Value::Unit` | — |
+| `bool` | `Type::Bool` | `Value::Bool` | `bool` |
+| `int` | `Type::Int` | `Value::Int` | `i64` |
+| `float` | `Type::Float` | `Value::Float` | `f64` |
+| `vec2` | `Type::Vec2` | `Value::Vec2` | `glam::Vec2` |
+| `vec3` | `Type::Vec3` | `Value::Vec3` | `glam::Vec3` |
+| `quat` | `Type::Quat` | `Value::Quat` | `glam::Quat` |
+| `entity` | `Type::Entity` | `Value::Entity` | `u64` (opaque) |
+| `str` | `Type::Str` | `Value::Str` | `Rc<str>` |
+| `[T]` | `Type::Array(Box<T>)` / `Type::array(T)` | `Value::Array` | `Rc<RefCell<Vec<Value>>>` (`ArrayRef`) |
+
+* `Value` implements `Debug`, `Clone`, `PartialEq`, `Display` and `Default`
+  (`Unit`). Accessors return `Option`: `as_bool`, `as_int`, `as_float`
+  (strict: an `Int` is not a float), `as_vec2`, `as_vec3`, `as_quat`,
+  `as_entity`, `as_str`, `as_array`. Constructors: `Value::str(&str)`,
+  `Value::array(Vec<Value>)`, and `From` impls for `bool`, `i64`, `f64`,
+  `Vec2`, `Vec3`, `Quat`, `&str`, `String`.
+* **Entity handles** are opaque to Spark. `INVALID_ENTITY` (`0`) is the
+  default value of `entity` variables and exports. Hosts should encode their
+  entity ids so that `0` is never a live entity (e.g. `hecs::Entity::to_bits`
+  is non-zero).
+* Values of value types are copied; strings and arrays are shared by
+  reference count. An array passed to or returned from the host is the same
+  array the script sees: the host may read it (`borrow()`) or modify it
+  (`borrow_mut()`), but must not keep a `RefCell` borrow alive after the host
+  function returns.
+* `Value::shallow_matches(&Type)` checks the variant (O(1));
+  `Value::matches_type(&Type)` also checks array elements recursively;
+  `Value::coerce_to(&Type)` additionally widens `Int` to `Float`.
+
+---
+
+## 3. Registering bindings
+
+All host callables share one type:
+
+```rust
+pub type HostFn<C> = Rc<dyn Fn(&mut C, &[Value]) -> Result<Value, String>>;
+```
+
+Registration methods accept any `F: Fn(&mut C, &[Value]) -> Result<Value, String> + 'static`
+(closures capturing nothing, or capturing cloneable/shared state such as an
+`Rc<Cell<_>>`). Every method validates its input and returns
+`Result<_, RegistryError>`:
+
+| `RegistryError` | Cause |
+|---|---|
+| `InvalidName(name)` | not an ASCII identifier, or a Spark keyword |
+| `Reserved(name)` | collides with a builtin module (`math`, `vec2`, `vec3`, `quat`), builtin function (`print`, `vec2`, `vec3`, `quat`, `int`, `float`, `str`, `assert`), builtin method or component field of the receiver type |
+| `Duplicate(name)` | already registered (functions per module; methods and properties share one namespace per receiver type; hooks) |
+| `InvalidType(msg)` | a parameter, property or array element of type `unit` |
+
+### 3.1 Module functions
+
+```rust
+fn function<F>(&mut self, module: &str, name: &str, params: &[Type], ret: Type, f: F)
+    -> Result<HostFnId, RegistryError>;
+```
+
+Callable from scripts as `module.name(args)`. Example:
+
+```rust
+registry.function("input", "key_down", &[Type::Str], Type::Bool, |ctx: &mut Ctx, args| {
+    Ok(Value::Bool(ctx.input.is_down(args[0].as_str().unwrap_or_default())))
+})?;
+```
+
+Registering any function in a module makes the module name reserved in
+scripts (it cannot be used as a variable name).
+
+### 3.2 Global functions
+
+```rust
+fn global_function<F>(&mut self, name: &str, params: &[Type], ret: Type, f: F)
+    -> Result<HostFnId, RegistryError>;
+```
+
+Callable as `name(args)`. Scripts may not define a function with the same
+name.
+
+### 3.3 Methods
+
+```rust
+fn method<F>(&mut self, receiver: Type, name: &str, params: &[Type], ret: Type, f: F)
+    -> Result<HostFnId, RegistryError>;
+```
+
+Callable as `value.name(args)` on any value of type `receiver` (typically
+`Type::Entity`). `params` lists only the explicit arguments; the receiver is
+passed as `args[0]`.
+
+```rust
+registry.method(Type::Entity, "apply_force", &[Type::Vec3], Type::Unit, |ctx: &mut Ctx, args| {
+    let e = args[0].as_entity().ok_or("expected entity")?;
+    let f = args[1].as_vec3().ok_or("expected vec3")?;
+    ctx.physics.apply_force(e, f).map_err(|e| e.to_string())?;
+    Ok(Value::Unit)
+})?;
+```
+
+Registering `valid` on `Type::Entity` is allowed and **replaces** the builtin
+`valid()` (which only compares against `INVALID_ENTITY`); use it to make
+`e.valid()` test liveness.
+
+### 3.4 Properties
+
+```rust
+fn property<G, S>(&mut self, receiver: Type, name: &str, ty: Type, getter: G, setter: S)
+    -> Result<(HostFnId, HostFnId), RegistryError>;
+fn readonly_property<G>(&mut self, receiver: Type, name: &str, ty: Type, getter: G)
+    -> Result<HostFnId, RegistryError>;
+```
+
+* The **getter** receives `[receiver]` and must return a value of type `ty`.
+* The **setter** receives `[receiver, new_value]` and should return
+  `Value::Unit` (its return value is ignored).
+* Scripts read with `e.position` and write with `e.position = v`,
+  `e.position += v` or component writes such as `e.position.y = 3.0` /
+  `self.position.y += 1`. Compound and component writes compile to
+  **get → modify in a register → set**: exactly one getter call and one
+  setter call per statement.
+* Assigning to a read-only property is a compile error.
+
+```rust
+registry.property(
+    Type::Entity, "position", Type::Vec3,
+    |ctx: &mut Ctx, args| {
+        let e = args[0].as_entity().ok_or("expected entity")?;
+        ctx.world.position(e).map(Value::Vec3).ok_or_else(|| format!("entity {e} has no transform"))
+    },
+    |ctx: &mut Ctx, args| {
+        let e = args[0].as_entity().ok_or("expected entity")?;
+        ctx.world.set_position(e, args[1].as_vec3().ok_or("expected vec3")?);
+        Ok(Value::Unit)
+    },
+)?;
+registry.readonly_property(Type::Entity, "name", Type::Str, |ctx: &mut Ctx, args| {
+    Ok(Value::from(ctx.world.name(args[0].as_entity().unwrap_or(0))))
+})?;
+```
+
+### 3.5 Lifecycle hooks
+
+```rust
+fn hook(&mut self, name: &str, params: &[Type]) -> Result<HookId, RegistryError>;
+fn register_standard_hooks(&mut self) -> Result<StandardHooks, RegistryError>;
+fn hook_id(&self, name: &str) -> Option<HookId>;
+fn hooks(&self) -> &[HookDecl];
+```
+
+`register_standard_hooks` declares `on_start()`, `on_update(dt: float)`,
+`on_fixed_update(dt: float)`, `on_collision(other: entity)`,
+`on_collision_end(other: entity)` and `on_destroy()` and returns their ids in
+a `StandardHooks` struct.
+
+A script function whose name is a declared hook must have exactly the
+declared parameter types and return `unit`, otherwise compilation fails.
+`HookId`s are dense indices into the registry's hook list; **every module
+compiled against the same registry uses the same ids**, so the engine resolves
+hook names once and calls hooks by id every frame.
+
+---
+
+## 4. Calling convention
+
+* Arguments are passed as a slice `&[Value]` that is a direct view into the
+  VM's register stack (no copying). For methods and property accessors the
+  receiver is `args[0]`; a setter receives `[receiver, value]`.
+* The compiler guarantees that `args.len()` equals the declared parameter
+  count and that each argument's variant matches its declared type (`int`
+  arguments to `float` parameters are converted before the call). Host code
+  should still use the `Option` accessors and return `Err` instead of
+  panicking.
+* The host must return a value of the declared return type (`Value::Unit` for
+  `Type::Unit`). The VM checks the returned variant; a mismatch becomes a
+  runtime error (`host function ... returned a value of type ... but is
+  declared to return ...`). For arrays only the outer variant is checked —
+  the host is responsible for element types; if it violates them the script
+  faults with a runtime error (never undefined behaviour or a panic).
+* Returning `Err(message)` aborts the script call with a `RuntimeError`
+  whose message is ``host function `module.name` failed: <message>`` and whose
+  location is the script call site.
+* Host functions must not panic (a panic unwinds through the VM like any Rust
+  panic) and **must not re-enter the VM** — the `Vm` is mutably borrowed for
+  the duration of the call, so the borrow checker prevents re-entry with the
+  same `Vm`. Engines should queue cross-entity effects (e.g. collision
+  callbacks triggered by `world.destroy`) and dispatch them after the current
+  script call returns.
+
+---
+
+## 5. Compiling
+
+```rust
+pub fn compile<C>(source: &str, path: &str, registry: &HostRegistry<C>)
+    -> Result<Module<C>, Vec<Diagnostic>>;
+```
+
+* `path` is used in messages only. Sources larger than `MAX_SOURCE_LEN`
+  (8 MiB) are rejected with a single diagnostic.
+* On failure, the returned list contains every error found (plus warnings),
+  sorted by position and capped at `MAX_DIAGNOSTICS` (200). Syntax errors are
+  all reported; if the file has none, all type errors are reported.
+* On success, warnings are available from `Module::warnings()`.
+* `Diagnostic { severity: Severity, message: String, span: Span { start, end, line, col }, notes: Vec<String> }`
+  — `start`/`end` are byte offsets, `line`/`col` are 1-based (columns count
+  Unicode scalar values). `Diagnostic::render(&self, source, path) -> String`
+  produces rustc-style output with the source line and a `^^^` underline;
+  `render_all(&[Diagnostic], source, path)` renders a list. Very long source
+  lines are shown as a window of about 200 characters around the span.
+
+`Module<C>` API:
+
+| Method | Purpose |
+|---|---|
+| `path()` | the path given to `compile` |
+| `exports() -> &[ExportInfo]` | `ExportInfo { name: String, ty: Type, default: Value }` for every `export var`, in declaration order |
+| `globals() -> &[GlobalInfo]` | `GlobalInfo { name, ty, mutable, exported }` for every global |
+| `warnings() -> &[Diagnostic]` | compile warnings |
+| `function_names()`, `has_function(name)` | script functions |
+| `has_hook(name)`, `has_hook_id(HookId)`, `hook_id(name)` | hook lookup |
+| `instruction_count()`, `disassemble()` | introspection / debugging |
+
+---
+
+## 6. Instances
+
+```rust
+impl<C> Instance<C> {
+    pub fn new(module: Rc<Module<C>>, self_entity: u64) -> Self;
+    pub fn init_globals(&mut self, vm: &mut Vm, ctx: &mut C) -> Result<(), RuntimeError>;
+
+    pub fn has_hook(&self, name: &str) -> bool;
+    pub fn has_hook_id(&self, hook: HookId) -> bool;
+    pub fn call_hook(&mut self, vm: &mut Vm, name: &str, args: &[Value], ctx: &mut C) -> Result<Value, RuntimeError>;
+    pub fn call_hook_id(&mut self, vm: &mut Vm, hook: HookId, args: &[Value], ctx: &mut C) -> Result<Value, RuntimeError>;
+    pub fn call(&mut self, vm: &mut Vm, function: &str, args: &[Value], ctx: &mut C) -> Result<Value, RuntimeError>;
+
+    pub fn get_export(&self, name: &str) -> Option<&Value>;
+    pub fn set_export(&mut self, name: &str, value: Value) -> Result<(), ExportError>;
+    pub fn exports(&self) -> impl Iterator<Item = (&str, &Value)>;
+    pub fn get_global(&self, name: &str) -> Option<&Value>;
+    pub fn set_global(&mut self, name: &str, value: Value) -> Result<(), ExportError>;
+
+    pub fn module(&self) -> &Rc<Module<C>>;
+    pub fn self_entity(&self) -> u64;
+    pub fn set_self_entity(&mut self, entity: u64);
+
+    pub fn migrate(&self, new_module: Rc<Module<C>>, vm: &mut Vm, ctx: &mut C)
+        -> Result<(Instance<C>, MigrationReport), RuntimeError>;
+}
+```
+
+Recommended spawn sequence:
+
+1. `Instance::new(module, entity)` — globals with constant initializers
+   (including all exports) already hold their values; others hold their
+   type's default.
+2. `init_globals(&mut vm, &mut ctx)` — runs the remaining initializers in
+   declaration order (they may call host functions and read `self`).
+3. `set_export(name, value)` for each saved/edited export value. `int` is
+   accepted for `float` exports. Errors: `ExportError::Unknown`,
+   `ExportError::TypeMismatch { name, expected, found }`.
+4. `call_hook_id(..., hooks.on_start, &[], ...)`.
+
+Calls:
+
+* `call_hook` / `call_hook_id` return `Ok(Value::Unit)` without running
+  anything when the script does not define the hook; check `has_hook_id`
+  first to skip even that. `call_hook` with a name that the registry never
+  declared is an error.
+* Arguments passed by the host are validated against the function's
+  parameter types (count, variant and, for arrays, every element
+  recursively); `Int` is widened to `Float`. When no
+  conversion is needed the slice is used directly (no allocation).
+* `set_global` edits any mutable global (e.g. from an inspector);
+  `let` constants return `ExportError::Immutable`.
+
+---
+
+## 7. The VM
+
+```rust
+pub struct VmConfig {
+    pub instruction_budget: Option<u64>, // default Some(10_000_000); None = unlimited
+    pub max_call_depth: usize,           // default 1024
+    pub max_registers: usize,            // default 1 << 20
+    pub max_allocation_bytes: Option<u64>, // default Some(256 MiB); None = unlimited
+}
+
+impl Vm {
+    pub fn new() -> Self;
+    pub fn with_config(config: VmConfig) -> Self;
+    pub fn config(&self) -> &VmConfig;
+    pub fn config_mut(&mut self) -> &mut VmConfig;
+    pub fn seed(&mut self, seed: u64);                              // math.random* stream
+    pub fn set_print_handler(&mut self, handler: impl FnMut(&str) + 'static);
+    pub fn clear_print_handler(&mut self);
+    pub fn take_output(&mut self) -> Vec<String>;                   // buffered print lines
+    pub fn last_instruction_count(&self) -> u64;
+}
+```
+
+* **Instruction budget**: each *top-level* call (hook or function) may
+  execute at most `instruction_budget` instructions; the limit protects the
+  editor from infinite loops. Builtins that do work proportional to their
+  input (string search/case conversion/concatenation/comparison, array
+  insert/remove/contains/clear, formatting) are charged one extra unit per 64
+  bytes or elements, so no instruction does unbounded work for one unit.
+  All global initializers run by one `init_globals` or `migrate` call share
+  **one** budget.
+* **Allocation budget**: every string and array a call creates (and every
+  array growth) is charged against `max_allocation_bytes` per top-level call
+  (shared the same way); exceeding it is a `RuntimeError`
+  ("memory limit exceeded"). Strings are additionally capped at
+  `MAX_STRING_LEN` (16 MiB) and arrays at `MAX_ARRAY_LEN` elements. The
+  budget limits what one call allocates; state that a script keeps growing
+  across many calls (e.g. pushing to a global array every frame) is bounded
+  only by those per-value caps, so engines should still monitor scripts.
+* **Call depth / registers**: script recursion is bounded by
+  `max_call_depth` and `max_registers`; exceeding either is a
+  `RuntimeError`, never a native stack overflow.
+* **`print`**: if a handler is installed, each `print(...)` call invokes it
+  with one line (no trailing newline); otherwise lines are buffered and
+  retrieved with `take_output()`. The buffer keeps at most
+  `MAX_BUFFERED_OUTPUT` (4 MiB); older lines are dropped and the first line
+  returned by `take_output()` then reports how many. Spark never writes to
+  stdout.
+* **RNG**: deterministic xorshift64*; `seed` resets it. The stream is shared
+  by everything that runs on this `Vm`.
+* After a runtime error the VM is reset and immediately reusable.
+
+---
+
+## 8. Error model
+
+| Phase | Type | Contents |
+|---|---|---|
+| registration | `RegistryError` | invalid/reserved/duplicate names, invalid types |
+| compilation | `Vec<Diagnostic>` | every syntax/type error with spans and notes |
+| export editing | `ExportError` | unknown variable, type mismatch, immutable |
+| execution | `RuntimeError` | see below |
+
+```rust
+pub struct RuntimeError {
+    pub message: String,
+    pub path: String,              // module path
+    pub span: Option<Span>,        // faulting instruction (None for argument validation errors)
+    pub trace: Vec<TraceFrame>,    // innermost first: TraceFrame { function, line, col }
+}
+```
+
+`RuntimeError` implements `Display` (one line plus `at function (path:line:col)`
+frames) and `render(&self, source) -> String` (rustc-style snippet plus the
+trace). `line()`/`col()` return 0 when there is no span. Global initializer
+frames are named `<init NAME>`.
+
+Script faults abort only the current top-level call; instance globals keep
+the values they had at the time of the fault, and the instance remains
+usable. Malformed source never panics the compiler, and no script can panic,
+overflow the native stack or hang the VM.
+
+---
+
+## 9. Hot reload
+
+```rust
+let new_module = Rc::new(compile(&new_source, path, &registry)?); // keep the old module on error
+for slot in instances_of_this_script {
+    let (migrated, report) = slot.instance.migrate(Rc::clone(&new_module), &mut vm, &mut ctx)?;
+    slot.instance = migrated;
+    log_dropped(&report.removed, &report.reset);
+}
+```
+
+`Instance::migrate(&self, new_module, vm, ctx)` builds a new instance of the
+new module for the same `self` entity and carries state over:
+
+1. A global is **preserved** if the old and the new module both declare it as
+   a `var` with the **same name and identical type**. Its current value is
+   copied (arrays are deep-copied, so the old and new instance share no
+   mutable state). This includes exported variables: values edited in the
+   editor survive a reload even if the default in the source changed.
+2. Every other global of the new module is initialized as in
+   `init_globals`, in declaration order, **after** the preserved values are in
+   place, so new initializers can read preserved state. This covers:
+   * `added` — globals that did not exist before;
+   * `reset` — globals whose type changed, or that are `let` in either
+     version (constants always take their new value).
+3. Old globals that no longer exist are dropped (`removed`).
+4. No hooks are called; the engine decides whether to call `on_start` again.
+
+```rust
+pub struct MigrationReport {
+    pub preserved: Vec<String>,
+    pub reset: Vec<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+```
+
+If a re-run initializer faults, `migrate` returns the `RuntimeError` and the
+old instance is untouched. The new module must be compiled against a registry
+with the same hook declarations if the engine keeps using previously resolved
+`HookId`s.
+
+---
+
+## 10. Complete example
+
+```rust
+use spark::{compile, HostRegistry, Instance, Type, Value, Vm};
+use std::rc::Rc;
+
+struct Ctx { positions: Vec<glam::Vec3>, log: Vec<String> }
+
+let mut reg: HostRegistry<Ctx> = HostRegistry::new();
+reg.function("game", "log", &[Type::Str], Type::Unit, |ctx: &mut Ctx, args| {
+    ctx.log.push(args[0].to_string());
+    Ok(Value::Unit)
+})?;
+reg.property(Type::Entity, "position", Type::Vec3,
+    |ctx: &mut Ctx, args| Ok(Value::Vec3(ctx.positions[args[0].as_entity().unwrap_or(0) as usize])),
+    |ctx: &mut Ctx, args| {
+        let i = args[0].as_entity().unwrap_or(0) as usize;
+        ctx.positions[i] = args[1].as_vec3().ok_or("expected vec3")?;
+        Ok(Value::Unit)
+    })?;
+reg.method(Type::Entity, "jump", &[Type::Float], Type::Unit, |ctx: &mut Ctx, args| {
+    let i = args[0].as_entity().unwrap_or(0) as usize;
+    ctx.positions[i].y += args[1].as_float().unwrap_or(0.0) as f32;
+    Ok(Value::Unit)
+})?;
+let hooks = reg.register_standard_hooks()?;
+
+let source = r#"
+export var speed = 2.0
+fn on_update(dt: float) {
+    self.position.x += speed * dt
+    if self.position.x > 1.0 { self.jump(0.5) }
+    game.log("x = " + str(self.position.x))
+}
+"#;
+let module = Rc::new(compile(source, "mover.spark", &reg).map_err(|d| spark::render_all(&d, source, "mover.spark"))?);
+
+let mut vm = Vm::new();
+let mut ctx = Ctx { positions: vec![glam::Vec3::ZERO; 2], log: vec![] };
+let mut inst = Instance::new(Rc::clone(&module), 1);
+inst.init_globals(&mut vm, &mut ctx)?;
+inst.set_export("speed", Value::Float(4.0))?;
+if inst.has_hook_id(hooks.on_update) {
+    inst.call_hook_id(&mut vm, hooks.on_update, &[Value::Float(0.5)], &mut ctx)?;
+}
+assert_eq!(ctx.positions[1], glam::Vec3::new(2.0, 0.5, 0.0));
+```

@@ -1,0 +1,15 @@
+// Kinematic platform oscillating along X (exercises kinematic bodies).
+export var amplitude: float = 2.5
+export var speed: float = 0.8
+
+var origin = vec3(0, 0, 0)
+var t = 0.0
+
+fn on_start() {
+    origin = self.position
+}
+
+fn on_update(dt: float) {
+    t += dt
+    self.position = origin + vec3(math.sin(t * speed) * amplitude, 0, 0)
+}

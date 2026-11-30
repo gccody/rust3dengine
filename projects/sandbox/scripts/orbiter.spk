@@ -1,0 +1,10 @@
+// Orbits around its parent (exercises hierarchy: local position).
+export var radius: float = 1.5
+export var speed: float = 2.0
+
+var angle = 0.0
+
+fn on_update(dt: float) {
+    angle += speed * dt
+    self.position = vec3(math.cos(angle) * radius, 0.5, math.sin(angle) * radius)
+}

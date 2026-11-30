@@ -1,0 +1,206 @@
+//! [`GameState`]: everything a running game owns, and the host context type
+//! passed to every Spark host function.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+use ember_audio::{Audio, VoiceId};
+use ember_core::assets::AssetSource;
+use ember_core::glam::{Vec3, Vec4};
+use ember_core::input::InputState;
+use ember_core::scene::{Prefab, SceneSettings};
+use ember_core::time::Time;
+use ember_core::{EntityId, World};
+use ember_physics::{Physics, RayHit};
+
+use crate::log::EngineLog;
+
+/// A world-space debug line requested by a script this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DebugLine {
+    /// Start point.
+    pub a: Vec3,
+    /// End point.
+    pub b: Vec3,
+    /// Linear RGBA color.
+    pub color: Vec4,
+}
+
+/// A script instance attached to an entity. The instance is temporarily
+/// taken out (`None`) while one of its hooks is executing.
+pub(crate) struct InstanceSlot {
+    pub(crate) path: String,
+    pub(crate) instance: Option<spark::Instance<GameState>>,
+    pub(crate) started: bool,
+}
+
+/// The complete state of a running game.
+pub struct GameState {
+    /// The ECS world.
+    pub world: World,
+    /// Scene-level settings (gravity, environment).
+    pub settings: SceneSettings,
+    /// Physics simulation.
+    pub physics: Physics,
+    /// Audio output.
+    pub audio: Audio,
+    /// Input for the current frame.
+    pub input: InputState,
+    /// Frame timing.
+    pub time: Time,
+    /// Engine/script log.
+    pub log: EngineLog,
+    /// Asset source (project folder or packed bundle).
+    pub assets: Arc<dyn AssetSource>,
+    /// Debug lines requested this frame.
+    pub debug_lines: Vec<DebugLine>,
+    /// Scene requested via `scene.load`, applied at the end of the frame.
+    pub requested_scene: Option<String>,
+    /// Set by `game.quit()`.
+    pub quit_requested: bool,
+    pub(crate) instances: BTreeMap<EntityId, InstanceSlot>,
+    pub(crate) pending_destroy: BTreeSet<EntityId>,
+    pub(crate) prefab_cache: HashMap<String, Prefab>,
+    pub(crate) last_hit: Option<RayHit>,
+    pub(crate) entity_voices: HashMap<EntityId, VoiceId>,
+    pub(crate) model_cache: HashMap<String, Vec<crate::render::ModelNode>>,
+}
+
+impl std::fmt::Debug for GameState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GameState")
+            .field("world", &self.world)
+            .field("physics", &self.physics)
+            .field("instances", &self.instances.len())
+            .field("time", &self.time)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GameState {
+    /// A state around an existing world.
+    pub fn new(
+        world: World,
+        settings: SceneSettings,
+        assets: Arc<dyn AssetSource>,
+        audio: Audio,
+    ) -> Self {
+        let physics = Physics::new(settings.gravity);
+        Self {
+            world,
+            settings,
+            physics,
+            audio,
+            input: InputState::new(),
+            time: Time::default(),
+            log: EngineLog::default(),
+            assets,
+            debug_lines: Vec::new(),
+            requested_scene: None,
+            quit_requested: false,
+            instances: BTreeMap::new(),
+            pending_destroy: BTreeSet::new(),
+            prefab_cache: HashMap::new(),
+            last_hit: None,
+            entity_voices: HashMap::new(),
+            model_cache: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` if the entity exists and is not scheduled for
+    /// destruction.
+    pub fn is_alive(&self, id: EntityId) -> bool {
+        if !self.world.contains(id) {
+            return false;
+        }
+        if self.pending_destroy.is_empty() {
+            return true;
+        }
+        // Children of an entity scheduled for destruction die with it.
+        let mut cursor = Some(id);
+        let mut depth = 0;
+        while let Some(c) = cursor {
+            if self.pending_destroy.contains(&c) {
+                return false;
+            }
+            depth += 1;
+            if depth > 1024 {
+                break;
+            }
+            cursor = self.world.parent(c);
+        }
+        true
+    }
+
+    /// Schedules an entity (and its descendants) for destruction at the end
+    /// of the current frame.
+    pub fn destroy(&mut self, id: EntityId) {
+        if self.world.contains(id) {
+            self.pending_destroy.insert(id);
+        }
+    }
+
+    /// Loads (and caches) a prefab asset.
+    pub fn prefab(&mut self, path: &str) -> Result<&Prefab, String> {
+        if !self.prefab_cache.contains_key(path) {
+            let text = self.assets.read_string(path).map_err(|e| e.to_string())?;
+            let prefab = Prefab::from_ron(&text).map_err(|e| format!("{path}: {e}"))?;
+            self.prefab_cache.insert(path.to_string(), prefab);
+        }
+        self.prefab_cache
+            .get(path)
+            .ok_or_else(|| format!("prefab `{path}` unavailable"))
+    }
+
+    /// Entities that currently run a script.
+    pub fn scripted_entities(&self) -> Vec<EntityId> {
+        self.instances.keys().copied().collect()
+    }
+
+    /// Script path running on an entity.
+    pub fn script_path(&self, id: EntityId) -> Option<&str> {
+        self.instances.get(&id).map(|s| s.path.as_str())
+    }
+
+    /// Reads a script export of a running instance.
+    pub fn script_export(&self, id: EntityId, name: &str) -> Option<spark::Value> {
+        self.instances
+            .get(&id)?
+            .instance
+            .as_ref()?
+            .get_export(name)
+            .cloned()
+    }
+
+    /// All exports (name, value) of a running instance.
+    pub fn script_exports(&self, id: EntityId) -> Vec<(String, spark::Value)> {
+        let Some(inst) = self.instances.get(&id).and_then(|s| s.instance.as_ref()) else {
+            return Vec::new();
+        };
+        inst.module()
+            .exports()
+            .iter()
+            .filter_map(|e| {
+                inst.get_export(&e.name)
+                    .map(|v| (e.name.clone(), v.clone()))
+            })
+            .collect()
+    }
+
+    /// Writes a script export of a running instance.
+    pub fn set_script_export(
+        &mut self,
+        id: EntityId,
+        name: &str,
+        value: spark::Value,
+    ) -> Result<(), String> {
+        let slot = self
+            .instances
+            .get_mut(&id)
+            .ok_or_else(|| format!("entity {id} has no running script"))?;
+        let inst = slot.instance.as_mut().ok_or_else(|| {
+            format!("entity {id}'s script is executing; access its fields directly")
+        })?;
+        inst.set_export(name, value).map_err(|e| e.to_string())
+    }
+}

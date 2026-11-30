@@ -1,0 +1,17 @@
+// Sensor volume that counts bodies entering and tints itself while occupied.
+export var entered: int = 0
+export var inside: int = 0
+
+fn on_collision(other: entity) {
+    entered += 1
+    inside += 1
+    self.color = vec3(0.2, 1.0, 0.3)
+}
+
+fn on_collision_end(other: entity) {
+    inside -= 1
+    if inside <= 0 {
+        inside = 0
+        self.color = vec3(0.3, 0.5, 1.0)
+    }
+}

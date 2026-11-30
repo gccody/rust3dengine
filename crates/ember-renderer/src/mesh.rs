@@ -1,0 +1,873 @@
+//! CPU-side mesh data, bounding boxes, normal/tangent generation and primitive generators.
+//!
+//! Conventions (matching glTF 2.0):
+//! - right-handed coordinates, +Y up, counter-clockwise front faces;
+//! - texture coordinates have their origin at the top-left of the image (`v` grows downwards);
+//! - `tangent.w` is the bitangent sign: `bitangent = cross(normal, tangent.xyz) * tangent.w`,
+//!   where the bitangent points towards *decreasing* `v` (image "up"), which is what
+//!   OpenGL-convention (+Y up) normal maps such as glTF's expect.
+
+use std::f32::consts::{PI, TAU};
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec2, Vec3, Vec4};
+
+use crate::error::RenderError;
+
+/// A single interleaved vertex as uploaded to the GPU (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct Vertex {
+    /// Object-space position.
+    pub position: [f32; 3],
+    /// Object-space unit normal.
+    pub normal: [f32; 3],
+    /// Texture coordinate (set 0).
+    pub uv: [f32; 2],
+    /// Object-space unit tangent (`xyz`) and bitangent sign (`w`, ±1).
+    pub tangent: [f32; 4],
+}
+
+impl Vertex {
+    /// Creates a vertex with a zero tangent (call [`MeshData::generate_tangents`] afterwards).
+    #[must_use]
+    pub fn new(position: Vec3, normal: Vec3, uv: Vec2) -> Self {
+        Self {
+            position: position.to_array(),
+            normal: normal.to_array(),
+            uv: uv.to_array(),
+            tangent: [0.0; 4],
+        }
+    }
+
+    /// Byte stride of one vertex in the vertex buffer.
+    pub const STRIDE: u64 = size_of::<Self>() as u64;
+}
+
+/// Axis-aligned bounding box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aabb {
+    /// Minimum corner.
+    pub min: Vec3,
+    /// Maximum corner.
+    pub max: Vec3,
+}
+
+impl Aabb {
+    /// Creates a box from two corners (components are sorted).
+    #[must_use]
+    pub fn new(a: Vec3, b: Vec3) -> Self {
+        Self {
+            min: a.min(b),
+            max: a.max(b),
+        }
+    }
+
+    /// Smallest box containing all `points`, or `None` when the iterator is empty.
+    pub fn from_points(points: impl IntoIterator<Item = Vec3>) -> Option<Self> {
+        let mut iter = points.into_iter();
+        let first = iter.next()?;
+        let (min, max) = iter.fold((first, first), |(min, max), p| (min.min(p), max.max(p)));
+        Some(Self { min, max })
+    }
+
+    /// Center point of the box.
+    #[must_use]
+    pub fn center(&self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// Half of the box size along each axis.
+    #[must_use]
+    pub fn half_extents(&self) -> Vec3 {
+        (self.max - self.min) * 0.5
+    }
+
+    /// Full size of the box along each axis.
+    #[must_use]
+    pub fn size(&self) -> Vec3 {
+        self.max - self.min
+    }
+
+    /// The eight corners of the box.
+    #[must_use]
+    pub fn corners(&self) -> [Vec3; 8] {
+        let (a, b) = (self.min, self.max);
+        [
+            Vec3::new(a.x, a.y, a.z),
+            Vec3::new(b.x, a.y, a.z),
+            Vec3::new(a.x, b.y, a.z),
+            Vec3::new(b.x, b.y, a.z),
+            Vec3::new(a.x, a.y, b.z),
+            Vec3::new(b.x, a.y, b.z),
+            Vec3::new(a.x, b.y, b.z),
+            Vec3::new(b.x, b.y, b.z),
+        ]
+    }
+
+    /// Returns `true` when `p` lies inside or on the boundary of the box.
+    #[must_use]
+    pub fn contains(&self, p: Vec3) -> bool {
+        p.cmpge(self.min).all() && p.cmple(self.max).all()
+    }
+
+    /// Union of two boxes.
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// Conservative box of this box transformed by an affine matrix (Arvo's method).
+    #[must_use]
+    pub fn transformed(&self, m: &Mat4) -> Self {
+        let center = m.transform_point3(self.center());
+        let he = self.half_extents();
+        let abs_x = m.x_axis.truncate().abs();
+        let abs_y = m.y_axis.truncate().abs();
+        let abs_z = m.z_axis.truncate().abs();
+        let extent = abs_x * he.x + abs_y * he.y + abs_z * he.z;
+        Self {
+            min: center - extent,
+            max: center + extent,
+        }
+    }
+
+    /// Ray intersection; returns the entry distance along `dir` (which need not be normalized),
+    /// or `None` when the ray misses. A ray starting inside the box returns `Some(0.0)`.
+    #[must_use]
+    pub fn intersect_ray(&self, origin: Vec3, dir: Vec3) -> Option<f32> {
+        let inv = dir.recip();
+        let t0 = (self.min - origin) * inv;
+        let t1 = (self.max - origin) * inv;
+        let tmin = t0.min(t1);
+        let tmax = t0.max(t1);
+        // NaN components (0 * inf) are dropped by max_element/min_element semantics below.
+        let enter = tmin.x.max(tmin.y).max(tmin.z);
+        let exit = tmax.x.min(tmax.y).min(tmax.z);
+        if exit >= enter.max(0.0) {
+            Some(enter.max(0.0))
+        } else {
+            None
+        }
+    }
+}
+
+/// Indexed triangle-list mesh on the CPU.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MeshData {
+    /// Interleaved vertices.
+    pub vertices: Vec<Vertex>,
+    /// Triangle list indices (three per triangle, counter-clockwise front faces).
+    pub indices: Vec<u32>,
+}
+
+impl MeshData {
+    /// Creates a mesh from vertices and indices without modifying them.
+    #[must_use]
+    pub fn new(vertices: Vec<Vertex>, indices: Vec<u32>) -> Self {
+        Self { vertices, indices }
+    }
+
+    /// Number of triangles.
+    #[must_use]
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Local-space bounds of all vertices, `None` for an empty mesh.
+    #[must_use]
+    pub fn aabb(&self) -> Option<Aabb> {
+        Aabb::from_points(self.vertices.iter().map(|v| Vec3::from(v.position)))
+    }
+
+    /// Checks structural validity: index count multiple of three, indices in range and
+    /// finite vertex attributes.
+    pub fn validate(&self) -> Result<(), RenderError> {
+        if !self.indices.len().is_multiple_of(3) {
+            return Err(RenderError::InvalidInput(format!(
+                "index count {} is not a multiple of 3",
+                self.indices.len()
+            )));
+        }
+        let count = self.vertices.len();
+        if let Some(bad) = self.indices.iter().find(|&&i| i as usize >= count) {
+            return Err(RenderError::InvalidInput(format!(
+                "index {bad} out of range for {count} vertices"
+            )));
+        }
+        let finite = self.vertices.iter().all(|v| {
+            v.position.iter().all(|c| c.is_finite())
+                && v.normal.iter().all(|c| c.is_finite())
+                && v.uv.iter().all(|c| c.is_finite())
+                && v.tangent.iter().all(|c| c.is_finite())
+        });
+        if !finite {
+            return Err(RenderError::InvalidInput(
+                "vertex attributes contain NaN or infinity".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Triangles whose three indices are in range (invalid ones are skipped by the
+    /// generation helpers instead of panicking).
+    fn valid_triangles(&self) -> impl Iterator<Item = [usize; 3]> + '_ {
+        let count = self.vertices.len();
+        self.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| t.map(|i| i as usize))
+            .filter(move |t| t.iter().all(|&i| i < count))
+    }
+
+    /// Converts the mesh into a non-indexed one where every triangle owns its vertices and
+    /// assigns each triangle its geometric (flat) normal. This is what glTF mandates for
+    /// primitives without a `NORMAL` attribute. Triangles with out-of-range indices are dropped.
+    pub fn generate_flat_normals(&mut self) {
+        let mut vertices = Vec::with_capacity(self.indices.len());
+        for [i0, i1, i2] in self.valid_triangles() {
+            let [a, b, c] = [i0, i1, i2].map(|i| self.vertices[i]);
+            let pa = Vec3::from(a.position);
+            let pb = Vec3::from(b.position);
+            let pc = Vec3::from(c.position);
+            let n = (pb - pa).cross(pc - pa).normalize_or(Vec3::Y);
+            for mut v in [a, b, c] {
+                v.normal = n.to_array();
+                vertices.push(v);
+            }
+        }
+        let count = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+        self.indices = (0..count).collect();
+        self.vertices = vertices;
+    }
+
+    /// Recomputes smooth (area-weighted) vertex normals from the triangle list.
+    /// Vertices not referenced by any non-degenerate triangle receive `+Y`.
+    pub fn generate_smooth_normals(&mut self) {
+        let mut acc = vec![Vec3::ZERO; self.vertices.len()];
+        for [i0, i1, i2] in self.valid_triangles() {
+            let p0 = Vec3::from(self.vertices[i0].position);
+            let p1 = Vec3::from(self.vertices[i1].position);
+            let p2 = Vec3::from(self.vertices[i2].position);
+            // Unnormalized cross product == area weighting.
+            let n = (p1 - p0).cross(p2 - p0);
+            acc[i0] += n;
+            acc[i1] += n;
+            acc[i2] += n;
+        }
+        for (v, n) in self.vertices.iter_mut().zip(acc) {
+            v.normal = n.normalize_or(Vec3::Y).to_array();
+        }
+    }
+
+    /// Generates per-vertex tangents by accumulating per-triangle UV derivatives
+    /// (Lengyel's method) followed by Gram-Schmidt orthogonalization against the normal.
+    ///
+    /// Normals must be present and unit length. Vertices whose UV mapping is degenerate get
+    /// an arbitrary unit tangent orthogonal to the normal so shading never produces NaNs.
+    pub fn generate_tangents(&mut self) {
+        let n = self.vertices.len();
+        let mut tan = vec![Vec3::ZERO; n];
+        let mut bitan = vec![Vec3::ZERO; n];
+        for [i0, i1, i2] in self.valid_triangles() {
+            let (v0, v1, v2) = (self.vertices[i0], self.vertices[i1], self.vertices[i2]);
+            let e1 = Vec3::from(v1.position) - Vec3::from(v0.position);
+            let e2 = Vec3::from(v2.position) - Vec3::from(v0.position);
+            let d1 = Vec2::from(v1.uv) - Vec2::from(v0.uv);
+            let d2 = Vec2::from(v2.uv) - Vec2::from(v0.uv);
+            let det = d1.x * d2.y - d2.x * d1.y;
+            if det.abs() <= f32::EPSILON * 1e-3 || !det.is_finite() {
+                continue;
+            }
+            let r = 1.0 / det;
+            let sdir = (e1 * d2.y - e2 * d1.y) * r;
+            let tdir = (e2 * d1.x - e1 * d2.x) * r;
+            // Weight by triangle area so slivers do not dominate.
+            let area = e1.cross(e2).length();
+            let (sdir, tdir) = (
+                sdir.normalize_or_zero() * area,
+                tdir.normalize_or_zero() * area,
+            );
+            for i in [i0, i1, i2] {
+                tan[i] += sdir;
+                bitan[i] += tdir;
+            }
+        }
+        for (i, v) in self.vertices.iter_mut().enumerate() {
+            let normal = Vec3::from(v.normal).normalize_or(Vec3::Y);
+            let t = tan[i] - normal * normal.dot(tan[i]);
+            let t = if t.length_squared() > 1e-12 {
+                t.normalize()
+            } else {
+                any_orthogonal(normal)
+            };
+            // `bitan` is dP/dv; glTF's bitangent points towards -v (image up).
+            let w = if normal.cross(t).dot(-bitan[i]) < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            v.tangent = [t.x, t.y, t.z, w];
+        }
+    }
+
+    /// Axis-aligned box of the given full `size`, centered at the origin
+    /// (24 vertices, 36 indices, one UV square per face).
+    #[must_use]
+    pub fn cuboid(size: Vec3) -> Self {
+        let h = size * 0.5;
+        // (normal, u axis, v axis) per face; v axis points "down" in texture space.
+        let faces: [(Vec3, Vec3, Vec3); 6] = [
+            (Vec3::X, Vec3::NEG_Z, Vec3::NEG_Y),
+            (Vec3::NEG_X, Vec3::Z, Vec3::NEG_Y),
+            (Vec3::Y, Vec3::X, Vec3::Z),
+            (Vec3::NEG_Y, Vec3::X, Vec3::NEG_Z),
+            (Vec3::Z, Vec3::X, Vec3::NEG_Y),
+            (Vec3::NEG_Z, Vec3::NEG_X, Vec3::NEG_Y),
+        ];
+        let mut vertices = Vec::with_capacity(24);
+        let mut indices = Vec::with_capacity(36);
+        for (normal, u_axis, v_axis) in faces {
+            let base = vertices.len() as u32;
+            for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                let local = normal + u_axis * (u * 2.0 - 1.0) + v_axis * (v * 2.0 - 1.0);
+                vertices.push(Vertex::new(local * h, normal, Vec2::new(u, v)));
+            }
+            // (0,0)->(1,0)->(1,1) must be counter-clockwise seen from outside:
+            // cross(u_axis, v_axis) == -normal for all faces above, so wind accordingly.
+            indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        }
+        let mut mesh = Self { vertices, indices };
+        mesh.generate_tangents();
+        mesh
+    }
+
+    /// Cube with edge length `size`, centered at the origin.
+    #[must_use]
+    pub fn cube(size: f32) -> Self {
+        Self::cuboid(Vec3::splat(size))
+    }
+
+    /// UV sphere centered at the origin. `sectors` (longitude, >= 3) and `stacks`
+    /// (latitude, >= 2) are clamped to sane minimums.
+    #[must_use]
+    pub fn uv_sphere(radius: f32, sectors: u32, stacks: u32) -> Self {
+        let sectors = sectors.max(3);
+        let stacks = stacks.max(2);
+        let mut vertices = Vec::with_capacity(((sectors + 1) * (stacks + 1)) as usize);
+        for i in 0..=stacks {
+            let v = i as f32 / stacks as f32;
+            let theta = v * PI; // 0 at +Y pole
+            for j in 0..=sectors {
+                let u = j as f32 / sectors as f32;
+                let phi = u * TAU;
+                let n = Vec3::new(
+                    theta.sin() * phi.cos(),
+                    theta.cos(),
+                    -theta.sin() * phi.sin(),
+                );
+                vertices.push(Vertex::new(n * radius, n, Vec2::new(u, v)));
+            }
+        }
+        let mut indices = Vec::with_capacity((sectors * (stacks - 1) * 6) as usize);
+        let row = sectors + 1;
+        for i in 0..stacks {
+            for j in 0..sectors {
+                let a = i * row + j;
+                let b = a + row;
+                if i != 0 {
+                    indices.extend_from_slice(&[a, b, a + 1]);
+                }
+                if i != stacks - 1 {
+                    indices.extend_from_slice(&[a + 1, b, b + 1]);
+                }
+            }
+        }
+        let mut mesh = Self { vertices, indices };
+        mesh.generate_tangents();
+        mesh
+    }
+
+    /// Flat plane on the XZ axes facing +Y with the given full `size`.
+    /// `subdivisions` extra cuts are made along each axis (0 => a single quad).
+    #[must_use]
+    pub fn plane(size: Vec2, subdivisions: u32) -> Self {
+        let segments = subdivisions.saturating_add(1).min(4096);
+        let mut vertices = Vec::with_capacity(((segments + 1) * (segments + 1)) as usize);
+        for iz in 0..=segments {
+            let v = iz as f32 / segments as f32;
+            for ix in 0..=segments {
+                let u = ix as f32 / segments as f32;
+                let p = Vec3::new((u - 0.5) * size.x, 0.0, (v - 0.5) * size.y);
+                vertices.push(Vertex::new(p, Vec3::Y, Vec2::new(u, v)));
+            }
+        }
+        let mut indices = Vec::with_capacity((segments * segments * 6) as usize);
+        let row = segments + 1;
+        for iz in 0..segments {
+            for ix in 0..segments {
+                let a = iz * row + ix;
+                let b = a + row;
+                indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        let mut mesh = Self { vertices, indices };
+        mesh.generate_tangents();
+        mesh
+    }
+
+    /// Capped cylinder along +Y centered at the origin.
+    #[must_use]
+    pub fn cylinder(radius: f32, height: f32, segments: u32) -> Self {
+        let segments = segments.max(3);
+        let half = height * 0.5;
+        let mut mesh = Self::default();
+        // Side.
+        for j in 0..=segments {
+            let u = j as f32 / segments as f32;
+            let phi = u * TAU;
+            let n = Vec3::new(phi.cos(), 0.0, -phi.sin());
+            mesh.vertices.push(Vertex::new(
+                n * radius + Vec3::Y * half,
+                n,
+                Vec2::new(u, 0.0),
+            ));
+            mesh.vertices.push(Vertex::new(
+                n * radius - Vec3::Y * half,
+                n,
+                Vec2::new(u, 1.0),
+            ));
+        }
+        for j in 0..segments {
+            let a = j * 2;
+            mesh.indices
+                .extend_from_slice(&[a, a + 1, a + 2, a + 2, a + 1, a + 3]);
+        }
+        mesh.push_cap(radius, half, segments, true);
+        mesh.push_cap(radius, -half, segments, false);
+        mesh.generate_tangents();
+        mesh
+    }
+
+    /// Cone along +Y with its base at `-height/2` and apex at `+height/2`.
+    #[must_use]
+    pub fn cone(radius: f32, height: f32, segments: u32) -> Self {
+        let segments = segments.max(3);
+        let half = height * 0.5;
+        let slope = radius / height.max(f32::EPSILON);
+        let mut mesh = Self::default();
+        for j in 0..=segments {
+            let u = j as f32 / segments as f32;
+            let phi = u * TAU;
+            let dir = Vec3::new(phi.cos(), 0.0, -phi.sin());
+            let n = (dir + Vec3::Y * slope).normalize();
+            // Apex vertex per segment (at the segment's mid angle for a smooth normal).
+            let mid_phi = (j as f32 + 0.5) / segments as f32 * TAU;
+            let mid_dir = Vec3::new(mid_phi.cos(), 0.0, -mid_phi.sin());
+            let apex_n = (mid_dir + Vec3::Y * slope).normalize();
+            mesh.vertices.push(Vertex::new(
+                Vec3::Y * half,
+                apex_n,
+                Vec2::new(u + 0.5 / segments as f32, 0.0),
+            ));
+            mesh.vertices.push(Vertex::new(
+                dir * radius - Vec3::Y * half,
+                n,
+                Vec2::new(u, 1.0),
+            ));
+        }
+        for j in 0..segments {
+            let a = j * 2;
+            mesh.indices.extend_from_slice(&[a, a + 1, a + 3]);
+        }
+        mesh.push_cap(radius, -half, segments, false);
+        mesh.generate_tangents();
+        mesh
+    }
+
+    /// Capsule along +Y with total `height` (including both hemispheres; clamped to at least
+    /// `2 * radius`). `segments` around the axis, `rings` per hemisphere.
+    #[must_use]
+    pub fn capsule(radius: f32, height: f32, segments: u32, rings: u32) -> Self {
+        let segments = segments.max(3);
+        let rings = rings.max(1);
+        let half_cyl = (height * 0.5 - radius).max(0.0);
+        let total = 2.0 * half_cyl + PI * radius;
+        let mut vertices = Vec::new();
+        // Latitude rows: top hemisphere (rings+1 rows incl. equator), bottom hemisphere
+        // (rings+1 rows incl. equator). The two equator rows form the cylinder.
+        let mut rows: Vec<(f32, f32, f32)> = Vec::new(); // (theta, y offset, arc length)
+        for i in 0..=rings {
+            let theta = i as f32 / rings as f32 * PI * 0.5;
+            rows.push((theta, half_cyl, theta * radius));
+        }
+        for i in 0..=rings {
+            let theta = PI * 0.5 + i as f32 / rings as f32 * PI * 0.5;
+            rows.push((theta, -half_cyl, theta * radius + 2.0 * half_cyl));
+        }
+        for &(theta, y_off, arc) in &rows {
+            // Arc-length based v so the texture is not stretched over the cylinder part.
+            let v = if total > 0.0 { arc / total } else { 0.0 };
+            for j in 0..=segments {
+                let u = j as f32 / segments as f32;
+                let phi = u * TAU;
+                let n = Vec3::new(
+                    theta.sin() * phi.cos(),
+                    theta.cos(),
+                    -theta.sin() * phi.sin(),
+                );
+                let p = n * radius + Vec3::Y * y_off;
+                vertices.push(Vertex::new(p, n, Vec2::new(u, v)));
+            }
+        }
+        let row = segments + 1;
+        let row_count = rows.len() as u32;
+        let mut indices = Vec::new();
+        for i in 0..row_count - 1 {
+            for j in 0..segments {
+                let a = i * row + j;
+                let b = a + row;
+                if i != 0 {
+                    indices.extend_from_slice(&[a, b, a + 1]);
+                }
+                if i != row_count - 2 {
+                    indices.extend_from_slice(&[a + 1, b, b + 1]);
+                }
+            }
+        }
+        let mut mesh = Self { vertices, indices };
+        mesh.generate_tangents();
+        mesh
+    }
+
+    fn push_cap(&mut self, radius: f32, y: f32, segments: u32, up: bool) {
+        let n = if up { Vec3::Y } else { Vec3::NEG_Y };
+        let center = self.vertices.len() as u32;
+        self.vertices
+            .push(Vertex::new(Vec3::new(0.0, y, 0.0), n, Vec2::splat(0.5)));
+        for j in 0..=segments {
+            let phi = j as f32 / segments as f32 * TAU;
+            let (c, s) = (phi.cos(), phi.sin());
+            // Seen from outside the cap, -Z is "up" in the image for both caps; the bottom cap
+            // is mirrored in X so the texture is not flipped when viewed from below.
+            let u = if up { 0.5 + 0.5 * c } else { 0.5 - 0.5 * c };
+            let uv = Vec2::new(u, 0.5 - 0.5 * s);
+            self.vertices
+                .push(Vertex::new(Vec3::new(c * radius, y, -s * radius), n, uv));
+        }
+        for j in 0..segments {
+            let a = center + 1 + j;
+            if up {
+                self.indices.extend_from_slice(&[center, a, a + 1]);
+            } else {
+                self.indices.extend_from_slice(&[center, a + 1, a]);
+            }
+        }
+    }
+}
+
+/// Some unit vector orthogonal to `n` (which must be unit length).
+fn any_orthogonal(n: Vec3) -> Vec3 {
+    let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    (helper - n * n.dot(helper)).normalize()
+}
+
+/// Converts a linear RGB color plus alpha into a `Vec4` (helper for material factors).
+#[must_use]
+pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> Vec4 {
+    Vec4::new(r, g, b, a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_meshes() -> Vec<(&'static str, MeshData)> {
+        vec![
+            ("cube", MeshData::cube(2.0)),
+            ("cuboid", MeshData::cuboid(Vec3::new(1.0, 2.0, 3.0))),
+            ("sphere", MeshData::uv_sphere(1.5, 24, 12)),
+            ("plane", MeshData::plane(Vec2::new(4.0, 2.0), 3)),
+            ("cylinder", MeshData::cylinder(0.5, 2.0, 16)),
+            ("cone", MeshData::cone(0.5, 1.0, 16)),
+            ("capsule", MeshData::capsule(0.5, 2.0, 16, 6)),
+        ]
+    }
+
+    #[test]
+    fn generators_produce_valid_meshes() {
+        for (name, mesh) in all_meshes() {
+            mesh.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(mesh.triangle_count() > 0, "{name} has no triangles");
+        }
+    }
+
+    #[test]
+    fn normals_and_tangents_are_unit_and_orthogonal() {
+        for (name, mesh) in all_meshes() {
+            for v in &mesh.vertices {
+                let n = Vec3::from(v.normal);
+                let t = Vec3::from_slice(&v.tangent[..3]);
+                assert!((n.length() - 1.0).abs() < 1e-4, "{name}: normal {n}");
+                assert!((t.length() - 1.0).abs() < 1e-4, "{name}: tangent {t}");
+                assert!(n.dot(t).abs() < 1e-4, "{name}: n.t = {}", n.dot(t));
+                assert!(v.tangent[3] == 1.0 || v.tangent[3] == -1.0, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn triangles_wind_counter_clockwise_outward() {
+        // For closed convex shapes centered at the origin, every face normal must point
+        // away from the center and agree with the vertex normals.
+        for (name, mesh) in all_meshes() {
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let v: Vec<Vertex> = tri.iter().map(|&i| mesh.vertices[i as usize]).collect();
+                let p: Vec<Vec3> = v.iter().map(|v| Vec3::from(v.position)).collect();
+                let face_n = (p[1] - p[0]).cross(p[2] - p[0]);
+                if face_n.length_squared() < 1e-12 {
+                    continue;
+                }
+                let avg_n: Vec3 = v.iter().map(|v| Vec3::from(v.normal)).sum();
+                assert!(
+                    face_n.dot(avg_n) > 0.0,
+                    "{name}: triangle winding disagrees with vertex normals"
+                );
+                if name != "plane" {
+                    let centroid = (p[0] + p[1] + p[2]) / 3.0;
+                    assert!(face_n.dot(centroid) > -1e-5, "{name}: face points inward");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bitangent_points_towards_decreasing_v() {
+        for (name, mesh) in all_meshes() {
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let v: Vec<Vertex> = tri.iter().map(|&i| mesh.vertices[i as usize]).collect();
+                let e1 = Vec3::from(v[1].position) - Vec3::from(v[0].position);
+                let e2 = Vec3::from(v[2].position) - Vec3::from(v[0].position);
+                let d1 = Vec2::from(v[1].uv) - Vec2::from(v[0].uv);
+                let d2 = Vec2::from(v[2].uv) - Vec2::from(v[0].uv);
+                let det = d1.x * d2.y - d2.x * d1.y;
+                if det.abs() < 1e-8 || e1.cross(e2).length() < 1e-8 {
+                    continue;
+                }
+                let dp_dv = (e2 * d1.x - e1 * d2.x) / det;
+                let dp_du = (e1 * d2.y - e2 * d1.y) / det;
+                for vert in &v {
+                    let n = Vec3::from(vert.normal);
+                    let t = Vec3::from_slice(&vert.tangent[..3]);
+                    let b = n.cross(t) * vert.tangent[3];
+                    assert!(b.dot(-dp_dv) > -1e-3, "{name}: bitangent orientation");
+                    assert!(t.dot(dp_du) > -1e-3, "{name}: tangent orientation");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_uv_mappings_are_not_mirrored() {
+        // A non-mirrored mapping seen from outside yields a right-handed (T, B, N) frame,
+        // i.e. a bitangent sign of +1 everywhere.
+        for (name, mesh) in all_meshes() {
+            assert!(
+                mesh.vertices.iter().all(|v| v.tangent[3] == 1.0),
+                "{name} has mirrored texture coordinates"
+            );
+        }
+    }
+
+    #[test]
+    fn vertex_and_index_counts() {
+        let cube = MeshData::cube(1.0);
+        assert_eq!(cube.vertices.len(), 24);
+        assert_eq!(cube.indices.len(), 36);
+
+        let sphere = MeshData::uv_sphere(1.0, 16, 8);
+        assert_eq!(sphere.vertices.len(), 17 * 9);
+        assert_eq!(sphere.indices.len(), (16 * (8 - 1) * 6) as usize);
+
+        let plane = MeshData::plane(Vec2::ONE, 0);
+        assert_eq!(plane.vertices.len(), 4);
+        assert_eq!(plane.indices.len(), 6);
+        let plane = MeshData::plane(Vec2::ONE, 3);
+        assert_eq!(plane.vertices.len(), 25);
+        assert_eq!(plane.indices.len(), 4 * 4 * 6);
+
+        let cyl = MeshData::cylinder(1.0, 1.0, 8);
+        assert_eq!(cyl.vertices.len(), 9 * 2 + 2 * 10);
+        assert_eq!(cyl.indices.len(), 8 * 6 + 2 * 8 * 3);
+
+        let cone = MeshData::cone(1.0, 1.0, 8);
+        assert_eq!(cone.vertices.len(), 9 * 2 + 10);
+        assert_eq!(cone.indices.len(), 8 * 3 + 8 * 3);
+
+        // Degenerate parameters are clamped instead of producing empty or invalid meshes.
+        let tiny = MeshData::uv_sphere(1.0, 0, 0);
+        tiny.validate().unwrap();
+        assert!(tiny.triangle_count() > 0);
+    }
+
+    #[test]
+    fn aabbs_match_dimensions() {
+        let eps = 1e-5;
+        let cube = MeshData::cuboid(Vec3::new(1.0, 2.0, 3.0)).aabb().unwrap();
+        assert!((cube.min - Vec3::new(-0.5, -1.0, -1.5)).abs().max_element() < eps);
+        assert!((cube.max - Vec3::new(0.5, 1.0, 1.5)).abs().max_element() < eps);
+
+        let sphere = MeshData::uv_sphere(2.0, 32, 16).aabb().unwrap();
+        assert!((sphere.max.y - 2.0).abs() < eps && (sphere.min.y + 2.0).abs() < eps);
+        assert!(sphere.max.x <= 2.0 + eps && sphere.max.x > 1.95);
+
+        let plane = MeshData::plane(Vec2::new(4.0, 2.0), 2).aabb().unwrap();
+        assert!(
+            (plane.size() - Vec3::new(4.0, 0.0, 2.0))
+                .abs()
+                .max_element()
+                < eps
+        );
+
+        let capsule = MeshData::capsule(0.5, 3.0, 16, 8).aabb().unwrap();
+        assert!((capsule.max.y - 1.5).abs() < eps && (capsule.min.y + 1.5).abs() < eps);
+        // Height smaller than the diameter degenerates into a sphere.
+        let ball = MeshData::capsule(0.5, 0.2, 16, 8).aabb().unwrap();
+        assert!((ball.size().y - 1.0).abs() < eps);
+
+        let cone = MeshData::cone(1.0, 2.0, 32).aabb().unwrap();
+        assert!((cone.max.y - 1.0).abs() < eps && (cone.min.y + 1.0).abs() < eps);
+        let cyl = MeshData::cylinder(0.25, 1.0, 32).aabb().unwrap();
+        assert!((cyl.max.x - 0.25).abs() < eps);
+
+        assert!(MeshData::default().aabb().is_none());
+    }
+
+    #[test]
+    fn aabb_transform_and_ray() {
+        let b = Aabb::new(Vec3::splat(-1.0), Vec3::splat(1.0));
+        let m = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0))
+            * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4)
+            * Mat4::from_scale(Vec3::splat(2.0));
+        let t = b.transformed(&m);
+        let s2 = 2.0 * std::f32::consts::SQRT_2;
+        assert!((t.max.x - (10.0 + s2)).abs() < 1e-4);
+        assert!((t.max.y - 2.0).abs() < 1e-4);
+        for c in b.corners() {
+            assert!(t.contains(m.transform_point3(c) * 0.9999 + t.center() * 0.0001));
+        }
+        assert_eq!(
+            b.intersect_ray(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z),
+            Some(4.0)
+        );
+        assert_eq!(b.intersect_ray(Vec3::new(0.0, 3.0, 5.0), Vec3::NEG_Z), None);
+        assert_eq!(b.intersect_ray(Vec3::ZERO, Vec3::X), Some(0.0));
+        assert_eq!(b.intersect_ray(Vec3::new(0.0, 0.0, 5.0), Vec3::Z), None);
+        let u = b.union(&Aabb::new(Vec3::ZERO, Vec3::splat(3.0)));
+        assert_eq!(u.max, Vec3::splat(3.0));
+        assert_eq!(u.min, Vec3::splat(-1.0));
+    }
+
+    #[test]
+    fn flat_and_smooth_normals() {
+        let mut mesh = MeshData::cube(1.0);
+        for v in &mut mesh.vertices {
+            v.normal = [0.0; 3];
+        }
+        mesh.generate_flat_normals();
+        assert_eq!(mesh.vertices.len(), 36);
+        mesh.validate().unwrap();
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let p: Vec<Vec3> = tri
+                .iter()
+                .map(|&i| Vec3::from(mesh.vertices[i as usize].position))
+                .collect();
+            let n = Vec3::from(mesh.vertices[tri[0] as usize].normal);
+            assert!((n.length() - 1.0).abs() < 1e-5);
+            let centroid = (p[0] + p[1] + p[2]) / 3.0;
+            assert!(n.dot(centroid) > 0.0, "flat normal must point outwards");
+        }
+
+        let mut sphere = MeshData::uv_sphere(1.0, 16, 8);
+        let reference: Vec<Vec3> = sphere.vertices.iter().map(|v| v.normal.into()).collect();
+        sphere.generate_smooth_normals();
+        let used: std::collections::HashSet<u32> = sphere.indices.iter().copied().collect();
+        for (i, (v, r)) in sphere.vertices.iter().zip(reference).enumerate() {
+            if !used.contains(&(i as u32)) {
+                continue;
+            }
+            let n = Vec3::from(v.normal);
+            assert!((n.length() - 1.0).abs() < 1e-4);
+            // Seam/pole vertices are not welded so they only see some neighbours; still the
+            // smoothed normal must stay in the same hemisphere as the analytic one.
+            assert!(n.dot(r) > 0.5, "smooth normal deviates: {n} vs {r}");
+        }
+    }
+
+    #[test]
+    fn degenerate_uvs_still_yield_valid_tangents() {
+        let mut mesh = MeshData::new(
+            vec![
+                Vertex::new(Vec3::ZERO, Vec3::Z, Vec2::ZERO),
+                Vertex::new(Vec3::X, Vec3::Z, Vec2::ZERO),
+                Vertex::new(Vec3::Y, Vec3::Z, Vec2::ZERO),
+            ],
+            vec![0, 1, 2],
+        );
+        mesh.generate_tangents();
+        for v in &mesh.vertices {
+            let t = Vec3::from_slice(&v.tangent[..3]);
+            assert!((t.length() - 1.0).abs() < 1e-5);
+            assert!(t.dot(Vec3::Z).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn helpers_skip_out_of_range_indices() {
+        let mut empty = MeshData::new(vec![], vec![0, 1, 2]);
+        empty.generate_tangents();
+        empty.generate_smooth_normals();
+        empty.generate_flat_normals();
+        assert!(empty.vertices.is_empty() && empty.indices.is_empty());
+
+        let v = |x: f32, y: f32| Vertex::new(Vec3::new(x, y, 0.0), Vec3::Z, Vec2::new(x, y));
+        let mut mesh = MeshData::new(
+            vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)],
+            vec![0, 1, 2, 0, 7, 2, 1, 2],
+        );
+        mesh.generate_smooth_normals();
+        mesh.generate_tangents();
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| Vec3::from(v.normal).abs_diff_eq(Vec3::Z, 1e-6))
+        );
+        mesh.generate_flat_normals();
+        assert_eq!(
+            mesh.indices,
+            vec![0, 1, 2],
+            "invalid and partial triangles dropped"
+        );
+        mesh.validate().unwrap();
+    }
+
+    #[test]
+    fn validation_rejects_bad_data() {
+        let v = Vertex::new(Vec3::ZERO, Vec3::Y, Vec2::ZERO);
+        assert!(MeshData::new(vec![v; 3], vec![0, 1]).validate().is_err());
+        assert!(MeshData::new(vec![v; 3], vec![0, 1, 3]).validate().is_err());
+        let mut nan = v;
+        nan.position[0] = f32::NAN;
+        assert!(
+            MeshData::new(vec![nan; 3], vec![0, 1, 2])
+                .validate()
+                .is_err()
+        );
+        assert!(MeshData::new(vec![v; 3], vec![0, 1, 2]).validate().is_ok());
+        assert!(MeshData::default().validate().is_ok());
+    }
+}

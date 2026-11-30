@@ -1,0 +1,47 @@
+#![enable(implicit_some)]
+// Tetris, built entirely from a Spark script (scripts/tetris.spk) that
+// spawns a pool of cubes as the board.
+(
+  version: 1,
+  name: "Tetris",
+  settings: (
+    gravity: (0.0, -9.81, 0.0),
+    environment: (
+      exposure: 1.0,
+      tonemapping: AgX,
+      ibl_intensity: 0.4,
+      show_skybox: false,
+      clear_color: (0.02, 0.02, 0.04),
+      bloom: (enabled: true, threshold: 0.9, intensity: 0.25),
+      ssao: (enabled: true, radius: 0.4, intensity: 1.0),
+      shadows: (enabled: true, cascades: 2, resolution: 2048, max_distance: 60.0, pcf_radius: 1.5),
+    ),
+  ),
+  entities: [
+    (
+      id: 1,
+      name: "Camera",
+      transform: (translation: (0.0, 10.0, 27.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      camera: (fov_y_degrees: 45.0, near: 0.1, far: 200.0, primary: true),
+      audio_listener: (volume: 1.0),
+    ),
+    (
+      id: 2,
+      name: "Sun",
+      transform: (translation: (5.0, 15.0, 15.0), rotation: (-0.150571, 0.158308, 0.024434, 0.975536), scale: (1.0, 1.0, 1.0)),
+      directional_light: (color: (1.0, 0.97, 0.92), intensity: 2.0, cast_shadows: true),
+    ),
+    (
+      id: 3,
+      name: "Backdrop",
+      transform: (translation: (0.0, 10.0, -0.6), rotation: (0.7071068, 0.0, 0.0, 0.7071068), scale: (10.4, 1.0, 20.4)),
+      mesh_renderer: (mesh: Primitive(Plane), material: (base_color: (0.08, 0.08, 0.1, 1.0), roughness: 0.9)),
+    ),
+    (
+      id: 4,
+      name: "Game",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      script: (path: "scripts/tetris.spk"),
+    ),
+  ],
+)

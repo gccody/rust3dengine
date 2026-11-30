@@ -1,0 +1,257 @@
+//! End-to-end: an automated client builds and plays a tiny game through the
+//! JSON-RPC server, exactly as an AI agent would.
+
+use std::time::Duration;
+
+use ember_editor::core::EditorCore;
+use ember_editor::host::{
+    HeadlessCapture, pump_requests, remove_session, session_file, start_server,
+};
+use ember_editor::rpc::methods::FrameCapture;
+use ember_editor::rpc::{RpcClient, SessionInfo, codes};
+use serde_json::{Value, json};
+
+/// Runs `client` on a thread while this thread serves requests for `core`.
+fn serve<T: Send + 'static>(
+    core: &mut EditorCore,
+    client: impl FnOnce(SessionInfo) -> T + Send + 'static,
+) -> T {
+    let server = start_server(&core.project_dir, 0, true).unwrap();
+    let info: SessionInfo =
+        serde_json::from_str(&std::fs::read_to_string(session_file(&core.project_dir)).unwrap())
+            .unwrap();
+    assert_eq!(info.port, server.addr().port());
+    let mut capture = HeadlessCapture::new().ok();
+    let handle = std::thread::spawn(move || client(info));
+    while !handle.is_finished() {
+        pump_requests(
+            core,
+            &server,
+            capture.as_mut().map(|c| c as &mut dyn FrameCapture),
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    pump_requests(core, &server, None);
+    remove_session(&core.project_dir);
+    handle.join().unwrap()
+}
+
+fn call(c: &mut RpcClient, method: &str, params: Value) -> Value {
+    match c.call(method, params.clone()).unwrap() {
+        Ok(v) => v,
+        Err(e) => panic!("{method}({params}) failed: {e:?}"),
+    }
+}
+
+#[test]
+fn agent_builds_and_plays_a_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let project = dir.path().to_path_buf();
+
+    let screenshot_ok = serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        // Unauthenticated calls are rejected.
+        assert_eq!(
+            c.call("editor.info", json!({})).unwrap().unwrap_err().code,
+            codes::UNAUTHORIZED
+        );
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        let methods = call(&mut c, "rpc.methods", json!({}));
+        assert!(methods.as_array().unwrap().len() > 40);
+        let info = call(&mut c, "editor.info", json!({}));
+        assert_eq!(info["playing"], false);
+
+        // Build: a paddle that moves right while the Right key is held.
+        let paddle = call(
+            &mut c,
+            "entity.create",
+            json!({
+                "name": "Paddle",
+                "components": {
+                    "transform": {"translation": [0.0, 1.0, 0.0], "scale": [3.0, 0.3, 0.5]},
+                    "mesh_renderer": {"mesh": {"Primitive": "Cube"}, "material": {"base_color": [0.2, 0.6, 1.0, 1.0]}},
+                    "tags": ["paddle"],
+                }
+            }),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let bad = c
+            .call("script.write", json!({"path": "scripts/paddle.spk", "source": "fn on_update(dt: float) { nope() }"}))
+            .unwrap()
+            .unwrap_err();
+        assert!(bad.data.unwrap()["diagnostics"][0]["line"].as_u64() == Some(1));
+        call(
+            &mut c,
+            "script.write",
+            json!({
+                "path": "scripts/paddle.spk",
+                "source": "export var speed: float = 6.0\nexport var moved: float = 0.0\nfn on_update(dt: float) {\n    let dx = input.axis(\"Left\", \"Right\") * speed * dt\n    self.position.x += dx\n    moved += dx\n}\n"
+            }),
+        );
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": paddle, "component": "script", "value": {"path": "scripts/paddle.spk"}}),
+        );
+        assert_eq!(call(&mut c, "script.check", json!({}))["ok"], true);
+        let listed = call(&mut c, "entity.list", json!({"tag": "paddle"}));
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(
+            call(&mut c, "entity.find", json!({"name": "Paddle"})),
+            json!([paddle])
+        );
+        call(&mut c, "scene.save", json!({}));
+
+        // Play: hold Right for half a second.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "input.key", json!({"key": "Right", "down": true}));
+        let state = call(&mut c, "play.step", json!({"frames": 30}));
+        assert_eq!(state["frame"], 30);
+        call(&mut c, "input.key", json!({"key": "Right", "down": false}));
+        call(&mut c, "play.step", json!({"frames": 5}));
+        let e = call(&mut c, "entity.get", json!({"id": paddle}));
+        let x = e["transform"]["translation"][0].as_f64().unwrap();
+        assert!((x - 3.0).abs() < 0.05, "moved 6 m/s for 0.5 s: x = {x}");
+        let fields = call(&mut c, "script.fields", json!({"id": paddle}));
+        assert!((fields["moved"].as_f64().unwrap() - 3.0).abs() < 0.05);
+
+        // Hot reload while playing keeps the state.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/paddle.spk", "source": "export var speed: float = 6.0\nexport var moved: float = 0.0\nfn on_update(dt: float) { self.position.y = 5.0 }\n"}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let e = call(&mut c, "entity.get", json!({"id": paddle}));
+        assert_eq!(e["transform"]["translation"][1], 5.0);
+        assert!((e["script_fields"]["moved"].as_f64().unwrap() - 3.0).abs() < 0.05);
+
+        let shot = c
+            .call(
+                "render.screenshot",
+                json!({"path": "shots/play.png", "width": 320, "height": 180}),
+            )
+            .unwrap();
+        let screenshot_ok = shot.is_ok();
+        if let Ok(v) = &shot {
+            assert!(std::path::Path::new(v["path"].as_str().unwrap()).is_file());
+        }
+
+        call(&mut c, "play.stop", json!({}));
+        let e = call(&mut c, "entity.get", json!({"id": paddle}));
+        assert_eq!(
+            e["transform"]["translation"][0], 0.0,
+            "edit scene restored after play"
+        );
+
+        // Editing + undo.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": paddle, "component": "transform", "value": {"translation": [9.0, 1.0, 0.0]}}),
+        );
+        assert_eq!(
+            call(
+                &mut c,
+                "component.get",
+                json!({"id": paddle, "component": "transform"})
+            )["translation"][0],
+            9.0
+        );
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(
+                &mut c,
+                "component.get",
+                json!({"id": paddle, "component": "transform"})
+            )["translation"][0],
+            0.0
+        );
+
+        // Prefabs.
+        call(
+            &mut c,
+            "prefab.create",
+            json!({"id": paddle, "path": "prefabs/paddle.prefab.ron"}),
+        );
+        let copy = call(
+            &mut c,
+            "prefab.instantiate",
+            json!({"path": "prefabs/paddle.prefab.ron", "position": [0, 0, 5]}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        assert_ne!(copy, paddle);
+
+        // Errors are structured.
+        assert_eq!(
+            c.call("nope.nope", json!({})).unwrap().unwrap_err().code,
+            codes::METHOD_NOT_FOUND
+        );
+        assert_eq!(
+            c.call("entity.get", json!({})).unwrap().unwrap_err().code,
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            c.call(
+                "component.get",
+                json!({"id": paddle, "component": "warp_drive"})
+            )
+            .unwrap()
+            .unwrap_err()
+            .code,
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            c.call("entity.get", json!({"id": 99999}))
+                .unwrap()
+                .unwrap_err()
+                .code,
+            codes::INVALID_PARAMS
+        );
+
+        let log = call(&mut c, "log.read", json!({"since": 0}));
+        assert!(!log["entries"].as_array().unwrap().is_empty());
+        assert!(
+            call(&mut c, "script.api", json!({}))["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("world.spawn")
+        );
+        assert!(
+            call(&mut c, "component.list", json!({}))
+                .as_array()
+                .unwrap()
+                .len()
+                >= 14
+        );
+        let files = call(&mut c, "project.files", json!({"prefix": "scripts/"}));
+        assert_eq!(files, json!(["scripts/paddle.spk"]));
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "data/level.txt", "text": "1 2 3"}),
+        );
+        assert_eq!(
+            call(&mut c, "asset.read", json!({"path": "data/level.txt"}))["text"],
+            "1 2 3"
+        );
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "data/bin.dat", "base64": "AAEC"}),
+        );
+        assert!(project.join("data/bin.dat").is_file());
+        screenshot_ok
+    });
+    // The scene on disk contains the paddle with its script.
+    let text = std::fs::read_to_string(dir.path().join("scenes/main.scene.ron")).unwrap();
+    assert!(text.contains("Paddle") && text.contains("scripts/paddle.spk"));
+    if !screenshot_ok {
+        eprintln!("note: no GPU adapter, screenshot path not exercised");
+    }
+}

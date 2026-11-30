@@ -1,0 +1,18 @@
+[package]
+name = "ember-audio"
+description = "Ember engine audio playback and spatial sound built on kira"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kira.workspace = true
+glam.workspace = true
+log.workspace = true
+thiserror.workspace = true
