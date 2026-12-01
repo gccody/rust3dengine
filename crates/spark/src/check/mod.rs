@@ -167,6 +167,9 @@ struct Checker<'r, C> {
 
     units: Vec<UnitScope>,
     cur: usize,
+    /// Units that had errors: missing members of these modules are not
+    /// reported again (they are a consequence of the module's own errors).
+    failed_units: Vec<bool>,
 
     globals: Vec<GlobalSym>,
     global_map: HashMap<String, u32>,
@@ -254,6 +257,7 @@ impl<'r, C> Checker<'r, C> {
             diags: Vec::new(),
             unit_diags: vec![Vec::new(); graph.units.len()],
             host_modules: reg.module_names().map(str::to_string).collect(),
+            failed_units: vec![false; graph.units.len()],
             units,
             cur: 0,
             globals: Vec::new(),
@@ -296,6 +300,9 @@ impl<'r, C> Checker<'r, C> {
 
     /// Makes `unit` the current unit (its namespace and diagnostic list).
     fn enter_unit(&mut self, unit: usize) {
+        if let Some(f) = self.failed_units.get_mut(self.cur) {
+            *f |= self.diags.iter().any(Diagnostic::is_error);
+        }
         let mut current = std::mem::take(&mut self.diags);
         if let Some(slot) = self.unit_diags.get_mut(self.cur) {
             slot.append(&mut current);

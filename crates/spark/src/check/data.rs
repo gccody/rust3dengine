@@ -50,7 +50,9 @@ impl<'r, C> Checker<'r, C> {
                         span,
                     };
                 }
-                if self.units[u].funcs.contains_key(&field.name) {
+                if self.failed_units[u] {
+                    // Already reported at the import.
+                } else if self.units[u].funcs.contains_key(&field.name) {
                     self.error(
                         format!(
                             "`{module}.{0}` is a function; call it with `{module}.{0}(...)`",
@@ -141,6 +143,12 @@ impl<'r, C> Checker<'r, C> {
                         return self.const_call_error(&qualified, span);
                     }
                     return self.call_script_fn(idx, &qualified, args, span);
+                }
+                if self.failed_units[u] {
+                    for a in args {
+                        let _ = self.check_expr(a, None);
+                    }
+                    return TExpr::error(span);
                 }
                 let unit = &self.units[u];
                 let msg = if unit.types.contains_key(&method.name) {
@@ -260,6 +268,15 @@ impl<'r, C> Checker<'r, C> {
                     Diagnostic::error(format!("`{display}` is an enum, not a struct"), last.span)
                         .with_note(format!("help: create a value with `{display}.Variant`")),
                 );
+                None
+            }
+            None if path.len() == 2
+                && self
+                    .unit()
+                    .imports
+                    .get(&path[0].name)
+                    .is_some_and(|&u| self.failed_units[u]) =>
+            {
                 None
             }
             None => {

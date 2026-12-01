@@ -226,8 +226,10 @@ impl Graph {
     }
 }
 
-/// FNV-1a hash of a source text (dependency change detection).
-pub(crate) fn source_hash(source: &str) -> u64 {
+/// 64-bit FNV-1a hash of a source text, as recorded in
+/// [`Dependency::hash`] (compare it with the current text of a dependency to
+/// detect changes).
+pub fn source_hash(source: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in source.bytes() {
         h ^= u64::from(b);

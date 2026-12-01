@@ -73,7 +73,7 @@ pub use host::{HookDecl, HookId, HostFn, HostFnId, HostRegistry, RegistryError, 
 pub use instance::{Delivery, ExportError, Instance, MigrationReport};
 pub use modules::{
     Dependency, ImportResolver, MAX_IMPORT_DEPTH, MAX_MODULES, MAX_TOTAL_SOURCE, ResolvedImport,
-    SourceMap,
+    SourceMap, source_hash,
 };
 pub use rng::DEFAULT_SEED;
 pub use span::Span;

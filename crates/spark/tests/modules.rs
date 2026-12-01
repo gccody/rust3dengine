@@ -194,6 +194,14 @@ fn errors_in_imported_modules_are_reported_at_the_import() {
     assert_eq!(d[0].message, "imported module `lib/bad.spk` has an error");
     assert_eq!(d[0].span.line, 3);
     assert_eq!(d[0].notes[0], "lib/bad.spk:2:9: unknown variable `nope`");
+    // Members missing because of the module's own errors are not reported
+    // a second time.
+    let mut files = SourceMap::new().with("lib/half.spk", "const A = nope\nstruct S { x: nope }");
+    let d = build_err(
+        "import \"lib/half.spk\"\nvar s: half.S\nfn f() -> int { return half.A + half.g() }",
+        &mut files,
+    );
+    assert_eq!(d.len(), 1, "{d:?}");
     let mut files = SourceMap::new().with("lib/syn.spk", "fn f( { }");
     let d = build_err("import \"lib/syn.spk\"", &mut files);
     assert!(d[0].notes[0].starts_with("lib/syn.spk:1:7:"), "{d:?}");

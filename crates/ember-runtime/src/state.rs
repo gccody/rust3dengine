@@ -1,7 +1,7 @@
 //! [`GameState`]: everything a running game owns, and the host context type
 //! passed to every Spark host function.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use ember_audio::{Audio, VoiceId};
@@ -14,6 +14,7 @@ use ember_core::{EntityId, World};
 use ember_physics::{Physics, RayHit};
 
 use crate::log::EngineLog;
+use crate::messages::MessageStats;
 
 /// A world-space debug line requested by a script this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +71,11 @@ pub struct GameState {
     pub(crate) last_hit: Option<RayHit>,
     pub(crate) entity_voices: HashMap<EntityId, VoiceId>,
     pub(crate) model_cache: HashMap<String, Vec<crate::render::ModelNode>>,
+    /// Messages queued by scripts, delivered after the next `on_update`.
+    pub(crate) messages: VecDeque<spark::Message>,
+    pub(crate) message_stats: MessageStats,
+    /// `(script path, message type)` pairs already warned about.
+    pub(crate) message_warned: BTreeSet<(String, String)>,
 }
 
 impl std::fmt::Debug for GameState {
@@ -113,7 +119,20 @@ impl GameState {
             last_hit: None,
             entity_voices: HashMap::new(),
             model_cache: HashMap::new(),
+            messages: VecDeque::new(),
+            message_stats: MessageStats::default(),
+            message_warned: BTreeSet::new(),
         }
+    }
+
+    /// Cumulative message counters (see [`crate::messages`]).
+    pub fn message_stats(&self) -> MessageStats {
+        self.message_stats
+    }
+
+    /// Number of messages waiting for delivery.
+    pub fn pending_messages(&self) -> usize {
+        self.messages.len()
     }
 
     /// Returns `true` if the entity exists and is not scheduled for

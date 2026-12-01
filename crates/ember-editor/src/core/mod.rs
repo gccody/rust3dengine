@@ -49,6 +49,14 @@ pub struct PlayState {
     pub paused: bool,
 }
 
+/// Cached exports of a script (see [`EditorCore::script_exports`]).
+#[derive(Debug)]
+struct CachedExports {
+    hash: u64,
+    deps: Vec<(String, u64)>,
+    exports: Vec<spark::ExportInfo>,
+}
+
 /// The editor model.
 pub struct EditorCore {
     /// Project root directory.
@@ -78,9 +86,9 @@ pub struct EditorCore {
     /// Viewport camera (also used for `camera: "editor"` screenshots).
     pub editor_camera: EditorCamera,
     checker: ScriptRuntime,
-    /// Exports per script path, keyed by a hash of the source text.
-    export_cache:
-        std::cell::RefCell<std::collections::HashMap<String, (u64, Vec<spark::ExportInfo>)>>,
+    /// Exports per script path, keyed by a hash of the source text and the
+    /// `(path, hash)` of every module it imports.
+    export_cache: std::cell::RefCell<std::collections::HashMap<String, CachedExports>>,
     pending: Option<(String, Snapshot)>,
     play_log_seq: u64,
     audio_enabled: bool,
@@ -445,7 +453,10 @@ impl EditorCore {
 
     /// Compiles one script from source (without saving).
     pub fn check_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
-        self.checker.compile(path, source).err().unwrap_or_default()
+        self.checker
+            .compile_in(self.assets.as_ref(), path, source)
+            .err()
+            .unwrap_or_default()
     }
 
     /// Compiles every script in the project.
@@ -484,20 +495,38 @@ impl EditorCore {
         let Ok(source) = self.assets.read_string(path) else {
             return Vec::new();
         };
-        let hash = ember_runtime::core::pak::fnv1a64(source.as_bytes());
-        if let Some((h, exports)) = self.export_cache.borrow().get(path)
-            && *h == hash
+        let hash = spark::source_hash(&source);
+        let dep_changed = |deps: &[(String, u64)]| {
+            deps.iter().any(|(p, h)| {
+                self.assets
+                    .read_string(p)
+                    .map_or(true, |text| spark::source_hash(&text) != *h)
+            })
+        };
+        if let Some(cached) = self.export_cache.borrow().get(path)
+            && cached.hash == hash
+            && !dep_changed(&cached.deps)
         {
-            return exports.clone();
+            return cached.exports.clone();
         }
-        let exports = self
-            .checker
-            .compile(path, &source)
-            .map(|m| m.exports().to_vec())
-            .unwrap_or_default();
-        self.export_cache
-            .borrow_mut()
-            .insert(path.to_string(), (hash, exports.clone()));
+        let (exports, deps) = match self.checker.compile_in(self.assets.as_ref(), path, &source) {
+            Ok(m) => (
+                m.exports().to_vec(),
+                m.dependencies()
+                    .iter()
+                    .map(|d| (d.path.clone(), d.hash))
+                    .collect(),
+            ),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        self.export_cache.borrow_mut().insert(
+            path.to_string(),
+            CachedExports {
+                hash,
+                deps,
+                exports: exports.clone(),
+            },
+        );
         exports
     }
 

@@ -611,6 +611,7 @@ impl<'r, C> Checker<'r, C> {
                 };
                 match self.units[u].types.get(&name.name) {
                     Some(nt) => Some(nt.ty()),
+                    None if self.failed_units[u] => None,
                     None => {
                         self.unknown_type(&name.name, Some((&module.name, u)), name.span);
                         None

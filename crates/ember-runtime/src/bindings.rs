@@ -234,7 +234,9 @@ pub fn value_to_field(v: &Value) -> Option<FieldValue> {
         Value::Vec3(v) => FieldValue::Vec3(*v),
         Value::Quat(q) => FieldValue::Quat(*q),
         Value::Entity(e) => FieldValue::Entity(EntityId(*e)),
-        Value::Unit | Value::Array(_) => return None,
+        Value::Unit | Value::Array(_) | Value::Map(_) | Value::Struct(_) | Value::Enum(_) => {
+            return None;
+        }
     })
 }
 
@@ -366,6 +368,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_camera_fov(&mut r)?;
     register_mesh_flags(&mut r)?;
     register_environment(&mut r)?;
+    crate::messages::register(&mut r)?;
     Ok((r, hooks))
 }
 
