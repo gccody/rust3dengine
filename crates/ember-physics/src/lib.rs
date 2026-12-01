@@ -18,6 +18,12 @@
 //!
 //! A [`Collider`] attaches to the nearest ancestor-or-self entity with a
 //! [`RigidBody`]; colliders without any body become static geometry.
+//!
+//! Entities that are not active in the hierarchy (see
+//! [`ember_core::activation`]) have no physics presence: their bodies and
+//! colliders are removed while inactive (no contacts, no query hits) and
+//! rebuilt from the current transform and [`Velocity`] when they become
+//! active again.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, channel};
@@ -343,12 +349,14 @@ impl Physics {
     /// Creates, updates and removes physics objects to match the ECS. Expects
     /// global transforms to be up to date.
     pub fn sync_from_world(&mut self, world: &World) {
+        let inactive = world.inactive_entities();
         // ---- Bodies ---------------------------------------------------------
         let mut live_bodies = HashSet::new();
         let mut body_entities: Vec<(EntityId, RigidBody)> = world
             .ecs()
             .query::<(&Uid, &RigidBody)>()
             .iter()
+            .filter(|(u, _)| !inactive.contains(&u.0))
             .map(|(u, rb)| (u.0, *rb))
             .collect();
         // Deterministic insertion order keeps the simulation reproducible.
@@ -448,6 +456,7 @@ impl Physics {
             .ecs()
             .query::<(&Uid, &Collider)>()
             .iter()
+            .filter(|(u, _)| !inactive.contains(&u.0))
             .map(|(u, c)| (u.0, *c))
             .collect();
         collider_entities.sort_unstable_by_key(|(id, _)| *id);

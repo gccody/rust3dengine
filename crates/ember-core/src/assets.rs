@@ -169,7 +169,15 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
                 walk(&p, out);
             }
         } else if ft.is_file() {
-            out.push(p);
+            // Temporaries of an in-flight (or crashed) atomic write are not
+            // assets.
+            let temp = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::fsutil::is_temp_file_name);
+            if !temp {
+                out.push(p);
+            }
         }
     }
 }

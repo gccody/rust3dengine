@@ -21,42 +21,42 @@ use crate::hud::{MAX_UI_COMMANDS, MAX_UI_TEXT, TextAlign, UiCommand};
 use crate::render::{live_game_camera, screen_ray, world_to_screen};
 use crate::state::{DebugLine, GameState};
 
-type R = Result<Value, String>;
+pub(crate) type R = Result<Value, String>;
 
 // ---------------------------------------------------------------- arguments
 
-fn entity(args: &[Value], i: usize) -> Result<EntityId, String> {
+pub(crate) fn entity(args: &[Value], i: usize) -> Result<EntityId, String> {
     args.get(i)
         .and_then(Value::as_entity)
         .map(EntityId)
         .ok_or_else(|| format!("argument {i} must be an entity"))
 }
 
-fn float(args: &[Value], i: usize) -> Result<f64, String> {
+pub(crate) fn float(args: &[Value], i: usize) -> Result<f64, String> {
     args.get(i)
         .and_then(Value::as_float)
         .ok_or_else(|| format!("argument {i} must be a float"))
 }
 
-fn int(args: &[Value], i: usize) -> Result<i64, String> {
+pub(crate) fn int(args: &[Value], i: usize) -> Result<i64, String> {
     args.get(i)
         .and_then(Value::as_int)
         .ok_or_else(|| format!("argument {i} must be an int"))
 }
 
-fn boolean(args: &[Value], i: usize) -> Result<bool, String> {
+pub(crate) fn boolean(args: &[Value], i: usize) -> Result<bool, String> {
     args.get(i)
         .and_then(Value::as_bool)
         .ok_or_else(|| format!("argument {i} must be a bool"))
 }
 
-fn string(args: &[Value], i: usize) -> Result<&str, String> {
+pub(crate) fn string(args: &[Value], i: usize) -> Result<&str, String> {
     args.get(i)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("argument {i} must be a str"))
 }
 
-fn vec3(args: &[Value], i: usize) -> Result<Vec3, String> {
+pub(crate) fn vec3(args: &[Value], i: usize) -> Result<Vec3, String> {
     args.get(i)
         .and_then(Value::as_vec3)
         .ok_or_else(|| format!("argument {i} must be a vec3"))
@@ -68,7 +68,7 @@ fn quat(args: &[Value], i: usize) -> Result<Quat, String> {
         .ok_or_else(|| format!("argument {i} must be a quat"))
 }
 
-fn finite3(v: Vec3, what: &str) -> Result<Vec3, String> {
+pub(crate) fn finite3(v: Vec3, what: &str) -> Result<Vec3, String> {
     if v.is_finite() {
         Ok(v)
     } else {
@@ -76,7 +76,7 @@ fn finite3(v: Vec3, what: &str) -> Result<Vec3, String> {
     }
 }
 
-fn finite_f32(v: f64, what: &str) -> Result<f32, String> {
+pub(crate) fn finite_f32(v: f64, what: &str) -> Result<f32, String> {
     let f = v as f32;
     if f.is_finite() {
         Ok(f)
@@ -97,7 +97,7 @@ fn ent_value(id: EntityId) -> Value {
     Value::Entity(id.0)
 }
 
-fn unit() -> R {
+pub(crate) fn unit() -> R {
     Ok(Value::Unit)
 }
 
@@ -116,7 +116,7 @@ fn current_camera(state: &mut GameState) -> ember_renderer::CameraDesc {
     live_game_camera(&state.world)
 }
 
-fn alive(state: &GameState, id: EntityId) -> Result<(), String> {
+pub(crate) fn alive(state: &GameState, id: EntityId) -> Result<(), String> {
     if state.world.contains(id) {
         Ok(())
     } else if id.is_valid() {
@@ -366,6 +366,9 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_camera_fov(&mut r)?;
     register_mesh_flags(&mut r)?;
     register_environment(&mut r)?;
+    crate::bindings_input::register(&mut r)?;
+    crate::bindings_save::register(&mut r)?;
+    crate::bindings_platform::register(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -1755,7 +1758,7 @@ fn register_misc(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     Ok(())
 }
 
-fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
+pub(crate) fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
     let v = args
         .get(i)
         .and_then(Value::as_vec2)

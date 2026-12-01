@@ -6,16 +6,24 @@
 //! executable and game [`export`].
 
 pub mod bindings;
+mod bindings_input;
+mod bindings_platform;
+mod bindings_save;
+pub mod crash;
 pub mod display;
 pub mod export;
+pub mod gamepad;
 pub mod hud;
 pub mod input_map;
 pub mod log;
+pub mod logfile;
 pub mod render;
 pub mod scripts;
 pub mod simulation;
 pub mod state;
+pub mod surface_recovery;
 pub mod window;
+pub mod window_settings;
 
 pub use log::{EngineLog, LogEntry, LogLevel};
 pub use scripts::{Hook, ScriptDiagnostic, ScriptRuntime, ScriptStats};

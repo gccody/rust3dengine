@@ -5,15 +5,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use ember_audio::{Audio, VoiceId};
+use ember_core::actions::ActionSet;
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Vec2, Vec3, Vec4};
 use ember_core::input::InputState;
+use ember_core::save::SaveSystem;
 use ember_core::scene::{Prefab, SceneSettings};
 use ember_core::time::Time;
 use ember_core::{EntityId, World};
 use ember_physics::{Physics, RayHit};
 
+use crate::gamepad::RumbleRequest;
 use crate::log::EngineLog;
+use crate::window_settings::WindowState;
 
 /// A world-space debug line requested by a script this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,8 +60,23 @@ pub struct GameState {
     pub debug_lines: Vec<DebugLine>,
     /// HUD commands recorded by scripts this frame.
     pub ui: Vec<crate::hud::UiCommand>,
-    /// Size of the game view in physical pixels (set by the host every frame).
+    /// Input actions (`input.ron`) with their per-frame and per-fixed-step
+    /// state.
+    pub actions: ActionSet,
+    /// Save games and preferences.
+    pub saves: SaveSystem,
+    /// Window settings requested by scripts (applied by the window host).
+    pub window: WindowState,
+    /// Gamepad rumble requested by scripts this frame (drained by the host).
+    pub rumble_requests: Vec<RumbleRequest>,
+    /// Size of the game view in *logical* pixels (physical pixels divided by
+    /// [`GameState::scale_factor`]), set by the host every frame. HUD
+    /// coordinates, `ui.screen_size()` and the cursor position use this
+    /// space, so a HUD keeps its physical size on HiDPI displays.
     pub screen_size: Vec2,
+    /// Physical pixels per logical pixel of the game view (1 on standard
+    /// displays, 2 on a typical HiDPI laptop), set by the host.
+    pub scale_factor: f32,
     /// Scripts want the cursor hidden and locked for mouse-look.
     pub cursor_locked: bool,
     /// Scene requested via `scene.load`, applied at the end of the frame.
@@ -103,7 +122,12 @@ impl GameState {
             assets,
             debug_lines: Vec::new(),
             ui: Vec::new(),
+            actions: ActionSet::default(),
+            saves: SaveSystem::default(),
+            window: WindowState::default(),
+            rumble_requests: Vec::new(),
             screen_size: Vec2::new(1280.0, 720.0),
+            scale_factor: 1.0,
             cursor_locked: false,
             requested_scene: None,
             quit_requested: false,

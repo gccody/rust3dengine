@@ -7,6 +7,7 @@ use hecs::Entity;
 use serde::{Deserialize, Serialize};
 
 use crate::EntityId;
+use crate::activation::Inactive;
 use crate::components::*;
 
 /// Errors produced by [`World`] operations.
@@ -245,6 +246,7 @@ define_components! {
     Script => script: Script,
     AudioSource => audio_source: AudioSource,
     AudioListener => audio_listener: AudioListener,
+    Inactive => inactive: Inactive,
 }
 
 /// Returns `false` if any number in `v` overflows an `f32`.

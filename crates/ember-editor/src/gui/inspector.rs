@@ -646,6 +646,7 @@ fn add_default(rec: &mut EntityRecord, kind: ComponentKind) {
         ComponentKind::Script => rec.script = Some(Script::default()),
         ComponentKind::AudioSource => rec.audio_source = Some(AudioSource::default()),
         ComponentKind::AudioListener => rec.audio_listener = Some(AudioListener::default()),
+        ComponentKind::Inactive => rec.inactive = Some(Default::default()),
         ComponentKind::Name | ComponentKind::Tags | ComponentKind::Parent => {}
     }
 }
@@ -662,6 +663,7 @@ fn clear_component(rec: &mut EntityRecord, kind: ComponentKind) {
         ComponentKind::Script => rec.script = None,
         ComponentKind::AudioSource => rec.audio_source = None,
         ComponentKind::AudioListener => rec.audio_listener = None,
+        ComponentKind::Inactive => rec.inactive = None,
         _ => {}
     }
 }

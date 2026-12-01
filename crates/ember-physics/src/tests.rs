@@ -798,3 +798,68 @@ fn friction_combine_min_lets_characters_slide_along_walls() {
         "average friction holds the character (fell {average} vs {min})"
     );
 }
+
+#[test]
+fn inactive_entities_have_no_physics_and_resume_cleanly() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    // A sensor-free ball resting on the floor plus a falling one that is
+    // switched off mid-air.
+    let resting = ball(&mut w, Vec3::new(3.0, 0.5, 0.0));
+    let b = ball(&mut w, Vec3::new(0.0, 5.0, 0.0));
+    step(&mut p, &mut w, 10);
+    let y_before = y(&w, b);
+    let v_before = w.get::<Velocity>(b).unwrap().linear;
+    assert!(v_before.y < 0.0);
+
+    w.set_active(b, false).unwrap();
+    step(&mut p, &mut w, 30);
+    assert_eq!(y(&w, b), y_before, "frozen while inactive");
+    assert_eq!(p.body_count(), 2, "body removed");
+    assert!(!p.has_body(b));
+    assert!(
+        p.raycast(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 20.0, None)
+            .is_none_or(|h| h.entity != b),
+        "no query hits"
+    );
+    assert!(
+        !p.overlap_sphere(Vec3::new(0.0, y_before, 0.0), 0.6)
+            .contains(&b)
+    );
+
+    // Reactivate: rebuilt at the same pose with the stored velocity.
+    w.set_active(b, true).unwrap();
+    step(&mut p, &mut w, 1);
+    assert!(p.has_body(b));
+    assert!(y(&w, b) < y_before, "falls again from where it stopped");
+    assert!(y(&w, b) > y_before - 0.5, "no teleport or velocity burst");
+    step(&mut p, &mut w, 240);
+    assert!((y(&w, b) - 0.5).abs() < 0.05);
+    assert!((y(&w, resting) - 0.5).abs() < 0.05);
+}
+
+#[test]
+fn deactivating_a_parent_removes_child_colliders_and_ends_contacts() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let f = floor(&mut w);
+    let holder = w.spawn_named("Holder");
+    let b = ball(&mut w, Vec3::new(0.0, 0.5, 0.0));
+    w.set_parent(b, Some(holder)).unwrap();
+    let events = step(&mut p, &mut w, 5);
+    assert!(events.iter().any(|e| e.started));
+    w.set_active(holder, false).unwrap();
+    let events = step(&mut p, &mut w, 2);
+    assert!(!p.has_body(b));
+    assert_eq!(p.collider_count(), 1, "only the floor remains");
+    // Contacts with the floor end (the floor's script would see it).
+    assert!(
+        events
+            .iter()
+            .any(|e| !e.started && (e.body_a == f || e.body_b == f)),
+        "{events:?}"
+    );
+    let events = step(&mut p, &mut w, 10);
+    assert!(events.is_empty(), "no contacts while inactive");
+}

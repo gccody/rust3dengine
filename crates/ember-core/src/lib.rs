@@ -17,17 +17,29 @@
 //! * [`project`] — the `ember.project.ron` project manifest.
 //! * [`assets`] and [`pak`] — virtual asset paths, filesystem and packed
 //!   bundle sources used by exported games.
+//! * [`actions`] — named, rebindable input actions (`input.ron`).
+//! * [`activation`] — the [`Inactive`] component that switches subtrees off.
+//! * [`save`] and [`userdata`] — save games and preferences in the
+//!   per-user data directory.
+//! * [`fsutil`] — crash-safe (atomic) file writes used for every file the
+//!   engine saves.
 
+pub mod actions;
+pub mod activation;
 pub mod assets;
 pub mod components;
+pub mod fsutil;
 pub mod id;
 pub mod input;
 pub mod pak;
 pub mod project;
+pub mod save;
 pub mod scene;
 pub mod time;
+pub mod userdata;
 pub mod world;
 
+pub use activation::Inactive;
 pub use components::*;
 pub use id::EntityId;
 pub use world::{ComponentKind, World, WorldError};
