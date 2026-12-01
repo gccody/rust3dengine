@@ -1062,6 +1062,14 @@ fn component_body(
                         c |= row_with_tip(u, "Max instances", Some("Most simultaneous copies of this clip (0 = unlimited); one more recycles the oldest."), |u| {
                             u.add(egui::DragValue::new(&mut a.max_instances).range(0..=256)).changed()
                         });
+                        if a.max_instances > 0 {
+                            c |= row_with_tip(u, "Over limit", Some("What happens when one more copy starts: recycle the oldest copy, or refuse the new one."), |u| {
+                                let mut i = usize::from(a.refuse_over_limit);
+                                let changed = widgets::combo(u, ("over_limit", id.0), &mut i, &["Recycle oldest", "Refuse new"]);
+                                a.refuse_over_limit = i == 1;
+                                changed
+                            });
+                        }
                         c |= row_with_tip(u, "Fade in", Some("Seconds to fade in when the sound starts."), |u| {
                             widgets::drag_f32(u, &mut a.fade_in, 0.01, 0.0..=60.0).changed()
                         });
@@ -1070,9 +1078,9 @@ fn component_body(
                     egui::CollapsingHeader::new(RichText::new(format!("{}  3D sound", icons::EAR)).color(PALETTE.text_dim))
                         .id_salt(("audio_3d", id.0))
                         .show(u, |u| {
-                            let models = [ember_runtime::core::AudioRolloff::Linear, ember_runtime::core::AudioRolloff::Inverse, ember_runtime::core::AudioRolloff::Exponential];
-                            let names = ["Linear", "Inverse (natural)", "Exponential"];
-                            let mut i = models.iter().position(|m| *m == a.rolloff).unwrap_or(1);
+                            let models = ember_runtime::core::AudioRolloff::ALL;
+                            let names = models.map(rolloff_label);
+                            let mut i = models.iter().position(|m| *m == a.rolloff).unwrap_or(0);
                             if widgets::combo_row(u, "Falloff", ("rolloff", id.0), &mut i, &names) {
                                 a.rolloff = models[i];
                                 c = true;
@@ -2000,9 +2008,36 @@ fn end_if_idle(u: &Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// Display name of a distance falloff model in the audio source inspector.
+fn rolloff_label(model: ember_runtime::core::AudioRolloff) -> &'static str {
+    use ember_runtime::core::AudioRolloff as R;
+    match model {
+        R::LinearDb => "Smooth (dB, default)",
+        R::Linear => "Linear",
+        R::Inverse => "Inverse (natural)",
+        R::Exponential => "Exponential",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_rolloff_model_has_a_distinct_label() {
+        let labels = ember_runtime::core::AudioRolloff::ALL.map(rolloff_label);
+        for (i, a) in labels.iter().enumerate() {
+            assert!(
+                labels[i + 1..].iter().all(|b| b != a),
+                "duplicate label {a}"
+            );
+        }
+        // The default model is listed first so a new source shows it selected.
+        assert_eq!(
+            ember_runtime::core::AudioRolloff::ALL[0],
+            ember_runtime::core::AudioRolloff::default()
+        );
+    }
 
     #[test]
     fn every_kind_has_a_title_and_category() {

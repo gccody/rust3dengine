@@ -22,30 +22,48 @@ pub(crate) trait Driver: Send {
     fn add_sub_track(&mut self, builder: TrackBuilder) -> Result<TrackHandle, String>;
     fn main_track(&mut self) -> &mut MainTrackHandle;
     fn is_device(&self) -> bool;
-    /// Lets the backend reclaim finished and dropped resources.
-    fn maintain(&mut self);
+    /// Called once per frame after `dt` seconds of real time: lets backends
+    /// without an audio thread render and reclaim finished resources.
+    fn maintain(&mut self, dt: f32);
+}
+
+/// How a backend without an audio thread is driven.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pump {
+    /// A real device renders on its own thread.
+    Off,
+    /// Silent mock: render one short block per frame (enough to apply
+    /// commands and free finished sounds; the logical model keeps time).
+    Minimal,
+    /// Device stand-in: render exactly the elapsed time.
+    Realtime { pending: f64 },
 }
 
 struct KiraDriver<B: Backend> {
     manager: AudioManager<B>,
     device: bool,
-    /// Drives the renderer of backends without an audio thread (the mock
-    /// backend): without it, finished sounds and dropped tracks are never
-    /// freed and the resource capacity eventually runs out.
-    pump: Option<fn(&mut AudioManager<B>)>,
+    pump: Pump,
+    render: Option<fn(&mut AudioManager<B>, usize)>,
 }
 
-fn pump_mock(manager: &mut AudioManager<MockBackend>) {
+/// Renders `blocks` blocks on the mock backend, then lets it remove
+/// finished sounds and, in further passes, their now empty spatial and bus
+/// tracks.
+fn render_mock(manager: &mut AudioManager<MockBackend>, blocks: usize) {
     let backend = manager.backend_mut();
-    // Apply queued commands (new sounds, stops), render one short block so
-    // stopped sounds reach their end, then remove the finished sounds and,
-    // in further passes, their now empty spatial and bus tracks.
-    backend.on_start_processing();
-    backend.process();
+    for _ in 0..blocks {
+        backend.on_start_processing();
+        backend.process();
+    }
     backend.on_start_processing();
     backend.on_start_processing();
     backend.on_start_processing();
 }
+
+/// Frames per mock block (kira's internal buffer size).
+const BLOCK_FRAMES: f64 = 128.0;
+/// Sample rate of the mock backends.
+const MOCK_RATE: u32 = 48_000;
 
 impl<B: Backend> Driver for KiraDriver<B>
 where
@@ -69,10 +87,22 @@ where
         self.device
     }
 
-    fn maintain(&mut self) {
-        if let Some(pump) = self.pump {
-            pump(&mut self.manager);
-        }
+    fn maintain(&mut self, dt: f32) {
+        let Some(render) = self.render else {
+            return;
+        };
+        let blocks = match &mut self.pump {
+            Pump::Off => return,
+            Pump::Minimal => 1,
+            Pump::Realtime { pending } => {
+                *pending += f64::from(dt.max(0.0)) * f64::from(MOCK_RATE) / BLOCK_FRAMES;
+                // At most ten seconds per frame: a stand-in, not a stress test.
+                let n = pending.floor().min(3750.0);
+                *pending -= n;
+                n as usize
+            }
+        };
+        render(&mut self.manager, blocks);
     }
 }
 
@@ -97,36 +127,48 @@ where
 
 /// Opens the default output device.
 pub(crate) fn device() -> Result<Box<dyn Driver>, String> {
-    AudioManager::<DefaultBackend>::new(manager_settings())
-        .map(|manager| {
-            Box::new(KiraDriver {
-                manager,
-                device: true,
-                pump: None,
-            }) as Box<dyn Driver>
-        })
-        .map_err(|e| e.to_string())
+    let manager =
+        AudioManager::<DefaultBackend>::new(manager_settings()).map_err(|e| e.to_string())?;
+    Ok(Box::new(KiraDriver {
+        manager,
+        device: true,
+        pump: Pump::Off,
+        render: None,
+    }))
 }
 
-/// kira's mock backend: renders nothing, but runs the full mixer graph.
-pub(crate) fn mock() -> Result<Box<dyn Driver>, String> {
+fn mock_manager() -> Result<AudioManager<MockBackend>, String> {
     // A realistic sample rate keeps rendering cheap: the mock's default of
     // 1 Hz makes kira resample every clip thousands of times over.
     let settings = AudioManagerSettings {
         backend_settings: MockBackendSettings {
-            sample_rate: 48_000,
+            sample_rate: MOCK_RATE,
         },
         ..manager_settings()
     };
-    AudioManager::<MockBackend>::new(settings)
-        .map(|manager| {
-            Box::new(KiraDriver {
-                manager,
-                device: false,
-                pump: Some(pump_mock),
-            }) as Box<dyn Driver>
-        })
-        .map_err(|e| format!("{e:?}"))
+    AudioManager::<MockBackend>::new(settings).map_err(|e| format!("{e:?}"))
+}
+
+/// kira's mock backend: renders nothing audible, but runs the full mixer
+/// graph.
+pub(crate) fn mock() -> Result<Box<dyn Driver>, String> {
+    Ok(Box::new(KiraDriver {
+        manager: mock_manager()?,
+        device: false,
+        pump: Pump::Minimal,
+        render: Some(render_mock),
+    }))
+}
+
+/// The mock backend rendering in real time and reporting itself as a device
+/// (see `Audio::simulated_device`).
+pub(crate) fn simulated() -> Result<Box<dyn Driver>, String> {
+    Ok(Box::new(KiraDriver {
+        manager: mock_manager()?,
+        device: true,
+        pump: Pump::Realtime { pending: 0.0 },
+        render: Some(render_mock),
+    }))
 }
 
 /// Track builder for a bus: room for every voice (sounds and spatial

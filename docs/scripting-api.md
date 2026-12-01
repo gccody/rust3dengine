@@ -178,8 +178,10 @@ nothing matches; check with `e.valid()`.
 | `has_component(name: str)` | `bool` | Component names as in scene files (`rigid_body`, `mesh_renderer`, ...). |
 | `remove_component(name: str)` | | |
 | `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field. Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. |
-| `play_sound()` / `stop_sound()` / `is_playing_sound()` | | Play the entity's `audio_source` (one-shots overlap; a looping source restarts), stop every sound the entity started, or check whether any still plays. |
-| `play_clip(path: str)` | `int` | Play another clip from the entity with its `audio_source` settings (bus, attenuation, priority; defaults without one); the voice follows the entity. |
+| `play_sound()` | `int` | Play the entity's `audio_source` and return its voice. Restarts the source's clip if the entity is already playing it (calling it every frame never stacks voices). |
+| `stop_sound()` / `is_playing_sound()` | / `bool` | Stop every sound the entity started, or check whether any still plays. |
+| `play_clip(path: str)` | `int` | Play another clip from the entity as a one-shot with its `audio_source` settings (bus, attenuation, priority; defaults without one); overlaps freely, follows the entity. |
+| `play_clip_looped(path: str, volume: float)` | `int` | Same, looping (an entity's own engine or hum, controllable through the returned voice). |
 | `stop_sound_fade(seconds: float)` | | Fade out every sound the entity started. |
 | `sound_count()` | `int` | Sounds the entity started that are still playing. When an entity is destroyed its loops fade out and its one-shots finish where they are. |
 | `apply_force_at_point(force: vec3, point: vec3)` | | Force at a world point (adds torque), e.g. wheel suspension. |
@@ -416,14 +418,15 @@ described in [audio.md](audio.md).
 | `audio.position(voice)` | `float` | Playback position in seconds. |
 | `audio.set_priority(voice, priority: int)` / `audio.priority(voice)` | / `int` | -1000..1000 (default 0, music 900). Past the voice limit the lowest-priority, oldest voice is stolen. |
 | `audio.set_persistent(voice, on: bool)` / `audio.is_persistent(voice)` | / `bool` | Persistent voices keep playing across `scene.load`. |
-| `audio.voice_count()` | `int` | Live voices (including silent virtual ones and voices fading out). |
+| `audio.voice_count()` | `int` | Live voices (including silent virtual ones and voices fading out). At most 4 × `max_voices` exist; starting more raises an error (a script starting sounds every frame). |
 | `audio.set_max_instances(path, n: int)` | | At most `n` voices of a clip (0 = unlimited); one more recycles the oldest (one-shot pooling for rapid fire). |
+| `audio.limit_instances(path, n: int, refuse: bool)` | | Same with a choice: `refuse = true` skips the new sound instead (it returns voice 0, which never plays) — footsteps that should not pile up. |
 
 ### Music
 
 | Function | Returns | Description |
 |----------|---------|-------------|
-| `audio.play_music(path)` | `int` | Streams the clip from disk, looping, on the `music` bus, persistent across scene loads. Replaces the current music. |
+| `audio.play_music(path)` | `int` | Streams the clip from disk (unless it is already decoded and playing elsewhere), looping, on the `music` bus, persistent across scene loads. Replaces the current music; requesting the track that is already playing keeps it going. |
 | `audio.crossfade_music(path, seconds: float)` | `int` | Same, fading the old music out while the new one fades in. |
 | `audio.stop_music(seconds: float)` | | Fade the music out. |
 | `audio.music()` | `int` | Current music voice, -1 if none. |
@@ -486,14 +489,19 @@ Loading a scene unloads every clip that is not playing or pinned.
 ### 3D
 
 Spatial voices are attenuated by distance, panned by direction and,
-optionally, pitch-shifted by doppler (from the motion of the voice and of
-the listener entity, i.e. the first `audio_listener` or the active camera).
+optionally, pitch-shifted by doppler. Doppler uses the physics velocity of
+emitters and of the listener entity (the first `audio_listener` or the
+active camera) when they ride a dynamic or velocity-driven body, and
+otherwise their measured motion. The default attenuation (`audio.play_at`,
+`audio_source` without a `rolloff`) is `linear_db` from 1 m to 50 m (or the
+source's `max_distance`): about -11 dB at 10 m, silent at the maximum.
 
 | Function | Description |
 |----------|-------------|
 | `audio.set_position(voice, position: vec3)` | Move a spatial voice (voices started by an entity follow it automatically). |
 | `audio.set_direction(voice, dir: vec3)` | Facing of a directional voice. |
-| `audio.set_attenuation(voice, model: str, min: float, max: float)` | `linear`, `inverse` (default) or `exponential`; full volume within `min`, silent beyond `max`. |
+| `audio.set_attenuation(voice, model: str, min: float, max: float)` | `linear_db` (default), `linear`, `inverse` or `exponential`; full volume within `min`, silent beyond `max`. |
+| `audio.set_rolloff_factor(voice, factor: float)` | Steepness of the curve (0–10, 1 = nominal; `exponential` with 2 is inverse-square). |
 | `audio.set_cone(voice, inner_deg: float, outer_deg: float, outer_volume: float)` | Directional emitter: full volume inside the inner cone, `outer_volume` outside the outer one. |
 | `audio.set_doppler(voice, factor: float)` | 0 = off (default), 1 = physical. |
 | `audio.spatial_gain(voice) -> float` | Distance × cone gain applied last frame. |
@@ -523,11 +531,12 @@ fn on_update(dt: float) {
 }
 ```
 
-At most `audio.max_voices` (manifest, default 256) voices are audible. A new
-sound steals the lowest-priority, oldest voice if that voice does not
-outrank it; otherwise it plays silently (it still gets a voice id and
-reports `is_playing` for its duration), so a busy scene never turns a sound
-into a script error.
+At most `audio.max_voices` (manifest, default 256) voices are audible and
+`audio.max_streams` (default 16) of them stream. Past the limit the least
+important voice — lowest priority, then quietest, then oldest — becomes
+*virtual*: it keeps its id, position and timing and reports `is_playing`,
+but is silent until a slot frees up, when it resumes where it is. Sounds
+beyond their maximum distance or on a muted bus are virtual too.
 
 ## `ui` (HUD)
 

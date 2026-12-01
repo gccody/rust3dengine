@@ -398,9 +398,10 @@ fn voice_stealing_respects_priority_then_age_from_scripts() {
     sim.step_frames(1, DT);
     assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
     let a = &sim.state.audio;
+    let low_old = voice(&sim, id, "low_old");
     assert!(
-        !a.is_playing(voice(&sim, id, "low_old")),
-        "lowest priority, oldest stolen first"
+        a.is_virtual(low_old) && a.is_playing(low_old),
+        "lowest priority, oldest loses its slot first (and waits virtual)"
     );
     assert!(a.is_playing(voice(&sim, id, "low_new")));
     assert!(a.is_playing(voice(&sim, id, "high")));
@@ -438,11 +439,12 @@ fn music_streams_from_the_file_with_bounded_memory() {
     assert!(clip.streamed);
     assert_eq!(clip.resident_bytes, 0, "streamed straight from disk");
     // 30 s at 8 kHz would be 1.9 MB of decoded frames.
-    assert!(
-        state.stats.resident_bytes < 400_000,
-        "{}",
-        state.stats.resident_bytes
+    assert_eq!(
+        state.stats.resident_bytes,
+        ember_runtime::audio::AudioFormat::Wav.stream_bytes(),
+        "one stream's buffers, no decoded data"
     );
+    assert!(state.stats.resident_bytes < 1_000_000);
     assert!((sim.state.audio.voice_playback_position(m).unwrap() - 2.0).abs() < 0.02);
     assert_eq!(state.music, Some(m.0));
 }
@@ -485,10 +487,11 @@ fn scene_change_unloads_clips_except_those_still_playing() {
         "only the clip still playing stays cached"
     );
     assert!(
-        sim.state
+        !sim.state
             .log
             .entries()
-            .any(|e| e.message.contains("unloaded 2 audio clip"))
+            .any(|e| e.message.contains("unloaded")),
+        "routine unloads are not logged to the game console"
     );
 }
 
@@ -589,6 +592,7 @@ fn invalid_manifest_audio_is_reported_not_fatal() {
     let settings = AudioProjectSettings {
         max_voices: 2,
         stream_min_seconds: -1.0,
+        max_streams: 0,
         buses: vec![
             AudioBusSettings {
                 name: "amb".into(),
@@ -621,6 +625,7 @@ fn invalid_manifest_audio_is_reported_not_fatal() {
         .collect();
     for needle in [
         "max_voices",
+        "max_streams",
         "stream_min_seconds",
         "nowhere",
         "phaser",
@@ -734,4 +739,211 @@ fn project_file_written_by_hand_round_trips() {
     assert_eq!(manifest.audio.max_voices, 256);
     let text = manifest.to_ron().unwrap();
     assert!(text.contains("audio"), "{text}");
+}
+
+#[test]
+fn play_sound_restarts_its_clip_and_returns_the_voice() {
+    // Calling play_sound every frame (common in older scripts) must not
+    // stack voices: it restarts the source's clip, as it always did.
+    let project = Project::new(
+        r#"
+        export var last: int = -1
+        export var engine: int = -1
+        fn on_update(dt: float) {
+            last = self.play_sound()
+            if engine < 0 { engine = self.play_clip_looped("sfx/loop.wav", 0.5) }
+        }
+        "#,
+    );
+    let mut w = World::new();
+    listener(&mut w);
+    let id = scripted(&mut w);
+    w.insert(
+        id,
+        AudioSource {
+            path: "sfx/shot.wav".into(),
+            spatial: false,
+            ..AudioSource::default()
+        },
+    )
+    .unwrap();
+    let mut sim = sim_for(&project, &w, &AudioProjectSettings::default());
+    sim.step_frames(120, DT);
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    let a = &sim.state.audio;
+    assert_eq!(
+        a.clip_voice_count("sfx/shot.wav"),
+        1,
+        "restarted, not stacked"
+    );
+    let last = voice(&sim, id, "last");
+    assert!(a.is_playing(last), "play_sound returns its voice");
+    // The entity's own loop is controllable by id and follows the entity.
+    let engine = voice(&sim, id, "engine");
+    assert_eq!(a.voice_looping(engine), Some(true));
+    assert_eq!(a.voice_volume(engine), Some(0.5));
+    assert_eq!(a.voice_count(), 2);
+}
+
+#[test]
+fn doppler_uses_physics_velocity_at_high_frame_rates() {
+    // A velocity-driven body moved by 60 Hz physics, rendered at 144 Hz:
+    // the doppler ratio must be steady, not saw-toothing between frames
+    // that did and did not run a physics step.
+    let project = Project::new(
+        r#"
+        fn on_start() { self.add_rigid_body("kinematic_velocity") }
+        fn on_update(dt: float) { self.velocity = vec3(40, 0, 0) }
+        "#,
+    );
+    let mut w = World::new();
+    listener(&mut w);
+    let car = scripted(&mut w);
+    w.insert(
+        car,
+        Transform::from_translation(Vec3::new(-150.0, 0.0, -5.0)),
+    )
+    .unwrap();
+    w.insert(
+        car,
+        AudioSource {
+            path: "sfx/loop.wav".into(),
+            looping: true,
+            play_on_start: true,
+            doppler: 1.0,
+            max_distance: 300.0,
+            ..AudioSource::default()
+        },
+    )
+    .unwrap();
+    let mut sim = sim_for(&project, &w, &AudioProjectSettings::default());
+    let mut ratios = Vec::new();
+    for _ in 0..288 {
+        sim.step_frames(1, 1.0 / 144.0);
+        let st = sim.audio_state();
+        ratios.push(st.voices[0].doppler_ratio.unwrap());
+    }
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    // Approaching along x, 5 m off-axis: the line-of-sight speed changes
+    // slowly; frame-to-frame jumps must be tiny.
+    let worst = ratios
+        .windows(2)
+        .skip(20)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 0.002, "doppler jitter {worst}");
+    let last = *ratios.last().unwrap();
+    assert!(last > 1.08 && last < 1.14, "approaching: {last}");
+}
+
+#[test]
+fn host_pause_keeps_ui_audio_running() {
+    let project = Project::new(
+        r#"
+        export var click: int = -1
+        export var gameplay: int = -1
+        fn on_start() {
+            gameplay = audio.play_looped_on("sfx/loop.wav", "sfx", 1.0)
+            click = audio.play_on("sfx/shot.wav", "ui")
+        }
+        "#,
+    );
+    let mut w = World::new();
+    listener(&mut w);
+    let id = scripted(&mut w);
+    let mut sim = sim_for(&project, &w, &AudioProjectSettings::default());
+    sim.step_frames(1, DT);
+    let (click, gameplay) = (voice(&sim, id, "click"), voice(&sim, id, "gameplay"));
+    sim.set_paused(true);
+    let frozen = sim.state.audio.voice_playback_position(gameplay).unwrap();
+    // The editor does not run frames while paused, only idle audio.
+    for _ in 0..30 {
+        sim.idle_audio(DT);
+    }
+    assert!(
+        !sim.state.audio.is_playing(click),
+        "the 0.3 s ui click finished"
+    );
+    assert_eq!(
+        sim.state.audio.voice_playback_position(gameplay),
+        Some(frozen)
+    );
+    assert_eq!(sim.state.time.frame, 1, "no gameplay frames ran");
+}
+
+#[test]
+fn stream_failures_reach_the_engine_log() {
+    let project = Project::new(
+        r#"
+        export var m: int = -1
+        fn on_start() { m = audio.play_music("sfx/music.wav") }
+        "#,
+    );
+    let mut w = World::new();
+    listener(&mut w);
+    let id = scripted(&mut w);
+    let mut sim = sim_for(&project, &w, &AudioProjectSettings::default());
+    // Load (and validate) the clip, then damage the file on disk.
+    ember_runtime::bindings_audio::ensure_clip_mode(
+        &mut sim.state,
+        "sfx/music.wav",
+        ember_runtime::audio::LoadMode::Stream,
+    )
+    .unwrap();
+    let mut short = wav(30.0, 8000);
+    short.truncate(44 + 3000);
+    std::fs::write(project.root().join("sfx/music.wav"), short).unwrap();
+    sim.step_frames(1, DT);
+    let m = voice(&sim, id, "m");
+    let start = std::time::Instant::now();
+    while sim.state.audio.is_playing(m) && start.elapsed().as_secs() < 5 {
+        sim.step_frames(1, DT);
+        std::thread::yield_now();
+    }
+    assert!(!sim.state.audio.is_playing(m), "the failed music stopped");
+    let logged: Vec<String> = sim
+        .state
+        .log
+        .entries()
+        .filter(|e| e.level == LogLevel::Error && e.source == "audio")
+        .map(|e| e.message.clone())
+        .collect();
+    assert!(
+        logged.iter().any(|e| e.contains("sfx/music.wav")),
+        "{logged:?}"
+    );
+    // Deleting it: playing again is a script error, not a silent voice.
+    std::fs::remove_file(project.root().join("sfx/music.wav")).unwrap();
+    let r = sim.state.audio.play("sfx/music.wav", Default::default());
+    assert!(r.is_err());
+}
+
+#[test]
+fn instance_refusal_and_rolloff_factor_from_scripts() {
+    let project = Project::new(
+        r#"
+        export var refused: int = -1
+        export var factor_ok: bool = false
+        fn on_start() {
+            audio.limit_instances("sfx/shot.wav", 1, true)
+            audio.play("sfx/shot.wav")
+            refused = audio.play("sfx/shot.wav")
+            let v = audio.play_at("sfx/loop.wav", vec3(0, 0, -5))
+            audio.set_rolloff_factor(v, 2.0)
+            factor_ok = true
+        }
+        "#,
+    );
+    let mut w = World::new();
+    listener(&mut w);
+    let id = scripted(&mut w);
+    let mut sim = sim_for(&project, &w, &AudioProjectSettings::default());
+    sim.step_frames(1, DT);
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    assert_eq!(export(&sim, id, "refused"), Value::Int(0), "VoiceId::NONE");
+    assert_eq!(export(&sim, id, "factor_ok"), Value::Bool(true));
+    let st = sim.audio_state();
+    let at = st.voices.iter().find(|v| v.clip == "sfx/loop.wav").unwrap();
+    assert_eq!(at.attenuation.unwrap().factor, 2.0);
+    assert_eq!(st.stats.refused, 1);
 }

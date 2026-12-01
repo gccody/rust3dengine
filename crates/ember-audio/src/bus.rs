@@ -323,6 +323,9 @@ impl Audio {
         for i in 0..self.buses.len() {
             self.apply_pause_to(i);
         }
+        if paused {
+            self.stop_fading_on_paused_buses();
+        }
     }
 
     /// Is game audio paused?
@@ -497,7 +500,13 @@ impl Audio {
     pub(crate) fn update_buses(&mut self, dt: f32) {
         for bus in &mut self.buses {
             bus.volume.advance(dt);
+            bus.effects.update(dt);
         }
+    }
+
+    /// Effects currently running on a bus (enabled or fading out).
+    pub fn bus_running_effects(&self, bus: &str) -> Result<usize, AudioError> {
+        Ok(self.buses[self.bus_index(bus)?].effects.running())
     }
 }
 

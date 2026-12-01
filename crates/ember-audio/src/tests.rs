@@ -283,50 +283,510 @@ fn stealing_picks_lowest_priority_then_oldest() {
         )
         .unwrap()
     };
-    // The three priority-1 voices go first, oldest first.
+    // The three priority-1 voices lose their slots first, oldest first; they
+    // become virtual (still tracked), not stopped.
     play(&mut a, 2);
-    assert!(!a.is_playing(ids[1]));
-    assert!(a.is_playing(ids[3]) && a.is_playing(ids[6]));
+    assert!(a.is_virtual(ids[1]) && a.is_playing(ids[1]));
+    assert!(!a.is_virtual(ids[3]) && !a.is_virtual(ids[6]));
     play(&mut a, 2);
-    assert!(!a.is_playing(ids[3]));
+    assert!(a.is_virtual(ids[3]));
     play(&mut a, 2);
-    assert!(!a.is_playing(ids[6]));
+    assert!(a.is_virtual(ids[6]));
     // Next the oldest priority-2 voice (the pre-existing one).
     play(&mut a, 2);
-    assert!(!a.is_playing(ids[5]));
+    assert!(a.is_virtual(ids[5]));
     assert_eq!(a.stolen_voice_count(), 4);
     assert_eq!(a.audible_voice_count(), 8);
-    // A sound weaker than everything audible plays virtually.
+    // A sound weaker than everything audible starts virtual.
     let weak = play(&mut a, 0);
     assert!(a.is_playing(weak) && a.is_virtual(weak));
     assert_eq!(a.dropped_voice_count(), 1);
     assert_eq!(a.audible_voice_count(), 8);
-    // A fading-out voice is stolen before anything else.
-    a.stop_with_fade(ids[0], 2.0).unwrap();
-    let strong = play(&mut a, -5);
-    assert!(!a.is_virtual(strong), "took the stopping voice's slot");
-    assert_eq!(a.voice_count(), 9, "8 audible + the virtual one");
-    assert!(a.voices().contains(&ids[4]), "priority 5 survives");
+}
+
+#[test]
+fn quieter_voices_lose_at_equal_priority() {
+    let mut a = audio_with(&[("beep", 5.0)]);
+    a.configure(&AudioConfig {
+        max_voices: 8,
+        ..AudioConfig::default()
+    });
+    let loud: Vec<VoiceId> = (0..7)
+        .map(|_| a.play("beep", PlayParams::default()).unwrap())
+        .collect();
+    let quiet = a
+        .play(
+            "beep",
+            PlayParams {
+                volume: 0.1,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    let newcomer = a.play("beep", PlayParams::default()).unwrap();
+    assert!(
+        a.is_virtual(quiet),
+        "the quietest equal-priority voice goes"
+    );
+    assert!(!a.is_virtual(newcomer));
+    assert!(loud.iter().all(|v| !a.is_virtual(*v)));
+    // A newcomer quieter than everything audible does not steal.
+    let whisper = a
+        .play(
+            "beep",
+            PlayParams {
+                volume: 0.05,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    assert!(a.is_virtual(whisper));
+}
+
+#[test]
+fn fading_out_voices_keep_their_priority() {
+    let mut a = audio_with(&[("beep", 5.0), ("music", 30.0)]);
+    a.configure(&AudioConfig {
+        max_voices: 8,
+        ..AudioConfig::default()
+    });
+    let music = a.play_music("music", 0.0).unwrap();
+    for _ in 0..7 {
+        a.play(
+            "beep",
+            PlayParams {
+                looping: true,
+                priority: 950,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    }
+    a.stop_music(5.0).unwrap();
+    // A trivial sound must not cut a priority-900 crossfade.
+    let junk = a
+        .play(
+            "beep",
+            PlayParams {
+                priority: -1000,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    assert!(a.is_virtual(junk));
+    assert!(a.voices().contains(&music), "the fade continues");
+    a.update(1.0);
+    assert!(a.voices().contains(&music));
+    // An equally important sound takes the fading voice's slot.
+    let next = a.play_music("beep", 0.0).unwrap();
+    assert!(!a.is_virtual(next));
+    assert!(!a.voices().contains(&music), "stopped, not virtualized");
+}
+
+#[test]
+fn stolen_loops_come_back_when_slots_free() {
+    let mut a = audio_with(&[("amb", 4.0), ("shot", 0.3)]);
+    a.configure(&AudioConfig {
+        max_voices: 8,
+        ..AudioConfig::default()
+    });
+    let amb = a
+        .play(
+            "amb",
+            PlayParams {
+                looping: true,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    a.update(0.5);
+    // A burst of more important gunshots takes every slot.
+    for _ in 0..20 {
+        a.play(
+            "shot",
+            PlayParams {
+                priority: 10,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    }
+    assert!(a.is_virtual(amb) && a.is_playing(amb), "silent but alive");
+    a.update(0.1);
+    let pos = a.voice_playback_position(amb).unwrap();
+    assert!((pos - 0.6).abs() < 1e-6, "virtual voices keep time: {pos}");
+    // The shots end; the ambience is promoted and resumes where it is.
+    a.update(0.3);
+    assert!(!a.is_virtual(amb), "promoted");
+    assert!(a.promoted_voice_count() >= 1);
+    assert!((a.voice_playback_position(amb).unwrap() - 0.9).abs() < 1e-6);
+}
+
+#[test]
+fn inaudible_voices_give_up_their_slots() {
+    let mut a = audio_with(&[("hum", 4.0)]);
+    a.configure(&AudioConfig {
+        max_voices: 8,
+        ..AudioConfig::default()
+    });
+    let far = |x: f32| PlayParams {
+        looping: true,
+        position: Some(Vec3::new(x, 0.0, 0.0)),
+        attenuation: Attenuation {
+            max_distance: 20.0,
+            ..Attenuation::default()
+        },
+        ..PlayParams::default()
+    };
+    let distant: Vec<VoiceId> = (0..20)
+        .map(|i| a.play("hum", far(30.0 + i as f32)).unwrap())
+        .collect();
+    assert!(
+        distant.iter().all(|v| a.is_virtual(*v)),
+        "beyond max distance"
+    );
+    assert_eq!(a.audible_voice_count(), 0);
+    assert_eq!(a.dropped_voice_count(), 0, "not a shortage");
+    // Walking up to one makes it audible again.
+    a.set_voice_position(distant[0], Vec3::new(5.0, 0.0, 0.0));
+    a.update(0.1);
+    assert!(!a.is_virtual(distant[0]));
+    // ...and walking away culls it.
+    a.set_voice_position(distant[0], Vec3::new(50.0, 0.0, 0.0));
+    a.update(0.1);
+    assert!(a.is_virtual(distant[0]));
+    // Muting a bus culls its voices; unmuting brings them back.
+    let near = a.play("hum", far(2.0)).unwrap();
+    assert!(!a.is_virtual(near));
+    a.set_bus_muted("sfx", true).unwrap();
+    a.update(0.1);
+    assert!(a.is_virtual(near));
+    a.set_bus_muted("sfx", false).unwrap();
+    a.update(0.1);
+    assert!(!a.is_virtual(near));
+}
+
+#[test]
+fn virtual_voices_are_capped() {
+    let mut a = audio_with(&[("hum", 4.0)]);
+    a.configure(&AudioConfig {
+        max_voices: 8,
+        ..AudioConfig::default()
+    });
+    let looped = |priority| PlayParams {
+        looping: true,
+        priority,
+        ..PlayParams::default()
+    };
+    for _ in 0..8 {
+        a.play("hum", looped(100)).unwrap();
+    }
+    for _ in 0..24 {
+        a.play("hum", looped(10)).unwrap();
+    }
+    assert_eq!(a.voice_count(), a.voice_cap());
+    let start = std::time::Instant::now();
+    // A runaway script: less important than everything alive is refused.
+    for _ in 0..1000 {
+        assert_eq!(
+            a.play("hum", looped(0)),
+            Err(AudioError::VoiceLimit { limit: 32 })
+        );
+    }
+    assert_eq!(a.voice_count(), a.voice_cap());
+    assert_eq!(a.refused_voice_count(), 1000);
+    // Equal or higher priority replaces the weakest silent voice instead (a
+    // burst of shots replaces the shots it already silenced).
+    let same = a.play("hum", looped(10)).unwrap();
+    let vip = a.play("hum", looped(50)).unwrap();
+    assert!(a.is_playing(same) && a.is_playing(vip));
+    assert_eq!(a.voice_count(), a.voice_cap());
+    for _ in 0..60 {
+        a.update(1.0 / 60.0);
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "bounded cost: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn a_damaged_tail_still_loads() {
+    // The header promises 0.2 s more than the data holds: the full decode
+    // may reject it, the validated stream plays what is there.
+    let mut a = Audio::silent();
+    let mut bytes = wav(2.0, 8000);
+    bytes.truncate(bytes.len() - 3200);
+    a.load_clip("tail", bytes).unwrap();
+    let v = a.play("tail", PlayParams::default()).unwrap();
+    assert!(a.is_playing(v));
+}
+
+#[test]
+fn stopping_a_paused_voice_never_leaks() {
+    let mut a = audio_with(&[("loop", 1.0), ("beep", 1.0)]);
+    let v = a
+        .play(
+            "loop",
+            PlayParams {
+                looping: true,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    a.pause(v);
+    a.stop_with_fade(v, 0.5).unwrap();
+    assert_eq!(a.voice_count(), 0, "a paused voice cannot fade audibly");
+    // A fade in progress when the game pauses.
+    let w = a.play("beep", PlayParams::default()).unwrap();
+    a.stop_with_fade(w, 0.2).unwrap();
+    a.set_game_paused(true);
+    assert_eq!(a.voice_count(), 0);
+    // Stopping with a fade on a paused bus.
+    let x = a
+        .play(
+            "loop",
+            PlayParams {
+                looping: true,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    a.stop_with_fade(x, 1.0).unwrap();
+    for _ in 0..600 {
+        a.update(1.0 / 60.0);
+    }
+    assert_eq!(a.voice_count(), 0);
+}
+
+#[test]
+fn play_music_with_the_same_track_continues() {
+    let mut a = audio_with(&[("m", 20.0), ("n", 20.0)]);
+    let m = a.play_music("m", 1.0).unwrap();
+    a.update(2.0);
+    assert_eq!(a.play_music("m", 1.0).unwrap(), m);
+    assert_eq!(a.voice_count(), 1);
+    assert!((a.voice_playback_position(m).unwrap() - 2.0).abs() < 1e-6);
+    let n = a.play_music("n", 1.0).unwrap();
+    assert_ne!(n, m);
+}
+
+#[test]
+fn instance_limit_can_refuse_new_sounds() {
+    let mut a = audio_with(&[("step", 1.0)]);
+    a.set_clip_instance_limit("step", 2, InstancePolicy::RefuseNew)
+        .unwrap();
+    let first = a.play("step", PlayParams::default()).unwrap();
+    a.play("step", PlayParams::default()).unwrap();
+    let third = a.play("step", PlayParams::default()).unwrap();
+    assert_eq!(third, VoiceId::NONE);
+    assert!(!a.is_playing(third));
+    assert!(a.is_playing(first), "the old ones keep playing");
+    assert_eq!(a.refused_voice_count(), 1);
+    a.stop(VoiceId::NONE); // a no-op
+}
+
+#[test]
+fn reloading_a_playing_clip_is_refused() {
+    let mut a = audio_with(&[("c", 2.0)]);
+    let _v = a.play("c", PlayParams::default()).unwrap();
+    assert!(matches!(
+        a.load_clip_from("c", ClipSource::Bytes(wav(2.0, 8000)), LoadMode::Stream),
+        Err(AudioError::ClipInUse { .. })
+    ));
+    assert_eq!(a.is_clip_streamed("c"), Some(false));
+}
+
+#[test]
+fn explicit_velocities_drive_doppler() {
+    let mut a = audio_with(&[("engine", 5.0)]);
+    let v = a
+        .play(
+            "engine",
+            PlayParams {
+                looping: true,
+                doppler: 1.0,
+                position: Some(Vec3::new(0.0, 0.0, -20.0)),
+                attenuation: Attenuation {
+                    max_distance: 200.0,
+                    ..Attenuation::default()
+                },
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    a.set_voice_velocity(v, Some(Vec3::new(0.0, 0.0, 40.0)))
+        .unwrap();
+    a.update(1.0 / 144.0);
+    let expect = spatial::SPEED_OF_SOUND / (spatial::SPEED_OF_SOUND - 40.0);
+    assert!((a.voice_rate(v).unwrap() - expect).abs() < 1e-4);
+    assert!(a.set_voice_velocity(v, Some(Vec3::NAN)).is_err());
+    // The listener running at the same speed cancels it.
+    a.set_listener_velocity(Some(Vec3::new(0.0, 0.0, 40.0)));
+    a.update(1.0 / 144.0);
+    assert!((a.voice_rate(v).unwrap() - 1.0).abs() < 1e-3);
+    a.set_listener_velocity(None);
+    a.set_voice_velocity(v, None).unwrap();
+    a.update(1.0 / 144.0);
+    assert!(
+        (a.voice_rate(v).unwrap() - 1.0).abs() < 1e-3,
+        "estimated: at rest"
+    );
+}
+
+#[test]
+fn simulated_device_trusts_kira() {
+    let mut a = Audio::simulated_device();
+    assert!(a.has_device());
+    a.load_clip("beep", wav(0.25, 8000)).unwrap();
+    a.load_clip("loop", wav(0.5, 8000)).unwrap();
+    let v = a.play("beep", PlayParams::default()).unwrap();
+    // Real playback, not the logical clock, ends the one-shot.
+    a.update(0.1);
+    let p = a.voice_playback_position(v).unwrap();
+    assert!(p > 0.05 && p < 0.15, "real position {p}");
+    a.update(0.3);
+    assert!(!a.is_playing(v), "kira finished it");
+    // A real stop fade: the voice keeps its slot until kira says it stopped.
+    let l = a
+        .play(
+            "loop",
+            PlayParams {
+                looping: true,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    a.update(0.05);
+    a.stop_with_fade(l, 0.2).unwrap();
+    a.update(0.1);
+    assert_eq!(a.voice_count(), 1, "still fading");
+    a.update(0.2);
+    assert_eq!(a.voice_count(), 0, "faded out and stopped");
+    // Pausing the game freezes the real position.
+    let g = a
+        .play(
+            "loop",
+            PlayParams {
+                looping: true,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    a.update(0.1);
+    a.set_game_paused(true);
+    a.update(0.05); // the 10 ms pause fade
+    let frozen = a.voice_playback_position(g).unwrap();
+    for _ in 0..20 {
+        a.update(0.1);
+    }
+    assert!((a.voice_playback_position(g).unwrap() - frozen).abs() < 1e-9);
+    assert!(a.is_playing(g), "paused voices do not stall out");
+    a.set_game_paused(false);
+    a.update(0.1);
+    assert!(a.voice_playback_position(g).unwrap() > frozen);
+}
+
+#[test]
+fn failing_streams_stop_and_report() {
+    // Valid when loaded, truncated on disk afterwards (as if edited while
+    // the game runs): the decode thread errors and the voice stops, loops
+    // included, with the error forwarded.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("m.wav");
+    std::fs::write(&file, wav(30.0, 8000)).unwrap();
+    for device in [false, true] {
+        let mut a = if device {
+            Audio::simulated_device()
+        } else {
+            Audio::silent()
+        };
+        std::fs::write(&file, wav(30.0, 8000)).unwrap();
+        a.load_clip_from("m", ClipSource::File(file.clone()), LoadMode::Stream)
+            .unwrap();
+        let mut short = wav(30.0, 8000);
+        short.truncate(44 + 4000);
+        std::fs::write(&file, short).unwrap();
+        let v = a
+            .play(
+                "m",
+                PlayParams {
+                    looping: true,
+                    ..PlayParams::default()
+                },
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        while a.is_playing(v) && start.elapsed() < Duration::from_secs(5) {
+            a.update(0.02);
+            std::thread::yield_now();
+        }
+        assert!(!a.is_playing(v), "device={device}: the failed loop stopped");
+        let errors = a.take_errors();
+        assert!(
+            errors.iter().any(|e| e.contains("ends at")),
+            "device={device}: {errors:?}"
+        );
+        // A deleted file cannot start silently.
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(
+            a.play("m", PlayParams::default()),
+            Err(AudioError::Decode { .. })
+        ));
+    }
+}
+
+#[test]
+fn streams_are_capped() {
+    let mut a = Audio::silent();
+    a.configure(&AudioConfig {
+        max_streams: 4,
+        ..AudioConfig::default()
+    });
+    a.load_clip_from("m", ClipSource::Bytes(wav(3.0, 8000)), LoadMode::Stream)
+        .unwrap();
+    a.load_clip_from("n", ClipSource::Bytes(wav(3.0, 8000)), LoadMode::Stream)
+        .unwrap();
+    for _ in 0..10 {
+        a.play(
+            "m",
+            PlayParams {
+                looping: true,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(a.streaming_voice_count(), 4);
+    assert_eq!(a.voice_count(), 10);
+    // Crossfade spam keeps the number of decoders bounded.
+    for i in 0..200 {
+        a.play_music(if i % 2 == 0 { "m" } else { "n" }, 3.0)
+            .unwrap();
+        a.update(1.0 / 60.0);
+        assert!(a.streaming_voice_count() <= 4);
+    }
+    assert!(a.is_playing(a.music_voice().unwrap()));
+    assert!(!a.is_virtual(a.music_voice().unwrap()), "music outranks");
 }
 
 #[test]
 fn busy_scenes_never_run_out_of_voices() {
     let mut a = audio_with(&[("shot", 0.2)]);
-    // Far more simultaneous spatial and plain sounds than the cap: each new
-    // one steals the oldest.
-    for i in 0..(MAX_VOICES * 2) {
-        let params = PlayParams {
-            position: (i % 2 == 0).then_some(Vec3::new(i as f32, 0.0, 0.0)),
-            ..PlayParams::default()
-        };
-        a.play("shot", params).unwrap();
+    // Far more simultaneous equal sounds than the limit: each new one takes
+    // the oldest one's slot (which goes virtual and expires with its clip).
+    for _ in 0..(MAX_VOICES * 2) {
+        a.play("shot", PlayParams::default()).unwrap();
     }
-    assert_eq!(a.voice_count(), MAX_VOICES);
+    assert_eq!(a.audible_voice_count(), MAX_VOICES);
+    assert_eq!(a.voice_count(), MAX_VOICES * 2, "all tracked");
     assert_eq!(a.stolen_voice_count(), MAX_VOICES as u64);
-    assert_eq!(a.dropped_voice_count(), 0, "equal priority always steals");
+    assert_eq!(a.dropped_voice_count(), 0, "equal sounds always steal");
     // Over a long game the backend resources are reclaimed every frame.
     for _ in 0..20 {
         a.update(0.25);
+        assert_eq!(a.voice_count(), 0, "expired");
         for _ in 0..200 {
             a.play(
                 "shot",
@@ -337,6 +797,7 @@ fn busy_scenes_never_run_out_of_voices() {
             )
             .unwrap();
         }
+        assert_eq!(a.audible_voice_count(), 200);
         assert_eq!(a.dropped_voice_count(), 0, "resources were reclaimed");
     }
 }
@@ -560,7 +1021,7 @@ fn long_clips_stream_with_bounded_memory() {
     assert_eq!(a.clip_cache_bytes(), 0, "file streams hold no data");
 
     let v = a.play_music("music.wav", 0.0).unwrap();
-    let bound = clip::STREAM_VOICE_BYTES;
+    let bound = AudioFormat::Wav.stream_bytes();
     for _ in 0..100 {
         a.update(0.1);
         assert!(a.resident_bytes() <= bound, "{}", a.resident_bytes());
@@ -770,6 +1231,7 @@ fn configure_builds_project_buses_and_reports_problems() {
     };
     let config = AudioConfig {
         max_voices: 10_000,
+        max_streams: 1000,
         stream_min_seconds: f64::NAN,
         buses: vec![
             // Declared before its parent: resolved by dependency order.
@@ -815,6 +1277,8 @@ fn configure_builds_project_buses_and_reports_problems() {
     let warnings = a.configure(&config);
     let has = |needle: &str| warnings.iter().any(|w| w.contains(needle));
     assert!(has("max_voices"), "{warnings:?}");
+    assert!(has("max_streams"));
+    assert_eq!(a.max_streams(), MAX_STREAMS);
     assert!(has("stream_min_seconds"));
     assert!(has("`orphan`: parent `missing`"));
     assert!(has("cycle"));
@@ -905,4 +1369,48 @@ fn state_snapshot_serializes() {
     assert_eq!(json["voices"][0]["world_position"][0], 2.0);
     assert!(json["buses"][2]["effects"]["low_pass"]["cutoff"].is_number());
     assert_eq!(json["clips"][0]["path"], "beep");
+}
+
+#[test]
+fn stalled_device_voices_are_stopped_and_reported() {
+    let mut a = Audio::simulated_device();
+    a.load_clip("loop", wav(1.0, 8000)).unwrap();
+    let looped = || PlayParams {
+        looping: true,
+        ..PlayParams::default()
+    };
+    let v = a.play("loop", looped()).unwrap();
+    a.update(0.1);
+    // Stop the kira sound behind the audio system's back: on a device the
+    // real state is authoritative, loops included.
+    if let Some(voice) = a.voices.get_mut(&v)
+        && let Some(sound) = &mut voice.sound
+    {
+        sound.stop(Tween::default());
+    }
+    a.update(0.1);
+    assert!(!a.is_playing(v), "a stopped device sound ends its voice");
+
+    // Freeze one instead (a starved decoder or wedged backend looks like
+    // this): it is stopped and reported after the stall limit.
+    let w = a.play("loop", looped()).unwrap();
+    a.update(0.1);
+    if let Some(voice) = a.voices.get_mut(&w)
+        && let Some(sound) = &mut voice.sound
+    {
+        sound.pause(Tween::default());
+    }
+    for _ in 0..45 {
+        a.update(0.1);
+    }
+    assert!(a.is_playing(w), "not before {} s", voice::STALL_LIMIT);
+    for _ in 0..15 {
+        a.update(0.1);
+    }
+    assert!(!a.is_playing(w), "stalled for {} s", voice::STALL_LIMIT);
+    assert!(
+        a.take_errors()
+            .iter()
+            .any(|e| e.contains("produced no audio"))
+    );
 }

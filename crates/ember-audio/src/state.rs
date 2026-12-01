@@ -50,6 +50,16 @@ pub struct AudioStats {
     pub dropped: u64,
     /// Voices recycled by per-clip instance limits.
     pub recycled: u64,
+    /// Real voices that became virtual (stolen or inaudible).
+    pub virtualized: u64,
+    /// Virtual voices that became real again.
+    pub promoted: u64,
+    /// Sounds refused (instance limits, voice cap).
+    pub refused: u64,
+    /// Real voices streaming right now.
+    pub streams: usize,
+    /// Stream limit.
+    pub max_streams: usize,
     /// Bytes held by the clip cache.
     pub clip_cache_bytes: usize,
     /// Clip cache plus stream decode buffers.
@@ -79,6 +89,9 @@ pub struct BusInfo {
     pub output_gain: f32,
     /// Echo time of the delay effect (seconds).
     pub delay_time: f32,
+    /// Effects running on the audio thread (enabled, or fading out after
+    /// being removed); disabled effects cost nothing.
+    pub running_effects: usize,
     /// Enabled effects with their parameters.
     pub effects: BTreeMap<String, BTreeMap<String, f32>>,
 }
@@ -126,6 +139,8 @@ pub struct VoiceInfo {
     pub spatial_gain: Option<f32>,
     /// Doppler pitch ratio of a spatial voice.
     pub doppler_ratio: Option<f32>,
+    /// Distance attenuation of a spatial voice.
+    pub attenuation: Option<crate::Attenuation>,
 }
 
 /// One cached clip.
@@ -143,6 +158,8 @@ pub struct ClipInfo {
     pub voices: usize,
     /// Pinned across scene changes?
     pub keep_loaded: bool,
+    /// Container format of a streamed clip.
+    pub format: Option<crate::AudioFormat>,
 }
 
 impl Audio {
@@ -166,6 +183,7 @@ impl Audio {
                 paused: self.bus_paused_at(i),
                 output_gain: self.bus_chain_gain(i),
                 delay_time: b.effects.delay_time(),
+                running_effects: b.effects.running(),
                 effects: b
                     .effects
                     .enabled()
@@ -218,6 +236,7 @@ impl Audio {
                     world_position: v.spatial.map(|s| s.position.to_array()),
                     spatial_gain: v.spatial.map(|s| s.gain),
                     doppler_ratio: v.spatial.map(|s| s.doppler_ratio),
+                    attenuation: v.spatial.map(|s| s.attenuation),
                 }
             })
             .collect();
@@ -231,6 +250,7 @@ impl Audio {
                 resident_bytes: c.resident_bytes(),
                 voices: self.clip_voice_count(path),
                 keep_loaded: c.keep_loaded,
+                format: c.stream_format(),
             })
             .collect();
         AudioState {
@@ -246,6 +266,11 @@ impl Audio {
                 stolen: self.stolen_voices,
                 dropped: self.dropped_voices,
                 recycled: self.recycled_voices,
+                virtualized: self.virtualized_voices,
+                promoted: self.promoted_voices,
+                refused: self.refused_voices,
+                streams: self.streaming_voice_count(),
+                max_streams: self.max_streams,
                 clip_cache_bytes: self.clip_cache_bytes(),
                 resident_bytes: self.resident_bytes(),
             },

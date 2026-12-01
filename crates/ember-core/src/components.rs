@@ -726,8 +726,12 @@ pub struct AudioSource {
     /// new sound steals the lowest-priority, oldest voice.
     pub priority: i32,
     /// Most simultaneous voices of this clip (0 = unlimited); one more
-    /// recycles the oldest instance (one-shot pooling for rapid fire).
+    /// recycles the oldest instance (one-shot pooling for rapid fire), or is
+    /// not played when `refuse_over_limit` is set.
     pub max_instances: u32,
+    /// Past `max_instances`, skip the new sound instead of recycling the
+    /// oldest (footsteps and impacts that should not pile up).
+    pub refuse_over_limit: bool,
     /// Fade-in time in seconds when the voice starts.
     pub fade_in: f32,
     /// Distance attenuation model.
@@ -763,8 +767,9 @@ impl Default for AudioSource {
             stream: false,
             priority: 0,
             max_instances: 0,
+            refuse_over_limit: false,
             fade_in: 0.0,
-            rolloff: AudioRolloff::Inverse,
+            rolloff: AudioRolloff::LinearDb,
             rolloff_factor: 1.0,
             min_distance: 1.0,
             doppler: 0.0,
@@ -951,7 +956,11 @@ mod tests {
         assert!(src.looping);
         assert_eq!(src.max_distance, 20.0);
         assert_eq!(src.bus, "");
-        assert_eq!(src.rolloff, AudioRolloff::Inverse);
+        assert_eq!(
+            src.rolloff,
+            AudioRolloff::LinearDb,
+            "old scenes keep the curve they were mixed with"
+        );
         assert_eq!(src.min_distance, 1.0);
         assert_eq!(src.doppler, 0.0);
         assert_eq!(src.cone_inner_angle, 360.0);

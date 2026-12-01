@@ -16,23 +16,29 @@ use serde::{Deserialize, Serialize};
 /// How a spatial sound gets quieter with distance from the listener.
 ///
 /// `d` is the listener distance clamped to `min_distance..=max_distance`,
-/// `f` the source's `rolloff_factor`. Every model is 1 at or inside
-/// `min_distance`; over the last 10 % of the range before `max_distance`
-/// the gain fades to silence, so sounds are inaudible beyond it (which lets
-/// the engine cull them) without an audible cut.
+/// `r = (d - min) / (max - min)` and `f` the source's `rolloff_factor`.
+/// Every model is 1 at or inside `min_distance` and silent at
+/// `max_distance` (the amplitude models fade to silence over the last 10 %
+/// of the range), so the engine can cull sounds beyond it without an
+/// audible cut.
 ///
 /// Scene files and JSON use the variant names like every other engine enum
 /// (`Linear`, `Inverse`, `Exponential`; lowercase is accepted when reading),
 /// scripts use the lowercase [`AudioRolloff::name`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioRolloff {
-    /// `1 - f * (d - min) / (max - min)`: even loss of amplitude across the
-    /// range (good for gameplay-critical cues that must stay readable).
+    /// Linear in decibels, `-60 dB * f * r`: the curve Ember used before
+    /// attenuation models existed (kira's default), and still the default so
+    /// existing games keep their mix.
+    #[default]
+    #[serde(alias = "linear_db")]
+    LinearDb,
+    /// `1 - f * r`: even loss of amplitude across the range (good for
+    /// gameplay-critical cues that must stay readable).
     #[serde(alias = "linear")]
     Linear,
-    /// `min / (min + f * (d - min))`: the natural "inverse distance" law
-    /// (default).
-    #[default]
+    /// `min / (min + f * (d - min))`: the natural "inverse distance" law;
+    /// quieter at mid range than `LinearDb`.
     #[serde(alias = "inverse")]
     Inverse,
     /// `(d / min) ^ -f`: with `f = 1` the same curve as `Inverse`, with
@@ -43,11 +49,17 @@ pub enum AudioRolloff {
 
 impl AudioRolloff {
     /// Every model, in declaration order.
-    pub const ALL: [AudioRolloff; 3] = [Self::Linear, Self::Inverse, Self::Exponential];
+    pub const ALL: [AudioRolloff; 4] = [
+        Self::LinearDb,
+        Self::Linear,
+        Self::Inverse,
+        Self::Exponential,
+    ];
 
     /// The snake_case name used in scene files and by scripts.
     pub fn name(self) -> &'static str {
         match self {
+            Self::LinearDb => "linear_db",
             Self::Linear => "linear",
             Self::Inverse => "inverse",
             Self::Exponential => "exponential",
@@ -128,6 +140,9 @@ pub struct AudioProjectSettings {
     /// Clips at least this long (seconds) are streamed from disk instead of
     /// being decoded into memory, unless a source forces either mode.
     pub stream_min_seconds: f32,
+    /// Most voices streaming at once (1–64). Each stream runs a decode
+    /// thread and holds 0.4–1.8 MB; further streams wait virtual.
+    pub max_streams: u32,
     /// Bus configuration (built-in overrides and project buses).
     pub buses: Vec<AudioBusSettings>,
 }
@@ -137,6 +152,7 @@ impl Default for AudioProjectSettings {
         Self {
             max_voices: 256,
             stream_min_seconds: 10.0,
+            max_streams: 16,
             buses: Vec::new(),
         }
     }
@@ -156,7 +172,7 @@ mod tests {
             Some(AudioRolloff::Linear)
         );
         assert_eq!(AudioRolloff::from_name("cubic"), None);
-        assert_eq!(AudioRolloff::default(), AudioRolloff::Inverse);
+        assert_eq!(AudioRolloff::default(), AudioRolloff::LinearDb);
     }
 
     #[test]

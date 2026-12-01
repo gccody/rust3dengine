@@ -24,10 +24,14 @@ pub const DOPPLER_RATIO_RANGE: (f32, f32) = (0.25, 4.0);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rolloff {
+    /// Linear in decibels: `-60 dB × f × (d - min) / (max - min)`, i.e.
+    /// `10^(-3 f r)`. The curve kira applies by default and every Ember game
+    /// was tuned with (default).
+    #[default]
+    LinearDb,
     /// `1 - f * (d - min) / (max - min)`.
     Linear,
-    /// `min / (min + f * (d - min))` (default).
-    #[default]
+    /// `min / (min + f * (d - min))`.
     Inverse,
     /// `(d / min) ^ -f`.
     Exponential,
@@ -37,6 +41,7 @@ impl Rolloff {
     /// The snake_case name.
     pub fn name(self) -> &'static str {
         match self {
+            Self::LinearDb => "linear_db",
             Self::Linear => "linear",
             Self::Inverse => "inverse",
             Self::Exponential => "exponential",
@@ -45,9 +50,14 @@ impl Rolloff {
 
     /// Parses a model name (case-insensitive).
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Linear, Self::Inverse, Self::Exponential]
-            .into_iter()
-            .find(|m| m.name().eq_ignore_ascii_case(name))
+        [
+            Self::LinearDb,
+            Self::Linear,
+            Self::Inverse,
+            Self::Exponential,
+        ]
+        .into_iter()
+        .find(|m| m.name().eq_ignore_ascii_case(name))
     }
 }
 
@@ -68,7 +78,7 @@ pub struct Attenuation {
 impl Default for Attenuation {
     fn default() -> Self {
         Self {
-            rolloff: Rolloff::Inverse,
+            rolloff: Rolloff::LinearDb,
             factor: 1.0,
             min_distance: 1.0,
             max_distance: 50.0,
@@ -105,9 +115,11 @@ impl Attenuation {
 
     /// Linear gain (0..=1) at `distance` from the listener.
     ///
-    /// The model is evaluated on the distance clamped to the range; over the
-    /// last 10 % of the range the gain additionally fades linearly to zero so
-    /// that every model reaches silence exactly at `max_distance`.
+    /// The model is evaluated on the distance clamped to the range. Except
+    /// for [`Rolloff::LinearDb`] (which reaches -60 dB, silence, at
+    /// `max_distance` by itself) the gain additionally fades linearly to zero
+    /// over the last 10 % of the range, so every model is silent at
+    /// `max_distance`.
     pub fn gain(&self, distance: f32) -> f32 {
         let a = self.sanitized();
         if distance.is_nan() {
@@ -121,6 +133,16 @@ impl Attenuation {
             return 0.0;
         }
         let base = match a.rolloff {
+            Rolloff::LinearDb => {
+                let r = (f * (distance - min) / (max - min)).min(1.0);
+                // Exactly kira's default: interpolate -60..0 dB, -60 = silence.
+                let db = -60.0 * r;
+                return if db <= -60.0 {
+                    0.0
+                } else {
+                    10f32.powf(db / 20.0).clamp(0.0, 1.0)
+                };
+            }
             Rolloff::Linear => 1.0 - f * (distance - min) / (max - min),
             Rolloff::Inverse => min / (min + f * (distance - min)),
             Rolloff::Exponential => (distance / min).powf(-f),
@@ -242,39 +264,61 @@ pub fn doppler_ratio(
 }
 
 /// Estimates a velocity from successive positions (for doppler on emitters
-/// and listeners that are moved by transforms rather than physics).
+/// and listeners moved by transforms rather than physics).
+///
+/// Positions are often updated less often than frames are rendered (by
+/// fixed physics steps, or every other frame). The tracker therefore
+/// measures displacement over the time since the position last *changed*
+/// and smooths with a time-weighted exponential filter, which converges to
+/// the true average speed instead of saw-toothing between frames that saw a
+/// step and frames that did not.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct VelocityTracker {
     previous: Option<Vec3>,
     velocity: Vec3,
+    /// Real time since the position last changed.
+    since_change: f32,
 }
 
 impl VelocityTracker {
-    /// Smoothing time constant (seconds): filters frame-time jitter while
-    /// following real changes within a few frames.
-    const SMOOTHING: f32 = 0.05;
+    /// Smoothing time constant (seconds).
+    const SMOOTHING: f32 = 0.1;
+    /// A position that has not changed for this long is at rest.
+    const REST_AFTER: f32 = 0.25;
 
     /// Records the position after `dt` seconds. Frames with `dt == 0`
-    /// (paused) keep the previous estimate; jumps faster than
-    /// [`TELEPORT_SPEED`] reset it to zero.
+    /// (paused) change nothing; jumps faster than [`TELEPORT_SPEED`] reset
+    /// the estimate to zero.
     pub(crate) fn update(&mut self, position: Vec3, dt: f32) {
-        if !position.is_finite() {
+        if !position.is_finite() || !dt.is_finite() {
             return;
         }
-        match self.previous {
-            Some(prev) if dt > 1.0e-6 => {
-                let raw = (position - prev) / dt;
-                if !raw.is_finite() || raw.length() > TELEPORT_SPEED {
-                    self.velocity = Vec3::ZERO;
-                } else {
-                    let alpha = 1.0 - (-dt / Self::SMOOTHING).exp();
-                    self.velocity = self.velocity.lerp(raw, alpha);
-                }
-            }
-            Some(_) => {}
-            None => self.velocity = Vec3::ZERO,
+        let Some(prev) = self.previous else {
+            self.previous = Some(position);
+            self.velocity = Vec3::ZERO;
+            self.since_change = 0.0;
+            return;
+        };
+        if dt <= 0.0 {
+            return;
         }
+        self.since_change += dt;
+        if position == prev {
+            if self.since_change > Self::REST_AFTER {
+                self.velocity = Vec3::ZERO;
+            }
+            return;
+        }
+        let elapsed = self.since_change;
         self.previous = Some(position);
+        self.since_change = 0.0;
+        let raw = (position - prev) / elapsed;
+        if !raw.is_finite() || raw.length() > TELEPORT_SPEED {
+            self.velocity = Vec3::ZERO;
+        } else {
+            let alpha = 1.0 - (-elapsed / Self::SMOOTHING).exp();
+            self.velocity = self.velocity.lerp(raw, alpha);
+        }
     }
 
     /// Current velocity estimate.
@@ -297,8 +341,36 @@ mod tests {
     }
 
     #[test]
+    fn linear_db_is_krias_default_curve() {
+        // The old engine: kira's spatial track with min 1, Easing::Linear,
+        // interpolating -60..0 dB.
+        let a = Attenuation {
+            max_distance: 50.0,
+            ..Attenuation::default()
+        };
+        assert_eq!(a.rolloff, Rolloff::LinearDb, "the default");
+        for d in [1.0f32, 2.0, 5.0, 10.0, 25.0, 40.0, 49.0, 50.0, 80.0] {
+            let rel = ((d.clamp(1.0, 50.0) - 1.0) / 49.0) as f64;
+            let db = -60.0 + 60.0 * (1.0 - rel);
+            let old = if db <= -60.0 {
+                0.0
+            } else {
+                10f64.powf(db / 20.0)
+            };
+            assert!((f64::from(a.gain(d)) - old).abs() < 1e-5, "d={d}");
+        }
+        assert!((a.gain(10.0) - 0.2811).abs() < 1e-3, "-11 dB at 10 m");
+        assert_eq!(Rolloff::from_name("linear_db"), Some(Rolloff::LinearDb));
+    }
+
+    #[test]
     fn models_are_full_inside_min_and_silent_at_max() {
-        for r in [Rolloff::Linear, Rolloff::Inverse, Rolloff::Exponential] {
+        for r in [
+            Rolloff::LinearDb,
+            Rolloff::Linear,
+            Rolloff::Inverse,
+            Rolloff::Exponential,
+        ] {
             let a = att(r);
             assert_eq!(a.gain(0.0), 1.0);
             assert_eq!(a.gain(2.0), 1.0);
@@ -425,5 +497,32 @@ mod tests {
         assert_eq!(t.velocity(), Vec3::ZERO, "teleport");
         t.update(Vec3::new(f32::NAN, 0.0, 0.0), 1.0 / 60.0);
         assert_eq!(t.velocity(), Vec3::ZERO);
+        for _ in 0..30 {
+            t.update(Vec3::new(x + 500.0, 0.0, 0.0), 1.0 / 60.0);
+        }
+        assert_eq!(t.velocity(), Vec3::ZERO, "at rest");
+    }
+
+    #[test]
+    fn velocity_is_stable_when_positions_change_on_fixed_steps() {
+        // 144 Hz frames sampling a body moved by 60 Hz physics steps.
+        let mut t = VelocityTracker::default();
+        let speed = 40.0;
+        let (mut sim_time, mut accumulator, mut x) = (0.0f64, 0.0f64, 0.0f32);
+        let mut worst = 0.0f32;
+        for frame in 0..1440 {
+            sim_time += 1.0 / 144.0;
+            accumulator += 1.0 / 144.0;
+            while accumulator >= 1.0 / 60.0 {
+                accumulator -= 1.0 / 60.0;
+                x += speed / 60.0;
+            }
+            t.update(Vec3::new(x, 0.0, 0.0), 1.0 / 144.0);
+            if frame > 144 {
+                worst = worst.max((t.velocity().x - speed).abs() / speed);
+            }
+        }
+        assert!(sim_time > 9.9);
+        assert!(worst < 0.06, "worst relative error {worst}");
     }
 }

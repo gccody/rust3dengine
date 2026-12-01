@@ -190,14 +190,10 @@ impl Simulation {
         }
         self.update_animation(dt);
         self.state.world.update_global_transforms();
-        // Audio runs on real time: fades and menu sounds continue while the
-        // game is paused; pausable buses freeze instead.
-        let audio_dt = if real_dt.is_finite() {
-            real_dt.clamp(0.0, self.state.time.max_delta)
-        } else {
-            0.0
-        };
-        self.sync_audio(audio_dt);
+        // Audio runs on real time, unclamped (a device kept playing through
+        // a hitch): fades and menu sounds continue while the game is paused;
+        // pausable buses freeze instead.
+        self.sync_audio(real_dt);
         self.state.input.end_frame();
         if let Some(path) = self.state.requested_scene.take() {
             self.switch_scene(&path);
@@ -457,7 +453,11 @@ impl Simulation {
         }
         // The voice starts at the entity's current world transform
         // (computed from its ancestors).
-        if let Err(e) = bindings_audio::play_from_entity(&mut self.state, id, None) {
+        if let Err(e) = bindings_audio::play_from_entity(
+            &mut self.state,
+            id,
+            bindings_audio::EntitySound::Source,
+        ) {
             self.state
                 .log
                 .error(&source.path, format!("entity {id}: {e}"));
@@ -477,12 +477,22 @@ impl Simulation {
         listeners.first().copied().or_else(|| active_camera(world))
     }
 
+    /// Keeps audio running while the host does not advance the game (the
+    /// editor's pause): unpausable buses such as `ui` keep playing and
+    /// finished sounds are reclaimed; game audio stays frozen.
+    pub fn idle_audio(&mut self, real_dt: f64) {
+        self.sync_audio(real_dt);
+    }
+
     fn sync_audio(&mut self, dt: f64) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.apply_audio_pause();
         let state = &mut self.state;
         if let Some(l) = Self::listener_entity(&state.world) {
             let t = state.world.global_transform(l).to_transform();
             state.audio.set_listener(t.translation, t.rotation);
+            let velocity = bindings_audio::body_velocity(state, l);
+            state.audio.set_listener_velocity(velocity);
             // The listener volume is a separate factor from the
             // script-controlled master volume (`audio.set_master_volume`).
             let volume = state
@@ -494,6 +504,9 @@ impl Simulation {
         }
         bindings_audio::follow_entities(state);
         state.audio.update(dt);
+        for error in state.audio.take_errors() {
+            state.log.error("audio", error);
+        }
     }
 
     fn switch_scene(&mut self, path: &str) {
@@ -530,12 +543,9 @@ impl Simulation {
         self.state.entity_voices.clear();
         let unloaded = self.state.audio.unload_unused_clips();
         if !unloaded.is_empty() {
-            self.state.log.info(
-                "audio",
-                format!(
-                    "unloaded {} audio clip(s) from the previous scene",
-                    unloaded.len()
-                ),
+            log::debug!(
+                "unloaded {} audio clip(s) from the previous scene",
+                unloaded.len()
             );
         }
         self.state.instances.clear();

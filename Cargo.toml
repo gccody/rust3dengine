@@ -61,6 +61,9 @@ pollster = "1"
 # Physics / audio
 rapier3d = "0.36"
 kira = "0.12"
+# The version kira decodes with (features unify with kira's): Ember's own
+# streaming decoder and audio file validation.
+symphonia = { version = "0.6", default-features = false }
 
 # Utilities
 log = "0.4"

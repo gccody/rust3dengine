@@ -1077,10 +1077,13 @@ impl EditorCore {
 
     /// Advances play mode by real time (no-op when paused or not playing).
     pub fn tick(&mut self, real_dt: f64) {
-        if let Some(play) = &mut self.play
-            && !play.paused
-        {
-            play.sim.frame(real_dt);
+        if let Some(play) = &mut self.play {
+            if play.paused {
+                // Unpausable audio (the `ui` bus) keeps playing.
+                play.sim.idle_audio(real_dt);
+            } else {
+                play.sim.frame(real_dt);
+            }
         }
         self.pump_play_log();
     }
