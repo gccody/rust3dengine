@@ -120,6 +120,24 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Audio",
             "The ears of the scene (usually on the camera).",
         ),
+        "animator" => (
+            "Animator",
+            icons::FILM_STRIP,
+            "Animation",
+            "Plays the animation clips of a glTF model on its node hierarchy.",
+        ),
+        "skin" => (
+            "Skin",
+            icons::BONE,
+            "Animation",
+            "Deforms a mesh with joint entities (set up automatically on model import).",
+        ),
+        "morph_weights" => (
+            "Morph Weights",
+            icons::SLIDERS_HORIZONTAL,
+            "Animation",
+            "Blend-shape weights of a morph-target mesh.",
+        ),
         "joint" => (
             "Joint",
             icons::LINK,
@@ -514,6 +532,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     attach_to: Some(id),
                 })
             }
+            InspectorAction::PreviewAnimation(clip, t) => {
+                let r = core.preview_animation(id, clip.as_deref(), t);
+                ui.report(r.map(|_| ()), |_| String::new());
+            }
             InspectorAction::LookThrough => {
                 let g = core.active_world().global_transform(id).to_transform();
                 core.editor_camera.look_from(g.translation, g.rotation);
@@ -570,6 +592,7 @@ fn rec_kind_known(k: ComponentKind) -> bool {
             | "audio_source"
             | "audio_listener"
             | "joint"
+            | "animator"
     )
 }
 
@@ -579,6 +602,7 @@ enum InspectorAction {
     OpenScript(String),
     NewScript,
     AlignWithView(Transform),
+    PreviewAnimation(Option<String>, f32),
     LookThrough,
 }
 
@@ -945,6 +969,74 @@ fn component_body(
                     c |= widgets::f32_row(u, "Max distance", &mut a.max_distance, 0.1, 0.1..=1e4);
                 }
                 c |= widgets::bool_row(u, "Play on start", &mut a.play_on_start);
+                // Mixer routing.
+                let mut buses: Vec<String> = ["sfx", "music", "voice", "ui", "master"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                for b in &core.manifest.audio.buses {
+                    if !buses.contains(&b.name) {
+                        buses.push(b.name.clone());
+                    }
+                }
+                let current = if a.bus.is_empty() {
+                    "sfx".to_string()
+                } else {
+                    a.bus.clone()
+                };
+                if !buses.contains(&current) {
+                    buses.push(current.clone());
+                }
+                let mut idx = buses.iter().position(|b| *b == current).unwrap_or(0);
+                let refs: Vec<&str> = buses.iter().map(String::as_str).collect();
+                if row_with_tip(
+                    u,
+                    "Bus",
+                    Some("Mixer bus this sound plays on (volume, effects, pausing)."),
+                    |u| widgets::combo(u, ("bus", id.0), &mut idx, &refs),
+                ) {
+                    a.bus = buses[idx].clone();
+                    c = true;
+                }
+                egui::CollapsingHeader::new(RichText::new(format!("{}  Playback", icons::SLIDERS)).color(PALETTE.text_dim))
+                    .id_salt(("audio_more", id.0))
+                    .show(u, |u| {
+                        c |= row_with_tip(u, "Stream", Some("Stream from disk instead of decoding into memory (long music/ambience). Long clips stream automatically."), |u| u.checkbox(&mut a.stream, "").changed());
+                        c |= row_with_tip(u, "Priority", Some("-1000..1000. Past the voice limit, new sounds replace the lowest-priority, oldest voice."), |u| {
+                            u.add(egui::DragValue::new(&mut a.priority).range(-1000..=1000)).changed()
+                        });
+                        c |= row_with_tip(u, "Max instances", Some("Most simultaneous copies of this clip (0 = unlimited); one more recycles the oldest."), |u| {
+                            u.add(egui::DragValue::new(&mut a.max_instances).range(0..=256)).changed()
+                        });
+                        c |= row_with_tip(u, "Fade in", Some("Seconds to fade in when the sound starts."), |u| {
+                            widgets::drag_f32(u, &mut a.fade_in, 0.01, 0.0..=60.0).changed()
+                        });
+                    });
+                if a.spatial {
+                    egui::CollapsingHeader::new(RichText::new(format!("{}  3D sound", icons::EAR)).color(PALETTE.text_dim))
+                        .id_salt(("audio_3d", id.0))
+                        .show(u, |u| {
+                            let models = [ember_runtime::core::AudioRolloff::Linear, ember_runtime::core::AudioRolloff::Inverse, ember_runtime::core::AudioRolloff::Exponential];
+                            let names = ["Linear", "Inverse (natural)", "Exponential"];
+                            let mut i = models.iter().position(|m| *m == a.rolloff).unwrap_or(1);
+                            if widgets::combo_row(u, "Falloff", ("rolloff", id.0), &mut i, &names) {
+                                a.rolloff = models[i];
+                                c = true;
+                            }
+                            c |= widgets::f32_row(u, "Falloff factor", &mut a.rolloff_factor, 0.01, 0.01..=10.0);
+                            c |= row_with_tip(u, "Min distance", Some("Full volume within this distance (m)."), |u| {
+                                widgets::drag_f32(u, &mut a.min_distance, 0.05, 0.01..=1e4).changed()
+                            });
+                            c |= row_with_tip(u, "Doppler", Some("0 = off, 1 = physically accurate pitch shift with motion."), |u| {
+                                widgets::drag_f32(u, &mut a.doppler, 0.01, 0.0..=10.0).changed()
+                            });
+                            c |= row_with_tip(u, "Cone inner", Some("Full-volume cone angle around the entity's forward axis (360 = all around)."), |u| {
+                                widgets::drag_f32(u, &mut a.cone_inner_angle, 1.0, 0.0..=360.0).changed()
+                            });
+                            c |= widgets::f32_row(u, "Cone outer", &mut a.cone_outer_angle, 1.0, 0.0..=360.0);
+                            c |= widgets::slider_row(u, "Outer volume", &mut a.cone_outer_volume, 0.0..=1.0);
+                        });
+                }
             }
         }
         "audio_listener" => {
@@ -957,11 +1049,140 @@ fn component_body(
                 c |= joint_ui(u, id, j, ctx);
             }
         }
+        "animator" => {
+            if let Some(a) = &mut rec.animator {
+                c |= animator_ui(u, core, id, a, ctx, actions);
+            }
+        }
         _ => {
             if let Some(j) = json.get_mut(&kind) {
                 c |= reflect::edit_object(u, kind.name(), j, ctx);
             }
         }
+    }
+    c
+}
+
+fn animator_ui(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    a: &mut ember_runtime::core::Animator,
+    ctx: &mut FieldCtx<'_>,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut c = false;
+    let mut src = (!a.source.is_empty()).then(|| a.source.clone());
+    if row_with_tip(
+        u,
+        "Model",
+        Some("The glTF/GLB file whose clips play here."),
+        |u| reflect::asset_field(u, ("anim_src", id.0), &mut src, &[".glb", ".gltf"], ctx),
+    ) {
+        a.source = src.unwrap_or_default();
+        c = true;
+    }
+    // Clip list from the model.
+    let clips: Vec<(String, f64)> = core
+        .animation_clips(id)
+        .ok()
+        .and_then(|v| v.get("clips").and_then(|c| c.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| {
+            Some((
+                c.get("name")?.as_str()?.to_string(),
+                c.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0),
+            ))
+        })
+        .collect();
+    let mut names: Vec<String> = vec!["(none)".to_string()];
+    names.extend(clips.iter().map(|(n, d)| format!("{n}  ({d:.2}s)")));
+    let mut idx = clips
+        .iter()
+        .position(|(n, _)| *n == a.autoplay)
+        .map_or(0, |i| i + 1);
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if row_with_tip(
+        u,
+        "Autoplay",
+        Some("Clip that starts when the game starts."),
+        |u| widgets::combo(u, ("autoplay", id.0), &mut idx, &refs),
+    ) {
+        a.autoplay = if idx == 0 {
+            String::new()
+        } else {
+            clips[idx - 1].0.clone()
+        };
+        c = true;
+    }
+    c |= widgets::bool_row(u, "Loop", &mut a.looping);
+    c |= row_with_tip(
+        u,
+        "Speed",
+        Some("Playback speed; negative plays backwards."),
+        |u| widgets::drag_f32(u, &mut a.speed, 0.01, -10.0..=10.0).changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Root motion",
+        Some(
+            "Move the entity by the root bone's horizontal motion instead of animating it in place.",
+        ),
+        |u| u.checkbox(&mut a.root_motion, "").changed(),
+    );
+    if !a.events.is_empty() {
+        widgets::hint(
+            u,
+            &format!(
+                "{} animation event marker(s) — edit them in the scene file or via scripts.",
+                a.events.len()
+            ),
+        );
+    }
+    if clips.is_empty() {
+        if !a.source.is_empty() {
+            widgets::hint(u, "This model has no animation clips.");
+        }
+        return c;
+    }
+    // Preview (edit mode): pose the model at a clip time; undoable.
+    if !core.is_playing() {
+        egui::CollapsingHeader::new(
+            RichText::new(format!("{}  Preview", icons::PLAY)).color(PALETTE.text_dim),
+        )
+        .id_salt(("anim_preview", id.0))
+        .default_open(true)
+        .show(u, |u| {
+            let key = u.make_persistent_id(("anim_prev_state", id.0));
+            let (mut ci, mut t): (usize, f32) = u.data_mut(|d| d.get_temp(key)).unwrap_or((0, 0.0));
+            ci = ci.min(clips.len() - 1);
+            let cnames: Vec<&str> = clips.iter().map(|(n, _)| n.as_str()).collect();
+            let mut changed =
+                widgets::combo_row(u, "Clip", ("anim_prev_clip", id.0), &mut ci, &cnames);
+            let dur = clips[ci].1.max(0.0) as f32;
+            changed |= row(u, "Time", |u| {
+                u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
+                u.add(
+                    egui::Slider::new(&mut t, 0.0..=dur.max(0.001))
+                        .suffix(" s")
+                        .max_decimals(2),
+                )
+                .changed()
+            });
+            u.data_mut(|d| d.insert_temp(key, (ci, t)));
+            if changed {
+                actions.push(InspectorAction::PreviewAnimation(
+                    Some(clips[ci].0.clone()),
+                    t,
+                ));
+            }
+            if u.small_button(format!("{}  Rest pose", icons::ARROW_COUNTER_CLOCKWISE))
+                .clicked()
+            {
+                actions.push(InspectorAction::PreviewAnimation(None, 0.0));
+            }
+        });
     }
     c
 }
