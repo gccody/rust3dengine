@@ -55,20 +55,31 @@ the game and press Shift+Esc to release it.
 ## A Spark script
 
 ```spark
-export var speed: float = 6.0
-export var jump: float = 5.0
+// Attach to an entity with a Rigid Body (lock rotation) and a Collider.
+export var speed: float = 5.0
+export var jump_speed: float = 5.0
 
 fn on_fixed_update(dt: float) {
+    // WASD moves at a fixed speed; gravity keeps the vertical velocity.
     let dir = vec3(input.axis("A", "D"), 0, input.axis("W", "S"))
+    var v = self.velocity
     if dir.length() > 0.0 {
-        self.apply_force(dir.normalized() * speed * 4.0)
+        let d = dir.normalized() * speed
+        v.x = d.x
+        v.z = d.z
+    } else {
+        v.x = v.x * 0.8
+        v.z = v.z * 0.8
     }
+    self.velocity = v
 }
 
 fn on_update(dt: float) {
     let grounded = physics.raycast_from(self, self.world_position, vec3(0, -1, 0), 1.1)
     if grounded and input.key_pressed("Space") {
-        self.apply_impulse(vec3(0, jump, 0))
+        var v = self.velocity
+        v.y = jump_speed
+        self.velocity = v
     }
 }
 

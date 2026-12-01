@@ -422,3 +422,20 @@ fn reparent_many_rejects_cycles() {
     assert_eq!(core.world.parent(a), None, "failed edit is reverted");
     assert_eq!(core.world.len(), before);
 }
+
+#[test]
+fn readme_spark_example_compiles() {
+    let readme = include_str!("../../../../README.md");
+    let start = readme
+        .find("```spark\n")
+        .expect("README has a Spark example")
+        + "```spark\n".len();
+    let end = start + readme[start..].find("```").expect("closed code block");
+    let (_dir, core) = project();
+    let diags = core.check_script_source("scripts/readme.spk", &readme[start..end]);
+    assert!(
+        diags.is_empty(),
+        "{:?}",
+        diags.iter().map(|d| d.to_string()).collect::<Vec<_>>()
+    );
+}
