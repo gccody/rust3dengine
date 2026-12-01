@@ -1,0 +1,32 @@
+#![enable(implicit_some)]
+// A glowing mushroom: pale stem and an emissive cap (child 0 = stem,
+// child 1 = cap; the script recolors the cap).
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Mushroom",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ),
+    (
+      id: 2,
+      name: "Stem",
+      parent: 1,
+      transform: (translation: (0.0, 0.18, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.08, 0.36, 0.08)),
+      mesh_renderer: (mesh: Primitive(Cylinder), material: (base_color: (0.6, 0.62, 0.58, 1.0), roughness: 0.8), cast_shadows: false),
+    ),
+    (
+      id: 3,
+      name: "Cap",
+      parent: 1,
+      transform: (translation: (0.0, 0.38, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.32, 0.14, 0.32)),
+      mesh_renderer: (
+        mesh: Primitive(Sphere),
+        material: (base_color: (0.2, 0.9, 0.8, 1.0), roughness: 0.4, emissive: (0.1, 0.9, 0.75), emissive_strength: 3.0),
+        cast_shadows: false,
+      ),
+    ),
+  ],
+)

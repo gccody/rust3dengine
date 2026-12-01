@@ -116,7 +116,10 @@ cargo bench -p spark-lang
 type, rendering feature and the entire Spark API (`scripts/api_test.spk`).
 `cargo test -p ember-runtime --test sandbox` runs it headless and checks the
 results. `projects/tetris` is a complete game written in Spark; its test plays
-it through simulated input until game over.
+it through simulated input until game over. `projects/swarm` (*Lumen Swarm*) is a
+real-time swarm-defense game: one script flocks up to 400 fireflies through a
+spatial hash, fights waves of shadow creatures on a flow field and drives a
+day/night cycle; `tests/swarm.rs` plays it with simulated mouse input.
 
 ## License
 

@@ -1,0 +1,1557 @@
+// Lumen Swarm - the game director.
+//
+// You command a swarm of fireflies with the mouse: the swarm follows the
+// cursor (the mouse ray intersected with the flight plane), left mouse
+// gathers it tight to attack, right mouse spreads it wide to illuminate.
+// Shadow creatures emerge from the fog in escalating waves every night and
+// walk along a flow field towards the lantern towers. Fireflies touching a
+// creature drain it (and burn out themselves); creatures at a tower dim it.
+// Hovering the swarm at a tower relights it and, once full, grows its light
+// and spawns new fireflies. Survive `nights_to_win` nights.
+//
+// Architecture: this one script owns every firefly, creature, tower and
+// spark in flat arrays (positions, velocities, ...) and writes entity
+// transforms each frame. Neighbour queries use a uniform spatial hash
+// (linked lists in `[int]` arrays), so flocking is O(n) on average.
+// Exported variables expose the game state to tests and tools.
+
+// ------------------------------------------------------------ tunables
+export var seed: int = 7
+export var start_boids: int = 240
+export var max_boids: int = 400
+export var nights_to_win: int = 5
+export var night_length: float = 80.0
+export var day_length: float = 25.0
+export var first_wave_delay: float = 8.0
+export var waves_enabled: bool = true
+export var tower_drain_scale: float = 1.0  // 0 makes the lanterns invulnerable
+export var sound: bool = true
+// Console / test hook: spawn `spawn_request` creatures at `spawn_at`.
+export var spawn_request: int = 0
+export var spawn_at: vec3
+export var spawn_brute: bool = false
+
+// ------------------------------------------------------------ observable state
+export var swarm_count: int = 0
+export var night: int = 1
+export var clock: float = 20.0
+export var is_night: bool = true
+export var cycle_time: float = 0.0
+export var daylight: float = 0.0
+export var waves_spawned: int = 0
+export var wave_in_night: int = 0
+export var last_wave_size: int = 0
+export var creatures_alive: int = 0
+export var creatures_spawned: int = 0
+export var creature_hp: float = 0.0       // total hp of all live creatures
+export var kills: int = 0
+export var boids_lost: int = 0
+export var boids_born: int = 0
+export var towers_lit: int = 0
+export var game_over: bool = false
+export var won: bool = false
+export var mode: int = 0                  // 0 cruise, 1 gather, 2 spread
+export var cursor: vec3
+export var centroid: vec3
+export var swarm_radius: float = 0.0
+export var min_spacing: float = 0.0
+export var tower_light_0: float = 1.0
+export var tower_light_1: float = 1.0
+export var tower_light_2: float = 1.0
+export var tower_light_3: float = 1.0
+export var tower_level_0: int = 1
+export var tower_level_1: int = 1
+export var tower_level_2: int = 1
+export var tower_level_3: int = 1
+
+// ------------------------------------------------------------ constants
+let MAP_R = 26.0          // playable radius
+let SPAWN_R = 30.5        // creatures emerge from the fog here
+let GO = 33.0             // grids cover [-GO, GO] on x and z
+let GW = 66               // flow-field grid width (1 world unit cells)
+let BW = 132              // firefly hash grid width (0.5 world unit cells)
+let BINV = 2.0            // 1 / firefly hash cell size
+let FLY_H = 1.2           // flight height of the swarm (cursor plane)
+let HARD = 0.3            // hard minimum spacing between fireflies
+let BOID_DPS = 0.6        // damage per touching firefly per second
+let CONTACT_DRAIN = 0.35  // firefly energy lost per second of contact
+let TOWER_HOVER = 3.2     // swarm radius around a tower that relights it
+let CHARGE_TIME = 6.0     // seconds of hovering to grow a level-1 lantern
+let MAX_LEVEL = 5
+let INF = 1000000
+
+// ------------------------------------------------------------ fireflies
+var bent: [entity] = []
+var bpos: [vec3] = []
+var bvel: [vec3] = []
+var boff: [vec3] = []
+var bphase: [float] = []
+var benergy: [float] = []
+var head: [int] = []      // spatial hash: first boid per cell (-1 = none)
+var nxt: [int] = []       // spatial hash: next boid in the same cell
+var bused: [int] = []     // spatial hash: occupied cells (cleared next frame)
+var nbused = 0
+var swirl = 0.0
+
+// ------------------------------------------------------------ creatures
+var cent: [entity] = []
+var cbody: [entity] = []
+var cpos: [vec3] = []
+var cvel: [vec3] = []
+var chp: [float] = []
+var cmax: [float] = []
+var ckind: [int] = []     // 0 crawler, 1 brute
+var cstate: [int] = []    // 0 walk, 1 attack tower, 2 retreat
+var ctower: [int] = []
+var cphase: [float] = []
+var cflash: [float] = []
+var crise: [float] = []   // > 0 while emerging from the ground
+var cpulse: [float] = []  // time until the creature's next dark pulse
+
+// ------------------------------------------------------------ towers
+var tent: [entity] = []
+var tlamp: [entity] = []
+var tlightent: [entity] = []
+var tpos: [vec3] = []
+var tlight: [float] = []
+var tlevel: [int] = []
+var tcharge: [float] = []
+var tlost: [bool] = []
+var tnear: [int] = []
+
+// ------------------------------------------------------------ flow field
+var blocked: [bool] = []
+var fdist: [int] = []
+var fdir: [vec3] = []
+
+// ------------------------------------------------------------ decoration
+var sent: [entity] = []   // death sparks
+var spos: [vec3] = []
+var svel: [vec3] = []
+var slife: [float] = []
+var fogent: [entity] = []
+var fogbase: [vec3] = []
+var glowent: [entity] = []
+var glowphase: [float] = []
+var sky: entity
+var glow: entity
+
+// ------------------------------------------------------------ waves & HUD
+var next_wave_t = 0.0
+var wave_gap = 10.0
+var waves_left = 0
+var warned = false
+var pending_angle = 0.0
+var queue = 0
+var queue_t = 0.0
+var queue_angle = 0.0
+var queue_brute_chance = 0.0
+var banner = ""
+var banner_sub = ""
+var banner_t = 0.0
+var banner_color = vec3(1, 1, 1)
+var warn_angle = 0.0
+var warn_t = 0.0
+var last_env_daylight = -1.0
+
+// ============================================================ setup
+
+fn on_start() {
+    math.seed(seed)
+    sky = world.find("Sky Light")
+    glow = world.find("Swarm Glow")
+    for c in 0..(BW * BW) {
+        head.push(-1)
+    }
+    for c in 0..(GW * GW) {
+        blocked.push(false)
+        fdist.push(INF)
+        fdir.push(vec3(0, 0, 0))
+    }
+    build_ground()
+    place_towers()
+    scatter_props()
+    build_fog()
+    build_pools()
+    compute_flow()
+    for i in 0..start_boids {
+        let a = math.random() * math.tau()
+        let r = math.sqrt(math.random()) * 4.0
+        spawn_boid(vec3(math.cos(a) * r, 0, 3.0 + math.sin(a) * r))
+    }
+    boids_born = 0
+    cursor = vec3(0, 0, 3)
+    centroid = cursor
+    start_night()
+    if sound {
+        audio.play("assets/audio/wave.wav")
+    }
+}
+
+fn cell(x: float, z: float) -> int {
+    let cx = math.clamp(int(x + GO), 0, GW - 1)
+    let cz = math.clamp(int(z + GO), 0, GW - 1)
+    return cz * GW + cx
+}
+
+fn mark_blocked(c: vec3, radius: float) {
+    let r = int(radius + 1.0)
+    let cx = int(c.x + GO)
+    let cz = int(c.z + GO)
+    for gz in (cz - r)..(cz + r + 1) {
+        for gx in (cx - r)..(cx + r + 1) {
+            if gx >= 0 and gx < GW and gz >= 0 and gz < GW {
+                let wx = float(gx) - GO + 0.5
+                let wz = float(gz) - GO + 0.5
+                let dx = wx - c.x
+                let dz = wz - c.z
+                if dx * dx + dz * dz < radius * radius {
+                    blocked[gz * GW + gx] = true
+                }
+            }
+        }
+    }
+}
+
+fn near_tower(p: vec3, d: float) -> bool {
+    for k in 0..tpos.len() {
+        if tpos[k].distance(p) < d {
+            return true
+        }
+    }
+    return false
+}
+
+fn rand_ring(r0: float, r1: float) -> vec3 {
+    let a = math.random() * math.tau()
+    let r = math.sqrt(math.lerp(r0 * r0, r1 * r1, math.random()))
+    return vec3(math.cos(a) * r, 0, math.sin(a) * r)
+}
+
+fn build_ground() {
+    let step = 2.5
+    var z = -32.5
+    while z <= 32.6 {
+        var x = -32.5
+        while x <= 32.6 {
+            let r = math.sqrt(x * x + z * z)
+            if r < 35.0 {
+                let h = -0.24 + math.random() * 0.1 - math.max(0.0, r - 24.0) * 0.02
+                let t = world.instantiate("prefabs/tile.prefab.ron", vec3(x, h, z))
+                let s = step * (0.95 + math.random() * 0.04)
+                t.scale = vec3(s, 0.4, s)
+                t.rotation = quat.from_euler(0.0, (math.random() - 0.5) * 0.08, 0.0)
+                let moss = math.random()
+                let fade = math.clamp(1.0 - (r - 18.0) / 16.0, 0.25, 1.0)
+                var col = vec3(0.05, 0.09, 0.065).lerp(vec3(0.075, 0.075, 0.1), moss)
+                if math.random() < 0.12 {
+                    col = vec3(0.1, 0.085, 0.06)     // bare earth
+                }
+                t.color = col * fade
+            }
+            x += step
+        }
+        z += step
+    }
+}
+
+fn place_towers() {
+    for k in 0..4 {
+        let a = math.pi() * 0.25 + float(k) * math.pi() * 0.5
+        let p = vec3(math.cos(a) * 8.5, 0, math.sin(a) * 8.5)
+        let e = world.instantiate("prefabs/tower.prefab.ron", p)
+        let kids = e.children()
+        tent.push(e)
+        tlamp.push(kids[1])
+        tlightent.push(kids[2])
+        tpos.push(p)
+        tlight.push(1.0)
+        tlevel.push(1)
+        tcharge.push(0.0)
+        tlost.push(false)
+        tnear.push(0)
+    }
+    towers_lit = 4
+}
+
+fn scatter_props() {
+    // Rocks: flattened spheres and tilted boulders the creatures walk around.
+    var placed = 0
+    var tries = 0
+    while placed < 38 and tries < 400 {
+        tries += 1
+        let p = rand_ring(5.0, 27.0)
+        if near_tower(p, 3.6) {
+            continue
+        }
+        let s = 0.7 + math.random() * 1.5
+        var shape = "sphere"
+        if math.random() < 0.35 {
+            shape = "cube"
+        }
+        let e = world.spawn_primitive(shape, vec3(p.x, s * 0.18, p.z))
+        e.scale = vec3(s * (1.0 + math.random() * 0.6), s * (0.45 + math.random() * 0.35), s * (0.9 + math.random() * 0.5))
+        e.rotation = quat.from_euler((math.random() - 0.5) * 0.4, math.random() * 6.28, (math.random() - 0.5) * 0.4)
+        let g = 0.08 + math.random() * 0.07
+        e.color = vec3(g, g, g * 1.2)
+        e.roughness = 0.85
+        mark_blocked(p, s * 0.62 + 0.35)
+        placed += 1
+    }
+    // Trees: dark trunks under layered teal canopies.
+    placed = 0
+    tries = 0
+    while placed < 34 and tries < 400 {
+        tries += 1
+        let p = rand_ring(11.0, 28.5)
+        if near_tower(p, 4.0) {
+            continue
+        }
+        if blocked[cell(p.x, p.z)] {
+            continue
+        }
+        let h = 1.6 + math.random() * 1.6
+        let trunk = world.spawn_primitive("cylinder", vec3(p.x, h * 0.5, p.z))
+        trunk.scale = vec3(0.32, h, 0.32)
+        trunk.color = vec3(0.05, 0.035, 0.03)
+        trunk.roughness = 0.95
+        let w = 1.6 + math.random() * 1.2
+        let c1 = world.spawn_primitive("cone", vec3(p.x, h + 0.9, p.z))
+        c1.scale = vec3(w, 2.2, w)
+        let tint = math.random()
+        c1.color = vec3(0.015, 0.05, 0.045).lerp(vec3(0.03, 0.04, 0.06), tint)
+        c1.roughness = 0.9
+        let c2 = world.spawn_primitive("cone", vec3(p.x, h + 2.0, p.z))
+        c2.scale = vec3(w * 0.7, 1.7, w * 0.7)
+        c2.color = vec3(0.02, 0.06, 0.05).lerp(vec3(0.035, 0.05, 0.07), tint)
+        c2.roughness = 0.9
+        mark_blocked(p, 0.7)
+        placed += 1
+    }
+    // Glowing mushroom clusters, some with a soft point light.
+    for k in 0..16 {
+        let c = rand_ring(4.0, 26.0)
+        if near_tower(c, 2.5) {
+            continue
+        }
+        let hue = math.random()
+        var cap = vec3(0.1, 0.9, 0.75)
+        if hue < 0.33 {
+            cap = vec3(0.35, 0.3, 1.0)
+        } else if hue < 0.55 {
+            cap = vec3(0.9, 0.25, 0.8)
+        }
+        let n = 3 + math.random_range(0, 4)
+        for m in 0..n {
+            let off = rand_ring(0.0, 0.9)
+            let e = world.instantiate("prefabs/mushroom.prefab.ron", c + off)
+            let s = 0.7 + math.random() * 1.3
+            e.scale = vec3(s, s, s)
+            e.rotation = quat.from_euler((math.random() - 0.5) * 0.3, 0.0, (math.random() - 0.5) * 0.3)
+            e.children()[1].emissive = cap * (0.8 + math.random() * 0.6)
+            e.children()[1].color = cap
+        }
+        if glowent.len() < 10 {
+            let l = world.instantiate("prefabs/glow_light.prefab.ron", c + vec3(0, 0.8, 0))
+            l.light_color = cap
+            glowent.push(l)
+            glowphase.push(math.random() * 6.28)
+        }
+    }
+    // The world beyond the fog is impassable.
+    for gz in 0..GW {
+        for gx in 0..GW {
+            let wx = float(gx) - GO + 0.5
+            let wz = float(gz) - GO + 0.5
+            if wx * wx + wz * wz > 32.5 * 32.5 {
+                blocked[gz * GW + gx] = true
+            }
+        }
+    }
+}
+
+fn build_fog() {
+    let n = 44
+    for k in 0..n {
+        let a = float(k) / float(n) * math.tau() + (math.random() - 0.5) * 0.1
+        let r = 31.5 + math.random() * 3.5
+        let p = vec3(math.cos(a) * r, 0.2 + math.random() * 0.6, math.sin(a) * r)
+        let e = world.instantiate("prefabs/fog.prefab.ron", p)
+        let s = 6.0 + math.random() * 3.0
+        e.scale = vec3(s, 1.6 + math.random() * 1.6, s)
+        fogent.push(e)
+        fogbase.push(p)
+    }
+}
+
+fn build_pools() {
+    for i in 0..max_boids {
+        let e = world.instantiate("prefabs/firefly.prefab.ron", vec3(0, -40, 0))
+        e.visible = false
+        bent.push(e)
+        bpos.push(vec3(0, 0, 0))
+        bvel.push(vec3(0, 0, 0))
+        boff.push(rand_ring(0.0, 1.0))
+        bphase.push(math.random() * math.tau())
+        benergy.push(1.0)
+        nxt.push(-1)
+        bused.push(0)
+    }
+    for i in 0..36 {
+        let e = world.instantiate("prefabs/spark.prefab.ron", vec3(0, -50, 0))
+        sent.push(e)
+        spos.push(vec3(0, -50, 0))
+        svel.push(vec3(0, 0, 0))
+        slife.push(0.0)
+    }
+}
+
+// ============================================================ flow field
+
+// Dial's algorithm (bucketed Dijkstra) over the 1-unit grid with integer
+// costs 2 (straight) and 3 (diagonal), seeded at every lit tower. The
+// direction of each cell points down the distance gradient.
+fn compute_flow() {
+    let n = GW * GW
+    for c in 0..n {
+        fdist[c] = INF
+        fdir[c] = vec3(0, 0, 0)
+    }
+    var b0: [int] = []
+    var b1: [int] = []
+    var b2: [int] = []
+    var b3: [int] = []
+    var buckets: [[int]] = [b0, b1, b2, b3]
+    var pending = 0
+    for k in 0..tpos.len() {
+        if tlost[k] {
+            continue
+        }
+        let c = cell(tpos[k].x, tpos[k].z)
+        fdist[c] = 0
+        buckets[0].push(c)
+        pending += 1
+    }
+    let dxs = [1, -1, 0, 0, 1, 1, -1, -1]
+    let dzs = [0, 0, 1, -1, 1, -1, 1, -1]
+    var cur = 0
+    var guard = 0
+    while pending > 0 and guard < 200000 {
+        guard += 1
+        let bucket = buckets[cur % 4]
+        if bucket.len() == 0 {
+            cur += 1
+            continue
+        }
+        let c = bucket.pop()
+        pending -= 1
+        if fdist[c] != cur {
+            continue            // stale entry
+        }
+        let cx = c % GW
+        let cz = c / GW
+        for k in 0..8 {
+            let nx = cx + dxs[k]
+            let nz = cz + dzs[k]
+            if nx < 0 or nx >= GW or nz < 0 or nz >= GW {
+                continue
+            }
+            let nc = nz * GW + nx
+            if blocked[nc] {
+                continue
+            }
+            var cost = 2
+            if k >= 4 {
+                // No corner cutting past obstacles.
+                if blocked[cz * GW + nx] or blocked[nz * GW + cx] {
+                    continue
+                }
+                cost = 3
+            }
+            let nd = cur + cost
+            if nd < fdist[nc] {
+                fdist[nc] = nd
+                buckets[nd % 4].push(nc)
+                pending += 1
+            }
+        }
+    }
+    // Directions: towards the best neighbour, averaged with the gradient.
+    for cz in 0..GW {
+        for cx in 0..GW {
+            let c = cz * GW + cx
+            let d = fdist[c]
+            if d == INF or d == 0 {
+                continue
+            }
+            var best = d
+            var dir = vec3(0, 0, 0)
+            for k in 0..8 {
+                let nx = cx + dxs[k]
+                let nz = cz + dzs[k]
+                if nx < 0 or nx >= GW or nz < 0 or nz >= GW {
+                    continue
+                }
+                let nd = fdist[nz * GW + nx]
+                if nd < best {
+                    if k < 4 or (not blocked[cz * GW + nx] and not blocked[nz * GW + cx]) {
+                        best = nd
+                        dir = vec3(float(dxs[k]), 0, float(dzs[k]))
+                    }
+                }
+            }
+            fdir[c] = dir.normalized()
+        }
+    }
+}
+
+// ============================================================ fireflies
+
+fn spawn_boid(p: vec3) {
+    if swarm_count >= max_boids {
+        return
+    }
+    let i = swarm_count
+    bpos[i] = vec3(p.x, 0, p.z)
+    bvel[i] = vec3(math.random() - 0.5, 0, math.random() - 0.5)
+    benergy[i] = 1.0
+    bent[i].visible = true
+    swarm_count += 1
+    boids_born += 1
+}
+
+fn kill_boid(i: int) {
+    let last = swarm_count - 1
+    let dead = bent[i]
+    bent[i] = bent[last]
+    bent[last] = dead
+    bpos[i] = bpos[last]
+    bvel[i] = bvel[last]
+    benergy[i] = benergy[last]
+    let o = boff[i]
+    boff[i] = boff[last]
+    boff[last] = o
+    dead.visible = false
+    dead.position = vec3(0, -40, 0)
+    swarm_count -= 1
+    boids_lost += 1
+}
+
+// Rebuilds the spatial hash. Only the cells occupied last frame are
+// cleared, so the cost is O(fireflies), not O(cells). Fireflies stay within
+// radius 30 of the origin, so every cell index (and its neighbours) is in
+// range without clamping.
+fn build_grid() {
+    let hd = head
+    let nx = nxt
+    let used = bused
+    let bp = bpos
+    for k in 0..nbused {
+        hd[used[k]] = -1
+    }
+    var nu = 0
+    for i in 0..swarm_count {
+        let p = bp[i]
+        let c = int((p.z + GO) * BINV) * BW + int((p.x + GO) * BINV)
+        let first = hd[c]
+        if first < 0 {
+            used[nu] = c
+            nu += 1
+        }
+        nx[i] = first
+        hd[c] = i
+    }
+    nbused = nu
+}
+
+// Flocking: separation, alignment and cohesion over the 3x3 neighbouring
+// hash cells, plus seeking a per-firefly slot around the cursor (the slot
+// ring radius is what gather/spread change) and a little wander.
+fn update_boids(dt: float, t: float) {
+    let n = swarm_count
+    if n == 0 {
+        min_spacing = 0.0
+        return
+    }
+    let root = math.sqrt(float(n))
+    var slot_r = 1.8 + root * 0.22
+    var seek_k = 2.8
+    var coh_w = 0.5
+    var sep_r = 0.5
+    var max_speed = 7.5
+    var swirl_speed = 0.35
+    var ring_cells = 1
+    if mode == 1 {
+        slot_r = 0.8 + root * 0.16
+        seek_k = 4.0
+        coh_w = 0.2
+        sep_r = 0.45
+        max_speed = 10.0
+        swirl_speed = 1.4
+    } else if mode == 2 {
+        slot_r = 4.0 + root * 0.5
+        seek_k = 2.2
+        coh_w = 0.0
+        sep_r = 0.95
+        max_speed = 7.0
+        swirl_speed = 0.15
+        ring_cells = 2
+    }
+    swirl += swirl_speed * dt
+    let cs = math.cos(swirl)
+    let sn = math.sin(swirl)
+    let sep2 = sep_r * sep_r
+    let ring = ring_cells
+    let nb = float(ring) / BINV
+    let nb2 = nb * nb
+    let hard2 = HARD * HARD
+    var min2 = 1000000.0
+    let cur = cursor
+    // Local references to the arrays: a global access costs an extra
+    // instruction (and a reference count) per use in the inner loop.
+    let bp = bpos
+    let bv = bvel
+    let hd = head
+    let nx = nxt
+    let zero = vec3(0, 0, 0)
+    for i in 0..n {
+        var p = bp[i]
+        var v = bv[i]
+        var sep = zero
+        var ali = zero
+        var coh = zero
+        var corr = zero
+        var cnt = 0
+        let cx = int((p.x + GO) * BINV)
+        let cz = int((p.z + GO) * BINV)
+        for gz in (cz - ring)..(cz + ring + 1) {
+            let row = gz * BW
+            for gx in (cx - ring)..(cx + ring + 1) {
+                var j = hd[row + gx]
+                while j >= 0 {
+                    if j != i {
+                        let q = bp[j]
+                        let d = p - q
+                        let d2 = d.length_squared()
+                        if d2 < nb2 {
+                            cnt += 1
+                            ali += bv[j]
+                            coh += q
+                            if d2 < sep2 {
+                                sep += d / (d2 + 0.03)
+                                if d2 < min2 {
+                                    min2 = d2
+                                }
+                                if d2 < hard2 {
+                                    let dl = math.sqrt(d2) + 0.0001
+                                    corr += d * ((HARD - dl) / dl * 0.5)
+                                }
+                            }
+                        }
+                    }
+                    j = nx[j]
+                }
+            }
+        }
+        let o = boff[i]
+        let tgt = cur + vec3(o.x * cs - o.z * sn, 0, o.x * sn + o.z * cs) * slot_r
+        let to = tgt - p
+        let dist = to.length()
+        var acc = vec3(0, 0, 0)
+        if dist > 0.001 {
+            acc = (to * (math.min(max_speed, dist * 2.4) / dist) - v) * seek_k
+        }
+        if cnt > 0 {
+            let inv = 1.0 / float(cnt)
+            acc += (ali * inv - v) * 0.6
+            acc += (coh * inv - p) * coh_w
+        }
+        acc += sep * 0.9
+        let ph = bphase[i] + t * 1.7
+        acc += vec3(math.cos(ph), 0, math.sin(ph * 1.31)) * 2.2
+        v += acc * dt
+        let sp = v.length()
+        if sp > max_speed {
+            v = v * (max_speed / sp)
+        }
+        p += v * dt + corr
+        let r2 = p.x * p.x + p.z * p.z
+        if r2 > 30.0 * 30.0 {
+            p = p * (30.0 / math.sqrt(r2))
+        }
+        bp[i] = p
+        bv[i] = v
+        if benergy[i] < 1.0 {
+            benergy[i] = math.min(1.0, benergy[i] + 0.05 * dt)
+        }
+    }
+    min_spacing = math.sqrt(min2)
+    // Swarm statistics.
+    var sum = vec3(0, 0, 0)
+    for i in 0..n {
+        sum += bpos[i]
+    }
+    let c = sum / float(n)
+    var rs = 0.0
+    for i in 0..n {
+        rs += bpos[i].distance(c)
+    }
+    centroid = c
+    swarm_radius = rs / float(n)
+}
+
+fn write_boids(t: float) {
+    var lift = 0.0
+    if mode == 1 {
+        lift = -0.25
+    } else if mode == 2 {
+        lift = 0.6
+    }
+    let frame = time.frame()
+    for i in 0..swarm_count {
+        let p = bpos[i]
+        let ph = bphase[i]
+        let e = bent[i]
+        e.position = vec3(p.x, FLY_H + lift + math.sin(ph + t * 3.1) * 0.22, p.z)
+        if (i + frame) % 8 == 0 {
+            // Flicker, dimmer and redder as the firefly burns out.
+            let en = benergy[i]
+            let f = 0.55 + 0.45 * math.sin(ph * 3.0 + t * 7.0)
+            e.emissive = vec3(1.0, 0.35 + 0.35 * en, 0.08 + 0.14 * en) * (f * (0.4 + 0.6 * en))
+        }
+    }
+    // One point light follows the swarm (fireflies themselves are emissive).
+    if glow.valid() {
+        glow.position = vec3(centroid.x, 2.6, centroid.z)
+        var boost = 1.0
+        if mode == 2 {
+            boost = 1.6
+        }
+        glow.light_intensity = (2.0 + float(swarm_count) * 0.018) * boost
+        glow.light_range = (4.0 + swarm_radius * 1.6) * boost
+    }
+}
+
+// ============================================================ creatures
+
+fn spawn_creature(p: vec3, brute: bool) {
+    var e = world.instantiate("prefabs/crawler.prefab.ron", vec3(p.x, -1.5, p.z))
+    var hp = 5.0 + 1.5 * float(night)
+    var kind = 0
+    if brute {
+        world.destroy(e)
+        e = world.instantiate("prefabs/brute.prefab.ron", vec3(p.x, -2.5, p.z))
+        hp = 16.0 + 4.0 * float(night)
+        kind = 1
+    }
+    cent.push(e)
+    cbody.push(e.children()[0])
+    cpos.push(vec3(p.x, 0, p.z))
+    cvel.push(vec3(0, 0, 0))
+    chp.push(hp)
+    cmax.push(hp)
+    ckind.push(kind)
+    cstate.push(0)
+    ctower.push(-1)
+    cphase.push(math.random() * 6.28)
+    cflash.push(0.0)
+    crise.push(1.0)
+    cpulse.push(0.0)
+    creatures_spawned += 1
+    if not is_night {
+        cstate[cstate.len() - 1] = 2
+    }
+}
+
+fn remove_creature(c: int) {
+    world.destroy(cent[c])
+    cent.remove(c)
+    cbody.remove(c)
+    cpos.remove(c)
+    cvel.remove(c)
+    chp.remove(c)
+    cmax.remove(c)
+    ckind.remove(c)
+    cstate.remove(c)
+    ctower.remove(c)
+    cphase.remove(c)
+    cflash.remove(c)
+    crise.remove(c)
+    cpulse.remove(c)
+}
+
+fn tower_radius(k: int) -> float {
+    return (2.5 + 1.0 * float(tlevel[k])) * (0.3 + 0.7 * tlight[k])
+}
+
+fn nearest_tower(p: vec3) -> int {
+    var best = -1
+    var bd = 1000000.0
+    for k in 0..tpos.len() {
+        if not tlost[k] {
+            let d = tpos[k].distance(p)
+            if d < bd {
+                bd = d
+                best = k
+            }
+        }
+    }
+    return best
+}
+
+fn update_creatures(dt: float, t: float) {
+    let n = cent.len()
+    for c in 0..n {
+        var p = cpos[c]
+        var v = cvel[c]
+        let kind = ckind[c]
+        var speed = 2.3 + 0.1 * float(night)
+        var attack_r = 1.9
+        var drain = 0.025
+        if kind == 1 {
+            speed = 1.35
+            attack_r = 2.3
+            drain = 0.08
+        }
+        // Light slows and burns shadows (retreating ones just flee).
+        var slow = 1.0
+        let state = cstate[c]
+        if state != 2 {
+            for k in 0..tpos.len() {
+                if not tlost[k] and tpos[k].distance(p) < tower_radius(k) {
+                    slow *= 0.6
+                    chp[c] -= (0.8 + 0.4 * float(tlevel[k])) * dt
+                }
+            }
+        }
+        if mode == 2 and p.distance(centroid) < swarm_radius * 1.3 + 1.0 {
+            slow *= 0.5
+        }
+        if crise[c] > 0.0 {
+            crise[c] -= dt / 1.2
+            slow *= 0.2
+        }
+        var desired = vec3(0, 0, 0)
+        if state == 0 {
+            let k = nearest_tower(p)
+            if k >= 0 {
+                let tp = tpos[k]
+                let dist = tp.distance(p)
+                if dist < attack_r {
+                    cstate[c] = 1
+                    ctower[c] = k
+                } else if dist < 4.0 {
+                    desired = (tp - p).normalized() * speed * slow
+                } else {
+                    let fd = fdir[cell(p.x, p.z)]
+                    if fd.length_squared() > 0.0 {
+                        desired = fd * (speed * slow)
+                    } else {
+                        desired = (tp - p).normalized() * speed * slow
+                    }
+                }
+            }
+        } else if state == 1 {
+            let k = ctower[c]
+            if k < 0 or tlost[k] {
+                cstate[c] = 0
+            } else {
+                tlight[k] = tlight[k] - drain * dt * tower_drain_scale
+                // Lean in towards the lantern.
+                desired = (tpos[k] - p).normalized() * 0.05
+            }
+        } else {
+            desired = vec3(p.x, 0, p.z).normalized() * (speed * 1.8)
+        }
+        // Keep apart from other creatures.
+        var push = vec3(0, 0, 0)
+        for j in 0..n {
+            if j != c {
+                let d = p - cpos[j]
+                let d2 = d.x * d.x + d.z * d.z
+                if d2 < 1.4 and d2 > 0.0001 {
+                    push += d * (1.0 / d2)
+                }
+            }
+        }
+        desired += push * 0.6
+        v = v.lerp(desired, math.min(1.0, 3.0 * dt))
+        // Slide along obstacles instead of walking through them.
+        let np = p + v * dt
+        if not blocked[cell(np.x, np.z)] or cstate[c] == 2 {
+            p = np
+        } else if not blocked[cell(np.x, p.z)] {
+            p = vec3(np.x, 0, p.z)
+        } else if not blocked[cell(p.x, np.z)] {
+            p = vec3(p.x, 0, np.z)
+        }
+        cpos[c] = p
+        cvel[c] = v
+        // Animate: rise from the ground, waddle, face the walking direction.
+        let ph = cphase[c] + t * (5.0 + v.length() * 2.0)
+        var y = math.abs(math.sin(ph)) * 0.12
+        if crise[c] > 0.0 {
+            y -= crise[c] * 1.6
+        }
+        let e = cent[c]
+        e.position = vec3(p.x, y, p.z)
+        var yaw = cphase[c]
+        if v.length_squared() > 0.01 {
+            yaw = math.atan2(-v.x, -v.z)
+        } else if cstate[c] == 1 {
+            let tv = tpos[ctower[c]] - p
+            yaw = math.atan2(-tv.x, -tv.z)
+        }
+        e.rotation = quat.from_euler(0.0, yaw, math.sin(ph) * 0.12)
+        let s = 0.7 + 0.3 * math.max(0.0, chp[c] / cmax[c])
+        let squash = math.sin(ph * 2.0) * 0.06
+        e.scale = vec3(s * (1.0 + squash), s * (1.0 - squash), s * (1.0 + squash))
+        if cflash[c] > 0.0 {
+            cflash[c] -= dt
+            if cflash[c] <= 0.0 {
+                cbody[c].emissive = base_glow(kind)
+            }
+        }
+    }
+    // Retreated creatures vanish into the fog.
+    var c = cent.len() - 1
+    while c >= 0 {
+        if cstate[c] == 2 and cpos[c].length() > SPAWN_R + 1.0 {
+            remove_creature(c)
+        }
+        c -= 1
+    }
+}
+
+fn base_glow(kind: int) -> vec3 {
+    if kind == 1 {
+        return vec3(0.006, 0.0, 0.004)
+    }
+    return vec3(0.004, 0.0, 0.008)
+}
+
+// Fireflies touching a creature drain it and slowly burn out; the creature
+// fights back with a dark pulse that snuffs out a few touching fireflies
+// (1 every 1.5 s for crawlers, 2 every second for brutes).
+fn combat(dt: float) {
+    var mult = 1.0
+    if mode == 1 {
+        mult = 1.8
+    }
+    let n = cent.len()
+    for c in 0..n {
+        let p = cpos[c]
+        var reach = 0.8
+        if ckind[c] == 1 {
+            reach = 1.2
+        }
+        var drain = CONTACT_DRAIN * dt
+        var quota = 1
+        var period = 1.5
+        if ckind[c] == 1 {
+            drain *= 1.4
+            quota = 2
+            period = 1.0
+        }
+        let ready = cpulse[c] <= 0.0
+        if not ready {
+            cpulse[c] -= dt
+        }
+        var victims = 0
+        let reach2 = reach * reach
+        let r = int(reach * BINV) + 1
+        let cx = int((math.clamp(p.x, -31.0, 31.0) + GO) * BINV)
+        let cz = int((math.clamp(p.z, -31.0, 31.0) + GO) * BINV)
+        var hits = 0
+        for gz in (cz - r)..(cz + r + 1) {
+            for gx in (cx - r)..(cx + r + 1) {
+                var j = head[gz * BW + gx]
+                while j >= 0 {
+                    let d = bpos[j] - p
+                    if d.length_squared() < reach2 {
+                        hits += 1
+                        if ready and victims < quota {
+                            benergy[j] = -1.0
+                            victims += 1
+                        } else {
+                            benergy[j] = benergy[j] - drain
+                        }
+                    }
+                    j = nxt[j]
+                }
+            }
+        }
+        if hits > 0 {
+            if ready {
+                cpulse[c] = period
+            }
+            chp[c] -= float(hits) * BOID_DPS * mult * dt
+            if cflash[c] <= 0.0 {
+                cbody[c].emissive = vec3(0.25, 0.12, 0.45)
+            }
+            cflash[c] = 0.12
+        }
+    }
+    // Burnt-out fireflies.
+    var i = swarm_count - 1
+    while i >= 0 {
+        if benergy[i] <= 0.0 {
+            kill_boid(i)
+        }
+        i -= 1
+    }
+    // Dissolved creatures.
+    var c = cent.len() - 1
+    var total = 0.0
+    while c >= 0 {
+        if chp[c] <= 0.0 {
+            let p = cpos[c]
+            burst(vec3(p.x, 0.8, p.z), 6 + ckind[c] * 6)
+            if sound {
+                audio.play_at("assets/audio/hit.wav", p)
+            }
+            remove_creature(c)
+            kills += 1
+        } else {
+            total += chp[c]
+        }
+        c -= 1
+    }
+    creature_hp = total
+    creatures_alive = cent.len()
+}
+
+fn burst(p: vec3, count: int) {
+    var made = 0
+    for s in 0..sent.len() {
+        if made >= count {
+            break
+        }
+        if slife[s] <= 0.0 {
+            let a = math.random() * math.tau()
+            let up = 1.5 + math.random() * 2.5
+            spos[s] = p
+            svel[s] = vec3(math.cos(a) * 3.0, up, math.sin(a) * 3.0)
+            slife[s] = 0.7
+            sent[s].visible = true
+            made += 1
+        }
+    }
+}
+
+fn update_sparks(dt: float) {
+    for s in 0..sent.len() {
+        if slife[s] > 0.0 {
+            slife[s] -= dt
+            let e = sent[s]
+            if slife[s] <= 0.0 {
+                e.visible = false
+                e.position = vec3(0, -50, 0)
+            } else {
+                var v = svel[s]
+                v.y -= 6.0 * dt
+                svel[s] = v
+                spos[s] = spos[s] + v * dt
+                e.position = spos[s]
+                let k = slife[s] / 0.7 * 0.22
+                e.scale = vec3(k, k, k)
+            }
+        }
+    }
+}
+
+// ============================================================ towers
+
+fn count_near(p: vec3, radius: float) -> int {
+    let r = int(radius * BINV) + 1
+    let r2 = radius * radius
+    let cx = int((p.x + GO) * BINV)
+    let cz = int((p.z + GO) * BINV)
+    var cnt = 0
+    for gz in (cz - r)..(cz + r + 1) {
+        for gx in (cx - r)..(cx + r + 1) {
+            var j = head[gz * BW + gx]
+            while j >= 0 {
+                if (bpos[j] - p).length_squared() < r2 {
+                    cnt += 1
+                }
+                j = nxt[j]
+            }
+        }
+    }
+    return cnt
+}
+
+fn update_towers(dt: float, t: float) {
+    var lit = 0
+    for k in 0..tpos.len() {
+        if tlost[k] {
+            tnear[k] = 0
+            continue
+        }
+        let near = count_near(tpos[k], TOWER_HOVER)
+        tnear[k] = near
+        if near >= 15 {
+            if tlight[k] < 1.0 {
+                tlight[k] = math.min(1.0, tlight[k] + 0.1 * dt * math.min(2.0, float(near) / 40.0))
+                if tlight[k] >= 1.0 {
+                    show_banner("LANTERN RELIT", "keep hovering to grow it", vec3(1.0, 0.85, 0.4))
+                    if sound {
+                        audio.play_at("assets/audio/spawn.wav", tpos[k])
+                    }
+                }
+            } else if tlevel[k] < MAX_LEVEL {
+                // Each level takes longer to grow than the last.
+                let need = CHARGE_TIME * (1.0 + 0.75 * float(tlevel[k] - 1))
+                tcharge[k] += dt * math.min(1.0, float(near) / 60.0) / need
+                if tcharge[k] >= 1.0 {
+                    tcharge[k] = 0.0
+                    tlevel[k] = tlevel[k] + 1
+                    let born = 8 + 2 * tlevel[k]
+                    for b in 0..born {
+                        spawn_boid(tpos[k] + rand_ring(0.5, 2.0))
+                    }
+                    show_banner("A LANTERN GROWS", "+" + str(born) + " fireflies", vec3(1.0, 0.85, 0.4))
+                    if sound {
+                        audio.play_at("assets/audio/relight.wav", tpos[k])
+                    }
+                }
+            }
+        }
+        if tlight[k] <= 0.0 {
+            tlight[k] = 0.0
+            tlost[k] = true
+            tcharge[k] = 0.0
+            tlamp[k].emissive = vec3(0.0, 0.0, 0.0)
+            tlamp[k].color = vec3(0.06, 0.06, 0.07)
+            tlamp[k].roughness = 0.9
+            tlightent[k].light_intensity = 0.0
+            show_banner("A LANTERN FELL DARK", "", vec3(1.0, 0.3, 0.3))
+            if sound {
+                audio.play_at("assets/audio/dim.wav", tpos[k])
+            }
+            compute_flow()
+            continue
+        }
+        lit += 1
+        let l = tlight[k]
+        let lvl = float(tlevel[k])
+        let pulse = 0.92 + 0.08 * math.sin(t * 2.3 + float(k))
+        tlamp[k].emissive = vec3(1.0, 0.68, 0.3) * ((0.12 + 0.88 * l) * pulse)
+        tlightent[k].light_intensity = (5.0 + 16.0 * l + 4.0 * lvl) * pulse
+        tlightent[k].light_range = 4.0 + tower_radius(k) * 1.6
+    }
+    towers_lit = lit
+    tower_light_0 = tlight[0]
+    tower_light_1 = tlight[1]
+    tower_light_2 = tlight[2]
+    tower_light_3 = tlight[3]
+    tower_level_0 = tlevel[0]
+    tower_level_1 = tlevel[1]
+    tower_level_2 = tlevel[2]
+    tower_level_3 = tlevel[3]
+    if lit == 0 and not game_over {
+        game_over = true
+        won = false
+        show_banner("THE LIGHT IS GONE", "all lanterns fell dark", vec3(1.0, 0.3, 0.3))
+        if sound {
+            audio.play("assets/audio/lose.wav")
+        }
+    }
+}
+
+// ============================================================ day, night & waves
+
+fn start_night() {
+    is_night = true
+    wave_in_night = 0
+    waves_left = math.min(2 + night, 7)
+    if night == 1 {
+        next_wave_t = first_wave_delay
+    } else {
+        next_wave_t = 5.0
+    }
+    wave_gap = (night_length * 0.8 - next_wave_t) / float(waves_left)
+    warned = false
+    show_banner("NIGHT " + str(night), "defend the lanterns", vec3(0.6, 0.7, 1.0))
+}
+
+fn dawn() {
+    is_night = false
+    queue = 0
+    waves_left = 0
+    for c in 0..cent.len() {
+        cstate[c] = 2
+    }
+    if night >= nights_to_win {
+        game_over = true
+        won = true
+        var nights = " nights"
+        if night == 1 {
+            nights = " night"
+        }
+        show_banner("DAWN OF VICTORY", "you kept the light for " + str(night) + nights, vec3(1.0, 0.9, 0.5))
+        if sound {
+            audio.play("assets/audio/win.wav")
+        }
+        return
+    }
+    // Every surviving lantern rewards the swarm.
+    var born = 0
+    for k in 0..tpos.len() {
+        if not tlost[k] {
+            for b in 0..(3 * tlevel[k]) {
+                spawn_boid(tpos[k] + rand_ring(0.5, 2.0))
+                born += 1
+            }
+        }
+    }
+    show_banner("DAWN", "the shadows retreat  -  +" + str(born) + " fireflies", vec3(1.0, 0.75, 0.45))
+    if sound {
+        audio.play("assets/audio/dawn.wav")
+    }
+}
+
+fn update_cycle(dt: float) {
+    cycle_time += dt
+    if is_night and cycle_time >= night_length {
+        dawn()
+    }
+    if not is_night and not game_over and cycle_time >= night_length + day_length {
+        cycle_time -= night_length + day_length
+        night += 1
+        start_night()
+    }
+    // Clock: night runs 20:00 -> 06:00, day 06:00 -> 20:00.
+    if cycle_time < night_length {
+        clock = 20.0 + 10.0 * cycle_time / night_length
+        if clock >= 24.0 {
+            clock -= 24.0
+        }
+    } else {
+        clock = 6.0 + 14.0 * (cycle_time - night_length) / day_length
+    }
+    // Daylight ramps over a few seconds at dawn and dusk.
+    var target = 0.0
+    if not is_night {
+        let into = cycle_time - night_length
+        let left = night_length + day_length - cycle_time
+        target = math.clamp(math.min(into, left) / 4.0, 0.0, 1.0)
+    }
+    daylight = target
+}
+
+fn compass(a: float) -> str {
+    // a is the angle of (x, z); north is -z on screen.
+    let deg = math.degrees(math.atan2(math.sin(a), math.cos(a)))
+    let names = ["EAST", "SOUTH-EAST", "SOUTH", "SOUTH-WEST", "WEST", "NORTH-WEST", "NORTH", "NORTH-EAST"]
+    var idx = int(math.round((deg + 360.0) / 45.0)) % 8
+    return names[idx]
+}
+
+fn update_waves(dt: float) {
+    if not is_night or game_over {
+        return
+    }
+    if waves_enabled and waves_left > 0 {
+        if not warned and cycle_time >= next_wave_t - 3.0 {
+            warned = true
+            pending_angle = math.random() * math.tau()
+            warn_angle = pending_angle
+            warn_t = 6.0
+            show_banner("WAVE " + str(waves_spawned + 1), "shadows from the " + compass(pending_angle), vec3(1.0, 0.4, 0.5))
+            if sound {
+                audio.play("assets/audio/wave.wav")
+            }
+        }
+        if cycle_time >= next_wave_t {
+            let size = 3 + 2 * night + wave_in_night
+            queue += size
+            last_wave_size = size
+            queue_angle = pending_angle
+            queue_brute_chance = math.min(0.35, 0.05 * float(night) + 0.04 * float(wave_in_night))
+            waves_left -= 1
+            wave_in_night += 1
+            waves_spawned += 1
+            next_wave_t += wave_gap
+            warned = false
+        }
+    }
+    if queue > 0 {
+        queue_t -= dt
+        if queue_t <= 0.0 {
+            queue_t = 0.3
+            queue -= 1
+            let a = queue_angle + (math.random() - 0.5) * 0.7
+            let r = SPAWN_R + math.random() * 1.0
+            spawn_creature(vec3(math.cos(a) * r, 0, math.sin(a) * r), math.random() < queue_brute_chance)
+        }
+    }
+}
+
+fn apply_daylight(t: float) {
+    let d = daylight
+    if sky.valid() {
+        let moon = vec3(0.42, 0.52, 1.0)
+        let sun = vec3(1.0, 0.86, 0.68)
+        let dawn_tint = vec3(1.0, 0.5, 0.3)
+        var col = moon.lerp(sun, d)
+        let edge = d * (1.0 - d) * 4.0
+        col = col.lerp(dawn_tint, edge * 0.6)
+        sky.light_color = col
+        sky.light_intensity = math.lerp(0.45, 2.0, d)
+        var yaw = 0.6 + t * 0.01
+        var pitch = -0.95
+        if not is_night {
+            let k = math.clamp((cycle_time - night_length) / day_length, 0.0, 1.0)
+            yaw = -1.3 + 2.6 * k
+            pitch = -0.35 - 0.75 * math.sin(k * math.pi())
+        }
+        sky.rotation = quat.from_euler(pitch, yaw, 0.0)
+    }
+    if math.abs(d - last_env_daylight) > 0.01 {
+        last_env_daylight = d
+        let night_sky = vec3(0.008, 0.01, 0.025)
+        let day_sky = vec3(0.16, 0.2, 0.28)
+        let edge = d * (1.0 - d) * 4.0
+        let sky_col = night_sky.lerp(day_sky, d).lerp(vec3(0.3, 0.12, 0.1), edge * 0.5)
+        env.set_clear_color(sky_col)
+        env.set_ibl_intensity(math.lerp(0.06, 0.45, d))
+        for k in 0..fogent.len() {
+            // Fog is unlit and colored like the sky, so the world fades
+            // into the night at its edge.
+            fogent[k].color = sky_col * 0.2
+            fogent[k].emissive = sky_col * 1.1
+        }
+    }
+}
+
+fn animate_world(t: float) {
+    if time.frame() % 2 == 0 {
+        for k in 0..fogent.len() {
+            let b = fogbase[k]
+            let ph = float(k) * 1.7
+            fogent[k].position = b + vec3(math.sin(t * 0.13 + ph) * 0.9, 0, math.cos(t * 0.11 + ph) * 0.9)
+        }
+    }
+    for k in 0..glowent.len() {
+        glowent[k].light_intensity = 1.6 + 0.7 * math.sin(t * 1.3 + glowphase[k])
+    }
+}
+
+fn show_banner(title: str, sub: str, color: vec3) {
+    banner = title
+    banner_sub = sub
+    banner_t = 3.5
+    banner_color = color
+}
+
+// ============================================================ input
+
+fn update_cursor() {
+    let m = input.mouse_position()
+    if m.x != 0.0 or m.y != 0.0 {
+        let o = camera.position()
+        let d = camera.screen_ray(m)
+        if d.y < -0.01 {
+            let k = (FLY_H - o.y) / d.y
+            var p = o + d * k
+            p.y = 0.0
+            let r = p.length()
+            if r > MAP_R {
+                p = p * (MAP_R / r)
+            }
+            cursor = p
+        }
+    }
+    mode = 0
+    if input.mouse_down(0) {
+        mode = 1
+    } else if input.mouse_down(1) {
+        mode = 2
+    }
+}
+
+fn handle_requests() {
+    if spawn_request > 0 {
+        let n = math.min(spawn_request, 60)
+        spawn_request = 0
+        for i in 0..n {
+            spawn_creature(spawn_at + rand_ring(0.0, 0.6), spawn_brute)
+        }
+    }
+}
+
+// ============================================================ main loop
+
+fn on_update(dt: float) {
+    let t = time.elapsed()
+    if not game_over {
+        handle_requests()
+        update_cursor()
+        update_cycle(dt)
+        update_waves(dt)
+    } else {
+        if input.key_pressed("R") {
+            scene.load("scenes/main.scene.ron")
+        }
+        mode = 0
+    }
+    build_grid()
+    update_boids(dt, t)
+    update_creatures(dt, t)
+    if not game_over {
+        combat(dt)
+        update_towers(dt, t)
+    }
+    update_sparks(dt)
+    write_boids(t)
+    apply_daylight(t)
+    animate_world(t)
+    draw_hud(dt)
+}
+
+// ============================================================ HUD
+
+fn two(v: int) -> str {
+    if v < 10 {
+        return "0" + str(v)
+    }
+    return str(v)
+}
+
+fn draw_hud(dt: float) {
+    let size = ui.screen_size()
+    let w = size.x
+    let h = size.y
+    let gold = vec3(1.0, 0.85, 0.45)
+    let pale = vec3(0.75, 0.8, 0.95)
+
+    // Status panel.
+    ui.rect(vec2(16, 16), vec2(270, 104), vec3(0.02, 0.02, 0.05), 0.55)
+    ui.circle(vec2(36, 40), 7.0, gold, 1.0)
+    ui.text("SWARM  " + str(swarm_count), vec2(52, 28), 22.0, gold)
+    ui.rect(vec2(28, 58), vec2(246, 5), vec3(0.15, 0.13, 0.1), 0.8)
+    ui.rect(vec2(28, 58), vec2(246.0 * float(swarm_count) / float(max_boids), 5), gold, 0.9)
+    let hours = int(clock)
+    let minutes = int((clock - float(hours)) * 60.0)
+    var phase = "NIGHT"
+    if not is_night {
+        phase = "DAY"
+        if daylight < 0.99 {
+            phase = "DAWN"
+        }
+    }
+    ui.text("NIGHT " + str(night) + " / " + str(nights_to_win), vec2(28, 70), 18.0, pale)
+    ui.text_right(two(hours) + ":" + two(minutes) + "  " + phase, vec2(274, 70), 18.0, pale)
+    ui.text("shadows " + str(creatures_alive) + "   slain " + str(kills), vec2(28, 94), 15.0, vec3(0.7, 0.55, 0.8))
+
+    // Lantern bars above the towers.
+    for k in 0..tpos.len() {
+        let sp = camera.world_to_screen(tpos[k] + vec3(0, 5.2, 0))
+        if sp.x >= 0.0 and sp.y >= 0.0 and sp.x <= w and sp.y <= h {
+            let bw = 70.0
+            let x0 = sp.x - bw * 0.5
+            if tlost[k] {
+                ui.text_centered("DARK", vec2(sp.x, sp.y - 4.0), 15.0, vec3(0.5, 0.45, 0.55))
+            } else {
+                let l = tlight[k]
+                ui.rect(vec2(x0 - 2.0, sp.y - 2.0), vec2(bw + 4.0, 11), vec3(0.02, 0.02, 0.04), 0.7)
+                let col = vec3(1.0, 0.25, 0.2).lerp(gold, l)
+                ui.rect(vec2(x0, sp.y), vec2(bw * l, 7), col, 0.95)
+                if tcharge[k] > 0.0 {
+                    ui.rect(vec2(x0, sp.y + 9.0), vec2(bw * tcharge[k], 3), vec3(0.4, 0.9, 1.0), 0.9)
+                }
+                for p in 0..tlevel[k] {
+                    ui.circle(vec2(x0 + 4.0 + float(p) * 9.0, sp.y - 8.0), 3.0, gold, 0.9)
+                }
+            }
+        }
+    }
+
+    // Minimap.
+    let mc = vec2(w - 104.0, 104.0)
+    let mr = 88.0
+    let sc = mr / 34.0
+    ui.circle(mc, mr, vec3(0.02, 0.025, 0.05), 0.75)
+    ui.ring(mc, mr, 2.0, vec3(0.3, 0.32, 0.45))
+    ui.ring(mc, MAP_R * sc, 1.0, vec3(0.15, 0.16, 0.25))
+    for k in 0..tpos.len() {
+        let mp = mc + vec2(tpos[k].x, tpos[k].z) * sc
+        if tlost[k] {
+            ui.circle(mp, 4.0, vec3(0.3, 0.28, 0.32), 1.0)
+        } else {
+            ui.circle(mp, tower_radius(k) * sc, gold, 0.18)
+            ui.circle(mp, 4.5, gold, 1.0)
+        }
+    }
+    for c in 0..cent.len() {
+        let mp = mc + vec2(cpos[c].x, cpos[c].z) * sc
+        var r = 2.2
+        if ckind[c] == 1 {
+            r = 3.5
+        }
+        ui.circle(mp, r, vec3(0.9, 0.15, 0.3), 1.0)
+    }
+    if swarm_count > 0 {
+        let cm = mc + vec2(centroid.x, centroid.z) * sc
+        ui.circle(cm, math.max(3.0, swarm_radius * sc), vec3(1.0, 0.9, 0.5), 0.3)
+        var i = 0
+        while i < swarm_count {
+            ui.circle(mc + vec2(bpos[i].x, bpos[i].z) * sc, 1.2, vec3(1.0, 0.9, 0.55), 0.9)
+            i += 9
+        }
+    }
+    ui.ring(mc + vec2(cursor.x, cursor.z) * sc, 4.0, 1.0, vec3(1, 1, 1))
+    if warn_t > 0.0 {
+        warn_t -= dt
+        let blink = math.sin(warn_t * 10.0) > 0.0
+        if blink {
+            let dir = vec2(math.cos(warn_angle), math.sin(warn_angle))
+            ui.line(mc + dir * (mr - 18.0), mc + dir * (mr + 6.0), 4.0, vec3(1.0, 0.3, 0.4))
+        }
+    }
+    ui.text_centered("MAP", vec2(mc.x, mc.y + mr + 4.0), 13.0, vec3(0.5, 0.5, 0.65))
+
+    // Cursor reticle and controls.
+    let m = input.mouse_position()
+    var rr = 14.0
+    var mode_name = "CRUISE"
+    var mode_col = pale
+    if mode == 1 {
+        rr = 7.0
+        mode_name = "GATHER - ATTACK"
+        mode_col = vec3(1.0, 0.55, 0.3)
+    } else if mode == 2 {
+        rr = 26.0
+        mode_name = "SPREAD - ILLUMINATE"
+        mode_col = vec3(0.5, 0.9, 1.0)
+    }
+    if m.x != 0.0 or m.y != 0.0 {
+        ui.ring(m, rr, 1.5, mode_col)
+    }
+    ui.text_centered(mode_name, vec2(w * 0.5, h - 56.0), 18.0, mode_col)
+    ui.text_centered("LMB gather   RMB spread   wheel zoom   WASD pan   Q/E rotate", vec2(w * 0.5, h - 30.0), 14.0, vec3(0.45, 0.47, 0.6))
+
+    // Banner.
+    if banner_t > 0.0 {
+        banner_t -= dt
+        let a = math.clamp(banner_t, 0.0, 1.0)
+        ui.text_centered(banner, vec2(w * 0.5, h * 0.18), 40.0, banner_color * a)
+        if banner_sub != "" {
+            ui.text_centered(banner_sub, vec2(w * 0.5, h * 0.18 + 48.0), 18.0, pale * a)
+        }
+    }
+
+    // End screens.
+    if game_over {
+        ui.rect(vec2(0, 0), size, vec3(0, 0, 0.02), 0.55)
+        if won {
+            ui.text_centered("THE LIGHT ENDURES", vec2(w * 0.5, h * 0.36), 54.0, gold)
+        } else {
+            ui.text_centered("SWALLOWED BY THE DARK", vec2(w * 0.5, h * 0.36), 54.0, vec3(0.9, 0.3, 0.35))
+        }
+        ui.text_centered("nights survived " + str(night - 1 + int(won)) + "    shadows slain " + str(kills) + "    fireflies " + str(swarm_count), vec2(w * 0.5, h * 0.36 + 72.0), 20.0, pale)
+        ui.text_centered("press R to play again", vec2(w * 0.5, h * 0.36 + 110.0), 18.0, vec3(0.6, 0.6, 0.75))
+    }
+}

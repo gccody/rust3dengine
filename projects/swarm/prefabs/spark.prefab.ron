@@ -1,0 +1,20 @@
+#![enable(implicit_some)]
+// A burst particle released when a creature dissolves (pooled, hidden
+// until used).
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Spark",
+      transform: (translation: (0.0, -50.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.2, 0.2, 0.2)),
+      mesh_renderer: (
+        mesh: Primitive(Sphere),
+        material: (base_color: (0.6, 0.3, 1.0, 1.0), emissive: (0.7, 0.35, 1.0), emissive_strength: 6.0),
+        cast_shadows: false,
+        visible: false,
+      ),
+    ),
+  ],
+)

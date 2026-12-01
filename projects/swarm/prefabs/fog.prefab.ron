@@ -1,0 +1,20 @@
+#![enable(implicit_some)]
+// A bank of fog at the edge of the world: a big flattened sphere colored
+// like the night sky so the world fades into it.
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Fog",
+      tags: ["fog"],
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (7.0, 2.2, 7.0)),
+      mesh_renderer: (
+        mesh: Primitive(Sphere),
+        material: (base_color: (0.002, 0.002, 0.005, 1.0), roughness: 1.0, metallic: 0.0, emissive: (0.009, 0.011, 0.028), emissive_strength: 1.0),
+        cast_shadows: false,
+      ),
+    ),
+  ],
+)
