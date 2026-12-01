@@ -65,6 +65,8 @@ nothing matches; check with `e.valid()`.
 | `visible` | `bool` | Mesh visibility. |
 | `light_color` | `vec3` | Point or directional light color. |
 | `light_intensity` | `float` | Point or directional light intensity. |
+| `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
+| `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
 
 ### Methods
 
@@ -156,6 +158,23 @@ Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids.
 (spatial), `audio.play_looped(path, volume: float) -> int`,
 `audio.stop(voice)`, `audio.is_playing(voice) -> bool`,
 `audio.set_volume(voice, volume)`, `audio.set_master_volume(volume)`.
+
+Continuous sounds that follow gameplay (engine loops, tire screech):
+
+| Function | Description |
+|----------|-------------|
+| `audio.play_looped_at(path, position: vec3, volume: float) -> int` | Spatial looping voice. |
+| `audio.set_pitch(voice, pitch: float)` | Playback rate while playing (1 = original; clamped to 0.05..8, must be > 0), e.g. engine RPM. |
+| `audio.set_position(voice, position: vec3)` | Move a spatial voice (call every frame to follow a vehicle). |
+
+```spark
+var engine = -1
+fn on_start() { engine = audio.play_looped_at("assets/audio/engine.wav", self.position, 0.8) }
+fn on_update(dt: float) {
+    audio.set_pitch(engine, 0.7 + self.velocity.length() / 40.0)
+    audio.set_position(engine, self.position)
+}
+```
 
 ## `ui` (HUD)
 

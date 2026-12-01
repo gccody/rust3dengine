@@ -338,6 +338,9 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_misc(&mut r)?;
     register_ui(&mut r)?;
     register_camera(&mut r)?;
+    register_voice_control(&mut r)?;
+    register_camera_fov(&mut r)?;
+    register_mesh_flags(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -415,7 +418,10 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
-            Ok(Value::Vec3(s.world.world_affine(id).translation.into()))
+            // Only this entity's ancestor chain, not the whole world.
+            Ok(Value::Vec3(
+                s.world.compute_global_transform(id).translation(),
+            ))
         }
     ));
     for (name, dir) in [
@@ -430,7 +436,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             move |s: &mut GameState, a: &[Value]| {
                 let id = entity(a, 0)?;
                 alive(s, id)?;
-                let (_, rot, _) = s.world.world_affine(id).to_scale_rotation_translation();
+                let rot = s.world.compute_global_transform(id).to_transform().rotation;
                 Ok(Value::Vec3((rot * dir).normalize_or_zero()))
             }
         ));
@@ -1862,6 +1868,120 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let visible = world_to_screen(&game_camera(&s.world), p, size)
                 .is_some_and(|q| q.x >= 0.0 && q.y >= 0.0 && q.x <= size.x && q.y <= size.y);
             Ok(Value::Bool(visible))
+        }
+    ));
+    Ok(())
+}
+
+/// Voice control for continuous sounds whose parameters follow gameplay
+/// (engine loops whose pitch tracks the RPM, spatial loops that follow a
+/// moving vehicle). Kept separate from `register_audio` so the one-shot API
+/// stays small.
+fn register_voice_control(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "audio",
+        "set_pitch",
+        &[Type::Int, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = voice(a, 0)?;
+            let pitch = finite_f32(float(a, 1)?, "pitch")?;
+            if pitch <= 0.0 {
+                return Err(format!("pitch must be > 0, got {pitch}"));
+            }
+            s.audio.set_voice_pitch(v, pitch);
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "audio",
+        "set_position",
+        &[Type::Int, Type::Vec3],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = voice(a, 0)?;
+            let pos = finite3(vec3(a, 1)?, "position")?;
+            s.audio.set_voice_position(v, pos);
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "audio",
+        "play_looped_at",
+        &[Type::Str, Type::Vec3, Type::Float],
+        Type::Int,
+        |s: &mut GameState, a: &[Value]| {
+            let path = string(a, 0)?.to_string();
+            let pos = finite3(vec3(a, 1)?, "position")?;
+            let volume = finite_f32(float(a, 2)?, "volume")?.max(0.0);
+            ensure_clip(s, &path)?;
+            let v = s
+                .audio
+                .play(
+                    &path,
+                    PlayParams {
+                        looping: true,
+                        volume,
+                        position: Some(pos),
+                        ..PlayParams::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(voice_value(v))
+        }
+    ));
+    Ok(())
+}
+
+/// Smallest vertical field of view accepted by the `fov` property (degrees).
+pub const MIN_FOV_DEGREES: f32 = 1.0;
+/// Largest vertical field of view accepted by the `fov` property (degrees).
+pub const MAX_FOV_DEGREES: f32 = 170.0;
+
+/// `fov`: the vertical field of view of an entity's camera, so games can
+/// widen the view with speed (racing) or zoom in (aiming).
+fn register_camera_fov(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.property(
+        Type::Entity,
+        "fov",
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            s.world
+                .get::<ember_core::Camera>(id)
+                .map(|c| Value::Float(f64::from(c.fov_y_degrees)))
+                .ok_or_else(|| format!("entity {id} has no camera"))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let fov = finite_f32(float(a, 1)?, "fov")?.clamp(MIN_FOV_DEGREES, MAX_FOV_DEGREES);
+            let mut cam = s
+                .world
+                .get_mut::<ember_core::Camera>(id)
+                .ok_or_else(|| format!("entity {id} has no camera"))?;
+            cam.fov_y_degrees = fov;
+            unit()
+        }
+    ));
+    Ok(())
+}
+
+/// `cast_shadows`: lets scripts that build geometry at run time (roads,
+/// decals, ground tiles) keep flat pieces out of the shadow maps, as the
+/// scene file can.
+fn register_mesh_flags(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.property(
+        Type::Entity,
+        "cast_shadows",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| Ok(Value::Bool(
+            mesh_renderer(s, entity(a, 0)?)?.cast_shadows
+        )),
+        |s: &mut GameState, a: &[Value]| {
+            let v = boolean(a, 1)?;
+            edit_mesh(s, entity(a, 0)?, |m| m.cast_shadows = v)
         }
     ));
     Ok(())

@@ -106,11 +106,13 @@ pub fn sanitize_file_stem(name: &str) -> String {
 /// Returns `true` for project files that belong in the bundle.
 pub fn is_packable(path: &str) -> bool {
     let first = path.split('/').next().unwrap_or("");
-    let excluded_dirs = ["target", "dist", "export", "build"];
+    // Build output and authoring tools never ship with the game.
+    let excluded_dirs = ["target", "dist", "export", "build", "tools"];
     if excluded_dirs.contains(&first) || path.split('/').any(|seg| seg.starts_with('.')) {
         return false;
     }
-    !(path.ends_with(".pak") || path.ends_with(".tmp") || path.ends_with('~'))
+    let excluded_ext = [".pak", ".tmp", ".py", ".sh", ".ps1", ".bat"];
+    !(excluded_ext.iter().any(|e| path.ends_with(e)) || path.ends_with('~'))
 }
 
 /// Default location of the player binary: next to the running executable.
@@ -227,6 +229,9 @@ mod tests {
         assert!(!is_packable("assets/.cache/x"));
         assert!(!is_packable("old.pak"));
         assert!(!is_packable("dist/game"));
+        assert!(!is_packable("tools/gen_sfx.py"));
+        assert!(!is_packable("scripts/helper.py"));
+        assert!(is_packable("assets/tools.png"));
     }
 
     fn fake_player(dir: &Path) -> PathBuf {

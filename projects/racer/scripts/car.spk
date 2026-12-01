@@ -1,0 +1,749 @@
+// Apex Drift vehicle: one dynamic rigid body held up by four raycast wheels.
+//
+// Physics (on_fixed_update):
+//   * suspension - a ray per wheel from the chassis corner along -up; spring
+//     + damper force (damping from `velocity_at_point`) at the mount point
+//   * anti-roll bars move load between the wheels of an axle
+//   * tires - drive/brake force along the ground-projected wheel forward
+//     axis, lateral force that cancels sideways velocity, both limited by a
+//     friction circle (grip x load); grass and dirt reduce grip
+//   * speed-sensitive steering, downforce, air control (self-levelling)
+//   * handbrake drift: rear grip drops, a yaw assist holds the slide and a
+//     charge builds; releasing it fires a mini-turbo (2 levels)
+// The race director (race.spk, lower entity id, so it runs first every
+// step) writes `steer_in`/`throttle_in`/`brake_in`/`drift_in` for AI cars.
+//
+// Visuals and sound (on_update): wheels spin, steer and follow the
+// suspension; brake lights, boost flame, drift sparks; engine pitch follows
+// a fake gearbox, tire screech follows the slip.
+
+export var ai: bool = false
+export var auto: bool = false            // player driven by the AI (autopilot / after finishing)
+export var driver: str = "Driver"
+export var color: vec3 = vec3(0.8, 0.8, 0.8)
+export var can_drive: bool = false
+
+// ---- tuning
+export var engine_accel: float = 15.0    // m/s^2 at standstill
+export var max_speed: float = 44.0       // m/s (~158 km/h)
+export var reverse_speed: float = 11.0
+export var brake_accel: float = 26.0
+export var boost_accel: float = 16.0
+export var boost_top: float = 1.22       // top speed factor while boosting
+export var grip: float = 1.7             // tire friction coefficient
+export var drift_grip: float = 0.3       // rear grip factor while drifting
+export var drift_yaw: float = 20.0       // drift controller gain (1/s)
+export var spring: float = 26000.0       // N/m per wheel
+export var damper: float = 2100.0        // N s/m per wheel
+export var rest_length: float = 0.38
+export var wheel_radius: float = 0.34
+export var anti_roll: float = 12000.0    // N/m
+export var downforce: float = 1.4        // N per (m/s)^2
+export var lateral_stiffness: float = 0.7
+export var power_scale: float = 1.0      // rubber banding (race.spk)
+export var top_scale: float = 1.0
+
+// ---- inputs (AI: written by race.spk; player: keyboard)
+export var steer_in: float = 0.0
+export var throttle_in: float = 0.0
+export var brake_in: float = 0.0
+export var drift_in: bool = false
+
+// ---- state (read by race.spk, the HUD, the camera and tests)
+export var speed: float = 0.0            // forward speed, m/s
+export var grounded: int = 0             // wheels touching the ground
+export var drifting: bool = false
+export var drift_charge: float = 0.0
+export var drift_level: int = 0
+export var boost_time: float = 0.0
+export var boosts: int = 0               // mini-turbos and pads triggered
+export var air_time: float = 0.0
+export var landings: int = 0
+export var land_impact: float = 0.0      // last landing strength (camera shake)
+export var upside_time: float = 0.0
+export var stuck_time: float = 0.0
+export var lap: int = 0                  // 0 = before the start line, then the current lap
+export var next_cp: int = 0
+export var finished: bool = false
+export var finish_time: float = 0.0
+export var lap_start: float = 0.0
+export var last_lap: float = 0.0
+export var best_lap: float = 0.0
+export var missed_cp_time: float = 0.0   // > 0 shows "missed checkpoint"
+export var reset_request: bool = false
+export var throttle_now: float = 0.0
+export var brake_now: float = 0.0
+export var steer_now: float = 0.0
+export var slip: float = 0.0             // sideways sliding speed at the tires (m/s)
+export var surface_now: int = 0          // 0 road, 1 grass, 2 dirt
+export var impacts: int = 0
+
+var mass = 0.0
+var mounts: [vec3] = []
+var mount_world: [vec3] = []
+var wheels: [entity] = []
+var comp: [float] = []
+var hit_len: [float] = []
+var vis_len: [float] = []
+var on_ground: [bool] = []
+var contact: [vec3] = []
+var normal: [vec3] = []
+var load: [float] = []
+var surface: [int] = []
+var spin: [float] = []
+var steer = 0.0
+var steer_angle = 0.0
+var steer_cmd = 0.0
+var throttle_cmd = 0.0
+var brake_cmd = 0.0
+var drift_cmd = false
+var drift_dir = 0.0
+var prev_vdir = vec3(0, 0, 0)
+var drift_entry_speed = 0.0
+var race: entity
+var checkpoints: [entity] = []
+var tail: entity
+var flame: entity
+var spark_l: entity
+var spark_r: entity
+var braking_lit = false
+var flame_on = false
+var sparks_on = false
+var spark_level = -1
+var engine_voice = -1
+var tire_voice = -1
+var wind_voice = -1
+var impact_cooldown = 0.0
+var level_sound = 0
+
+let HALF_PI = 1.5707963
+
+fn approach(a: float, b: float, step: float) -> float {
+    if a < b {
+        return math.min(a + step, b)
+    }
+    return math.max(a - step, b)
+}
+
+fn on_start() {
+    race = world.find("Race")
+    mounts = [vec3(-0.8, -0.1, -1.2), vec3(0.8, -0.1, -1.2), vec3(-0.8, -0.1, 1.15), vec3(0.8, -0.1, 1.15)]
+    wheels = [self, self, self, self]
+    for i in 0..4 {
+        mount_world.push(vec3.zero())
+        comp.push(0.0)
+        hit_len.push(rest_length)
+        vis_len.push(rest_length)
+        on_ground.push(false)
+        contact.push(vec3.zero())
+        normal.push(vec3.up())
+        load.push(0.0)
+        surface.push(0)
+        spin.push(0.0)
+    }
+    for c in self.children() {
+        let n = c.name
+        if n == "WheelFL" {
+            wheels[0] = c
+        } else if n == "WheelFR" {
+            wheels[1] = c
+        } else if n == "WheelRL" {
+            wheels[2] = c
+        } else if n == "WheelRR" {
+            wheels[3] = c
+        } else if n == "Body" or n == "Nose" {
+            c.color = color
+        } else if n == "TailLights" {
+            tail = c
+        } else if n == "Flame" {
+            flame = c
+        } else if n == "SparkL" {
+            spark_l = c
+        } else if n == "SparkR" {
+            spark_r = c
+        }
+    }
+    checkpoints = world.find_all("checkpoint")
+    start_audio()
+}
+
+fn start_audio() {
+    if ai {
+        engine_voice = audio.play_looped_at("assets/audio/engine_loop.wav", self.position, 0.9)
+        tire_voice = audio.play_looped_at("assets/audio/tire_screech.wav", self.position, 0.0)
+    } else {
+        engine_voice = audio.play_looped("assets/audio/engine_loop.wav", 0.45)
+        tire_voice = audio.play_looped("assets/audio/tire_screech.wav", 0.0)
+        wind_voice = audio.play_looped("assets/audio/wind_loop.wav", 0.0)
+    }
+}
+
+fn on_destroy() {
+    for v in [engine_voice, tire_voice, wind_voice] {
+        if v >= 0 {
+            audio.stop(v)
+        }
+    }
+}
+
+fn read_inputs() {
+    if ai or auto {
+        steer_cmd = math.clamp(steer_in, -1.0, 1.0)
+        throttle_cmd = math.clamp(throttle_in, 0.0, 1.0)
+        brake_cmd = math.clamp(brake_in, 0.0, 1.0)
+        drift_cmd = drift_in
+        return
+    }
+    steer_cmd = math.clamp(input.axis("A", "D") + input.axis("Left", "Right"), -1.0, 1.0)
+    throttle_cmd = 0.0
+    if input.key_down("W") or input.key_down("Up") {
+        throttle_cmd = 1.0
+    }
+    brake_cmd = 0.0
+    if input.key_down("S") or input.key_down("Down") {
+        brake_cmd = 1.0
+    }
+    drift_cmd = input.key_down("Space") or input.key_down("Shift")
+}
+
+fn surface_of(e: entity) -> int {
+    if not e.valid() {
+        return 0
+    }
+    if e.has_tag("grass") {
+        return 1
+    }
+    if e.has_tag("dirt") {
+        return 2
+    }
+    return 0
+}
+
+fn on_fixed_update(dt: float) {
+    if mass <= 0.0 {
+        mass = self.mass
+        if mass <= 0.0 {
+            return
+        }
+    }
+    let rot = self.rotation
+    let pos = self.position
+    let fwd = rot * vec3(0, 0, -1)
+    let right = rot * vec3(1, 0, 0)
+    let up = rot * vec3(0, 1, 0)
+    let vel = self.velocity
+    let spd = vel.length()
+    read_inputs()
+    throttle_now = throttle_cmd
+    brake_now = brake_cmd
+    steer_now = steer_cmd
+
+    // Steering: smoothed, faster when returning to centre, narrower at speed.
+    var rate = 3.5
+    if math.abs(steer_cmd) < math.abs(steer) or steer_cmd * steer < 0.0 {
+        rate = 6.0
+    }
+    steer = approach(steer, steer_cmd, rate * dt)
+    let fwd_speed = vel.dot(fwd)
+    speed = fwd_speed
+    let speed_frac = math.clamp(math.abs(fwd_speed) / max_speed, 0.0, 1.0)
+    steer_angle = steer * math.lerp(0.55, 0.15, speed_frac)
+
+    // ---- suspension rays
+    let ray_len = rest_length + wheel_radius
+    var count = 0
+    for i in 0..4 {
+        let m = pos + rot * mounts[i]
+        mount_world[i] = m
+        if physics.raycast_from(self, m, -up, ray_len) {
+            let d = physics.hit_distance()
+            contact[i] = physics.hit_point()
+            normal[i] = physics.hit_normal()
+            surface[i] = surface_of(physics.hit_entity())
+            let c = ray_len - d
+            let closing = self.velocity_at_point(m).dot(up)
+            var f = spring * c - damper * closing
+            if f < 0.0 {
+                f = 0.0
+            }
+            comp[i] = c
+            hit_len[i] = d - wheel_radius
+            on_ground[i] = true
+            load[i] = f
+            count += 1
+        } else {
+            comp[i] = 0.0
+            hit_len[i] = rest_length
+            on_ground[i] = false
+            load[i] = 0.0
+        }
+    }
+    grounded = count
+
+    // ---- anti-roll bars
+    let ar_front = (comp[0] - comp[1]) * anti_roll
+    let ar_rear = (comp[2] - comp[3]) * anti_roll
+    if on_ground[0] and on_ground[1] {
+        load[0] = math.max(load[0] + ar_front, 0.0)
+        load[1] = math.max(load[1] - ar_front, 0.0)
+    }
+    if on_ground[2] and on_ground[3] {
+        load[2] = math.max(load[2] + ar_rear, 0.0)
+        load[3] = math.max(load[3] - ar_rear, 0.0)
+    }
+    for i in 0..4 {
+        if on_ground[i] and load[i] > 0.0 {
+            self.apply_force_at_point(up * load[i], mount_world[i])
+        }
+    }
+
+    // ---- longitudinal command (m/s^2 for the whole car)
+    var top = max_speed * top_scale
+    if boost_time > 0.0 {
+        top = top * boost_top
+    }
+    var accel = 0.0
+    if can_drive {
+        if throttle_cmd > 0.0 {
+            if fwd_speed < -1.0 {
+                accel = brake_accel * throttle_cmd
+            } else {
+                let r = math.clamp(fwd_speed / top, 0.0, 1.0)
+                accel = engine_accel * power_scale * throttle_cmd * (1.0 - r * r)
+            }
+        }
+        if brake_cmd > 0.0 {
+            if fwd_speed > 1.0 {
+                accel -= brake_accel * brake_cmd
+            } else {
+                let r = math.clamp(-fwd_speed / reverse_speed, 0.0, 1.0)
+                accel -= engine_accel * 0.6 * brake_cmd * (1.0 - r)
+            }
+        }
+        if throttle_cmd == 0.0 and brake_cmd == 0.0 {
+            accel = -fwd_speed * 0.18
+        }
+        if boost_time > 0.0 {
+            accel += boost_accel * (1.0 - math.clamp((fwd_speed - top) / 4.0, 0.0, 1.0))
+        }
+        if fwd_speed > top + 0.5 {
+            accel = math.min(accel, -(fwd_speed - top) * 0.6)
+        }
+    } else {
+        // Held on the grid (countdown) or parked after the race.
+        accel = math.clamp(-fwd_speed * 6.0, -brake_accel, brake_accel)
+    }
+
+    // ---- drift / mini-turbo
+    if can_drive {
+        update_drift(dt, fwd_speed, up, count, fwd, vel)
+    }
+
+    // ---- tires
+    var slip_sum = 0.0
+    var surf = 0
+    if count > 0 {
+        let quarter = mass * 0.25
+        for i in 0..4 {
+            if not on_ground[i] {
+                continue
+            }
+            let n = normal[i]
+            var wf = fwd
+            if i < 2 {
+                wf = quat.from_axis_angle(up, -steer_angle) * fwd
+            }
+            wf = (wf - n * wf.dot(n)).normalized()
+            let wr = wf.cross(n)
+            let pv = self.velocity_at_point(contact[i])
+            let v_lat = pv.dot(wr)
+            var g = grip
+            if surface[i] == 1 {
+                g = g * 0.55
+                surf = 1
+            } else if surface[i] == 2 {
+                g = g * 0.8
+                if surf == 0 {
+                    surf = 2
+                }
+            }
+            if drifting {
+                if i >= 2 {
+                    g = g * drift_grip
+                } else {
+                    g = g * 0.8
+                }
+            }
+            var f_lat = -v_lat * quarter / dt * lateral_stiffness
+            var f_long = mass * accel / float(count)
+            if surface[i] == 1 {
+                // grass drags the car down
+                f_long -= pv.dot(wf) * quarter * 0.35
+            }
+            let limit = g * math.max(load[i], quarter * 3.0)
+            let total = math.sqrt(f_lat * f_lat + f_long * f_long)
+            if total > limit {
+                let k = limit / total
+                f_lat = f_lat * k
+                f_long = f_long * k
+            }
+            slip_sum += math.abs(v_lat)
+            let m = mounts[i]
+            let app = pos + rot * vec3(m.x, -0.2, m.z)
+            self.apply_force_at_point(wr * f_lat + wf * f_long, app)
+        }
+        slip = slip_sum / float(count)
+        // downforce keeps the car planted at speed
+        if count >= 2 {
+            self.apply_force(up * (-downforce * spd * spd * mass / 650.0))
+        }
+    } else {
+        slip = 0.0
+    }
+    surface_now = surf
+
+    // ---- air control and landing
+    if count == 0 {
+        air_time += dt
+        let axis = up.cross(vec3(0, 1, 0))
+        let av = self.angular_velocity
+        let tumble = av - up * av.dot(up)
+        self.apply_torque(axis * (mass * 2.5) - tumble * (mass * 0.5) + up * (-steer_cmd * mass * 1.2))
+    } else {
+        if air_time > 0.35 {
+            landings += 1
+            land_impact = math.clamp(air_time, 0.0, 1.5)
+            if count >= 2 {
+                audio.play_at("assets/audio/land.wav", pos)
+            }
+        }
+        air_time = 0.0
+    }
+
+    // ---- boost timer, recovery bookkeeping
+    if boost_time > 0.0 {
+        boost_time = math.max(boost_time - dt, 0.0)
+    }
+    if up.y < 0.3 {
+        upside_time += dt
+    } else {
+        upside_time = 0.0
+    }
+    if can_drive and (throttle_cmd > 0.5 or brake_cmd > 0.5) and spd < 1.5 {
+        stuck_time += dt
+    } else {
+        stuck_time = 0.0
+    }
+    if impact_cooldown > 0.0 {
+        impact_cooldown -= dt
+    }
+}
+
+// Signed angle (radians) from direction `a` to direction `b` around +Y,
+// positive clockwise seen from above (i.e. to the right).
+fn angle_right(a: vec3, b: vec3) -> float {
+    let fa = vec3(a.x, 0, a.z).normalized()
+    let fb = vec3(b.x, 0, b.z).normalized()
+    return math.atan2(-fa.cross(fb).y, fa.dot(fb))
+}
+
+fn update_drift(dt: float, fwd_speed: float, up: vec3, count: int, fwd: vec3, vel: vec3) {
+    let vdir = vel.normalized()
+    // how fast the path itself turns (right positive)
+    var path_rate = 0.0
+    if prev_vdir.length() > 0.5 {
+        path_rate = angle_right(prev_vdir, vdir) / dt
+    }
+    prev_vdir = vdir
+    if drift_cmd and not drifting and count >= 2 and fwd_speed > 11.0 and math.abs(steer_cmd) > 0.3 {
+        drifting = true
+        drift_dir = math.sign(steer_cmd)
+        drift_entry_speed = vel.length()
+        drift_charge = 0.0
+        drift_level = 0
+        level_sound = 0
+        // a little hop sells the start of the drift
+        self.apply_impulse(up * (mass * 1.0))
+    }
+    if not drifting {
+        return
+    }
+    if not drift_cmd or fwd_speed < 7.0 {
+        end_drift()
+        return
+    }
+    // Closed-loop slide: hold the nose at a target angle inside the path.
+    // Steering into the drift tightens it, steering out widens it.
+    let s = drift_dir
+    let slip_angle = angle_right(vdir, fwd)          // nose right of the path > 0
+    if slip_angle * s > 1.05 or slip_angle * s < -0.3 {
+        // spun past ~60 degrees or snapped the other way: the drift is lost
+        drifting = false
+        drift_charge = 0.0
+        drift_level = 0
+        return
+    }
+    // Front wheels counter-steer along the path (no tire yaw moment fighting
+    // the slide); the input only nudges them.
+    steer_angle = -slip_angle + steer * 0.1
+    let tight = math.clamp(0.5 + 0.5 * steer_cmd * s, 0.0, 1.0)
+    let target = s * (0.3 + 0.2 * tight)             // ~17..29 degrees
+    let rate_goal = path_rate + 4.0 * (target - slip_angle)
+    let yaw_rate = -self.angular_velocity.dot(up)     // right positive
+    self.apply_torque(up * (-(rate_goal - yaw_rate) * drift_yaw * mass))
+    if count >= 2 {
+        // Arcade carving: bend the path toward the inside (steering sets
+        // the radius) and keep most of the entry speed on the throttle.
+        let spd = vel.length()
+        let inward = vdir.cross(up).normalized() * s
+        let turn = math.lerp(0.1, 0.8, tight)         // rad/s of extra path rotation
+        self.apply_force(inward * (mass * spd * turn))
+        if throttle_cmd > 0.0 and spd < drift_entry_speed * 0.95 {
+            self.apply_force(vdir * (mass * 9.0 * throttle_cmd))
+        }
+    }
+    if count >= 2 and slip_angle * s > 0.1 {
+        drift_charge += dt * (0.75 + 0.5 * math.abs(steer_cmd))
+    }
+    if drift_charge >= 2.2 {
+        drift_level = 2
+    } else if drift_charge >= 1.0 {
+        drift_level = 1
+    }
+    if drift_level > level_sound {
+        level_sound = drift_level
+        if not ai {
+            audio.play("assets/audio/drift_charge.wav")
+        }
+    }
+}
+
+fn end_drift() {
+    if drift_level >= 1 {
+        var t = 0.9
+        if drift_level >= 2 {
+            t = 1.7
+        }
+        fire_boost(t)
+    }
+    drifting = false
+    drift_charge = 0.0
+    drift_level = 0
+    level_sound = 0
+}
+
+fn fire_boost(t: float) {
+    boost_time = math.max(boost_time, t)
+    boosts += 1
+    if ai {
+        audio.play_at("assets/audio/boost.wav", self.position)
+    } else {
+        audio.play("assets/audio/boost.wav")
+    }
+}
+
+// ---------------------------------------------------------------- race logic
+
+fn on_collision(other: entity) {
+    if other.has_tag("checkpoint") {
+        pass_checkpoint(other)
+    } else if other.has_tag("boost_pad") {
+        if can_drive {
+            fire_boost(1.4)
+        }
+    } else if other.has_tag("barrier") or other.has_tag("car") {
+        if impact_cooldown <= 0.0 and self.velocity.length() > 6.0 {
+            impact_cooldown = 0.4
+            impacts += 1
+            audio.play_at("assets/audio/impact.wav", self.position)
+        }
+    }
+}
+
+fn pass_checkpoint(cp: entity) {
+    if checkpoints.len() == 0 {
+        checkpoints = world.find_all("checkpoint")
+    }
+    let n = checkpoints.len()
+    var j = -1
+    for k in 0..n {
+        if checkpoints[k] == cp {
+            j = k
+        }
+    }
+    if j < 0 or finished or not race.valid() {
+        return
+    }
+    if j != next_cp {
+        // Re-crossing the previous checkpoint (e.g. after a reset) is fine;
+        // anything else means a checkpoint was skipped.
+        if j != (next_cp + n - 1) % n {
+            missed_cp_time = 2.5
+        }
+        return
+    }
+    let now = race.get_float("race_time")
+    if j == 0 {
+        if lap == 0 {
+            lap = 1
+            lap_start = 0.0
+        } else {
+            last_lap = now - lap_start
+            if best_lap <= 0.0 or last_lap < best_lap {
+                best_lap = last_lap
+            }
+            lap_start = now
+            lap += 1
+            if lap > race.get_int("laps") {
+                finished = true
+                finish_time = now
+                if not ai {
+                    audio.play("assets/audio/finish.wav")
+                }
+            } else if not ai {
+                audio.play("assets/audio/lap.wav")
+            }
+        }
+    } else if not ai {
+        audio.play("assets/audio/checkpoint.wav")
+    }
+    next_cp = (j + 1) % n
+}
+
+// ---------------------------------------------------------------- visuals & sound
+
+fn on_update(dt: float) {
+    if not ai and input.key_pressed("R") {
+        reset_request = true
+    }
+    if missed_cp_time > 0.0 {
+        missed_cp_time -= dt
+    }
+    update_wheels(dt)
+    update_effects()
+    update_audio()
+}
+
+fn update_wheels(dt: float) {
+    let t = math.clamp(dt * 30.0, 0.0, 1.0)
+    for i in 0..4 {
+        let w = wheels[i]
+        if w == self {
+            continue
+        }
+        vis_len[i] = math.lerp(vis_len[i], math.clamp(hit_len[i], 0.02, rest_length), t)
+        let m = mounts[i]
+        w.position = vec3(m.x, m.y - vis_len[i], m.z)
+        var roll = speed
+        if drifting and i >= 2 {
+            roll = speed * 1.4
+        }
+        spin[i] = spin[i] - roll * dt / wheel_radius
+        if spin[i] > 6.2831853 or spin[i] < -6.2831853 {
+            spin[i] = spin[i] % 6.2831853
+        }
+        var q = quat.from_axis_angle(vec3(1, 0, 0), spin[i]) * quat.from_axis_angle(vec3(0, 0, 1), HALF_PI)
+        if i < 2 {
+            q = quat.from_axis_angle(vec3(0, 1, 0), -steer_angle) * q
+        }
+        w.rotation = q
+    }
+}
+
+fn update_effects() {
+    let braking = brake_now > 0.0 and speed > 1.0
+    if tail.valid() and braking != braking_lit {
+        braking_lit = braking
+        if braking {
+            tail.emissive = vec3(9.0, 0.3, 0.2)
+        } else {
+            tail.emissive = vec3(1.5, 0.04, 0.03)
+        }
+    }
+    let boosting = boost_time > 0.0
+    if flame.valid() {
+        if boosting != flame_on {
+            flame_on = boosting
+            flame.visible = boosting
+        }
+        if boosting {
+            let f = 0.8 + math.random() * 0.5
+            flame.scale = vec3(0.3 + 0.08 * f, 0.7 * f + 0.4, 0.3 + 0.08 * f)
+        }
+    }
+    let show = drifting and grounded >= 2
+    if spark_l.valid() and spark_r.valid() {
+        if show != sparks_on {
+            sparks_on = show
+            spark_l.visible = show
+            spark_r.visible = show
+        }
+        if show {
+            if drift_level != spark_level {
+                spark_level = drift_level
+                var c = vec3(7.0, 5.5, 2.0)
+                if drift_level == 1 {
+                    c = vec3(1.2, 3.5, 9.0)
+                } else if drift_level == 2 {
+                    c = vec3(9.0, 2.5, 0.6)
+                }
+                spark_l.emissive = c
+                spark_r.emissive = c
+            }
+            let s = 0.22 + math.random() * 0.28 + 0.1 * float(drift_level)
+            spark_l.scale = vec3(s, s, s)
+            spark_r.scale = vec3(s, s, s)
+        }
+    }
+}
+
+fn engine_pitch() -> float {
+    let v = math.abs(speed)
+    // A five-speed "gearbox": the pitch climbs within each gear and drops
+    // on every shift.
+    let gear_len = max_speed / 5.0
+    var gear = math.floor(v / gear_len)
+    if gear > 4.0 {
+        gear = 4.0
+    }
+    let within = math.clamp((v - gear * gear_len) / gear_len, 0.0, 1.2)
+    var p = 0.62 + 0.08 * gear + 0.62 * within
+    if v < 2.0 {
+        p = 0.6 + 0.45 * throttle_now
+    }
+    if boost_time > 0.0 {
+        p += 0.12
+    }
+    return p
+}
+
+fn update_audio() {
+    if engine_voice >= 0 {
+        audio.set_pitch(engine_voice, engine_pitch())
+        var vol = 0.3 + 0.35 * throttle_now
+        if ai {
+            vol = 0.6 + 0.3 * throttle_now
+            audio.set_position(engine_voice, self.position)
+        }
+        audio.set_volume(engine_voice, vol)
+    }
+    if tire_voice >= 0 {
+        var s = math.clamp((slip - 2.5) / 7.0, 0.0, 1.0)
+        if drifting and grounded >= 2 {
+            s = math.max(s, 0.6)
+        }
+        if grounded == 0 or surface_now == 1 {
+            s = 0.0
+        }
+        if ai {
+            audio.set_position(tire_voice, self.position)
+            audio.set_volume(tire_voice, s * 0.8)
+        } else {
+            audio.set_volume(tire_voice, s * 0.5)
+        }
+        audio.set_pitch(tire_voice, 0.9 + 0.2 * s)
+    }
+    if wind_voice >= 0 {
+        audio.set_volume(wind_voice, math.clamp(math.abs(speed) / max_speed, 0.0, 1.0) * 0.35)
+    }
+}
