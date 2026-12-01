@@ -515,13 +515,17 @@ impl SceneRenderer {
             deform.joint_count = (self.joint_matrices.len() - before) as u32;
         }
         if !n.weights.is_empty() {
-            let weights = world
-                .get::<MorphWeights>(id)
-                .map(|w| w.0.clone())
-                .filter(|w| !w.is_empty())
-                .unwrap_or_else(|| n.weights.clone());
-            deform.weight_count = weights.len() as u32;
-            self.morph_weights.extend(weights);
+            // One weight per morph target of the mesh: extra component values are ignored
+            // (a scene file cannot make extraction arbitrarily expensive), missing ones are
+            // the asset defaults.
+            let targets = n.weights.len();
+            let custom = world.get::<MorphWeights>(id);
+            let custom = custom.as_ref().map_or(&[][..], |w| w.0.as_slice());
+            let start = self.morph_weights.len();
+            self.morph_weights.extend(
+                (0..targets).map(|i| custom.get(i).copied().unwrap_or(n.weights[i])),
+            );
+            deform.weight_count = (self.morph_weights.len() - start) as u32;
         }
         (deform.joint_count > 0 || deform.weight_count > 0).then_some(deform)
     }

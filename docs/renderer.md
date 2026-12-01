@@ -29,6 +29,7 @@ runtime / editor ──► FrameDesc { camera, sun, point_lights, draws, debug_l
 | `import_gltf(ctx, bytes, loader)` | glTF/GLB → `ImportedModel { nodes, meshes, textures, skins, animations }`. External URIs go through `loader` |
 | `set_environment_hdr(ctx, Option<&[u8]>)` | Radiance `.hdr` panorama → IBL. `None` restores the procedural sky. `_with_options` adds sun clamping (`EnvironmentOptions::max_radiance`) |
 | `render(ctx, frame, view, w, h)` | Renders into any `w`×`h` view of `output_format` |
+| `DrawItem::deform`, `FrameDesc::{joint_matrices, morph_weights}` | Skinning palettes and morph-target weights of deformed draws (see *Skinning and morph targets*) |
 | `render_with_format(..)` | The same, for a target with another color format (pipelines are created on first use) |
 | `render_to_rgba(ctx, frame, w, h)` | Offscreen render and readback: tightly packed sRGB RGBA8 |
 
