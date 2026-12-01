@@ -1,0 +1,287 @@
+//! Path queries: string pulling, partial paths, area costs, off-mesh links, obstacles,
+//! raycasts, nearest and random points.
+
+mod common;
+
+use common::*;
+use ember_navigation::glam::Vec3;
+use ember_navigation::{
+    AreaVolume, InputGeometry, NavMeshBuilder, NavQuery, NavRng, Obstacle, ObstacleShape,
+    OffMeshLink, PointKind, QueryFilter, encode, random_point, raycast,
+};
+
+#[test]
+fn string_pulled_paths_have_no_unnecessary_corners() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 20.0, 0.0);
+    let mesh = bake(g.clone());
+    // Open floor: a straight line, whatever the polygons in between.
+    let p = path(&mesh, Vec3::new(2.0, 0.0, 3.0), Vec3::new(17.0, 0.0, 16.0)).unwrap();
+    assert_eq!(p.points.len(), 2, "{:?}", p.points);
+    // A pillar in the way: the path bends only around its corners.
+    let (bmin, bmax) = (Vec3::new(8.0, 0.0, 6.0), Vec3::new(12.0, 2.0, 14.0));
+    block(&mut g, bmin, bmax);
+    let mesh = bake(g);
+    let p = path(&mesh, Vec3::new(4.0, 0.0, 10.0), Vec3::new(16.0, 0.0, 10.5)).unwrap();
+    assert!(!p.partial);
+    assert!((3..=5).contains(&p.points.len()), "{:?}", p.points);
+    // Every corner hugs the pillar (none in open space).
+    let r = config().agent_radius;
+    for c in &p.points[1..p.points.len() - 1] {
+        let dx = (bmin.x - c.pos.x).max(c.pos.x - bmax.x).max(0.0);
+        let dz = (bmin.z - c.pos.z).max(c.pos.z - bmax.z).max(0.0);
+        let d = (dx * dx + dz * dz).sqrt();
+        assert!(d < r + 0.25, "corner {} is {d} m from the pillar", c.pos);
+    }
+    // Shorter than going around the far side, longer than the straight line.
+    let len = p.length();
+    assert!(len > 12.0 && len < 16.0, "{len}");
+}
+
+#[test]
+fn unreachable_targets_give_partial_paths_to_the_closest_point() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 10.0, 0.0);
+    // A closed room at x 12..18.
+    block(&mut g, Vec3::new(12.0, 0.0, 2.0), Vec3::new(12.3, 2.5, 8.0));
+    block(&mut g, Vec3::new(17.7, 0.0, 2.0), Vec3::new(18.0, 2.5, 8.0));
+    block(&mut g, Vec3::new(12.0, 0.0, 2.0), Vec3::new(18.0, 2.5, 2.3));
+    block(&mut g, Vec3::new(12.0, 0.0, 7.7), Vec3::new(18.0, 2.5, 8.0));
+    let mesh = bake(g);
+    let p = path(&mesh, Vec3::new(2.0, 0.0, 5.0), Vec3::new(13.5, 0.0, 5.0)).unwrap();
+    assert!(p.partial);
+    let end = p.end().unwrap();
+    // The closest reachable point is just outside the west wall.
+    assert!(
+        (end.x - 11.6).abs() < 0.3 && (end.z - 5.0).abs() < 0.5,
+        "{end}"
+    );
+    // A target far off the mesh is partial too.
+    let p = path(&mesh, Vec3::new(2.0, 0.0, 5.0), Vec3::new(2.0, 0.0, 50.0)).unwrap();
+    assert!(p.partial);
+    assert!(p.end().unwrap().z < 10.0);
+    // Without a start on the mesh there is no path at all.
+    assert!(path(&mesh, Vec3::new(-50.0, 0.0, 5.0), Vec3::new(2.0, 0.0, 5.0)).is_none());
+}
+
+#[test]
+fn area_costs_change_the_route() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 20.0, 0.0);
+    // A wall in the middle with gaps north (z > 16) and south (z < 6).
+    block(&mut g, Vec3::new(9.8, 0.0, 6.0), Vec3::new(10.2, 2.0, 16.0));
+    // The southern gap is muddy.
+    g.volumes.push(AreaVolume {
+        center: Vec3::new(10.0, 0.0, 3.0),
+        rotation: Default::default(),
+        half_extents: Vec3::new(3.0, 1.0, 3.0),
+        area: 2,
+    });
+    let mesh = bake(g);
+    let from = Vec3::new(3.0, 0.0, 8.0);
+    let to = Vec3::new(17.0, 0.0, 8.0);
+    let mut q = NavQuery::default();
+    let ext = Vec3::new(1.0, 1.0, 1.0);
+    let cheap = QueryFilter::default();
+    let p = q.find_path(&mesh, from, to, ext, &cheap).unwrap();
+    assert!(
+        p.points.iter().any(|c| c.pos.z < 6.0),
+        "short route through the south: {:?}",
+        p.points
+    );
+    let mut muddy = QueryFilter::default();
+    muddy.costs[2] = 10.0;
+    let p = q.find_path(&mesh, from, to, ext, &muddy).unwrap();
+    assert!(!p.partial);
+    assert!(
+        p.points.iter().any(|c| c.pos.z > 16.0),
+        "avoids the mud: {:?}",
+        p.points
+    );
+    // Excluding the area entirely and blocking the north leaves no full path.
+    let mut no_mud = QueryFilter::default();
+    no_mud.include &= !(1 << 2);
+    let p = q.find_path(&mesh, from, to, ext, &no_mud).unwrap();
+    assert!(
+        p.points.iter().all(|c| c.pos.z > 5.5 || c.pos.x < 6.5),
+        "{:?}",
+        p.points
+    );
+}
+
+#[test]
+fn off_mesh_links_bridge_gaps_one_way_or_both() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 6.0, 6.0, 0.0);
+    floor(&mut g, 9.0, 0.0, 15.0, 6.0, 0.0);
+    let mut mesh = bake(g);
+    let (a, b) = (Vec3::new(2.0, 0.0, 3.0), Vec3::new(13.0, 0.0, 3.0));
+    assert!(
+        path(&mesh, a, b).unwrap().partial,
+        "the gap is not walkable"
+    );
+    let link = OffMeshLink {
+        start: Vec3::new(5.4, 0.0, 3.0),
+        end: Vec3::new(9.6, 0.0, 3.0),
+        radius: 0.5,
+        bidirectional: false,
+        cost: 1.0,
+        area: 1,
+        teleport: false,
+        user_id: 7,
+    };
+    mesh.set_off_mesh_links(vec![link]);
+    let p = path(&mesh, a, b).unwrap();
+    assert!(!p.partial, "{:?}", p.points);
+    let kinds: Vec<PointKind> = p.points.iter().map(|c| c.kind).collect();
+    assert!(
+        kinds.contains(&PointKind::LinkStart) && kinds.contains(&PointKind::LinkEnd),
+        "{kinds:?}"
+    );
+    let ls = p
+        .points
+        .iter()
+        .find(|c| c.kind == PointKind::LinkStart)
+        .unwrap();
+    assert_eq!(mesh.link_node(ls.node).unwrap().0.user_id, 7);
+    // One-way: the way back is not possible.
+    assert!(path(&mesh, b, a).unwrap().partial);
+    mesh.set_off_mesh_links(vec![OffMeshLink {
+        bidirectional: true,
+        ..link
+    }]);
+    assert!(!path(&mesh, b, a).unwrap().partial);
+    // Excluding the link's area disables it.
+    let mut f = QueryFilter::default();
+    mesh.set_off_mesh_links(vec![OffMeshLink { area: 5, ..link }]);
+    f.include &= !(1 << 5);
+    let p = NavQuery::default()
+        .find_path(&mesh, a, b, Vec3::ONE, &f)
+        .unwrap();
+    assert!(p.partial);
+}
+
+#[test]
+fn obstacles_carve_and_uncarve_deterministically() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 10.0, 0.0);
+    let builder = NavMeshBuilder::new(config(), g, None).unwrap();
+    let (mut mesh, _) = builder.bake(&[], 0).unwrap();
+    let original = encode(&mesh);
+    let (a, b) = (Vec3::new(2.0, 0.0, 5.0), Vec3::new(18.0, 0.0, 5.0));
+    let straight = path(&mesh, a, b).unwrap();
+    assert_eq!(straight.points.len(), 2);
+    let obstacle = Obstacle {
+        center: Vec3::new(10.0, 0.5, 5.0),
+        rotation: Default::default(),
+        shape: ObstacleShape::Box {
+            half_extents: Vec3::new(1.0, 1.0, 2.0),
+        },
+    };
+    let version = mesh.version();
+    let rebaked = builder
+        .rebake_region(&mut mesh, &[obstacle.aabb()], &[obstacle], 0)
+        .unwrap();
+    assert!(
+        !rebaked.is_empty()
+            && rebaked.len() < builder.grid().tiles_x as usize * builder.grid().tiles_z as usize
+    );
+    assert!(mesh.version() > version);
+    assert!(
+        on_mesh(&mesh, Vec3::new(10.0, 0.0, 5.0), Vec3::new(0.3, 1.0, 0.3)).is_none(),
+        "carved"
+    );
+    let around = path(&mesh, a, b).unwrap();
+    assert!(!around.partial && around.points.len() > 2 && around.length() > straight.length());
+    // A cylinder carves too.
+    let pillar = Obstacle {
+        center: Vec3::new(5.0, 1.0, 5.0),
+        rotation: Default::default(),
+        shape: ObstacleShape::Cylinder {
+            radius: 0.8,
+            half_height: 1.0,
+        },
+    };
+    builder
+        .rebake_region(&mut mesh, &[pillar.aabb()], &[obstacle, pillar], 0)
+        .unwrap();
+    assert!(on_mesh(&mesh, Vec3::new(5.0, 0.0, 5.0), Vec3::new(0.3, 1.0, 0.3)).is_none());
+    // Removing both restores the exact original mesh.
+    builder
+        .rebake_region(&mut mesh, &[obstacle.aabb(), pillar.aabb()], &[], 0)
+        .unwrap();
+    assert_eq!(encode(&mesh), original);
+}
+
+#[test]
+fn raycast_stops_at_walls() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 10.0, 0.0);
+    block(&mut g, Vec3::new(9.8, 0.0, 0.0), Vec3::new(10.2, 2.0, 7.0));
+    let mesh = bake(g);
+    let f = QueryFilter::default();
+    let (start, sp) = mesh
+        .find_nearest_poly(Vec3::new(3.0, 0.0, 3.0), Vec3::ONE, &f)
+        .unwrap();
+    let hit = raycast(&mesh, start, sp, Vec3::new(17.0, 0.0, 3.0), &f).unwrap();
+    assert!(hit.hit);
+    assert!(
+        (hit.point.x - (9.8 - config().agent_radius)).abs() < 0.2,
+        "{:?}",
+        hit.point
+    );
+    assert!(hit.normal.x < -0.9, "{:?}", hit.normal);
+    assert!(hit.t > 0.0 && hit.t < 1.0);
+    // Past the wall's end the line is clear.
+    let (start, sp) = mesh
+        .find_nearest_poly(Vec3::new(3.0, 0.0, 8.5), Vec3::ONE, &f)
+        .unwrap();
+    let clear = raycast(&mesh, start, sp, Vec3::new(17.0, 0.0, 8.8), &f).unwrap();
+    assert!(!clear.hit, "{clear:?}");
+    assert!(clear.path.len() > 1);
+}
+
+#[test]
+fn nearest_and_random_points_lie_on_the_mesh() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 10.0, 10.0, 0.0);
+    floor(&mut g, 20.0, 0.0, 30.0, 10.0, 0.0);
+    let mesh = bake(g);
+    let f = QueryFilter::default();
+    let mut rng = NavRng::new(42);
+    let mut sides = [0; 2];
+    for _ in 0..200 {
+        let (r, p) = random_point(&mesh, &f, &mut rng).unwrap();
+        assert!(mesh.is_valid(r));
+        assert!(p.y.abs() < 0.2);
+        assert!(
+            (0.0..=10.0).contains(&p.x) || (20.0..=30.0).contains(&p.x),
+            "{p}"
+        );
+        sides[usize::from(p.x > 15.0)] += 1;
+    }
+    assert!(sides[0] > 50 && sides[1] > 50, "{sides:?}");
+    // Reachable random points stay on the start's island and within the radius.
+    let (start, sp) = mesh
+        .find_nearest_poly(Vec3::new(5.0, 0.0, 5.0), Vec3::ONE, &f)
+        .unwrap();
+    let mut q = NavQuery::default();
+    for _ in 0..50 {
+        let (_, p) = q
+            .random_point_around(&mesh, start, sp, 3.0, &f, &mut rng)
+            .unwrap();
+        assert!(p.x <= 10.0, "{p}");
+    }
+    // Same seed, same points.
+    let mut r1 = NavRng::new(9);
+    let mut r2 = NavRng::new(9);
+    assert_eq!(
+        random_point(&mesh, &f, &mut r1),
+        random_point(&mesh, &f, &mut r2)
+    );
+    let near = on_mesh(&mesh, Vec3::new(15.0, 0.0, 5.0), Vec3::new(6.0, 1.0, 1.0)).unwrap();
+    assert!(
+        (near.x - 9.6).abs() < 0.15 || (near.x - 20.4).abs() < 0.15,
+        "{near}"
+    );
+}

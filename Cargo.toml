@@ -6,6 +6,7 @@ members = [
     "crates/ember-physics",
     "crates/ember-audio",
     "crates/ember-animation",
+    "crates/ember-navigation",
     "crates/spark",
     "crates/ember-runtime",
     "crates/ember-editor",
@@ -16,6 +17,7 @@ default-members = [
     "crates/ember-physics",
     "crates/ember-audio",
     "crates/ember-animation",
+    "crates/ember-navigation",
     "crates/spark",
     "crates/ember-runtime",
     "crates/ember-editor",
@@ -36,6 +38,7 @@ ember-renderer = { path = "crates/ember-renderer" }
 ember-physics = { path = "crates/ember-physics" }
 ember-audio = { path = "crates/ember-audio" }
 ember-animation = { path = "crates/ember-animation" }
+ember-navigation = { path = "crates/ember-navigation" }
 spark = { path = "crates/spark", package = "spark-lang" }
 ember-runtime = { path = "crates/ember-runtime" }
 
