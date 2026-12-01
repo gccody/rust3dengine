@@ -629,6 +629,14 @@ def write_prefabs():
               script=script("scripts/fx.spk"))
         write_prefab(name, d)
 
+    # Smoke: alpha-blended puffs that rise and fade (driven by smoke.spk).
+    d = Doc()
+    d.add("Smoke", scale=(0.9, 0.9, 0.9), tags=["fx"],
+          mesh_renderer="(mesh: Primitive(Sphere), material: (base_color: (0.16, 0.14, 0.13, 0.5), "
+                        "metallic: 0.0, roughness: 1.0, alpha_mode: Blend), cast_shadows: false)",
+          script=script("scripts/smoke.spk"))
+    write_prefab("smoke", d)
+
 
 if __name__ == "__main__":
     write_scene()

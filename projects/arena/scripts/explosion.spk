@@ -93,6 +93,14 @@ fn on_start() {
         s.set_float("gravity", 16.0)
         s.set_float("life", math.random_range(0.4, 0.9))
     }
+    // Lingering smoke (alpha-blended), slower and larger than the fireball.
+    for i in 0..6 {
+        let off = vec3(math.random_range(-0.8, 0.8), math.random_range(0.0, 0.6), math.random_range(-0.8, 0.8))
+        let puff = world.instantiate("prefabs/smoke.prefab.ron", c + off)
+        puff.set_vec3("velocity", off * 2.5 + vec3(0, math.random_range(1.0, 2.2), 0))
+        puff.set_float("life", math.random_range(1.6, 2.6))
+        puff.set_float("start_alpha", math.random_range(0.35, 0.55))
+    }
     let core = world.instantiate("prefabs/flash.prefab.ron", c)
     core.set_float("life", 0.15)
     core.set_float("end_scale", radius * 2.0)

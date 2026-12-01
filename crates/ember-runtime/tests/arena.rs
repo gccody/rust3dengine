@@ -456,6 +456,41 @@ fn rocket_splash_pushes_bodies_and_damages_enemies() {
         crate_speed = crate_speed.max(velocity(&sim, crate_).length());
     }
     assert!(saw_rocket && saw_explosion, "rocket flew and exploded");
+    // The blast leaves alpha-blended smoke that fades out over time.
+    let smoke: Vec<EntityId> = sim
+        .state
+        .world
+        .entities()
+        .into_iter()
+        .filter(|e| sim.state.world.name(*e) == "Smoke")
+        .collect();
+    assert!(
+        smoke.len() >= 6,
+        "explosion left smoke ({} puffs)",
+        smoke.len()
+    );
+    let alpha_of = |sim: &Simulation, e: EntityId| {
+        let mr = sim
+            .state
+            .world
+            .get::<ember_runtime::core::MeshRenderer>(e)
+            .unwrap();
+        assert_eq!(
+            mr.material.alpha_mode,
+            ember_runtime::core::AlphaMode::Blend
+        );
+        mr.material.base_color.w
+    };
+    let a0 = alpha_of(&sim, smoke[0]);
+    step(&mut sim, 30);
+    if sim.state.world.contains(smoke[0]) {
+        assert!(alpha_of(&sim, smoke[0]) < a0, "smoke fades");
+    }
+    step(&mut sim, 180);
+    assert!(
+        smoke.iter().all(|e| !sim.state.world.contains(*e)),
+        "smoke puffs are cleaned up"
+    );
     assert!(
         crate_speed > 3.0,
         "the blast threw the crate (peak speed {crate_speed})"

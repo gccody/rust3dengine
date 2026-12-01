@@ -1,0 +1,35 @@
+// Smoke puff left by explosions: an alpha-blended sphere that drifts up,
+// slows down, swells and fades out. Spawners set the fields right after
+// `world.instantiate` (before `on_start` runs).
+export var life: float = 2.2
+export var velocity: vec3 = vec3(0, 1.0, 0)
+export var start_alpha: float = 0.5
+// Scale multiplier reached at the end of life.
+export var end_scale: float = 3.2
+
+var t = 0.0
+var base_scale = vec3(1, 1, 1)
+
+fn on_start() {
+    base_scale = self.scale
+    self.alpha = start_alpha
+    if life <= 0.0 {
+        life = 0.01
+    }
+}
+
+fn on_update(dt: float) {
+    t += dt
+    if t >= life {
+        world.destroy(self)
+        return
+    }
+    let k = t / life
+    // Drag slows the initial burst; buoyancy keeps it rising.
+    velocity = velocity * math.max(0.0, 1.0 - 1.6 * dt)
+    velocity.y += 0.7 * dt
+    self.position += velocity * dt
+    self.scale = base_scale * math.lerp(1.0, end_scale, math.sqrt(k))
+    let fade = 1.0 - k
+    self.alpha = start_alpha * fade * fade
+}
