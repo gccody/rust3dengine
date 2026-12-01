@@ -2,13 +2,18 @@
 //!
 //! Short sounds are decoded once into memory ([`StaticSoundData`]) so they
 //! start instantly and can overlap freely. Long sounds (music, ambience) are
-//! *streamed*: a cache entry only remembers where the encoded data lives and
-//! every voice decodes it incrementally on kira's decoder thread into a small
-//! ring buffer. Decoded PCM costs 8 bytes per frame (stereo `f32`), which is
-//! ~21 MB per minute at 44.1 kHz, so streaming is what keeps a game with a
-//! soundtrack within a predictable memory budget. Streams read straight from
-//! the file when the asset source is a plain directory
-//! ([`ClipSource::File`]); packed bundles keep only the *encoded* bytes.
+//! *streamed*: a cache entry only remembers where the encoded data lives
+//! (plus the probed length and format) and every voice decodes it
+//! incrementally on its own kira decode thread into a ring buffer. Decoded
+//! PCM costs 8 bytes per frame (stereo `f32`), ~21 MB per minute at 44.1 kHz,
+//! so streaming is what keeps a game with a soundtrack within a predictable
+//! memory budget. Streams read straight from the file when the asset source
+//! is a plain directory ([`ClipSource::File`]); packed bundles keep only the
+//! *encoded* bytes.
+//!
+//! Every streamed clip is probed and validated once when it is loaded
+//! ([`crate::decoder::probe`]); starting a stream then does no I/O on the
+//! game thread.
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -16,16 +21,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kira::Frame;
-use kira::sound::FromFileError;
 use kira::sound::static_sound::StaticSoundData;
-use kira::sound::streaming::StreamingSoundData;
+
+use crate::decoder::{AudioFormat, ProbeInfo};
 
 /// Largest encoded clip accepted into memory (bytes).
 pub const MAX_CLIP_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Approximate memory a streaming voice holds while playing: kira's decode
-/// ring buffer of 16 384 timestamped frames plus decoder state.
-pub const STREAM_VOICE_BYTES: usize = 16_384 * 16 + 32 * 1024;
 
 /// Where a clip's encoded data comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,17 +57,21 @@ pub(crate) enum StreamSource {
 }
 
 impl StreamSource {
-    pub(crate) fn open(&self) -> Result<StreamingSoundData<FromFileError>, FromFileError> {
-        match self {
-            Self::File(path) => StreamingSoundData::from_file(path),
-            Self::Memory(bytes) => StreamingSoundData::from_cursor(Cursor::new(bytes.clone())),
-        }
-    }
-
     fn resident_bytes(&self) -> usize {
         match self {
             Self::File(_) => 0,
             Self::Memory(bytes) => bytes.len(),
+        }
+    }
+
+    /// Cheap check (no decoding) that the data is still there: a stream
+    /// whose file was deleted fails `play` instead of starting silently.
+    pub(crate) fn available(&self) -> Result<(), String> {
+        match self {
+            Self::File(path) if !path.is_file() => {
+                Err(format!("the file {} no longer exists", path.display()))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -74,7 +79,10 @@ impl StreamSource {
 /// A cached clip.
 pub(crate) enum ClipData {
     Static(Box<StaticSoundData>),
-    Stream(StreamSource),
+    Stream {
+        source: StreamSource,
+        info: ProbeInfo,
+    },
 }
 
 pub(crate) struct Clip {
@@ -85,14 +93,22 @@ pub(crate) struct Clip {
 
 impl Clip {
     pub(crate) fn streamed(&self) -> bool {
-        matches!(self.data, ClipData::Stream(_))
+        matches!(self.data, ClipData::Stream { .. })
+    }
+
+    /// Format of a streamed clip.
+    pub(crate) fn stream_format(&self) -> Option<AudioFormat> {
+        match &self.data {
+            ClipData::Stream { info, .. } => Some(info.format),
+            ClipData::Static(_) => None,
+        }
     }
 
     /// Bytes the cache entry itself keeps alive.
     pub(crate) fn resident_bytes(&self) -> usize {
         match &self.data {
             ClipData::Static(d) => d.num_frames() * size_of::<Frame>(),
-            ClipData::Stream(s) => s.resident_bytes(),
+            ClipData::Stream { source, .. } => source.resident_bytes(),
         }
     }
 }
@@ -118,6 +134,10 @@ fn read_file(path: &str, file: &PathBuf) -> Result<Vec<u8>, crate::AudioError> {
 }
 
 /// Loads a clip according to `mode`.
+///
+/// `Stream` and `Auto` probe and validate the data first (a truncated or
+/// corrupt file is rejected). `Auto` falls back to a full decode when the
+/// probe fails but the decoder can still recover audio from the data.
 pub(crate) fn load(
     path: &str,
     source: ClipSource,
@@ -136,34 +156,43 @@ pub(crate) fn load(
             StreamSource::Memory(Arc::from(b))
         }
     };
+    let stream_clip = |source: StreamSource, info: ProbeInfo| Clip {
+        data: ClipData::Stream { source, info },
+        duration: info.duration(),
+        keep_loaded: false,
+    };
+    let mut probed = None;
     if mode != LoadMode::Static {
-        // Probing only parses headers; nothing is decoded.
-        match stream_source.open() {
-            Ok(probe) => {
-                let duration = probe.duration().as_secs_f64();
-                if mode == LoadMode::Stream || duration >= stream_min_seconds {
-                    drop(probe);
-                    return Ok(Clip {
-                        data: ClipData::Stream(stream_source),
-                        duration,
-                        keep_loaded: false,
-                    });
+        match crate::decoder::probe(&stream_source) {
+            Ok(info) => {
+                if mode == LoadMode::Stream || info.duration() >= stream_min_seconds {
+                    return Ok(stream_clip(stream_source, info));
                 }
+                probed = Some(info);
             }
+            Err(e) if mode == LoadMode::Stream => return Err(decode_error(path, e)),
             Err(e) => {
-                // Formats without a frame count in their headers (some MP3s)
-                // cannot be streamed; decoding them fully still works.
-                if mode == LoadMode::Stream {
-                    log::warn!("`{path}` cannot be streamed ({e}); decoding it into memory");
-                }
+                log::warn!("`{path}`: {e}; trying a full decode");
             }
         }
     }
-    let data = match stream_source {
-        StreamSource::Memory(bytes) => StaticSoundData::from_cursor(Cursor::new(bytes)),
-        StreamSource::File(f) => StaticSoundData::from_cursor(Cursor::new(read_file(path, &f)?)),
+    let decoded = match &stream_source {
+        StreamSource::Memory(bytes) => StaticSoundData::from_cursor(Cursor::new(bytes.clone())),
+        StreamSource::File(f) => StaticSoundData::from_cursor(Cursor::new(read_file(path, f)?)),
+    };
+    let data = match (decoded, probed) {
+        (Ok(data), _) => data,
+        // The full decode is stricter than streaming (it fails on a damaged
+        // tail); the validated stream still plays everything that is there.
+        (Err(e), Some(info)) => {
+            log::warn!("`{path}`: {e}; streaming it instead");
+            return Ok(stream_clip(stream_source, info));
+        }
+        (Err(e), None) => return Err(decode_error(path, e)),
+    };
+    if data.num_frames() == 0 {
+        return Err(decode_error(path, "the file contains no audio"));
     }
-    .map_err(|e| decode_error(path, e))?;
     let duration = data.duration().as_secs_f64();
     Ok(Clip {
         data: ClipData::Static(Box::new(data)),

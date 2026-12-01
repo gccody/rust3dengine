@@ -286,8 +286,12 @@ fn set_field(state: &mut GameState, id: EntityId, name: &str, value: Value) -> R
 
 fn play_entity_sound(state: &mut GameState, id: EntityId) -> R {
     alive(state, id)?;
-    crate::bindings_audio::play_from_entity(state, id, None)?;
-    unit()
+    let voice = crate::bindings_audio::play_from_entity(
+        state,
+        id,
+        crate::bindings_audio::EntitySound::Source,
+    )?;
+    Ok(voice_value(voice))
 }
 
 /// Loads an audio clip into the audio system if needed (streaming long
@@ -1120,7 +1124,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         e.clone(),
         "play_sound",
         &[],
-        Type::Unit,
+        Type::Int,
         |s: &mut GameState, a: &[Value]| { play_entity_sound(s, entity(a, 0)?) }
     ));
     reg!(r.method(

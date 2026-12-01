@@ -2,25 +2,29 @@
 //!
 //! kira only accepts effects while a track is being built, but games want to
 //! switch a low-pass on the music when the player dives underwater or add
-//! reverb when entering a cave. Every bus therefore carries the complete,
-//! fixed chain `high_pass → low_pass → compressor → delay → reverb`, built
-//! once with the bus. "Adding" an effect blends its wet signal in (its `mix`
-//! parameter), "removing" it tweens the mix back to fully dry, so effects can
-//! come and go at any time without clicks and without rebuilding tracks
-//! (which would cut off every sound playing through the bus).
+//! reverb when entering a cave — and rebuilding a track would cut off every
+//! sound playing through it. Every bus track is therefore built with five
+//! effect *positions* in the fixed order `high_pass → low_pass → compressor
+//! → delay → reverb`. A position is an empty bypass wrapper until its effect
+//! is enabled, so an idle bus costs no effect processing at all; enabling
+//! hands a freshly built effect to the audio thread (blending in from dry),
+//! disabling blends it out and then releases it.
 //!
 //! Parameters are validated here against a static table ([`ParamSpec`]):
 //! non-finite values are rejected and finite ones clamped to the documented
 //! range, so a script can never push a filter into an unstable state.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kira::effect::compressor::{CompressorBuilder, CompressorHandle};
 use kira::effect::delay::{DelayBuilder, DelayHandle};
 use kira::effect::filter::{FilterBuilder, FilterHandle, FilterMode};
 use kira::effect::reverb::{ReverbBuilder, ReverbHandle};
-use kira::track::{MainTrackBuilder, TrackBuilder};
-use kira::{Decibels, Mix, Tween};
+use kira::effect::{Effect, EffectBuilder};
+use kira::info::Info;
+use kira::track::TrackBuilder;
+use kira::{Decibels, Frame, Mix, Tween};
 use serde::Serialize;
 
 /// Tween used when effects are enabled, disabled or retuned (long enough to
@@ -149,35 +153,16 @@ impl EffectKind {
     }
 }
 
-/// A builder that effects can be added to (a bus track or the main track).
+/// A builder that effects can be added to (a bus track).
 pub(crate) trait ChainTarget {
-    fn add_filter(&mut self, builder: FilterBuilder) -> FilterHandle;
-    fn add_compressor(&mut self, builder: CompressorBuilder) -> CompressorHandle;
-    fn add_delay(&mut self, builder: DelayBuilder) -> DelayHandle;
-    fn add_reverb(&mut self, builder: ReverbBuilder) -> ReverbHandle;
+    fn add_built(&mut self, effect: Box<dyn Effect>);
 }
 
-macro_rules! chain_target {
-    ($ty:ty) => {
-        impl ChainTarget for $ty {
-            fn add_filter(&mut self, builder: FilterBuilder) -> FilterHandle {
-                self.add_effect(builder)
-            }
-            fn add_compressor(&mut self, builder: CompressorBuilder) -> CompressorHandle {
-                self.add_effect(builder)
-            }
-            fn add_delay(&mut self, builder: DelayBuilder) -> DelayHandle {
-                self.add_effect(builder)
-            }
-            fn add_reverb(&mut self, builder: ReverbBuilder) -> ReverbHandle {
-                self.add_effect(builder)
-            }
-        }
-    };
+impl ChainTarget for TrackBuilder {
+    fn add_built(&mut self, effect: Box<dyn Effect>) {
+        self.add_built_effect(effect);
+    }
 }
-
-chain_target!(TrackBuilder);
-chain_target!(MainTrackBuilder);
 
 enum EffectHandle {
     Filter(FilterHandle),
@@ -186,11 +171,85 @@ enum EffectHandle {
     Reverb(ReverbHandle),
 }
 
+/// Messages between a [`Slot`] (game thread) and its [`Bypass`] (audio
+/// thread). The audio thread only ever `try_lock`s, so it never blocks.
+#[derive(Default)]
+struct Exchange {
+    /// A freshly built effect to start running.
+    incoming: Option<Box<dyn Effect>>,
+    /// Stop running the current effect.
+    release: bool,
+    /// An effect the audio thread stopped running, handed back so it is
+    /// freed on the game thread rather than in the audio callback.
+    outgoing: Option<Box<dyn Effect>>,
+}
+
+/// One effect position of a bus track. While the effect is disabled the
+/// position holds no effect at all and costs nothing to process.
+struct Bypass {
+    exchange: Arc<Mutex<Exchange>>,
+    inner: Option<Box<dyn Effect>>,
+    sample_rate: u32,
+    buffer_size: usize,
+}
+
+impl Effect for Bypass {
+    fn init(&mut self, sample_rate: u32, internal_buffer_size: usize) {
+        self.sample_rate = sample_rate;
+        self.buffer_size = internal_buffer_size;
+        if let Some(inner) = &mut self.inner {
+            inner.init(sample_rate, internal_buffer_size);
+        }
+    }
+
+    fn on_change_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate = sample_rate;
+        if let Some(inner) = &mut self.inner {
+            inner.on_change_sample_rate(sample_rate);
+        }
+    }
+
+    fn on_start_processing(&mut self) {
+        if let Ok(mut x) = self.exchange.try_lock()
+            && x.outgoing.is_none()
+        {
+            if x.release {
+                x.release = false;
+                x.outgoing = self.inner.take();
+            }
+            if x.outgoing.is_none()
+                && let Some(mut fresh) = x.incoming.take()
+            {
+                fresh.init(self.sample_rate, self.buffer_size);
+                x.outgoing = self.inner.replace(fresh);
+            }
+        }
+        if let Some(inner) = &mut self.inner {
+            inner.on_start_processing();
+        }
+    }
+
+    fn process(&mut self, input: &mut [Frame], dt: f64, info: &Info<'_>) {
+        if let Some(inner) = &mut self.inner {
+            inner.process(input, dt, info);
+        }
+    }
+}
+
+/// Seconds an effect keeps running after it was disabled: its mix tweens to
+/// dry first, then it is released.
+const RELEASE_AFTER: f32 = 0.1;
+
 struct Slot {
     kind: EffectKind,
     enabled: bool,
     values: Vec<f32>,
+    /// Handle of the effect currently running (or about to run).
     handle: Option<EffectHandle>,
+    /// Link to the audio-thread position; `None` without a track.
+    exchange: Option<Arc<Mutex<Exchange>>>,
+    /// Countdown until a disabled effect is released.
+    release_in: Option<f32>,
 }
 
 impl Slot {
@@ -210,7 +269,56 @@ impl Slot {
         }
     }
 
-    /// Sends one parameter (or the mix) to the kira effect.
+    /// Builds a kira effect with the current parameters and the given mix.
+    fn build(&self, mix: Mix, delay_time: f32) -> (Box<dyn Effect>, EffectHandle) {
+        let v = |name: &str| f64::from(self.value(name));
+        match self.kind {
+            EffectKind::HighPass | EffectKind::LowPass => {
+                let mode = if self.kind == EffectKind::HighPass {
+                    FilterMode::HighPass
+                } else {
+                    FilterMode::LowPass
+                };
+                let (e, h) = FilterBuilder::new()
+                    .mode(mode)
+                    .cutoff(v("cutoff"))
+                    .resonance(v("resonance"))
+                    .mix(mix)
+                    .build();
+                (e, EffectHandle::Filter(h))
+            }
+            EffectKind::Compressor => {
+                let (e, h) = CompressorBuilder::new()
+                    .threshold(v("threshold"))
+                    .ratio(v("ratio"))
+                    .attack_duration(Duration::from_secs_f64(v("attack")))
+                    .release_duration(Duration::from_secs_f64(v("release")))
+                    .makeup_gain(Decibels(self.value("makeup_gain")))
+                    .mix(mix)
+                    .build();
+                (e, EffectHandle::Compressor(h))
+            }
+            EffectKind::Delay => {
+                let (e, h) = DelayBuilder::new()
+                    .delay_time(Duration::from_secs_f64(f64::from(delay_time)))
+                    .feedback(Decibels(self.value("feedback")))
+                    .mix(mix)
+                    .build();
+                (e, EffectHandle::Delay(h))
+            }
+            EffectKind::Reverb => {
+                let (e, h) = ReverbBuilder::new()
+                    .feedback(v("feedback"))
+                    .damping(v("damping"))
+                    .stereo_width(v("stereo_width"))
+                    .mix(mix)
+                    .build();
+                (e, EffectHandle::Reverb(h))
+            }
+        }
+    }
+
+    /// Sends one parameter (or the mix) to the running kira effect.
     fn push(&mut self, name: &str) {
         let tween = Tween {
             duration: EFFECT_TWEEN,
@@ -251,7 +359,14 @@ impl Slot {
     }
 }
 
-/// The fixed effect chain of one bus.
+/// The effect chain of one bus.
+///
+/// Only enabled effects run: disabled positions are empty [`Bypass`]
+/// wrappers that cost nothing. Enabling an effect at runtime sends a freshly
+/// built effect (starting fully dry, then tweening to its mix) to the audio
+/// thread, so sounds playing through the bus are never interrupted and no
+/// stale reverb tail from an earlier use leaks out. Disabling tweens the mix
+/// to dry and releases the effect shortly after.
 pub(crate) struct EffectChain {
     slots: Vec<Slot>,
     delay_time: f32,
@@ -273,6 +388,8 @@ impl EffectChain {
                     enabled: false,
                     values: kind.params().iter().map(|p| p.default).collect(),
                     handle: None,
+                    exchange: None,
+                    release_in: None,
                 })
                 .collect(),
             delay_time,
@@ -284,67 +401,37 @@ impl EffectChain {
         self.delay_time
     }
 
-    /// Builds the kira effects into a track builder with the current
-    /// parameters (disabled effects start fully dry).
+    /// Adds the effect positions to a track builder; enabled effects start
+    /// running immediately.
     pub(crate) fn install(&mut self, target: &mut dyn ChainTarget) {
-        let delay_time = Duration::from_secs_f64(f64::from(self.delay_time));
+        let delay_time = self.delay_time;
         for slot in &mut self.slots {
-            let mix = slot.live_mix();
-            let v = |name: &str| f64::from(slot.value(name));
-            let handle = match slot.kind {
-                EffectKind::HighPass | EffectKind::LowPass => {
-                    let mode = if slot.kind == EffectKind::HighPass {
-                        FilterMode::HighPass
-                    } else {
-                        FilterMode::LowPass
-                    };
-                    EffectHandle::Filter(
-                        target.add_filter(
-                            FilterBuilder::new()
-                                .mode(mode)
-                                .cutoff(v("cutoff"))
-                                .resonance(v("resonance"))
-                                .mix(mix),
-                        ),
-                    )
-                }
-                EffectKind::Compressor => EffectHandle::Compressor(
-                    target.add_compressor(
-                        CompressorBuilder::new()
-                            .threshold(v("threshold"))
-                            .ratio(v("ratio"))
-                            .attack_duration(Duration::from_secs_f64(v("attack")))
-                            .release_duration(Duration::from_secs_f64(v("release")))
-                            .makeup_gain(Decibels(slot.value("makeup_gain")))
-                            .mix(mix),
-                    ),
-                ),
-                EffectKind::Delay => EffectHandle::Delay(
-                    target.add_delay(
-                        DelayBuilder::new()
-                            .delay_time(delay_time)
-                            .feedback(Decibels(slot.value("feedback")))
-                            .mix(mix),
-                    ),
-                ),
-                EffectKind::Reverb => EffectHandle::Reverb(
-                    target.add_reverb(
-                        ReverbBuilder::new()
-                            .feedback(v("feedback"))
-                            .damping(v("damping"))
-                            .stereo_width(v("stereo_width"))
-                            .mix(mix),
-                    ),
-                ),
+            let exchange = Arc::new(Mutex::new(Exchange::default()));
+            let inner = if slot.enabled {
+                let (effect, handle) = slot.build(slot.live_mix(), delay_time);
+                slot.handle = Some(handle);
+                Some(effect)
+            } else {
+                slot.handle = None;
+                None
             };
-            slot.handle = Some(handle);
+            target.add_built(Box::new(Bypass {
+                exchange: exchange.clone(),
+                inner,
+                sample_rate: 48_000,
+                buffer_size: 128,
+            }));
+            slot.exchange = Some(exchange);
+            slot.release_in = None;
         }
     }
 
-    /// Drops the kira handles (the track they belonged to is gone).
+    /// Drops the kira links (the track they belonged to is gone).
     pub(crate) fn detach(&mut self) {
         for slot in &mut self.slots {
             slot.handle = None;
+            slot.exchange = None;
+            slot.release_in = None;
         }
     }
 
@@ -356,18 +443,83 @@ impl EffectChain {
         &mut self.slots[kind.index()]
     }
 
-    /// Enables or disables an effect (blends its wet signal in or out).
+    /// Enables or disables an effect.
     pub(crate) fn set_enabled(&mut self, kind: EffectKind, enabled: bool) {
+        let delay_time = self.delay_time;
         let slot = self.slot_mut(kind);
-        if slot.enabled != enabled {
-            slot.enabled = enabled;
-            slot.push("mix");
+        if slot.enabled == enabled {
+            return;
         }
+        slot.enabled = enabled;
+        if !enabled {
+            slot.push("mix");
+            if slot.handle.is_some() {
+                slot.release_in = Some(RELEASE_AFTER);
+            }
+            return;
+        }
+        if slot.handle.is_some() && slot.release_in.take().is_some() {
+            // Still running (disabled moments ago): just blend back in.
+            slot.push("mix");
+            return;
+        }
+        let Some(exchange) = slot.exchange.clone() else {
+            return;
+        };
+        let (effect, handle) = slot.build(Mix::DRY, delay_time);
+        match exchange.lock() {
+            Ok(mut x) => {
+                // A pending, never-started effect is simply replaced.
+                x.incoming = Some(effect);
+                x.release = false;
+            }
+            Err(_) => {
+                log::error!(
+                    "audio effect exchange poisoned; `{}` stays off",
+                    kind.name()
+                );
+                return;
+            }
+        }
+        slot.handle = Some(handle);
+        slot.push("mix");
     }
 
     /// Is the effect enabled?
     pub(crate) fn is_enabled(&self, kind: EffectKind) -> bool {
         self.slot(kind).enabled
+    }
+
+    /// Number of effects currently running on the audio thread (enabled or
+    /// still fading out).
+    pub(crate) fn running(&self) -> usize {
+        self.slots.iter().filter(|s| s.handle.is_some()).count()
+    }
+
+    /// Releases disabled effects whose fade-out finished and frees effects
+    /// the audio thread handed back. Called every frame with real time.
+    pub(crate) fn update(&mut self, dt: f32) {
+        for slot in &mut self.slots {
+            if let Some(left) = &mut slot.release_in {
+                *left -= dt;
+                if *left <= 0.0 {
+                    slot.release_in = None;
+                    slot.handle = None;
+                    if let Some(x) = &slot.exchange
+                        && let Ok(mut x) = x.lock()
+                    {
+                        x.release = true;
+                        x.incoming = None;
+                    }
+                }
+            }
+            if let Some(x) = &slot.exchange
+                && let Ok(mut x) = x.try_lock()
+            {
+                // Dropped here, on the game thread.
+                drop(x.outgoing.take());
+            }
+        }
     }
 
     /// Sets a parameter. `value` must already be finite; it is clamped to the

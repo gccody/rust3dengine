@@ -15,12 +15,12 @@
 //! script error instead of silently doing nothing.
 
 use ember_audio::{
-    Attenuation, AudioConfig, BusConfig, ClipSource, Cone, EffectConfig, LoadMode, PlayParams,
-    Rolloff, VoiceId, bus,
+    Attenuation, AudioConfig, BusConfig, ClipSource, Cone, EffectConfig, InstancePolicy, LoadMode,
+    PlayParams, Rolloff, VoiceId, bus,
 };
 use ember_core::assets::normalize_path;
 use ember_core::glam::Vec3;
-use ember_core::{AudioProjectSettings, AudioRolloff, AudioSource, EntityId};
+use ember_core::{AudioProjectSettings, AudioRolloff, AudioSource, BodyType, EntityId, RigidBody};
 use spark::{HostRegistry, Type, Value};
 
 use crate::bindings::{
@@ -38,6 +38,7 @@ pub fn audio_config(settings: &AudioProjectSettings) -> AudioConfig {
     AudioConfig {
         max_voices: usize::try_from(settings.max_voices).unwrap_or(usize::MAX),
         stream_min_seconds: f64::from(settings.stream_min_seconds),
+        max_streams: usize::try_from(settings.max_streams).unwrap_or(usize::MAX),
         buses: settings
             .buses
             .iter()
@@ -69,6 +70,7 @@ pub fn audio_config(settings: &AudioProjectSettings) -> AudioConfig {
 
 fn rolloff(r: AudioRolloff) -> Rolloff {
     match r {
+        AudioRolloff::LinearDb => Rolloff::LinearDb,
         AudioRolloff::Linear => Rolloff::Linear,
         AudioRolloff::Inverse => Rolloff::Inverse,
         AudioRolloff::Exponential => Rolloff::Exponential,
@@ -88,6 +90,11 @@ pub fn source_params(source: &AudioSource, position: Vec3, forward: Vec3) -> Pla
         priority: source.priority,
         fade_in: source.fade_in,
         max_instances: source.max_instances,
+        instance_policy: if source.refuse_over_limit {
+            InstancePolicy::RefuseNew
+        } else {
+            InstancePolicy::RecycleOldest
+        },
         attenuation: Attenuation {
             rolloff: rolloff(source.rolloff),
             factor: source.rolloff_factor,
@@ -116,8 +123,10 @@ pub fn ensure_clip_mode(
 ) -> Result<String, String> {
     let key = normalize_path(path).map_err(|e| e.to_string())?;
     if let Some(streamed) = state.audio.is_clip_streamed(&key)
-        && (streamed || mode != LoadMode::Stream)
+        && (streamed || mode != LoadMode::Stream || state.audio.clip_voice_count(&key) > 0)
     {
+        // Already loaded. A decoded clip that should stream is upgraded only
+        // once nothing plays it (replacing it would hide its memory).
         return Ok(key);
     }
     let source = match state.assets.file_path(&key) {
@@ -186,27 +195,42 @@ fn entity_frame(state: &GameState, entity: EntityId) -> (Vec3, Vec3) {
     (t.translation, t.forward())
 }
 
-/// Plays `path` (or the source's clip when `path` is `None`) from an
-/// entity using its [`AudioSource`] settings (defaults without one) and
-/// tracks the voice. Restarting a looping source stops its previous loop;
-/// one-shots overlap (subject to `max_instances`).
+/// What [`play_from_entity`] plays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EntitySound<'a> {
+    /// The entity's [`AudioSource`] (`e.play_sound()`): restarts the
+    /// entity's voices of the same clip, as before voices were tracked per
+    /// entity, so calling it every frame never stacks voices.
+    Source,
+    /// Another clip as a one-shot with the source's settings
+    /// (`e.play_clip(path)`); overlaps freely, subject to `max_instances`.
+    Clip(&'a str),
+    /// Another clip looping at a volume (`e.play_clip_looped(path, volume)`).
+    Looped(&'a str, f32),
+}
+
+/// Plays a sound from an entity using its [`AudioSource`] settings
+/// (defaults without one) and tracks the voice, which then follows the
+/// entity. Returns [`VoiceId::NONE`] when an instance limit refused it.
 pub fn play_from_entity(
     state: &mut GameState,
     id: EntityId,
-    path: Option<&str>,
+    what: EntitySound<'_>,
 ) -> Result<VoiceId, String> {
-    let source = state.world.get::<AudioSource>(id).map(|s| (*s).clone());
-    let source = match (path, source) {
-        (None, Some(s)) => s,
-        (None, None) => return Err(format!("entity {id} has no audio_source")),
-        (Some(p), Some(s)) => AudioSource {
+    let component = state.world.get::<AudioSource>(id).map(|s| (*s).clone());
+    let source = match (what, component) {
+        (EntitySound::Source, Some(s)) => s,
+        (EntitySound::Source, None) => return Err(format!("entity {id} has no audio_source")),
+        (EntitySound::Clip(p), s) => AudioSource {
             path: p.to_string(),
             looping: false,
-            ..s
+            ..s.unwrap_or_default()
         },
-        (Some(p), None) => AudioSource {
+        (EntitySound::Looped(p, volume), s) => AudioSource {
             path: p.to_string(),
-            ..AudioSource::default()
+            looping: true,
+            volume,
+            ..s.unwrap_or_default()
         },
     };
     if source.path.is_empty() {
@@ -218,11 +242,9 @@ pub fn play_from_entity(
         LoadMode::Auto
     };
     let key = ensure_clip_mode(state, &source.path, mode)?;
-    if source.looping {
+    if what == EntitySound::Source {
         for v in entity_voices(state, id) {
-            if state.audio.voice_clip(v) == Some(key.as_str())
-                && state.audio.voice_looping(v) == Some(true)
-            {
+            if state.audio.voice_clip(v) == Some(key.as_str()) {
                 state.audio.stop(v);
             }
         }
@@ -232,8 +254,31 @@ pub fn play_from_entity(
         .audio
         .play(&key, source_params(&source, pos, forward))
         .map_err(|e| e.to_string())?;
-    track_entity_voice(state, id, voice);
+    if voice != VoiceId::NONE {
+        track_entity_voice(state, id, voice);
+    }
     Ok(voice)
+}
+
+/// Velocity of the rigid body moving an entity (its own or its nearest
+/// ancestor's), when physics knows it exactly: dynamic and velocity-driven
+/// kinematic bodies. Other entities get their velocity estimated from their
+/// motion by the audio system.
+pub(crate) fn body_velocity(state: &GameState, id: EntityId) -> Option<Vec3> {
+    let mut cursor = Some(id);
+    for _ in 0..64 {
+        let e = cursor?;
+        if let Some(body) = state.world.get::<RigidBody>(e) {
+            return match body.body_type {
+                BodyType::Dynamic | BodyType::KinematicVelocity => {
+                    state.physics.linear_velocity(e).filter(|v| v.is_finite())
+                }
+                BodyType::Fixed | BodyType::KinematicPosition => None,
+            };
+        }
+        cursor = state.world.parent(e);
+    }
+    None
 }
 
 /// Moves every tracked entity voice to its entity and forgets finished ones
@@ -248,11 +293,13 @@ pub(crate) fn follow_entities(state: &mut GameState) {
         }
         if state.world.contains(id) {
             let t = state.world.global_transform(id).to_transform();
+            let velocity = body_velocity(state, id);
             for v in &live {
                 state.audio.set_voice_position(*v, t.translation);
-                // Only spatial voices have a direction; the error for flat
-                // ones is expected and ignored.
+                // Only spatial voices have a direction and velocity; the
+                // error for flat ones is expected and ignored.
                 let _ = state.audio.set_voice_direction(*v, t.forward());
+                let _ = state.audio.set_voice_velocity(*v, velocity);
             }
         }
         state.entity_voices.insert(id, live);
@@ -809,6 +856,27 @@ fn register_memory(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     ));
     reg!(r.function(
         "audio",
+        "limit_instances",
+        &[Str, Int, Bool],
+        Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let key = normalize_path(string(a, 0)?).map_err(err)?;
+            let n = int(a, 1)?;
+            let n = u32::try_from(n)
+                .map_err(|_| format!("max instances must be 0..={}, got {n}", u32::MAX))?;
+            let policy = if boolean(a, 2)? {
+                InstancePolicy::RefuseNew
+            } else {
+                InstancePolicy::RecycleOldest
+            };
+            s.audio
+                .set_clip_instance_limit(&key, n, policy)
+                .map_err(err)?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "audio",
         "set_max_instances",
         &[Str, Int],
         Unit,
@@ -847,7 +915,7 @@ fn register_spatial(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let v = voice(a, 0)?;
             let model = string(a, 1)?;
             let rolloff = Rolloff::from_name(model).ok_or_else(|| {
-                format!("unknown rolloff `{model}` (use linear, inverse or exponential)")
+                format!("unknown rolloff `{model}` (use linear_db, linear, inverse or exponential)")
             })?;
             let min = finite_f32(float(a, 2)?, "min distance")?;
             let max = finite_f32(float(a, 3)?, "max distance")?;
@@ -863,6 +931,27 @@ fn register_spatial(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 max_distance: max,
             };
             s.audio.set_voice_attenuation(v, att).map_err(err)?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "audio",
+        "set_rolloff_factor",
+        &[Int, Float],
+        Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = voice(a, 0)?;
+            let f = finite_f32(float(a, 1)?, "rolloff factor")?;
+            if !(0.0..=10.0).contains(&f) {
+                return Err(format!("rolloff factor must be in 0..=10, got {f}"));
+            }
+            if let Some(att) = s.audio.voice_attenuation(v) {
+                s.audio
+                    .set_voice_attenuation(v, Attenuation { factor: f, ..att })
+                    .map_err(err)?;
+            } else if s.audio.is_playing(v) {
+                return Err(format!("voice {} is not spatial", v.0));
+            }
             unit()
         }
     ));
@@ -923,7 +1012,20 @@ fn register_entity_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> 
             let id = entity(a, 0)?;
             alive(s, id)?;
             let path = string(a, 1)?.to_string();
-            play_from_entity(s, id, Some(&path)).map(voice_value)
+            play_from_entity(s, id, EntitySound::Clip(&path)).map(voice_value)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "play_clip_looped",
+        &[Type::Str, Type::Float],
+        Type::Int,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let path = string(a, 1)?.to_string();
+            let volume = volume_arg(a, 2)?;
+            play_from_entity(s, id, EntitySound::Looped(&path, volume)).map(voice_value)
         }
     ));
     reg!(r.method(
@@ -963,6 +1065,7 @@ mod tests {
         let settings = AudioProjectSettings {
             max_voices: 32,
             stream_min_seconds: 5.0,
+            max_streams: 8,
             buses: vec![
                 AudioBusSettings {
                     name: "amb".into(),
@@ -989,6 +1092,7 @@ mod tests {
         let c = audio_config(&settings);
         assert_eq!(c.max_voices, 32);
         assert_eq!(c.stream_min_seconds, 5.0);
+        assert_eq!(c.max_streams, 8);
         assert_eq!(c.buses[0].parent.as_deref(), Some("sfx"));
         assert!((c.buses[0].volume - 0.5).abs() < 1e-4);
         assert_eq!(c.buses[0].effects[0].kind, "reverb");

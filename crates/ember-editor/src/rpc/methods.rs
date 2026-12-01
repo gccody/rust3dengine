@@ -255,7 +255,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "audio.state",
         params: "",
-        doc: "Play mode audio snapshot: {device, game_paused, max_voices, audible_voices, music, listener_volume, listener_position, listener_velocity, stats {stolen, dropped, recycled, clip_cache_bytes, resident_bytes}, buses [{name, parent, builtin, volume, volume_db, muted, pausable, paused, output_gain, delay_time, effects}], voices [{id, clip, bus, state, virtual, priority, volume, output_gain, pitch, rate, position, duration, looping, streamed, persistent, owner, world_position, spatial_gain, doppler_ratio}], clips [{path, streamed, duration, resident_bytes, voices, keep_loaded}]}.",
+        doc: "Play mode audio snapshot: {device, game_paused, max_voices, audible_voices, music, listener_volume, listener_position, listener_velocity, stats {stolen, dropped, recycled, virtualized, promoted, refused, streams, max_streams, clip_cache_bytes, resident_bytes}, buses [{name, parent, builtin, volume, volume_db, muted, pausable, paused, output_gain, delay_time, running_effects, effects}], voices [{id, clip, bus, state, virtual, priority, volume, output_gain, pitch, rate, position, duration, looping, streamed, persistent, owner, world_position, spatial_gain, doppler_ratio, attenuation}], clips [{path, streamed, format, duration, resident_bytes, voices, keep_loaded}]}.",
     },
     MethodDoc {
         name: "audio.set_bus",

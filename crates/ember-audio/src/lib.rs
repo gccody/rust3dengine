@@ -7,15 +7,18 @@
 //!
 //! * **Clips** ([`clip`]) are decoded into memory when short and *streamed*
 //!   from disk when long (music, ambience), chosen by duration or forced per
-//!   source, so a soundtrack costs a few hundred kilobytes instead of tens
-//!   of megabytes. The cache is cleared on scene changes except for clips
-//!   still playing or pinned with [`Audio::set_clip_keep_loaded`].
+//!   source. Streams are probed and validated once at load and decoded by
+//!   Ember's own decoder ([`decoder`]) on kira's decode threads; the number
+//!   of concurrent streams is capped. The cache is cleared on scene changes
+//!   except for clips still playing or pinned with
+//!   [`Audio::set_clip_keep_loaded`].
 //! * **Buses** ([`bus`]) — `master`, `music`, `sfx`, `voice`, `ui` plus
 //!   project buses — each have a volume (linear or dB, with fades), mute,
-//!   pausability and a fixed effect chain ([`effects`]).
-//! * **Voices** ([`voice`]) carry a priority; past the voice limit the
-//!   lowest-priority, oldest voice is stolen. Voices fade in and out, pause
-//!   with their bus when the game pauses and resume at the same position.
+//!   pausability and effects that only cost CPU while enabled ([`effects`]).
+//! * **Voices** ([`voice`]) carry a priority; past the voice limit the least
+//!   important voices become *virtual* (silent but tracked) and come back
+//!   when a slot frees up. Voices fade in and out, pause with their bus when
+//!   the game pauses and resume at the same position.
 //! * **3D** ([`spatial`]): distance attenuation models, directional cones
 //!   and doppler computed per frame from listener and emitter motion.
 //!
@@ -27,6 +30,7 @@
 
 pub mod bus;
 pub mod clip;
+pub mod decoder;
 mod driver;
 pub mod effects;
 pub mod spatial;
@@ -42,15 +46,17 @@ use kira::{Decibels, Tween};
 
 pub use bus::{BusConfig, EffectConfig};
 pub use clip::{ClipSource, LoadMode};
+pub use decoder::{AudioFormat, StreamError};
 pub use effects::{EffectKind, ParamSpec};
 pub use spatial::{Attenuation, Cone, Rolloff};
 pub use state::AudioState;
+pub use voice::InstancePolicy;
 
 use crate::bus::{BUILTIN_BUSES, MASTER, valid_bus_name};
 use crate::clip::Clip;
 use crate::driver::Driver;
 use crate::spatial::VelocityTracker;
-use crate::voice::Voice;
+use crate::voice::{InstanceLimit, Voice};
 
 /// Hard upper bound of simultaneously audible voices.
 pub const MAX_VOICES: usize = 256;
@@ -58,6 +64,11 @@ pub const MAX_VOICES: usize = 256;
 pub const MIN_VOICES: usize = 8;
 /// Most buses (built-in and project) a game can have.
 pub const MAX_BUSES: usize = 40;
+/// Default limit of concurrently streaming voices (each runs a decode
+/// thread).
+pub const DEFAULT_MAX_STREAMS: usize = 16;
+/// Highest configurable stream limit.
+pub const MAX_STREAMS: usize = 64;
 /// Most clips with an instance limit ([`Audio::set_clip_max_instances`]).
 pub const MAX_CLIP_LIMITS: usize = 4096;
 
@@ -136,11 +147,25 @@ pub enum AudioError {
     /// The operation needs a spatial voice.
     #[error("voice {0} is not spatial")]
     NotSpatial(u64),
+    /// Too many voices (real and virtual) are alive.
+    #[error(
+        "too many sounds playing (at most {limit} voices, including silent ones); is a script starting sounds every frame?"
+    )]
+    VoiceLimit {
+        /// The voice cap.
+        limit: usize,
+    },
 }
 
 /// Identifies a playing sound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VoiceId(pub u64);
+
+impl VoiceId {
+    /// A voice that never plays (returned when an instance limit refuses a
+    /// sound); every operation on it is a no-op.
+    pub const NONE: VoiceId = VoiceId(0);
+}
 
 /// Parameters for starting playback.
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +189,8 @@ pub struct PlayParams {
     /// Most simultaneous voices of this clip (0 = the clip's limit, see
     /// [`Audio::set_clip_max_instances`]).
     pub max_instances: u32,
+    /// What happens past `max_instances`.
+    pub instance_policy: InstancePolicy,
     /// Distance attenuation of a spatial voice.
     pub attenuation: Attenuation,
     /// Directivity cone of a spatial voice.
@@ -188,6 +215,7 @@ impl Default for PlayParams {
             priority: 0,
             fade_in: 0.0,
             max_instances: 0,
+            instance_policy: InstancePolicy::RecycleOldest,
             attenuation: Attenuation::default(),
             cone: Cone::default(),
             doppler: 0.0,
@@ -275,6 +303,9 @@ pub struct AudioConfig {
     pub max_voices: usize,
     /// Clips at least this long (seconds) stream in [`LoadMode::Auto`].
     pub stream_min_seconds: f64,
+    /// Most voices streaming at once (1..=[`MAX_STREAMS`]); further streams
+    /// steal or start virtual like voices past `max_voices`.
+    pub max_streams: usize,
     /// Built-in bus overrides and project buses.
     pub buses: Vec<BusConfig>,
 }
@@ -284,6 +315,7 @@ impl Default for AudioConfig {
         Self {
             max_voices: MAX_VOICES,
             stream_min_seconds: 10.0,
+            max_streams: DEFAULT_MAX_STREAMS,
             buses: Vec::new(),
         }
     }
@@ -295,19 +327,25 @@ pub struct Audio {
     pub(crate) listener: Option<ListenerHandle>,
     pub(crate) listener_position: Vec3,
     pub(crate) listener_velocity: VelocityTracker,
+    pub(crate) listener_velocity_override: Option<Vec3>,
     pub(crate) clips: BTreeMap<String, Clip>,
-    pub(crate) clip_limits: BTreeMap<String, u32>,
+    pub(crate) clip_limits: BTreeMap<String, InstanceLimit>,
     pub(crate) voices: BTreeMap<VoiceId, Voice>,
     pub(crate) buses: Vec<bus::Bus>,
     pub(crate) next_voice: u64,
     pub(crate) listener_volume: f32,
     pub(crate) game_paused: bool,
     pub(crate) max_voices: usize,
+    pub(crate) max_streams: usize,
     pub(crate) stream_min_seconds: f64,
     pub(crate) music: Option<VoiceId>,
     pub(crate) dropped_voices: u64,
     pub(crate) stolen_voices: u64,
     pub(crate) recycled_voices: u64,
+    pub(crate) virtualized_voices: u64,
+    pub(crate) promoted_voices: u64,
+    pub(crate) refused_voices: u64,
+    pub(crate) errors: Vec<String>,
 }
 
 impl std::fmt::Debug for Audio {
@@ -340,6 +378,21 @@ impl Audio {
         }
     }
 
+    /// A device stand-in for tests: kira's mock backend renders `dt` seconds
+    /// of audio in every [`Audio::update`] and the audio system trusts
+    /// kira's playback state exactly as it does on real hardware (real stop
+    /// fades, real end of sounds, stall detection), so device-only code paths
+    /// run in CI. [`Audio::has_device`] reports `true`.
+    pub fn simulated_device() -> Self {
+        match driver::simulated() {
+            Ok(d) => Self::with_driver(Some(d)),
+            Err(err) => {
+                log::error!("audio mock backend failed ({err}); audio disabled");
+                Self::with_driver(None)
+            }
+        }
+    }
+
     /// Silent audio that never touches a device (tests, headless tools).
     pub fn silent() -> Self {
         match driver::mock() {
@@ -362,6 +415,7 @@ impl Audio {
             listener,
             listener_position: Vec3::ZERO,
             listener_velocity: VelocityTracker::default(),
+            listener_velocity_override: None,
             clips: BTreeMap::new(),
             clip_limits: BTreeMap::new(),
             voices: BTreeMap::new(),
@@ -370,11 +424,16 @@ impl Audio {
             listener_volume: 1.0,
             game_paused: false,
             max_voices: MAX_VOICES,
+            max_streams: DEFAULT_MAX_STREAMS,
             stream_min_seconds: 10.0,
             music: None,
             dropped_voices: 0,
             stolen_voices: 0,
             recycled_voices: 0,
+            virtualized_voices: 0,
+            promoted_voices: 0,
+            refused_voices: 0,
+            errors: Vec::new(),
         };
         audio.reset_buses(&BTreeMap::new());
         audio
@@ -399,6 +458,13 @@ impl Audio {
             warnings.push(format!(
                 "audio.max_voices {} clamped to {}",
                 config.max_voices, self.max_voices
+            ));
+        }
+        self.max_streams = config.max_streams.clamp(1, MAX_STREAMS);
+        if config.max_streams != self.max_streams {
+            warnings.push(format!(
+                "audio.max_streams {} clamped to {}",
+                config.max_streams, self.max_streams
             ));
         }
         self.stream_min_seconds =
@@ -585,9 +651,20 @@ impl Audio {
         self.listener_position
     }
 
-    /// Listener velocity estimated from its motion (used for doppler).
+    /// Listener velocity used for doppler: the one supplied with
+    /// [`Audio::set_listener_velocity`], else estimated from its motion.
     pub fn listener_velocity(&self) -> Vec3 {
-        self.listener_velocity.velocity()
+        self.listener_velocity_override
+            .unwrap_or_else(|| self.listener_velocity.velocity())
+    }
+
+    /// Supplies the listener's velocity (from physics); `None` returns to
+    /// estimating it from the listener's motion. Non-finite values are
+    /// ignored.
+    pub fn set_listener_velocity(&mut self, velocity: Option<Vec3>) {
+        if velocity.is_none_or(|v| v.is_finite()) {
+            self.listener_velocity_override = velocity;
+        }
     }
 
     /// Sets the master linear volume (the `master` bus; the game-controlled
@@ -636,11 +713,13 @@ impl Audio {
     }
 
     /// Advances fades, timers, spatial gains and doppler by `dt` seconds of
-    /// *real* time and forgets finished voices. Voices on paused buses (and
-    /// paused voices) do not advance.
+    /// *real* time, forgets finished voices and rebalances real and virtual
+    /// voices. Voices on paused buses (and paused voices) do not advance.
+    /// Long hitches are not clamped short (up to a minute), so the logical
+    /// clock stays in step with what a device played meanwhile.
     pub fn update(&mut self, dt: f64) {
         let dt = if dt.is_finite() {
-            dt.clamp(0.0, 1.0) as f32
+            dt.clamp(0.0, 60.0) as f32
         } else {
             0.0
         };
@@ -648,11 +727,12 @@ impl Audio {
         self.listener_velocity
             .update(self.listener_position, listener_dt);
         self.update_buses(dt);
-        self.update_voices(dt);
-        // After dropping finished voices, so their resources are reclaimed now.
+        // Let backends without an audio thread render the elapsed time first,
+        // so voices below see the playback state it produced.
         if let Some(d) = &mut self.driver {
-            d.maintain();
+            d.maintain(dt);
         }
+        self.update_voices(dt);
     }
 }
 
@@ -664,13 +744,22 @@ impl Audio {
     }
 
     /// Loads a clip from a source with an explicit mode. Loading a path that
-    /// is already cached replaces the entry (voices keep playing their data).
+    /// is already cached replaces the entry, unless voices still play it
+    /// ([`AudioError::ClipInUse`]).
     pub fn load_clip_from(
         &mut self,
         path: &str,
         source: ClipSource,
         mode: LoadMode,
     ) -> Result<(), AudioError> {
+        let voices = self.clip_voice_count(path);
+        if voices > 0 {
+            // Replacing it would leave the old data alive but uncounted.
+            return Err(AudioError::ClipInUse {
+                path: path.to_string(),
+                voices,
+            });
+        }
         let keep = self.clips.get(path).is_some_and(|c| c.keep_loaded);
         let mut clip = clip::load(path, source, mode, self.stream_min_seconds)?;
         clip.keep_loaded = keep;
@@ -746,6 +835,17 @@ impl Audio {
     /// recycles the oldest instance. The limit survives unloading; at most
     /// [`MAX_CLIP_LIMITS`] clips can have one.
     pub fn set_clip_max_instances(&mut self, path: &str, max: u32) -> Result<(), AudioError> {
+        self.set_clip_instance_limit(path, max, InstancePolicy::RecycleOldest)
+    }
+
+    /// Caps simultaneous voices of a clip with an explicit policy for the
+    /// sound that would exceed it (0 = unlimited).
+    pub fn set_clip_instance_limit(
+        &mut self,
+        path: &str,
+        max: u32,
+        policy: InstancePolicy,
+    ) -> Result<(), AudioError> {
         if max == 0 {
             self.clip_limits.remove(path);
         } else if self.clip_limits.len() >= MAX_CLIP_LIMITS && !self.clip_limits.contains_key(path)
@@ -757,7 +857,8 @@ impl Audio {
                 value: max.to_string(),
             });
         } else {
-            self.clip_limits.insert(path.to_string(), max);
+            self.clip_limits
+                .insert(path.to_string(), InstanceLimit { max, policy });
         }
         Ok(())
     }
@@ -773,15 +874,22 @@ impl Audio {
         self.clips.values().map(Clip::resident_bytes).sum()
     }
 
-    /// Estimated audio memory: the clip cache plus the decode buffers of
-    /// playing streams ([`clip::STREAM_VOICE_BYTES`] each).
+    /// Estimated audio memory: the clip cache plus every playing stream's
+    /// measured per-format footprint ([`AudioFormat::stream_bytes`]).
     pub fn resident_bytes(&self) -> usize {
-        let streams = self
+        let streams: usize = self
             .voices
             .values()
             .filter(|v| v.streamed && v.sound.is_some())
-            .count();
-        self.clip_cache_bytes() + streams * clip::STREAM_VOICE_BYTES
+            .filter_map(|v| self.clips.get(&v.clip)?.stream_format())
+            .map(AudioFormat::stream_bytes)
+            .sum();
+        self.clip_cache_bytes() + streams
+    }
+
+    /// The configured stream limit.
+    pub fn max_streams(&self) -> usize {
+        self.max_streams
     }
 }
 
