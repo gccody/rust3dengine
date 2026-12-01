@@ -1,0 +1,746 @@
+//! Editor-side game UI tools: creating UI elements from presets, computing the layout for any
+//! screen size (rects for selection outlines, anchors and handles), picking UI under a point,
+//! moving/resizing rects, anchor presets and native sizes.
+//!
+//! Everything works on the active world (the edited scene, or the running game in play mode)
+//! through [`EditorCore::edit`], so every change is undoable in edit mode, and every operation
+//! is reachable over RPC (`ui.*` methods) for the GUI and for automated tests. Coordinates
+//! passed in and out are screen pixels of a game view of the given size, the same space the
+//! game's pointer uses, so the GUI only has to offset them by the viewport's origin.
+
+use ember_runtime::core::glam::{Affine2, Vec2, Vec3, Vec4};
+use ember_runtime::core::ui::{
+    UiAlign, UiButton, UiCanvas, UiContentFit, UiFit, UiHAlign, UiImage, UiLayout, UiLayoutKind,
+    UiRect, UiRenderMode, UiScrollView, UiSlider, UiText, UiTextField, UiToggle, UiVAlign,
+};
+use ember_runtime::core::{EntityId, Transform, World};
+use ember_runtime::hud::UiCommand;
+use ember_runtime::render::game_camera;
+use ember_runtime::ui::layout::{
+    AnchorPreset, ComputedLayout, LayoutParams, Rect2, apply_anchor_preset, compute_layout,
+    solve_position_size,
+};
+use serde_json::{Value, json};
+
+use super::{EditorCore, EditorResult, invalid};
+
+/// Things the editor can create in one step (the "Create > UI" menu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiPreset {
+    /// A screen-overlay canvas scaled to a 1920×1080 reference.
+    Canvas,
+    /// A world-space canvas with a panel (diegetic UI, health bars).
+    WorldCanvas,
+    /// A rounded, translucent background.
+    Panel,
+    /// A text label.
+    Text,
+    /// An image.
+    Image,
+    /// A button with a label.
+    Button,
+    /// A checkbox with a label.
+    Toggle,
+    /// A slider with track, fill and handle.
+    Slider,
+    /// A single-line text input.
+    TextField,
+    /// A clipped, scrollable list.
+    ScrollView,
+    /// A column layout.
+    VerticalLayout,
+    /// A row layout.
+    HorizontalLayout,
+    /// A grid layout.
+    GridLayout,
+}
+
+impl UiPreset {
+    /// Every preset, in menu order.
+    pub const ALL: [UiPreset; 13] = [
+        UiPreset::Canvas,
+        UiPreset::WorldCanvas,
+        UiPreset::Panel,
+        UiPreset::Text,
+        UiPreset::Image,
+        UiPreset::Button,
+        UiPreset::Toggle,
+        UiPreset::Slider,
+        UiPreset::TextField,
+        UiPreset::ScrollView,
+        UiPreset::VerticalLayout,
+        UiPreset::HorizontalLayout,
+        UiPreset::GridLayout,
+    ];
+
+    /// snake_case name used over RPC.
+    pub fn name(self) -> &'static str {
+        match self {
+            UiPreset::Canvas => "canvas",
+            UiPreset::WorldCanvas => "world_canvas",
+            UiPreset::Panel => "panel",
+            UiPreset::Text => "text",
+            UiPreset::Image => "image",
+            UiPreset::Button => "button",
+            UiPreset::Toggle => "toggle",
+            UiPreset::Slider => "slider",
+            UiPreset::TextField => "text_field",
+            UiPreset::ScrollView => "scroll_view",
+            UiPreset::VerticalLayout => "vertical_layout",
+            UiPreset::HorizontalLayout => "horizontal_layout",
+            UiPreset::GridLayout => "grid_layout",
+        }
+    }
+
+    /// Menu label.
+    pub fn label(self) -> &'static str {
+        match self {
+            UiPreset::Canvas => "UI Canvas",
+            UiPreset::WorldCanvas => "World Space Canvas",
+            UiPreset::Panel => "Panel",
+            UiPreset::Text => "Text",
+            UiPreset::Image => "Image",
+            UiPreset::Button => "Button",
+            UiPreset::Toggle => "Toggle",
+            UiPreset::Slider => "Slider",
+            UiPreset::TextField => "Text Field",
+            UiPreset::ScrollView => "Scroll View",
+            UiPreset::VerticalLayout => "Vertical Layout",
+            UiPreset::HorizontalLayout => "Horizontal Layout",
+            UiPreset::GridLayout => "Grid Layout",
+        }
+    }
+
+    /// Parses [`UiPreset::name`] (or the label).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.name() == name || p.label().eq_ignore_ascii_case(name))
+    }
+}
+
+const ACCENT: Vec4 = Vec4::new(0.95, 0.45, 0.15, 1.0);
+const CONTROL: Vec4 = Vec4::new(0.22, 0.25, 0.32, 1.0);
+const FIELD: Vec4 = Vec4::new(0.13, 0.15, 0.2, 1.0);
+
+fn fixed(size: Vec2) -> UiRect {
+    UiRect::centered(Vec2::ZERO, size)
+}
+
+fn stretch_inset(inset: Vec2) -> UiRect {
+    UiRect {
+        anchor_min: Vec2::ZERO,
+        anchor_max: Vec2::ONE,
+        size: -inset,
+        ..UiRect::default()
+    }
+}
+
+fn solid(color: Vec4, radius: f32) -> UiImage {
+    UiImage {
+        color,
+        corner_radius: radius,
+        ..UiImage::default()
+    }
+}
+
+fn label_text(text: &str, size: f32, align: UiHAlign) -> UiText {
+    UiText {
+        text: text.into(),
+        size,
+        align,
+        valign: UiVAlign::Middle,
+        wrap: false,
+        ..UiText::default()
+    }
+}
+
+fn err(e: impl ToString) -> super::EditorError {
+    invalid(e.to_string())
+}
+
+fn spawn(w: &mut World, name: &str, parent: EntityId, rect: UiRect) -> EditorResult<EntityId> {
+    let e = w.spawn_named(name);
+    w.set_parent(e, Some(parent)).map_err(err)?;
+    w.insert(e, rect).map_err(err)?;
+    Ok(e)
+}
+
+fn put<T: Send + Sync + 'static>(w: &mut World, e: EntityId, c: T) -> EditorResult<()> {
+    w.insert(e, c).map_err(err)
+}
+
+/// The topmost screen canvas that contains `e` (or is `e`).
+fn canvas_above(world: &World, e: EntityId) -> Option<EntityId> {
+    ember_runtime::bindings_ui::canvas_of(world, e)
+}
+
+/// The first root screen-overlay canvas, by id.
+fn first_screen_canvas(world: &World) -> Option<EntityId> {
+    let mut v: Vec<EntityId> = world
+        .entities()
+        .into_iter()
+        .filter(|&e| {
+            world.parent(e).is_none()
+                && world
+                    .get::<UiCanvas>(e)
+                    .is_some_and(|c| c.render_mode == UiRenderMode::ScreenOverlay)
+        })
+        .collect();
+    v.sort_unstable();
+    v.first().copied()
+}
+
+/// Builds a preset under `parent` (which must be a canvas or UI element).
+fn build(w: &mut World, preset: UiPreset, parent: EntityId) -> EditorResult<EntityId> {
+    let root = match preset {
+        UiPreset::Canvas | UiPreset::WorldCanvas => unreachable_preset(preset)?,
+        UiPreset::Panel => {
+            let e = spawn(w, "Panel", parent, fixed(Vec2::new(400.0, 300.0)))?;
+            put(w, e, solid(Vec4::new(0.08, 0.09, 0.12, 0.92), 8.0))?;
+            e
+        }
+        UiPreset::Text => {
+            let e = spawn(w, "Text", parent, fixed(Vec2::new(300.0, 60.0)))?;
+            put(w, e, label_text("New Text", 32.0, UiHAlign::Center))?;
+            e
+        }
+        UiPreset::Image => {
+            let e = spawn(w, "Image", parent, fixed(Vec2::new(128.0, 128.0)))?;
+            put(w, e, UiImage::default())?;
+            e
+        }
+        UiPreset::Button => {
+            let e = spawn(w, "Button", parent, fixed(Vec2::new(240.0, 64.0)))?;
+            put(w, e, solid(CONTROL, 6.0))?;
+            put(w, e, UiButton::default())?;
+            let l = spawn(w, "Label", e, UiRect::stretch())?;
+            put(w, l, label_text("Button", 28.0, UiHAlign::Center))?;
+            e
+        }
+        UiPreset::Toggle => {
+            let e = spawn(w, "Toggle", parent, fixed(Vec2::new(240.0, 40.0)))?;
+            let bx = spawn(
+                w,
+                "Box",
+                e,
+                UiRect {
+                    anchor_min: Vec2::new(0.0, 0.5),
+                    anchor_max: Vec2::new(0.0, 0.5),
+                    pivot: Vec2::new(0.0, 0.5),
+                    size: Vec2::splat(32.0),
+                    ..UiRect::default()
+                },
+            )?;
+            put(w, bx, solid(FIELD, 4.0))?;
+            let check = spawn(w, "Checkmark", bx, stretch_inset(Vec2::splat(10.0)))?;
+            put(
+                w,
+                check,
+                UiImage {
+                    color: ACCENT,
+                    raycast_target: false,
+                    ..UiImage::default()
+                },
+            )?;
+            let l = spawn(
+                w,
+                "Label",
+                e,
+                UiRect {
+                    anchor_min: Vec2::ZERO,
+                    anchor_max: Vec2::ONE,
+                    pivot: Vec2::new(1.0, 0.5),
+                    size: Vec2::new(-44.0, 0.0),
+                    ..UiRect::default()
+                },
+            )?;
+            put(w, l, label_text("Toggle", 24.0, UiHAlign::Left))?;
+            put(
+                w,
+                e,
+                UiToggle {
+                    is_on: true,
+                    graphic: check,
+                    ..UiToggle::default()
+                },
+            )?;
+            e
+        }
+        UiPreset::Slider => {
+            let e = spawn(w, "Slider", parent, fixed(Vec2::new(300.0, 32.0)))?;
+            let bar = |h: f32, inset: f32| UiRect {
+                anchor_min: Vec2::new(0.0, 0.5),
+                anchor_max: Vec2::new(1.0, 0.5),
+                size: Vec2::new(-inset, h),
+                ..UiRect::default()
+            };
+            let track = spawn(w, "Track", e, bar(8.0, 0.0))?;
+            put(w, track, solid(FIELD, 4.0))?;
+            let area = spawn(w, "Fill Area", e, bar(8.0, 20.0))?;
+            let fill = spawn(w, "Fill", area, UiRect::stretch())?;
+            put(w, fill, solid(ACCENT, 0.0))?;
+            let handle_area = spawn(w, "Handle Area", e, stretch_inset(Vec2::new(20.0, 0.0)))?;
+            let handle = spawn(w, "Handle", handle_area, fixed(Vec2::new(20.0, 0.0)))?;
+            put(w, handle, solid(Vec4::ONE, 4.0))?;
+            put(
+                w,
+                e,
+                UiSlider {
+                    value: 0.5,
+                    fill,
+                    handle,
+                    ..UiSlider::default()
+                },
+            )?;
+            e
+        }
+        UiPreset::TextField => {
+            let e = spawn(w, "Text Field", parent, fixed(Vec2::new(320.0, 52.0)))?;
+            put(w, e, solid(FIELD, 6.0))?;
+            let t = spawn(w, "Text", e, stretch_inset(Vec2::new(24.0, 0.0)))?;
+            put(w, t, label_text("", 24.0, UiHAlign::Left))?;
+            put(
+                w,
+                e,
+                UiTextField {
+                    placeholder: "Enter text...".into(),
+                    text_entity: t,
+                    ..UiTextField::default()
+                },
+            )?;
+            e
+        }
+        UiPreset::ScrollView => {
+            let e = spawn(w, "Scroll View", parent, fixed(Vec2::new(320.0, 240.0)))?;
+            put(w, e, solid(Vec4::new(0.08, 0.09, 0.12, 0.9), 6.0))?;
+            let content = spawn(
+                w,
+                "Content",
+                e,
+                UiRect {
+                    anchor_min: Vec2::ZERO,
+                    anchor_max: Vec2::new(1.0, 0.0),
+                    pivot: Vec2::new(0.5, 0.0),
+                    size: Vec2::ZERO,
+                    ..UiRect::default()
+                },
+            )?;
+            put(
+                w,
+                content,
+                UiLayout {
+                    kind: UiLayoutKind::Vertical,
+                    padding: Vec4::splat(8.0),
+                    spacing: Vec2::new(0.0, 8.0),
+                    ..UiLayout::default()
+                },
+            )?;
+            put(
+                w,
+                content,
+                UiContentFit {
+                    horizontal: UiFit::Unconstrained,
+                    vertical: UiFit::Preferred,
+                },
+            )?;
+            put(
+                w,
+                e,
+                UiScrollView {
+                    content,
+                    ..UiScrollView::default()
+                },
+            )?;
+            e
+        }
+        UiPreset::VerticalLayout | UiPreset::HorizontalLayout | UiPreset::GridLayout => {
+            let (name, kind) = match preset {
+                UiPreset::VerticalLayout => ("Vertical Layout", UiLayoutKind::Vertical),
+                UiPreset::HorizontalLayout => ("Horizontal Layout", UiLayoutKind::Horizontal),
+                _ => ("Grid Layout", UiLayoutKind::Grid),
+            };
+            let size = match kind {
+                UiLayoutKind::Horizontal => Vec2::new(500.0, 80.0),
+                _ => Vec2::new(320.0, 400.0),
+            };
+            let e = spawn(w, name, parent, fixed(size))?;
+            put(
+                w,
+                e,
+                UiLayout {
+                    kind,
+                    padding: Vec4::splat(8.0),
+                    spacing: Vec2::splat(8.0),
+                    child_align: UiAlign::TopLeft,
+                    expand_width: kind == UiLayoutKind::Vertical,
+                    expand_height: kind == UiLayoutKind::Horizontal,
+                    ..UiLayout::default()
+                },
+            )?;
+            e
+        }
+    };
+    Ok(root)
+}
+
+fn unreachable_preset(preset: UiPreset) -> EditorResult<EntityId> {
+    Err(invalid(format!(
+        "{} is created without a parent",
+        preset.label()
+    )))
+}
+
+fn rect_json(r: Rect2) -> Value {
+    json!([r.min.x, r.min.y, r.size().x, r.size().y])
+}
+
+fn v2(v: Vec2) -> Value {
+    json!([v.x, v.y])
+}
+
+impl EditorCore {
+    /// Creates a UI element from a preset and returns its root. Canvases are created at the
+    /// root of the scene. Other presets go under `parent` when it is a canvas or UI element,
+    /// otherwise under the scene's first screen canvas, which is created if there is none.
+    /// One undo step.
+    pub fn create_ui(
+        &mut self,
+        preset: UiPreset,
+        parent: Option<EntityId>,
+    ) -> EditorResult<EntityId> {
+        if let Some(p) = parent
+            && !self.active_world().contains(p)
+        {
+            return Err(invalid(format!("entity {p} does not exist")));
+        }
+        self.edit(&format!("Create {}", preset.label()), |w, _| match preset {
+            UiPreset::Canvas => {
+                let c = w.spawn_named("Canvas");
+                put(w, c, UiCanvas::default())?;
+                Ok(c)
+            }
+            UiPreset::WorldCanvas => {
+                let c = w.spawn_named("World Canvas");
+                put(
+                    w,
+                    c,
+                    UiCanvas {
+                        render_mode: UiRenderMode::WorldSpace,
+                        reference_resolution: Vec2::new(400.0, 200.0),
+                        world_scale: 0.005,
+                        ..UiCanvas::default()
+                    },
+                )?;
+                put(w, c, Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)))?;
+                let panel = spawn(w, "Panel", c, UiRect::stretch())?;
+                put(w, panel, solid(Vec4::new(0.08, 0.09, 0.12, 0.85), 12.0))?;
+                Ok(c)
+            }
+            _ => {
+                let target = match parent.filter(|&p| canvas_above(w, p).is_some()) {
+                    Some(p) => p,
+                    None => match first_screen_canvas(w) {
+                        Some(c) => c,
+                        None => {
+                            let c = w.spawn_named("Canvas");
+                            put(w, c, UiCanvas::default())?;
+                            c
+                        }
+                    },
+                };
+                build(w, preset, target)
+            }
+        })
+    }
+
+    /// The default game view size for layout queries: the running game's, or 1920×1080.
+    pub fn ui_default_screen(&self) -> Vec2 {
+        match &self.play {
+            Some(p) => p.sim.state.screen_size,
+            None => Vec2::new(1920.0, 1080.0),
+        }
+    }
+
+    /// Lays out the active world's UI for a `screen`-pixel game view at DPI scale `dpi`.
+    pub fn ui_layout(&self, screen: Vec2, dpi: f32) -> ComputedLayout {
+        let world = self.active_world();
+        let camera = game_camera(world);
+        compute_layout(
+            world,
+            self.assets.as_ref(),
+            &mut self.ui_resources.borrow_mut(),
+            &LayoutParams {
+                screen: screen.max(Vec2::ONE),
+                dpi,
+                camera: &camera,
+            },
+        )
+    }
+
+    /// HUD commands drawing the active world's UI without interaction state (the GUI's
+    /// edit-mode preview and screenshots).
+    pub fn ui_preview_commands(&self, screen: Vec2, dpi: f32) -> Vec<UiCommand> {
+        let world = self.active_world();
+        let camera = game_camera(world);
+        let mut res = self.ui_resources.borrow_mut();
+        let (_, cmds) = ember_runtime::ui::preview(
+            world,
+            self.assets.as_ref(),
+            &mut res,
+            screen.max(Vec2::ONE),
+            dpi,
+            &camera,
+        );
+        cmds
+    }
+
+    /// Font and image errors met by UI layout and previews since the last call.
+    pub fn ui_asset_errors(&self) -> Vec<String> {
+        self.ui_resources.borrow_mut().take_errors()
+    }
+
+    /// The layout as JSON (see `ui.layout` in `docs/rpc.md`).
+    pub fn ui_layout_json(&self, screen: Vec2, dpi: f32) -> Value {
+        let l = self.ui_layout(screen, dpi);
+        let world = self.active_world();
+        let canvases: Vec<Value> = l
+            .canvases
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.entity.0,
+                    "name": world.name(c.entity),
+                    "scale": c.scale,
+                    "size": v2(c.size),
+                    "sort_order": c.sort_order,
+                    "world_space": matches!(c.map, ember_runtime::ui::layout::CanvasMap::World(_)),
+                })
+            })
+            .collect();
+        let elements: Vec<Value> = (0..l.nodes.len())
+            .map(|i| {
+                let n = &l.nodes[i];
+                let rect = world
+                    .get::<UiRect>(n.entity)
+                    .map(|r| (*r).clone())
+                    .unwrap_or_default();
+                let (amin, amax) = l
+                    .drives
+                    .anchors
+                    .get(&n.entity)
+                    .copied()
+                    .unwrap_or((rect.anchor_min, rect.anchor_max));
+                // Anchors live in the parent's space; the pivot in the element's.
+                let parent_point = |p: Vec2| -> Option<Vec2> {
+                    match n.parent {
+                        Some(pi) => l.to_screen(pi, p),
+                        None => l.canvases[n.canvas].map.to_screen(p),
+                    }
+                };
+                let corners = l.screen_corners(i);
+                json!({
+                    "id": n.entity.0,
+                    "name": world.name(n.entity),
+                    "canvas": l.canvases[n.canvas].entity.0,
+                    "parent": n.parent.map(|p| l.nodes[p].entity.0),
+                    "depth": n.depth,
+                    "rect": rect_json(l.screen_rect(i)),
+                    "corners": corners.map(|c| c.iter().map(|p| v2(*p)).collect::<Vec<_>>()),
+                    "local_rect": rect_json(n.rect),
+                    "parent_rect": rect_json(n.parent_rect),
+                    "anchor_min": parent_point(n.parent_rect.at(amin)).map(v2),
+                    "anchor_max": parent_point(n.parent_rect.at(amax)).map(v2),
+                    "pivot": l.to_screen(i, n.rect.at(rect.pivot)).map(v2),
+                    "clip": n.clip.map(rect_json),
+                    "controlled": n.controlled,
+                    "interactable": n.interactable,
+                    "alpha": n.alpha,
+                })
+            })
+            .collect();
+        json!({
+            "screen": v2(l.screen),
+            "dpi": l.dpi,
+            "canvases": canvases,
+            "elements": elements,
+            "errors": self.ui_asset_errors(),
+        })
+    }
+
+    /// The topmost UI element under screen pixel `p` (any element with a rect, or only ones
+    /// that receive pointer hits with `interactive`), and its ancestors.
+    pub fn ui_hit(&self, p: Vec2, screen: Vec2, dpi: f32, interactive: bool) -> Vec<EntityId> {
+        let l = self.ui_layout(screen, dpi);
+        let world = self.active_world();
+        let hit = l.hit_test(p, |n| {
+            !interactive
+                || (n.blocks_raycasts
+                    && (world
+                        .get::<UiImage>(n.entity)
+                        .is_some_and(|i| i.raycast_target)
+                        || world
+                            .get::<UiText>(n.entity)
+                            .is_some_and(|t| t.raycast_target)
+                        || ember_runtime::ui::is_widget(world, n.entity)
+                        || world.has::<UiScrollView>(n.entity)))
+        });
+        hit.map(|i| l.chain(i).into_iter().map(|j| l.nodes[j].entity).collect())
+            .unwrap_or_default()
+    }
+
+    /// Moves/resizes a UI element so that its (unrotated) rect covers `target` (screen pixels
+    /// of a `screen`-sized view), keeping its anchors and pivot. Elements placed by a parent
+    /// layout cannot be moved this way. Undoable.
+    pub fn ui_set_rect(
+        &mut self,
+        id: EntityId,
+        target: Rect2,
+        screen: Vec2,
+        dpi: f32,
+    ) -> EditorResult<()> {
+        if !(target.min.is_finite() && target.max.is_finite()) {
+            return Err(invalid("rect must be finite"));
+        }
+        let l = self.ui_layout(screen, dpi);
+        let i = l
+            .index_of(id)
+            .ok_or_else(|| invalid(format!("entity {id} is not a visible UI element")))?;
+        let n = &l.nodes[i];
+        if n.controlled {
+            return Err(invalid(format!(
+                "entity {id} is placed by its parent's ui_layout; edit its ui_layout_element instead"
+            )));
+        }
+        let map = l.canvases[n.canvas].map;
+        let parent_xform = n.parent.map_or(Affine2::IDENTITY, |p| l.nodes[p].xform);
+        if parent_xform.matrix2.determinant().abs() < 1e-9 {
+            return Err(invalid("the parent is scaled to zero"));
+        }
+        let inv = parent_xform.inverse();
+        let to_local = |s: Vec2| map.from_screen(s).map(|c| inv.transform_point2(c));
+        let (Some(a), Some(b)) = (to_local(target.min), to_local(target.max)) else {
+            return Err(invalid("the rect is not on the canvas"));
+        };
+        let local = Rect2 {
+            min: a.min(b),
+            max: a.max(b),
+        };
+        let parent_rect = n.parent_rect;
+        self.edit("Move UI element", |w, _| {
+            let mut rect = w
+                .get::<UiRect>(id)
+                .map(|r| (*r).clone())
+                .ok_or_else(|| invalid(format!("entity {id} has no ui_rect")))?;
+            let (position, size) = solve_position_size(parent_rect, &rect, local);
+            rect.position = position;
+            rect.size = size;
+            put(w, id, rect)
+        })
+    }
+
+    /// Applies an anchor preset (keeping the on-screen rect unless `snap`; `set_pivot` moves
+    /// the pivot too). Undoable.
+    pub fn ui_anchor_preset(
+        &mut self,
+        id: EntityId,
+        preset: AnchorPreset,
+        set_pivot: bool,
+        snap: bool,
+        screen: Vec2,
+        dpi: f32,
+    ) -> EditorResult<()> {
+        let l = self.ui_layout(screen, dpi);
+        let n = l
+            .node(id)
+            .ok_or_else(|| invalid(format!("entity {id} is not a visible UI element")))?;
+        let (parent, current) = (n.parent_rect, n.rect);
+        self.edit("Anchor preset", |w, _| {
+            let rect = w
+                .get::<UiRect>(id)
+                .map(|r| (*r).clone())
+                .ok_or_else(|| invalid(format!("entity {id} has no ui_rect")))?;
+            let out = apply_anchor_preset(&rect, preset, parent, current, set_pivot, snap);
+            put(w, id, out)
+        })
+    }
+
+    /// Sets an image element's size to its texture's size (times its UV rect). Undoable.
+    pub fn ui_native_size(&mut self, id: EntityId) -> EditorResult<Vec2> {
+        let world = self.active_world();
+        let img = world
+            .get::<UiImage>(id)
+            .map(|i| (*i).clone())
+            .ok_or_else(|| invalid(format!("entity {id} has no ui_image")))?;
+        if img.image.is_empty() {
+            return Err(invalid(format!("entity {id}'s image has no texture")));
+        }
+        let tex = {
+            let mut res = self.ui_resources.borrow_mut();
+            let t = res.images.get(self.assets.as_ref(), &img.image);
+            let errors = res.take_errors();
+            t.ok_or_else(|| invalid(errors.join("; ")))?
+        };
+        let uv = Vec2::new(img.uv_rect.z, img.uv_rect.w).abs();
+        let size = tex.size() * uv;
+        self.edit("Set native size", |w, _| {
+            let mut rect = w
+                .get::<UiRect>(id)
+                .map(|r| (*r).clone())
+                .unwrap_or_default();
+            for axis in 0..2 {
+                if rect.anchor_min[axis] == rect.anchor_max[axis] {
+                    rect.size[axis] = size[axis];
+                }
+            }
+            put(w, id, rect)
+        })?;
+        Ok(size)
+    }
+
+    /// Play mode: the UI's interaction state (focus, hover, pointer capture, this frame's
+    /// events).
+    pub fn ui_state(&self) -> EditorResult<Value> {
+        let play = self
+            .play
+            .as_ref()
+            .ok_or_else(|| super::EditorError::State("not in play mode".into()))?;
+        let ui = &play.sim.state.ui_system;
+        let id = |e: Option<EntityId>| e.map(|e| e.0);
+        let events: Vec<Value> = ui
+            .events()
+            .iter()
+            .map(|e| json!({"entity": e.entity().0, "event": format!("{e:?}")}))
+            .collect();
+        Ok(json!({
+            "focused": id(ui.focused()),
+            "hovered": id(ui.hovered()),
+            "pressed": id(ui.pressed()),
+            "pointer_over_ui": ui.pointer_over_ui(),
+            "keyboard_captured": ui.keyboard_captured(),
+            "text_edit": ui.text_edit().map(|(caret, (a, b))| json!({"caret": caret, "selection": [a, b]})),
+            "dpi": ui.dpi_scale(),
+            "events": events,
+        }))
+    }
+
+    /// Play mode: focuses a widget (or clears the focus).
+    pub fn ui_focus(&mut self, id: Option<EntityId>) -> EditorResult<()> {
+        let play = self
+            .play
+            .as_mut()
+            .ok_or_else(|| super::EditorError::State("not in play mode".into()))?;
+        let state = &mut play.sim.state;
+        state.ui_system.set_focus(&state.world, id).map_err(invalid)
+    }
+
+    /// Play mode: types text into the focused text field (as the window's text input would).
+    pub fn ui_type_text(&mut self, text: &str) -> EditorResult<()> {
+        let play = self
+            .play
+            .as_mut()
+            .ok_or_else(|| super::EditorError::State("not in play mode".into()))?;
+        play.sim.state.ui_system.push_text(text);
+        Ok(())
+    }
+}

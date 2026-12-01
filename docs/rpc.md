@@ -103,6 +103,22 @@ keep playing) and `play.stop` silences everything. `audio.state` shows every
 voice, bus and cached clip of the running game, so tests can check what is
 audible without a sound card; `audio.set_bus` drives the mixer.
 
+## Game UI
+
+UI elements are entities with `ui_*` components (see [ui.md](ui.md)), so the
+generic `entity.*` / `component.*` methods edit them. The `ui.*` methods add
+what a visual UI editor needs: `ui.create` builds elements from presets,
+`ui.layout` returns every element's computed screen rect, corners, anchor
+points and pivot for any game-view size and DPI (selection outlines,
+handles, layout checks), `ui.hit` picks the element under a point,
+`ui.set_rect` turns a dragged rect back into position and size, and
+`ui.anchor_preset` applies Unity-style anchor presets. Coordinates are game
+view pixels with the origin at the top-left corner. In play mode,
+`input.mouse_*` clicks widgets, `input.key` navigates (arrows, Tab, Enter,
+Escape), `input.text` types into the focused text field, and `ui.state`
+reports focus, hover, pointer capture and this frame's UI events. Edit-mode
+screenshots from the game camera include the UI.
+
 ## Methods
 
 | Method | Params | Description |
@@ -171,6 +187,16 @@ audible without a sound card; `audio.set_bus` drives the mixer.
 | `input.mouse_motion` | `dx: float, dy: float` | Relative mouse motion (as from a locked cursor) for mouse-look; the cursor stays put. |
 | `input.scroll` | `x?: float (0), y: float` | Scroll the mouse wheel (lines; positive y is away from the user). |
 | `input.mouse_scroll` | `dy: float, dx?: float (0)` | Scroll the mouse wheel (lines; positive `dy` scrolls up), seen by `input.scroll()` on the next frame. |
+| `input.text` | `text: string` | Type text into the running game's focused UI text field (what the window's text input delivers; at most 1024 characters per frame). |
+| `ui.presets` | | UI element presets for a Create menu: `[{name, label}]`. |
+| `ui.create` | `preset: string, parent?: int` | Create a UI element from a preset (`canvas`, `world_canvas`, `panel`, `text`, `image`, `button`, `toggle`, `slider`, `text_field`, `scroll_view`, `vertical_layout`, `horizontal_layout`, `grid_layout`) with sensible defaults. Non-canvas presets go under `parent` when it is a canvas or UI element, else under the first screen canvas (created if there is none). Undoable. Returns `{id}`. |
+| `ui.layout` | `width?: float, height?: float, dpi?: float (1)` | The computed UI layout for a game view of that size (default: the running game's view, else 1920×1080): `{screen, dpi, canvases: [{id, name, scale, size, sort_order, world_space}], elements: [{id, name, canvas, parent, depth, rect, corners, local_rect, parent_rect, anchor_min, anchor_max, pivot, clip, controlled, interactable, alpha}], errors}`. Elements are in draw order; `rect` is the screen bounding box `[x, y, w, h]`, `corners` the four rotated corners, `anchor_*`/`pivot` screen points (for handles), `local_rect`/`parent_rect` canvas units, `controlled` means a parent `ui_layout` places it. |
+| `ui.hit` | `x: float, y: float, width?, height?, dpi?, interactive?: bool (false)` | Topmost UI element under a screen point: `{id, chain: [id, ancestors…]}` (`id` null when none). With `interactive` only elements that receive pointer hits count (what a click would hit). |
+| `ui.set_rect` | `id: int, rect: [x, y, w, h], width?, height?, dpi?` | Move/resize an element to a screen rect (before rotation), keeping its anchors and pivot. Fails for elements placed by a parent `ui_layout`. Undoable. |
+| `ui.anchor_preset` | `id: int, preset: string, pivot?: bool, snap?: bool, width?, height?, dpi?` | Apply an anchor preset (`top_left`, `top`, `top_right`, `left`, `center`, `right`, `bottom_left`, `bottom`, `bottom_right`, `stretch_top`, `stretch_middle`, `stretch_bottom`, `stretch_left`, `stretch_center`, `stretch_right`, `stretch_all`) keeping the on-screen rect; `pivot` also moves the pivot, `snap` moves the element onto the anchors. Undoable. |
+| `ui.native_size` | `id: int` | Size an image element to its texture (times its UV rect). Undoable. Returns `{size}`. |
+| `ui.state` | | Play mode UI state: `{focused, hovered, pressed, pointer_over_ui, keyboard_captured, text_edit: {caret, selection}, dpi, events: [{entity, event}]}`. |
+| `ui.focus` | `id?: int` | Play mode: focus a button, toggle, slider or text field (keyboard navigation starts there); without `id` the focus is cleared. |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |
 | `history.undo` | — | Undo the last edit. |

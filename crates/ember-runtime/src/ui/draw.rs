@@ -1,0 +1,598 @@
+//! The UI draw pass: from a [`ComputedLayout`] to HUD commands.
+//!
+//! Elements are drawn in layout order (canvases by sort order, then depth-first with siblings
+//! by z order), so later elements cover earlier ones exactly where hit testing says they do.
+//! Images become meshes mapped through the element's transform and canvas (screen or world
+//! space) and are batched by texture and clip rect; text becomes [`UiTextBox`]es whose wrap
+//! points, ellipses and shrunk sizes are decided here with the same measurer the layout uses.
+//! Widgets add their state: transition tints and images, the text field's selection and caret,
+//! and scroll bars.
+
+use std::collections::HashMap;
+
+use ember_core::assets::AssetSource;
+use ember_core::glam::{Vec2, Vec4};
+use ember_core::ui::{
+    UiButton, UiImage, UiScrollView, UiSlider, UiText, UiTextField, UiTextOverflow, UiToggle,
+    UiTransition,
+};
+use ember_core::world::Uid;
+use ember_core::{EntityId, World};
+
+use super::image::{Geometry, UiTexture, image_geometry};
+use super::layout::{ComputedLayout, Rect2, UiResources, element_text_style};
+use super::text::{TextStyle, shrink_to_fit};
+use crate::hud::{UiCommand, UiMesh, UiTextBox, UiVertex, push_mesh};
+
+/// Interaction state that changes how widgets look.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisualState {
+    /// Widget under the pointer.
+    pub hovered: Option<EntityId>,
+    /// Widget held down.
+    pub pressed: Option<EntityId>,
+    /// Focused widget.
+    pub focused: Option<EntityId>,
+    /// The text field being edited.
+    pub field: Option<FieldVisual>,
+}
+
+/// Caret and selection of the focused text field.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FieldVisual {
+    /// The text field.
+    pub field: EntityId,
+    /// Caret (character index).
+    pub caret: usize,
+    /// Selected character range.
+    pub selection: (usize, usize),
+    /// Caret blink phase.
+    pub caret_visible: bool,
+    /// Horizontal text scroll in pixels (kept so the caret stays visible).
+    pub scroll_x: f32,
+}
+
+/// How the focused field's text was placed (for mapping clicks to characters).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FieldPlacement {
+    /// The text element.
+    pub text_entity: EntityId,
+    /// Pixel x of character 0 inside the text element (alignment minus scroll).
+    pub start_px: f32,
+    /// Pixels per canvas unit of the text element.
+    pub px_per_unit: f32,
+}
+
+/// Commands produced by the draw pass.
+#[derive(Clone, Debug, Default)]
+pub struct DrawOutput {
+    /// Canvases with a negative sort order (drawn below the immediate-mode HUD).
+    pub below: Vec<UiCommand>,
+    /// The other canvases (drawn above it).
+    pub above: Vec<UiCommand>,
+    /// Updated scroll of the focused text field.
+    pub field_scroll: Option<f32>,
+    /// Placement of the focused text field's text.
+    pub field_placement: Option<FieldPlacement>,
+}
+
+/// Which visual state a widget is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidgetState {
+    /// Idle.
+    Normal,
+    /// Under the pointer.
+    Hover,
+    /// Held down.
+    Pressed,
+    /// Focused.
+    Selected,
+    /// Not interactable.
+    Disabled,
+}
+
+/// The state of widget `e`.
+pub fn widget_state(vs: &VisualState, e: EntityId, interactable: bool) -> WidgetState {
+    if !interactable {
+        WidgetState::Disabled
+    } else if vs.pressed == Some(e) && vs.hovered == Some(e) {
+        WidgetState::Pressed
+    } else if vs.hovered == Some(e) {
+        WidgetState::Hover
+    } else if vs.focused == Some(e) {
+        WidgetState::Selected
+    } else {
+        WidgetState::Normal
+    }
+}
+
+/// Tint and image override of a transition in a state.
+pub fn transition_look(t: &UiTransition, state: WidgetState) -> (Vec4, Option<&str>) {
+    fn pick(s: &str) -> Option<&str> {
+        (!s.is_empty()).then_some(s)
+    }
+    match state {
+        WidgetState::Normal => (t.normal, None),
+        WidgetState::Hover => (t.hover, pick(&t.hover_image)),
+        WidgetState::Selected => (t.selected, pick(&t.hover_image)),
+        WidgetState::Pressed => (t.pressed, pick(&t.pressed_image)),
+        WidgetState::Disabled => (t.disabled, pick(&t.disabled_image)),
+    }
+}
+
+/// Tints applied to graphics by the widgets that own them.
+fn collect_tints(
+    world: &World,
+    layout: &ComputedLayout,
+    vs: &VisualState,
+) -> HashMap<EntityId, (Vec4, Option<String>)> {
+    let mut out = HashMap::new();
+    let node_ok = |e: EntityId| layout.node(e).is_some_and(|n| n.interactable);
+    let mut add = |target: EntityId, owner: EntityId, interactable: bool, t: &UiTransition| {
+        let state = widget_state(vs, owner, interactable && node_ok(owner));
+        let (c, img) = transition_look(t, state);
+        out.insert(target, (c, img.map(str::to_string)));
+    };
+    for (u, b) in world.ecs().query::<(&Uid, &UiButton)>().iter() {
+        add(u.0, u.0, b.interactable, &b.transition);
+    }
+    for (u, t) in world.ecs().query::<(&Uid, &UiToggle)>().iter() {
+        add(u.0, u.0, t.interactable, &t.transition);
+    }
+    for (u, f) in world.ecs().query::<(&Uid, &UiTextField)>().iter() {
+        add(u.0, u.0, f.interactable, &f.transition);
+    }
+    for (u, s) in world.ecs().query::<(&Uid, &UiSlider)>().iter() {
+        let target = if s.handle.is_valid() { s.handle } else { u.0 };
+        add(target, u.0, s.interactable, &s.transition);
+    }
+    out
+}
+
+fn uniform_scale(layout: &ComputedLayout, i: usize) -> f32 {
+    let d = layout.nodes[i].xform.matrix2.determinant().abs();
+    if d.is_finite() && d > 1e-12 {
+        d.sqrt()
+    } else {
+        0.0
+    }
+}
+
+/// Maps element-space geometry of node `i` to a screen mesh.
+fn map_geometry(
+    layout: &ComputedLayout,
+    i: usize,
+    g: &Geometry,
+    color: Vec4,
+    texture: Option<UiTexture>,
+    clip: Option<Rect2>,
+) -> Option<UiMesh> {
+    if g.indices.is_empty() {
+        return None;
+    }
+    let mut vertices = Vec::with_capacity(g.pos.len());
+    for (p, uv) in g.pos.iter().zip(&g.uv) {
+        vertices.push(UiVertex {
+            pos: layout.to_screen(i, *p)?,
+            uv: *uv,
+            color,
+        });
+    }
+    Some(UiMesh {
+        vertices,
+        indices: g.indices.clone(),
+        texture,
+        clip,
+    })
+}
+
+fn rect_geometry(r: Rect2) -> Geometry {
+    let mut g = Geometry::default();
+    g.quad(r, Rect2::from_min_size(Vec2::ZERO, Vec2::ONE));
+    g
+}
+
+fn with_alpha(c: Vec4, a: f32) -> Vec4 {
+    Vec4::new(c.x, c.y, c.z, c.w * a)
+}
+
+struct Drawer<'a> {
+    world: &'a World,
+    assets: &'a dyn AssetSource,
+    res: &'a mut UiResources,
+    layout: &'a ComputedLayout,
+    vs: &'a VisualState,
+    tints: HashMap<EntityId, (Vec4, Option<String>)>,
+    out: DrawOutput,
+}
+
+/// Draws every canvas of `layout` (computed from `world` this frame).
+pub fn draw(
+    world: &World,
+    assets: &dyn AssetSource,
+    res: &mut UiResources,
+    layout: &ComputedLayout,
+    vs: &VisualState,
+) -> DrawOutput {
+    let fonts = res.fonts.all();
+    res.measurer.set_fonts(&fonts);
+    let mut d = Drawer {
+        world,
+        assets,
+        res,
+        layout,
+        vs,
+        tints: collect_tints(world, layout, vs),
+        out: DrawOutput::default(),
+    };
+    // Scroll bars are drawn when the scroll view's subtree is done: (last descendant, node).
+    let mut deferred: Vec<(usize, usize)> = Vec::new();
+    for i in 0..layout.nodes.len() {
+        let below = layout.canvases[layout.nodes[i].canvas].sort_order < 0;
+        let mut cmds = std::mem::take(if below {
+            &mut d.out.below
+        } else {
+            &mut d.out.above
+        });
+        d.node(i, &mut cmds);
+        if world.has::<UiScrollView>(layout.nodes[i].entity) {
+            deferred.push((layout.nodes[i].last_descendant, i));
+        }
+        while let Some(&(end, sv)) = deferred.last() {
+            if end != i {
+                break;
+            }
+            deferred.pop();
+            d.scrollbars(sv, &mut cmds);
+        }
+        *(if below {
+            &mut d.out.below
+        } else {
+            &mut d.out.above
+        }) = cmds;
+    }
+    d.res.measurer.finish();
+    d.out
+}
+
+impl Drawer<'_> {
+    fn node(&mut self, i: usize, cmds: &mut Vec<UiCommand>) {
+        let e = self.layout.nodes[i].entity;
+        if let Some(img) = self.world.get::<UiImage>(e).map(|c| (*c).clone()) {
+            self.image(i, &img, cmds);
+        }
+        if let Some(text) = self.world.get::<UiText>(e).map(|c| (*c).clone()) {
+            self.text(i, &text, cmds);
+        }
+    }
+
+    fn image(&mut self, i: usize, img: &UiImage, cmds: &mut Vec<UiCommand>) {
+        let node = &self.layout.nodes[i];
+        let (tint, swap) = self
+            .tints
+            .get(&node.entity)
+            .cloned()
+            .unwrap_or((Vec4::ONE, None));
+        let path = swap.unwrap_or_else(|| img.image.clone());
+        let tex = self.res.images.get(self.assets, &path);
+        let color = with_alpha(img.color * tint, node.alpha);
+        if color.w <= 0.0 {
+            return;
+        }
+        let g = image_geometry(node.rect, img, tex.as_ref().map(UiTexture::size));
+        if let Some(mesh) = map_geometry(self.layout, i, &g, color, tex, node.clip) {
+            push_mesh(cmds, mesh);
+        }
+    }
+
+    fn text(&mut self, i: usize, text: &UiText, cmds: &mut Vec<UiCommand>) {
+        let layout = self.layout;
+        let node = &layout.nodes[i];
+        let e = node.entity;
+        let canvas = &layout.canvases[node.canvas];
+        let px = canvas.scale * uniform_scale(layout, i);
+        if px <= 1e-4 {
+            return;
+        }
+        let rect = node.rect;
+        let box_px = rect.size() * px;
+        let font = self.res.fonts.get(self.assets, &text.font);
+        let driven = layout.drives.text.get(&e);
+        let mut style = element_text_style(text, driven, font.clone(), px, Some(box_px.x));
+        // Text tinted by its widget when the widget has no image.
+        if let Some((tint, _)) = self.tints.get(&e)
+            && !self.world.has::<UiImage>(e)
+        {
+            for s in &mut style.sections {
+                s.color *= *tint;
+            }
+        }
+        for s in &mut style.sections {
+            s.color.w *= node.alpha;
+        }
+        let mut clip = node.clip;
+        let field = driven.and_then(|d| {
+            self.vs
+                .field
+                .as_ref()
+                .filter(|f| f.field == d.field)
+                .map(|f| (d.clone(), f.clone()))
+        });
+        let text_rect_clip = || {
+            let r = layout.screen_rect(i);
+            Some(match node.clip {
+                Some(c) => c.intersect(&r),
+                None => r,
+            })
+        };
+        match text.overflow {
+            UiTextOverflow::Overflow => {}
+            UiTextOverflow::Clip => clip = text_rect_clip(),
+            UiTextOverflow::Ellipsis => {
+                style.ellipsis = true;
+                if style.wrap_width.is_finite() {
+                    let row = self.res.measurer.row_height(
+                        style.font.as_ref(),
+                        style.size,
+                        style.line_spacing,
+                    );
+                    style.max_rows = (((box_px.y + 0.5) / row).floor() as usize).max(1);
+                } else {
+                    style.wrap_width = box_px.x.max(1.0);
+                    style.max_rows = 1;
+                }
+            }
+            UiTextOverflow::Shrink => {
+                let min = (text.min_size.max(1.0) * px).min(style.size);
+                let wraps = style.wrap_width.is_finite();
+                let measurer = &mut self.res.measurer;
+                let probe = style.clone();
+                style.size = shrink_to_fit(min, style.size, |s| {
+                    let mut st = probe.clone();
+                    st.size = s;
+                    let m = measurer.measure(&st).size;
+                    m.y <= box_px.y + 0.5 && (wraps || m.x <= box_px.x + 0.5)
+                });
+            }
+        }
+        if field.is_some() {
+            clip = text_rect_clip();
+        }
+        let Some(origin) = layout.to_screen(i, rect.min) else {
+            return;
+        };
+        let axis_end = layout.to_screen(i, rect.min + Vec2::new(rect.size().x.max(1.0), 0.0));
+        let angle = axis_end.map_or(0.0, |p| {
+            let v = p - origin;
+            v.y.atan2(v.x)
+        });
+        let mut tb = UiTextBox {
+            style,
+            origin,
+            size: box_px,
+            angle,
+            valign: text.valign,
+            scroll_x: 0.0,
+            outline: (text.outline_width > 0.0 && text.outline_width.is_finite()).then(|| {
+                (
+                    text.outline_width * px,
+                    with_alpha(text.outline_color, node.alpha),
+                )
+            }),
+            shadow: (text.shadow_offset != Vec2::ZERO && text.shadow_offset.is_finite()).then(
+                || {
+                    (
+                        text.shadow_offset * px,
+                        with_alpha(text.shadow_color, node.alpha),
+                    )
+                },
+            ),
+            clip,
+        };
+        if let Some((d, f)) = field {
+            self.field_text(i, &d, &f, &mut tb, px, cmds);
+        } else if tb.style.sections.iter().any(|s| !s.text.is_empty())
+            && cmds.len() < crate::hud::MAX_UI_COMMANDS
+        {
+            cmds.push(UiCommand::TextBox(Box::new(tb)));
+        }
+    }
+
+    /// The focused text field's text with its selection and caret.
+    #[allow(clippy::too_many_arguments)]
+    fn field_text(
+        &mut self,
+        i: usize,
+        driven: &super::layout::DrivenText,
+        f: &FieldVisual,
+        tb: &mut UiTextBox,
+        px: f32,
+        cmds: &mut Vec<UiCommand>,
+    ) {
+        let node = &self.layout.nodes[i];
+        let font = tb.style.font.clone();
+        let size = tb.style.size;
+        let shown: &str = if driven.placeholder { "" } else { &driven.text };
+        let measurer = &mut self.res.measurer;
+        let full = measurer.line_width(font.as_ref(), size, shown);
+        let row = measurer.row_height(font.as_ref(), size, tb.style.line_spacing);
+        let prefix = |m: &mut super::text::TextMeasurer, n: usize| -> f32 {
+            let s: String = shown.chars().take(n).collect();
+            m.line_width(font.as_ref(), size, &s)
+        };
+        let caret_px = prefix(measurer, f.caret);
+        // Keep the caret inside the box; overflowing text is left-aligned and scrolled.
+        let room = (tb.size.x - 2.0).max(1.0);
+        let mut scroll = f.scroll_x;
+        if full <= room {
+            scroll = 0.0;
+        } else {
+            tb.style.align = ember_core::ui::UiHAlign::Left;
+            if caret_px - scroll > room {
+                scroll = caret_px - room;
+            }
+            if caret_px - scroll < 0.0 {
+                scroll = caret_px;
+            }
+            scroll = scroll.clamp(0.0, (full - room).max(0.0));
+        }
+        tb.scroll_x = scroll;
+        let block = Vec2::new(full, row);
+        let offset = tb.block_offset(block);
+        self.out.field_scroll = Some(scroll);
+        self.out.field_placement = Some(FieldPlacement {
+            text_entity: node.entity,
+            start_px: offset.x,
+            px_per_unit: px,
+        });
+        let to_local = |x_px: f32, y_px: f32| node.rect.min + Vec2::new(x_px, y_px) / px;
+        let (a, b) = f.selection;
+        if a != b {
+            let (xa, xb) = (prefix(measurer, a), prefix(measurer, b));
+            let r = Rect2 {
+                min: to_local(offset.x + xa, offset.y),
+                max: to_local(offset.x + xb, offset.y + row),
+            };
+            let color = self
+                .world
+                .get::<UiTextField>(driven.field)
+                .map_or(Vec4::new(0.25, 0.5, 1.0, 0.45), |t| t.selection_color);
+            if let Some(m) = map_geometry(
+                self.layout,
+                i,
+                &rect_geometry(r),
+                with_alpha(color, node.alpha),
+                None,
+                tb.clip,
+            ) {
+                push_mesh(cmds, m);
+            }
+        }
+        if tb.style.sections.iter().any(|s| !s.text.is_empty()) {
+            cmds.push(UiCommand::TextBox(Box::new(tb.clone())));
+        }
+        if f.caret_visible {
+            let x = offset.x + caret_px;
+            let w = (1.5f32).max(px * 0.08);
+            let r = Rect2 {
+                min: to_local(x, offset.y),
+                max: to_local(x + w, offset.y + row),
+            };
+            let color = self
+                .world
+                .get::<UiTextField>(driven.field)
+                .map_or(Vec4::ONE, |t| t.caret_color);
+            if let Some(m) = map_geometry(
+                self.layout,
+                i,
+                &rect_geometry(r),
+                with_alpha(color, node.alpha),
+                None,
+                tb.clip,
+            ) {
+                push_mesh(cmds, m);
+            }
+        }
+    }
+
+    fn scrollbars(&mut self, i: usize, cmds: &mut Vec<UiCommand>) {
+        let node = &self.layout.nodes[i];
+        let Some(view) = self
+            .world
+            .get::<UiScrollView>(node.entity)
+            .map(|v| (*v).clone())
+        else {
+            return;
+        };
+        let Some(info) = self.layout.scroll.get(&node.entity) else {
+            return;
+        };
+        if !view.show_scrollbars {
+            return;
+        }
+        let canvas = &self.layout.canvases[node.canvas];
+        // About 4 physical pixels, in canvas units.
+        let thickness = 4.0 / canvas.scale.max(1e-3);
+        let r = node.rect;
+        let color = with_alpha(view.scrollbar_color, node.alpha);
+        let mut g = Geometry::default();
+        let vp = r.size();
+        if info.max.y > 0.0 {
+            let len = (vp.y * vp.y / info.content_size.y.max(1e-3)).clamp(thickness * 2.0, vp.y);
+            let t = info.offset.y / info.max.y;
+            let y = r.min.y + (vp.y - len) * t;
+            g.quad(
+                Rect2::from_min_size(
+                    Vec2::new(r.max.x - thickness - 1.0, y),
+                    Vec2::new(thickness, len),
+                ),
+                Rect2::default(),
+            );
+        }
+        if info.max.x > 0.0 {
+            let len = (vp.x * vp.x / info.content_size.x.max(1e-3)).clamp(thickness * 2.0, vp.x);
+            let t = info.offset.x / info.max.x;
+            let x = r.min.x + (vp.x - len) * t;
+            g.quad(
+                Rect2::from_min_size(
+                    Vec2::new(x, r.max.y - thickness - 1.0),
+                    Vec2::new(len, thickness),
+                ),
+                Rect2::default(),
+            );
+        }
+        if let Some(m) = map_geometry(self.layout, i, &g, color, None, node.clip) {
+            push_mesh(cmds, m);
+        }
+    }
+}
+
+/// Builds a text box for the immediate-mode `ui.text_font` (top-left anchored, no wrapping).
+pub fn immediate_text(style: TextStyle, pos: Vec2) -> UiTextBox {
+    UiTextBox {
+        style,
+        origin: pos,
+        size: Vec2::ZERO,
+        angle: 0.0,
+        valign: ember_core::ui::UiVAlign::Top,
+        scroll_x: 0.0,
+        outline: None,
+        shadow: None,
+        clip: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widget_states_and_looks() {
+        let e = EntityId(3);
+        let mut vs = VisualState::default();
+        assert_eq!(widget_state(&vs, e, true), WidgetState::Normal);
+        assert_eq!(widget_state(&vs, e, false), WidgetState::Disabled);
+        vs.focused = Some(e);
+        assert_eq!(widget_state(&vs, e, true), WidgetState::Selected);
+        vs.hovered = Some(e);
+        assert_eq!(widget_state(&vs, e, true), WidgetState::Hover);
+        vs.pressed = Some(e);
+        assert_eq!(widget_state(&vs, e, true), WidgetState::Pressed);
+        vs.hovered = None;
+        assert_eq!(
+            widget_state(&vs, e, true),
+            WidgetState::Selected,
+            "pressed but dragged away"
+        );
+        let t = UiTransition {
+            pressed_image: "p.png".into(),
+            ..UiTransition::default()
+        };
+        assert_eq!(
+            transition_look(&t, WidgetState::Pressed),
+            (t.pressed, Some("p.png"))
+        );
+        assert_eq!(transition_look(&t, WidgetState::Hover), (t.hover, None));
+        assert_eq!(transition_look(&t, WidgetState::Disabled).0, t.disabled);
+    }
+}

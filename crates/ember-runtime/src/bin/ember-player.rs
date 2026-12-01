@@ -26,7 +26,7 @@ use ember_runtime::render::{SceneRenderer, game_camera};
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
@@ -41,6 +41,8 @@ struct Gfx {
 struct Player {
     /// Cursor lock currently applied to the window.
     cursor_applied: bool,
+    /// IME (text composition) currently enabled on the window.
+    ime_applied: bool,
     manifest: ProjectManifest,
     sim: Simulation,
     gfx: Option<Gfx>,
@@ -78,11 +80,17 @@ impl Player {
         if let Some(gfx) = &self.gfx {
             let (w, h) = gfx.surface.size();
             self.sim.state.screen_size = Vec2::new(w as f32, h as f32);
+            // UI keeps its physical size and stays crisp on hi-DPI displays.
+            self.sim
+                .state
+                .ui_system
+                .set_dpi_scale(gfx.window.scale_factor() as f32);
         }
         // Script output and errors are forwarded to the `log` crate by the
         // engine log, so they appear on stderr via env_logger.
         self.sim.frame(dt);
         self.apply_cursor_lock();
+        self.apply_ime();
         if self.sim.state.quit_requested {
             event_loop.exit();
             return;
@@ -118,6 +126,18 @@ impl Player {
 }
 
 impl Player {
+    /// Enables text composition (IME) while a UI text field is being edited.
+    fn apply_ime(&mut self) {
+        let want = self.sim.state.ui_system.wants_text_input();
+        if want == self.ime_applied {
+            return;
+        }
+        if let Some(gfx) = &self.gfx {
+            gfx.window.set_ime_allowed(want);
+        }
+        self.ime_applied = want;
+    }
+
     /// Mirrors the script-requested cursor lock onto the window.
     fn apply_cursor_lock(&mut self) {
         let want = self.sim.state.cursor_locked;
@@ -196,6 +216,12 @@ impl ApplicationHandler for Player {
                         ElementState::Released => input.release_key(key),
                     }
                 }
+                // Typed characters (layout- and modifier-aware) for UI text fields.
+                if event.state == ElementState::Pressed
+                    && let Some(text) = &event.text
+                {
+                    self.sim.state.ui_system.push_text(text);
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let p = Vec2::new(position.x as f32, position.y as f32);
@@ -220,6 +246,7 @@ impl ApplicationHandler for Player {
                 };
                 input.add_scroll(d);
             }
+            WindowEvent::Ime(Ime::Commit(text)) => self.sim.state.ui_system.push_text(&text),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
         }
@@ -295,6 +322,7 @@ fn main() -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut player = Player {
         cursor_applied: false,
+        ime_applied: false,
         manifest,
         sim,
         gfx: None,

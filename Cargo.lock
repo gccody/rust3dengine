@@ -1027,6 +1027,7 @@ dependencies = [
 name = "ember-runtime"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "egui",
  "egui-wgpu",
@@ -1037,6 +1038,7 @@ dependencies = [
  "ember-renderer",
  "env_logger",
  "glam 0.34.3",
+ "image",
  "log",
  "pollster",
  "ron",

@@ -1,0 +1,101 @@
+#![enable(implicit_some)]
+// A small retained-UI tree instantiated by scripts/api_test.spk to exercise the `ui.*`
+// bindings of every widget (and the remapping of widget references in prefabs).
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Probe Canvas",
+      ui_canvas: (sort_order: 5),
+    ),
+    (
+      id: 2,
+      name: "Probe Button",
+      parent: 1,
+      ui_rect: (size: (200.0, 60.0), position: (0.0, -200.0)),
+      ui_image: (color: (0.2, 0.3, 0.4, 1.0), corner_radius: 6.0),
+      ui_button: (),
+    ),
+    (
+      id: 3,
+      name: "Probe Label",
+      parent: 2,
+      ui_rect: (anchor_min: (0.0, 0.0), anchor_max: (1.0, 1.0), size: (0.0, 0.0)),
+      ui_text: (text: "Probe", size: 28.0, align: Center, valign: Middle, font: "assets/fonts/Inter-SemiBold.ttf"),
+    ),
+    (
+      id: 4,
+      name: "Probe Slider",
+      parent: 1,
+      ui_rect: (size: (300.0, 30.0), position: (0.0, -100.0)),
+      ui_slider: (value: 2.0, min: 0.0, max: 10.0, step: 0.5, fill: 5, handle: 6),
+    ),
+    (
+      id: 5,
+      name: "Probe Fill",
+      parent: 4,
+      ui_rect: (anchor_min: (0.0, 0.0), anchor_max: (1.0, 1.0), size: (0.0, 0.0)),
+      ui_image: (color: (0.9, 0.5, 0.1, 1.0)),
+    ),
+    (
+      id: 6,
+      name: "Probe Handle",
+      parent: 4,
+      ui_rect: (size: (16.0, 0.0)),
+      ui_image: (),
+    ),
+    (
+      id: 7,
+      name: "Probe Toggle",
+      parent: 1,
+      ui_rect: (size: (40.0, 40.0)),
+      ui_image: (color: (0.1, 0.1, 0.1, 1.0)),
+      ui_toggle: (is_on: false, graphic: 8, group: "probe"),
+    ),
+    (
+      id: 8,
+      name: "Probe Check",
+      parent: 7,
+      ui_rect: (anchor_min: (0.0, 0.0), anchor_max: (1.0, 1.0), size: (-8.0, -8.0)),
+      ui_image: (image: "assets/ui/check.png"),
+    ),
+    (
+      id: 9,
+      name: "Probe Field",
+      parent: 1,
+      ui_rect: (size: (300.0, 50.0), position: (0.0, 100.0)),
+      ui_image: (color: (0.1, 0.1, 0.15, 1.0)),
+      ui_text_field: (max_length: 8, placeholder: "type", text_entity: 10),
+    ),
+    (
+      id: 10,
+      name: "Probe Field Text",
+      parent: 9,
+      ui_rect: (anchor_min: (0.0, 0.0), anchor_max: (1.0, 1.0), size: (-16.0, 0.0)),
+      ui_text: (size: 24.0, valign: Middle, wrap: false),
+    ),
+    (
+      id: 11,
+      name: "Probe Image",
+      parent: 1,
+      ui_rect: (anchor_min: (0.0, 0.0), anchor_max: (0.0, 0.0), pivot: (0.0, 0.0), position: (20.0, 20.0), size: (64.0, 64.0)),
+      ui_image: (image: "assets/ui/panel.png", slice_border: (10.0, 10.0, 10.0, 10.0), fill_method: Radial, fill_amount: 0.5),
+    ),
+    (
+      id: 12,
+      name: "Probe Scroll",
+      parent: 1,
+      ui_rect: (size: (200.0, 100.0), position: (400.0, 0.0)),
+      ui_image: (color: (0.0, 0.0, 0.0, 0.5)),
+      ui_scroll_view: (content: 13),
+    ),
+    (
+      id: 13,
+      name: "Probe Content",
+      parent: 12,
+      ui_rect: (anchor_min: (0.0, 0.0), anchor_max: (1.0, 0.0), pivot: (0.5, 0.0), size: (0.0, 400.0)),
+    ),
+  ],
+)

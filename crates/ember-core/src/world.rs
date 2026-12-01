@@ -11,6 +11,10 @@ use crate::animation::{Animator, MorphWeights, Skin};
 use crate::components::*;
 use crate::hierarchy::SiblingOrder;
 use crate::physics::{CharacterController, Joint, MeshCollider};
+use crate::ui::{
+    UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
+    UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
+};
 
 /// Errors produced by [`World`] operations.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -255,6 +259,49 @@ define_components! {
     Animator => animator: Animator,
     Skin => skin: Skin,
     MorphWeights => morph_weights: MorphWeights,
+    UiCanvas => ui_canvas: UiCanvas,
+    UiRect => ui_rect: UiRect,
+    UiImage => ui_image: UiImage,
+    UiText => ui_text: UiText,
+    UiButton => ui_button: UiButton,
+    UiToggle => ui_toggle: UiToggle,
+    UiSlider => ui_slider: UiSlider,
+    UiTextField => ui_text_field: UiTextField,
+    UiScrollView => ui_scroll_view: UiScrollView,
+    UiLayout => ui_layout: UiLayout,
+    UiLayoutElement => ui_layout_element: UiLayoutElement,
+    UiContentFit => ui_content_fit: UiContentFit,
+    UiGroup => ui_group: UiGroup,
+    UiNavigation => ui_navigation: UiNavigation,
+}
+
+/// Remaps the entity references of UI widgets (slider fill/handle, toggle
+/// graphic, text-field text, scroll-view content, navigation targets) that
+/// point inside an instantiated set.
+fn remap_ui_references(r: &mut EntityRecord, remap: &HashMap<EntityId, EntityId>) {
+    let fix = |e: &mut EntityId| {
+        if let Some(n) = remap.get(e) {
+            *e = *n;
+        }
+    };
+    if let Some(s) = &mut r.ui_slider {
+        fix(&mut s.fill);
+        fix(&mut s.handle);
+    }
+    if let Some(t) = &mut r.ui_toggle {
+        fix(&mut t.graphic);
+    }
+    if let Some(t) = &mut r.ui_text_field {
+        fix(&mut t.text_entity);
+    }
+    if let Some(s) = &mut r.ui_scroll_view {
+        fix(&mut s.content);
+    }
+    if let Some(n) = &mut r.ui_navigation {
+        for t in n.targets_mut() {
+            fix(t);
+        }
+    }
 }
 
 /// Returns `false` if any number in `v` overflows an `f32`.
@@ -808,8 +855,8 @@ impl World {
     }
 
     /// Spawns copies of `records` with fresh ids, remapping `parent` links,
-    /// joint targets, entity-typed script fields, skin joints and animator
-    /// nodes that point inside the set. Returns the new ids in the same order
+    /// joint targets, entity-typed script fields, skin joints, animator
+    /// nodes and UI widget references that point inside the set. Returns the new ids in the same order
     /// as `records`.
     pub fn instantiate_records(
         &mut self,
@@ -860,6 +907,7 @@ impl World {
             if let Some(animator) = &mut r.animator {
                 remap_ids(&mut animator.nodes);
             }
+            remap_ui_references(&mut r, &remap);
             let e = self.ecs.spawn((Uid(id),));
             self.index.insert(id, e);
             self.apply_record(id, &r)?;

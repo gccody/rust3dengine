@@ -99,6 +99,11 @@ pub struct EditorCore {
     audio_enabled: bool,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
+    /// Fonts, images and text measurement for UI layout queries and previews.
+    ui_resources: std::cell::RefCell<ember_runtime::ui::layout::UiResources>,
+    /// DPI scale factor of the game viewport (its pixels per point), given to the running
+    /// game's UI every frame. The GUI sets it; headless and RPC use 1.
+    pub ui_dpi_scale: f32,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -151,6 +156,8 @@ impl EditorCore {
             audio_enabled: true,
             scene_mtime: None,
             animation_preview: animation::PreviewState::default(),
+            ui_resources: Default::default(),
+            ui_dpi_scale: 1.0,
             manifest,
         };
         let startup = core.manifest.startup_scene.clone();
@@ -1081,6 +1088,7 @@ impl EditorCore {
     /// Advances play mode by real time (no-op when paused or not playing).
     pub fn tick(&mut self, real_dt: f64) {
         if let Some(play) = &mut self.play {
+            play.sim.state.ui_system.set_dpi_scale(self.ui_dpi_scale);
             if play.paused {
                 // Unpausable audio (the `ui` bus) keeps playing.
                 play.sim.idle_audio(real_dt);
@@ -1100,6 +1108,7 @@ impl EditorCore {
         if !(dt.is_finite() && dt > 0.0 && dt <= 1.0) {
             return Err(invalid("dt must be in (0, 1]"));
         }
+        play.sim.state.ui_system.set_dpi_scale(self.ui_dpi_scale);
         play.sim.step_frames(frames, dt);
         self.pump_play_log();
         Ok(())
@@ -1163,6 +1172,9 @@ impl EditorCore {
 mod animation;
 #[cfg(test)]
 mod tests;
+mod ui;
+
+pub use ui::UiPreset;
 
 /// Clipboard payload for copied entities.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

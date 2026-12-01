@@ -348,6 +348,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_animation::register(&mut r)?;
     crate::bindings_audio::register(&mut r)?;
     crate::messages::register(&mut r)?;
+    crate::bindings_ui::register(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -1292,7 +1293,12 @@ fn register_input(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         "key_down",
         &[Type::Str],
         Type::Bool,
-        |s: &mut GameState, a: &[Value]| { Ok(Value::Bool(s.input.key_down(key(string(a, 0)?)?))) }
+        |s: &mut GameState, a: &[Value]| {
+            let k = key(string(a, 0)?)?;
+            Ok(Value::Bool(
+                s.input.key_down(k) && !s.ui_system.keyboard_captured(),
+            ))
+        }
     ));
     reg!(r.function(
         "input",
@@ -1300,7 +1306,10 @@ fn register_input(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Str],
         Type::Bool,
         |s: &mut GameState, a: &[Value]| {
-            Ok(Value::Bool(s.input.key_pressed(key(string(a, 0)?)?)))
+            let k = key(string(a, 0)?)?;
+            Ok(Value::Bool(
+                s.input.key_pressed(k) && !s.ui_system.keyboard_captured(),
+            ))
         }
     ));
     reg!(r.function(
@@ -1309,7 +1318,10 @@ fn register_input(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Str],
         Type::Bool,
         |s: &mut GameState, a: &[Value]| {
-            Ok(Value::Bool(s.input.key_released(key(string(a, 0)?)?)))
+            let k = key(string(a, 0)?)?;
+            Ok(Value::Bool(
+                s.input.key_released(k) && !s.ui_system.keyboard_captured(),
+            ))
         }
     ));
     reg!(r.function(
@@ -1320,6 +1332,9 @@ fn register_input(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let neg = key(string(a, 0)?)?;
             let pos = key(string(a, 1)?)?;
+            if s.ui_system.keyboard_captured() {
+                return Ok(Value::Float(0.0));
+            }
             Ok(Value::Float(f64::from(s.input.axis(neg, pos))))
         }
     ));
@@ -1329,7 +1344,10 @@ fn register_input(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Int],
         Type::Bool,
         |s: &mut GameState, a: &[Value]| {
-            Ok(Value::Bool(s.input.mouse_down(mouse(int(a, 0)?)?)))
+            let b = mouse(int(a, 0)?)?;
+            Ok(Value::Bool(
+                s.input.mouse_down(b) && !s.ui_system.mouse_captured(b),
+            ))
         }
     ));
     reg!(r.function(
@@ -1338,7 +1356,10 @@ fn register_input(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Int],
         Type::Bool,
         |s: &mut GameState, a: &[Value]| {
-            Ok(Value::Bool(s.input.mouse_pressed(mouse(int(a, 0)?)?)))
+            let b = mouse(int(a, 0)?)?;
+            Ok(Value::Bool(
+                s.input.mouse_pressed(b) && !s.ui_system.mouse_captured(b),
+            ))
         }
     ));
     reg!(r.function(
@@ -1347,7 +1368,10 @@ fn register_input(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Int],
         Type::Bool,
         |s: &mut GameState, a: &[Value]| {
-            Ok(Value::Bool(s.input.mouse_released(mouse(int(a, 0)?)?)))
+            let b = mouse(int(a, 0)?)?;
+            Ok(Value::Bool(
+                s.input.mouse_released(b) && !s.ui_system.mouse_captured(b),
+            ))
         }
     ));
     reg!(r.function(
@@ -1386,7 +1410,13 @@ fn register_input(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         "scroll",
         &[],
         Type::Vec2,
-        |s: &mut GameState, _a: &[Value]| { Ok(Value::Vec2(s.input.scroll())) }
+        |s: &mut GameState, _a: &[Value]| {
+            // Wheel movement that scrolled a UI scroll view is not seen by the game.
+            if s.ui_system.scroll_consumed() {
+                return Ok(Value::Vec2(Vec2::ZERO));
+            }
+            Ok(Value::Vec2(s.input.scroll()))
+        }
     ));
     Ok(())
 }
@@ -1738,7 +1768,7 @@ fn register_misc(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     Ok(())
 }
 
-fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
+pub(crate) fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
     let v = args
         .get(i)
         .and_then(Value::as_vec2)
@@ -1750,11 +1780,11 @@ fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
     }
 }
 
-fn color4(args: &[Value], i: usize, alpha: f32) -> Result<Vec4, String> {
+pub(crate) fn color4(args: &[Value], i: usize, alpha: f32) -> Result<Vec4, String> {
     Ok(finite3(vec3(args, i)?, "color")?.extend(alpha))
 }
 
-fn push_ui(s: &mut GameState, cmd: UiCommand) -> R {
+pub(crate) fn push_ui(s: &mut GameState, cmd: UiCommand) -> R {
     if s.ui.len() < MAX_UI_COMMANDS {
         s.ui.push(cmd);
     }

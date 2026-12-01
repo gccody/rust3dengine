@@ -121,9 +121,19 @@ model.play_animation("walk")  crossfade_animation("run", 0.25)  play_animation_l
 animation_time / animation_speed (properties)  animation_clip()  animation_playing()  animation_clips()
 add_animation_event("walk", "step", 0.4) -> fn on_animation_event(name: str)  set_morph_weight(i, w)
 tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, "sine_in_out")
+ui.text/rect/image/button(...) (immediate HUD)   retained UI entities (docs/ui.md):
+fn on_ui_click(e: entity)  on_ui_value_changed(e, v: float)  on_ui_text_changed(e, t: str)  on_ui_submit(e, t: str)
+on_ui_hover(e, entered: bool)  on_ui_focus(e, focused: bool)  on_ui_cancel(e)   (bubble to the nearest ancestor script)
+ui.set_text(e, s) set_value(e, v) set_on(e, b) set_fill(e, f) set_visible(e, b) focus(e) pointer_over_ui()
 ```
 
 ## Patterns
+
+* **Menus and HUDs:** build them from UI entities (editor presets or
+  `ui.create` over RPC), put one script on the canvas that handles every
+  widget's `on_ui_*` hook, call `ui.focus(first_button)` in `on_start` for
+  keyboard players, and toggle screens with `ui.set_visible`. Clicks on UI
+  never reach `input.mouse_*`. See `projects/sandbox/scripts/ui_menu.spk`.
 
 * **Movement with physics:** apply forces in `on_fixed_update`, read input
   edges (`key_pressed`) in `on_update` (fixed steps may run 0 or 2 times per

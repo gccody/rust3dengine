@@ -130,6 +130,10 @@ pub fn capture_with(
             p.sim.state.screen_size,
             Vec2::new(width as f32, height as f32),
         ),
+        // Edit mode: the scene's UI as the game will lay it out at this size.
+        (None, CameraChoice::Game) => {
+            core.ui_preview_commands(Vec2::new(width as f32, height as f32), 1.0)
+        }
         _ => Vec::new(),
     };
     let cam = match camera {

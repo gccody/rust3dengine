@@ -22,6 +22,8 @@
 //!   bundle sources used by exported games.
 //! * [`audio`] — audio data shared by scenes and the manifest (attenuation
 //!   models, mixer bus declarations).
+//! * [`ui`] — retained game UI components (canvases, rects, images, text,
+//!   widgets, layout); laid out, drawn and made interactive by the runtime.
 
 pub mod animation;
 pub mod assets;
@@ -35,6 +37,7 @@ pub mod physics;
 pub mod project;
 pub mod scene;
 pub mod time;
+pub mod ui;
 pub mod world;
 
 pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
@@ -45,6 +48,10 @@ pub use id::EntityId;
 pub use physics::{
     CharacterController, CollisionLayers, InterpolatedPose, Joint, JointKind, JointMotor,
     MeshCollider, MeshColliderShape,
+};
+pub use ui::{
+    UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
+    UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
 };
 pub use world::{ComponentKind, World, WorldError};
 

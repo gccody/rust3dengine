@@ -333,6 +333,7 @@ fn on_start() {
     ui.line(vec2(0, 0), vec2(10, 10), 2.0, vec3(1, 0, 0))
     ui.circle(vec2(50, 50), 5.0, vec3(0, 1, 0), 1.0)
     ui.ring(vec2(50, 50), 8.0, 2.0, vec3(0, 1, 0))
+    ui_retained_checks()
     let fwd = camera.forward()
     check(camera.screen_ray(ss * 0.5).dot(fwd) > 0.999, "camera.screen_ray centre")
     let main_cam = world.find("Main Camera")
@@ -490,6 +491,87 @@ fn on_fixed_update(dt: float) {
     drive_hero(dt)
 }
 
+// ---- retained UI (prefabs/ui_probe.prefab.ron) and immediate UI helpers
+var probe_canvas: entity
+var probe_button: entity
+
+fn ui_retained_checks() {
+    probe_canvas = world.instantiate("prefabs/ui_probe.prefab.ron", vec3(0, 0, 0))
+    probe_button = world.find("Probe Button")
+    let label = world.find("Probe Label")
+    let slider = world.find("Probe Slider")
+    let toggle = world.find("Probe Toggle")
+    let field = world.find("Probe Field")
+    let image = world.find("Probe Image")
+    let scroll = world.find("Probe Scroll")
+    check(probe_canvas.has_component("ui_canvas") and probe_button.has_component("ui_button"), "ui: prefab instantiated")
+    check(ui.get_text(label) == "Probe", "ui.get_text")
+    ui.set_text(label, "Ready")
+    check(ui.get_text(label) == "Ready", "ui.set_text")
+    ui.set_text(field, "much too long")
+    check(ui.get_text(field) == "much too", "ui.set_text respects max_length")
+    ui.set_color(probe_button, vec3(1, 0, 0))
+    check(near3(ui.get_color(probe_button), vec3(1, 0, 0)), "ui.set_color / get_color")
+    ui.set_alpha(probe_button, 0.5)
+    check(near(ui.get_alpha(probe_button), 0.5), "ui.set_alpha / get_alpha")
+    ui.set_color(label, vec3(0, 1, 0))
+    check(near3(ui.get_color(label), vec3(0, 1, 0)), "ui.set_color on text")
+    check(ui.get_image(image) == "assets/ui/panel.png", "ui.get_image")
+    ui.set_image(image, "assets/ui/frame.png")
+    check(ui.get_image(image) == "assets/ui/frame.png", "ui.set_image")
+    check(near(ui.get_fill(image), 0.5), "ui.get_fill")
+    ui.set_fill(image, 2.0)
+    check(near(ui.get_fill(image), 1.0), "ui.set_fill clamps")
+    check(near(ui.get_value(slider), 2.0), "ui.get_value")
+    ui.set_value(slider, 3.3)
+    check(near(ui.get_value(slider), 3.5), "ui.set_value snaps to step")
+    ui.set_value(slider, 99.0)
+    check(near(ui.get_value(slider), 10.0), "ui.set_value clamps")
+    check(not ui.is_on(toggle), "ui.is_on")
+    ui.set_on(toggle, true)
+    check(ui.is_on(toggle), "ui.set_on")
+    check(ui.is_interactable(probe_button), "ui.is_interactable")
+    ui.set_interactable(probe_button, false)
+    check(not ui.is_interactable(probe_button), "ui.set_interactable")
+    ui.set_interactable(probe_button, true)
+    check(ui.is_visible(image), "ui.is_visible")
+    ui.set_visible(image, false)
+    check(not ui.is_visible(image), "ui.set_visible")
+    ui.set_visible(image, true)
+    check(near(ui.get_position(probe_button).y, -200.0), "ui.get_position")
+    ui.set_position(probe_button, vec2(0, -250))
+    check(near(ui.get_position(probe_button).y, -250.0), "ui.set_position")
+    ui.set_size(probe_button, vec2(240, 60))
+    check(near(ui.get_size(probe_button).x, 240.0), "ui.set_size / get_size")
+    ui.set_scroll(scroll, vec2(0, 50))
+    check(near(ui.get_scroll(scroll).y, 50.0), "ui.set_scroll / get_scroll")
+    ui.focus(probe_button)
+    check(ui.focused() == probe_button, "ui.focus / focused")
+    ui.clear_focus()
+    check(not ui.focused().valid(), "ui.clear_focus")
+    check(not ui.clicked(probe_button) and not ui.hovered(probe_button) and not ui.pressed(probe_button), "ui.clicked / hovered / pressed")
+    check(not ui.pointer_over_ui(), "ui.pointer_over_ui")
+    check(near(ui.dpi_scale(), 1.0), "ui.dpi_scale")
+    // The sandbox view is 1280x720; the canvas scales a 1920x1080 reference.
+    let k = ui.canvas_scale(probe_canvas)
+    check(near(k, 1280.0 / 1920.0), "ui.canvas_scale")
+    let c = ui.screen_to_canvas(probe_canvas, vec2(640, 360))
+    check(near(c.x, 960.0) and near(c.y, 540.0), "ui.screen_to_canvas")
+    let back = ui.canvas_to_screen(probe_canvas, c)
+    check(near(back.x, 640.0) and near(back.y, 360.0), "ui.canvas_to_screen")
+    ui.image("assets/ui/check.png", vec2(10, 100), vec2(32, 32), vec3(1, 1, 1), 1.0)
+    ui.text_font("custom font", "assets/fonts/JetBrainsMono-Regular.ttf", vec2(10, 140), 20.0, vec3(1, 1, 1))
+    check(not ui.button("probe", "Probe", vec2(10, 170), vec2(120, 32)), "ui.button (not clicked)")
+}
+
+fn ui_layout_checks() {
+    // Laid out at the end of the frame it appeared: 240x60 units at 2/3 scale.
+    let size = ui.rect_size(probe_button)
+    check(near(size.x, 160.0) and near(size.y, 40.0), "ui.rect_size")
+    let pos = ui.rect_position(probe_button)
+    check(near(pos.x, 640.0 - 80.0), "ui.rect_position")
+}
+
 fn on_update(dt: float) {
     frames += 1
     animation_checks_update()
@@ -501,6 +583,7 @@ fn on_update(dt: float) {
     }
     if frames == 3 {
         physics_lab_queries()
+        ui_layout_checks()
     }
     if frames == 100 {
         physics_lab_results()
