@@ -367,18 +367,14 @@ pub(crate) fn method(receiver: &Type, name: &str) -> Option<Sig> {
         (Type::Array(e), "remove") => call(Builtin::ArrayRemove, &[Int], (**e).clone()),
         (Type::Array(e), "contains") => call(Builtin::ArrayContains, &[(**e).clone()], Bool),
         (Type::Map(..), "len") => call(Builtin::MapLen, &[], Int),
-        (Type::Map(k, _), "has") => call(Builtin::MapHas, &[(**k).clone()], Bool),
-        (Type::Map(k, v), "get") => call(
-            Builtin::MapGet,
-            &[(**k).clone(), (**v).clone()],
-            (**v).clone(),
-        ),
-        (Type::Map(k, v), "set") => {
-            call(Builtin::MapSet, &[(**k).clone(), (**v).clone()], Type::Unit)
+        (Type::Map(kv), "has") => call(Builtin::MapHas, std::slice::from_ref(&kv.0), Bool),
+        (Type::Map(kv), "get") => {
+            call(Builtin::MapGet, &[kv.0.clone(), kv.1.clone()], kv.1.clone())
         }
-        (Type::Map(k, _), "remove") => call(Builtin::MapRemove, &[(**k).clone()], Bool),
-        (Type::Map(k, _), "keys") => call(Builtin::MapKeys, &[], Type::array((**k).clone())),
-        (Type::Map(_, v), "values") => call(Builtin::MapValues, &[], Type::array((**v).clone())),
+        (Type::Map(kv), "set") => call(Builtin::MapSet, &[kv.0.clone(), kv.1.clone()], Type::Unit),
+        (Type::Map(kv), "remove") => call(Builtin::MapRemove, std::slice::from_ref(&kv.0), Bool),
+        (Type::Map(kv), "keys") => call(Builtin::MapKeys, &[], Type::array(kv.0.clone())),
+        (Type::Map(kv), "values") => call(Builtin::MapValues, &[], Type::array(kv.1.clone())),
         (Type::Map(..), "clear") => call(Builtin::MapClear, &[], Type::Unit),
         (Type::Entity, "valid") => call(Builtin::EntityValid, &[], Bool),
         _ => return None,

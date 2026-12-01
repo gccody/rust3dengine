@@ -257,7 +257,8 @@ impl Migrator {
                     .collect();
                 Some(Value::array(out))
             }
-            (Type::Map(ok, ov), Type::Map(nk, nv), Value::Map(map)) if ok == nk => {
+            (Type::Map(o), Type::Map(n), Value::Map(map)) if o.0 == n.0 => {
+                let (ov, nv) = (&o.1, &n.1);
                 let map = map.try_borrow().ok()?;
                 let out: Vec<(Value, Value)> = map
                     .iter()

@@ -398,10 +398,10 @@ impl Value {
                 Ok(items) => items.iter().all(|v| v.matches_type(elem)),
                 Err(_) => false,
             },
-            (Value::Map(map), Type::Map(k, v)) => match map.try_borrow() {
-                Ok(map) => map
-                    .iter()
-                    .all(|(key, val)| key.to_value().shallow_matches(k) && val.matches_type(v)),
+            (Value::Map(map), Type::Map(kv)) => match map.try_borrow() {
+                Ok(map) => map.iter().all(|(key, val)| {
+                    key.to_value().shallow_matches(&kv.0) && val.matches_type(&kv.1)
+                }),
                 Err(_) => false,
             },
             _ => self.shallow_matches(ty),

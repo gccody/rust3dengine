@@ -158,7 +158,7 @@ pub enum TypeExprKind {
     /// A named type such as `float`, `vec3` or a struct/enum name.
     Named(String),
     /// A type from an imported module: `util.Point`.
-    Qualified(Ident, Ident),
+    Qualified(Box<(Ident, Ident)>),
     /// An array type `[T]`.
     Array(Box<TypeExpr>),
     /// A map type `{K: V}`.
@@ -276,14 +276,14 @@ impl AssignOp {
 pub enum ForIter {
     /// `start..end` (exclusive integer range).
     Range(Expr, Expr),
-    /// `start..end step k`.
+    /// `start..end step k` (boxed: rare, and it keeps statements small).
     SteppedRange {
         /// First value.
-        start: Expr,
+        start: Box<Expr>,
         /// Exclusive bound.
-        end: Expr,
+        end: Box<Expr>,
         /// Increment (may be negative, must not be zero).
-        step: Expr,
+        step: Box<Expr>,
     },
     /// Iteration over the elements of an array or the entries of a map.
     Each(Expr),
@@ -375,7 +375,7 @@ pub enum StmtKind {
         /// maps).
         var: Ident,
         /// Second loop variable: the element (arrays) or value (maps).
-        second: Option<Ident>,
+        second: Option<Box<Ident>>,
         /// What is iterated.
         iter: ForIter,
         /// Loop body.

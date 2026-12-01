@@ -277,7 +277,9 @@ pub(crate) fn load(
             program: root_program,
             imports: Vec::new(),
             diags: root_diags,
-            hash: source_hash(root_source),
+            // Only the hashes of imported modules are reported; hashing the
+            // root would cost a pass over the whole source.
+            hash: 0,
         }],
         by_path: HashMap::from([(path, 0)]),
         stack: vec![0],

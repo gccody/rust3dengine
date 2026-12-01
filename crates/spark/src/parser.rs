@@ -672,7 +672,7 @@ impl Parser<'_> {
                     let member = self.expect_ident("type name after `.`")?;
                     let full = span.to(member.span);
                     return Ok(TypeExpr {
-                        kind: TypeExprKind::Qualified(Ident { name, span }, member),
+                        kind: TypeExprKind::Qualified(Box::new((Ident { name, span }, member))),
                         span: full,
                     });
                 }
@@ -991,7 +991,7 @@ impl Parser<'_> {
         let start = self.expect(&TokenKind::For)?;
         let var = self.expect_ident("loop variable name")?;
         let second = if self.eat(&TokenKind::Comma) {
-            Some(self.expect_ident("second loop variable name")?)
+            Some(Box::new(self.expect_ident("second loop variable name")?))
         } else {
             None
         };
@@ -1002,9 +1002,9 @@ impl Parser<'_> {
             if matches!(self.peek(), TokenKind::Ident(w) if w == "step") {
                 self.bump();
                 ForIter::SteppedRange {
-                    start: first,
-                    end,
-                    step: self.header_expr()?,
+                    start: Box::new(first),
+                    end: Box::new(end),
+                    step: Box::new(self.header_expr()?),
                 }
             } else {
                 ForIter::Range(first, end)

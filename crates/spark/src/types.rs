@@ -49,7 +49,7 @@ pub enum Type {
     Array(Box<Type>),
     /// `{K: V}` — ordered map with reference semantics. Keys are `int`,
     /// `str`, `bool` or `entity`.
-    Map(Box<Type>, Box<Type>),
+    Map(Box<(Type, Type)>),
     /// A user-declared `struct` (value semantics).
     Struct(Rc<StructType>),
     /// A user-declared `enum` (value semantics).
@@ -364,7 +364,7 @@ fn same_type(a: &Type, b: &Type) -> bool {
                 || (x.fingerprint == y.fingerprint && x.name == y.name && x.module == y.module)
         }
         (Type::Array(x), Type::Array(y)) => same_type(x, y),
-        (Type::Map(k1, v1), Type::Map(k2, v2)) => same_type(k1, k2) && same_type(v1, v2),
+        (Type::Map(a), Type::Map(b)) => same_type(&a.0, &b.0) && same_type(&a.1, &b.1),
         _ => a == b,
     }
 }
@@ -416,7 +416,7 @@ pub(crate) fn type_depth(t: &Type) -> u32 {
         Type::Struct(s) => s.depth,
         Type::Enum(e) => e.depth,
         Type::Array(e) => type_depth(e).saturating_add(1),
-        Type::Map(k, v) => type_depth(k).max(type_depth(v)).saturating_add(1),
+        Type::Map(kv) => type_depth(&kv.0).max(type_depth(&kv.1)).saturating_add(1),
         _ => 1,
     }
 }
@@ -431,10 +431,10 @@ fn type_fingerprint(t: &Type) -> u64 {
             h.write_str("[]");
             h.write_u64(type_fingerprint(e));
         }
-        Type::Map(k, v) => {
+        Type::Map(kv) => {
             h.write_str("{}");
-            h.write_u64(type_fingerprint(k));
-            h.write_u64(type_fingerprint(v));
+            h.write_u64(type_fingerprint(&kv.0));
+            h.write_u64(type_fingerprint(&kv.1));
         }
         other => h.write_str(&other.to_string()),
     }
@@ -451,7 +451,7 @@ impl Type {
     /// Convenience constructor for `{key: value}`.
     #[must_use]
     pub fn map(key: Type, value: Type) -> Type {
-        Type::Map(Box::new(key), Box::new(value))
+        Type::Map(Box::new((key, value)))
     }
 
     /// Resolves a named built-in (non-array) type as written in source.
@@ -597,7 +597,7 @@ impl fmt::Display for Type {
             Type::Quat => f.write_str("quat"),
             Type::Entity => f.write_str("entity"),
             Type::Array(e) => write!(f, "[{e}]"),
-            Type::Map(k, v) => write!(f, "{{{k}: {v}}}"),
+            Type::Map(kv) => write!(f, "{{{}: {}}}", kv.0, kv.1),
             Type::Struct(s) => f.write_str(&s.name),
             Type::Enum(e) => f.write_str(&e.name),
         }

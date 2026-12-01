@@ -173,10 +173,11 @@ pub(crate) enum TPlace {
         inner: Box<TPlace>,
         field: u16,
     },
-    /// Entry of a map (`m[k] = v` inserts or replaces).
+    /// Entry of a map (`m[k] = v` inserts or replaces). Boxed so that
+    /// `TPlace` (and every assignment statement) stays as small as before.
     MapEntry {
-        map: TExpr,
-        key: TExpr,
+        map: Box<TExpr>,
+        key: Box<TExpr>,
     },
 }
 
@@ -236,7 +237,7 @@ pub(crate) enum TStmt {
         var: LocalId,
         start: TExpr,
         end: TExpr,
-        step: Option<TExpr>,
+        step: Option<Box<TExpr>>,
         body: Vec<TStmt>,
     },
     ForEach {

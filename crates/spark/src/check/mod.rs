@@ -326,7 +326,7 @@ impl<'r, C> Checker<'r, C> {
     fn is_module(&self, name: &str) -> bool {
         builtins::BUILTIN_MODULES.contains(&name)
             || self.host_modules.contains(name)
-            || self.unit().imports.contains_key(name)
+            || (!self.unit().imports.is_empty() && self.unit().imports.contains_key(name))
     }
 
     /// Reports an error if `name` may not be used as a variable name.
@@ -1125,7 +1125,7 @@ impl<'r, C> Checker<'r, C> {
                 iter,
                 body,
             } => (
-                self.check_for(var, second.as_ref(), iter, body, s.span),
+                self.check_for(var, second.as_deref(), iter, body, s.span),
                 false,
             ),
             StmtKind::Match { value, arms } => self.check_match(value, arms, s.span),
@@ -1221,7 +1221,7 @@ impl<'r, C> Checker<'r, C> {
             var: local,
             start,
             end,
-            step,
+            step: step.map(Box::new),
             body: tbody,
         }
     }
@@ -1244,7 +1244,7 @@ impl<'r, C> Checker<'r, C> {
                     (Some((**elem).clone()), None, false)
                 }
             }
-            Type::Map(k, v) => (Some((**k).clone()), Some((**v).clone()), true),
+            Type::Map(kv) => (Some(kv.0.clone()), Some(kv.1.clone()), true),
             other => {
                 self.push_diag(
                     Diagnostic::error(
@@ -1526,13 +1526,20 @@ impl<'r, C> Checker<'r, C> {
             }
             ExprKind::Index { object, index } => {
                 let coll = self.check_expr(object, None);
-                if let Type::Map(k, v) = coll.ty.clone() {
+                if let Type::Map(kv) = coll.ty.clone() {
+                    let (k, v) = *kv;
                     let key = self.check_expr(index, Some(&k));
                     let key = self.coerce(key, &k);
                     if key.is_error() {
                         return None;
                     }
-                    return Some((TPlace::MapEntry { map: coll, key }, *v));
+                    return Some((
+                        TPlace::MapEntry {
+                            map: Box::new(coll),
+                            key: Box::new(key),
+                        },
+                        v,
+                    ));
                 }
                 let idx = self.check_expr(index, Some(&Type::Int));
                 let idx = self.coerce(idx, &Type::Int);
@@ -1724,13 +1731,14 @@ impl<'r, C> Checker<'r, C> {
             ExprKind::Field { object, field } => self.check_field(object, field, span),
             ExprKind::Index { object, index } => {
                 let coll = self.check_expr(object, None);
-                if let Type::Map(k, v) = coll.ty.clone() {
+                if let Type::Map(kv) = coll.ty.clone() {
+                    let (k, v) = *kv;
                     let key = self.check_expr(index, Some(&k));
                     let key = self.coerce(key, &k);
                     if key.is_error() {
                         return TExpr::error(span);
                     }
-                    return mk(TExprKind::MapGet(Box::new(coll), Box::new(key)), *v);
+                    return mk(TExprKind::MapGet(Box::new(coll), Box::new(key)), v);
                 }
                 let idx = self.check_expr(index, Some(&Type::Int));
                 let idx = self.coerce(idx, &Type::Int);
@@ -1833,7 +1841,7 @@ impl<'r, C> Checker<'r, C> {
     fn is_variable(&self, name: &str) -> bool {
         self.lookup_local(name).is_some()
             || (self.is_root() && self.global_map.contains_key(name))
-            || self.unit().consts.contains_key(name)
+            || (!self.unit().consts.is_empty() && self.unit().consts.contains_key(name))
     }
 
     fn check_ident(&mut self, name: &str, span: Span) -> TExpr {

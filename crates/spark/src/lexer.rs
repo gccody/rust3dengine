@@ -154,32 +154,50 @@ impl TokenKind {
     /// Looks up the keyword for an identifier-like word.
     #[must_use]
     pub fn keyword(word: &str) -> Option<TokenKind> {
-        Some(match word {
-            "fn" => TokenKind::Fn,
-            "let" => TokenKind::Let,
-            "var" => TokenKind::Var,
-            "export" => TokenKind::Export,
-            "if" => TokenKind::If,
-            "else" => TokenKind::Else,
-            "while" => TokenKind::While,
-            "for" => TokenKind::For,
-            "in" => TokenKind::In,
-            "return" => TokenKind::Return,
-            "break" => TokenKind::Break,
-            "continue" => TokenKind::Continue,
-            "true" => TokenKind::True,
-            "false" => TokenKind::False,
-            "and" => TokenKind::And,
-            "or" => TokenKind::Or,
-            "not" => TokenKind::Not,
-            "self" => TokenKind::SelfKw,
-            "struct" => TokenKind::Struct,
-            "enum" => TokenKind::Enum,
-            "match" => TokenKind::Match,
-            "import" => TokenKind::Import,
-            "const" => TokenKind::Const,
-            _ => return None,
-        })
+        // Dispatch on the first byte so that the (very common) identifiers
+        // are rejected after at most a few comparisons.
+        let kw = |k: &str, t: TokenKind| (word == k).then_some(t);
+        match word.as_bytes().first()? {
+            b'a' => kw("and", TokenKind::And),
+            b'b' => kw("break", TokenKind::Break),
+            b'c' => match word {
+                "continue" => Some(TokenKind::Continue),
+                "const" => Some(TokenKind::Const),
+                _ => None,
+            },
+            b'e' => match word {
+                "else" => Some(TokenKind::Else),
+                "export" => Some(TokenKind::Export),
+                "enum" => Some(TokenKind::Enum),
+                _ => None,
+            },
+            b'f' => match word {
+                "fn" => Some(TokenKind::Fn),
+                "for" => Some(TokenKind::For),
+                "false" => Some(TokenKind::False),
+                _ => None,
+            },
+            b'i' => match word {
+                "if" => Some(TokenKind::If),
+                "in" => Some(TokenKind::In),
+                "import" => Some(TokenKind::Import),
+                _ => None,
+            },
+            b'l' => kw("let", TokenKind::Let),
+            b'm' => kw("match", TokenKind::Match),
+            b'n' => kw("not", TokenKind::Not),
+            b'o' => kw("or", TokenKind::Or),
+            b'r' => kw("return", TokenKind::Return),
+            b's' => match word {
+                "self" => Some(TokenKind::SelfKw),
+                "struct" => Some(TokenKind::Struct),
+                _ => None,
+            },
+            b't' => kw("true", TokenKind::True),
+            b'v' => kw("var", TokenKind::Var),
+            b'w' => kw("while", TokenKind::While),
+            _ => None,
+        }
     }
 
     /// Human readable description used in diagnostics.
@@ -420,6 +438,7 @@ impl Lexer<'_> {
     }
 
     /// Lexes one token (or skips whitespace/comments) starting with byte `b`.
+    #[inline(always)]
     fn token(&mut self, b: u8) {
         let m = self.mark();
         match b {

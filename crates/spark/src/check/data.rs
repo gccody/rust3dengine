@@ -384,7 +384,7 @@ impl<'r, C> Checker<'r, C> {
         span: Span,
     ) -> TExpr {
         let expected = match expected {
-            Some(Type::Map(k, v)) => Some(((**k).clone(), (**v).clone())),
+            Some(Type::Map(kv)) => Some((**kv).clone()),
             _ => None,
         };
         if entries.is_empty() {

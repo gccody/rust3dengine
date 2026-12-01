@@ -65,6 +65,14 @@ impl<'r, C> Checker<'r, C> {
     /// with an import alias, type or constant.
     pub(super) fn check_unique_name(&mut self, ident: &Ident, kind: &str) -> bool {
         let name = ident.name.as_str();
+        let unit = self.unit();
+        if unit.imports.is_empty()
+            && unit.types.is_empty()
+            && unit.consts.is_empty()
+            && self.pending_types.is_empty()
+        {
+            return true;
+        }
         let clash = if self.unit().imports.contains_key(name) {
             Some("an imported module")
         } else if self.unit().types.contains_key(name) || self.pending_types.contains_key(name) {
@@ -124,24 +132,34 @@ impl<'r, C> Checker<'r, C> {
     /// and rejects per-instance state in imported modules.
     pub(super) fn declare_items(&mut self, program: &Program) {
         self.pending_types.clear();
-        // Function names are known before the functions are declared, for
-        // the "cannot be called in a constant" message.
-        self.fn_names_ahead = program
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Fn(f) => Some(f.name.name.clone()),
-                Item::Global(_) => None,
-            })
-            .collect();
-        self.vars_ahead = program
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Global(g) if !g.constant && self.is_root() => Some(g.name.name.clone()),
-                _ => None,
-            })
-            .collect();
+        // Function and variable names are known before they are declared,
+        // for the "cannot be used in a constant" messages. Only needed when
+        // the file has constants or types (the only constant contexts).
+        let has_const_context = !program.types.is_empty()
+            || program
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Global(g) if g.constant || !self.is_root()));
+        self.fn_names_ahead.clear();
+        self.vars_ahead.clear();
+        if has_const_context {
+            self.fn_names_ahead = program
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Fn(f) => Some(f.name.name.clone()),
+                    Item::Global(_) => None,
+                })
+                .collect();
+            self.vars_ahead = program
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Global(g) if !g.constant && self.is_root() => Some(g.name.name.clone()),
+                    _ => None,
+                })
+                .collect();
+        }
         for decl in &program.types {
             let name = decl.name();
             let pending = match decl {
@@ -641,7 +659,8 @@ impl<'r, C> Checker<'r, C> {
                 self.unknown_type(name, None, t.span);
                 None
             }
-            TypeExprKind::Qualified(module, name) => {
+            TypeExprKind::Qualified(path) => {
+                let (module, name) = &**path;
                 let Some(&u) = self.unit().imports.get(&module.name) else {
                     let suggestion =
                         did_you_mean(&module.name, self.unit().imports.keys().map(String::as_str));
@@ -740,6 +759,12 @@ impl<'r, C> Checker<'r, C> {
     pub(super) fn static_path(&mut self, e: &Expr) -> Option<StaticPath> {
         match &e.kind {
             ExprKind::Ident(name) => {
+                let unit = self.unit();
+                // Most scripts import nothing and declare no types.
+                if unit.imports.is_empty() && unit.types.is_empty() && self.pending_types.is_empty()
+                {
+                    return None;
+                }
                 if self.is_variable(name) {
                     return None;
                 }
