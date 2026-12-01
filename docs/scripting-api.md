@@ -156,6 +156,10 @@ Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids.
 `audio.stop(voice)`, `audio.is_playing(voice) -> bool`,
 `audio.set_volume(voice, volume)`, `audio.set_master_volume(volume)`.
 
+At most 256 voices are audible at once. Sounds started beyond that play
+silently (they still get a voice id and report `is_playing` for their
+duration), so a busy scene never turns a sound into a script error.
+
 ## `ui` (HUD)
 
 Drawn over the game view every frame (commands are cleared at the start of
