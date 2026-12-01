@@ -17,7 +17,10 @@
 //! * scripts receive no hooks (`on_start` is deferred until the entity is
 //!   first active; `on_update`, `on_fixed_update` and collision hooks
 //!   pause), while the script instance and its variables are kept, so the
-//!   entity resumes exactly where it stopped.
+//!   entity resumes exactly where it stopped;
+//! * audio: `play_on_start` sources wait until the entity is active; sounds
+//!   already playing are not interrupted (stop them from the script before
+//!   deactivating if needed).
 //!
 //! Being a regular component, `Inactive` is saved in scenes and prefabs,
 //! undoable in the editor and editable over RPC like everything else.

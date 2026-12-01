@@ -406,8 +406,10 @@ impl Player {
     /// Mirrors the script-requested cursor lock and visibility onto the
     /// window.
     fn apply_cursor(&mut self) {
+        // While unfocused the cursor belongs to the user: never locked or
+        // hidden.
         let lock = self.sim.state.cursor_locked && self.focused;
-        let visible = self.sim.state.window.cursor_visible && !lock;
+        let visible = (self.sim.state.window.cursor_visible || !self.focused) && !lock;
         let Some(gfx) = &self.gfx else { return };
         if (lock, visible) == self.cursor_applied {
             return;
@@ -605,6 +607,23 @@ fn main() -> Result<()> {
         Ok(path) => log::info!("logging to {}", path.display()),
         Err(reason) => log::warn!("not writing a log file: {reason}"),
     }
+    // From here on failures also reach the log file (release builds on
+    // Windows have no console to print them to).
+    let result = run(assets, manifest, game_dir, &session_env);
+    if let Err(e) = &result {
+        log::error!("{e:#}");
+    }
+    log::logger().flush();
+    result
+}
+
+/// Builds the game and runs the event loop until the window closes.
+fn run(
+    assets: Arc<dyn AssetSource>,
+    manifest: ProjectManifest,
+    game_dir: Option<PathBuf>,
+    session_env: &[(&'static str, String)],
+) -> Result<()> {
     let mut sim = Simulation::from_scene_path(
         &manifest.startup_scene,
         assets,
@@ -633,7 +652,7 @@ fn main() -> Result<()> {
         (w.width, w.height),
         w.vsync,
     );
-    for (k, v) in &session_env {
+    for (k, v) in session_env {
         log::info!("{k} was not set; using the desktop session's {k}={v}");
     }
     if !display::display_configured() {
@@ -652,12 +671,9 @@ fn main() -> Result<()> {
         last_frame: Instant::now(),
         error: None,
     };
-    let result = event_loop.run_app(&mut player).context("event loop");
-    log::logger().flush();
-    result?;
-    if let Some(e) = player.error {
-        log::error!("{e:#}");
-        return Err(e);
+    event_loop.run_app(&mut player).context("event loop")?;
+    match player.error {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(())
 }

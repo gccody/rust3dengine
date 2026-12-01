@@ -66,6 +66,12 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   finiteness of floats coming from scripts.
 * Determinism: iterate entities in ascending `EntityId` order; use ordered
   maps where iteration order reaches simulation results.
+* Files the engine or editor saves (scenes, assets, manifests, bundles,
+  save games, reports) are written with `ember_core::fsutil::atomic_write`
+  (temp file + fsync + rename), never plain `fs::write`, so a crash cannot
+  truncate them.
+* Systems that touch entities honour activation: skip entities that are not
+  active in the hierarchy (`World::inactive_entities` / `World::is_active`).
 * Every public item has a doc comment; modules start with `//!` docs that
   explain *why*, not just *what*.
 * Logging through `log` (`EngineLog` for things users must see in the editor

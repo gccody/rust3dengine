@@ -316,20 +316,30 @@ fn on_update(dt: float) {
 // entity activation. Runs headless: no gamepad is connected, the save store
 // is in memory and there is no window.
 fn gameplay_services_checks() {
-    // ---- gamepads
-    check(gamepad.connected().len() == 0, "gamepad.connected")
-    check(not gamepad.is_connected(0), "gamepad.is_connected")
-    check(not gamepad.just_connected(0), "gamepad.just_connected")
-    check(not gamepad.just_disconnected(0), "gamepad.just_disconnected")
-    check(gamepad.name(0) == "", "gamepad.name of an empty slot")
-    check(not gamepad.button_down(0, "A"), "gamepad.button_down")
-    check(not gamepad.button_pressed(0, "South"), "gamepad.button_pressed")
-    check(not gamepad.button_released(0, "Start"), "gamepad.button_released")
-    check(not gamepad.any_pressed("RightBumper"), "gamepad.any_pressed")
-    check(gamepad.axis(0, "LeftX") == 0.0, "gamepad.axis")
-    check(gamepad.stick(0, "right", 0.15).length() == 0.0, "gamepad.stick")
-    gamepad.rumble(0, 0.5, 0.25)
-    check(true, "gamepad.rumble on a missing pad is a no-op")
+    // ---- gamepads (in the player real pads may be plugged in; slot 7 is
+    // assumed free)
+    let pads = gamepad.connected()
+    check(pads.len() <= 8, "gamepad.connected")
+    var all_connected = true
+    for i in 0..pads.len() {
+        all_connected = all_connected and gamepad.is_connected(pads[i])
+    }
+    check(all_connected, "gamepad.is_connected")
+    if not gamepad.is_connected(7) {
+        check(not gamepad.just_connected(7), "gamepad.just_connected")
+        check(not gamepad.just_disconnected(7), "gamepad.just_disconnected")
+        check(gamepad.name(7) == "", "gamepad.name of an empty slot")
+        check(not gamepad.button_down(7, "A"), "gamepad.button_down")
+        check(not gamepad.button_pressed(7, "South"), "gamepad.button_pressed")
+        check(not gamepad.button_released(7, "Start"), "gamepad.button_released")
+        check(gamepad.axis(7, "LeftX") == 0.0, "gamepad.axis")
+        check(gamepad.stick(7, "right", 0.15).length() == 0.0, "gamepad.stick")
+        gamepad.rumble(7, 0.5, 0.25)
+        check(true, "gamepad.rumble on a missing pad is a no-op")
+    }
+    if pads.len() == 0 {
+        check(not gamepad.any_pressed("RightBumper"), "gamepad.any_pressed")
+    }
 
     // ---- input actions
     check(input.has_action("jump") and not input.has_action("nope"), "input.has_action")

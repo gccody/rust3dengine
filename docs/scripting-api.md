@@ -79,7 +79,7 @@ nothing matches; check with `e.valid()`.
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
 | `light_range` | `float` | Point light range (distance at which it fades to zero). |
-| `active` | `bool` | The entity's own activation flag (the `inactive` component). `false` switches the entity *and its whole subtree* off: not drawn, no physics body or collider (no contacts, no ray hits), no script hooks. Setting it back to `true` resumes everything: bodies are rebuilt at the current transform with the stored `velocity`, scripts continue without a second `on_start`. Inactive entities can still be found with `world.find`. |
+| `active` | `bool` | The entity's own activation flag (the `inactive` component). `false` switches the entity *and its whole subtree* off: not drawn, no physics body or collider (no contacts, no ray hits), no script hooks. Setting it back to `true` resumes everything: bodies are rebuilt at the current transform with the stored `velocity`, scripts continue without a second `on_start`. Sounds already playing are not stopped. Inactive entities can still be found with `world.find`. |
 | `active_in_hierarchy` | `bool` | Read-only: the entity and all its ancestors are active. |
 
 ### Methods
