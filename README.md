@@ -21,6 +21,8 @@ without a human at the keyboard.
 
 ## Quick start
 
+New to Ember? Follow **[docs/getting-started.md](docs/getting-started.md)** — your first game in 20 minutes.
+
 ```sh
 # Requirements: Rust (stable), a Vulkan/Metal/DX12 GPU.
 # Linux packages: pkg-config libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev libdbus-1-dev
