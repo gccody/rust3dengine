@@ -18,6 +18,8 @@ use crate::contour::Contour;
 pub(crate) const PORTAL_FLAG: u16 = 0x8000;
 /// Unused vertex slot.
 pub(crate) const NO_VERT: u16 = 0xffff;
+/// Most polygons of one tile (internal neighbour links are `index + 1 < PORTAL_FLAG`).
+pub(crate) const MAX_TILE_POLYS: usize = PORTAL_FLAG as usize - 2;
 
 /// One convex polygon.
 #[derive(Clone, Copy, Debug)]
@@ -321,6 +323,11 @@ pub(crate) fn build_poly_mesh(contours: &[Contour], tile_size: i32) -> PolyMesh 
             let merged = merge_polys(&polys[a], &polys[b], ea, eb);
             polys[a] = merged;
             polys.swap_remove(b);
+        }
+        if mesh.polys.len() + polys.len() > MAX_TILE_POLYS {
+            // Neighbour links store `index + 1` below the portal flag.
+            mesh.failed_contours += 1;
+            break;
         }
         for p in polys {
             let mut verts = [NO_VERT; MAX_VERTS_PER_POLY];

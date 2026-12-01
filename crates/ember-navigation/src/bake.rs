@@ -233,6 +233,17 @@ impl NavMeshBuilder {
         tz: u32,
         obstacles: &[Obstacle],
     ) -> Result<NavTile, BakeError> {
+        self.bake_tile_counted(tx, tz, obstacles).map(|(t, _)| t)
+    }
+
+    /// [`NavMeshBuilder::bake_tile`] plus the number of region outlines that could not be
+    /// fully turned into polygons (degenerate voxel shapes; reported as warnings).
+    fn bake_tile_counted(
+        &self,
+        tx: u32,
+        tz: u32,
+        obstacles: &[Obstacle],
+    ) -> Result<(NavTile, usize), BakeError> {
         let d = &self.derived;
         let ti = (tz * self.grid.tiles_x + tx) as usize;
         let empty = NavTile {
@@ -241,10 +252,10 @@ impl NavMeshBuilder {
             ..NavTile::default()
         };
         let Some(tris) = self.tile_tris.get(ti) else {
-            return Ok(empty);
+            return Ok((empty, 0));
         };
         if tris.is_empty() {
-            return Ok(empty);
+            return Ok((empty, 0));
         }
         let cs = d.cs;
         let ts = d.tile_size;
@@ -342,8 +353,9 @@ impl NavMeshBuilder {
         chf.build_regions(d.min_region_cells, d.merge_region_cells);
         let contours = build_contours(&chf, d.max_error, d.max_edge_len);
         let pm = build_poly_mesh(&contours, ts);
+        let failed = pm.failed_contours;
         if pm.polys.is_empty() {
-            return Ok(empty);
+            return Ok((empty, failed));
         }
         let ctx = DetailContext {
             chf: &chf,
@@ -376,7 +388,7 @@ impl NavMeshBuilder {
             tile.detail_tris.extend(det.tris);
             tile.polys.push(poly);
         }
-        Ok(tile)
+        Ok((tile, failed))
     }
 
     /// Bakes every tile (on up to `threads` threads; `0` = one per CPU) into a new mesh.
@@ -389,7 +401,9 @@ impl NavMeshBuilder {
         let coords: Vec<(u32, u32)> = (0..self.grid.tiles_z)
             .flat_map(|z| (0..self.grid.tiles_x).map(move |x| (x, z)))
             .collect();
-        let tiles = self.bake_tiles(&coords, obstacles, threads)?;
+        let counted = self.bake_tiles_counted(&coords, obstacles, threads)?;
+        let failed: usize = counted.iter().map(|(_, f)| f).sum();
+        let tiles: Vec<NavTile> = counted.into_iter().map(|(t, _)| t).collect();
         let mut mesh = self.empty_mesh();
         let mut stats = BakeStats {
             grid_tiles: coords.len(),
@@ -410,6 +424,11 @@ impl NavMeshBuilder {
                 .warnings
                 .push(format!("{rejected} tile(s) were inconsistent and skipped"));
         }
+        if failed > 0 {
+            stats.warnings.push(format!(
+                "{failed} walkable region outline(s) were too degenerate to triangulate fully; small gaps may remain (try a smaller cell_size)"
+            ));
+        }
         if stats.polys == 0 {
             stats.warnings.push(
                 "no walkable surface was found (check the agent size, slope and step settings)"
@@ -427,6 +446,19 @@ impl NavMeshBuilder {
         obstacles: &[Obstacle],
         threads: usize,
     ) -> Result<Vec<NavTile>, BakeError> {
+        Ok(self
+            .bake_tiles_counted(coords, obstacles, threads)?
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect())
+    }
+
+    fn bake_tiles_counted(
+        &self,
+        coords: &[(u32, u32)],
+        obstacles: &[Obstacle],
+        threads: usize,
+    ) -> Result<Vec<(NavTile, usize)>, BakeError> {
         let threads = if threads == 0 {
             std::thread::available_parallelism().map_or(1, |n| n.get())
         } else {
@@ -437,33 +469,34 @@ impl NavMeshBuilder {
         if threads <= 1 {
             return coords
                 .iter()
-                .map(|&(x, z)| self.bake_tile(x, z, obstacles))
+                .map(|&(x, z)| self.bake_tile_counted(x, z, obstacles))
                 .collect();
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut results: Vec<Option<Result<NavTile, BakeError>>> = Vec::new();
+        let mut results: Vec<Option<Result<(NavTile, usize), BakeError>>> = Vec::new();
         results.resize_with(coords.len(), || None);
-        let chunks: Vec<Vec<(usize, Result<NavTile, BakeError>)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..threads)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut out = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(&(x, z)) = coords.get(i) else {
-                                break;
-                            };
-                            out.push((i, self.bake_tile(x, z, obstacles)));
-                        }
-                        out
+        let chunks: Vec<Vec<(usize, Result<(NavTile, usize), BakeError>)>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let mut out = Vec::new();
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(x, z)) = coords.get(i) else {
+                                    break;
+                                };
+                                out.push((i, self.bake_tile_counted(x, z, obstacles)));
+                            }
+                            out
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
         for chunk in chunks {
             for (i, r) in chunk {
                 results[i] = Some(r);
@@ -476,11 +509,14 @@ impl NavMeshBuilder {
             .map(|(i, r)| {
                 r.unwrap_or_else(|| {
                     let (tx, tz) = coords[i];
-                    Ok(NavTile {
-                        tx,
-                        tz,
-                        ..NavTile::default()
-                    })
+                    Ok((
+                        NavTile {
+                            tx,
+                            tz,
+                            ..NavTile::default()
+                        },
+                        0,
+                    ))
                 })
             })
             .collect()

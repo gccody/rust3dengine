@@ -78,6 +78,8 @@ pub struct GameState {
     pub(crate) model_cache: HashMap<String, crate::render::ModelLayout>,
     /// Animation clip libraries and the playback state of every animator.
     pub animation: crate::animation::Animations,
+    /// The navmesh, agents and obstacles ([`crate::navigation`]).
+    pub navigation: crate::navigation::Navigation,
     /// Messages queued by scripts, delivered after the next `on_update`.
     pub(crate) messages: VecDeque<spark::Message>,
     pub(crate) message_stats: MessageStats,
@@ -134,6 +136,7 @@ impl GameState {
             entity_voices: BTreeMap::new(),
             model_cache: HashMap::new(),
             animation: crate::animation::Animations::default(),
+            navigation: crate::navigation::Navigation::default(),
             messages: VecDeque::new(),
             message_stats: MessageStats::default(),
             message_warned: BTreeSet::new(),

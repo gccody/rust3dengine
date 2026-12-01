@@ -347,6 +347,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_physics::register(&mut r)?;
     crate::bindings_animation::register(&mut r)?;
     crate::bindings_audio::register(&mut r)?;
+    crate::bindings_nav::register(&mut r)?;
     crate::messages::register(&mut r)?;
     Ok((r, hooks))
 }

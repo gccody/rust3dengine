@@ -1,0 +1,8 @@
+// The "Nav Probe" agent of the navigation lab: api_test.spk drives it and
+// reads the arrival count to check on_destination_reached().
+
+export var arrivals: int = 0
+
+fn on_destination_reached() {
+    arrivals += 1
+}

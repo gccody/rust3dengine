@@ -588,3 +588,64 @@ fn animation_import_preview_and_state() {
     assert_eq!(core.log.error_count(), 0, "{:?}", core.log.since(0));
     core.stop_play();
 }
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn sandbox_navmesh_bakes_interactively_and_draws_debug_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");
+    copy_dir(&sandbox, dir.path());
+    let mut core = EditorCore::open(dir.path(), false).unwrap();
+    core.set_audio_enabled(false);
+    assert!(core.nav_debug_geometry().is_none(), "nothing baked yet");
+    let report = core.nav_bake(None).unwrap();
+    assert_eq!(report.path, "navmesh/main.navmesh");
+    assert!(report.polys > 0 && report.links == 1, "{report:?}");
+    // Interactive: well under a second even in a debug build.
+    assert!(report.total_ms < 2000.0, "{report:?}");
+    assert!(core.assets.exists("navmesh/main.navmesh"));
+    let geo = core.nav_debug_geometry().unwrap();
+    assert!(!geo.lines.is_empty() && !geo.triangles.is_empty());
+    // The crate (a carving obstacle) is outlined: 12 box edges in its colour.
+    let obstacle_lines = geo
+        .lines
+        .iter()
+        .filter(|(a, _, c)| {
+            (a.x + 46.0).abs() < 1.0 && (a.z - 6.0).abs() < 1.0 && (c.y - 0.35).abs() < 1e-3
+        })
+        .count();
+    assert!(obstacle_lines == 12, "{obstacle_lines}");
+    // The bake recorded the asset path (undoable) and play mode loads the asset.
+    assert!(core.dirty);
+    core.start_play().unwrap();
+    let status = core
+        .play
+        .as_ref()
+        .unwrap()
+        .sim
+        .state
+        .navigation
+        .status()
+        .to_string();
+    assert_eq!(status, "loaded navmesh/main.navmesh");
+    assert!(core.nav_debug_geometry().is_some());
+    core.stop_play();
+    assert_eq!(core.undo().unwrap().as_deref(), Some("Bake navmesh"));
+    let (_, surface) = ember_runtime::navigation::surface_entity(&core.world).unwrap();
+    assert!(
+        surface.baked_path.is_empty(),
+        "undo restores the previous path"
+    );
+}

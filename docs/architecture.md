@@ -9,15 +9,16 @@ dependencies. Lower layers never know about higher ones.
                 └──────┬───────┘
                        │
                 ┌──────▼────────┐
-                │ ember-runtime │  game loop, Spark bindings, animation system,
-                └┬───┬───┬───┬─┬┘  scene renderer bridge, player binary, export
-                 │   │   │   │ └───────────────────────┐
-   ┌─────────────┘   │   │   └──────────────┐          │
-   │          ┌──────┘   └──────┐           │          │
-┌──▼─────┐ ┌──▼──────────┐ ┌────▼────────┐ ┌▼───────────┐ ┌▼────────────────┐
-│ spark  │ │ember-physics│ │ ember-audio │ │ember-render│ │ ember-animation │
-│(script)│ │  (rapier3d) │ │   (kira)    │ │  (wgpu)    │ │  (clips, poses) │
-└────────┘ └──────┬──────┘ └─────────────┘ └────────────┘ └─────────────────┘
+                │ ember-runtime │  game loop, Spark bindings, animation and
+                └┬───┬───┬───┬─┬┘  navigation systems, scene renderer bridge,
+                 │   │   │   │ │   player binary, export
+                 │   │   │   │ └───────────────────────┬────────────────────┐
+   ┌─────────────┘   │   │   └──────────────┐          │                    │
+   │          ┌──────┘   └──────┐           │          │                    │
+┌──▼─────┐ ┌──▼──────────┐ ┌────▼────────┐ ┌▼───────────┐ ┌▼────────────────┐ ┌▼─────────────────┐
+│ spark  │ │ember-physics│ │ ember-audio │ │ember-render│ │ ember-animation │ │ ember-navigation │
+│(script)│ │  (rapier3d) │ │   (kira)    │ │  (wgpu)    │ │  (clips, poses) │ │ (navmesh, crowd) │
+└────────┘ └──────┬──────┘ └─────────────┘ └────────────┘ └─────────────────┘ └──────────────────┘
                   │
             ┌─────▼──────┐
             │ ember-core │  ECS world, components, scenes, prefabs, input,
@@ -32,6 +33,7 @@ dependencies. Lower layers never know about higher ones.
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
 | `ember-renderer` | wgpu, gltf, image | PBR/IBL/CSM/SSAO/bloom/tonemap renderer with GPU skinning and morph targets; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
+| `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
 | `ember-runtime` | all of the above, winit | `Simulation` (the game loop), Spark bindings, `SceneRenderer`, `ember-player`, export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
@@ -39,7 +41,10 @@ dependencies. Lower layers never know about higher ones.
 
 1. `Time::advance(real_dt)` (clamped, scaled).
 2. Fixed steps (`FixedStepper`, default 60 Hz): `on_fixed_update(dt)` →
-   global transforms → `Physics::sync_from_world` (pose/velocity edits, then
+   navigation (`navigation::fixed_update`: links and carving obstacles
+   updated, nav agents synced, crowd stepped, agents moved through their
+   character controller, velocity or transform, `on_destination_reached()`)
+   → global transforms → `Physics::sync_from_world` (pose/velocity edits, then
    queued forces and impulses) → `Physics::step` → `Physics::write_back` →
    physics diagnostics logged → collision events dispatched to
    `on_collision` / `on_collision_end`, impacts to `on_contact`, broken
@@ -142,6 +147,22 @@ counting-allocator test enforces it). Known limits:
   the editor's preview cache reloads when the file changes. A model is parsed
   separately by the renderer, the clip library and model instantiation.
 
+## Navigation
+
+The navmesh algorithms live in `ember-navigation` (only `glam`), the glue in
+`ember-runtime/src/navigation.rs`. The scene's lowest-id `nav_mesh_surface`
+defines the navmesh; the editor bakes it into a `.navmesh` asset, the game
+loads it at start or, without one, bakes at start when `bake_at_runtime` is
+set (logged either way). Geometry comes from static colliders by default
+(see `navigation.md` for the exact rule). Baking is tiled and parallel with a
+deterministic result; carving obstacles rebake only the tiles they touch, and
+tile salts in polygon references make agents re-plan through changed tiles.
+Navigation state (crowd, carved obstacles, pending requests) lives in
+`GameState::navigation`, so scene saves never capture it. Status of the parity
+checklist item "navigation/pathfinding": done (baking, queries, partial paths,
+areas, links, carving, crowds, serialisation, editor RPC, Spark API; see
+`navigation.md` for limitations).
+
 ## Ownership & borrowing model
 
 `GameState` owns everything a running game needs (world, physics, audio,
@@ -159,6 +180,9 @@ its own instance is temporarily taken out of its slot.
   identical inputs produce bit-identical simulations, including joints,
   characters, mesh colliders and layers (tested).
 * Spark's `math.random` is a seeded xorshift owned by the VM.
+* Navmesh bakes are byte-identical for the same input regardless of thread
+  count; crowds update agents in entity-id order from a snapshot of the
+  previous state; `nav.random_point` uses a seeded generator.
 
 ## Editor ↔ AI control
 

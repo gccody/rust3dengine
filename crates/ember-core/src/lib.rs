@@ -22,6 +22,7 @@
 //!   bundle sources used by exported games.
 //! * [`audio`] — audio data shared by scenes and the manifest (attenuation
 //!   models, mixer bus declarations).
+//! * [`navigation`] — navmesh surface, agent, obstacle, link and area components.
 
 pub mod animation;
 pub mod assets;
@@ -30,6 +31,7 @@ pub mod components;
 pub mod hierarchy;
 pub mod id;
 pub mod input;
+pub mod navigation;
 pub mod pak;
 pub mod physics;
 pub mod project;
@@ -42,6 +44,9 @@ pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, Aud
 pub use components::*;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
+pub use navigation::{
+    NavAgent, NavArea, NavGeometrySource, NavLink, NavMeshSurface, NavObstacle, NavObstacleShape,
+};
 pub use physics::{
     CharacterController, CollisionLayers, InterpolatedPose, Joint, JointKind, JointMotor,
     MeshCollider, MeshColliderShape,

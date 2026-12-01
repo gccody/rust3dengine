@@ -75,6 +75,8 @@ pub enum Hook {
     AnimationEvent,
     /// `on_late_update(dt)`, after the animators posed their models
     LateUpdate,
+    /// `on_destination_reached()`, when a nav agent arrives
+    DestinationReached,
 }
 
 /// Accumulated cost of one script's hooks, for profiling by measurement
@@ -158,6 +160,7 @@ pub struct ScriptRuntime {
     on_joint_break: HookId,
     on_animation_event: HookId,
     on_late_update: HookId,
+    on_destination_reached: HookId,
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     last_errors: HashMap<EntityId, String>,
@@ -203,6 +206,7 @@ impl ScriptRuntime {
         let on_late_update = registry
             .hook_id(crate::bindings_animation::LATE_UPDATE_HOOK)
             .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
+        let on_destination_reached = hook(crate::bindings_nav::DESTINATION_REACHED_HOOK)?;
         let vm = Vm::with_config(VmConfig {
             instruction_budget: Some(budget),
             ..VmConfig::default()
@@ -214,6 +218,7 @@ impl ScriptRuntime {
             on_joint_break,
             on_animation_event,
             on_late_update,
+            on_destination_reached,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -333,6 +338,7 @@ impl ScriptRuntime {
             Hook::JointBreak => self.on_joint_break,
             Hook::AnimationEvent => self.on_animation_event,
             Hook::LateUpdate => self.on_late_update,
+            Hook::DestinationReached => self.on_destination_reached,
         }
     }
 

@@ -349,6 +349,7 @@ fn on_start() {
     physics_lab_setup()
     animation_checks_start()
     audio_mixer_start()
+    nav_checks_start()
 }
 
 // ---- audio: mixer buses, effects, voice management, music streaming,
@@ -494,6 +495,7 @@ fn on_update(dt: float) {
     frames += 1
     animation_checks_update()
     audio_mixer_frame()
+    nav_checks_update()
     ui.text("API checks: " + str(checks) + "  failures: " + str(failures), vec2(16, 16), 20.0, vec3(1, 1, 1))
     if frames == 1 {
         check(dt > 0.0, "dt positive")
@@ -798,5 +800,71 @@ fn animation_checks_update() {
         check(not arm.animation_playing(), "stop_animation")
         arm.play_animation("wave")
         check(arm.animation_playing() and arm.animation_clip() == "wave", "play_animation")
+    }
+}
+
+// ======================================================================
+// ---- navigation: the "Nav Lab" around x = -50 (floor split by a wall
+// from z = -8 to 4, a platform at x -44..-40 / z -8..-4 reached by the
+// "Nav Ladder" link, a carving crate and a mud area). The navmesh is baked
+// at play start (bake_at_runtime). "Nav Probe" is the agent driven here.
+// ======================================================================
+
+let nav_west = vec3(-54, 0, -2)
+let nav_east = vec3(-46, 0, -2)
+var probe_goal = vec3(0, 0, 0)
+
+fn nav_checks_start() {
+    check(nav.has_mesh(), "nav.has_mesh")
+    let path = nav.find_path(nav_west, nav_east)
+    check(path.len() >= 3 and not nav.last_path_partial(), "nav.find_path goes around the wall")
+    check(math.abs(path[0].x - nav_west.x) < 0.01 and math.abs(path[path.len() - 1].x - nav_east.x) < 0.01, "nav.find_path endpoints")
+    check(nav.path_length(nav_west, nav_east) > 10.0, "nav.path_length")
+    check(nav.is_reachable(nav_west, nav_east), "nav.is_reachable")
+    check(nav.raycast(nav_west, nav_east), "nav.raycast is blocked by the wall")
+    check(nav.hit_point().x < -50.0 and nav.hit_normal().x < -0.9, "nav.hit_point / nav.hit_normal")
+    check(not nav.raycast(vec3(-54, 0, 7.5), vec3(-50, 0, 7.5)), "nav.raycast clear line")
+    let inside_wall = nav.closest_point(vec3(-50, 1, -2))
+    check(math.abs(inside_wall.x + 50.0) > 0.5 and inside_wall.y < 0.5, "nav.closest_point")
+    check(nav.is_on_mesh(nav.random_point()), "nav.random_point")
+    let near_point = nav.random_point_near(nav_west, 2.0)
+    check(nav.is_on_mesh(near_point) and near_point.distance(nav_west) < 6.0, "nav.random_point_near")
+    check(nav.is_reachable(nav_west, vec3(-42, 1.5, -6)), "nav_link reaches the platform")
+    check(not nav.is_on_mesh(vec3(-50, 0, -2)), "nav.is_on_mesh (inside the wall)")
+    check(near(nav.area_cost(2), 3.0), "nav_mesh_surface.area_costs")
+    nav.set_area_cost(2, 4.0)
+    check(near(nav.area_cost(2), 4.0), "nav.set_area_cost / nav.area_cost")
+    let probe = world.find("Nav Probe")
+    probe_goal = probe.world_position + vec3(2.5, 0, 0)
+    check(probe.set_destination(probe_goal), "set_destination")
+    check(probe.path_pending() and not probe.has_path(), "path_pending")
+    check(near3(probe.destination(), probe_goal), "destination")
+    probe.nav_speed = 4.0
+    check(near(probe.nav_speed, 4.0), "nav_speed")
+}
+
+fn flat_distance(a: vec3, b: vec3) -> float {
+    return vec3(a.x - b.x, 0, a.z - b.z).length()
+}
+
+fn nav_checks_update() {
+    let probe = world.find("Nav Probe")
+    if frames == 10 {
+        check(probe.has_path() and not probe.path_pending(), "has_path")
+        check(probe.nav_velocity().length() > 0.1, "nav_velocity")
+        check(probe.remaining_distance() > 0.5, "remaining_distance")
+        check(probe.nav_path().len() >= 2, "nav_path")
+        check(flat_distance(probe.next_nav_corner(), probe_goal) < 0.2, "next_nav_corner")
+        check(not probe.is_path_partial(), "is_path_partial")
+        check(not probe.is_on_nav_link(), "is_on_nav_link")
+    }
+    if frames == 100 {
+        check(probe.get_int("arrivals") == 1, "on_destination_reached")
+        check(flat_distance(probe.world_position, probe_goal) < 0.4, "agent walked to its destination")
+        check(probe.nav_warp(vec3(-56, 0.6, 7)), "nav_warp")
+        probe.stop_navigation()
+        check(not probe.has_path() and probe.nav_path().len() == 0, "stop_navigation")
+        let walker = world.find("Nav Walker")
+        check(walker.has_path() and walker.world_position.distance(vec3(-54, 1, 6)) > 1.0, "auto-moving nav agent walks")
     }
 }

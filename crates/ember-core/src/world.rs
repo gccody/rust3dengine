@@ -10,6 +10,7 @@ use crate::EntityId;
 use crate::animation::{Animator, MorphWeights, Skin};
 use crate::components::*;
 use crate::hierarchy::SiblingOrder;
+use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle};
 use crate::physics::{CharacterController, Joint, MeshCollider};
 
 /// Errors produced by [`World`] operations.
@@ -255,6 +256,11 @@ define_components! {
     Animator => animator: Animator,
     Skin => skin: Skin,
     MorphWeights => morph_weights: MorphWeights,
+    NavMeshSurface => nav_mesh_surface: NavMeshSurface,
+    NavAgent => nav_agent: NavAgent,
+    NavObstacle => nav_obstacle: NavObstacle,
+    NavLink => nav_link: NavLink,
+    NavArea => nav_area: NavArea,
 }
 
 /// Returns `false` if any number in `v` overflows an `f32`.

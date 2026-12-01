@@ -155,6 +155,7 @@ impl Simulation {
         self.started = true;
         self.state.world.update_global_transforms();
         self.state.physics.sync_from_world(&self.state.world);
+        crate::navigation::start(&mut self.state);
         self.process_lifecycle();
         self.sync_audio(0.0);
     }
@@ -230,7 +231,21 @@ impl Simulation {
         }
     }
 
+    /// Moves the nav agents (after `on_fixed_update`, before the physics step, so
+    /// character controllers and bodies they drive are simulated right away) and
+    /// calls `on_destination_reached()` on the agents that arrived.
+    fn update_navigation(&mut self, dt: f64) {
+        let reached = crate::navigation::fixed_update(&mut self.state, dt);
+        for id in reached {
+            if self.state.is_alive(id) {
+                self.scripts
+                    .call(&mut self.state, id, Hook::DestinationReached, &[]);
+            }
+        }
+    }
+
     /// One fixed step, in the order (like Unity's): `on_fixed_update` →
+    /// navigation (agents moved, `on_destination_reached`) →
     /// physics sync → step → write-back → `on_collision` /
     /// `on_collision_end` / `on_contact` / `on_joint_break`.
     ///
@@ -243,6 +258,7 @@ impl Simulation {
         let fixed = self.stepper.step();
         self.scripts
             .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
+        self.update_navigation(fixed);
         let state = &mut self.state;
         state.world.update_global_transforms();
         state.physics.sync_from_world(&state.world);
@@ -553,6 +569,7 @@ impl Simulation {
         self.state.pending_destroy.clear();
         self.state.messages.clear();
         self.state.animation.clear_players();
+        self.state.navigation.reset();
         self.audio_started.clear();
         if let Err(e) = scene.load_into(&mut self.state.world) {
             self.state

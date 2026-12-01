@@ -99,6 +99,8 @@ pub struct EditorCore {
     audio_enabled: bool,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
+    /// The cached navmesh of the edited scene.
+    navigation: navigation::NavEditorState,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -151,6 +153,7 @@ impl EditorCore {
             audio_enabled: true,
             scene_mtime: None,
             animation_preview: animation::PreviewState::default(),
+            navigation: navigation::NavEditorState::default(),
             manifest,
         };
         let startup = core.manifest.startup_scene.clone();
@@ -1161,6 +1164,8 @@ impl EditorCore {
 }
 
 mod animation;
+mod navigation;
+pub use navigation::{NavBakeReport, default_navmesh_path};
 #[cfg(test)]
 mod tests;
 
