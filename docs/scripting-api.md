@@ -110,7 +110,8 @@ fn on_message(msg: Alarm, from: entity) {
 * **Budgets:** every `on_message` call has the normal per-hook instruction
   budget; a script can send at most 1024 messages per hook call, and a frame
   processes at most 4096 messages and 16384 deliveries (the rest are dropped
-  with a warning, so message loops cannot hang the game).
+  with a warning, so message loops cannot hang the game); at most 65536
+  messages wait for delivery at a time.
 
 ## Entities
 

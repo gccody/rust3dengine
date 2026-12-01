@@ -28,6 +28,10 @@ use std::rc::Rc;
 pub(crate) const MAX_FIELDS: usize = 255;
 /// Maximum number of variants of an enum (or payload values of a variant).
 pub(crate) const MAX_VARIANTS: usize = 65_535;
+/// Maximum nesting depth of a struct or enum type (fields, payloads, arrays
+/// and maps all count), which bounds the recursion of every operation on
+/// its values.
+pub(crate) const MAX_TYPE_DEPTH: u32 = 64;
 
 /// A declared type that has not been built yet.
 #[derive(Clone, Debug)]
@@ -247,13 +251,51 @@ impl<'r, C> Checker<'r, C> {
             );
             return None;
         }
+        if self.building.len() >= MAX_TYPE_DEPTH as usize {
+            self.error(
+                format!("types are nested too deeply (the limit is {MAX_TYPE_DEPTH} levels)"),
+                use_span,
+            );
+            return None;
+        }
         let pending = self.pending_types.remove(name)?;
         self.building.push(name.to_string());
-        let built = match &pending {
+        let mut built = match &pending {
             PendingType::Struct(d) => NamedType::Struct(self.build_struct(d)),
             PendingType::Enum(d) => NamedType::Enum(self.build_enum(d)),
         };
         self.building.pop();
+        let depth = crate::types::type_depth(&built.ty());
+        if depth > MAX_TYPE_DEPTH {
+            let span = match &pending {
+                PendingType::Struct(d) => d.name.span,
+                PendingType::Enum(d) => d.name.span,
+            };
+            self.error(
+                format!(
+                    "type `{name}` is nested too deeply ({depth} levels; the limit is {MAX_TYPE_DEPTH})"
+                ),
+                span,
+            );
+            // Keep an empty placeholder so that types using this one do not
+            // nest any deeper (compilation fails anyway).
+            let module = self.unit().path.to_string();
+            built = match built {
+                NamedType::Struct(_) => NamedType::Struct(Rc::new(StructType::new(
+                    name.to_string(),
+                    module,
+                    Vec::new(),
+                ))),
+                NamedType::Enum(_) => NamedType::Enum(Rc::new(EnumType::new(
+                    name.to_string(),
+                    module,
+                    vec![VariantDef {
+                        name: Rc::from("<none>"),
+                        fields: Vec::new(),
+                    }],
+                ))),
+            };
+        }
         let cur = self.cur;
         self.units[cur]
             .types

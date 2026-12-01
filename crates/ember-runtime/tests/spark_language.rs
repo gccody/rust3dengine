@@ -288,6 +288,29 @@ fn on_message(n: int, from: entity) { got += 1\n from.send(n + 1) }";
 }
 
 #[test]
+fn the_message_queue_is_bounded() {
+    let spammer = "fn on_update(dt: float) { for i in 0..1024 { broadcast(i) } }";
+    let names: Vec<String> = (0..70).map(|i| format!("S{i}")).collect();
+    let entries: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "s.spk")).collect();
+    let mut s = sim_with(&scene(&entries), assets(&[("s.spk", spammer)]));
+    s.step_frames(1, DT);
+    let stats = s.state.message_stats();
+    assert_eq!(stats.sent, 70 * 1024);
+    // 70 * 1024 - 65536 never entered the queue, and everything past the
+    // per-frame budget was dropped at delivery.
+    assert_eq!(
+        stats.dropped_budget,
+        70 * 1024 - MAX_MESSAGES_PER_FRAME as u64
+    );
+    let warnings = log_lines(&s, LogLevel::Warn);
+    assert!(
+        warnings.iter().any(|w| w.contains("message queue full")),
+        "{warnings:?}"
+    );
+    assert_eq!(s.state.pending_messages(), 0);
+}
+
+#[test]
 fn hot_reload_of_an_imported_module_migrates_dependents() {
     let mut s = game();
     let enemy = id(&s, "Enemy");

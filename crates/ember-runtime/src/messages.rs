@@ -32,6 +32,10 @@ pub const MESSAGE_HOOK: &str = "on_message";
 /// sent by message handlers during delivery).
 pub const MAX_MESSAGES_PER_FRAME: usize = 4096;
 
+/// Maximum number of messages waiting for delivery; further messages are
+/// dropped (and counted in [`MessageStats::dropped_budget`]).
+pub const MAX_QUEUED_MESSAGES: usize = 65_536;
+
 /// Maximum number of `on_message` calls in one frame (a broadcast reaches
 /// every script whose handler accepts it).
 pub const MAX_DELIVERIES_PER_FRAME: usize = 16_384;
@@ -62,13 +66,31 @@ impl ScriptRuntime {
     /// game's message queue.
     pub(crate) fn collect_messages(&mut self, state: &mut GameState) {
         let msgs = self.vm_mut().take_messages();
+        if msgs.is_empty() {
+            return;
+        }
         state.message_stats.sent += msgs.len() as u64;
-        state.messages.extend(msgs);
+        let room = MAX_QUEUED_MESSAGES.saturating_sub(state.messages.len());
+        let dropped = msgs.len().saturating_sub(room);
+        state.messages.extend(msgs.into_iter().take(room));
+        if dropped > 0 {
+            state.message_stats.dropped_budget += dropped as u64;
+            // Warn once per delivery phase.
+            if !std::mem::replace(&mut state.message_queue_overflowed, true) {
+                state.log.warn(
+                    "engine",
+                    format!(
+                        "message queue full: messages beyond {MAX_QUEUED_MESSAGES} waiting for delivery are dropped"
+                    ),
+                );
+            }
+        }
     }
 
     /// Delivers the queued messages (see the module docs). Returns the
     /// number of `on_message` calls made.
     pub fn deliver_messages(&mut self, state: &mut GameState) -> usize {
+        state.message_queue_overflowed = false;
         let mut processed = 0usize;
         let mut deliveries = 0usize;
         while let Some(msg) = state.messages.pop_front() {

@@ -907,6 +907,7 @@ state modified before the fault is kept. Faults never crash the engine.
 | array length | 16 777 216 elements |
 | map size | 16 777 216 entries |
 | fields per struct, values per enum variant | 255 |
+| nesting depth of a struct or enum type (fields, payloads, arrays and maps) | 64 |
 | variants per enum | 65 535 |
 | modules per compilation (including the script) | 256 |
 | import chain length | 32 |

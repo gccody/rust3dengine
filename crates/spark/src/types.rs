@@ -91,6 +91,8 @@ pub struct StructType {
     pub(crate) module: String,
     pub(crate) fields: Vec<FieldDef>,
     pub(crate) fingerprint: u64,
+    /// Nesting depth of values of this type (see [`type_depth`]).
+    pub(crate) depth: u32,
 }
 
 impl StructType {
@@ -105,11 +107,13 @@ impl StructType {
             h.write_u64(type_fingerprint(&f.ty));
         }
         let fingerprint = h.finish();
+        let depth = 1 + fields.iter().map(|f| type_depth(&f.ty)).max().unwrap_or(0);
         Self {
             name,
             module,
             fields,
             fingerprint,
+            depth,
         }
     }
 
@@ -219,6 +223,8 @@ pub struct EnumType {
     pub(crate) module: String,
     pub(crate) variants: Vec<VariantDef>,
     pub(crate) fingerprint: u64,
+    /// Nesting depth of values of this type (see [`type_depth`]).
+    pub(crate) depth: u32,
 }
 
 impl EnumType {
@@ -236,11 +242,17 @@ impl EnumType {
             }
         }
         let fingerprint = h.finish();
+        let depth = 1 + variants
+            .iter()
+            .flat_map(|v| v.fields.iter().map(type_depth))
+            .max()
+            .unwrap_or(0);
         Self {
             name,
             module,
             variants,
             fingerprint,
+            depth,
         }
     }
 
@@ -344,6 +356,20 @@ impl Fnv {
 
     fn finish(&self) -> u64 {
         self.0
+    }
+}
+
+/// How deeply values of a type nest (scalars 1, `[int]` 2, a struct one more
+/// than its deepest field). The compiler bounds it, which bounds the
+/// recursion of every operation on values (copying, comparing, printing,
+/// dropping).
+pub(crate) fn type_depth(t: &Type) -> u32 {
+    match t {
+        Type::Struct(s) => s.depth,
+        Type::Enum(e) => e.depth,
+        Type::Array(e) => type_depth(e).saturating_add(1),
+        Type::Map(k, v) => type_depth(k).max(type_depth(v)).saturating_add(1),
+        _ => 1,
     }
 }
 

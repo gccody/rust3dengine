@@ -311,3 +311,42 @@ fn worst_case_legal_nesting_fits_in_a_small_stack() {
         .expect("spawn thread");
     assert_eq!(handle.join().expect("no stack overflow"), Some(381));
 }
+
+#[test]
+fn deeply_nested_type_chains_are_rejected_without_overflow() {
+    // Long chains of structs, declared forwards (built recursively on
+    // demand) and backwards (built one by one), on a small stack.
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let n = 5000;
+            let forward: String = (0..n)
+                .map(|i| format!("struct S{i} {{ a: S{} }}\n", i + 1))
+                .chain(std::iter::once(format!(
+                    "struct S{n} {{ x: int }}\nfn f(s: S0) {{ }}\n"
+                )))
+                .collect();
+            let backward: String = std::iter::once("struct S0 { x: int }\n".to_string())
+                .chain(
+                    (1..=n).map(|i| format!("struct S{i} {{ a: S{}, b: [S{}] }}\n", i - 1, i - 1)),
+                )
+                .chain(std::iter::once(format!(
+                    "fn f(s: S{n}) -> bool {{ return s == s }}\n"
+                )))
+                .collect();
+            let enums: String = std::iter::once("enum E0 { A }\n".to_string())
+                .chain((1..=n).map(|i| format!("enum E{i} {{ A(E{}), B }}\n", i - 1)))
+                .collect();
+            let mut found = Vec::new();
+            for src in [forward, backward, enums] {
+                let d = compile_errs(&src);
+                found.push(d.iter().any(|d| d.message.contains("nested too deeply")));
+            }
+            found
+        })
+        .expect("spawn thread");
+    assert_eq!(
+        handle.join().expect("no stack overflow"),
+        vec![true, true, true]
+    );
+}

@@ -76,6 +76,8 @@ pub struct GameState {
     pub(crate) message_stats: MessageStats,
     /// `(script path, message type)` pairs already warned about.
     pub(crate) message_warned: BTreeSet<(String, String)>,
+    /// The queue overflowed since the last delivery (warned once).
+    pub(crate) message_queue_overflowed: bool,
 }
 
 impl std::fmt::Debug for GameState {
@@ -122,6 +124,7 @@ impl GameState {
             messages: VecDeque::new(),
             message_stats: MessageStats::default(),
             message_warned: BTreeSet::new(),
+            message_queue_overflowed: false,
         }
     }
 
