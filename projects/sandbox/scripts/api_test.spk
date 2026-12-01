@@ -36,6 +36,7 @@ fn sum_to(n: int) -> int {
 }
 
 fn on_start() {
+    scene_checks_start()
     // ---- language & math
     check(1 + 2 * 3 == 7, "int precedence")
     check(7 / 2 == 3 and 7 % 2 == 1, "int division")
@@ -294,6 +295,9 @@ fn on_update(dt: float) {
     if frames == 3 {
         physics_lab_queries()
     }
+    if frames == 5 {
+        scene_checks_later()
+    }
     if frames == 100 {
         physics_lab_results()
     }
@@ -512,4 +516,43 @@ fn physics_lab_results() {
     check(lab_probe.render_position.distance(lab_probe.world_position) < 0.5, "render_position")
     let drawn_fwd = lab_probe.render_rotation * vec3(0, 0, -1)
     check(drawn_fwd.dot(lab_probe.rotation * vec3(0, 0, -1)) > 0.9, "render_rotation")
+}
+
+// ======================================================================
+// ---- scenes and prefabs: additive loading and unloading, load state,
+// persistent entities, nested prefab instantiation. Scene switches
+// (scene.load / scene.load_async) are exercised by
+// crates/ember-runtime/tests/scenes.rs since they end this scene.
+
+var additive_handle = 0
+var additive_marker: entity
+
+fn scene_checks_start() {
+    check(not scene.is_loading(), "scene.is_loading when idle")
+    check(near(scene.progress(), 1.0), "scene.progress when idle")
+    check(scene.current() == "scenes/main.scene.ron", "scene.current")
+    additive_handle = scene.load_additive("scenes/additive_test.scene.ron")
+    check(additive_handle > 0 and scene.is_loaded(additive_handle), "scene.load_additive")
+    additive_marker = world.find("Additive Marker")
+    let partner = world.find("Additive Partner")
+    check(additive_marker.valid() and partner.valid(), "additive scene entities exist")
+    check(additive_marker.id() != 1 and partner.id() != 2, "additive entities get fresh ids")
+    check(not self.persistent, "entity.persistent defaults to false")
+    self.persistent = true
+    check(self.persistent and self.has_component("persistent"), "entity.persistent set")
+    self.persistent = false
+    check(not self.has_component("persistent"), "entity.persistent cleared")
+    let pair = world.instantiate("prefabs/crate_pair.prefab.ron", vec3(30, 2, 30))
+    let crates = pair.children()
+    check(crates.len() == 2 and crates[0].has_tag("crate") and crates[1].has_tag("crate"), "nested prefab instantiates")
+    check(near(crates[1].position.x - crates[0].position.x, 0.8), "nested prefab overrides apply")
+    world.destroy(pair)
+}
+
+fn scene_checks_later() {
+    check(additive_marker.get_entity("partner") == world.find("Additive Partner"), "additive references follow new ids")
+    check(additive_marker.get_bool("started"), "additive scene scripts start")
+    scene.unload(additive_handle)
+    check(not scene.is_loaded(additive_handle), "scene.unload")
+    check(not additive_marker.valid(), "unloaded scene entities are destroyed")
 }

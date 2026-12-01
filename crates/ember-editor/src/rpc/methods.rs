@@ -215,12 +215,62 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "prefab.create",
         params: "id: int, path: string",
-        doc: "Save an entity subtree as a prefab asset.",
+        doc: "Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. Undoable (the file too). Returns {path}.",
     },
     MethodDoc {
         name: "prefab.instantiate",
         params: "path: string, parent?: int, position?: [x,y,z]",
-        doc: "Instantiate a prefab. Returns {id}.",
+        doc: "Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}.",
+    },
+    MethodDoc {
+        name: "prefab.info",
+        params: "id: int",
+        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities).",
+    },
+    MethodDoc {
+        name: "prefab.overrides",
+        params: "id: int",
+        doc: "Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified|added|removed|entity_removed|entity_added), fields}].",
+    },
+    MethodDoc {
+        name: "prefab.apply",
+        params: "id: int, key?: string, component?: string",
+        doc: "Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. Undoable (the prefab file too). Returns {applied}.",
+    },
+    MethodDoc {
+        name: "prefab.revert",
+        params: "id: int, key?: string, component?: string",
+        doc: "Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. Undoable. Returns {reverted}.",
+    },
+    MethodDoc {
+        name: "prefab.unpack",
+        params: "id: int, completely?: bool",
+        doc: "Break the link of an instance root. Nested prefabs stay linked unless `completely`. Undoable. Returns {nested}.",
+    },
+    MethodDoc {
+        name: "prefab.instances",
+        params: "path: string",
+        doc: "Instance roots in the edited world using the prefab: [{id, direct}] (`direct: false` = through a nested prefab).",
+    },
+    MethodDoc {
+        name: "prefab.edit",
+        params: "path: string",
+        doc: "Open a prefab for editing (the scene waits with its undo history); scene.save saves the prefab and updates the scene's instances. Returns {root}.",
+    },
+    MethodDoc {
+        name: "prefab.save",
+        params: "",
+        doc: "Save the prefab open for editing and update the waiting scene's instances (undoable in the scene). Returns {path}.",
+    },
+    MethodDoc {
+        name: "prefab.close",
+        params: "save?: bool",
+        doc: "Leave prefab editing (saving first if `save`, otherwise discarding unsaved changes) and return to the scene.",
+    },
+    MethodDoc {
+        name: "asset.poll",
+        params: "",
+        doc: "Hot reload now: reload changed scripts, sounds, models and prefabs (instances update). Returns {changed}.",
     },
     MethodDoc {
         name: "script.read",
@@ -631,6 +681,7 @@ pub fn dispatch(
             "entities": core.active_world().len(),
             "undo": core.history.undo_label(),
             "redo": core.history.redo_label(),
+            "prefab_mode": core.prefab_mode(),
         })),
         "editor.quit" => {
             if param(p, "save").and_then(Value::as_bool).unwrap_or(false) {
@@ -663,10 +714,11 @@ pub fn dispatch(
         "asset.write" => {
             let path = req_str(p, "path")?;
             if let Some(text) = opt_str(p, "text")? {
-                core.write_asset_text(path, text).map_err(from_editor)?;
+                core.write_asset(path, text.as_bytes())
+                    .map_err(from_editor)?;
             } else if let Some(b64) = opt_str(p, "base64")? {
                 let bytes = decode_base64(b64).map_err(RpcError::invalid_params)?;
-                core.write_asset_bytes(path, &bytes).map_err(from_editor)?;
+                core.write_asset(path, &bytes).map_err(from_editor)?;
             } else {
                 return Err(RpcError::invalid_params("provide `text` or `base64`"));
             }
@@ -933,6 +985,88 @@ pub fn dispatch(
                 .map_err(from_editor)?;
             Ok(json!({"id": id.0}))
         }
+        "prefab.info" => {
+            let id = req_id(p, "id")?;
+            require_entity(core.active_world(), id)?;
+            match core.prefab_info(id) {
+                None => Ok(json!({"linked": false})),
+                Some(m) => {
+                    let overrides = if core.is_playing() {
+                        Value::Null
+                    } else {
+                        json!(core.prefab_overrides(id).map_err(from_editor)?.len())
+                    };
+                    Ok(json!({
+                        "linked": true,
+                        "root": m.root.0,
+                        "path": m.path,
+                        "key": m.key,
+                        "is_root": m.is_root,
+                        "overrides": overrides,
+                    }))
+                }
+            }
+        }
+        "prefab.overrides" => {
+            let id = req_id(p, "id")?;
+            let list = core.prefab_overrides(id).map_err(from_editor)?;
+            serde_json::to_value(list).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "prefab.apply" | "prefab.revert" => {
+            let id = req_id(p, "id")?;
+            let key = opt_str(p, "key")?;
+            let component = match opt_str(p, "component")? {
+                Some(_) => Some(component_kind(p)?),
+                None => None,
+            };
+            if method == "prefab.apply" {
+                let n = core
+                    .apply_prefab_overrides(id, key, component)
+                    .map_err(from_editor)?;
+                Ok(json!({"applied": n}))
+            } else {
+                let n = core
+                    .revert_prefab_overrides(id, key, component)
+                    .map_err(from_editor)?;
+                Ok(json!({"reverted": n}))
+            }
+        }
+        "prefab.unpack" => {
+            let id = req_id(p, "id")?;
+            let completely = param(p, "completely")
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or_else(|| RpcError::invalid_params("`completely` must be a bool"))
+                })
+                .transpose()?
+                .unwrap_or(false);
+            let nested = core.unpack_prefab(id, completely).map_err(from_editor)?;
+            Ok(json!({"nested": nested.iter().map(|e| e.0).collect::<Vec<_>>()}))
+        }
+        "prefab.instances" => {
+            let list = core
+                .prefab_instances(req_str(p, "path")?)
+                .map_err(from_editor)?;
+            Ok(json!(
+                list.iter()
+                    .map(|(id, direct)| json!({"id": id.0, "direct": direct}))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "prefab.edit" => {
+            let root = core.open_prefab(req_str(p, "path")?).map_err(from_editor)?;
+            Ok(json!({"root": root.0, "path": core.prefab_mode()}))
+        }
+        "prefab.save" => {
+            let path = core.save_prefab().map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "prefab.close" => {
+            let save = param(p, "save").and_then(Value::as_bool).unwrap_or(false);
+            core.close_prefab(save).map_err(from_editor)?;
+            Ok(json!({"scene_path": core.scene_path}))
+        }
+        "asset.poll" => Ok(json!({"changed": core.poll_asset_changes()})),
         "script.read" => {
             use ember_runtime::core::assets::AssetSource;
             let path = req_str(p, "path")?;

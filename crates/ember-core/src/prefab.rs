@@ -1035,15 +1035,7 @@ impl PrefabCache {
         let doc = self.load(&path)?;
         // The prefab as an editable world, built exactly like the expansion
         // so prefab ids agree with `exp`.
-        let mut pw = document_world(&doc.entities)?;
-        let roots = instance_roots(&pw);
-        reserve_instance_ids(&mut pw, &roots);
-        let mut stack = vec![path.clone()];
-        for r in roots {
-            if pw.has::<PrefabInstance>(r) {
-                let _ = self.rebuild_inner(&mut pw, r, &mut stack);
-            }
-        }
+        let (mut pw, _, _) = self.edit_world(&path)?;
         let mut owner_to_local: HashMap<EntityId, EntityId> = HashMap::new();
         for e in &exp.entities {
             if let Some(owner) = entity_of(&inst, &exp, root, &e.key) {
@@ -1159,17 +1151,8 @@ impl PrefabCache {
                 applied += 1;
             }
         }
-        for r in instance_roots(&pw) {
-            let _ = self.sync_instance(&mut pw, r);
-        }
-        let prefab = Prefab {
-            version: crate::scene::FORMAT_VERSION,
-            root: doc.root,
-            entities: document_records(&pw, Some(doc.root)),
-            header: doc.header.clone(),
-        };
-        self.expand_candidate(&path, &prefab)?;
-        let text = prefab.to_ron()?;
+        let (prefab, text) =
+            self.document_from_edit_world(&mut pw, &path, doc.root, &doc.header)?;
         Ok(AppliedPrefab {
             path,
             prefab,
@@ -1178,6 +1161,78 @@ impl PrefabCache {
             adopted,
             warnings,
         })
+    }
+
+    /// The prefab at `path` as an editable world: its own entities with their
+    /// prefab-local ids, prefab instances nested in it linked and expanded
+    /// (exactly as [`PrefabCache::expand`] sees them). Returns the world, the
+    /// root and warnings about nested instances that could not be expanded
+    /// (missing prefabs); cycles and limits are errors.
+    pub fn edit_world(
+        &mut self,
+        path: &str,
+    ) -> Result<(World, EntityId, Vec<String>), PrefabError> {
+        let path = normalize_path(path).map_err(|e| load_error(path, e))?;
+        let doc = self.load(&path)?;
+        let mut world = document_world(&doc.entities)?;
+        let roots = instance_roots(&world);
+        reserve_instance_ids(&mut world, &roots);
+        let mut stack = vec![path.clone()];
+        let mut warnings = Vec::new();
+        for r in roots {
+            if !world.has::<PrefabInstance>(r) {
+                continue;
+            }
+            match self.rebuild_inner(&mut world, r, &mut stack) {
+                Ok((_, w)) => warnings.extend(w),
+                Err(
+                    e
+                    @ (PrefabError::Cycle(_) | PrefabError::TooDeep(_) | PrefabError::TooLarge(_)),
+                ) => return Err(e),
+                Err(e) => warnings.push(format!("nested instance {r}: {e}")),
+            }
+        }
+        world.update_global_transforms();
+        Ok((world, doc.root, warnings))
+    }
+
+    /// The prefab document for an edited prefab world (see
+    /// [`PrefabCache::edit_world`]): nested instances are synced and stored
+    /// compactly, only `root` and its descendants are kept, and a prefab
+    /// that would (indirectly) contain itself is rejected. Returns the
+    /// document and its text.
+    pub fn document_from_edit_world(
+        &mut self,
+        world: &mut World,
+        path: &str,
+        root: EntityId,
+        header: &str,
+    ) -> Result<(Prefab, String), PrefabError> {
+        let path = normalize_path(path).map_err(|e| load_error(path, e))?;
+        if !world.contains(root) {
+            return Err(PrefabError::Invalid(format!(
+                "the prefab root {root} was deleted"
+            )));
+        }
+        if world.has::<PrefabInstance>(root) {
+            let _ = self.sync_instance(world, root);
+        }
+        let mut subtree = world.descendants(root);
+        subtree.push(root);
+        for r in instance_roots(world) {
+            if subtree.contains(&r) {
+                let _ = self.sync_instance(world, r);
+            }
+        }
+        let prefab = Prefab {
+            version: crate::scene::FORMAT_VERSION,
+            root,
+            entities: document_records(world, Some(root)),
+            header: header.to_string(),
+        };
+        self.expand_candidate(&path, &prefab)?;
+        let text = prefab.to_ron()?;
+        Ok((prefab, text))
     }
 
     /// Completes [`PrefabCache::apply_to_prefab`] after the caller wrote

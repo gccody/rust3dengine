@@ -120,6 +120,13 @@ impl AssetUploadQueue {
         self.consumer
     }
 
+    /// Queues a decoded asset (asynchronous loads queue theirs
+    /// automatically; tools can preload more).
+    pub fn push(&mut self, asset: DecodedAsset) {
+        self.total += asset.size_bytes();
+        self.pending.push_back(asset);
+    }
+
     /// Takes the next asset to upload.
     pub fn pop(&mut self) -> Option<DecodedAsset> {
         let a = self.pending.pop_front()?;
@@ -451,7 +458,9 @@ pub(crate) struct SceneJob {
     progress: Arc<AtomicU32>,
     rx: mpsc::Receiver<Result<PreparedScene, String>>,
     pub(crate) ready: Option<PreparedScene>,
-    failed: Option<String>,
+    /// The worker's result, received by [`SceneJob::wait`] but not yet
+    /// processed by the poll.
+    received: Option<Result<PreparedScene, String>>,
     reported: f32,
 }
 
@@ -484,7 +493,7 @@ impl SceneJob {
             progress,
             rx,
             ready: None,
-            failed: None,
+            received: None,
             reported: 0.0,
         })
     }
@@ -492,20 +501,20 @@ impl SceneJob {
     /// Blocks until the worker finished (the result is kept for the next
     /// poll).
     pub(crate) fn wait(&mut self) {
-        if self.ready.is_some() || self.failed.is_some() {
+        if self.ready.is_some() || self.received.is_some() {
             return;
         }
-        match self.rx.recv() {
-            Ok(Ok(p)) => self.ready = Some(p),
-            Ok(Err(e)) => self.failed = Some(e),
-            Err(_) => self.failed = Some(format!("{}: the loader thread stopped", self.path)),
-        }
+        self.received = Some(
+            self.rx
+                .recv()
+                .unwrap_or_else(|_| Err(format!("{}: the loader thread stopped", self.path))),
+        );
     }
 
     /// Takes the worker's result if it is available.
     fn try_take(&mut self) -> Option<Result<PreparedScene, String>> {
-        if let Some(e) = self.failed.take() {
-            return Some(Err(e));
+        if let Some(r) = self.received.take() {
+            return Some(r);
         }
         match self.rx.try_recv() {
             Ok(r) => Some(r),
