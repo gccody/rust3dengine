@@ -411,6 +411,15 @@ impl Vm {
         // Frame bookkeeping stores register indices as `u32`.
         let max_regs = config.max_registers.min(u32::MAX as usize);
         let mut budget = meter.fuel;
+        // Set while a container slot is emptied for an in-place update
+        // (`ClearGlobal`/`ClearIndex`/`ClearMapValue`) until the updated
+        // value is written back (`SetGlobal`/`SetIndex`/`SetMap`). Faults
+        // must not happen in that window — the slot would keep `unit` — so
+        // the instruction budget may overrun by the few instructions of the
+        // write-back sequence, and allocation faults are deferred to its
+        // end.
+        let mut critical = false;
+        let mut deferred: Option<String> = None;
 
         let Some(mut f) = module.functions.get(func as usize) else {
             return Err(RuntimeError::new(
@@ -458,6 +467,34 @@ impl Vm {
                 match result {
                     Ok(v) => v,
                     Err(e) => fault!(e),
+                }
+            }};
+        }
+        // Ends a write-back sequence (see `critical`), raising a deferred
+        // fault now that the slot holds a value again.
+        macro_rules! end_critical {
+            () => {{
+                if critical {
+                    critical = false;
+                    if let Some(e) = deferred.take() {
+                        fault!(e);
+                    }
+                }
+            }};
+        }
+        // Charges a copy-on-write clone of `n` slots; inside a write-back
+        // sequence the fault is deferred to its end.
+        macro_rules! charge_cow {
+            ($n:expr) => {{
+                meter.fuel = budget;
+                let r = meter.alloc($n * size_of::<Value>());
+                budget = meter.fuel;
+                if let Err(e) = r {
+                    if critical {
+                        deferred.get_or_insert(e);
+                    } else {
+                        fault!(e);
+                    }
                 }
             }};
         }
@@ -513,9 +550,12 @@ impl Vm {
                 fault!("internal error: execution ran past the end of a function");
             };
             if budget == 0 {
-                fault!(meter.budget_message());
+                if !critical {
+                    fault!(meter.budget_message());
+                }
+            } else {
+                budget -= 1;
             }
-            budget -= 1;
             pc += 1;
 
             match instr {
@@ -540,6 +580,7 @@ impl Vm {
                         Some(slot) => *slot = v,
                         None => fault!("internal error: invalid global index"),
                     }
+                    end_critical!();
                 }
 
                 #[allow(clippy::cast_precision_loss)]
@@ -614,19 +655,18 @@ impl Vm {
                 }
                 Instr::Eq { dst, a, b } | Instr::Ne { dst, a, b } => {
                     // String and struct comparisons are linear in the size
-                    // of the operands.
-                    match (&reg!(a), &reg!(b)) {
+                    // of the operands; the work is charged as it is done.
+                    let equal = match (&reg!(a), &reg!(b)) {
                         (Value::Str(x), Value::Str(y)) => {
                             let work = x.len().min(y.len());
                             metered!(meter.charge_work(work));
+                            x == y
                         }
-                        (x @ (Value::Struct(_) | Value::Enum(_)), _) => {
-                            let work = x.deep_size();
-                            metered!(meter.charge_work(work));
+                        (x @ (Value::Struct(_) | Value::Enum(_)), y) => {
+                            metered!(meter.compare(x, y))
                         }
-                        _ => {}
-                    }
-                    let equal = reg!(a) == reg!(b);
+                        (x, y) => x == y,
+                    };
                     reg!(dst) = Value::Bool(equal == matches!(instr, Instr::Eq { .. }));
                 }
 
@@ -815,6 +855,7 @@ impl Vm {
                     if let Err(e) = r {
                         fault!(e);
                     }
+                    end_critical!();
                 }
 
                 Instr::Jump { target } => pc = target as usize,
@@ -972,7 +1013,10 @@ impl Vm {
                     reg!(dst) = v;
                 }
                 Instr::ClearGlobal { idx } => match globals.get_mut(idx as usize) {
-                    Some(slot) => *slot = Value::Unit,
+                    Some(slot) => {
+                        *slot = Value::Unit;
+                        critical = true;
+                    }
                     None => fault!("internal error: invalid global index"),
                 },
                 Instr::ClearIndex { arr, idx } => {
@@ -983,6 +1027,7 @@ impl Vm {
                                 match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
                                     Some(slot) => {
                                         *slot = Value::Unit;
+                                        critical = true;
                                         Ok(())
                                     }
                                     None => Err(format!(
@@ -1031,7 +1076,7 @@ impl Vm {
                         && Rc::strong_count(s) > 1
                     {
                         // Copy on write: the shared struct is cloned.
-                        metered!(meter.alloc(s.fields.len() * size_of::<Value>()));
+                        charge_cow!(s.fields.len());
                     }
                     let ok = match &mut reg!(dst) {
                         Value::Struct(s) => match Rc::make_mut(s).fields.get_mut(field as usize) {
@@ -1051,7 +1096,7 @@ impl Vm {
                     if let Value::Struct(s) = &reg!(dst)
                         && Rc::strong_count(s) > 1
                     {
-                        metered!(meter.alloc(s.fields.len() * size_of::<Value>()));
+                        charge_cow!(s.fields.len());
                     }
                     let ok = match &mut reg!(dst) {
                         Value::Struct(s) => match Rc::make_mut(s).fields.get_mut(field as usize) {
@@ -1134,6 +1179,7 @@ impl Vm {
                     };
                     let m = Rc::clone(m);
                     metered!(builtins::map_insert(&m, k, v, meter));
+                    end_critical!();
                 }
                 Instr::ClearMapValue { map, key } => {
                     let r = match (&reg!(map), MapKey::from_value(&reg!(key))) {
@@ -1141,6 +1187,7 @@ impl Vm {
                             Ok(mut m) => {
                                 if let Some(slot) = m.get_mut(&k) {
                                     *slot = Value::Unit;
+                                    critical = true;
                                 }
                                 Ok(())
                             }
@@ -1250,7 +1297,7 @@ impl Vm {
                         _ => fault!(TYPE_FAULT),
                     };
                     let value = &regs[s + 1];
-                    metered!(meter.send(value.deep_size()));
+                    metered!(meter.send(value));
                     if outbox.len() >= MAX_PENDING_MESSAGES {
                         fault!(format!(
                             "message queue full ({MAX_PENDING_MESSAGES} messages are waiting to be delivered)"
@@ -1264,7 +1311,7 @@ impl Vm {
                 }
                 Instr::Broadcast { src } => {
                     let value = &reg!(src);
-                    metered!(meter.send(value.deep_size()));
+                    metered!(meter.send(value));
                     if outbox.len() >= MAX_PENDING_MESSAGES {
                         fault!(format!(
                             "message queue full ({MAX_PENDING_MESSAGES} messages are waiting to be delivered)"
@@ -1275,6 +1322,19 @@ impl Vm {
                         target: MessageTarget::Broadcast,
                         value: value.deep_clone(),
                     });
+                }
+
+                Instr::CheckSame { a, b } => {
+                    let same = match (&reg!(a), &reg!(b)) {
+                        (Value::Struct(x), Value::Struct(y)) => Rc::ptr_eq(x, y),
+                        (Value::Enum(x), Value::Enum(y)) => Rc::ptr_eq(x, y),
+                        _ => false,
+                    };
+                    if !same {
+                        fault!(
+                            "the value holding the receiver of a `mut fn` call was changed while the method ran (the receiver is copied in and written back when the method returns), so the method's changes to `this` were not written back"
+                        );
+                    }
                 }
 
                 Instr::Return { src } => {

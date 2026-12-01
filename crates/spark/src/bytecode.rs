@@ -555,6 +555,12 @@ pub(crate) enum Instr {
     Broadcast {
         src: Reg,
     },
+    /// Faults unless `r[a]` and `r[b]` are the same struct/enum object: the
+    /// container of a `mut fn` receiver must not change during the call.
+    CheckSame {
+        a: Reg,
+        b: Reg,
+    },
 }
 
 /// A compiled function.

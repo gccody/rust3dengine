@@ -994,10 +994,22 @@ pub(crate) fn exec(
             let a = arr(args, 0)?;
             let needle = args.get(1).ok_or_else(|| TYPE_FAULT.to_string())?;
             let items = a.try_borrow().map_err(|_| borrow_err())?;
-            // Each comparison may itself be linear in the needle's size.
-            let per_item = 1 + value_size(needle) / 16;
-            meter.charge_work(items.len().saturating_mul(per_item))?;
-            Value::Bool(items.iter().any(|v| v == needle))
+            if matches!(needle, Value::Struct(_) | Value::Enum(_)) {
+                // Structured comparisons charge the work as they go.
+                let mut found = false;
+                for v in items.iter() {
+                    if meter.compare(v, needle)? {
+                        found = true;
+                        break;
+                    }
+                }
+                Value::Bool(found)
+            } else {
+                // Each comparison may itself be linear in the needle's size.
+                let per_item = 1 + value_size(needle) / 16;
+                meter.charge_work(items.len().saturating_mul(per_item))?;
+                Value::Bool(items.iter().any(|v| v == needle))
+            }
         }
         B::MapLen => {
             let m = map(args, 0)?;

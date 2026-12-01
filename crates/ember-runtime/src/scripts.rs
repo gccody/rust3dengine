@@ -587,16 +587,19 @@ impl ScriptRuntime {
                             .log
                             .info(path, format!("entity {id}: hot reload reset `{reset}`"));
                     }
+                    // One line per migrated variable, with its changes.
                     for name in &report.migrated {
-                        state.log.info(
-                            path,
-                            format!("entity {id}: hot reload migrated `{name}` to its new type"),
-                        );
-                    }
-                    for note in &report.notes {
-                        state
-                            .log
-                            .info(path, format!("entity {id}: hot reload: {note}"));
+                        let prefix = format!("`{name}`: ");
+                        let line = match report.notes.iter().find(|n| n.starts_with(&prefix)) {
+                            Some(note) => format!(
+                                "entity {id}: hot reload migrated `{name}` to its new type ({})",
+                                &note[prefix.len()..]
+                            ),
+                            None => {
+                                format!("entity {id}: hot reload migrated `{name}` to its new type")
+                            }
+                        };
+                        state.log.info(path, line);
                     }
                     inst
                 }

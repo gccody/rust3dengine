@@ -126,6 +126,14 @@ impl ScriptRuntime {
                     let targets: Vec<EntityId> = state.instances.keys().copied().collect();
                     for id in targets {
                         if deliveries >= MAX_DELIVERIES_PER_FRAME {
+                            // Cut off: the remaining receivers miss it.
+                            state.message_stats.dropped_budget += 1;
+                            state.log.warn(
+                                "engine",
+                                format!(
+                                    "message budget exceeded: a broadcast reached only some receivers (at most {MAX_DELIVERIES_PER_FRAME} deliveries per frame)"
+                                ),
+                            );
                             break;
                         }
                         if state.is_alive(id)
@@ -152,9 +160,16 @@ impl ScriptRuntime {
     ) {
         let path = state.script_path(id).unwrap_or("").to_string();
         let ty = msg.value.kind_name();
+        // Script types are shown with their module (`combat.Hit`): two
+        // modules may declare types of the same name.
+        let qualified = |module: &str, name: &str| {
+            let file = module.rsplit('/').next().unwrap_or(module);
+            let stem = file.split('.').next().unwrap_or(file);
+            format!("{stem}.{name}")
+        };
         let type_name = match &msg.value {
-            spark::Value::Struct(s) => s.ty().name().to_string(),
-            spark::Value::Enum(e) => e.ty().name().to_string(),
+            spark::Value::Struct(s) => qualified(s.ty().module(), s.ty().name()),
+            spark::Value::Enum(e) => qualified(e.ty().module(), e.ty().name()),
             _ => ty.to_string(),
         };
         if !state
@@ -182,7 +197,7 @@ impl ScriptRuntime {
             } else {
                 path.as_str()
             },
-            format!("entity {id}: a `{type_name}` message was dropped because {reason}"),
+            format!("entity {id}: a message of type `{type_name}` was dropped because {reason}"),
         );
     }
 }

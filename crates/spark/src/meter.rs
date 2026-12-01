@@ -10,6 +10,7 @@
 //! made by the script (strings, arrays, array growth) is charged against the
 //! allocation budget.
 
+use crate::value::Value;
 use crate::vm::VmConfig;
 
 /// Bytes (or elements) of work covered by one extra budget unit.
@@ -101,8 +102,10 @@ impl Meter {
         self.charge_work(bytes)
     }
 
-    /// Charges one message whose value copy allocates `bytes` bytes.
-    pub(crate) fn send(&mut self, bytes: usize) -> Result<(), String> {
+    /// Charges one message carrying `value` (and the deep copy of it the
+    /// message keeps). The size walk stops at the remaining allocation
+    /// budget, so it is bounded too.
+    pub(crate) fn send(&mut self, value: &Value) -> Result<(), String> {
         if self.messages == 0 {
             return Err(format!(
                 "message limit exceeded: a single call may send at most {} messages",
@@ -110,7 +113,23 @@ impl Meter {
             ));
         }
         self.messages -= 1;
-        self.alloc(bytes)
+        let limit = usize::try_from(self.heap).unwrap_or(usize::MAX);
+        self.alloc(value.deep_size(limit))
+    }
+
+    /// Compares two values like `==`, charging one instruction unit per 8
+    /// values visited and failing when the instruction budget runs out
+    /// during the comparison.
+    pub(crate) fn compare(&mut self, a: &Value, b: &Value) -> Result<bool, String> {
+        const STEPS_PER_UNIT: u64 = 8;
+        let allowed = self.fuel.saturating_mul(STEPS_PER_UNIT);
+        let mut steps = allowed;
+        let result = a.eq_bounded(b, &mut steps);
+        self.charge((allowed - steps) / STEPS_PER_UNIT)?;
+        result.ok_or_else(|| {
+            self.fuel = 0;
+            self.budget_message()
+        })
     }
 }
 
@@ -146,8 +165,27 @@ mod tests {
         let mut u = Meter::unlimited();
         u.alloc(usize::MAX).unwrap();
         let mut m = Meter::new(&VmConfig::default(), 2);
-        m.send(0).unwrap();
-        m.send(0).unwrap();
-        assert!(m.send(0).unwrap_err().contains("at most 2 messages"));
+        m.send(&Value::Int(1)).unwrap();
+        m.send(&Value::Int(1)).unwrap();
+        assert!(
+            m.send(&Value::Int(1))
+                .unwrap_err()
+                .contains("at most 2 messages")
+        );
+        let mut m = Meter::new(
+            &VmConfig {
+                instruction_budget: Some(2),
+                ..VmConfig::default()
+            },
+            1,
+        );
+        let big = Value::array((0..100).map(Value::Int).collect());
+        let copy = big.deep_clone();
+        assert!(m.compare(&big, &big).unwrap(), "same object: free");
+        assert!(
+            m.compare(&big, &copy)
+                .unwrap_err()
+                .contains("budget exceeded")
+        );
     }
 }

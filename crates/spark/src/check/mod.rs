@@ -2494,17 +2494,16 @@ impl<'r, C> Checker<'r, C> {
     }
 }
 
-/// Returns `true` if values of `ty` contain an array or map (whose default
-/// must be created fresh for every value).
+/// Returns `true` if the *default value* of `ty` contains an array or map
+/// (which must be created fresh for every value). Uses the flags computed
+/// when the types were built, so it is O(1) per level.
 fn contains_container(ty: &Type) -> bool {
     match ty {
-        Type::Array(_) | Type::Map(..) => true,
-        Type::Struct(s) => s.fields.iter().any(|f| contains_container(&f.ty)),
         Type::Enum(e) => e
             .variants
             .first()
-            .is_some_and(|v| v.fields.iter().any(contains_container)),
-        _ => false,
+            .is_some_and(|v| v.fields.iter().any(Type::has_container)),
+        other => other.has_container(),
     }
 }
 

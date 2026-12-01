@@ -10,6 +10,7 @@ use crate::types::Type;
 use crate::value::{EnumValue, StructValue, Value};
 use crate::vm::{Message, RuntimeError, Vm};
 use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 
@@ -67,8 +68,9 @@ pub struct MigrationReport {
     /// keep the fields that still exist with the same type, enums keep
     /// their variant if it still exists, `int` widens to `float`.
     pub migrated: Vec<String>,
-    /// Human-readable details about migrated values (added, removed and
-    /// reset struct fields).
+    /// Human-readable details about migrated values: one note per global
+    /// (``"`stats`: `Stats.armor` was added; `Stats.old` was removed"``),
+    /// describing each change once per type.
     pub notes: Vec<String>,
 }
 
@@ -131,104 +133,143 @@ fn store_at(target: &mut Value, path: &[u16], value: Value) -> bool {
     }
 }
 
-/// Converts a value of `old` type to the `new` type of a recompiled module,
-/// or returns `None` if the types are unrelated. See
-/// [`MigrationReport::migrated`].
-fn migrate_value(
-    v: &Value,
-    old: &Type,
-    new: &Type,
-    path: &str,
-    notes: &mut Vec<String>,
-) -> Option<Value> {
-    if old == new {
-        return Some(v.deep_clone());
+/// Converts values of a global to the type it has in a recompiled module
+/// (see [`MigrationReport::migrated`]).
+///
+/// Shared sub-values (the same struct stored in several places) are
+/// migrated once and stay shared, so the work is proportional to the number
+/// of distinct values, and changes are described once per type rather than
+/// once per element.
+struct Migrator {
+    memo: HashMap<(usize, usize), Option<Value>>,
+    changes: BTreeSet<String>,
+}
+
+impl Migrator {
+    fn new() -> Self {
+        Self {
+            memo: HashMap::new(),
+            changes: BTreeSet::new(),
+        }
     }
-    match (old, new, v) {
-        #[allow(clippy::cast_precision_loss)]
-        (Type::Int, Type::Float, Value::Int(i)) => Some(Value::Float(*i as f64)),
-        (Type::Struct(o), Type::Struct(n), Value::Struct(sv)) if o.name == n.name => {
-            let mut fields = Vec::with_capacity(n.fields.len());
-            for nf in &n.fields {
-                let field_path = format!("{path}.{}", nf.name);
-                let migrated = o.field_index(&nf.name).and_then(|j| {
-                    migrate_value(
-                        sv.fields.get(j)?,
-                        &o.fields[j].ty,
-                        &nf.ty,
-                        &field_path,
-                        notes,
-                    )
-                });
-                fields.push(match migrated {
-                    Some(v) => v,
-                    None => {
-                        if o.field_index(&nf.name).is_some() {
-                            notes.push(format!(
-                                "`{field_path}` was reset (its type changed to `{}`)",
-                                nf.ty
-                            ));
-                        } else {
-                            notes.push(format!("`{field_path}` was added"));
-                        }
-                        match &nf.ty {
-                            Type::Array(_) | Type::Map(..) => nf.ty.default_value(),
-                            _ => nf.default.clone(),
-                        }
-                    }
-                });
+
+    /// The changes, as one note for global `name` (if anything changed).
+    fn note(self, name: &str) -> Option<String> {
+        if self.changes.is_empty() {
+            return None;
+        }
+        let list: Vec<String> = self.changes.into_iter().collect();
+        Some(format!("`{name}`: {}", list.join("; ")))
+    }
+
+    /// Converts `v` from `old` to `new`, or `None` if the types are
+    /// unrelated.
+    fn value(&mut self, v: &Value, old: &Type, new: &Type) -> Option<Value> {
+        if old == new {
+            return Some(v.deep_clone());
+        }
+        let key = match (v, new) {
+            (Value::Struct(sv), Type::Struct(n)) => {
+                Some((Rc::as_ptr(sv).addr(), Rc::as_ptr(n).addr()))
             }
-            for of in &o.fields {
-                if n.field_index(&of.name).is_none() {
-                    notes.push(format!("`{path}.{}` was removed", of.name));
+            (Value::Enum(ev), Type::Enum(n)) => Some((Rc::as_ptr(ev).addr(), Rc::as_ptr(n).addr())),
+            _ => None,
+        };
+        if let Some(k) = key
+            && let Some(done) = self.memo.get(&k)
+        {
+            return done.clone();
+        }
+        let out = self.convert(v, old, new);
+        if let Some(k) = key {
+            self.memo.insert(k, out.clone());
+        }
+        out
+    }
+
+    fn convert(&mut self, v: &Value, old: &Type, new: &Type) -> Option<Value> {
+        match (old, new, v) {
+            #[allow(clippy::cast_precision_loss)]
+            (Type::Int, Type::Float, Value::Int(i)) => Some(Value::Float(*i as f64)),
+            (Type::Struct(o), Type::Struct(n), Value::Struct(sv)) if o.name == n.name => {
+                let mut fields = Vec::with_capacity(n.fields.len());
+                for nf in &n.fields {
+                    let migrated = o
+                        .field_index(&nf.name)
+                        .and_then(|j| self.value(sv.fields.get(j)?, &o.fields[j].ty, &nf.ty));
+                    fields.push(match migrated {
+                        Some(v) => v,
+                        None => {
+                            if o.field_index(&nf.name).is_some() {
+                                self.changes.insert(format!(
+                                    "`{}.{}` was reset (its type changed to `{}`)",
+                                    n.name, nf.name, nf.ty
+                                ));
+                            } else {
+                                self.changes
+                                    .insert(format!("`{}.{}` was added", n.name, nf.name));
+                            }
+                            match &nf.ty {
+                                Type::Array(_) | Type::Map(..) => nf.ty.default_value(),
+                                _ => nf.default.clone(),
+                            }
+                        }
+                    });
                 }
+                for of in &o.fields {
+                    if n.field_index(&of.name).is_none() {
+                        self.changes
+                            .insert(format!("`{}.{}` was removed", o.name, of.name));
+                    }
+                }
+                Some(Value::Struct(Rc::new(StructValue {
+                    ty: Rc::clone(n),
+                    fields: fields.into_boxed_slice(),
+                })))
             }
-            Some(Value::Struct(Rc::new(StructValue {
-                ty: Rc::clone(n),
-                fields: fields.into_boxed_slice(),
-            })))
-        }
-        (Type::Enum(o), Type::Enum(n), Value::Enum(ev)) if o.name == n.name => {
-            let ov = o.variants.get(ev.tag as usize)?;
-            let tag = n.variant_index(&ov.name)?;
-            let nv = &n.variants[tag];
-            if nv.fields.len() != ov.fields.len() {
-                return None;
+            (Type::Enum(o), Type::Enum(n), Value::Enum(ev)) if o.name == n.name => {
+                let ov = o.variants.get(ev.tag as usize)?;
+                let tag = n.variant_index(&ov.name);
+                let Some(tag) = tag.filter(|&t| n.variants[t].fields.len() == ov.fields.len())
+                else {
+                    self.changes.insert(format!(
+                        "values `{}.{}` were reset (the variant was removed or changed)",
+                        o.name, ov.name
+                    ));
+                    return None;
+                };
+                let nv = &n.variants[tag];
+                let mut payload = Vec::with_capacity(nv.fields.len());
+                for (v, (ot, nt)) in ev.payload.iter().zip(ov.fields.iter().zip(&nv.fields)) {
+                    payload.push(self.value(v, ot, nt)?);
+                }
+                Some(Value::Enum(Rc::new(EnumValue {
+                    ty: Rc::clone(n),
+                    tag: u32::try_from(tag).ok()?,
+                    payload: payload.into_boxed_slice(),
+                })))
             }
-            let payload: Option<Box<[Value]>> = ev
-                .payload
-                .iter()
-                .zip(ov.fields.iter().zip(&nv.fields))
-                .map(|(v, (ot, nt))| migrate_value(v, ot, nt, path, notes))
-                .collect();
-            Some(Value::Enum(Rc::new(EnumValue {
-                ty: Rc::clone(n),
-                tag: u32::try_from(tag).ok()?,
-                payload: payload?,
-            })))
+            (Type::Array(oe), Type::Array(ne), Value::Array(items)) => {
+                let items = items.try_borrow().ok()?;
+                let out = items
+                    .iter()
+                    .map(|v| self.value(v, oe, ne).unwrap_or_else(|| ne.default_value()))
+                    .collect();
+                Some(Value::array(out))
+            }
+            (Type::Map(ok, ov), Type::Map(nk, nv), Value::Map(map)) if ok == nk => {
+                let map = map.try_borrow().ok()?;
+                let out: Vec<(Value, Value)> = map
+                    .iter()
+                    .map(|(k, v)| {
+                        let value = self.value(v, ov, nv).unwrap_or_else(|| nv.default_value());
+                        (k.to_value(), value)
+                    })
+                    .collect();
+                Some(Value::map(out))
+            }
+            _ => None,
         }
-        (Type::Array(oe), Type::Array(ne), Value::Array(items)) => {
-            let items = items.try_borrow().ok()?;
-            let out: Option<Vec<Value>> = items
-                .iter()
-                .enumerate()
-                .map(|(i, v)| migrate_value(v, oe, ne, &format!("{path}[{i}]"), notes))
-                .collect();
-            Some(Value::array(out?))
-        }
-        (Type::Map(ok, ov), Type::Map(nk, nv), Value::Map(map)) if ok == nk => {
-            let map = map.try_borrow().ok()?;
-            let out: Option<Vec<(Value, Value)>> = map
-                .iter()
-                .map(|(k, v)| {
-                    let key = k.to_value();
-                    let value = migrate_value(v, ov, nv, &format!("{path}[{key}]"), notes)?;
-                    Some((key, value))
-                })
-                .collect();
-            Some(Value::map(out?))
-        }
-        _ => None,
     }
 }
 
@@ -415,6 +456,9 @@ impl<C> Instance<C> {
         let Some(value) = message.value.clone().coerce_to(&handler.ty) else {
             return Ok(Delivery::TypeMismatch);
         };
+        // Every receiver gets its own copy (a broadcast delivers the same
+        // message to many instances).
+        let value = value.deep_clone();
         let func = handler.func;
         if handler.with_sender {
             self.call_index(vm, func, &[value, Value::Entity(message.sender)], ctx)?;
@@ -555,23 +599,26 @@ impl<C> Instance<C> {
             match old.global_index(&g.name) {
                 Some(j) => {
                     let og = &old.globals[j];
-                    if g.mutable && og.mutable && og.ty == g.ty {
-                        inst.globals[i] = self.globals[j].deep_clone();
+                    let current = &self.globals[j];
+                    // A value that does not have its declared type (which
+                    // only a host violating its signatures can cause) is
+                    // never carried over.
+                    let intact = current.shallow_matches(&og.ty);
+                    if g.mutable && og.mutable && og.ty == g.ty && intact {
+                        inst.globals[i] = current.deep_clone();
                         preserved[i] = true;
                         report.preserved.push(g.name.clone());
-                    } else if g.mutable
-                        && og.mutable
-                        && let Some(v) = migrate_value(
-                            &self.globals[j],
-                            &og.ty,
-                            &g.ty,
-                            &g.name,
-                            &mut report.notes,
-                        )
-                    {
-                        inst.globals[i] = v;
-                        preserved[i] = true;
-                        report.migrated.push(g.name.clone());
+                    } else if g.mutable && og.mutable && intact {
+                        let mut m = Migrator::new();
+                        match m.value(current, &og.ty, &g.ty) {
+                            Some(v) => {
+                                inst.globals[i] = v;
+                                preserved[i] = true;
+                                report.migrated.push(g.name.clone());
+                            }
+                            None => report.reset.push(g.name.clone()),
+                        }
+                        report.notes.extend(m.note(&g.name));
                     } else {
                         report.reset.push(g.name.clone());
                     }

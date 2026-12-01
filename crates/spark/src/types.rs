@@ -93,6 +93,11 @@ pub struct StructType {
     pub(crate) fingerprint: u64,
     /// Nesting depth of values of this type (see [`type_depth`]).
     pub(crate) depth: u32,
+    /// Values contain an array or map somewhere (they need a deep copy to
+    /// share no mutable state).
+    pub(crate) has_container: bool,
+    /// `==` is defined for the type.
+    pub(crate) comparable: bool,
 }
 
 impl StructType {
@@ -108,12 +113,16 @@ impl StructType {
         }
         let fingerprint = h.finish();
         let depth = 1 + fields.iter().map(|f| type_depth(&f.ty)).max().unwrap_or(0);
+        let has_container = fields.iter().any(|f| f.ty.has_container());
+        let comparable = fields.iter().all(|f| f.ty.is_comparable());
         Self {
             name,
             module,
             fields,
             fingerprint,
             depth,
+            has_container,
+            comparable,
         }
     }
 
@@ -184,7 +193,7 @@ impl PartialEq for StructType {
                     .fields
                     .iter()
                     .zip(&other.fields)
-                    .all(|(a, b)| a.name == b.name && a.ty == b.ty))
+                    .all(|(a, b)| a.name == b.name && same_type(&a.ty, &b.ty)))
     }
 }
 
@@ -197,7 +206,7 @@ impl Hash for StructType {
 }
 
 /// One variant of an [`EnumType`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct VariantDef {
     pub(crate) name: Rc<str>,
     pub(crate) fields: Vec<Type>,
@@ -225,6 +234,11 @@ pub struct EnumType {
     pub(crate) fingerprint: u64,
     /// Nesting depth of values of this type (see [`type_depth`]).
     pub(crate) depth: u32,
+    /// Values contain an array or map somewhere (they need a deep copy to
+    /// share no mutable state).
+    pub(crate) has_container: bool,
+    /// `==` is defined for the type.
+    pub(crate) comparable: bool,
 }
 
 impl EnumType {
@@ -247,12 +261,20 @@ impl EnumType {
             .flat_map(|v| v.fields.iter().map(type_depth))
             .max()
             .unwrap_or(0);
+        let has_container = variants
+            .iter()
+            .any(|v| v.fields.iter().any(Type::has_container));
+        let comparable = variants
+            .iter()
+            .all(|v| v.fields.iter().all(Type::is_comparable));
         Self {
             name,
             module,
             variants,
             fingerprint,
             depth,
+            has_container,
+            comparable,
         }
     }
 
@@ -317,7 +339,33 @@ impl PartialEq for EnumType {
             || (self.fingerprint == other.fingerprint
                 && self.name == other.name
                 && self.module == other.module
-                && self.variants == other.variants)
+                && self.variants.len() == other.variants.len()
+                && self.variants.iter().zip(&other.variants).all(|(a, b)| {
+                    a.name == b.name
+                        && a.fields.len() == b.fields.len()
+                        && a.fields.iter().zip(&b.fields).all(|(x, y)| same_type(x, y))
+                }))
+    }
+}
+
+/// Type equality that compares nested struct and enum types by identity
+/// (pointer, or fingerprint + module + name) instead of recursively. The
+/// fingerprint already covers the nested layout, and a recursive comparison
+/// would take exponential time on types whose sub-types are shared (two
+/// fields of the same struct type at every level).
+fn same_type(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (Type::Struct(x), Type::Struct(y)) => {
+            Rc::ptr_eq(x, y)
+                || (x.fingerprint == y.fingerprint && x.name == y.name && x.module == y.module)
+        }
+        (Type::Enum(x), Type::Enum(y)) => {
+            Rc::ptr_eq(x, y)
+                || (x.fingerprint == y.fingerprint && x.name == y.name && x.module == y.module)
+        }
+        (Type::Array(x), Type::Array(y)) => same_type(x, y),
+        (Type::Map(k1, v1), Type::Map(k2, v2)) => same_type(k1, k2) && same_type(v1, v2),
+        _ => a == b,
     }
 }
 
@@ -494,12 +542,21 @@ impl Type {
     pub fn is_comparable(&self) -> bool {
         match self {
             Type::Unit | Type::Array(_) | Type::Map(..) => false,
-            Type::Struct(s) => s.fields.iter().all(|f| f.ty.is_comparable()),
-            Type::Enum(e) => e
-                .variants
-                .iter()
-                .all(|v| v.fields.iter().all(Type::is_comparable)),
+            Type::Struct(s) => s.comparable,
+            Type::Enum(e) => e.comparable,
             _ => true,
+        }
+    }
+
+    /// Returns `true` if values of the type contain an array or map (so a
+    /// copy that shares no mutable state needs a deep copy).
+    #[must_use]
+    pub fn has_container(&self) -> bool {
+        match self {
+            Type::Array(_) | Type::Map(..) => true,
+            Type::Struct(s) => s.has_container,
+            Type::Enum(e) => e.has_container,
+            _ => false,
         }
     }
 
