@@ -114,10 +114,10 @@ that game code uses most:
 
 ```spark
 let fields = "name=Ada;level=3".split(";")
-var save: {str: str} = {}
+var values: {str: str} = {}
 for f in fields {
     let eq = f.find("=")
-    save[f.substring(0, eq)] = f.substring(eq + 1, f.len())
+    values[f.substring(0, eq)] = f.substring(eq + 1, f.len())
 }
 var inventory = ["sword", "rope"]
 let snapshot = inventory.copy()      // later pushes to `inventory` do not show up here

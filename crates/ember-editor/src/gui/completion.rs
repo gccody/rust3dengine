@@ -10,6 +10,9 @@
 
 use std::sync::OnceLock;
 
+/// Placeholder receivers the API reference uses for builtin value methods.
+const VALUE_RECEIVERS: &[&str] = &["s", "a", "m", "parts"];
+
 use crate::rpc::methods::SCRIPT_API_DOC;
 
 /// One completion candidate.
@@ -138,6 +141,13 @@ fn parse_reference(doc: &str) -> Catalog {
                     "property".into()
                 },
                 doc: desc.clone(),
+            };
+            // `s.find(sub)`, `parts.join(sep)`, `a.copy()`: methods of
+            // values (strings, arrays, maps), written with a placeholder
+            // receiver in the reference; they complete after any `x.`.
+            let path = match path.split_once('.') {
+                Some((recv, name)) if VALUE_RECEIVERS.contains(&recv) => name.to_string(),
+                _ => path,
             };
             match path.split_once('.') {
                 Some((module, name)) if !name.contains('.') => {
@@ -343,6 +353,11 @@ mod tests {
                 .any(|i| i.label == "position" && i.detail == "property")
         );
         assert!(cat.members.iter().any(|i| i.label == "look_at"));
+        // Builtin string / array methods complete as members.
+        for m in ["substring", "split", "join", "copy", "find", "replace"] {
+            assert!(cat.members.iter().any(|i| i.label == m), "{m}");
+        }
+        assert!(!cat.modules.iter().any(|(m, _)| m == "s" || m == "parts"));
         assert!(cat.hooks.iter().any(|h| h.label == "on_update"));
         assert!(cat.modules.iter().any(|(m, _)| m == "math"));
     }
