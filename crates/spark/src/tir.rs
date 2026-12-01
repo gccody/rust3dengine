@@ -8,8 +8,9 @@
 
 use crate::builtins::Builtin;
 use crate::span::Span;
-use crate::types::Type;
+use crate::types::{EnumType, StructType, Type};
 use crate::value::Value;
+use std::rc::Rc;
 
 /// Index of a local variable within its function (dense, per function).
 pub(crate) type LocalId = u32;
@@ -119,6 +120,30 @@ pub(crate) enum TExprKind {
     Comp(Box<TExpr>, u8),
     Index(Box<TExpr>, Box<TExpr>),
     Array(Vec<TExpr>),
+    /// Struct construction: struct type index, field values in declaration
+    /// order (omitted fields are already filled with their defaults).
+    NewStruct(u32, Vec<TExpr>),
+    /// Enum variant construction: constructor index, tag, payload values.
+    NewVariant(u32, u32, Vec<TExpr>),
+    /// Struct field read.
+    Field(Box<TExpr>, u16),
+    /// Map literal: `(key, value)` pairs.
+    NewMap(Vec<(TExpr, TExpr)>),
+    /// `map[key]` (faults if the key is missing).
+    MapGet(Box<TExpr>, Box<TExpr>),
+    /// Format string: every part has type `str`.
+    Format(Vec<TExpr>),
+    /// Call of a `mut fn` method: the receiver place is passed as the first
+    /// argument and written back when the method returns.
+    CallMut {
+        func: u32,
+        place: Box<TPlace>,
+        args: Vec<TExpr>,
+    },
+    /// `target.send(message)`.
+    Send(Box<TExpr>, Box<TExpr>),
+    /// `broadcast(message)`.
+    Broadcast(Box<TExpr>),
     /// Placeholder for an expression that failed to type check.
     Error,
 }
@@ -143,6 +168,39 @@ pub(crate) enum TPlace {
         inner: Box<TPlace>,
         comp: u8,
     },
+    /// Field of a struct stored in another place.
+    Field {
+        inner: Box<TPlace>,
+        field: u16,
+    },
+    /// Entry of a map (`m[k] = v` inserts or replaces).
+    MapEntry {
+        map: TExpr,
+        key: TExpr,
+    },
+}
+
+impl TPlace {
+    /// Returns `true` if the place is (a component or field of) a local
+    /// variable. Such places are invisible to every other frame, which lets
+    /// code generation move values out of them temporarily.
+    pub(crate) fn is_local_rooted(&self) -> bool {
+        match self {
+            TPlace::Local(_) => true,
+            TPlace::Comp { inner, .. } | TPlace::Field { inner, .. } => inner.is_local_rooted(),
+            _ => false,
+        }
+    }
+}
+
+/// One arm of a `match` on an enum.
+#[derive(Clone, Debug)]
+pub(crate) struct TEnumArm {
+    /// Variant tags this arm handles.
+    pub(crate) tags: Vec<u32>,
+    /// `(local, payload index)` bindings.
+    pub(crate) bindings: Vec<(LocalId, u16)>,
+    pub(crate) body: Vec<TStmt>,
 }
 
 /// A typed statement.
@@ -178,12 +236,37 @@ pub(crate) enum TStmt {
         var: LocalId,
         start: TExpr,
         end: TExpr,
+        step: Option<TExpr>,
         body: Vec<TStmt>,
     },
     ForEach {
         var: LocalId,
+        /// `for i, x in array`: the index variable.
+        index: Option<LocalId>,
         array: TExpr,
         body: Vec<TStmt>,
+        span: Span,
+    },
+    ForMap {
+        key: LocalId,
+        value: Option<LocalId>,
+        map: TExpr,
+        body: Vec<TStmt>,
+        span: Span,
+    },
+    /// `match` on an enum value: a jump table over the variant tags.
+    MatchEnum {
+        value: TExpr,
+        arms: Vec<TEnumArm>,
+        default: Option<Vec<TStmt>>,
+        variants: u32,
+        span: Span,
+    },
+    /// `match` on an `int`, `str` or `bool`: a chain of comparisons.
+    MatchValue {
+        value: TExpr,
+        arms: Vec<(Vec<Value>, Vec<TStmt>)>,
+        default: Option<Vec<TStmt>>,
         span: Span,
     },
     Return(Option<TExpr>, Span),
@@ -196,10 +279,15 @@ pub(crate) enum TStmt {
 #[derive(Clone, Debug)]
 pub(crate) struct TFunction {
     pub(crate) name: String,
+    /// Path of the source file declaring the function.
+    pub(crate) path: Rc<str>,
     pub(crate) params: Vec<Type>,
     pub(crate) ret: Type,
     pub(crate) body: Vec<TStmt>,
     pub(crate) span: Span,
+    /// A `mut fn` method: register 0 (`this`) survives the return so the
+    /// caller can write it back.
+    pub(crate) keep_receiver: bool,
 }
 
 /// How a global gets its initial value.
@@ -223,13 +311,30 @@ pub(crate) struct TGlobal {
     pub(crate) init: TGlobalInit,
 }
 
+/// The script's message handler (`fn on_message(msg: T[, from: entity])`).
+#[derive(Clone, Debug)]
+pub(crate) struct TMessageHandler {
+    pub(crate) func: u32,
+    pub(crate) ty: Type,
+    pub(crate) with_sender: bool,
+}
+
 /// Output of the type checker.
 #[derive(Debug)]
 pub(crate) struct TProgram {
     pub(crate) globals: Vec<TGlobal>,
+    /// Every function of every module, indexed by function index.
     pub(crate) functions: Vec<TFunction>,
+    /// Indices of the root script's top-level functions, in declaration
+    /// order.
+    pub(crate) root_functions: Vec<u32>,
     /// Registry entry ids, indexed by module import index.
     pub(crate) imports: Vec<u32>,
     /// `(hook id, function index)` for every hook the script defines.
     pub(crate) hooks: Vec<(u32, u32)>,
+    /// Struct types referenced by `NewStruct`, by index.
+    pub(crate) struct_types: Vec<Rc<StructType>>,
+    /// Enum variant constructors referenced by `NewVariant`, by index.
+    pub(crate) variant_ctors: Vec<(Rc<EnumType>, u32)>,
+    pub(crate) message_handler: Option<TMessageHandler>,
 }

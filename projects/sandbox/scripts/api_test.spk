@@ -4,6 +4,8 @@
 // scene headless for 150 frames and asserts `completed == true` and
 // `failures == 0`. Every failed check is printed as `FAIL: <what>`.
 
+import "scripts/lib/api_types.spk" as types
+
 export var failures: int = 0
 export var checks: int = 0
 export var completed: bool = false
@@ -11,6 +13,73 @@ export var frames: int = 0
 
 var spawned: entity
 var collisions = 0
+// audio mixer checks that span frames (see audio_mixer_frame)
+var mix_amb = -1
+var mix_at = -1
+var mix_pos = 0.0
+
+// Spark language features (modules, structs, enums, maps, messages).
+enum Phase { Boot, Running(int), Done }
+var phase = Phase.Boot
+var pings = 0
+var pongs = 0
+var ping_from: entity
+var stats = types.Stats { }
+var scores: {str: int}
+
+fn on_message(msg: types.Probe, from: entity) {
+    match msg {
+        Ping(n) => {
+            pings += n
+            ping_from = from
+        }
+        Pong => pongs += 1
+    }
+}
+
+fn language_features() {
+    // Imported constants, functions, structs and methods.
+    check(types.MAX_HP == 100 and types.clamp_hp(250) == 100, "import: constants and functions")
+    check(stats.hp == 100 and near(stats.speed, 2.5) and stats.alive(), "import: struct defaults and methods")
+    stats.damage(30)
+    stats.pos.y += 2.0
+    check(stats.hp == 70 and near(stats.pos.y, 2.0), "struct: mut fn and nested field update")
+    var copy = stats
+    copy.hp = 1
+    check(stats.hp == 70, "struct: value semantics")
+    let crowd = [types.Stats { hp: 5 }, types.Stats { hp: 6 }]
+    crowd[1].damage(10)
+    check(crowd[1].hp == 0 and not crowd[1].alive(), "struct: arrays of structs")
+    check(types.Stats { hp: 70, pos: vec3(0, 2, 0) } == stats, "struct: equality")
+    // Enums and match.
+    phase = Phase.Running(3)
+    var seen = 0
+    match phase {
+        Boot | Done => seen = -1
+        Running(n) => seen = n
+    }
+    check(seen == 3 and str(phase) == "Phase.Running(3)", "enum: payload match")
+    // Maps.
+    scores["b"] = 2
+    scores["a"] = 1
+    scores["a"] += 10
+    check(scores.len() == 2 and scores["a"] == 11 and scores.has("b") and not scores.has("c"), "map: index and has")
+    check(scores.get("c", -1) == -1 and str(scores.keys()) == "[\"a\", \"b\"]", "map: get and ordered keys")
+    var total = 0
+    for k, v in scores { total += v }
+    check(total == 13 and scores.remove("b") and scores.len() == 1, "map: iteration and remove")
+    // Format strings, `step` and constants.
+    check(f"{stats.hp}/{types.MAX_HP} {1.0 / 3.0:.2}" == "70/100 0.33", "format string")
+    var stepped = ""
+    for i in 10..0 step -4 { stepped += str(i) }
+    check(stepped == "1062", "for step")
+    // Messages: delivered after this frame's `on_update`.
+    self.send(types.Probe.Ping(3))
+    broadcast(types.Probe.Pong)
+    let gone = world.spawn("Gone")
+    world.destroy(gone)
+    gone.send(types.Probe.Ping(100))
+}
 
 fn check(cond: bool, what: str) {
     checks += 1
@@ -36,6 +105,8 @@ fn sum_to(n: int) -> int {
 }
 
 fn on_start() {
+    language_features()
+    scene_checks_start()
     // ---- language & math
     check(1 + 2 * 3 == 7, "int precedence")
     check(7 / 2 == 3 and 7 % 2 == 1, "int division")
@@ -279,6 +350,142 @@ fn on_start() {
     physics_lab_setup()
     animation_checks_start()
     lookdev_checks()
+    audio_mixer_start()
+    gameplay_services_checks()
+}
+
+// ---- audio: mixer buses, effects, voice management, music streaming,
+// clip memory and 3D (ember-audio). Frame-dependent checks (fades, pause at
+// time scale 0) run in audio_mixer_frame().
+fn audio_mixer_start() {
+    check(audio.has_bus("master") and audio.has_bus("music") and audio.has_bus("sfx"), "audio.has_bus built-ins")
+    check(audio.has_bus("voice") and audio.has_bus("ui"), "audio.has_bus voice/ui")
+    check(audio.has_bus("ambience"), "project bus from the manifest")
+    check(not audio.has_bus("nope"), "audio.has_bus unknown")
+    audio.set_bus_volume("sfx", 0.5)
+    check(near(audio.bus_volume("sfx"), 0.5), "audio.set_bus_volume / bus_volume")
+    audio.set_bus_volume_db("sfx", -6.0)
+    check(near(audio.bus_volume_db("sfx"), -6.0), "audio.set_bus_volume_db / bus_volume_db")
+    audio.set_bus_volume("sfx", 1.0)
+    check(math.abs(audio.bus_volume_db("ambience") + 3.0) < 0.01, "manifest bus volume_db")
+    audio.set_bus_muted("voice", true)
+    check(audio.bus_muted("voice"), "audio.set_bus_muted / bus_muted")
+    audio.set_bus_muted("voice", false)
+    check(audio.bus_pausable("sfx") and not audio.bus_pausable("ui"), "audio.bus_pausable defaults")
+    audio.set_bus_pausable("voice", false)
+    check(not audio.bus_pausable("voice"), "audio.set_bus_pausable")
+    audio.set_bus_pausable("voice", true)
+    check(not audio.bus_paused("sfx"), "audio.bus_paused")
+    audio.fade_bus("voice", 0.0, 0.5)
+    check(audio.bus_volume("voice") > 0.99, "audio.fade_bus starts from the current volume")
+    check(near(audio.master_volume(), 1.0), "audio.master_volume")
+    check(not audio.game_paused(), "audio.game_paused")
+
+    audio.add_effect("music", "low_pass")
+    check(audio.has_effect("music", "low_pass"), "audio.add_effect / has_effect")
+    audio.set_effect_param("music", "low_pass", "cutoff", 800.0)
+    check(near(audio.effect_param("music", "low_pass", "cutoff"), 800.0), "audio.set_effect_param / effect_param")
+    audio.set_effect_param("music", "low_pass", "cutoff", 99999.0)
+    check(near(audio.effect_param("music", "low_pass", "cutoff"), 20000.0), "effect parameters are clamped")
+    audio.remove_effect("music", "low_pass")
+    check(not audio.has_effect("music", "low_pass"), "audio.remove_effect")
+    check(audio.has_effect("ambience", "low_pass") and audio.has_effect("ambience", "reverb"), "manifest effects enabled")
+
+    let click = audio.play_on("assets/audio/beep.wav", "ui")
+    check(audio.is_playing(click), "audio.play_on")
+    mix_amb = audio.play_looped_on("assets/audio/hum.wav", "ambience", 0.4)
+    check(audio.is_playing(mix_amb), "audio.play_looped_on")
+    check(near(audio.volume(mix_amb), 0.4), "audio.volume")
+    audio.fade_to(mix_amb, 0.1, 0.25)
+    audio.set_priority(mix_amb, 50)
+    check(audio.priority(mix_amb) == 50, "audio.set_priority / priority")
+    audio.set_persistent(mix_amb, true)
+    check(audio.is_persistent(mix_amb), "audio.set_persistent / is_persistent")
+    audio.set_persistent(mix_amb, false)
+    audio.pause(mix_amb)
+    check(audio.is_paused(mix_amb), "audio.pause / is_paused")
+    audio.resume(mix_amb)
+    check(not audio.is_paused(mix_amb), "audio.resume")
+    check(audio.position(mix_amb) >= 0.0, "audio.position")
+    let faded = audio.play_fade("assets/audio/hum.wav", "sfx", 1.0)
+    check(audio.volume(faded) < 0.01, "audio.play_fade starts silent")
+    audio.stop_fade(faded, 0.1)
+    check(not audio.is_playing(faded), "audio.stop_fade")
+
+    mix_at = audio.play_at_on("assets/audio/hum.wav", camera.position() + vec3(0, 0, -3), "ambience")
+    check(audio.is_playing(mix_at), "audio.play_at_on")
+    audio.set_attenuation(mix_at, "linear", 1.0, 40.0)
+    audio.set_rolloff_factor(mix_at, 1.5)
+    check(true, "audio.set_rolloff_factor")
+    audio.set_cone(mix_at, 90.0, 180.0, 0.25)
+    audio.set_direction(mix_at, vec3(0, 0, 1))
+    audio.set_doppler(mix_at, 1.0)
+    check(audio.spatial_gain(mix_at) > 0.0, "audio.spatial_gain")
+
+    let m = audio.play_music("assets/audio/hum.wav")
+    check(audio.music() == m and audio.voice_count() > 0, "audio.play_music")
+    check(audio.play_music("assets/audio/hum.wav") == m, "the same track keeps playing")
+    let m2 = audio.crossfade_music("assets/audio/beep.wav", 0.5)
+    check(audio.music() == m2 and not audio.is_playing(m), "audio.crossfade_music")
+    audio.stop_music(0.2)
+    check(audio.music() == -1, "audio.stop_music")
+
+    audio.preload("assets/audio/beep.wav")
+    check(audio.is_loaded("assets/audio/beep.wav"), "audio.preload / is_loaded")
+    check(not audio.is_streamed("assets/audio/beep.wav"), "short clips are decoded")
+    audio.keep_loaded("assets/audio/beep.wav", true)
+    check(not audio.unload("assets/audio/beep.wav"), "audio.unload refuses clips in use")
+    audio.keep_loaded("assets/audio/beep.wav", false)
+    audio.set_max_instances("assets/audio/beep.wav", 2)
+    let b1 = audio.play("assets/audio/beep.wav")
+    let b2 = audio.play("assets/audio/beep.wav")
+    let b3 = audio.play("assets/audio/beep.wav")
+    check(not audio.is_playing(b1) and audio.is_playing(b2) and audio.is_playing(b3), "audio.set_max_instances recycles the oldest")
+    audio.set_max_instances("assets/audio/beep.wav", 0)
+    audio.stop(b2)
+    audio.stop(b3)
+    audio.stop(m2)
+    audio.limit_instances("assets/audio/beep.wav", 1, true)
+    let r1 = audio.play("assets/audio/beep.wav")
+    let r2 = audio.play("assets/audio/beep.wav")
+    check(audio.is_playing(r1) and r2 == 0 and not audio.is_playing(r2), "audio.limit_instances refuses")
+    audio.limit_instances("assets/audio/beep.wav", 0, false)
+    check(audio.voice_count() >= 4, "audio.voice_count")
+
+    let speaker = world.find("Speaker")
+    let restarted = speaker.play_sound()
+    check(audio.is_playing(restarted), "entity play_sound returns its voice")
+    let own_loop = speaker.play_clip_looped("assets/audio/hum.wav", 0.3)
+    check(audio.is_playing(own_loop) and near(audio.volume(own_loop), 0.3), "entity play_clip_looped")
+    let c1 = speaker.play_clip("assets/audio/beep.wav")
+    let c2 = speaker.play_clip("assets/audio/hum.wav")
+    check(audio.is_playing(c1) and audio.is_playing(c2) and speaker.sound_count() >= 2, "entity play_clip tracks several voices")
+    speaker.stop_sound_fade(0.1)
+    check(speaker.sound_count() == 0 and not audio.is_playing(c2), "entity stop_sound_fade")
+}
+
+fn audio_mixer_frame() {
+    if frames == 2 {
+        mix_pos = audio.position(mix_amb)
+        time.set_scale(0.0)
+    }
+    if frames == 3 {
+        check(audio.game_paused() and audio.bus_paused("ambience"), "time scale 0 pauses game audio")
+        check(not audio.bus_paused("ui"), "the ui bus keeps playing")
+        check(near(audio.position(mix_amb), mix_pos), "paused voices keep their position")
+        time.set_scale(1.0)
+    }
+    if frames == 4 {
+        check(not audio.game_paused(), "audio resumes with the time scale")
+        check(audio.position(mix_amb) > mix_pos, "voices resume from where they paused")
+    }
+    if frames == 60 {
+        check(near(audio.bus_volume("voice"), 0.0), "audio.fade_bus reaches its target")
+        audio.set_bus_volume("voice", 1.0)
+        check(math.abs(audio.volume(mix_amb) - 0.1) < 0.001, "audio.fade_to reaches its target")
+        audio.stop(mix_amb)
+        audio.stop(mix_at)
+    }
 }
 
 fn on_fixed_update(dt: float) {
@@ -289,16 +496,27 @@ fn on_fixed_update(dt: float) {
 fn on_update(dt: float) {
     frames += 1
     animation_checks_update()
+    audio_mixer_frame()
     ui.text("API checks: " + str(checks) + "  failures: " + str(failures), vec2(16, 16), 20.0, vec3(1, 1, 1))
     if frames == 1 {
         check(dt > 0.0, "dt positive")
         check(time.frame() >= 1, "time.frame")
+        check(time.unscaled_delta() > 0.0, "time.unscaled_delta")
+        check(time.unscaled_elapsed() >= time.unscaled_delta(), "time.unscaled_elapsed")
     }
     if frames == 3 {
         physics_lab_queries()
     }
+    if frames == 5 {
+        scene_checks_later()
+    }
     if frames == 100 {
         physics_lab_results()
+    }
+    if frames == 2 {
+        // Sent in `on_start`; the message to the destroyed entity was dropped.
+        check(pings == 3 and ping_from == self, "messages: send and sender")
+        check(pongs == 1, "messages: broadcast")
     }
     if frames == 120 {
         check(spawned.position.y < 5.0, "spawned body falls")
@@ -376,7 +594,8 @@ fn physics_lab_setup() {
 
     // Joints.
     lab_door = lab_box(vec3(54.5, 1.2, 0), vec3(1, 2, 0.1), "dynamic")
-    lab_door.add_hinge_joint(world.find("No Such Entity"), vec3(54, 1.2, 0), vec3(0, 1, 0))
+    check(not physics.world_anchor().valid(), "physics.world_anchor")
+    lab_door.add_hinge_joint(physics.world_anchor(), vec3(54, 1.2, 0), vec3(0, 1, 0))
     lab_door.set_joint_limits(-0.5, 0.5)
     lab_door.set_joint_motor_position(0.3, 50.0, 5.0, 0.0)
     lab_door.disable_joint_motor()
@@ -403,7 +622,7 @@ fn physics_lab_setup() {
     lab_rope = world.spawn_primitive("sphere", vec3(67.5, 6, 0))
     lab_rope.add_rigid_body("dynamic")
     lab_rope.add_sphere_collider(0.2)
-    lab_rope.add_distance_joint(anchor, vec3(67.5, 6, 0), vec3(66, 6, 0), 0.0, 2.0)
+    lab_rope.add_distance_joint(anchor, vec3(67.5, 6, 0), vec3(66, 6, 0), 2.0)
     lab_spring = world.spawn_primitive("sphere", vec3(70, 5, 0))
     lab_spring.add_rigid_body("dynamic")
     lab_spring.add_sphere_collider(0.2)
@@ -500,6 +719,9 @@ fn physics_lab_results() {
     check(lab_spring.world_position.y < 6.0 and lab_spring.world_position.y > 4.0, "spring joint")
     check(lab_rider.world_position.distance(vec3(67, 6, 0)) < 0.05, "fixed joint holds")
     check(lab_hero.is_grounded, "character is grounded")
+    check(not lab_hero.touching_wall and not lab_hero.touching_ceiling, "touching_wall / touching_ceiling")
+    let rider_weight = lab_rider.mass * 9.81
+    check(math.abs(lab_rider.joint_force() - rider_weight) < 0.05 * rider_weight + 0.01, "joint_force carries the weight")
     check(lab_hero.position.x > hero_start.x + 2.5 and near(lab_hero.position.y, hero_start.y), "move_and_slide walks")
     check(hero_moved.distance(lab_hero.position - hero_start) < 0.01, "move_and_slide returns the motion")
     check(math.abs(lab_rock.world_position.y - 0.5) < 0.05, "convex hull rests on the floor")
@@ -538,7 +760,17 @@ fn animation_checks_start() {
     arm.add_animation_event("bend", "bend_mid", 0.5)
     arm.play_animation_layer(1, "walk", true, 0.0)
     arm.set_animation_layer(1, 0.0, true)
-    arm.stop_animation_layer(1)
+    check(arm.animation_layer_clip(1) == "walk", "animation_layer_clip")
+    check(arm.animation_layer_playing(1), "animation_layer_playing")
+    check(near(arm.animation_layer_time(1), 0.0), "animation_layer_time")
+    arm.set_animation_layer_weight(1, 0.25)
+    arm.set_animation_layer_mask(1, "Bone1, Bone2")
+    arm.set_animation_layer_mask(1, "")
+    arm.set_animation_clip_speed(1, 1.5)
+    arm.stop_animation_layer(1, 0.0)
+    check(not arm.animation_layer_playing(1), "stop_animation_layer")
+    check(arm.animation_layer_clip(5) == "", "empty layer clip")
+    check(arm.root_motion_delta().length() == 0.0 and near(arm.root_motion_yaw(), 0.0), "root_motion_delta / root_motion_yaw without root motion")
     let cube = world.find("Morph Cube")
     check(cube.animation_clip() == "pulse", "morph cube autoplay")
     let shape = world.find("MorphCube")
@@ -565,6 +797,7 @@ fn animation_checks_update() {
     if frames == 120 {
         check(arm.get_int("peaks") >= 1, "on_animation_event (peak)")
         check(arm.get_int("events") >= 2, "on_animation_event (rest + peak)")
+        check(arm.get_int("late_updates") >= 100, "on_late_update")
         check(arm.animation_clip() == "bend", "crossfade_animation")
         check(world.find("Bone1").rotation.to_euler().z > 1.2, "skeleton posed by the clip")
         let shape = world.find("MorphCube")
@@ -726,4 +959,176 @@ fn lookdev_checks() {
     env.set_msaa_samples(1)
     check(env.msaa_samples() == 1, "env.set_msaa_samples")
     env.set_msaa_samples(4)
+}
+
+// ---- scenes and prefabs: additive loading and unloading, load state,
+// persistent entities, nested prefab instantiation. Scene switches
+// (scene.load / scene.load_async) are exercised by
+// crates/ember-runtime/tests/scenes.rs since they end this scene.
+
+var additive_handle = 0
+var additive_marker: entity
+
+fn scene_checks_start() {
+    check(not scene.is_loading(), "scene.is_loading when idle")
+    check(near(scene.progress(), 1.0), "scene.progress when idle")
+    check(scene.current() == "scenes/main.scene.ron", "scene.current")
+    additive_handle = scene.load_additive("scenes/additive_test.scene.ron")
+    check(additive_handle > 0 and scene.is_loaded(additive_handle), "scene.load_additive")
+    additive_marker = world.find("Additive Marker")
+    let partner = world.find("Additive Partner")
+    check(additive_marker.valid() and partner.valid(), "additive scene entities exist")
+    check(additive_marker.id() != 1 and partner.id() != 2, "additive entities get fresh ids")
+    check(not self.persistent, "entity.persistent defaults to false")
+    self.persistent = true
+    check(self.persistent and self.has_component("persistent"), "entity.persistent set")
+    self.persistent = false
+    check(not self.has_component("persistent"), "entity.persistent cleared")
+    let pair = world.instantiate("prefabs/crate_pair.prefab.ron", vec3(30, 2, 30))
+    let crates = pair.children()
+    check(crates.len() == 2 and crates[0].has_tag("crate") and crates[1].has_tag("crate"), "nested prefab instantiates")
+    check(near(crates[1].position.x - crates[0].position.x, 0.8), "nested prefab overrides apply")
+    world.destroy(pair)
+}
+
+fn scene_checks_later() {
+    check(additive_marker.get_entity("partner") == world.find("Additive Partner"), "additive references follow new ids")
+    check(additive_marker.get_bool("started"), "additive scene scripts start")
+    scene.unload(additive_handle)
+    check(not scene.is_loaded(additive_handle), "scene.unload")
+    check(not additive_marker.valid(), "unloaded scene entities are destroyed")
+}
+
+// ---------------------------------------------------------------------------
+// Gameplay services: gamepads, input actions (projects/sandbox/input.ron),
+// typed text, save games and preferences, display settings, real time and
+// entity activation. Runs headless: no gamepad is connected, the save store
+// is in memory and there is no window.
+fn gameplay_services_checks() {
+    // ---- gamepads (in the player real pads may be plugged in; slot 7 is
+    // assumed free)
+    let pads = gamepad.connected()
+    check(pads.len() <= 8, "gamepad.connected")
+    var all_connected = true
+    for i in 0..pads.len() {
+        all_connected = all_connected and gamepad.is_connected(pads[i])
+    }
+    check(all_connected, "gamepad.is_connected")
+    if not gamepad.is_connected(7) {
+        check(not gamepad.just_connected(7), "gamepad.just_connected")
+        check(not gamepad.just_disconnected(7), "gamepad.just_disconnected")
+        check(gamepad.name(7) == "", "gamepad.name of an empty slot")
+        check(not gamepad.button_down(7, "A"), "gamepad.button_down")
+        check(not gamepad.button_pressed(7, "South"), "gamepad.button_pressed")
+        check(not gamepad.button_released(7, "Start"), "gamepad.button_released")
+        check(gamepad.axis(7, "LeftX") == 0.0, "gamepad.axis")
+        check(gamepad.stick(7, "right", 0.15).length() == 0.0, "gamepad.stick")
+        gamepad.rumble(7, 0.5, 0.25)
+        check(true, "gamepad.rumble on a missing pad is a no-op")
+    }
+    if pads.len() == 0 {
+        check(not gamepad.any_pressed("RightBumper"), "gamepad.any_pressed")
+    }
+
+    // ---- input actions
+    check(input.has_action("jump") and not input.has_action("nope"), "input.has_action")
+    check(not input.action_down("jump"), "input.action_down")
+    check(not input.action_pressed("jump"), "input.action_pressed")
+    check(not input.action_released("jump"), "input.action_released")
+    check(input.action_value("fire") == 0.0, "input.action_value")
+    check(input.action_vector("move").length() == 0.0, "input.action_vector")
+    let jump_bindings = input.action_bindings("jump")
+    check(jump_bindings.len() == 2 and jump_bindings[0] == "key:Space", "input.action_bindings")
+    input.add_binding("jump", "key:J")
+    check(input.action_bindings("jump").len() == 3, "input.add_binding")
+    input.remove_binding("jump", 2)
+    check(input.action_bindings("jump").len() == 2, "input.remove_binding")
+    input.clear_bindings("pause")
+    check(input.action_bindings("pause").len() == 0, "input.clear_bindings")
+    input.reset_bindings()
+    check(input.action_bindings("pause").len() == 2, "input.reset_bindings")
+    check(input.pressed_binding() == "", "input.pressed_binding")
+
+    // ---- typed text
+    check(input.text() == "", "input.text")
+    check(input.edit_text("abc", 2) == "ab", "input.edit_text")
+
+    // ---- save games (in memory while testing)
+    save.clear()
+    save.set_int("coins", 7)
+    save.set_float("best", 12.5)
+    save.set_bool("door", true)
+    save.set_str("hero", "Ada")
+    save.set_vec2("aim", vec2(0.5, 1))
+    save.set_vec3("spawn", vec3(1, 2, 3))
+    check(save.has("coins") and not save.has("gems"), "save.has")
+    check(save.type_of("best") == "float" and save.type_of("gems") == "", "save.type_of")
+    check(save.keys().len() == 6, "save.keys")
+    check(save.commit("api_test"), "save.commit")
+    check(save.exists("api_test") and not save.exists("other"), "save.exists")
+    check(save.list().contains("api_test"), "save.list")
+    save.clear()
+    check(save.get_int("coins", -1) == -1, "save.clear")
+    check(save.load("api_test"), "save.load")
+    check(save.get_int("coins", 0) == 7, "save.get_int")
+    check(near(save.get_float("best", 0.0), 12.5), "save.get_float")
+    check(save.get_bool("door", false), "save.get_bool")
+    check(save.get_str("hero", "") == "Ada", "save.get_str")
+    check(save.get_vec2("aim", vec2(0, 0)).distance(vec2(0.5, 1)) < 0.001, "save.get_vec2")
+    check(near3(save.get_vec3("spawn", vec3(0, 0, 0)), vec3(1, 2, 3)), "save.get_vec3")
+    check(save.remove("coins") and not save.remove("coins"), "save.remove")
+    check(not save.load("never_saved"), "save.load of a missing slot")
+    check(save.delete("api_test") and not save.delete("api_test"), "save.delete")
+
+    // ---- preferences
+    prefs.set_float("volume", 0.75)
+    prefs.set_int("fov", 90)
+    prefs.set_bool("subtitles", true)
+    prefs.set_str("language", "en")
+    prefs.set_vec2("sensitivity", vec2(1, 1))
+    prefs.set_vec3("crosshair", vec3(1, 0, 0))
+    check(prefs.has("volume") and prefs.type_of("fov") == "int", "prefs.has / type_of")
+    check(prefs.save(), "prefs.save")
+    prefs.set_float("volume", 0.1)
+    check(prefs.reload(), "prefs.reload")
+    check(near(prefs.get_float("volume", 0.0), 0.75), "prefs.reload discards unsaved changes")
+    check(prefs.get_int("fov", 0) == 90 and prefs.get_bool("subtitles", false), "prefs.get_int / get_bool")
+    check(prefs.get_str("language", "") == "en", "prefs.get_str")
+    check(prefs.get_vec2("sensitivity", vec2(0, 0)).x == 1.0, "prefs.get_vec2")
+    check(prefs.get_vec3("crosshair", vec3(0, 0, 0)).x == 1.0, "prefs.get_vec3")
+    check(prefs.keys().len() == 6, "prefs.keys")
+    check(prefs.remove("crosshair"), "prefs.remove")
+    prefs.clear()
+    check(prefs.keys().len() == 0, "prefs.clear")
+
+    // ---- display settings (recorded headless; the player applies them)
+    check(display.fullscreen() == "windowed", "display.fullscreen")
+    display.set_fullscreen("borderless")
+    check(display.fullscreen() == "borderless", "display.set_fullscreen")
+    display.set_fullscreen("windowed")
+    display.set_size(1600, 900)
+    check(display.size() == vec2(1600, 900), "display.set_size / size")
+    display.set_vsync(false)
+    check(not display.vsync(), "display.set_vsync / vsync")
+    display.set_vsync(true)
+    display.set_cursor_visible(false)
+    check(not display.cursor_visible(), "display.set_cursor_visible / cursor_visible")
+    display.set_cursor_visible(true)
+    check(display.resolutions().len() == 0, "display.resolutions without a monitor")
+    check(ui.scale_factor() == 1.0, "ui.scale_factor")
+
+    // ---- real time
+    check(time.unscaled_elapsed() >= 0.0, "time.unscaled_elapsed")
+
+    // ---- entity activation
+    let group = world.spawn("Activation Group")
+    let member = world.spawn("Activation Member")
+    member.parent = group
+    check(group.active and member.active_in_hierarchy, "entity.active defaults")
+    group.active = false
+    check(not group.active, "entity.active = false")
+    check(member.active and not member.active_in_hierarchy, "entity.active_in_hierarchy")
+    group.active = true
+    check(member.active_in_hierarchy, "entity reactivated")
+    world.destroy(group)
 }

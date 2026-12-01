@@ -3,8 +3,8 @@
 // PBR materials, IBL, cascaded shadows, SSAO, bloom, tonemapping, point
 // and spot lights with shadows, fog, color grading with a LUT, MSAA, a
 // material asset, hierarchy, rigid bodies (dynamic, fixed, kinematic),
-// sensors, prefabs, spatial audio, and the full Spark scripting API
-// (api_test.spk).
+// sensors, prefabs, spatial audio with a mixer demo (mixer_demo.spk), and
+// the full Spark scripting API (api_test.spk).
 (
   version: 1,
   name: "Sandbox",
@@ -207,6 +207,14 @@
       parent: 21,
       transform: (translation: (0.15, 1.3, 0.1), rotation: (0.0, 0.258819, 0.0, 0.965926), scale: (0.6, 0.6, 0.6)),
       mesh_renderer: (mesh: Gltf(path: "assets/models/textured_crate.glb", node: 1)),
+    ),
+    (
+      id: 24,
+      name: "Mixer Demo",
+      transform: (translation: (4.0, 1.0, -4.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.4, 0.4, 0.4)),
+      mesh_renderer: (mesh: Primitive(Sphere), material: (base_color: (0.9, 0.6, 0.1, 1.0), roughness: 0.4)),
+      audio_source: (path: "assets/audio/hum.wav", volume: 0.5, looping: true, spatial: true, play_on_start: true, max_distance: 30.0, bus: "ambience", priority: 10, fade_in: 1.0, rolloff: Linear, min_distance: 2.0, doppler: 1.0, cone_inner_angle: 120.0, cone_outer_angle: 240.0, cone_outer_volume: 0.3),
+      script: (path: "scripts/mixer_demo.spk"),
     ),
     // ---- animation: a skinned three-bone arm (glTF nodes 0 Bone2, 1 Bone1,
     // 2 Bone0, 3 ArmMesh, 4 Arm) waving on autoplay, and a morph-target cube.

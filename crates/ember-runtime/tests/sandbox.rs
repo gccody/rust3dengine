@@ -51,6 +51,7 @@ fn sandbox_scene_passes_api_test() {
         &manifest.simulation,
     )
     .unwrap();
+    sim.configure_audio(&manifest.audio);
     sim.start();
     sim.step_frames(150, 1.0 / 60.0);
 
@@ -147,4 +148,79 @@ fn documentation_examples_compile() {
         }
     }
     assert!(checked >= 3, "found only {checked} examples");
+}
+
+/// The sandbox player is driven by input actions: the left stick of any
+/// gamepad and the keyboard both walk, Space (or South) jumps.
+#[test]
+fn sandbox_player_walks_and_jumps_with_actions() {
+    use ember_runtime::core::input::{GamepadAxis, GamepadButton, Key};
+
+    let dir = sandbox_dir();
+    let manifest = ProjectManifest::load(&dir).unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(&dir));
+    let mut sim = Simulation::from_scene_path(
+        &manifest.startup_scene,
+        assets,
+        Audio::silent(),
+        &manifest.simulation,
+    )
+    .unwrap();
+    sim.configure_audio(&manifest.audio);
+    assert!(
+        sim.state.actions.map().get("move").is_some(),
+        "input.ron loaded"
+    );
+    let player = sim.state.world.find_by_name("Player").unwrap();
+    let pos = |sim: &Simulation| sim.state.world.global_transform(player).translation();
+    sim.step_frames(60, 1.0 / 60.0); // land
+
+    // Stick up walks forward (-Z).
+    let pad = sim.state.input.connect_gamepad("Test Pad").unwrap();
+    let start = pos(&sim);
+    sim.state
+        .input
+        .set_gamepad_axis(pad, GamepadAxis::LeftY, 1.0)
+        .unwrap();
+    sim.step_frames(40, 1.0 / 60.0);
+    assert!(pos(&sim).z < start.z - 0.5, "{start} -> {}", pos(&sim));
+    sim.state
+        .input
+        .set_gamepad_axis(pad, GamepadAxis::LeftY, 0.0)
+        .unwrap();
+
+    // The keyboard works at the same time: D walks right (+X).
+    let start = pos(&sim);
+    sim.state.input.press_key(Key::D);
+    sim.step_frames(40, 1.0 / 60.0);
+    sim.state.input.release_key(Key::D);
+    assert!(pos(&sim).x > start.x + 0.5, "{start} -> {}", pos(&sim));
+    sim.step_frames(60, 1.0 / 60.0);
+
+    // A jump press on the pad, during frames shorter than a physics step,
+    // still jumps exactly once.
+    let ground = pos(&sim).y;
+    sim.state
+        .input
+        .press_gamepad_button(pad, GamepadButton::South)
+        .unwrap();
+    sim.frame(0.005);
+    sim.state
+        .input
+        .release_gamepad_button(pad, GamepadButton::South)
+        .unwrap();
+    let mut peak = ground;
+    for _ in 0..40 {
+        sim.frame(1.0 / 60.0);
+        peak = peak.max(pos(&sim).y);
+    }
+    assert!(peak > ground + 0.3, "jumped: {ground} -> {peak}");
+    let errors: Vec<String> = sim
+        .state
+        .log
+        .entries()
+        .filter(|e| e.level == LogLevel::Error)
+        .map(|e| e.message.clone())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
 }

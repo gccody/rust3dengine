@@ -211,7 +211,7 @@ fn on_update(dt: float) {
         self.set_animation_layer(1, 0.5, true)
     }
     if time.frame() == 90 {
-        self.stop_animation_layer(1)
+        self.stop_animation_layer(1, 0.0)
         self.stop_animation()
     }
 }

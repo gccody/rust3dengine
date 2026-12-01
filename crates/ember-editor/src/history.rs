@@ -5,6 +5,12 @@
 //! scene settings if they changed. Diff-based history is robust against any
 //! kind of edit (inspector, gizmos, RPC calls, prefab instantiation) without
 //! each operation needing a hand-written inverse.
+//!
+//! Prefab operations also write prefab files (creating a prefab, applying
+//! overrides, saving a prefab opened for editing). Those writes are part of
+//! the same step ([`FileChange`]): undoing it restores the file's previous
+//! contents (or deletes a file the step created) together with the
+//! entities, so the scene and its prefabs never disagree.
 
 use std::collections::BTreeMap;
 
@@ -43,6 +49,30 @@ struct EntityChange {
     after: Option<EntityRecord>,
 }
 
+/// A project file written by an edit (`None` = the file does not exist).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    /// Project-relative path.
+    pub path: String,
+    /// Contents before the edit.
+    pub before: Option<Vec<u8>>,
+    /// Contents after the edit.
+    pub after: Option<Vec<u8>>,
+}
+
+/// Files an undo or redo step needs written: `(path, contents)`, where
+/// `None` means the file must be deleted.
+pub type FileWrites = Vec<(String, Option<Vec<u8>>)>;
+
+/// What [`History::undo`] or [`History::redo`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// The change's label.
+    pub label: String,
+    /// Files the caller must write (in order) to complete the step.
+    pub files: FileWrites,
+}
+
 /// An undoable edit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
@@ -50,6 +80,7 @@ pub struct Change {
     pub label: String,
     entities: Vec<EntityChange>,
     settings: Option<(SceneSettings, SceneSettings)>,
+    files: Vec<FileChange>,
 }
 
 impl Change {
@@ -84,13 +115,40 @@ impl Change {
             label: label.into(),
             entities,
             settings,
+            files: Vec::new(),
         })
     }
 
+    /// The change between two snapshots plus written files; `None` if
+    /// nothing changed at all.
+    pub fn diff_with_files(
+        label: impl Into<String>,
+        before: &Snapshot,
+        after: &Snapshot,
+        files: Vec<FileChange>,
+    ) -> Option<Change> {
+        let label = label.into();
+        let files: Vec<FileChange> = files.into_iter().filter(|f| f.before != f.after).collect();
+        match Change::diff(label.clone(), before, after) {
+            Some(mut c) => {
+                c.files = files;
+                Some(c)
+            }
+            None if !files.is_empty() => Some(Change {
+                label,
+                entities: Vec::new(),
+                settings: None,
+                files,
+            }),
+            None => None,
+        }
+    }
+
     /// Restores the `before` state of this change (used to roll back an
-    /// edit that failed half-way).
-    pub fn revert(&self, world: &mut World, settings: &mut SceneSettings) {
-        self.apply(world, settings, false);
+    /// edit that failed half-way). Returns the file writes that restore the
+    /// files.
+    pub fn revert(&self, world: &mut World, settings: &mut SceneSettings) -> FileWrites {
+        self.apply(world, settings, false)
     }
 
     /// Number of entities touched.
@@ -98,7 +156,12 @@ impl Change {
         self.entities.len()
     }
 
-    fn apply(&self, world: &mut World, settings: &mut SceneSettings, forward: bool) {
+    /// Files written by this change.
+    pub fn files(&self) -> &[FileChange] {
+        &self.files
+    }
+
+    fn apply(&self, world: &mut World, settings: &mut SceneSettings, forward: bool) -> FileWrites {
         for c in &self.entities {
             let target = if forward { &c.after } else { &c.before };
             match target {
@@ -116,6 +179,18 @@ impl Change {
             *settings = if forward { a.clone() } else { b.clone() };
         }
         world.update_global_transforms();
+        let mut files: FileWrites = self
+            .files
+            .iter()
+            .map(|f| {
+                let contents = if forward { &f.after } else { &f.before };
+                (f.path.clone(), contents.clone())
+            })
+            .collect();
+        if !forward {
+            files.reverse();
+        }
+        files
     }
 }
 
@@ -146,22 +221,24 @@ impl History {
         }
     }
 
-    /// Undoes the last change. Returns its label.
-    pub fn undo(&mut self, world: &mut World, settings: &mut SceneSettings) -> Option<String> {
+    /// Undoes the last change. The caller must perform the returned file
+    /// writes.
+    pub fn undo(&mut self, world: &mut World, settings: &mut SceneSettings) -> Option<Step> {
         let change = self.undo.pop()?;
-        change.apply(world, settings, false);
+        let files = change.apply(world, settings, false);
         let label = change.label.clone();
         self.redo.push(change);
-        Some(label)
+        Some(Step { label, files })
     }
 
-    /// Redoes the last undone change. Returns its label.
-    pub fn redo(&mut self, world: &mut World, settings: &mut SceneSettings) -> Option<String> {
+    /// Redoes the last undone change. The caller must perform the returned
+    /// file writes.
+    pub fn redo(&mut self, world: &mut World, settings: &mut SceneSettings) -> Option<Step> {
         let change = self.redo.pop()?;
-        change.apply(world, settings, true);
+        let files = change.apply(world, settings, true);
         let label = change.label.clone();
         self.undo.push(change);
-        Some(label)
+        Some(Step { label, files })
     }
 
     /// Label of the next undo step.
@@ -242,18 +319,33 @@ mod tests {
         assert_eq!(h.undo_len(), 4);
         assert!(!w.contains(id));
 
-        assert_eq!(h.undo(&mut w, &mut s).as_deref(), Some("Delete"));
+        assert_eq!(
+            h.undo(&mut w, &mut s).map(|s| s.label).as_deref(),
+            Some("Delete")
+        );
         assert!(w.contains(id));
         assert!(w.has::<Camera>(id));
-        assert_eq!(h.undo(&mut w, &mut s).as_deref(), Some("Add camera"));
+        assert_eq!(
+            h.undo(&mut w, &mut s).map(|s| s.label).as_deref(),
+            Some("Add camera")
+        );
         assert!(!w.has::<Camera>(id));
-        assert_eq!(h.undo(&mut w, &mut s).as_deref(), Some("Move"));
+        assert_eq!(
+            h.undo(&mut w, &mut s).map(|s| s.label).as_deref(),
+            Some("Move")
+        );
         assert_eq!(w.get::<Transform>(id).unwrap().translation, Vec3::ZERO);
-        assert_eq!(h.undo(&mut w, &mut s).as_deref(), Some("Create"));
+        assert_eq!(
+            h.undo(&mut w, &mut s).map(|s| s.label).as_deref(),
+            Some("Create")
+        );
         assert!(!w.contains(id));
         assert!(h.undo(&mut w, &mut s).is_none());
 
-        assert_eq!(h.redo(&mut w, &mut s).as_deref(), Some("Create"));
+        assert_eq!(
+            h.redo(&mut w, &mut s).map(|s| s.label).as_deref(),
+            Some("Create")
+        );
         assert_eq!(w.name(id), "Cube");
         h.redo(&mut w, &mut s);
         assert_eq!(w.get::<Transform>(id).unwrap().translation, Vec3::X);
@@ -296,6 +388,55 @@ mod tests {
         assert_eq!(s.gravity, SceneSettings::default().gravity);
         h.redo(&mut w, &mut s);
         assert_eq!(s.gravity, Vec3::ZERO);
+    }
+
+    #[test]
+    fn file_changes_are_undone_and_redone_with_the_entities() {
+        let mut w = World::new();
+        let s = SceneSettings::default();
+        let mut h = History::new(10);
+        let before = Snapshot::capture(&w, &s);
+        let id = w.spawn_named("Linked");
+        let after = Snapshot::capture(&w, &s);
+        let files = vec![
+            FileChange {
+                path: "prefabs/a.prefab.ron".into(),
+                before: None,
+                after: Some(b"new".to_vec()),
+            },
+            FileChange {
+                path: "prefabs/b.prefab.ron".into(),
+                before: Some(b"old".to_vec()),
+                after: Some(b"old".to_vec()),
+            },
+        ];
+        let change = Change::diff_with_files("Create prefab", &before, &after, files).unwrap();
+        assert_eq!(change.files().len(), 1, "unchanged files are dropped");
+        h.push(change);
+        let mut s = s;
+        let step = h.undo(&mut w, &mut s).unwrap();
+        assert!(!w.contains(id));
+        assert_eq!(step.files, vec![("prefabs/a.prefab.ron".to_string(), None)]);
+        let step = h.redo(&mut w, &mut s).unwrap();
+        assert!(w.contains(id));
+        assert_eq!(
+            step.files,
+            vec![("prefabs/a.prefab.ron".to_string(), Some(b"new".to_vec()))]
+        );
+        // A change that only writes files is still a step.
+        let snap = Snapshot::capture(&w, &s);
+        let only = Change::diff_with_files(
+            "Apply",
+            &snap,
+            &snap,
+            vec![FileChange {
+                path: "p".into(),
+                before: Some(b"1".to_vec()),
+                after: Some(b"2".to_vec()),
+            }],
+        );
+        assert!(only.is_some());
+        assert!(Change::diff_with_files("Nothing", &snap, &snap, Vec::new()).is_none());
     }
 
     #[test]

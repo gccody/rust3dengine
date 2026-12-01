@@ -26,11 +26,15 @@ pub(crate) struct Meter {
     pub(crate) heap: u64,
     /// Total allocation budget (`u64::MAX` when unlimited).
     pub(crate) heap_limit: u64,
+    /// Messages that may still be sent.
+    pub(crate) messages: u32,
+    /// Total message budget.
+    pub(crate) messages_limit: u32,
 }
 
 impl Meter {
-    /// A meter with the limits of `config`.
-    pub(crate) fn new(config: &VmConfig) -> Self {
+    /// A meter with the limits of `config` and at most `messages` messages.
+    pub(crate) fn new(config: &VmConfig, messages: u32) -> Self {
         let fuel = config.instruction_budget.unwrap_or(u64::MAX);
         let heap = config.max_allocation_bytes.unwrap_or(u64::MAX);
         Self {
@@ -38,6 +42,8 @@ impl Meter {
             fuel_limit: fuel,
             heap,
             heap_limit: heap,
+            messages,
+            messages_limit: messages,
         }
     }
 
@@ -48,6 +54,8 @@ impl Meter {
             fuel_limit: u64::MAX,
             heap: u64::MAX,
             heap_limit: u64::MAX,
+            messages: u32::MAX,
+            messages_limit: u32::MAX,
         }
     }
 
@@ -92,6 +100,18 @@ impl Meter {
         self.heap -= b;
         self.charge_work(bytes)
     }
+
+    /// Charges one message whose value copy allocates `bytes` bytes.
+    pub(crate) fn send(&mut self, bytes: usize) -> Result<(), String> {
+        if self.messages == 0 {
+            return Err(format!(
+                "message limit exceeded: a single call may send at most {} messages",
+                self.messages_limit
+            ));
+        }
+        self.messages -= 1;
+        self.alloc(bytes)
+    }
 }
 
 #[cfg(test)]
@@ -100,24 +120,34 @@ mod tests {
 
     #[test]
     fn charges_and_limits() {
-        let mut m = Meter::new(&VmConfig {
-            instruction_budget: Some(10),
-            max_allocation_bytes: Some(1000),
-            ..VmConfig::default()
-        });
+        let mut m = Meter::new(
+            &VmConfig {
+                instruction_budget: Some(10),
+                max_allocation_bytes: Some(1000),
+                ..VmConfig::default()
+            },
+            10,
+        );
         m.charge(4).unwrap();
         assert_eq!(m.used(), 4);
         m.charge_work(64 * 6).unwrap();
         assert_eq!(m.fuel, 0);
         assert!(m.charge(1).unwrap_err().contains("(10 instructions)"));
-        let mut m = Meter::new(&VmConfig {
-            instruction_budget: None,
-            max_allocation_bytes: Some(1000),
-            ..VmConfig::default()
-        });
+        let mut m = Meter::new(
+            &VmConfig {
+                instruction_budget: None,
+                max_allocation_bytes: Some(1000),
+                ..VmConfig::default()
+            },
+            10,
+        );
         m.alloc(600).unwrap();
         assert!(m.alloc(600).unwrap_err().contains("at most 1000 bytes"));
         let mut u = Meter::unlimited();
         u.alloc(usize::MAX).unwrap();
+        let mut m = Meter::new(&VmConfig::default(), 2);
+        m.send(0).unwrap();
+        m.send(0).unwrap();
+        assert!(m.send(0).unwrap_err().contains("at most 2 messages"));
     }
 }

@@ -9,7 +9,7 @@ contributor. Read it before changing code.
 | Path | What |
 |------|------|
 | `crates/ember-core` | ECS world (hecs, stable `EntityId`s), components, scenes/prefabs (RON), input, time, project manifest, asset sources, `.pak` bundles |
-| `crates/spark` (package `spark-lang`, lib `spark`) | Spark lexer → parser → type checker → register bytecode → VM. Engine-agnostic |
+| `crates/spark` (package `spark-lang`, lib `spark`) | Spark lexer → parser → module loader (`import`) → type checker → register bytecode → VM. Engine-agnostic (imports are resolved by the host through `ImportResolver`) |
 | `crates/ember-physics` | rapier3d integration (sync, step, write-back, events, queries) |
 | `crates/ember-audio` | kira playback + spatial voices, silent fallback |
 | `crates/ember-renderer` | wgpu PBR renderer (IBL, CSM+PCF, SSAO, bloom, ACES/AgX, GPU skinning and morph targets), glTF import. No ECS knowledge |
@@ -59,7 +59,9 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   with a `// SAFETY:` comment explaining the invariants. The only current
   use: `ember_runtime::display::apply_env` (process-start environment setup
   so the editor/player find the desktop session without user-set variables),
-  called once as the first statement of each binary's `main`.
+  called once as the first statement of each binary's `main`. Test-only: the
+  counting global allocator of `crates/ember-runtime/tests/animation_alloc.rs`
+  (enforces the allocation-free animation update).
 * Libraries return typed errors (`thiserror`); `anyhow` only in binaries.
   Never `unwrap`/`expect`/`panic!` on data that comes from users, files,
   scripts or the network. Tests may unwrap.
@@ -68,6 +70,12 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   finiteness of floats coming from scripts.
 * Determinism: iterate entities in ascending `EntityId` order; use ordered
   maps where iteration order reaches simulation results.
+* Files the engine or editor saves (scenes, assets, manifests, bundles,
+  save games, reports) are written with `ember_core::fsutil::atomic_write`
+  (temp file + fsync + rename), never plain `fs::write`, so a crash cannot
+  truncate them.
+* Systems that touch entities honour activation: skip entities that are not
+  active in the hierarchy (`World::inactive_entities` / `World::is_active`).
 * Every public item has a doc comment; modules start with `//!` docs that
   explain *why*, not just *what*.
 * Logging through `log` (`EngineLog` for things users must see in the editor

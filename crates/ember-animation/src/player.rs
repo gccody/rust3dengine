@@ -103,7 +103,13 @@ impl Playback {
     fn advance(&mut self, dt: f32, duration: f32) {
         self.prev_time = self.time;
         let delta = dt * self.speed;
-        if !delta.is_finite() || delta == 0.0 || duration <= 0.0 {
+        if duration <= 0.0 {
+            // A pose clip: nothing to advance; a non-looping one is done at once.
+            self.last_delta = 0.0;
+            self.ended = !self.looping;
+            return;
+        }
+        if !delta.is_finite() || delta == 0.0 {
             self.last_delta = 0.0;
             return;
         }
@@ -152,7 +158,14 @@ struct Fading {
 struct Fade {
     elapsed: f32,
     duration: f32,
+    /// Weight of the current playback when the fade started (0 for a new clip, more when a
+    /// clip that was fading out is resumed).
+    current_start: f32,
 }
+
+/// Minimum effective weight (playback weight × layer weight) a playback needs to fire
+/// animation events.
+pub const EVENT_WEIGHT_THRESHOLD: f32 = 0.1;
 
 /// One layer of an [`AnimationPlayer`].
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +175,8 @@ pub struct Layer {
     current: Option<Playback>,
     fading: Vec<Fading>,
     fade: Option<Fade>,
+    /// Nodes this layer may animate (indexed by node; `None` = every node).
+    mask: Option<Vec<bool>>,
 }
 
 impl Default for Layer {
@@ -172,6 +187,7 @@ impl Default for Layer {
             current: None,
             fading: Vec::new(),
             fade: None,
+            mask: None,
         }
     }
 }
@@ -199,6 +215,27 @@ impl Layer {
         self.mode = mode;
     }
 
+    /// The bone mask: `mask[node]` tells whether the layer animates `node` (`None`: every
+    /// node). Nodes beyond the mask's length are excluded.
+    #[must_use]
+    pub fn mask(&self) -> Option<&[bool]> {
+        self.mask.as_deref()
+    }
+
+    /// Restricts the layer to the nodes whose entry is `true` (an upper-body layer masks
+    /// the spine subtree), or lifts the restriction with `None`.
+    pub fn set_mask(&mut self, mask: Option<Vec<bool>>) {
+        self.mask = mask;
+    }
+
+    /// Returns `true` when the mask lets the layer animate `node`.
+    #[must_use]
+    pub fn includes(&self, node: usize) -> bool {
+        self.mask
+            .as_ref()
+            .is_none_or(|m| m.get(node).copied().unwrap_or(false))
+    }
+
     /// The clip the layer is playing (or fading into).
     #[must_use]
     pub fn current(&self) -> Option<&Playback> {
@@ -210,7 +247,7 @@ impl Layer {
         self.current.as_mut()
     }
 
-    /// Returns `true` while a crossfade is running.
+    /// Returns `true` while a crossfade (or a fade-out) is running.
     #[must_use]
     pub fn is_fading(&self) -> bool {
         self.fade.is_some()
@@ -225,6 +262,21 @@ impl Layer {
             .chain(self.current.iter())
     }
 
+    /// The playback that fires this layer's animation events: the heaviest one (the current
+    /// clip on ties), provided its effective weight reaches [`EVENT_WEIGHT_THRESHOLD`]. One
+    /// playback per layer avoids doubled footsteps during crossfades while never losing the
+    /// events of the dominant clip, even when it is the one fading out.
+    #[must_use]
+    pub fn event_playback(&self) -> Option<&Playback> {
+        let mut best: Option<&Playback> = None;
+        for p in self.playbacks() {
+            if best.is_none_or(|b| p.weight >= b.weight) {
+                best = Some(p);
+            }
+        }
+        best.filter(|p| p.weight * self.weight >= EVENT_WEIGHT_THRESHOLD)
+    }
+
     /// Sum of the playback weights (1 for a layer that plays and is not fading in from
     /// nothing).
     #[must_use]
@@ -232,7 +284,8 @@ impl Layer {
         self.playbacks().map(|p| p.weight).sum()
     }
 
-    /// Starts `clip` from its beginning at full weight, cutting off everything else.
+    /// Starts `clip` from its beginning at full weight, cutting off everything else (calling
+    /// it again restarts the clip; use [`Self::crossfade`] for "keep playing" requests).
     pub fn play(&mut self, clip: usize, looping: bool, speed: f32) {
         self.fading.clear();
         self.fade = None;
@@ -240,15 +293,19 @@ impl Layer {
     }
 
     /// Fades from whatever the layer plays into `clip` over `duration` seconds. A duration
-    /// of zero (or less) is a hard cut ([`Self::play`]). Crossfading into the clip that is
-    /// already playing (not fading, not finished) only updates its looping and speed; a
-    /// finished clip is faded in again from its start.
+    /// of zero (or less) is a hard cut ([`Self::play`]).
+    ///
+    /// Requests are idempotent, so calling this every frame (input-driven locomotion) is
+    /// fine: when `clip` is already the current clip and has not finished, only its looping
+    /// and speed change and a running fade simply continues; when `clip` is fading out, it
+    /// is resumed from its current time and weight. A finished non-looping clip is faded in
+    /// again from its start.
     pub fn crossfade(&mut self, clip: usize, duration: f32, looping: bool, speed: f32) {
         if !(duration.is_finite() && duration > 0.0) {
             self.play(clip, looping, speed);
             return;
         }
-        if let (Some(current), None) = (&mut self.current, self.fade)
+        if let Some(current) = &mut self.current
             && current.clip == clip
             && !current.ended
         {
@@ -256,14 +313,23 @@ impl Layer {
             current.speed = sanitize_speed(speed);
             return;
         }
+        let resumed = self
+            .fading
+            .iter()
+            .position(|f| f.playback.clip == clip && !f.playback.ended);
         // Freeze the present blend: its weights become the fade-out start weights.
-        let mut fading: Vec<Fading> = std::mem::take(&mut self.fading)
-            .into_iter()
-            .map(|f| Fading {
-                start_weight: f.playback.weight,
-                playback: f.playback,
-            })
-            .collect();
+        let mut incoming = None;
+        let mut fading: Vec<Fading> = Vec::with_capacity(self.fading.len() + 1);
+        for (i, f) in std::mem::take(&mut self.fading).into_iter().enumerate() {
+            if Some(i) == resumed {
+                incoming = Some(f.playback);
+            } else {
+                fading.push(Fading {
+                    start_weight: f.playback.weight,
+                    playback: f.playback,
+                });
+            }
+        }
         if let Some(current) = self.current.take() {
             fading.push(Fading {
                 start_weight: current.weight,
@@ -281,12 +347,21 @@ impl Layer {
             fading[0].start_weight += total - kept;
             fading[0].playback.weight = fading[0].start_weight;
         }
-        self.fading = fading;
-        self.current = Some(Playback::new(clip, looping, speed, 0.0));
+        let current = match incoming {
+            Some(mut p) => {
+                p.looping = looping;
+                p.speed = sanitize_speed(speed);
+                p
+            }
+            None => Playback::new(clip, looping, speed, 0.0),
+        };
         self.fade = Some(Fade {
             elapsed: 0.0,
             duration,
+            current_start: current.weight,
         });
+        self.fading = fading;
+        self.current = Some(current);
     }
 
     /// Stops everything on the layer immediately.
@@ -294,6 +369,35 @@ impl Layer {
         self.current = None;
         self.fading.clear();
         self.fade = None;
+    }
+
+    /// Fades the whole layer out over `duration` seconds (the clips keep playing while they
+    /// fade). A duration of zero (or less) stops immediately.
+    pub fn fade_out(&mut self, duration: f32) {
+        if !(duration.is_finite() && duration > 0.0) {
+            self.stop();
+            return;
+        }
+        let mut fading: Vec<Fading> = std::mem::take(&mut self.fading)
+            .into_iter()
+            .map(|f| Fading {
+                start_weight: f.playback.weight,
+                playback: f.playback,
+            })
+            .collect();
+        if let Some(current) = self.current.take() {
+            fading.push(Fading {
+                start_weight: current.weight,
+                playback: current,
+            });
+        }
+        fading.retain(|f| f.start_weight > 0.0);
+        self.fading = fading;
+        self.fade = Some(Fade {
+            elapsed: 0.0,
+            duration,
+            current_start: 0.0,
+        });
     }
 
     /// Advances every playback by `dt` seconds (already scaled by any global speed; negative
@@ -326,8 +430,9 @@ impl Layer {
                     p.weight = 1.0;
                 }
             } else {
+                let start = fade.current_start;
                 if let Some(p) = &mut self.current {
-                    p.weight = progress;
+                    p.weight = start + (1.0 - start) * progress;
                 }
                 for f in &mut self.fading {
                     f.playback.weight = f.start_weight * (1.0 - progress);
@@ -495,6 +600,83 @@ mod tests {
         assert_eq!(p.layer(0).unwrap().current().unwrap().time, 0.0);
         p.advance(0.1, &clips);
         assert!(p.is_playing(&clips));
+    }
+
+    #[test]
+    fn crossfading_every_frame_completes_and_resumes_fading_clips() {
+        let clips = lib();
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        // "Hold W": request the same crossfade every frame for one second.
+        for _ in 0..60 {
+            p.layer_mut(0).unwrap().crossfade(1, 0.25, true, 1.0);
+            p.advance(1.0 / 60.0, &clips);
+        }
+        let layer = p.layer(0).unwrap();
+        assert!(!layer.is_fading());
+        assert_eq!(layer.playbacks().count(), 1);
+        let cur = layer.current().unwrap();
+        assert_eq!((cur.clip, cur.weight), (1, 1.0));
+        assert!(
+            (cur.time - 1.0).abs() < 1e-3,
+            "kept advancing: {}",
+            cur.time
+        );
+
+        // Release W halfway through a fade back: the fading-out clip is resumed, keeping its
+        // time and weight, and the weights still sum to one.
+        p.layer_mut(0).unwrap().crossfade(0, 0.5, true, 1.0);
+        p.advance(0.1, &clips);
+        let walk_time = p.layer(0).unwrap().playbacks().next().unwrap().time;
+        p.layer_mut(0).unwrap().crossfade(1, 0.5, true, 1.0);
+        let layer = p.layer(0).unwrap();
+        let cur = layer.current().unwrap();
+        assert_eq!(cur.clip, 1);
+        assert_eq!(cur.time, walk_time, "resumed, not restarted");
+        assert!((cur.weight - 0.8).abs() < 1e-5);
+        assert!((layer.total_weight() - 1.0).abs() < 1e-5);
+        for _ in 0..10 {
+            p.advance(0.02, &clips);
+            assert!((p.layer(0).unwrap().total_weight() - 1.0).abs() < 1e-5);
+        }
+        p.advance(1.0, &clips);
+        assert_eq!(p.layer(0).unwrap().playbacks().count(), 1);
+    }
+
+    #[test]
+    fn fade_out_masks_and_event_playbacks() {
+        let clips = lib();
+        let mut p = AnimationPlayer::new();
+        let layer = p.layer_mut(0).unwrap();
+        layer.play(0, true, 1.0);
+        assert_eq!(layer.event_playback().unwrap().clip, 0);
+        layer.crossfade(1, 1.0, true, 1.0);
+        p.advance(0.4, &clips);
+        // The fading-out clip still dominates (weight 0.6) and fires the events.
+        assert_eq!(p.layer(0).unwrap().event_playback().unwrap().clip, 0);
+        p.advance(0.2, &clips);
+        assert_eq!(p.layer(0).unwrap().event_playback().unwrap().clip, 1);
+        // A weightless layer fires nothing.
+        p.layer_mut(0).unwrap().set_weight(0.0);
+        assert!(p.layer(0).unwrap().event_playback().is_none());
+        p.layer_mut(0).unwrap().set_weight(1.0);
+        // Fading the layer out: weights drop to zero, then the layer is empty.
+        p.layer_mut(0).unwrap().fade_out(0.5);
+        p.advance(0.25, &clips);
+        let w = p.layer(0).unwrap().total_weight();
+        assert!((w - 0.5).abs() < 1e-5, "{w}");
+        assert!(p.layer(0).unwrap().current().is_none());
+        p.advance(0.5, &clips);
+        assert_eq!(p.layer(0).unwrap().playbacks().count(), 0);
+        p.layer_mut(0).unwrap().fade_out(0.0);
+        // Masks.
+        let layer = p.layer_mut(1).unwrap();
+        assert!(layer.includes(5));
+        layer.set_mask(Some(vec![false, true]));
+        assert!(layer.includes(1) && !layer.includes(0) && !layer.includes(7));
+        assert_eq!(layer.mask(), Some(&[false, true][..]));
+        layer.set_mask(None);
+        assert!(layer.includes(0));
     }
 
     #[test]

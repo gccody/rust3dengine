@@ -250,10 +250,17 @@ weight_count })` references ranges of `FrameDesc::joint_matrices` and
 renders exactly like the unskinned mesh (a GPU test compares the two). The runtime builds the
 palettes from the joint entities each frame (`ember_animation::joint_palette`).
 
+**Mirrored joints.** A joint with negative scale flips the winding of the triangles it moves.
+The renderer checks the determinant sign of every joint the mesh uses: when all are mirrored
+the draw takes the mirrored (clockwise) pipeline variant; when they are mixed, the draw is
+rendered without culling and the fragment shader decides facing per vertex from the sign of
+the blended skinning matrix's determinant, so mirrored limbs are lit from the front, not
+inside out.
+
 | Stage | Rigid draws | Deformed draws |
 |-------|-------------|----------------|
 | Vertex streams | `Vertex` (64 bytes: position, normal, UV, tangent, color) | + `SkinVertex` (24 bytes: four `u16` joints, four weights); all-zero for morph-only meshes |
-| Vertex shader | `vs_main`, `vs_shadow` | `vs_main_deformed`, `vs_shadow_deformed`: morph deltas (`position += Σ wᵢ·Δpᵢ`, same for normals), then `Σ wⱼ·Mⱼ` linear blend skinning; joint indices are clamped to the palette and weights renormalized (all-zero weights keep the bind pose) |
+| Vertex shader | `vs_main`, `vs_shadow` | `vs_main_deformed`, `vs_shadow_deformed`: morph deltas (`position += Σ wᵢ·Δpᵢ`, same for normals), then `Σ wⱼ·Mⱼ` linear blend skinning; normals use the blended matrix's cofactor (its inverse transpose up to scale), exact under non-uniform and mirrored joint scale; joint indices are clamped to the palette and weights renormalized (all-zero weights keep the bind pose) |
 | Bind groups | 0 view, 1 material, 2 lighting | + 3: the mesh's morph deltas (`[vertex][target][position, normal]`) |
 | Pipelines | every prepass/forward/blend/shadow variant | the same set, created on the first frame with a deformed draw |
 
@@ -261,7 +268,10 @@ Per-frame joint matrices and morph weights live in two growable storage buffers 
 (bindings 3 and 4); the renderer copies each draw's ranges into them, so instanced deformed
 draws of one mesh keep their own palettes. Ranges outside the slices or non-finite matrices
 render the draw undeformed (a warning is logged once); morph weights are clamped to ±16 and
-missing ones count as zero.
+missing ones count as zero. The per-frame buffers stay within the device's storage binding
+limit; draws beyond it render undeformed. Material bind groups are keyed by textures and UV
+transforms; the cache is cleared when it exceeds 4,096 entries, so animated texture transforms
+cannot grow it without bound.
 
 **Culling bounds.** At mesh creation the renderer stores, per joint, the bind-pose box of the
 vertices that joint influences, and per morph target its largest displacement. A deformed draw's
@@ -311,7 +321,8 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   then the glTF's materials. With an asset the inline `base_color` still multiplies (tint),
   inline `emissive × emissive_strength` adds and a non-opaque inline `alpha_mode` overrides
   (fading). Assets are cached and re-read when their modification time changes (polled at most
-  every 0.5 s while rendering, or forced with `SceneRenderer::reload_changed_materials`);
+  every 0.5 s as part of `SceneRenderer::reload_changed_assets`, alongside textures, models and
+  the color LUT, or forced with `reload_changed_materials`);
   broken files are reported once through `take_errors` and the inline material is used.
 - The color LUT asset is re-uploaded only when `environment.color_lut` changes.
 - `SceneRenderer::set_debug_view` selects the debug view of the following frames (the editor
@@ -360,9 +371,11 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   detected in linear time, and `ImportedModel::world_transforms` is iterative: cycles fall
   back to local transforms.
 - **Skins and animations:** skins keep their joint node indices and inverse bind matrices
-  (identity when the file has none; a count mismatch fails the import). A skin with no joints,
-  more than 65,536 joints, a non-finite or singular inverse bind matrix, or vertices referencing
-  joints it does not have is reported and not assigned, so the mesh renders in its bind pose.
+  (identity when the file has none). A skin with no joints, more than 65,536 joints, an inverse
+  bind matrix count different from its joint count, a non-finite or singular inverse bind
+  matrix, or vertices referencing joints it does not have is reported (`GltfScene::warnings`,
+  which the runtime forwards to the engine log and the editor console) and not assigned, so the
+  mesh renders in its bind pose.
   `JOINTS_0/1` + `WEIGHTS_0/1` (up to eight influences) are reduced to the four strongest and
   normalized; negative or non-finite weights count as zero. Up to 256 morph targets per mesh
   (position and normal deltas; tangent deltas are ignored); default weights come from the node,
@@ -416,11 +429,13 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 - Transparent surfaces are sorted per draw (not per triangle), so intersecting or
   self-overlapping transparent meshes can show order artifacts. Only `TEXCOORD_0` is
   supported (also as the target of `KHR_texture_transform`).
-- Skinning is linear blend skinning with four influences per vertex (no dual quaternions);
-  normals are transformed by the blended matrix's upper 3×3, which is exact for rigid joints
-  and approximate under non-uniform joint scale. Morph-target tangent deltas are ignored
-  (tangents are re-orthogonalized against the morphed normal in the fragment shader). Only
-  `COLOR_0` is used.
+- Skinning is linear blend skinning with four influences per vertex (no dual quaternions), so
+  strongly twisted joints lose volume and vertices blended between a mirrored and an
+  unmirrored joint pinch. Morph-target tangent deltas are ignored (tangents are
+  re-orthogonalized against the morphed normal in the fragment shader). Morph deltas are stored
+  densely (every target for every vertex). Only `COLOR_0` is used.
+- Each glTF primitive of a skinned node is its own draw: the palette is built once per entity,
+  but culling bounds are computed per primitive.
 - One sampler per material (shared by its five textures); glTF sampler settings are not
   imported.
 - When more than 64 point (or spot) lights are visible, the 64 nearest are kept. Local shadow

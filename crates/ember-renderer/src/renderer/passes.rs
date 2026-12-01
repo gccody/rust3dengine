@@ -382,13 +382,16 @@ impl Renderer {
                 continue;
             }
             let mut gpu_draw = GpuDraw::new(item);
+            // Determinant signs of the joints the mesh uses: (any positive, any negative).
+            let mut joint_signs = (true, false);
             let (local, deformed) = match (&mesh.deform, item.deform) {
                 (Some(deform), Some(_)) => {
                     match Self::prepare_deform(frame, item, deform, aabb, scratch, capacity) {
                         // Nothing to skin or morph (e.g. an empty palette): rigid.
-                        Some((_, [_, 0, _, 0])) => (aabb, false),
-                        Some((bounds, words)) => {
+                        Some((_, [_, 0, _, 0], _)) => (aabb, false),
+                        Some((bounds, words, signs)) => {
                             gpu_draw.deform = words;
+                            joint_signs = signs;
                             (bounds, true)
                         }
                         None => {
@@ -411,9 +414,18 @@ impl Renderer {
             });
             let blend = item.material.alpha_mode == AlphaMode::Blend;
             let masked = matches!(item.material.alpha_mode, AlphaMode::Mask(_));
+            // Mirrored joints (negative scale) flip the winding of the triangles they move. All
+            // joints mirrored: the whole draw is mirrored. A mix: render both faces and let
+            // the shader decide facing per vertex from the skinning matrix's determinant.
+            let model_mirrored = Mat3::from_mat4(item.transform).determinant() < 0.0;
+            let mixed_mirror = joint_signs.0 && joint_signs.1;
+            if mixed_mirror {
+                // The draw data was already pushed: flag it in place.
+                scratch.draws[draw_index as usize].alpha[2] = 1.0;
+            }
             let sort = SortItem {
-                double_sided: item.material.double_sided,
-                mirrored: Mat3::from_mat4(item.transform).determinant() < 0.0,
+                double_sided: item.material.double_sided || mixed_mirror,
+                mirrored: model_mirrored != (joint_signs.1 && !joint_signs.0),
                 masked,
                 deformed,
                 material,
@@ -475,7 +487,7 @@ impl Renderer {
         aabb: Aabb,
         scratch: &mut Scratch,
         capacity: DeformCapacity,
-    ) -> Option<(Aabb, [u32; 4])> {
+    ) -> Option<(Aabb, [u32; 4], (bool, bool))> {
         let request = item.deform?;
         let joints_needed = if deform.skinned {
             request.joint_count as usize
@@ -521,11 +533,24 @@ impl Renderer {
                 }
             }));
         }
-        let bounds = deform.bounds(
-            aabb,
-            &scratch.joints[joint_offset..],
-            &scratch.morph_weights[weight_offset..],
-        );
+        let palette = &scratch.joints[joint_offset..];
+        let bounds = deform.bounds(aabb, palette, &scratch.morph_weights[weight_offset..]);
+        let mut signs = (palette.is_empty(), false);
+        if let Some(last) = palette.len().checked_sub(1) {
+            for (joint, _) in &deform.joint_bounds {
+                let m = Mat3::from_mat4(Mat4::from_cols_array_2d(
+                    &palette[usize::from(*joint).min(last)],
+                ));
+                if m.determinant() < 0.0 {
+                    signs.1 = true;
+                } else {
+                    signs.0 = true;
+                }
+            }
+            if deform.unbound.is_some() {
+                signs.0 = true;
+            }
+        }
         Some((
             bounds,
             [
@@ -534,6 +559,7 @@ impl Renderer {
                 weight_offset as u32,
                 deform.morph_targets,
             ],
+            signs,
         ))
     }
 

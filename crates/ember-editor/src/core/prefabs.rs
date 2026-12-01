@@ -1,0 +1,664 @@
+//! Prefab workflows of the editor: linked instances (create, instantiate,
+//! overrides, apply, revert, unpack, find), prefab edit mode and asset hot
+//! reload.
+//!
+//! The data model and the algorithms live in [`ember_runtime::core::prefab`];
+//! this module adds what an editor needs on top: every operation is one undo
+//! step, including the prefab files it writes (see [`crate::history`]), and
+//! a prefab opened for editing replaces the scene in the viewport while the
+//! scene waits, with its own undo history, until the prefab is closed.
+//! Saving the prefab propagates the change to the waiting scene's instances
+//! as an undoable step of that scene.
+
+use std::collections::BTreeSet;
+use std::time::SystemTime;
+
+use ember_runtime::core::assets::{AssetSource, FsAssetSource, normalize_path};
+use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::prefab::{
+    OverrideFilter, OverrideInfo, PrefabCache, PrefabMembership, membership_of,
+};
+use ember_runtime::core::scene::SceneSettings;
+use ember_runtime::core::{ComponentKind, EntityId, World};
+
+use super::{
+    EditorCore, EditorError, EditorResult, invalid, remove_project_file, write_project_file,
+};
+use crate::history::{Change, FileChange, History, Snapshot};
+use crate::selection::Selection;
+
+/// A prefab opened for editing, and the scene waiting behind it.
+#[derive(Debug)]
+pub(crate) struct PrefabMode {
+    /// The prefab's path.
+    pub(crate) path: String,
+    /// The prefab's root entity in the edited world.
+    pub(crate) root: EntityId,
+    /// The prefab file's leading comments.
+    header: String,
+    /// The scene, as it was when the prefab was opened.
+    scene: StashedScene,
+    /// Prefabs that changed on disk while the scene was waiting.
+    changed: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+struct StashedScene {
+    world: World,
+    settings: SceneSettings,
+    path: String,
+    name: String,
+    header: String,
+    selection: Selection,
+    history: History,
+    dirty: bool,
+    mtime: Option<SystemTime>,
+}
+
+/// Records the files an edit writes so that the edit can be undone (and
+/// rolled back if it fails).
+pub(crate) struct FileRecorder<'a> {
+    assets: &'a FsAssetSource,
+    changes: Vec<FileChange>,
+}
+
+impl<'a> FileRecorder<'a> {
+    fn new(assets: &'a FsAssetSource) -> Self {
+        Self {
+            assets,
+            changes: Vec::new(),
+        }
+    }
+
+    /// Writes a project file now, remembering what it contained before.
+    pub(crate) fn write(&mut self, path: &str, bytes: &[u8]) -> EditorResult<()> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        if !self.changes.iter().any(|c| c.path == path) {
+            let before = self.assets.read(&path).ok();
+            self.changes.push(FileChange {
+                path: path.clone(),
+                before,
+                after: None,
+            });
+        }
+        write_project_file(self.assets, &path, bytes)?;
+        if let Some(c) = self.changes.iter_mut().find(|c| c.path == path) {
+            c.after = Some(bytes.to_vec());
+        }
+        Ok(())
+    }
+
+    /// Puts every written file back as it was (a failed edit).
+    fn roll_back(self) -> Vec<String> {
+        let mut paths = Vec::new();
+        for c in self.changes.into_iter().rev() {
+            let _ = match &c.before {
+                Some(b) => write_project_file(self.assets, &c.path, b),
+                None => remove_project_file(self.assets, &c.path),
+            };
+            paths.push(c.path);
+        }
+        paths
+    }
+}
+
+fn prefab_error(e: ember_runtime::core::prefab::PrefabError) -> EditorError {
+    invalid(e.to_string())
+}
+
+impl EditorCore {
+    /// The prefab cache (documents, expansions) used by the editor.
+    pub fn prefab_cache(&mut self) -> &mut PrefabCache {
+        &mut self.prefabs
+    }
+
+    /// Runs an edit that may write prefab files as one undo step. Only in
+    /// edit mode. On error the world and every written file are restored.
+    pub(crate) fn edit_assets<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut World, &mut PrefabCache, &mut FileRecorder<'_>) -> EditorResult<T>,
+    ) -> EditorResult<T> {
+        if self.play.is_some() {
+            return Err(EditorError::State(
+                "stop play mode before changing prefabs".into(),
+            ));
+        }
+        self.end_edit();
+        let before = Snapshot::capture(&self.world, &self.settings);
+        let mut files = FileRecorder::new(&self.assets);
+        let result = f(&mut self.world, &mut self.prefabs, &mut files);
+        match &result {
+            Ok(_) => {
+                let changes = files.changes;
+                self.note_prefabs_written(changes.iter().map(|c| c.path.as_str()));
+                self.prefabs.sync_all(&mut self.world);
+                let after = Snapshot::capture(&self.world, &self.settings);
+                if let Some(change) = Change::diff_with_files(label, &before, &after, changes) {
+                    if change.entity_count() > 0 {
+                        self.dirty = true;
+                    }
+                    self.history.push(change);
+                }
+            }
+            Err(_) => {
+                for path in files.roll_back() {
+                    self.prefabs.invalidate(&path);
+                }
+                let after = Snapshot::capture(&self.world, &self.settings);
+                if let Some(change) = Change::diff(label, &before, &after) {
+                    change.revert(&mut self.world, &mut self.settings);
+                }
+            }
+        }
+        self.world.update_global_transforms();
+        self.prune_selection();
+        result
+    }
+
+    /// While a prefab is open for editing, prefabs written by edits (or
+    /// restored by undo) are remembered so that the waiting scene's
+    /// instances follow them when it comes back.
+    pub(crate) fn note_prefabs_written<'p>(&mut self, paths: impl Iterator<Item = &'p str>) {
+        if let Some(mode) = &mut self.prefab_mode {
+            mode.changed.extend(
+                paths
+                    .filter(|p| p.ends_with(".prefab.ron"))
+                    .map(str::to_string),
+            );
+        }
+    }
+
+    /// Where an entity sits relative to linked prefab instances (in the
+    /// active world).
+    pub fn prefab_info(&self, id: EntityId) -> Option<PrefabMembership> {
+        membership_of(self.active_world(), id)
+    }
+
+    /// The instance root of `id` (the entity itself or the instance it is
+    /// part of), in edit mode.
+    fn instance_root(&self, id: EntityId) -> EditorResult<EntityId> {
+        if self.play.is_some() {
+            return Err(EditorError::State(
+                "prefab overrides are edited outside play mode".into(),
+            ));
+        }
+        if !self.world.contains(id) {
+            return Err(invalid(format!("entity {id} does not exist")));
+        }
+        membership_of(&self.world, id)
+            .map(|m| m.root)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "entity {id} is not part of a linked prefab instance"
+                ))
+            })
+    }
+
+    /// Saves an entity subtree as a prefab asset. In edit mode the subtree
+    /// becomes a linked instance of the new prefab (one undo step that also
+    /// restores the file); prefab instances inside it become nested
+    /// prefabs. In play mode the file is written without linking.
+    pub fn create_prefab(&mut self, id: EntityId, path: &str) -> EditorResult<String> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        if !path.ends_with(".prefab.ron") {
+            return Err(invalid("prefab paths must end with .prefab.ron"));
+        }
+        if !self.active_world().contains(id) {
+            return Err(invalid(format!("entity {id} does not exist")));
+        }
+        if self.prefab_mode.as_ref().is_some_and(|m| m.path == path) {
+            return Err(invalid(
+                "cannot overwrite the prefab that is open for editing",
+            ));
+        }
+        if let Some(play) = &mut self.play {
+            let created = self
+                .prefabs
+                .create_prefab(&mut play.sim.state.world, id, &path)
+                .map_err(prefab_error)?;
+            write_project_file(&self.assets, &path, created.text.as_bytes())?;
+            self.prefabs.invalidate(&path);
+            return Ok(path);
+        }
+        let name = self.world.name(id);
+        let (path, warnings) =
+            self.edit_assets(&format!("Create prefab {name}"), |w, prefabs, files| {
+                let created = prefabs.create_prefab(w, id, &path).map_err(prefab_error)?;
+                files.write(&path, created.text.as_bytes())?;
+                prefabs.store(&path, created.prefab.clone(), &created.text);
+                prefabs
+                    .link_created(w, id, &created)
+                    .map_err(prefab_error)?;
+                // Other instances of a prefab that was overwritten follow it.
+                prefabs.rebuild_dependents(w, &path).map_err(prefab_error)?;
+                Ok((path.clone(), created.warnings))
+            })?;
+        for w in warnings {
+            self.log.warn("editor", format!("{path}: {w}"));
+        }
+        self.log.info("editor", format!("created prefab {path}"));
+        Ok(path)
+    }
+
+    /// Instantiates a prefab asset into the active world: a linked instance
+    /// in edit mode (undoable), a plain copy in play mode. `position`
+    /// replaces only the root's translation: the prefab's saved rotation and
+    /// scale are kept.
+    pub fn instantiate_prefab(
+        &mut self,
+        path: &str,
+        parent: Option<EntityId>,
+        position: Option<Vec3>,
+    ) -> EditorResult<EntityId> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        if let Some(p) = position
+            && !p.is_finite()
+        {
+            return Err(invalid("position must be finite"));
+        }
+        if !self.assets.exists(&path) {
+            return Err(EditorError::Io(format!("asset `{path}` not found")));
+        }
+        if let Some(p) = parent
+            && !self.active_world().contains(p)
+        {
+            return Err(invalid(format!("entity {p} does not exist")));
+        }
+        let exp = self.prefabs.expand(&path).map_err(prefab_error)?;
+        let transform = position.map(|p| {
+            let mut t = exp
+                .root()
+                .and_then(|r| r.record.transform)
+                .unwrap_or_default();
+            t.translation = p;
+            t
+        });
+        for w in &exp.warnings {
+            self.log.warn("editor", format!("{path}: {w}"));
+        }
+        if let Some(play) = &mut self.play {
+            return self
+                .prefabs
+                .instantiate(&mut play.sim.state.world, &path, parent, transform, false)
+                .map_err(prefab_error);
+        }
+        self.edit_assets(&format!("Instantiate {path}"), |w, prefabs, _| {
+            prefabs
+                .instantiate(w, &path, parent, transform, true)
+                .map_err(prefab_error)
+        })
+    }
+
+    /// The overrides of the instance `id` belongs to.
+    pub fn prefab_overrides(&mut self, id: EntityId) -> EditorResult<Vec<OverrideInfo>> {
+        let root = self.instance_root(id)?;
+        self.prefabs
+            .list_overrides(&mut self.world, root)
+            .map_err(prefab_error)
+    }
+
+    /// Writes overrides of the instance `id` belongs to into its prefab (all
+    /// of them, those of one prefab entity `key`, and/or of one
+    /// `component`) and updates every instance of the prefab in the scene.
+    /// One undo step, prefab file included. Returns the number applied.
+    pub fn apply_prefab_overrides(
+        &mut self,
+        id: EntityId,
+        key: Option<&str>,
+        component: Option<ComponentKind>,
+    ) -> EditorResult<usize> {
+        let root = self.instance_root(id)?;
+        let filter = OverrideFilter {
+            key: key.map(str::to_string),
+            component,
+        };
+        if self
+            .prefab_mode
+            .as_ref()
+            .zip(membership_of(&self.world, root))
+            .is_some_and(|(m, i)| m.path == i.path)
+        {
+            return Err(invalid(
+                "cannot apply to the prefab that is open for editing",
+            ));
+        }
+        let (count, path, warnings) =
+            self.edit_assets("Apply prefab overrides", |w, prefabs, files| {
+                let applied = prefabs
+                    .apply_to_prefab(w, root, &filter)
+                    .map_err(prefab_error)?;
+                files.write(&applied.path, applied.text.as_bytes())?;
+                prefabs
+                    .finish_apply(w, root, &applied)
+                    .map_err(prefab_error)?;
+                Ok((applied.applied, applied.path, applied.warnings))
+            })?;
+        for w in warnings {
+            self.log.warn("editor", format!("{path}: {w}"));
+        }
+        self.log
+            .info("editor", format!("applied {count} override(s) to {path}"));
+        Ok(count)
+    }
+
+    /// Reverts overrides of the instance `id` belongs to (same selection as
+    /// [`EditorCore::apply_prefab_overrides`]). Undoable. Returns the number
+    /// reverted.
+    pub fn revert_prefab_overrides(
+        &mut self,
+        id: EntityId,
+        key: Option<&str>,
+        component: Option<ComponentKind>,
+    ) -> EditorResult<usize> {
+        let root = self.instance_root(id)?;
+        let filter = OverrideFilter {
+            key: key.map(str::to_string),
+            component,
+        };
+        self.edit_assets("Revert prefab overrides", |w, prefabs, _| {
+            prefabs.revert(w, root, &filter).map_err(prefab_error)
+        })
+    }
+
+    /// Breaks the link of the instance rooted at `id`. Unless `completely`,
+    /// prefabs nested in it stay linked instances of their own prefab.
+    /// Undoable. Returns the remaining nested instance roots.
+    pub fn unpack_prefab(&mut self, id: EntityId, completely: bool) -> EditorResult<Vec<EntityId>> {
+        let root = self.instance_root(id)?;
+        if root != id {
+            return Err(invalid(format!(
+                "entity {id} is inside the instance {root}; unpack the instance root"
+            )));
+        }
+        self.edit_assets("Unpack prefab", |w, prefabs, _| {
+            prefabs.unpack(w, root, completely).map_err(prefab_error)
+        })
+    }
+
+    /// Instance roots in the edited world that use the prefab at `path`,
+    /// directly (`true`) or through nested prefabs (`false`).
+    pub fn prefab_instances(&mut self, path: &str) -> EditorResult<Vec<(EntityId, bool)>> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        let roots = self.prefabs.instances_depending_on(&self.world, &path);
+        Ok(roots
+            .into_iter()
+            .map(|r| {
+                let direct = self
+                    .world
+                    .get::<ember_runtime::core::PrefabInstance>(r)
+                    .is_some_and(|i| i.path == path);
+                (r, direct)
+            })
+            .collect())
+    }
+
+    // ------------------------------------------------------------ prefab mode
+
+    /// The prefab open for editing, if any.
+    pub fn prefab_mode(&self) -> Option<&str> {
+        self.prefab_mode.as_ref().map(|m| m.path.as_str())
+    }
+
+    /// Documents with unsaved changes: the edited scene or prefab, and the
+    /// scene waiting behind a prefab open for editing.
+    pub fn unsaved_documents(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.dirty {
+            out.push(self.scene_path.clone());
+        }
+        if let Some(m) = &self.prefab_mode
+            && m.scene.dirty
+        {
+            out.push(m.scene.path.clone());
+        }
+        out
+    }
+
+    /// `true` if any document has unsaved changes (see
+    /// [`EditorCore::unsaved_documents`]).
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.dirty || self.prefab_mode.as_ref().is_some_and(|m| m.scene.dirty)
+    }
+
+    /// Saves everything: a prefab open for editing (which is then closed)
+    /// and the scene. Returns the saved paths.
+    pub fn save_all(&mut self) -> EditorResult<Vec<String>> {
+        let mut saved = Vec::new();
+        if self.prefab_mode.is_some() {
+            saved.push(self.save_prefab()?);
+            self.close_prefab(false)?;
+        }
+        saved.push(self.save_scene(None)?);
+        Ok(saved)
+    }
+
+    /// Opens a prefab for editing: the scene waits (with its selection and
+    /// undo history) and the prefab becomes the edited document, with
+    /// prefabs nested in it as linked instances. `scene.save` (or
+    /// [`EditorCore::save_prefab`]) writes the prefab and updates the
+    /// scene's instances; [`EditorCore::close_prefab`] returns to the scene.
+    /// Returns the prefab's root entity.
+    pub fn open_prefab(&mut self, path: &str) -> EditorResult<EntityId> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        if self.play.is_some() {
+            return Err(EditorError::State(
+                "stop play mode before editing a prefab".into(),
+            ));
+        }
+        if let Some(m) = &self.prefab_mode {
+            if m.path == path {
+                return Ok(m.root);
+            }
+            if self.dirty {
+                return Err(EditorError::State(format!(
+                    "save or close `{}` before opening another prefab",
+                    m.path
+                )));
+            }
+            self.close_prefab(false)?;
+        }
+        self.end_edit();
+        let (world, root, warnings) = self.prefabs.edit_world(&path).map_err(prefab_error)?;
+        let header = self
+            .prefabs
+            .load(&path)
+            .map(|p| p.header.clone())
+            .unwrap_or_default();
+        for w in warnings.into_iter().chain(self.prefabs.take_warnings()) {
+            self.log.warn("editor", format!("{path}: {w}"));
+        }
+        // Instances in the scene record their overrides before it waits.
+        self.prefabs.sync_all(&mut self.world);
+        let name = world.name(root);
+        let scene = StashedScene {
+            world: std::mem::replace(&mut self.world, world),
+            settings: self.settings.clone(),
+            path: std::mem::replace(&mut self.scene_path, path.clone()),
+            name: std::mem::replace(&mut self.scene_name, name),
+            header: std::mem::take(&mut self.scene_header),
+            selection: std::mem::take(&mut self.selection),
+            history: std::mem::replace(&mut self.history, History::new(256)),
+            dirty: std::mem::replace(&mut self.dirty, false),
+            mtime: self.scene_mtime.take(),
+        };
+        self.selection.set(Some(root));
+        self.prefab_mode = Some(PrefabMode {
+            path: path.clone(),
+            root,
+            header,
+            scene,
+            changed: BTreeSet::new(),
+        });
+        self.log.info("editor", format!("editing prefab {path}"));
+        Ok(root)
+    }
+
+    /// Saves the prefab open for editing and updates the instances of the
+    /// waiting scene (an undoable step of the scene that also restores the
+    /// prefab file). Returns the prefab path.
+    pub fn save_prefab(&mut self) -> EditorResult<String> {
+        self.end_edit();
+        let Some(mode) = &mut self.prefab_mode else {
+            return Err(EditorError::State("no prefab is open for editing".into()));
+        };
+        let path = mode.path.clone();
+        let (prefab, text) = self
+            .prefabs
+            .document_from_edit_world(&mut self.world, &path, mode.root, &mode.header)
+            .map_err(prefab_error)?;
+        let stash = &mut mode.scene;
+        // The scene's instances record their overrides against the old
+        // prefab, then follow the new one.
+        self.prefabs.sync_all(&mut stash.world);
+        let before = Snapshot::capture(&stash.world, &stash.settings);
+        let old = self.assets.read(&path).ok();
+        write_project_file(&self.assets, &path, text.as_bytes())?;
+        self.prefabs.store(&path, prefab, &text);
+        let _ = self.prefabs.rebuild_dependents(&mut stash.world, &path);
+        self.prefabs.sync_all(&mut stash.world);
+        let after = Snapshot::capture(&stash.world, &stash.settings);
+        let file = FileChange {
+            path: path.clone(),
+            before: old,
+            after: Some(text.into_bytes()),
+        };
+        if let Some(change) =
+            Change::diff_with_files(format!("Edit prefab {path}"), &before, &after, vec![file])
+        {
+            stash.history.push(change);
+        }
+        self.dirty = false;
+        self.log.info("editor", format!("saved prefab {path}"));
+        Ok(path)
+    }
+
+    /// Leaves prefab edit mode (saving first if `save`; unsaved changes are
+    /// discarded otherwise) and returns to the scene.
+    pub fn close_prefab(&mut self, save: bool) -> EditorResult<()> {
+        if self.prefab_mode.is_none() {
+            return Err(EditorError::State("no prefab is open for editing".into()));
+        }
+        if save {
+            self.save_prefab()?;
+        }
+        let Some(mode) = self.prefab_mode.take() else {
+            return Ok(());
+        };
+        let s = mode.scene;
+        self.world = s.world;
+        self.settings = s.settings;
+        self.scene_path = s.path;
+        self.scene_name = s.name;
+        self.scene_header = s.header;
+        self.selection = s.selection;
+        self.history = s.history;
+        self.dirty = s.dirty;
+        self.scene_mtime = s.mtime;
+        self.pending = None;
+        // Prefabs that changed while the scene waited (on disk, or written by
+        // edits inside the prefab): its instances follow. Their overrides
+        // were recorded when the prefab was opened. This happens outside the
+        // scene's undo history, which no longer matches and is cleared.
+        if !mode.changed.is_empty() {
+            let before = Snapshot::capture(&self.world, &self.settings);
+            for path in &mode.changed {
+                let _ = self.prefabs.rebuild_dependents(&mut self.world, path);
+            }
+            self.prefabs.sync_all(&mut self.world);
+            let after = Snapshot::capture(&self.world, &self.settings);
+            if Change::diff("", &before, &after).is_some() {
+                self.history.clear();
+                self.log.warn(
+                    "editor",
+                    format!(
+                        "{} changed while editing a prefab; the scene's instances were updated and its undo history was cleared",
+                        mode.changed.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
+        }
+        self.prune_selection();
+        self.log
+            .info("editor", format!("closed prefab {}", mode.path));
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ hot reload
+
+    /// Hot reload: notices changed asset files and reloads them. Prefabs
+    /// that changed on disk update their instances in the edited world (the
+    /// undo history is cleared if that changed anything, since its steps no
+    /// longer match the prefab); in play mode the running game reloads its
+    /// scripts, sounds, models and prefabs. Textures and models shown in
+    /// the viewport reload in the renderer by themselves. Returns the
+    /// changed paths.
+    pub fn poll_asset_changes(&mut self) -> Vec<String> {
+        if let Some(play) = &mut self.play {
+            let changed = play.sim.poll_asset_changes();
+            self.pump_play_log();
+            return changed;
+        }
+        let changed = self.prefabs.changed_paths();
+        if changed.is_empty() {
+            return changed;
+        }
+        // Overrides are recorded against the old versions first.
+        self.prefabs.sync_all(&mut self.world);
+        if let Some(mode) = &mut self.prefab_mode {
+            mode.changed.extend(changed.iter().cloned());
+        }
+        for p in &changed {
+            self.prefabs.invalidate(p);
+        }
+        self.end_edit();
+        let before = Snapshot::capture(&self.world, &self.settings);
+        for p in &changed {
+            let _ = self.prefabs.rebuild_dependents(&mut self.world, p);
+        }
+        self.prefabs.sync_all(&mut self.world);
+        let after = Snapshot::capture(&self.world, &self.settings);
+        if Change::diff("", &before, &after).is_some() {
+            self.history.clear();
+            self.log.warn(
+                "editor",
+                format!(
+                    "{} changed on disk; instances were updated and the undo history was cleared",
+                    changed.join(", ")
+                ),
+            );
+        }
+        for p in &changed {
+            self.log.info("editor", format!("reloaded {p}"));
+        }
+        self.prune_selection();
+        changed
+    }
+
+    /// Writes a project file for an automation client. Writing a prefab
+    /// used in the edited world updates its instances as one undoable step
+    /// (the file included); any other file is written as is.
+    pub fn write_asset(&mut self, path: &str, bytes: &[u8]) -> EditorResult<()> {
+        let normalized = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        let used = normalized.ends_with(".prefab.ron")
+            && self.play.is_none()
+            && !self
+                .prefabs
+                .instances_depending_on(&self.world, &normalized)
+                .is_empty();
+        if !used {
+            self.write_asset_bytes(&normalized, bytes)?;
+            self.prefabs.invalidate(&normalized);
+            return Ok(());
+        }
+        self.edit_assets(&format!("Edit prefab {normalized}"), |w, prefabs, files| {
+            prefabs.sync_all(w);
+            files.write(&normalized, bytes)?;
+            prefabs.invalidate(&normalized);
+            prefabs
+                .rebuild_dependents(w, &normalized)
+                .map_err(prefab_error)?;
+            Ok(())
+        })
+    }
+}

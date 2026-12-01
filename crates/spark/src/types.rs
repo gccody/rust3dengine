@@ -1,12 +1,30 @@
 //! The Spark static type system.
+//!
+//! Built-in types are plain enum variants. User-declared `struct` and `enum`
+//! types are described by shared [`StructType`] / [`EnumType`] descriptors:
+//! the compiler creates one descriptor per declaration and every value of the
+//! type points at it, which is what lets `print` show field and variant names
+//! and lets hosts check a value's type at the boundary.
+//!
+//! Type identity is **structural**: two descriptors are the same type when
+//! they name the same declaration (module path and name) with the same field
+//! names and field types. This is what hot reload and cross-script messages
+//! need — two scripts that import the same module agree on its types even
+//! though each compilation creates its own descriptors — while a change of a
+//! struct's layout makes the old and new descriptors different types. A
+//! precomputed fingerprint keeps the comparison cheap.
 
+use crate::value::{EnumValue, StructValue, Value};
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 /// A Spark type.
 ///
 /// Scalars, vectors, quaternions and entity handles are *value types* stored
-/// inline in a VM register. `str` and arrays are reference-counted heap
-/// values (see [`Value`](crate::Value)).
+/// inline in a VM register. `str`, arrays, maps, structs and enums are
+/// reference-counted heap values (see [`Value`](crate::Value)); structs and
+/// enums nevertheless have value semantics (copy on write).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     /// No value (`unit`); the return type of functions without `-> T`.
@@ -29,6 +47,350 @@ pub enum Type {
     Entity,
     /// `[T]` — growable array with reference semantics.
     Array(Box<Type>),
+    /// `{K: V}` — ordered map with reference semantics. Keys are `int`,
+    /// `str`, `bool` or `entity`.
+    Map(Box<Type>, Box<Type>),
+    /// A user-declared `struct` (value semantics).
+    Struct(Rc<StructType>),
+    /// A user-declared `enum` (value semantics).
+    Enum(Rc<EnumType>),
+}
+
+/// One field of a [`StructType`].
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    pub(crate) name: Rc<str>,
+    pub(crate) ty: Type,
+    /// The declared default (a constant) or the type's default.
+    pub(crate) default: Value,
+}
+
+impl FieldDef {
+    /// Field name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Field type.
+    #[must_use]
+    pub fn ty(&self) -> &Type {
+        &self.ty
+    }
+
+    /// Value used when a struct literal omits the field.
+    #[must_use]
+    pub fn default(&self) -> &Value {
+        &self.default
+    }
+}
+
+/// Descriptor of a user-declared `struct` type.
+pub struct StructType {
+    pub(crate) name: String,
+    pub(crate) module: String,
+    pub(crate) fields: Vec<FieldDef>,
+    pub(crate) fingerprint: u64,
+    /// Nesting depth of values of this type (see [`type_depth`]).
+    pub(crate) depth: u32,
+}
+
+impl StructType {
+    /// Creates a descriptor. `module` is the path of the declaring script.
+    pub(crate) fn new(name: String, module: String, fields: Vec<FieldDef>) -> Self {
+        let mut h = Fnv::new();
+        h.write_str("struct");
+        h.write_str(&module);
+        h.write_str(&name);
+        for f in &fields {
+            h.write_str(&f.name);
+            h.write_u64(type_fingerprint(&f.ty));
+        }
+        let fingerprint = h.finish();
+        let depth = 1 + fields.iter().map(|f| type_depth(&f.ty)).max().unwrap_or(0);
+        Self {
+            name,
+            module,
+            fields,
+            fingerprint,
+            depth,
+        }
+    }
+
+    /// The declared name (`Point`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Path of the module that declares the type.
+    #[must_use]
+    pub fn module(&self) -> &str {
+        &self.module
+    }
+
+    /// Fields in declaration order.
+    #[must_use]
+    pub fn fields(&self) -> &[FieldDef] {
+        &self.fields
+    }
+
+    /// Index of the field called `name`.
+    #[must_use]
+    pub fn field_index(&self, name: &str) -> Option<usize> {
+        self.fields.iter().position(|f| &*f.name == name)
+    }
+
+    /// A struct value with every field at its default.
+    pub(crate) fn default_value(self: &Rc<Self>) -> Value {
+        let fields = self.fields.iter().map(field_default).collect();
+        Value::Struct(Rc::new(StructValue {
+            ty: Rc::clone(self),
+            fields,
+        }))
+    }
+}
+
+/// Default of a field: arrays and maps are created fresh so that no two
+/// values ever share one.
+fn field_default(f: &FieldDef) -> Value {
+    match &f.ty {
+        Type::Array(_) | Type::Map(..) => f.ty.default_value(),
+        _ => f.default.clone(),
+    }
+}
+
+impl fmt::Debug for StructType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("StructType");
+        d.field("name", &self.name).field("module", &self.module);
+        let fields: Vec<String> = self
+            .fields
+            .iter()
+            .map(|x| format!("{}: {}", x.name, x.ty))
+            .collect();
+        d.field("fields", &fields).finish()
+    }
+}
+
+impl PartialEq for StructType {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.fingerprint == other.fingerprint
+                && self.name == other.name
+                && self.module == other.module
+                && self.fields.len() == other.fields.len()
+                && self
+                    .fields
+                    .iter()
+                    .zip(&other.fields)
+                    .all(|(a, b)| a.name == b.name && a.ty == b.ty))
+    }
+}
+
+impl Eq for StructType {}
+
+impl Hash for StructType {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.fingerprint);
+    }
+}
+
+/// One variant of an [`EnumType`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariantDef {
+    pub(crate) name: Rc<str>,
+    pub(crate) fields: Vec<Type>,
+}
+
+impl VariantDef {
+    /// Variant name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Payload types (empty for unit variants).
+    #[must_use]
+    pub fn fields(&self) -> &[Type] {
+        &self.fields
+    }
+}
+
+/// Descriptor of a user-declared `enum` type.
+pub struct EnumType {
+    pub(crate) name: String,
+    pub(crate) module: String,
+    pub(crate) variants: Vec<VariantDef>,
+    pub(crate) fingerprint: u64,
+    /// Nesting depth of values of this type (see [`type_depth`]).
+    pub(crate) depth: u32,
+}
+
+impl EnumType {
+    /// Creates a descriptor. `module` is the path of the declaring script.
+    pub(crate) fn new(name: String, module: String, variants: Vec<VariantDef>) -> Self {
+        let mut h = Fnv::new();
+        h.write_str("enum");
+        h.write_str(&module);
+        h.write_str(&name);
+        for v in &variants {
+            h.write_str(&v.name);
+            h.write_u64(v.fields.len() as u64);
+            for t in &v.fields {
+                h.write_u64(type_fingerprint(t));
+            }
+        }
+        let fingerprint = h.finish();
+        let depth = 1 + variants
+            .iter()
+            .flat_map(|v| v.fields.iter().map(type_depth))
+            .max()
+            .unwrap_or(0);
+        Self {
+            name,
+            module,
+            variants,
+            fingerprint,
+            depth,
+        }
+    }
+
+    /// The declared name (`State`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Path of the module that declares the type.
+    #[must_use]
+    pub fn module(&self) -> &str {
+        &self.module
+    }
+
+    /// Variants in declaration order (the index is the variant's tag).
+    #[must_use]
+    pub fn variants(&self) -> &[VariantDef] {
+        &self.variants
+    }
+
+    /// Tag of the variant called `name`.
+    #[must_use]
+    pub fn variant_index(&self, name: &str) -> Option<usize> {
+        self.variants.iter().position(|v| &*v.name == name)
+    }
+
+    /// Builds a variant value with the given payload.
+    pub(crate) fn make(self: &Rc<Self>, tag: u32, payload: Box<[Value]>) -> Value {
+        Value::Enum(Rc::new(EnumValue {
+            ty: Rc::clone(self),
+            tag,
+            payload,
+        }))
+    }
+
+    /// The first variant with default payload values.
+    pub(crate) fn default_value(self: &Rc<Self>) -> Value {
+        let payload = self
+            .variants
+            .first()
+            .map(|v| v.fields.iter().map(Type::default_value).collect())
+            .unwrap_or_default();
+        self.make(0, payload)
+    }
+}
+
+impl fmt::Debug for EnumType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variants: Vec<&str> = self.variants.iter().map(|v| &*v.name).collect();
+        f.debug_struct("EnumType")
+            .field("name", &self.name)
+            .field("module", &self.module)
+            .field("variants", &variants)
+            .finish()
+    }
+}
+
+impl PartialEq for EnumType {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.fingerprint == other.fingerprint
+                && self.name == other.name
+                && self.module == other.module
+                && self.variants == other.variants)
+    }
+}
+
+impl Eq for EnumType {}
+
+impl Hash for EnumType {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.fingerprint);
+    }
+}
+
+/// 64-bit FNV-1a, used for type fingerprints (deterministic on every
+/// platform and toolchain).
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 ^= u64::from(*b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_bytes(s.as_bytes());
+        self.write_bytes(&[0xff]);
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// How deeply values of a type nest (scalars 1, `[int]` 2, a struct one more
+/// than its deepest field). The compiler bounds it, which bounds the
+/// recursion of every operation on values (copying, comparing, printing,
+/// dropping).
+pub(crate) fn type_depth(t: &Type) -> u32 {
+    match t {
+        Type::Struct(s) => s.depth,
+        Type::Enum(e) => e.depth,
+        Type::Array(e) => type_depth(e).saturating_add(1),
+        Type::Map(k, v) => type_depth(k).max(type_depth(v)).saturating_add(1),
+        _ => 1,
+    }
+}
+
+/// Structural fingerprint of a type.
+fn type_fingerprint(t: &Type) -> u64 {
+    let mut h = Fnv::new();
+    match t {
+        Type::Struct(s) => return s.fingerprint,
+        Type::Enum(e) => return e.fingerprint,
+        Type::Array(e) => {
+            h.write_str("[]");
+            h.write_u64(type_fingerprint(e));
+        }
+        Type::Map(k, v) => {
+            h.write_str("{}");
+            h.write_u64(type_fingerprint(k));
+            h.write_u64(type_fingerprint(v));
+        }
+        other => h.write_str(&other.to_string()),
+    }
+    h.finish()
 }
 
 impl Type {
@@ -38,7 +400,13 @@ impl Type {
         Type::Array(Box::new(elem))
     }
 
-    /// Resolves a named (non-array) type as written in source.
+    /// Convenience constructor for `{key: value}`.
+    #[must_use]
+    pub fn map(key: Type, value: Type) -> Type {
+        Type::Map(Box::new(key), Box::new(value))
+    }
+
+    /// Resolves a named built-in (non-array) type as written in source.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Type> {
         Some(match name {
@@ -55,6 +423,11 @@ impl Type {
         })
     }
 
+    /// Names of the built-in named types.
+    pub(crate) const BUILTIN_NAMES: &'static [&'static str] = &[
+        "unit", "bool", "int", "float", "str", "vec2", "vec3", "quat", "entity",
+    ];
+
     /// Returns `true` for `int` and `float`.
     #[must_use]
     pub fn is_numeric(&self) -> bool {
@@ -62,10 +435,19 @@ impl Type {
     }
 
     /// Returns `true` if values of this type are reference counted
-    /// (`str` and arrays).
+    /// (`str`, arrays, maps, structs and enums).
     #[must_use]
     pub fn is_heap(&self) -> bool {
-        matches!(self, Type::Str | Type::Array(_))
+        matches!(
+            self,
+            Type::Str | Type::Array(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_)
+        )
+    }
+
+    /// Returns `true` if the type may be used as a map key.
+    #[must_use]
+    pub fn is_map_key(&self) -> bool {
+        matches!(self, Type::Int | Type::Str | Type::Bool | Type::Entity)
     }
 
     /// Returns `true` for types whose values have `x`/`y`/... components.
@@ -88,7 +470,8 @@ impl Type {
         }
     }
 
-    /// Returns `true` if the type can be used for an `export var`.
+    /// Returns `true` if the type can be used for an `export var` directly
+    /// (structs whose leaves are exportable are exported field by field).
     #[must_use]
     pub fn is_exportable(&self) -> bool {
         matches!(
@@ -104,11 +487,28 @@ impl Type {
         )
     }
 
-    /// The zero/default value of the type: `0`, `0.0`, `false`, `""`, zero
-    /// vectors, the identity quaternion, the invalid entity, an empty array.
+    /// Returns `true` if `==` is defined for the type: scalars, strings,
+    /// vectors, quaternions, entities, and structs/enums made only of such
+    /// types (arrays and maps cannot be compared).
     #[must_use]
-    pub fn default_value(&self) -> crate::Value {
-        use crate::Value;
+    pub fn is_comparable(&self) -> bool {
+        match self {
+            Type::Unit | Type::Array(_) | Type::Map(..) => false,
+            Type::Struct(s) => s.fields.iter().all(|f| f.ty.is_comparable()),
+            Type::Enum(e) => e
+                .variants
+                .iter()
+                .all(|v| v.fields.iter().all(Type::is_comparable)),
+            _ => true,
+        }
+    }
+
+    /// The zero/default value of the type: `0`, `0.0`, `false`, `""`, zero
+    /// vectors, the identity quaternion, the invalid entity, an empty array
+    /// or map, a struct with every field at its default, or an enum's first
+    /// variant (with default payload).
+    #[must_use]
+    pub fn default_value(&self) -> Value {
         match self {
             Type::Unit => Value::Unit,
             Type::Bool => Value::Bool(false),
@@ -120,6 +520,9 @@ impl Type {
             Type::Quat => Value::Quat(glam::Quat::IDENTITY),
             Type::Entity => Value::Entity(crate::INVALID_ENTITY),
             Type::Array(_) => Value::array(Vec::new()),
+            Type::Map(..) => Value::empty_map(),
+            Type::Struct(s) => s.default_value(),
+            Type::Enum(e) => e.default_value(),
         }
     }
 }
@@ -137,6 +540,9 @@ impl fmt::Display for Type {
             Type::Quat => f.write_str("quat"),
             Type::Entity => f.write_str("entity"),
             Type::Array(e) => write!(f, "[{e}]"),
+            Type::Map(k, v) => write!(f, "{{{k}: {v}}}"),
+            Type::Struct(s) => f.write_str(&s.name),
+            Type::Enum(e) => f.write_str(&e.name),
         }
     }
 }
@@ -147,13 +553,12 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for name in [
-            "unit", "bool", "int", "float", "str", "vec2", "vec3", "quat", "entity",
-        ] {
-            assert_eq!(Type::from_name(name).unwrap().to_string(), name);
+        for name in Type::BUILTIN_NAMES {
+            assert_eq!(Type::from_name(name).unwrap().to_string(), *name);
         }
         assert_eq!(Type::from_name("nope"), None);
         assert_eq!(Type::array(Type::array(Type::Int)).to_string(), "[[int]]");
+        assert_eq!(Type::map(Type::Str, Type::Int).to_string(), "{str: int}");
     }
 
     #[test]
@@ -161,6 +566,7 @@ mod tests {
         assert!(Type::Int.is_numeric() && Type::Float.is_numeric());
         assert!(!Type::Vec3.is_numeric());
         assert!(Type::Str.is_heap() && Type::array(Type::Int).is_heap());
+        assert!(Type::map(Type::Int, Type::Int).is_heap());
         assert!(!Type::Vec3.is_heap());
         assert_eq!(Type::Quat.component_count(), Some(4));
         assert_eq!(Type::Int.component_count(), None);
@@ -168,6 +574,64 @@ mod tests {
         assert!(Type::Entity.is_exportable());
         assert!(!Type::array(Type::Int).is_exportable());
         assert!(!Type::Unit.is_exportable());
+        assert!(Type::Str.is_map_key() && !Type::Float.is_map_key());
+        assert!(!Type::array(Type::Int).is_comparable());
+    }
+
+    fn point(module: &str, fields: &[(&str, Type)]) -> Rc<StructType> {
+        Rc::new(StructType::new(
+            "Point".into(),
+            module.into(),
+            fields
+                .iter()
+                .map(|(n, t)| FieldDef {
+                    name: Rc::from(*n),
+                    ty: t.clone(),
+                    default: t.default_value(),
+                })
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn struct_identity_is_structural() {
+        let a = point("a.spk", &[("x", Type::Float), ("y", Type::Float)]);
+        let b = point("a.spk", &[("x", Type::Float), ("y", Type::Float)]);
+        let moved = point("b.spk", &[("x", Type::Float), ("y", Type::Float)]);
+        let changed = point("a.spk", &[("x", Type::Float), ("z", Type::Float)]);
+        assert_eq!(Type::Struct(a.clone()), Type::Struct(b));
+        assert_ne!(Type::Struct(a.clone()), Type::Struct(moved));
+        assert_ne!(Type::Struct(a.clone()), Type::Struct(changed));
+        assert_eq!(Type::Struct(a.clone()).to_string(), "Point");
+        assert!(Type::Struct(a.clone()).is_comparable());
+        assert_eq!(a.field_index("y"), Some(1));
+        let v = Type::Struct(a).default_value();
+        assert_eq!(v.to_string(), "Point { x: 0.0, y: 0.0 }");
+    }
+
+    #[test]
+    fn enum_identity_and_defaults() {
+        let mk = |second: &str| {
+            Rc::new(EnumType::new(
+                "State".into(),
+                "m.spk".into(),
+                vec![
+                    VariantDef {
+                        name: Rc::from("Idle"),
+                        fields: vec![],
+                    },
+                    VariantDef {
+                        name: Rc::from(second),
+                        fields: vec![Type::Entity],
+                    },
+                ],
+            ))
+        };
+        assert_eq!(Type::Enum(mk("Chase")), Type::Enum(mk("Chase")));
+        assert_ne!(Type::Enum(mk("Chase")), Type::Enum(mk("Flee")));
+        let e = mk("Chase");
+        assert_eq!(e.variant_index("Chase"), Some(1));
+        assert_eq!(Type::Enum(e).default_value().to_string(), "State.Idle");
     }
 
     #[test]
@@ -183,5 +647,9 @@ mod tests {
             Value::Entity(crate::INVALID_ENTITY)
         );
         assert_eq!(Type::Str.default_value(), Value::str(""));
+        assert_eq!(
+            Type::map(Type::Str, Type::Int).default_value().to_string(),
+            "{}"
+        );
     }
 }

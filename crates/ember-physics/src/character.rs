@@ -11,7 +11,7 @@
 //! pose is read from the ECS, not from rapier, so several moves in one frame
 //! compose correctly.
 
-use ember_core::glam::Vec3;
+use ember_core::glam::{Quat, Vec3};
 use ember_core::{CharacterController, Collider, EntityId, MeshCollider, Transform, World};
 use rapier3d::control::{
     CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController,
@@ -34,6 +34,10 @@ const NO_PLATFORM_FRICTION: f32 = 0.0;
 /// Longest time step accepted by [`Physics::move_character`] (s).
 pub const MAX_CHARACTER_DT: f32 = 1.0;
 
+/// Longest motion accepted by one [`Physics::move_character`] call (m); a
+/// larger `velocity * dt` is a scripting bug, not a move.
+pub const MAX_CHARACTER_MOTION: f32 = 1000.0;
+
 /// Result of one character move.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterMove {
@@ -44,6 +48,11 @@ pub struct CharacterMove {
     /// Standing on (or against) ground steeper than the controller's
     /// `min_slide_degrees`.
     pub sliding: bool,
+    /// Touched a wall (a surface steeper than the climbable slope) during
+    /// the move.
+    pub on_wall: bool,
+    /// Touched a ceiling (a surface facing down) during the move.
+    pub on_ceiling: bool,
 }
 
 /// Ground contact remembered between moves (for platform riding).
@@ -51,6 +60,8 @@ pub struct CharacterMove {
 pub(crate) struct CharacterState {
     pub(crate) grounded: bool,
     pub(crate) sliding: bool,
+    pub(crate) on_wall: bool,
+    pub(crate) on_ceiling: bool,
     /// The non-fixed body under the character, if any.
     pub(crate) platform: Option<EntityId>,
     /// World point where the character touches the platform.
@@ -111,6 +122,11 @@ struct Resolved {
 ///    climbing a step or slope in the walk pays for the fall, and the fall
 ///    stops at the first contact: sliding it would drag a character resting
 ///    on a step's edge back down, where it could never finish the climb.
+///
+/// Hits of the walk go to `collisions` (they push dynamic bodies); hits of
+/// the fall and slide go to `contacts` only: standing on a body is its
+/// weight, applied separately, not a push.
+///
 /// 3. **Slide**: when the fall is blocked by ground steeper than
 ///    `min_slide_degrees` (judged by a ray from the character's centre, so a
 ///    step edge under the character's rim does not count), the rest of the
@@ -126,6 +142,7 @@ fn resolve_move(
     min_slide_degrees: f32,
     skin: f32,
     collisions: &mut Vec<CharacterCollision>,
+    contacts: &mut Vec<CharacterCollision>,
 ) -> Resolved {
     let up = from_rp(kcc.up);
     let walk = kcc.move_shape(
@@ -165,7 +182,7 @@ fn resolve_move(
         &**shape,
         &at,
         to_rp(vertical),
-        |c| collisions.push(c),
+        |c| contacts.push(c),
     );
     let dropped = from_rp(drop.translation);
     translation += dropped;
@@ -204,7 +221,7 @@ fn resolve_move(
         &**shape,
         &at,
         to_rp(along),
-        |c| collisions.push(c),
+        |c| contacts.push(c),
     );
     translation += from_rp(slide.translation);
     Resolved {
@@ -237,6 +254,12 @@ impl Physics {
                 "character dt must be in (0, {MAX_CHARACTER_DT}], got {dt}"
             )));
         }
+        let motion = (velocity * dt).length();
+        if motion.is_nan() || motion > MAX_CHARACTER_MOTION {
+            return Err(PhysicsError::InvalidArgument(format!(
+                "a character moves at most {MAX_CHARACTER_MOTION} m per call, asked for {motion} m"
+            )));
+        }
         if !world.contains(id) {
             return Err(PhysicsError::NoSuchEntity(id));
         }
@@ -256,8 +279,13 @@ impl Physics {
         let kcc = controller(&settings)?;
         let global = world.compute_global_transform(id).0;
         let (scale, rotation, translation) = global.to_scale_rotation_translation();
-        if !(scale.is_finite() && translation.is_finite() && rotation.is_finite()) {
+        if !(scale.is_finite() && translation.is_finite()) {
             return Err(PhysicsError::NonFinite("character transform"));
+        }
+        if scale.abs().min_element() < 1e-6 {
+            return Err(PhysicsError::InvalidArgument(format!(
+                "entity {id} has a zero scale, so its character collider has no size"
+            )));
         }
         let rotation = rotation.normalize();
         let shape = primitive_shape(&collider.shape, scale);
@@ -269,17 +297,18 @@ impl Physics {
         };
         let start = translation + rotation * (offset * scale);
 
-        // Ride the platform: add the motion of the ground point.
-        let mut desired = velocity * dt;
+        // Ride the platform: the motion of the ground point.
+        let desired = velocity * dt;
         let previous = self.characters.get(&id).copied().unwrap_or_default();
-        if settings.ride_platforms
+        let carry = if settings.ride_platforms
             && previous.grounded
             && let Some(platform) = previous.platform
-            && let Some(v) = self.velocity_at_point(platform, previous.contact)
-            && v.is_finite()
+            && let Some(d) = self.platform_displacement(platform, previous.contact, dt)
         {
-            desired += v * dt;
-        }
+            self.bodies.get(&platform).map(|b| (b.handle, d))
+        } else {
+            None
+        };
 
         let own_body = body_entity_for(world, id).and_then(|b| self.bodies.get(&b));
         let own_body_handle = own_body.map(|s| s.handle);
@@ -302,8 +331,35 @@ impl Physics {
         let vertical = up * desired.dot(up);
         let lateral = desired - vertical;
         let mut collisions: Vec<CharacterCollision> = Vec::new();
-        let start_pose = pose(start, shape_rotation);
-        let movement = {
+        let mut contacts: Vec<CharacterCollision> = Vec::new();
+        let mut start_pose = pose(start, shape_rotation);
+        // Carried by the platform: the platform itself cannot block this
+        // motion (the character rests inside its skin gap on it, which made
+        // sweeps along it stick now and then), but walls still can.
+        let mut carried = Vec3::ZERO;
+        if let Some((platform, d)) = carry {
+            let not_platform =
+                move |_: rp::ColliderHandle, c: &rp::Collider| c.parent() != Some(platform);
+            let queries = self
+                .world
+                .query_pipeline_with_filter(filter.predicate(&not_platform));
+            let ride = KinematicCharacterController {
+                autostep: None,
+                snap_to_ground: None,
+                ..kcc
+            }
+            .move_shape(
+                NO_PLATFORM_FRICTION,
+                &queries,
+                &*shape,
+                &start_pose,
+                to_rp(d),
+                |c| collisions.push(c),
+            );
+            carried = from_rp(ride.translation);
+            start_pose.translation += ride.translation;
+        }
+        let mut movement = {
             let queries = self.world.query_pipeline_with_filter(filter);
             resolve_move(
                 &kcc,
@@ -315,8 +371,10 @@ impl Physics {
                 settings.min_slide_degrees,
                 settings.offset.max(1e-4),
                 &mut collisions,
+                &mut contacts,
             )
         };
+        movement.translation += carried;
         if settings.push_dynamic && !collisions.is_empty() && settings.mass > 0.0 {
             let rp::PhysicsWorld {
                 broad_phase,
@@ -370,6 +428,8 @@ impl Physics {
         let mut state = CharacterState {
             grounded: movement.grounded,
             sliding: false,
+            on_wall: false,
+            on_ceiling: false,
             platform: None,
             contact: end,
         };
@@ -389,12 +449,70 @@ impl Physics {
                 state.contact = hit.point;
             }
         }
+        // Contacts of the move: walls and ceilings.
+        let wall_cos = settings
+            .max_slope_degrees
+            .clamp(0.0, 90.0)
+            .to_radians()
+            .cos();
+        for c in collisions.iter().chain(&contacts) {
+            let along_up = from_rp(c.hit.normal1).normalize_or_zero().dot(up);
+            if along_up < -0.7 {
+                state.on_ceiling = true;
+            } else if along_up < wall_cos - 1e-3 {
+                state.on_wall = true;
+            }
+        }
+
+        // The character's weight rests on a dynamic body it stands on.
+        if settings.push_dynamic
+            && settings.mass > 0.0
+            && let Some(platform) = state.platform
+            && self
+                .bodies
+                .get(&platform)
+                .is_some_and(|b| b.authored.body_type == ember_core::BodyType::Dynamic)
+        {
+            let weight = -up * settings.mass * self.gravity().length() * dt;
+            if weight.is_finite() {
+                self.apply_impulse_at_point(platform, weight, state.contact);
+            }
+        }
+
         self.characters.insert(id, state);
         Ok(CharacterMove {
             translation: moved,
             grounded: state.grounded,
             sliding: state.sliding,
+            on_wall: state.on_wall,
+            on_ceiling: state.on_ceiling,
         })
+    }
+
+    /// How far the point `point` of a platform moves in `dt` at its current
+    /// linear and angular velocity — the exact rigid motion (rotation about
+    /// the centre of mass), so a character riding a turntable stays at its
+    /// radius instead of drifting outwards along the tangent.
+    fn platform_displacement(&self, platform: EntityId, point: Vec3, dt: f32) -> Option<Vec3> {
+        let state = self.bodies.get(&platform)?;
+        let body = self.world.bodies.get(state.handle)?;
+        let v = from_rp(body.linvel());
+        let w = from_rp(body.angvel());
+        let com = from_rp(body.center_of_mass());
+        let turn = Quat::from_scaled_axis(w * dt);
+        let moved = com + v * dt + turn * (point - com);
+        let d = moved - point;
+        d.is_finite().then_some(d)
+    }
+
+    /// Did the character touch a wall during its last move?
+    pub fn character_on_wall(&self, id: EntityId) -> bool {
+        self.characters.get(&id).is_some_and(|s| s.on_wall)
+    }
+
+    /// Did the character touch a ceiling during its last move?
+    pub fn character_on_ceiling(&self, id: EntityId) -> bool {
+        self.characters.get(&id).is_some_and(|s| s.on_ceiling)
     }
 
     /// Was the character standing on the ground after its last move?

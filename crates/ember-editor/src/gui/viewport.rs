@@ -44,6 +44,7 @@ fn forward_game_input(
     viewport: Rect,
 ) {
     let Some(play) = &mut core.play else { return };
+    let game_scale = ui.game_scale.max(0.25);
     let locked = play.sim.state.cursor_locked;
     let input = &mut play.sim.state.input;
     ctx.input(|i| {
@@ -87,6 +88,7 @@ fn forward_game_input(
                 egui::Event::MouseWheel { delta, .. } => {
                     input.add_scroll(Vec2::new(delta.x, delta.y))
                 }
+                egui::Event::Text(text) => input.push_text(text),
                 _ => {}
             }
         }
@@ -102,8 +104,12 @@ fn forward_game_input(
             }
         }
         if let Some(p) = i.pointer.latest_pos() {
-            let ppp = i.pixels_per_point;
-            let pos = Vec2::new((p.x - viewport.min.x) * ppp, (p.y - viewport.min.y) * ppp);
+            // Logical pixels, like `ui.screen_size()` and the HUD.
+            let to_game = i.pixels_per_point / game_scale;
+            let pos = Vec2::new(
+                (p.x - viewport.min.x) * to_game,
+                (p.y - viewport.min.y) * to_game,
+            );
             if locked {
                 input.set_mouse_position_only(pos);
             } else {

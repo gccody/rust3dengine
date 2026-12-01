@@ -1,0 +1,282 @@
+//! Editor support for gameplay services: where play mode keeps save games
+//! and preferences, and simulated gamepads / typed text for automated
+//! clients.
+//!
+//! Playing a game in the editor must never touch the save games of the
+//! shipped build on the developer's machine, or a test run would overwrite
+//! real progress (and real progress would leak into tests). Play mode
+//! therefore uses an in-memory store by default, kept for the whole editor
+//! session so "save, stop, play again, continue" works. Developers can opt
+//! into a project-local store (`<project>/.ember/saves`, persistent but
+//! still separate) or the real per-user store.
+
+use std::sync::Arc;
+
+use ember_runtime::core::input::{GamepadAxis, GamepadButton};
+use ember_runtime::core::save::{
+    FsSaveBackend, MemorySaveBackend, SaveBackend, SaveData, StoreKind,
+};
+use ember_runtime::core::userdata;
+
+use super::{EditorCore, EditorError, EditorResult, invalid};
+
+/// Longest text accepted by [`EditorCore::type_text`].
+pub const MAX_TYPED_TEXT: usize = 4096;
+
+/// Where play mode stores save games and preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaySaveMode {
+    /// In memory for the editor session (the default).
+    #[default]
+    Memory,
+    /// Files under `<project>/.ember/saves`.
+    Project,
+    /// The shipped game's real per-user data directory.
+    User,
+}
+
+impl PlaySaveMode {
+    /// Name used over RPC.
+    pub fn name(self) -> &'static str {
+        match self {
+            PlaySaveMode::Memory => "memory",
+            PlaySaveMode::Project => "project",
+            PlaySaveMode::User => "user",
+        }
+    }
+
+    /// Parses an RPC name.
+    pub fn from_name(name: &str) -> Option<PlaySaveMode> {
+        match name {
+            "memory" => Some(PlaySaveMode::Memory),
+            "project" => Some(PlaySaveMode::Project),
+            "user" => Some(PlaySaveMode::User),
+            _ => None,
+        }
+    }
+}
+
+/// Play-mode save storage state kept by [`EditorCore`].
+#[derive(Debug, Default)]
+pub struct PlaySaves {
+    mode: PlaySaveMode,
+    memory: MemorySaveBackend,
+}
+
+impl EditorCore {
+    /// Where play mode currently stores saves.
+    pub fn play_save_mode(&self) -> PlaySaveMode {
+        self.play_saves.mode
+    }
+
+    /// Chooses where play mode stores saves; takes effect at the next
+    /// `play.start`.
+    pub fn set_play_save_mode(&mut self, mode: PlaySaveMode) {
+        self.play_saves.mode = mode;
+    }
+
+    /// The backend play mode uses (see [`PlaySaveMode`]).
+    pub fn play_save_backend(&self) -> EditorResult<Arc<dyn SaveBackend>> {
+        Ok(match self.play_saves.mode {
+            PlaySaveMode::Memory => Arc::new(self.play_saves.memory.clone()),
+            PlaySaveMode::Project => Arc::new(FsSaveBackend::new(
+                self.project_dir.join(".ember").join("saves"),
+            )),
+            PlaySaveMode::User => {
+                let dir =
+                    userdata::game_data_dir(&self.manifest.data_identity()).ok_or_else(|| {
+                        EditorError::State("this platform has no per-user data directory".into())
+                    })?;
+                Arc::new(FsSaveBackend::new(userdata::saves_root(&dir)))
+            }
+        })
+    }
+
+    /// Slot names of a store.
+    pub fn save_slots(&self, store: StoreKind) -> EditorResult<Vec<String>> {
+        self.play_save_backend()?
+            .list(store)
+            .map_err(|e| EditorError::Io(e.to_string()))
+    }
+
+    /// Reads and decodes one slot (`None` if it does not exist).
+    pub fn read_save(&self, store: StoreKind, slot: &str) -> EditorResult<Option<SaveData>> {
+        let backend = self.play_save_backend()?;
+        let bytes = backend.read(store, slot).map_err(|e| match e {
+            ember_runtime::core::save::SaveError::InvalidSlot { .. } => invalid(e.to_string()),
+            other => EditorError::Io(other.to_string()),
+        })?;
+        bytes
+            .map(|b| SaveData::decode(&b).map_err(|e| EditorError::Io(e.to_string())))
+            .transpose()
+    }
+
+    /// Deletes every slot of the given stores; returns how many were
+    /// deleted. A running game keeps its in-memory copies until it loads.
+    pub fn clear_saves(&mut self, stores: &[StoreKind]) -> EditorResult<usize> {
+        let backend = self.play_save_backend()?;
+        let mut deleted = 0;
+        for &store in stores {
+            for slot in backend
+                .list(store)
+                .map_err(|e| EditorError::Io(e.to_string()))?
+            {
+                if backend
+                    .delete(store, &slot)
+                    .map_err(|e| EditorError::Io(e.to_string()))?
+                {
+                    deleted += 1;
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    fn play_input(&mut self) -> EditorResult<&mut ember_runtime::core::input::InputState> {
+        self.play
+            .as_mut()
+            .map(|p| &mut p.sim.state.input)
+            .ok_or_else(|| EditorError::State("not in play mode".into()))
+    }
+
+    /// Plugs in a simulated gamepad; returns its pad id.
+    pub fn connect_gamepad(&mut self, name: &str) -> EditorResult<u32> {
+        self.play_input()?
+            .connect_gamepad(name)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Unplugs a gamepad (held buttons are released).
+    pub fn disconnect_gamepad(&mut self, pad: u32) -> EditorResult<()> {
+        self.play_input()?
+            .disconnect_gamepad(pad)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Presses or releases a gamepad button.
+    pub fn gamepad_button(
+        &mut self,
+        pad: u32,
+        button: GamepadButton,
+        down: bool,
+    ) -> EditorResult<()> {
+        let input = self.play_input()?;
+        if down {
+            input.press_gamepad_button(pad, button)
+        } else {
+            input.release_gamepad_button(pad, button)
+        }
+        .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Sets a gamepad axis (clamped to the axis range).
+    pub fn gamepad_axis(&mut self, pad: u32, axis: GamepadAxis, value: f32) -> EditorResult<()> {
+        self.play_input()?
+            .set_gamepad_axis(pad, axis, value)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Types text into the running game (seen by `input.text()` next frame).
+    pub fn type_text(&mut self, text: &str) -> EditorResult<()> {
+        if text.len() > MAX_TYPED_TEXT {
+            return Err(invalid(format!(
+                "text is limited to {MAX_TYPED_TEXT} bytes per call"
+            )));
+        }
+        self.play_input()?.push_text(text);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_runtime::core::save::SaveValue;
+
+    fn project() -> (tempfile::TempDir, EditorCore) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        (dir, core)
+    }
+
+    #[test]
+    fn play_saves_stay_in_memory_across_sessions() {
+        let (dir, mut core) = project();
+        assert_eq!(core.play_save_mode(), PlaySaveMode::Memory);
+        core.start_play().unwrap();
+        let play = core.play.as_mut().unwrap();
+        play.sim
+            .state
+            .saves
+            .data
+            .set("coins", SaveValue::Int(5))
+            .unwrap();
+        play.sim.state.saves.commit("slot1").unwrap();
+        core.stop_play();
+        // Still there for the next play session, never on disk.
+        assert_eq!(core.save_slots(StoreKind::Saves).unwrap(), vec!["slot1"]);
+        core.start_play().unwrap();
+        let play = core.play.as_mut().unwrap();
+        assert!(play.sim.state.saves.load("slot1").unwrap());
+        core.stop_play();
+        let data = core.read_save(StoreKind::Saves, "slot1").unwrap().unwrap();
+        assert_eq!(data.get("coins"), Some(&SaveValue::Int(5)));
+        assert!(!dir.path().join(".ember/saves").exists());
+        assert!(core.read_save(StoreKind::Saves, "../x").is_err());
+        assert!(
+            core.read_save(StoreKind::Saves, "missing")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            core.clear_saves(&[StoreKind::Saves, StoreKind::Prefs])
+                .unwrap(),
+            1
+        );
+        assert!(core.save_slots(StoreKind::Saves).unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_mode_persists_in_the_project() {
+        let (dir, mut core) = project();
+        core.set_play_save_mode(PlaySaveMode::Project);
+        core.start_play().unwrap();
+        let play = core.play.as_mut().unwrap();
+        play.sim
+            .state
+            .saves
+            .set_pref("volume", SaveValue::Float(0.5))
+            .unwrap();
+        play.sim.state.saves.save_prefs().unwrap();
+        core.stop_play();
+        assert!(dir.path().join(".ember/saves/prefs/prefs.sav").is_file());
+        assert_eq!(core.save_slots(StoreKind::Prefs).unwrap(), vec!["prefs"]);
+        assert_eq!(PlaySaveMode::from_name("user"), Some(PlaySaveMode::User));
+        assert_eq!(PlaySaveMode::from_name("disk"), None);
+    }
+
+    #[test]
+    fn simulated_gamepads_and_text_need_play_mode() {
+        let (_dir, mut core) = project();
+        assert!(core.connect_gamepad("pad").is_err());
+        assert!(core.type_text("x").is_err());
+        core.start_play().unwrap();
+        let pad = core.connect_gamepad("pad").unwrap();
+        core.gamepad_button(pad, GamepadButton::South, true)
+            .unwrap();
+        core.gamepad_axis(pad, GamepadAxis::LeftX, 0.5).unwrap();
+        assert!(
+            core.gamepad_axis(pad, GamepadAxis::LeftX, f32::NAN)
+                .is_err()
+        );
+        assert!(core.gamepad_button(7, GamepadButton::South, true).is_err());
+        core.type_text("hi").unwrap();
+        assert!(core.type_text(&"x".repeat(MAX_TYPED_TEXT + 1)).is_err());
+        let input = &core.play.as_ref().unwrap().sim.state.input;
+        assert!(input.gamepad_button_down(pad, GamepadButton::South));
+        assert_eq!(input.text(), "hi");
+        core.disconnect_gamepad(pad).unwrap();
+        assert!(core.disconnect_gamepad(pad).is_err());
+    }
+}

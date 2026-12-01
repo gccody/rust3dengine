@@ -119,6 +119,8 @@ pub enum PendingAction {
     OpenProject(Option<PathBuf>),
     /// Start a new scene.
     NewScene,
+    /// Leave prefab edit mode and return to the scene.
+    ClosePrefab,
 }
 
 /// Deferred actions requiring GPU resources or whole-app state.
@@ -169,6 +171,8 @@ pub struct ScriptDoc {
     pub find: Option<String>,
     /// Move keyboard focus to the find field on the next frame.
     pub focus_find: bool,
+    /// Open completion list: candidates and the highlighted index.
+    pub completion: Option<(Vec<super::completion::Item>, usize)>,
 }
 
 impl ScriptDoc {
@@ -331,6 +335,9 @@ pub struct UiState {
     pub viewport_rect: Rect,
     /// Viewport size in physical pixels.
     pub viewport_pixels: (u32, u32),
+    /// The window's display scale factor: the running game sees the view in
+    /// logical pixels (physical / this), like in the exported player.
+    pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
     /// Active gizmo drag: (drag, entity) for each moved root.
@@ -374,6 +381,8 @@ pub struct UiState {
     pub clipboard: Option<String>,
     /// Per-component value clipboard (component name, JSON).
     pub component_clipboard: Option<(String, serde_json::Value)>,
+    /// Linked prefab UI state (cached overrides).
+    pub prefab: super::prefab_ui::PrefabUi,
     /// Size of the egui screen in points (for dialogs).
     pub screen: EVec2,
     /// A scene-settings edit is in progress (one undo step per interaction).
@@ -482,6 +491,7 @@ impl Default for UiState {
             dialog: None,
             viewport_rect: Rect::from_min_size(Pos2::ZERO, EVec2::new(640.0, 480.0)),
             viewport_pixels: (640, 480),
+            game_scale: 1.0,
             game_input: false,
             drag: None,
             hovered_axis: None,
@@ -506,6 +516,7 @@ impl Default for UiState {
             renaming: None,
             clipboard: None,
             component_clipboard: None,
+            prefab: Default::default(),
             screen: EVec2::new(1280.0, 720.0),
             inspector_world_editing: false,
             tab_requests: Vec::new(),

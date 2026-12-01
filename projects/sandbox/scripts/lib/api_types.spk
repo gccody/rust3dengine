@@ -1,0 +1,21 @@
+// Shared types for `api_test.spk`: imported modules may declare functions,
+// constants, structs and enums (but no per-entity variables).
+
+const MAX_HP = 100
+
+struct Stats {
+    hp: int = MAX_HP
+    speed: float = 2.5
+    pos: vec3
+
+    fn alive() -> bool { return this.hp > 0 }
+    mut fn damage(amount: int) { this.hp = math.max(this.hp - amount, 0) }
+}
+
+// The message type `api_test.spk` sends to itself.
+enum Probe {
+    Ping(int)
+    Pong
+}
+
+fn clamp_hp(hp: int) -> int { return math.clamp(hp, 0, MAX_HP) }

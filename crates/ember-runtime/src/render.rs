@@ -3,7 +3,8 @@
 //! [`SceneRenderer`] owns a [`Renderer`] plus caches of GPU resources
 //! created from assets (primitive meshes, glTF models, textures, the
 //! environment HDRI). Each frame it extracts draws, lights and debug lines
-//! from a [`World`] and submits one [`FrameDesc`].
+//! from a [`World`] and submits one [`FrameDesc`]. Entities that are not
+//! active in the hierarchy ([`ember_core::activation`]) are not extracted.
 //!
 //! Entities are drawn with [`render_transform`]: physics bodies (and
 //! everything attached to them) at the pose interpolated between the last
@@ -20,9 +21,19 @@
 //! order is the shadowed primary), light color temperatures, fog, color grading with an
 //! optional LUT, eye adaptation and MSAA all map from scene data here. `.material.ron`
 //! assets referenced by mesh renderers are cached and hot-reloaded when their file changes
-//! (polled at most twice a second), and the debug view of the next frames is selectable with
+//! (through the shared asset change polling), and the debug view of the next frames is selectable with
 //! [`SceneRenderer::set_debug_view`].
+//! **Cache lifetime.** Every cached asset remembers the modification time of
+//! the files it was built from. [`SceneRenderer::reload_changed_assets`]
+//! (run automatically about twice a second while rendering) drops entries
+//! whose files changed, so edited textures and models reload in the editor
+//! and the player, and loads that failed are retried once the file is fixed
+//! instead of being cached forever. When a different world is rendered (a
+//! new scene, entering or leaving play mode; see [`World::generation`]),
+//! assets the new world does not reference are freed, so GPU memory does
+//! not grow across scene changes.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -46,11 +57,45 @@ use ember_renderer::{
 };
 
 use crate::hud::{HudRenderer, UiCommand};
+use crate::scene_manager::{AssetUploadQueue, DecodedAsset, scene_assets};
 use crate::simulation::active_camera;
 use crate::state::DebugLine;
 
-/// How often cached material assets are checked for changes on disk.
-const MATERIAL_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How often rendering checks cached assets for changed files.
+pub const ASSET_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Most reloaded paths kept for [`SceneRenderer::take_reloaded`].
+const MAX_RELOADED_REPORTS: usize = 64;
+
+/// Modification times of the files a cached asset was built from.
+type FileTimes = Vec<(String, Option<SystemTime>)>;
+
+fn file_times(assets: &dyn AssetSource, paths: impl IntoIterator<Item = String>) -> FileTimes {
+    paths
+        .into_iter()
+        .map(|p| {
+            let t = assets.modified(&p);
+            (p, t)
+        })
+        .collect()
+}
+
+fn files_changed(assets: &dyn AssetSource, files: &FileTimes) -> bool {
+    files.iter().any(|(p, t)| assets.modified(p) != *t)
+}
+
+/// A cached model (`None` when loading failed).
+struct CachedModel {
+    model: Option<Arc<ImportedModel>>,
+    files: FileTimes,
+}
+
+/// A cached texture (`None` when loading failed).
+struct CachedTexture {
+    texture: Option<TextureHandle>,
+    files: FileTimes,
+}
+
 /// Largest color LUT file read (bytes).
 const MAX_LUT_BYTES: usize = 16 << 20;
 
@@ -266,14 +311,19 @@ pub struct SceneRenderer {
     /// The underlying renderer.
     pub renderer: Renderer,
     primitives: HashMap<Primitive, MeshHandle>,
-    models: HashMap<String, Option<Arc<ImportedModel>>>,
-    textures: HashMap<(String, bool), Option<TextureHandle>>,
+    models: HashMap<String, CachedModel>,
+    textures: HashMap<(String, bool), CachedTexture>,
     environment: Option<(Option<String>, bool)>,
-    /// Parsed `.material.ron` assets by path, with the file time they were read at.
+    environment_files: FileTimes,
+    world_generation: Option<u64>,
+    last_poll: Option<Instant>,
+    reloaded: Vec<String>,
+    /// Parsed `.material.ron` assets by normalized path, with the file time they were read at.
     material_assets: HashMap<String, CachedMaterial>,
-    last_material_poll: Option<Instant>,
     /// Path of the color LUT currently uploaded (`Some(None)`: no LUT).
     lut: Option<Option<String>>,
+    /// Modification time of the uploaded LUT file.
+    lut_files: FileTimes,
     debug_view: DebugView,
     last_render: Option<Instant>,
     errors: Vec<String>,
@@ -318,9 +368,13 @@ impl SceneRenderer {
             models: HashMap::new(),
             textures: HashMap::new(),
             environment: None,
+            environment_files: Vec::new(),
+            world_generation: None,
+            last_poll: None,
+            reloaded: Vec::new(),
             material_assets: HashMap::new(),
-            last_material_poll: None,
             lut: None,
+            lut_files: Vec::new(),
             debug_view: DebugView::Lit,
             last_render: None,
             errors: Vec::new(),
@@ -335,15 +389,34 @@ impl SceneRenderer {
         })
     }
 
+    /// The color format this renderer draws into (must match the target).
+    pub fn output_format(&self) -> ember_renderer::wgpu::TextureFormat {
+        self.renderer.output_format()
+    }
+
     /// Asset errors encountered since the last call (each reported once).
     pub fn take_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.errors)
     }
 
-    /// Drops cached assets so they reload from disk (e.g. after an asset
-    /// changed). The environment is reloaded on the next frame.
+    /// Drops every cached asset so it reloads from its file on next use.
+    /// The environment is reloaded on the next frame.
     pub fn clear_asset_cache(&mut self) {
-        for model in self.models.drain().filter_map(|(_, m)| m) {
+        let models: Vec<String> = self.models.keys().cloned().collect();
+        for path in models {
+            self.drop_model(&path);
+        }
+        let textures: Vec<(String, bool)> = self.textures.keys().cloned().collect();
+        for key in textures {
+            self.drop_texture(&key);
+        }
+        self.environment = None;
+        self.material_assets.clear();
+        self.lut = None;
+    }
+
+    fn drop_model(&mut self, path: &str) {
+        if let Some(model) = self.models.remove(path).and_then(|c| c.model) {
             for m in &model.meshes {
                 self.renderer.destroy_mesh(*m);
             }
@@ -351,12 +424,12 @@ impl SceneRenderer {
                 self.renderer.destroy_texture(*t);
             }
         }
-        for t in self.textures.drain().filter_map(|(_, t)| t) {
+    }
+
+    fn drop_texture(&mut self, key: &(String, bool)) {
+        if let Some(t) = self.textures.remove(key).and_then(|c| c.texture) {
             self.renderer.destroy_texture(t);
         }
-        self.environment = None;
-        self.material_assets.clear();
-        self.lut = None;
     }
 
     /// Selects what the following frames show (lit image or a debug visualisation).
@@ -369,10 +442,15 @@ impl SceneRenderer {
         self.debug_view
     }
 
-    /// Reloads every cached material asset whose file changed on disk (or disappeared).
-    /// Returns how many were invalidated. Called automatically at most twice a second
-    /// while rendering; call it directly to force a check.
+    /// Drops every cached material asset whose file changed on disk (or appeared or
+    /// disappeared) so it is re-read on next use. Returns how many were invalidated. Part of
+    /// [`Self::reload_changed_assets`] (run automatically while rendering); call it directly
+    /// to force a check of the materials alone.
     pub fn reload_changed_materials(&mut self, assets: &dyn AssetSource) -> usize {
+        self.stale_materials(assets).len()
+    }
+
+    fn stale_materials(&mut self, assets: &dyn AssetSource) -> Vec<String> {
         let stale: Vec<String> = self
             .material_assets
             .iter()
@@ -381,9 +459,8 @@ impl SceneRenderer {
             .collect();
         for path in &stale {
             self.material_assets.remove(path);
-            log::info!("material asset {path} changed; reloading");
         }
-        stale.len()
+        stale
     }
 
     /// The parsed material asset at `path` (cached; errors are reported once through
@@ -422,18 +499,6 @@ impl SceneRenderer {
         material
     }
 
-    fn poll_material_assets(&mut self, assets: &dyn AssetSource) {
-        let now = Instant::now();
-        if self
-            .last_material_poll
-            .is_some_and(|t| now.duration_since(t) < MATERIAL_POLL_INTERVAL)
-        {
-            return;
-        }
-        self.last_material_poll = Some(now);
-        self.reload_changed_materials(assets);
-    }
-
     /// Uploads the color LUT named by the environment when it changed.
     fn sync_lut(&mut self, ctx: &GpuContext, assets: &dyn AssetSource, path: Option<&String>) {
         if self
@@ -460,6 +525,169 @@ impl SceneRenderer {
         });
         self.renderer.set_color_lut(ctx, lut.as_ref());
         self.lut = Some(path.cloned());
+        self.lut_files = file_times(assets, path.cloned());
+    }
+
+    /// Number of cached models and textures (failed loads included).
+    pub fn cached_asset_count(&self) -> (usize, usize) {
+        (self.models.len(), self.textures.len())
+    }
+
+    /// Is the model or texture at `path` cached (loaded or failed)?
+    pub fn is_cached(&self, path: &str) -> bool {
+        self.models.contains_key(path) || self.textures.keys().any(|(p, _)| p == path)
+    }
+
+    /// Paths reloaded by automatic change polling since the last call.
+    pub fn take_reloaded(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reloaded)
+    }
+
+    /// Drops every cached model, texture, environment, material asset and
+    /// color LUT whose files changed since they were loaded (including failed loads, which are
+    /// retried on next use). Returns the affected paths, sorted.
+    pub fn reload_changed_assets(&mut self, assets: &dyn AssetSource) -> Vec<String> {
+        let mut changed = Vec::new();
+        let models: Vec<String> = self
+            .models
+            .iter()
+            .filter(|(_, c)| files_changed(assets, &c.files))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in models {
+            self.drop_model(&path);
+            changed.push(path);
+        }
+        let textures: Vec<(String, bool)> = self
+            .textures
+            .iter()
+            .filter(|(_, c)| files_changed(assets, &c.files))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in textures {
+            self.drop_texture(&key);
+            changed.push(key.0);
+        }
+        if self.environment.is_some() && files_changed(assets, &self.environment_files) {
+            self.environment = None;
+            changed.extend(self.environment_files.iter().map(|(p, _)| p.clone()));
+        }
+        changed.extend(self.stale_materials(assets));
+        if self.lut.is_some() && files_changed(assets, &self.lut_files) {
+            self.lut = None;
+            changed.extend(self.lut_files.iter().map(|(p, _)| p.clone()));
+        }
+        changed.sort();
+        changed.dedup();
+        changed
+    }
+
+    /// Frees cached models and textures `world` does not reference. Called
+    /// automatically when a different world is rendered.
+    pub fn evict_unused(&mut self, world: &World) {
+        let used = scene_assets(world);
+        let models: Vec<String> = self
+            .models
+            .keys()
+            .filter(|p| !used.models.contains(*p))
+            .cloned()
+            .collect();
+        for path in models {
+            self.drop_model(&path);
+        }
+        let textures: Vec<(String, bool)> = self
+            .textures
+            .keys()
+            .filter(|k| !used.textures.contains(*k))
+            .cloned()
+            .collect();
+        for key in textures {
+            self.drop_texture(&key);
+        }
+    }
+
+    /// Uploads decoded assets of an asynchronous scene load (see
+    /// [`crate::scene_manager`]), at most about `budget_bytes` per call
+    /// (always at least one asset), and marks this renderer as the queue's
+    /// consumer. Call once per frame. Returns the number of assets
+    /// uploaded.
+    pub fn upload_pending(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        queue: &mut AssetUploadQueue,
+        budget_bytes: u64,
+    ) -> usize {
+        queue.attach_consumer();
+        let mut spent = 0u64;
+        let mut count = 0;
+        while spent < budget_bytes.max(1) {
+            let Some(asset) = queue.pop() else { break };
+            spent += asset.size_bytes();
+            count += 1;
+            match asset {
+                DecodedAsset::Texture { path, srgb, image } => {
+                    let key = (path.clone(), srgb);
+                    if self.textures.contains_key(&key) {
+                        continue;
+                    }
+                    let texture = match self.renderer.create_texture_rgba8(
+                        ctx,
+                        image.width,
+                        image.height,
+                        &image.pixels,
+                        srgb,
+                    ) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            self.errors.push(format!("{path}: {e}"));
+                            None
+                        }
+                    };
+                    let files = file_times(assets, [path]);
+                    self.textures.insert(key, CachedTexture { texture, files });
+                }
+                DecodedAsset::Model { path, scene } => {
+                    if self.models.contains_key(&path) {
+                        continue;
+                    }
+                    let model = match self.renderer.import_parsed_gltf(ctx, &scene) {
+                        Ok(m) => Some(Arc::new(m)),
+                        Err(e) => {
+                            self.errors.push(format!("{path}: {e}"));
+                            None
+                        }
+                    };
+                    let files = file_times(assets, [path.clone()]);
+                    self.models.insert(path, CachedModel { model, files });
+                }
+            }
+        }
+        count
+    }
+
+    /// Housekeeping before drawing `world`: periodic change polling and
+    /// eviction when a different world is shown.
+    fn maintain(&mut self, world: &World, assets: &dyn AssetSource) {
+        let now = Instant::now();
+        if self
+            .last_poll
+            .is_none_or(|t| now.duration_since(t) >= ASSET_POLL_INTERVAL)
+        {
+            self.last_poll = Some(now);
+            for p in self.reload_changed_assets(assets) {
+                log::info!("reloading changed asset {p}");
+                // Bounded: hosts that never drain the list do not grow it.
+                if self.reloaded.len() >= MAX_RELOADED_REPORTS {
+                    self.reloaded.remove(0);
+                }
+                self.reloaded.push(p);
+            }
+        }
+        if self.world_generation != Some(world.generation()) {
+            self.world_generation = Some(world.generation());
+            self.evict_unused(world);
+        }
     }
 
     fn primitive(&mut self, ctx: &GpuContext, p: Primitive) -> MeshHandle {
@@ -479,14 +707,17 @@ impl SceneRenderer {
         path: &str,
     ) -> Option<Arc<ImportedModel>> {
         if let Some(m) = self.models.get(path) {
-            return m.clone();
+            return m.model.clone();
         }
+        // External buffers and images are watched for changes as well.
+        let read: RefCell<Vec<String>> = RefCell::new(vec![path.to_string()]);
         let result = assets
             .read(path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| {
                 let loader = |uri: &str| -> Option<Vec<u8>> {
                     let p = resolve_relative(path, uri).ok()?;
+                    read.borrow_mut().push(p.clone());
                     assets.read(&p).ok()
                 };
                 self.renderer
@@ -494,13 +725,24 @@ impl SceneRenderer {
                     .map_err(|e| e.to_string())
             });
         let entry = match result {
-            Ok(m) => Some(Arc::new(m)),
+            Ok(m) => {
+                self.errors
+                    .extend(m.warnings.iter().map(|w| format!("{path}: {w}")));
+                Some(Arc::new(m))
+            }
             Err(e) => {
                 self.errors.push(format!("{path}: {e}"));
                 None
             }
         };
-        self.models.insert(path.to_string(), entry.clone());
+        let files = file_times(assets, read.into_inner());
+        self.models.insert(
+            path.to_string(),
+            CachedModel {
+                model: entry.clone(),
+                files,
+            },
+        );
         entry
     }
 
@@ -513,8 +755,9 @@ impl SceneRenderer {
     ) -> Option<TextureHandle> {
         let key = (path.to_string(), srgb);
         if let Some(t) = self.textures.get(&key) {
-            return *t;
+            return t.texture;
         }
+        let files = file_times(assets, [path.to_string()]);
         let result = assets.read(path).map_err(|e| e.to_string()).and_then(|b| {
             self.renderer
                 .create_texture_from_bytes(ctx, &b, srgb)
@@ -527,7 +770,13 @@ impl SceneRenderer {
                 None
             }
         };
-        self.textures.insert(key, entry);
+        self.textures.insert(
+            key,
+            CachedTexture {
+                texture: entry,
+                files,
+            },
+        );
         entry
     }
 
@@ -544,6 +793,7 @@ impl SceneRenderer {
         if self.environment.as_ref() == Some(&key) {
             return;
         }
+        self.environment_files = file_times(assets, env.hdri.clone());
         let bytes = env.hdri.as_ref().and_then(|p| match assets.read(p) {
             Ok(b) => Some(b),
             Err(e) => {
@@ -619,14 +869,9 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         extra_lines: &[DebugLine],
     ) -> Option<DirectionalLightDesc> {
-        let has_sun = world
-            .ecs()
-            .query::<&DirectionalLight>()
-            .iter()
-            .next()
-            .is_some();
-        self.sync_environment(ctx, assets, &settings.environment, has_sun);
-        self.poll_material_assets(assets);
+        self.maintain(world, assets);
+        let scene = SceneContents::gather(world);
+        self.sync_environment(ctx, assets, &settings.environment, !scene.suns.is_empty());
         self.draws.clear();
         self.point_lights.clear();
         self.spot_lights.clear();
@@ -635,20 +880,7 @@ impl SceneRenderer {
         self.joint_matrices.clear();
         self.morph_weights.clear();
 
-        let mut renderables: Vec<(EntityId, MeshRenderer, Mat4)> = world
-            .ecs()
-            .query::<(&Uid, &MeshRenderer, Option<&GlobalTransform>)>()
-            .iter()
-            .filter(|(_, mr, _)| mr.visible)
-            .map(|(u, mr, g)| {
-                (
-                    u.0,
-                    mr.clone(),
-                    g.map(|g| g.matrix()).unwrap_or(Mat4::IDENTITY),
-                )
-            })
-            .collect();
-        renderables.sort_by_key(|(id, _, _)| *id);
+        let mut renderables = scene.meshes;
         let interpolated = has_interpolation(world);
         if interpolated {
             for (id, _, transform) in &mut renderables {
@@ -713,13 +945,7 @@ impl SceneRenderer {
             }
         }
 
-        let mut suns: Vec<(EntityId, DirectionalLight)> = world
-            .ecs()
-            .query::<(&Uid, &DirectionalLight)>()
-            .iter()
-            .map(|(u, l)| (u.0, *l))
-            .collect();
-        suns.sort_by_key(|(id, _)| *id);
+        let suns = scene.suns;
         let drawn = |id: EntityId| {
             if interpolated {
                 render_transform(world, id)
@@ -744,14 +970,7 @@ impl SceneRenderer {
             }
         }
 
-        let mut lights: Vec<(EntityId, PointLight)> = world
-            .ecs()
-            .query::<(&Uid, &PointLight)>()
-            .iter()
-            .map(|(u, l)| (u.0, *l))
-            .collect();
-        lights.sort_by_key(|(id, _)| *id);
-        for (id, l) in lights {
+        for (id, l) in scene.point_lights {
             self.point_lights.push(PointLightDesc {
                 position: drawn(id).translation(),
                 color: light_color(l.color, l.use_temperature, l.temperature),
@@ -760,14 +979,7 @@ impl SceneRenderer {
                 cast_shadows: l.cast_shadows,
             });
         }
-        let mut spots: Vec<(EntityId, SpotLight)> = world
-            .ecs()
-            .query::<(&Uid, &SpotLight)>()
-            .iter()
-            .map(|(u, l)| (u.0, *l))
-            .collect();
-        spots.sort_by_key(|(id, _)| *id);
-        for (id, l) in spots {
+        for (id, l) in scene.spot_lights {
             let g = drawn(id).to_transform();
             self.spot_lights.push(SpotLightDesc {
                 position: g.translation,
@@ -968,11 +1180,12 @@ impl SceneRenderer {
         origin: Vec3,
         dir: Vec3,
     ) -> Option<EntityId> {
+        let inactive = world.inactive_entities();
         let mut ids: Vec<EntityId> = world
             .ecs()
             .query::<(&Uid, &MeshRenderer)>()
             .iter()
-            .filter(|(_, m)| m.visible)
+            .filter(|(u, m)| m.visible && !inactive.contains(&u.0))
             .map(|(u, _)| u.0)
             .collect();
         ids.sort_unstable();
@@ -989,6 +1202,73 @@ impl SceneRenderer {
             }
         }
         best.map(|(_, id)| id)
+    }
+}
+
+/// What a frame draws from a world: visible meshes, directional and point
+/// lights of active entities, each in ascending entity order. Separated
+/// from the GPU work so it can be tested without an adapter.
+#[derive(Debug, Default)]
+pub struct SceneContents {
+    /// `(entity, mesh, world matrix)` of every visible, active mesh.
+    pub meshes: Vec<(EntityId, MeshRenderer, Mat4)>,
+    /// Active directional lights (the first shadow caster is the primary sun).
+    pub suns: Vec<(EntityId, DirectionalLight)>,
+    /// Active point lights.
+    pub point_lights: Vec<(EntityId, PointLight)>,
+    /// Active spot lights.
+    pub spot_lights: Vec<(EntityId, SpotLight)>,
+}
+
+impl SceneContents {
+    /// Gathers the drawable contents of `world` (using the cached global
+    /// transforms).
+    pub fn gather(world: &World) -> Self {
+        let inactive = world.inactive_entities();
+        let mut meshes: Vec<(EntityId, MeshRenderer, Mat4)> = world
+            .ecs()
+            .query::<(&Uid, &MeshRenderer, Option<&GlobalTransform>)>()
+            .iter()
+            .filter(|(u, mr, _)| mr.visible && !inactive.contains(&u.0))
+            .map(|(u, mr, g)| {
+                (
+                    u.0,
+                    mr.clone(),
+                    g.map(|g| g.matrix()).unwrap_or(Mat4::IDENTITY),
+                )
+            })
+            .collect();
+        meshes.sort_by_key(|(id, _, _)| *id);
+        let mut suns: Vec<(EntityId, DirectionalLight)> = world
+            .ecs()
+            .query::<(&Uid, &DirectionalLight)>()
+            .iter()
+            .filter(|(u, _)| !inactive.contains(&u.0))
+            .map(|(u, l)| (u.0, *l))
+            .collect();
+        suns.sort_by_key(|(id, _)| *id);
+        let mut point_lights: Vec<(EntityId, PointLight)> = world
+            .ecs()
+            .query::<(&Uid, &PointLight)>()
+            .iter()
+            .filter(|(u, _)| !inactive.contains(&u.0))
+            .map(|(u, l)| (u.0, *l))
+            .collect();
+        point_lights.sort_by_key(|(id, _)| *id);
+        let mut spot_lights: Vec<(EntityId, SpotLight)> = world
+            .ecs()
+            .query::<(&Uid, &SpotLight)>()
+            .iter()
+            .filter(|(u, _)| !inactive.contains(&u.0))
+            .map(|(u, l)| (u.0, *l))
+            .collect();
+        spot_lights.sort_by_key(|(id, _)| *id);
+        Self {
+            meshes,
+            suns,
+            point_lights,
+            spot_lights,
+        }
     }
 }
 
@@ -1411,6 +1691,51 @@ mod tests {
         assert_eq!(s.filter, ember_renderer::TextureFilter::Nearest);
         assert_eq!(s.wrap_u, ember_renderer::TextureWrap::Clamp);
         assert_eq!(s.wrap_v, ember_renderer::TextureWrap::Mirror);
+    }
+
+    #[test]
+    fn inactive_entities_are_not_drawn() {
+        let mut w = World::new();
+        let group = w.spawn_named("group");
+        let mesh = w.spawn_named("mesh");
+        w.insert(
+            mesh,
+            MeshRenderer::primitive(Primitive::Cube, Material::default()),
+        )
+        .unwrap();
+        w.set_parent(mesh, Some(group)).unwrap();
+        let lamp = w.spawn_named("lamp");
+        w.insert(lamp, PointLight::default()).unwrap();
+        w.set_parent(lamp, Some(group)).unwrap();
+        let sun = w.spawn_named("sun");
+        w.insert(sun, DirectionalLight::default()).unwrap();
+        let cam = w.spawn_named("cam");
+        w.insert(cam, Camera::default()).unwrap();
+        let cam2 = w.spawn_named("cam2");
+        w.insert(cam2, Camera::default()).unwrap();
+        w.update_global_transforms();
+        let c = SceneContents::gather(&w);
+        assert_eq!(
+            (c.meshes.len(), c.suns.len(), c.point_lights.len()),
+            (1, 1, 1)
+        );
+        assert_eq!(active_camera(&w), Some(cam));
+
+        w.set_active(group, false).unwrap();
+        w.set_active(sun, false).unwrap();
+        w.set_active(cam, false).unwrap();
+        let c = SceneContents::gather(&w);
+        assert!(c.meshes.is_empty() && c.suns.is_empty() && c.point_lights.is_empty());
+        assert_eq!(
+            active_camera(&w),
+            Some(cam2),
+            "inactive cameras are skipped"
+        );
+
+        w.set_active(group, true).unwrap();
+        let c = SceneContents::gather(&w);
+        assert_eq!(c.meshes[0].0, mesh, "drawn again after reactivation");
+        assert_eq!(c.point_lights[0].0, lamp);
     }
 
     #[test]

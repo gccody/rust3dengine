@@ -26,37 +26,104 @@ dependencies. Lower layers never know about higher ones.
 
 | Crate | Depends on | Responsibility |
 |-------|-----------|----------------|
-| `ember-core` | glam, hecs, serde, ron | Data model. No GPU/audio/physics. |
+| `ember-core` | glam, hecs, serde, ron | Data model: ECS, components, scenes, input state and actions, save games, atomic file writes. No GPU/audio/physics. |
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
-| `ember-audio` | kira | Clips, voices, spatial tracks; silent fallback without a device. |
+| `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
 | `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, debug views, GPU skinning and morph targets; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
-| `ember-runtime` | all of the above, winit | `Simulation` (the game loop), Spark bindings, `SceneRenderer`, `ember-player`, export. |
+| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, `SceneRenderer`, gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
 ## Data flow of one frame (`Simulation::frame`)
 
-1. `Time::advance(real_dt)` (clamped, scaled).
-2. Fixed steps (`FixedStepper`, default 60 Hz): global transforms →
-   `Physics::sync_from_world` → `Physics::step` → `Physics::write_back` →
+1. `Time::advance(real_dt)` (clamped; scaled and unscaled clocks); input
+   actions are evaluated in the frame context (`ActionSet::update`).
+2. Fixed steps (`FixedStepper`, default 60 Hz): input switches to its
+   fixed-step context and actions are re-evaluated → `on_fixed_update(dt)` →
+   global transforms → `Physics::sync_from_world` (pose/velocity edits, then
+   queued forces and impulses) → `Physics::step` → `Physics::write_back` →
    physics diagnostics logged → collision events dispatched to
    `on_collision` / `on_collision_end`, impacts to `on_contact`, broken
-   joints to `on_joint_break` → `on_fixed_update(dt)`.
+   joints to `on_joint_break` → fixed-step input edges are cleared. Scripts
+   run *before* the step they drive (as
+   in Unity), so the write-back is the last word on every pose and kinematic
+   bodies and characters moved in `on_fixed_update` are interpolated like
+   dynamic ones.
 3. Global transforms → `Physics::update_interpolation(fixed_alpha)` stores
    each body's render pose (`InterpolatedPose`) → `on_update(dt)` for every
    script instance (stable entity-id order).
 4. Lifecycle: instances are created (and `on_start` runs) for new `Script`
    components; entities destroyed via `world.destroy` run `on_destroy` and are
    despawned.
+4b. Script messages (`send`/`broadcast`, queued since the last delivery) are
+   delivered to `on_message` handlers in send order, within a per-frame
+   budget (`ember_runtime::messages`); if any handler ran, a second lifecycle
+   pass applies the spawns and destructions it caused.
 5. Animation (`animation::update`): every `Animator` advances by `dt` (entity-id
    order), crossed event markers call `on_animation_event(name)`, root motion
-   moves the animator entity and the blended pose is written into the bound
-   entities' `Transform`s and `MorphWeights` (a lifecycle pass follows when
-   events fired).
-6. Global transforms recomputed; audio listener and spatial voices follow
-   their entities.
-7. Input edge state is cleared; a requested scene change is applied.
+   moves the animator entity (unless manual) and the blended pose is written
+   into the bound entities' `Transform`s and `MorphWeights`; then
+   `on_late_update(dt)` runs for every script and a lifecycle pass settles
+   entities spawned or destroyed by those hooks.
+6. Global transforms recomputed; audio listener and entity voices follow
+   their entities, pausable buses pause when the time scale is 0 (or the
+   host pauses), and the audio system advances by real time.
+7. Frame input edges, mouse motion and typed text are cleared; a requested
+   scene change (or a finished asynchronous load) is applied (see *Scenes and
+   prefabs*).
+
+Entities that are not active in the hierarchy get none of these hooks and
+their animators pause (see Activation below).
+
+The window host (player) runs around `Simulation::frame`: before it, it
+polls gamepads and sets the logical `screen_size` and `scale_factor`; after
+it, it applies rumble and window requests (`state.rumble_requests`,
+`state.window`), mirrors the cursor state and presents.
+
+## Input
+
+`InputState` (ember-core) holds keyboard, mouse, gamepad (up to 8 pads with
+stable ids) and typed-text state. Window and gamepad events from winit and
+gilrs (`gamepad::GamepadBackend`, player only), simulated input from the RPC
+server and test code all use the same API. Edges are recorded in two layers
+consumed at different rates: the frame layer (cleared after `on_update`) and
+the fixed-step layer (cleared after each fixed step), so every press is seen
+by exactly one `on_update` and one `on_fixed_update`. While gameplay time is
+stopped the fixed layer is discarded each frame instead of accumulating.
+Input actions (`actions.rs`, loaded from `input.ron`) are evaluated on top of
+`InputState` once per frame and once per fixed step, with the same edge
+semantics. Focus loss and gamepad disconnects release everything held.
+
+## Activation
+
+The `Inactive` component switches an entity and its subtree off. Systems
+honour it through `World::inactive_entities()` (cheap when nothing is
+inactive) or `World::is_active`: rendering skips inactive meshes, lights and
+cameras; physics removes their bodies and colliders and rebuilds them on
+reactivation from the current transform and `Velocity`; scripts receive no
+hooks and resume without a second `on_start`.
+
+## Persistent data and shipping
+
+* **Saves** (`save.rs`): typed key/value documents in named slots plus a
+  preferences document, behind a `SaveBackend`: files in the per-user data
+  directory (`userdata.rs`, keyed by the manifest's `identifier`/`name`) for
+  the player, an in-memory store for tests and editor play mode. Files carry
+  a version, length and checksum; older versions are migrated on load.
+* **Atomic writes** (`fsutil.rs`): every file the engine saves — scenes,
+  scripts and assets written by the editor, the project manifest, `.pak`
+  bundles, saves, crash reports — is written to a temporary file in the same
+  directory, `fsync`ed and renamed over the target.
+* **Player hygiene**: no console window on Windows release builds; logs go
+  to stderr and to a rotating `logs/player.log` (last 5 runs); a panic hook
+  writes `crashes/crash-<time>-<pid>.txt` with the message, location,
+  backtrace and versions; `surface_recovery::SurfaceRecovery` escalates from
+  reconfiguring a lost swapchain to recreating the surface and finally the
+  GPU device, and wgpu errors are logged instead of panicking.
+* **HiDPI**: HUD coordinates, `ui.screen_size()` and the mouse position are
+  logical pixels; the player scales HUD commands by the window's scale
+  factor when rendering.
 
 The renderer is driven separately by whoever owns the window (player or
 editor): `SceneRenderer` extracts draws, lights and debug lines from the
@@ -84,9 +151,19 @@ real simulated `Transform`.
   CPU glTF importer (`physics_meshes.rs`). Built shapes are cached by (mesh,
   kind, exact scale) and shared by every collider using them. Invalid data
   never panics: the collider is left out and a diagnostic is logged once.
-* **Joints** are rapier impulse joints whose frames are computed from the
-  bodies' poses when the joint is (re)built; a missing body leaves the joint
-  dormant, a broken one is removed from the entity.
+* **In-place edits.** Authored changes to a body or collider are applied
+  with rapier setters (only the fields that changed); a collider is only
+  re-created when it moves to another body. Contacts and sensor overlaps
+  therefore survive edits without spurious events. Mesh shapes are built at
+  the scale rounded to 1% steps and cached in an LRU cache bounded by
+  `MAX_CACHED_MESH_ELEMENTS` (shapes in use are never evicted); the cache
+  and the provider's geometry are dropped on scene changes.
+* **Joints** are rapier impulse joints whose frames are computed once, from
+  the bodies' poses when the joint first appears, and stored; motor, limit,
+  spring and break edits update the running joint in place. A missing body
+  leaves the joint dormant (it resumes with the same frames), a broken one
+  is removed from the entity. Break checks use the last substep's impulses
+  divided by the substep length.
 * **Character controller.** `move_and_slide` resolves the motion
   immediately against the current collision world (walk, then fall, then
   slide down steep slopes) and writes the entity's `Transform`; its
@@ -106,6 +183,88 @@ saving a scene never captures a half-played clip and script hot reload never
 resets one. Clip math lives in `ember-animation` and is unit-tested in
 isolation; `ember-renderer` imports raw keyframes and deforms vertices but
 never sees clips, and the runtime glues the two together.
+
+The per-frame animation update does not allocate once warmed up (each
+animator keeps its pose buffer, prepared event markers and bindings; a
+counting-allocator test enforces it). Known limits:
+
+* Root-motion pinning and extraction use the base layer only; yaw extraction
+  wraps each sampled segment to ±180°, so a clip must not turn half a
+  revolution between two frames (or across its loop seam).
+* There are no blend trees: blend walk and run by crossfading or by layer
+  weights with `set_animation_clip_speed` for phase matching.
+* A channel whose first key is late holds that key's value from time 0 (glTF
+  clips start at 0 in Ember).
+* A running game loads each clip library once; edited models are picked up on
+  the next play session (`Animations::reload_assets` drops the cache), while
+  the editor's preview cache reloads when the file changes. A model is parsed
+  separately by the renderer, the clip library and model instantiation.
+
+## Scenes and prefabs
+
+**Files.** Scenes (`*.scene.ron`) and prefabs (`*.prefab.ron`) are lists of
+entity records (`ember_core::scene`). They are written compactly and
+deterministically: every component without the fields equal to their
+default (`ember_core::compact` captures the serde calls of a value and of
+its `Default`, prunes equal fields and verifies by a RON round trip that the
+result reads back identically, falling back to less pruning when a type
+would not), one line per component, entities in id order, the leading
+comment block kept. Documents carry a format version (up to 2; files are
+written with the lowest version that represents them, so scenes without
+newer features stay readable by older engines); older
+versions go through migration functions (`SCENE_MIGRATIONS`,
+`PREFAB_MIGRATIONS`), and fields the engine does not know are reported as
+warnings (via `serde_ignored`) instead of being dropped silently. Files from
+a newer engine load on a best-effort basis with a warning.
+
+**Linked instances** (`ember_core::prefab`). A placed prefab keeps a
+`PrefabInstance` component on its root: the prefab path, the entity used for
+each prefab entity *key* (the prefab-local id, `"7/2"` for entities of a
+prefab nested at entity 7), the overrides (per entity and component, a map
+from a field path such as `material/base_color` to the value; objects are
+only descended into when both sides have the same keys, so applying a patch
+is exact), and the prefab entities the instance deleted. While editing, the
+entities are the truth: `PrefabCache::sync_instance` recomputes the
+overrides after every edit, `rebuild_instance` rebuilds the entities from
+the prefab plus the overrides when a prefab changes (added and removed
+prefab entities propagate, children the instance added are kept). Files
+store an instance as its root record only; loading expands it
+(`materialize_instances`). Prefabs nest the same way and are expanded
+recursively with cycle detection and depth/size limits. References from a
+prefab to entities outside it are cleared when a prefab is created,
+migrated or instantiated (`OutsideRefs::Clear`); `World::duplicate` keeps
+them (`OutsideRefs::Keep`).
+
+**Editor.** `EditorCore` wraps every prefab operation (create, instantiate,
+apply, revert, unpack, prefab edit mode) in one undo step; steps carry the
+prefab files they wrote (`history::FileChange`), so undo restores the scene
+and its prefabs together. Prefab files changed outside the editor update
+their instances when assets are polled (and clear the undo history, whose
+steps no longer match).
+
+**Runtime scene switches** (`ember_runtime::scene_manager`) are two-phase.
+*Prepare* (fallible, no side effects) parses the file, builds the world and
+expands prefabs — on a worker thread for `scene.load_async`, which also
+decodes the scene's textures, glTF models and sounds there. *Apply* runs
+`on_destroy` once for every script that goes away, stops their sounds,
+carries `Persistent` entities over with their ids, script instances and
+voices (the incoming scene is renumbered above every id used so far, so
+stale ids held by persistent scripts read as destroyed), swaps the world and
+starts it. A failed prepare leaves the running scene untouched. Decoded
+assets wait in `GameState::asset_uploads`; a host with a renderer drains
+them within a per-frame byte budget (`SceneRenderer::upload_pending`)
+before the switch. Additive scenes are instantiated into the running world
+with fresh ids and tracked by handle.
+
+**Asset caches and hot reload.** `SceneRenderer` remembers the modification
+times of the files behind every cached model, texture and HDRI; about twice
+a second while rendering it drops entries whose files changed (failed loads
+included, so a fixed file is retried) and, when a different world is shown
+(`World::generation` changed: another scene, play mode), frees the assets
+the new world does not use. `Simulation::poll_asset_changes` reloads scripts,
+sound clips, script-spawned models and prefabs; the player calls it twice a
+second and the editor through `EditorCore::poll_asset_changes`. Sources
+without modification times (packed games) never report changes.
 
 ## Ownership & borrowing model
 

@@ -8,6 +8,7 @@ export var peaks: int = 0
 export var events: int = 0
 export var last_event: str = ""
 export var bent: bool = false
+export var late_updates: int = 0
 
 fn on_animation_event(name: str) {
     events += 1
@@ -18,8 +19,16 @@ fn on_animation_event(name: str) {
 }
 
 fn on_update(dt: float) {
-    if peaks >= 1 and not bent {
+    // Requested every frame once triggered: crossfades are idempotent.
+    if peaks >= 1 {
         bent = true
+    }
+    if bent {
         self.crossfade_animation("bend", 0.3)
     }
+}
+
+// Runs after the animator posed the arm this frame (aiming, IK, effects).
+fn on_late_update(dt: float) {
+    late_updates += 1
 }

@@ -11,6 +11,7 @@ use glam::{Affine3A, EulerRot, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 use crate::EntityId;
+use crate::audio::AudioRolloff;
 use crate::lookdev::{
     ColorGradingSettings, DEFAULT_TEMPERATURE, TextureFilter, TextureTransforms, TextureWrap,
     UvTransform,
@@ -756,6 +757,10 @@ impl Script {
 }
 
 /// Plays an audio clip from the entity.
+///
+/// Voices started from a source follow the entity (position, facing and,
+/// for doppler, velocity) until they finish. See `docs/audio.md` for the
+/// mixer, voice management and 3D model these fields configure.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSource {
@@ -773,6 +778,41 @@ pub struct AudioSource {
     pub play_on_start: bool,
     /// Distance at which spatial sounds become silent.
     pub max_distance: f32,
+    /// Mixer bus the voice plays on (`sfx` when empty).
+    pub bus: String,
+    /// Stream the clip from disk instead of decoding it into memory (long
+    /// music or ambience). Clips at least `audio.stream_min_seconds` long
+    /// (project manifest) are streamed automatically.
+    pub stream: bool,
+    /// Voice priority (-1000..=1000, higher wins). Past the voice limit a
+    /// new sound steals the lowest-priority, oldest voice.
+    pub priority: i32,
+    /// Most simultaneous voices of this clip (0 = unlimited); one more
+    /// recycles the oldest instance (one-shot pooling for rapid fire), or is
+    /// not played when `refuse_over_limit` is set.
+    pub max_instances: u32,
+    /// Past `max_instances`, skip the new sound instead of recycling the
+    /// oldest (footsteps and impacts that should not pile up).
+    pub refuse_over_limit: bool,
+    /// Fade-in time in seconds when the voice starts.
+    pub fade_in: f32,
+    /// Distance attenuation model.
+    pub rolloff: AudioRolloff,
+    /// Rolloff factor (steepness) of the model; 1 = nominal.
+    pub rolloff_factor: f32,
+    /// Distance within which spatial sounds play at full volume.
+    pub min_distance: f32,
+    /// Doppler strength: 0 disables the pitch shift, 1 is physically
+    /// accurate, larger values exaggerate it.
+    pub doppler: f32,
+    /// Full angle (degrees) of the cone around the entity's forward (-Z)
+    /// axis that hears the sound at full volume. 360 = omnidirectional.
+    pub cone_inner_angle: f32,
+    /// Full angle (degrees) outside of which listeners hear
+    /// `cone_outer_volume`; between the cones the volume blends.
+    pub cone_outer_angle: f32,
+    /// Linear volume factor behind the outer cone.
+    pub cone_outer_volume: f32,
 }
 
 impl Default for AudioSource {
@@ -785,6 +825,19 @@ impl Default for AudioSource {
             spatial: true,
             play_on_start: false,
             max_distance: 50.0,
+            bus: String::new(),
+            stream: false,
+            priority: 0,
+            max_instances: 0,
+            refuse_over_limit: false,
+            fade_in: 0.0,
+            rolloff: AudioRolloff::LinearDb,
+            rolloff_factor: 1.0,
+            min_distance: 1.0,
+            doppler: 0.0,
+            cone_inner_angle: 360.0,
+            cone_outer_angle: 360.0,
+            cone_outer_volume: 0.0,
         }
     }
 }
@@ -954,5 +1007,34 @@ mod tests {
         let cam: Camera = serde_json::from_str(r#"{"fov_y_degrees": 90.0}"#).unwrap();
         assert_eq!(cam.fov_y_degrees, 90.0);
         assert!(cam.primary);
+    }
+
+    #[test]
+    fn audio_source_old_scenes_get_new_defaults() {
+        // A source written before the mixer existed keeps working.
+        let src: AudioSource =
+            ron::from_str(r#"(path: "a.wav", looping: true, max_distance: 20.0)"#).unwrap();
+        assert_eq!(src.path, "a.wav");
+        assert!(src.looping);
+        assert_eq!(src.max_distance, 20.0);
+        assert_eq!(src.bus, "");
+        assert_eq!(
+            src.rolloff,
+            AudioRolloff::LinearDb,
+            "old scenes keep the curve they were mixed with"
+        );
+        assert_eq!(src.min_distance, 1.0);
+        assert_eq!(src.doppler, 0.0);
+        assert_eq!(src.cone_inner_angle, 360.0);
+        let src: AudioSource =
+            serde_json::from_str(r#"{"bus": "music", "rolloff": "linear", "priority": 5}"#)
+                .unwrap();
+        assert_eq!(src.bus, "music");
+        assert_eq!(src.rolloff, AudioRolloff::Linear);
+        assert_eq!(src.priority, 5);
+        let json = serde_json::to_value(&src).unwrap();
+        assert_eq!(json["rolloff"], "Linear");
+        let src: AudioSource = ron::from_str("(rolloff: Exponential)").unwrap();
+        assert_eq!(src.rolloff, AudioRolloff::Exponential);
     }
 }

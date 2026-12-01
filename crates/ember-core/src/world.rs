@@ -1,20 +1,25 @@
 //! The ECS world, addressed through stable [`EntityId`]s.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::Affine3A;
 use hecs::Entity;
 use serde::{Deserialize, Serialize};
 
 use crate::EntityId;
+use crate::activation::Inactive;
 use crate::animation::{Animator, MorphWeights, Skin};
+use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::hierarchy::SiblingOrder;
 use crate::lookdev::SpotLight;
+use crate::persistent::Persistent;
 use crate::physics::{CharacterController, Joint, MeshCollider};
+use crate::prefab::PrefabInstance;
 
 /// Errors produced by [`World`] operations.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum WorldError {
     /// The entity does not exist.
     #[error("entity {0} does not exist")]
@@ -102,6 +107,70 @@ macro_rules! define_components {
                 let mut kinds = Vec::new();
                 $(if self.$field.is_some() { kinds.push(ComponentKind::$variant); })*
                 kinds
+            }
+
+            /// Returns `true` if the record carries the component.
+            pub fn has(&self, kind: ComponentKind) -> bool {
+                match kind {
+                    $(ComponentKind::$variant => self.$field.is_some(),)*
+                }
+            }
+
+            /// One component as JSON (`None` if the record lacks it).
+            pub fn get_json(&self, kind: ComponentKind) -> Option<Result<serde_json::Value, WorldError>> {
+                match kind {
+                    $(ComponentKind::$variant => self.$field.as_ref().map(|c| {
+                        serde_json::to_value(c).map_err(|err| WorldError::InvalidData {
+                            component: kind.name(),
+                            message: err.to_string(),
+                        })
+                    }),)*
+                }
+            }
+
+            /// Sets (`Some`) or removes (`None`) one component from JSON.
+            /// Unlike [`World::set_component_json`] no hierarchy validation
+            /// happens: records are plain data.
+            pub fn set_json(&mut self, kind: ComponentKind, value: Option<serde_json::Value>) -> Result<(), WorldError> {
+                match kind {
+                    $(ComponentKind::$variant => {
+                        self.$field = match value {
+                            None => None,
+                            Some(v) => {
+                                if !json_is_finite_f32(&v) {
+                                    return Err(WorldError::InvalidData {
+                                        component: kind.name(),
+                                        message: "numbers must be finite and fit in a 32-bit float".into(),
+                                    });
+                                }
+                                Some(serde_json::from_value(v).map_err(|err| WorldError::InvalidData {
+                                    component: kind.name(),
+                                    message: err.to_string(),
+                                })?)
+                            }
+                        };
+                    })*
+                }
+                Ok(())
+            }
+
+            /// Copies one component (or its absence) from `other`.
+            pub fn copy_component_from(&mut self, other: &EntityRecord, kind: ComponentKind) {
+                match kind {
+                    $(ComponentKind::$variant => self.$field = other.$field.clone(),)*
+                }
+            }
+
+            /// The record as a compact serialization tree: every component
+            /// with its default fields omitted (see [`crate::compact`]).
+            pub fn compact_node(&self) -> Result<Node, CaptureError> {
+                let mut fields: Vec<(&'static str, Node)> = vec![("id", Node::U64(self.id.0))];
+                $(
+                    if let Some(c) = &self.$field {
+                        fields.push((stringify!($field), crate::compact::compact(c)?));
+                    }
+                )*
+                Ok(Node::Struct("EntityRecord", fields))
             }
         }
 
@@ -249,6 +318,7 @@ define_components! {
     Script => script: Script,
     AudioSource => audio_source: AudioSource,
     AudioListener => audio_listener: AudioListener,
+    Inactive => inactive: Inactive,
     SiblingOrder => sibling_order: SiblingOrder,
     Joint => joint: Joint,
     CharacterController => character_controller: CharacterController,
@@ -257,6 +327,77 @@ define_components! {
     Skin => skin: Skin,
     MorphWeights => morph_weights: MorphWeights,
     SpotLight => spot_light: SpotLight,
+    PrefabInstance => prefab_instance: PrefabInstance,
+    Persistent => persistent: Persistent,
+}
+
+/// What [`World::instantiate_records`] does with entity references (parent
+/// links, joint targets, entity script fields) that point at entities
+/// *outside* the copied set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutsideRefs {
+    /// Keep them: right when copying within the same world (duplicating an
+    /// entity that follows the scene camera should still follow it).
+    Keep,
+    /// Clear them (parent removed, other references set to
+    /// [`EntityId::INVALID`]): required whenever the records come from
+    /// another document (a prefab or another scene), where such ids would
+    /// silently point at unrelated entities of this world.
+    Clear,
+}
+
+impl EntityRecord {
+    /// Rewrites every entity reference the record holds: the parent link,
+    /// a joint target, entity-typed script fields, skin joints, animator
+    /// nodes and the entity map of a prefab instance. `f` maps an id to its replacement, or to `None` to
+    /// drop the reference (the parent is removed, a joint target or script
+    /// field becomes [`EntityId::INVALID`], a prefab map entry is removed).
+    /// Invalid ids are left untouched.
+    pub fn remap_entity_refs(&mut self, f: &mut dyn FnMut(EntityId) -> Option<EntityId>) {
+        if let Some(p) = self.parent {
+            self.parent = if p.0.is_valid() {
+                f(p.0).map(Parent)
+            } else {
+                None
+            };
+        }
+        if let Some(joint) = &mut self.joint
+            && joint.target.is_valid()
+        {
+            joint.target = f(joint.target).unwrap_or(EntityId::INVALID);
+        }
+        if let Some(script) = &mut self.script {
+            for v in script.fields.values_mut() {
+                if let FieldValue::Entity(e) = v
+                    && e.is_valid()
+                {
+                    *e = f(*e).unwrap_or(EntityId::INVALID);
+                }
+            }
+        }
+        // Joint and node lists are positional (index = glTF joint/node), so
+        // a dropped reference becomes invalid instead of being removed.
+        let mut remap_list = |ids: &mut Vec<EntityId>| {
+            for e in ids.iter_mut().filter(|e| e.is_valid()) {
+                *e = f(*e).unwrap_or(EntityId::INVALID);
+            }
+        };
+        if let Some(skin) = &mut self.skin {
+            remap_list(&mut skin.joints);
+        }
+        if let Some(animator) = &mut self.animator {
+            remap_list(&mut animator.nodes);
+        }
+        if let Some(instance) = &mut self.prefab_instance {
+            instance.entities.retain(|_, id| match f(*id) {
+                Some(n) => {
+                    *id = n;
+                    true
+                }
+                None => false,
+            });
+        }
+    }
 }
 
 /// Returns `false` if any number in `v` overflows an `f32`.
@@ -291,6 +432,14 @@ pub struct World {
     ecs: hecs::World,
     index: HashMap<EntityId, Entity>,
     next_id: u64,
+    generation: u64,
+}
+
+/// Source of [`World::generation`] values.
+static GENERATIONS: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    GENERATIONS.fetch_add(1, Ordering::Relaxed)
 }
 
 impl std::fmt::Debug for World {
@@ -298,6 +447,7 @@ impl std::fmt::Debug for World {
         f.debug_struct("World")
             .field("entities", &self.index.len())
             .field("next_id", &self.next_id)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -315,6 +465,25 @@ impl World {
             ecs: hecs::World::new(),
             index: HashMap::new(),
             next_id: 1,
+            generation: next_generation(),
+        }
+    }
+
+    /// A process-unique number identifying this world's *contents epoch*:
+    /// every new world gets a fresh value and [`World::clear`] assigns a new
+    /// one. Caches keyed by "the scene being shown" (the renderer's asset
+    /// cache) use it to notice that a different scene is now displayed.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Makes sure ids up to and including `id` are never allocated by
+    /// [`World::spawn`] (used before materializing documents whose entity
+    /// maps already claim those ids). Ids above [`EntityId::MAX`] are
+    /// ignored.
+    pub fn reserve_ids_through(&mut self, id: EntityId) {
+        if id <= EntityId::MAX {
+            self.next_id = self.next_id.max(id.0 + 1);
         }
     }
 
@@ -409,6 +578,7 @@ impl World {
     pub fn clear(&mut self) {
         self.ecs.clear();
         self.index.clear();
+        self.generation = next_generation();
     }
 
     /// Returns `true` if the entity exists.
@@ -799,23 +969,29 @@ impl World {
     }
 
     /// Duplicates an entity and its descendants. Returns the new root id.
-    /// The copy is parented to the original's parent.
+    /// The copy is parented to the original's parent; references to
+    /// entities outside the subtree are kept ([`OutsideRefs::Keep`]).
     pub fn duplicate(&mut self, id: EntityId) -> Result<EntityId, WorldError> {
         let mut records = vec![self.record(id)?];
         for d in self.descendants(id) {
             records.push(self.record(d)?);
         }
-        let ids = self.instantiate_records(&records)?;
+        let ids = self.instantiate_records(&records, OutsideRefs::Keep)?;
         Ok(ids[0])
     }
 
-    /// Spawns copies of `records` with fresh ids, remapping `parent` links,
-    /// joint targets, entity-typed script fields, skin joints and animator
-    /// nodes that point inside the set. Returns the new ids in the same order
-    /// as `records`.
+    /// Spawns copies of `records` with fresh ids. Every entity reference
+    /// (see [`EntityRecord::remap_entity_refs`]) that points inside the set
+    /// is remapped to the corresponding copy. References to entities outside
+    /// the set are kept or cleared according to `outside`; a kept parent
+    /// link to an entity that does not exist in this world is dropped, and
+    /// prefab instance entity maps never keep outside entries (two instances
+    /// must not claim the same entity). Returns the new ids in the same
+    /// order as `records`.
     pub fn instantiate_records(
         &mut self,
         records: &[EntityRecord],
+        outside: OutsideRefs,
     ) -> Result<Vec<EntityId>, WorldError> {
         let mut remap: HashMap<EntityId, EntityId> = HashMap::new();
         let mut new_ids = Vec::with_capacity(records.len());
@@ -828,39 +1004,27 @@ impl World {
         for (r, &id) in records.iter().zip(&new_ids) {
             let mut r = r.clone();
             r.id = id;
-            if let Some(p) = &mut r.parent {
-                if let Some(np) = remap.get(&p.0) {
-                    p.0 = *np;
-                } else if !self.contains(p.0) {
-                    r.parent = None;
-                }
-            }
-            if let Some(joint) = &mut r.joint
-                && let Some(nt) = remap.get(&joint.target)
+            let instance = r.prefab_instance.take();
+            r.remap_entity_refs(&mut |old| match remap.get(&old) {
+                Some(n) => Some(*n),
+                None if outside == OutsideRefs::Keep => Some(old),
+                None => None,
+            });
+            if let Some(p) = r.parent
+                && !remap.contains_key(&p.0)
+                && !self.contains(p.0)
             {
-                joint.target = *nt;
+                r.parent = None;
             }
-            if let Some(script) = &mut r.script {
-                for v in script.fields.values_mut() {
-                    if let FieldValue::Entity(e) = v
-                        && let Some(ne) = remap.get(e)
-                    {
-                        *e = *ne;
+            if let Some(mut instance) = instance {
+                instance.entities.retain(|_, e| match remap.get(e) {
+                    Some(n) => {
+                        *e = *n;
+                        true
                     }
-                }
-            }
-            let remap_ids = |ids: &mut Vec<EntityId>| {
-                for e in ids {
-                    if let Some(ne) = remap.get(e) {
-                        *e = *ne;
-                    }
-                }
-            };
-            if let Some(skin) = &mut r.skin {
-                remap_ids(&mut skin.joints);
-            }
-            if let Some(animator) = &mut r.animator {
-                remap_ids(&mut animator.nodes);
+                    None => false,
+                });
+                r.prefab_instance = Some(instance);
             }
             let e = self.ecs.spawn((Uid(id),));
             self.index.insert(id, e);
@@ -1512,5 +1676,124 @@ mod tests {
         let a = w.spawn();
         let h = w.handle(a).unwrap();
         assert_eq!(w.id_of(h), Some(a));
+    }
+
+    /// Records referencing an entity outside the copied set, as found in a
+    /// prefab made in another scene.
+    fn records_with_outside_refs() -> Vec<EntityRecord> {
+        let mut root = EntityRecord {
+            id: EntityId(10),
+            parent: Some(Parent(EntityId(50))),
+            ..EntityRecord::default()
+        };
+        let mut script = Script::new("a.spk");
+        script
+            .fields
+            .insert("outside".into(), FieldValue::Entity(EntityId(1)));
+        script
+            .fields
+            .insert("inside".into(), FieldValue::Entity(EntityId(11)));
+        root.script = Some(script);
+        let child = EntityRecord {
+            id: EntityId(11),
+            parent: Some(Parent(EntityId(10))),
+            joint: Some(Joint {
+                target: EntityId(1),
+                ..Joint::default()
+            }),
+            ..EntityRecord::default()
+        };
+        vec![root, child]
+    }
+
+    #[test]
+    fn instantiate_records_clears_outside_references_on_request() {
+        let mut w = World::new();
+        let unrelated = w.spawn_named("Unrelated");
+        assert_eq!(unrelated, EntityId(1));
+        let ids = w
+            .instantiate_records(&records_with_outside_refs(), OutsideRefs::Clear)
+            .unwrap();
+        let fields = w.get::<Script>(ids[0]).unwrap().fields.clone();
+        assert_eq!(fields["outside"], FieldValue::Entity(EntityId::INVALID));
+        assert_eq!(fields["inside"], FieldValue::Entity(ids[1]));
+        assert_eq!(w.get::<Joint>(ids[1]).unwrap().target, EntityId::INVALID);
+        assert_eq!(w.parent(ids[0]), None);
+        assert_eq!(w.parent(ids[1]), Some(ids[0]));
+        // Keeping them points at whatever has that id here.
+        let ids = w
+            .instantiate_records(&records_with_outside_refs(), OutsideRefs::Keep)
+            .unwrap();
+        let fields = w.get::<Script>(ids[0]).unwrap().fields.clone();
+        assert_eq!(fields["outside"], FieldValue::Entity(unrelated));
+        assert_eq!(w.parent(ids[0]), None, "a missing parent is still dropped");
+    }
+
+    #[test]
+    fn instance_maps_never_keep_outside_entries() {
+        let mut w = World::new();
+        let records = vec![EntityRecord {
+            id: EntityId(5),
+            prefab_instance: Some(PrefabInstance {
+                path: "p.prefab.ron".into(),
+                entities: [
+                    ("1".to_string(), EntityId(5)),
+                    ("2".to_string(), EntityId(99)),
+                ]
+                .into_iter()
+                .collect(),
+                ..PrefabInstance::default()
+            }),
+            ..EntityRecord::default()
+        }];
+        let ids = w.instantiate_records(&records, OutsideRefs::Keep).unwrap();
+        let inst = w.get::<PrefabInstance>(ids[0]).unwrap();
+        assert_eq!(inst.entities.len(), 1);
+        assert_eq!(inst.entities["1"], ids[0]);
+    }
+
+    #[test]
+    fn record_json_helpers() {
+        let mut rec = EntityRecord::default();
+        assert!(!rec.has(ComponentKind::Camera));
+        assert!(rec.get_json(ComponentKind::Camera).is_none());
+        rec.set_json(
+            ComponentKind::Camera,
+            Some(serde_json::json!({"fov_y_degrees": 90.0})),
+        )
+        .unwrap();
+        assert_eq!(rec.camera.unwrap().fov_y_degrees, 90.0);
+        assert!(rec.get_json(ComponentKind::Camera).unwrap().is_ok());
+        assert!(
+            rec.set_json(
+                ComponentKind::Camera,
+                Some(serde_json::json!({"near": 1e300}))
+            )
+            .is_err()
+        );
+        assert!(
+            rec.set_json(ComponentKind::Camera, Some(serde_json::json!("x")))
+                .is_err()
+        );
+        let mut other = EntityRecord::default();
+        other.copy_component_from(&rec, ComponentKind::Camera);
+        assert_eq!(other.camera, rec.camera);
+        rec.set_json(ComponentKind::Camera, None).unwrap();
+        assert!(!rec.has(ComponentKind::Camera));
+    }
+
+    #[test]
+    fn generations_are_unique_per_world_and_clear() {
+        let mut a = World::new();
+        let b = World::new();
+        assert_ne!(a.generation(), b.generation());
+        let before = a.generation();
+        a.clear();
+        assert_ne!(a.generation(), before);
+        let mut w = World::new();
+        w.reserve_ids_through(EntityId(41));
+        assert_eq!(w.spawn(), EntityId(42));
+        w.reserve_ids_through(EntityId(u64::MAX));
+        assert_eq!(w.spawn(), EntityId(43));
     }
 }

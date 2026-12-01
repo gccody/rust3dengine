@@ -18,13 +18,15 @@ entity the script is attached to (in ascending entity-id order).
 |------|------|
 | `fn on_start()` | Once, before the entity's first update (also for entities spawned at runtime). |
 | `fn on_update(dt: float)` | Every rendered frame. `dt` is the scaled frame time in seconds. |
-| `fn on_fixed_update(dt: float)` | Every fixed physics step (default 60 Hz). Apply forces here. |
+| `fn on_fixed_update(dt: float)` | Before every fixed physics step (default 60 Hz). Forces, kinematic moves and `move_and_slide` here are simulated in that step, and the bodies are then drawn smoothly between steps. Collision hooks of the step follow it. |
 | `fn on_collision(other: entity)` | A collider of this entity started touching `other` (also sensors). |
 | `fn on_collision_end(other: entity)` | Contact with `other` ended. |
 | `fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float)` | An impact: the contact force between a collider of this entity and `other` rose above the pair's `contact_force_threshold` (default 0: every new impact). `point` is the world-space contact point, `normal` the unit contact normal pointing from `other` towards this entity (the direction this entity is pushed), `impulse` the total impulse of the contact during that step (N·s, ≥ 0) — use it to scale impact sounds or damage. A steady resting contact does not repeat it, but a contact whose force drops to zero and rises again (a jittering stack) reports again — raise the collider's `contact_force_threshold` (`set_contact_threshold`) to hear only real impacts. Sensors never produce it. |
 | `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
-| `fn on_destroy()` | Before the entity is destroyed (or the script is removed). |
+| `fn on_destroy()` | Before the entity is destroyed (or the script is removed), and once for every script that goes away when the scene changes (not for persistent entities). |
 | `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
+| `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
+| `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
 
 Script globals are per entity: each entity running the script has its own
 copy. `export var` globals appear in the editor inspector and can be
@@ -41,6 +43,88 @@ fn on_update(dt: float) {
 ```
 
 `self` is the entity the script runs on.
+
+Entities that are not active in the hierarchy (see `active` below) get no
+hooks: their script is not instantiated and `on_start` does not run until
+the entity is first active; a running script pauses (keeping its
+variables) while the entity is inactive and resumes where it stopped.
+`on_destroy` still runs when an inactive entity is destroyed.
+
+Module names (`input`, `time`, `save`, `display`, ...) cannot be used as
+variable names.
+
+## Sharing code: imports
+
+A script can import another script's functions, constants, structs and
+enums (see the [language reference](spark/spec.md#58-modules-and-imports)).
+Import paths are project asset paths of `.spk` files (`..` and absolute
+paths are rejected):
+
+```text
+// scripts/lib/combat.spk — a module: functions, constants and types only
+enum Hit { Damage(int), Heal(int) }
+struct Health { hp: int = 100 }
+const MAX_HP = 100
+
+// scripts/enemy.spk
+import "scripts/lib/combat.spk"           // used as `combat.*`
+var health = combat.Health { }
+fn on_message(hit: combat.Hit) {
+    match hit {
+        Damage(n) => health.hp -= n
+        Heal(n) => health.hp = math.min(health.hp + n, combat.MAX_HP)
+    }
+}
+```
+
+Modules are compiled into every script that imports them. Saving an
+imported file in the editor (or changing it on disk while playing)
+recompiles every script that imports it; running instances keep their state,
+and struct values whose layout changed keep the fields that still exist
+(new fields take their defaults; the log lists what changed).
+
+## Messages between entities
+
+Scripts talk to each other with typed messages instead of reading and
+writing each other's fields:
+
+| Call | Description |
+|------|-------------|
+| `target.send(value)` | Queue `value` for `target`'s `on_message`. Any value type except `unit`. |
+| `broadcast(value)` | Queue `value` for every script whose `on_message` accepts its type. |
+
+```spark
+enum Alarm { Raised(vec3), Cleared }
+
+fn on_collision(other: entity) {
+    if other.has_tag("player") { broadcast(Alarm.Raised(self.position)) }
+}
+
+fn on_message(msg: Alarm, from: entity) {
+    match msg {
+        Raised(where) => self.look_at(where)
+        Cleared => { }
+    }
+}
+```
+
+* A script declares the type it receives with its `on_message` parameter
+  (one type per script; use an enum, shared through an imported module, for
+  several kinds of messages). A message is delivered only to handlers of
+  exactly its type; unicast messages that no handler accepts are dropped
+  with a warning in the log.
+* **When:** messages are delivered once per frame, after every `on_update`
+  and the end-of-frame lifecycle pass (entities spawned this frame have run
+  `on_start`; entities destroyed this frame are gone), in the order they
+  were sent. Broadcasts reach scripts in ascending entity order. Messages
+  sent by `on_message` handlers are delivered in the same frame.
+* Messages to destroyed entities are dropped silently. The value is copied
+  when it is sent, so later changes by the sender are not seen.
+* **Budgets:** every `on_message` call has the normal per-hook instruction
+  budget; a script can send at most 1024 messages per hook call, and a frame
+  processes at most 4096 messages and 16384 deliveries (the rest are dropped
+  with a warning, so message loops cannot hang the game); at most 65536
+  messages wait for delivery at a time.
 
 ## Entities
 
@@ -80,10 +164,14 @@ nothing matches; check with `e.valid()`.
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
 | `light_range` | `float` | Point or spot light range (distance at which it fades to zero). |
+| `active` | `bool` | The entity's own activation flag (the `inactive` component). `false` switches the entity *and its whole subtree* off: not drawn, no physics body or collider (no contacts, no ray hits), no script hooks. Setting it back to `true` resumes everything: bodies are rebuilt at the current transform with the stored `velocity`, scripts continue without a second `on_start`; animators pause. Sounds already playing are not stopped. Inactive entities can still be found with `world.find`. |
+| `active_in_hierarchy` | `bool` | Read-only: the entity and all its ancestors are active. |
 | `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
 | `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
 | `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
 | `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `move_and_slide`. |
+| `touching_wall` / `touching_ceiling` | `bool` | Read-only: the last `move_and_slide` touched a wall (steeper than the climbable slope) / a ceiling. |
+| `persistent` | `bool` | The entity (with its children) survives scene changes: it keeps its id, components, script state and playing sounds, and neither `on_destroy` nor `on_start` runs for it. Stored as the `persistent` component, so it can also be set in the scene file. |
 | `render_position` / `render_rotation` | `vec3` / `quat` | Read-only pose the entity is *drawn* at this frame: physics bodies (and their children) are drawn interpolated between the last two physics steps. Follow cameras that track a body should aim at `render_position` to stay perfectly smooth. Equals the world transform for everything else. |
 
 ### Methods
@@ -97,7 +185,7 @@ nothing matches; check with `e.valid()`.
 | `rotate(q: quat)` | | Apply a rotation. |
 | `children()` | `[entity]` | Direct children. |
 | `has_tag(tag: str)` / `add_tag(tag)` / `remove_tag(tag)` | | Tags. |
-| `apply_force(f: vec3)` | | Continuous force for the next physics step. |
+| `apply_force(f: vec3)` | | Continuous force for the next physics step. Forces, torques and impulses all act at the next step (reading `velocity` right after an impulse still shows the old value). |
 | `apply_impulse(i: vec3)` | | Instant velocity change × mass. |
 | `apply_torque(t: vec3)` / `apply_torque_impulse(t: vec3)` | | Rotational equivalents. |
 | `set_mesh(shape: str)` | | Primitive mesh: `cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`. |
@@ -110,7 +198,12 @@ nothing matches; check with `e.valid()`.
 | `has_component(name: str)` | `bool` | Component names as in scene files (`rigid_body`, `mesh_renderer`, ...). |
 | `remove_component(name: str)` | | |
 | `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field. Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. |
-| `play_sound()` / `stop_sound()` / `is_playing_sound()` | | Play the entity's `audio_source`. |
+| `play_sound()` | `int` | Play the entity's `audio_source` and return its voice. Restarts the source's clip if the entity is already playing it (calling it every frame never stacks voices). |
+| `stop_sound()` / `is_playing_sound()` | / `bool` | Stop every sound the entity started, or check whether any still plays. |
+| `play_clip(path: str)` | `int` | Play another clip from the entity as a one-shot with its `audio_source` settings (bus, attenuation, priority; defaults without one); overlaps freely, follows the entity. |
+| `play_clip_looped(path: str, volume: float)` | `int` | Same, looping (an entity's own engine or hum, controllable through the returned voice). |
+| `stop_sound_fade(seconds: float)` | | Fade out every sound the entity started. |
+| `sound_count()` | `int` | Sounds the entity started that are still playing. When an entity is destroyed its loops fade out and its one-shots finish where they are. |
 | `apply_force_at_point(force: vec3, point: vec3)` | | Force at a world point (adds torque), e.g. wheel suspension. |
 | `apply_impulse_at_point(impulse: vec3, point: vec3)` | | Instant version. |
 | `velocity_at_point(point: vec3)` | `vec3` | Velocity of the body at a world point. |
@@ -120,23 +213,24 @@ nothing matches; check with `e.valid()`.
 | `set_center_of_mass(local: vec3)` / `reset_center_of_mass()` | | Override the centre of mass (body-local), e.g. low for a stable car. |
 | `set_collider_rotation(q: quat)` | | Rotate the collider shape relative to the entity (a capsule lying on its side). |
 | `set_contact_threshold(force: float)` | | Minimum contact force (N) for `on_contact` (0 = every impact). |
-| `add_mesh_collider(kind: str)` | | Collider from the entity's own mesh: `"convex"` (convex hull, any body) or `"trimesh"` (exact triangles; fixed, kinematic or static only). Problems with the mesh are logged and leave the entity without a collider. |
-| `add_heightfield_collider(rows: int, cols: int, heights: [float], size: vec3)` | | Terrain: `rows` × `cols` heights (row-major, rows along Z), `size` = (X extent, height scale, Z extent), centred on the entity. Fixed/static only. 2..4096 samples per side. |
-| `add_fixed_joint(target: entity, anchor: vec3)` | | Weld this entity's body to `target`'s at the world point `anchor` (pass an invalid entity, e.g. `world.find("")`, to pin it to the world). |
+| `add_mesh_collider(kind: str)` | | Collider from the entity's own mesh: `"convex"` (convex hull, any body) or `"trimesh"` (exact triangles; fixed, kinematic or static only). Problems with the mesh are logged and leave the entity without a collider. Mesh shapes follow the entity's scale in 1% steps (a negative scale does not mirror them). |
+| `add_heightfield_collider(rows: int, cols: int, heights: [float], size: vec3)` | | Terrain: `rows` × `cols` heights (row-major, rows along Z), `size` = (X extent, height scale, Z extent), centred on the entity. Fixed, kinematic or static (no body) only. 2..4096 samples per side. |
+| `add_fixed_joint(target: entity, anchor: vec3)` | | Weld this entity's body to `target`'s at the world point `anchor` (pass `physics.world_anchor()` to pin it to the world). |
 | `add_hinge_joint(target: entity, anchor: vec3, axis: vec3)` | | Hinge about a world-space `axis` through `anchor` (doors, wheels, pendulums). |
 | `add_slider_joint(target: entity, anchor: vec3, axis: vec3)` | | Slide along a world-space `axis` only (pistons, elevators). |
 | `add_ball_joint(target: entity, anchor: vec3)` | | Ball-and-socket at `anchor` (ragdoll shoulders, chains). |
-| `add_distance_joint(target: entity, anchor: vec3, target_anchor: vec3, min: float, max: float)` | | Keep the two world anchor points `min`..`max` apart (a rope when `min` is 0). |
+| `add_distance_joint(target: entity, anchor: vec3, target_anchor: vec3, max: float)` | | A rope: keep the two world anchor points at most `max` apart. (There is no minimum distance — use a spring or a limited slider to keep bodies apart.) |
 | `add_spring_joint(target: entity, anchor: vec3, target_anchor: vec3, rest_length: float, stiffness: float, damping: float)` | | Damped spring between two world anchor points. |
-| `set_joint_limits(min: float, max: float)` / `clear_joint_limits()` | | Hinge angle (radians) or slider travel (m) limits relative to the pose at creation; distance joints change their range. |
+| `set_joint_limits(min: float, max: float)` / `clear_joint_limits()` | | Hinge angle (radians) or slider travel (m) limits relative to the pose at creation; distance joints take `(0, max)`. |
 | `set_joint_motor(target_velocity: float, damping: float, max_force: float)` | | Velocity motor on a hinge or slider (`max_force` 0 = unlimited). |
 | `set_joint_motor_position(target: float, stiffness: float, damping: float, max_force: float)` | | Spring motor towards a hinge angle or slider position (servo). |
 | `disable_joint_motor()` | | |
 | `set_joint_break_force(force: float, torque: float)` | | Break the joint above this force (N) or torque (N·m); 0 = unbreakable. |
 | `joint_position()` | `float` | Hinge angle (rad), slider offset (m) or anchor distance; errors until the joint is active (the next physics step). |
 | `has_joint()` | `bool` | The joint is active in the simulation (both bodies exist, not broken). |
+| `joint_force()` | `float` | Force (N) the joint transmitted during the last step — use it to choose a break force. |
 | `add_character_controller()` | | Make the entity a kinematic character (adds a `KinematicPosition` body if it has none). Give it a collider (a capsule works best). |
-| `move_and_slide(velocity: vec3, dt: float)` | `vec3` | Move the character by `velocity * dt`, sliding along walls, climbing steps and slopes, snapping to the ground and riding the platform it stands on. Returns the motion actually made; the transform is updated immediately. Add gravity to `velocity` yourself. NaN or a `dt` outside (0, 1] is an error. |
+| `move_and_slide(velocity: vec3, dt: float)` | `vec3` | Move the character by `velocity * dt`, sliding along walls, climbing steps and slopes, snapping to the ground and riding the platform it stands on (moving and turning platforms carry its position; its facing is left to the script), and pressing dynamic bodies it stands on with its weight. Returns the motion actually made; the transform is updated immediately. Add gravity to `velocity` yourself. NaN, a `dt` outside (0, 1], more than 1000 m in one call or a zero scale is an error. |
 | `set_step_height(h: float)` / `set_max_slope(degrees: float)` / `set_snap_to_ground(distance: float)` | | Character tuning (defaults 0.3 m, 45°, 0.2 m). |
 
 ## `world`
@@ -145,7 +239,7 @@ nothing matches; check with `e.valid()`.
 |----------|---------|-------------|
 | `world.spawn(name: str)` | `entity` | Empty entity with a transform. |
 | `world.spawn_primitive(shape: str, position: vec3)` | `entity` | Entity with a primitive mesh. |
-| `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`). |
+| `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`) with prefabs nested in it expanded, its root at `position` (the prefab's rotation and scale are kept). Runtime copies are plain entities, not linked to the prefab. References from the prefab to entities outside it are invalid. |
 | `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). Skinned meshes get a `skin`; an animated model's root gets an `animator` (see [Animation](#animation)). |
 | `world.destroy(e: entity)` | | Destroy at the end of the frame (`on_destroy` runs; children too). `e.valid()` is false immediately. |
 | `world.find(name: str)` | `entity` | First entity with that name (invalid if none). |
@@ -172,12 +266,155 @@ Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`
 | `input.scroll()` | `vec2` — wheel movement this frame |
 | `input.lock_cursor(locked: bool)` | Hide and lock the cursor for mouse-look (`mouse_delta` keeps reporting motion). |
 | `input.cursor_locked()` | `bool` |
+| `input.text()` | `str` — characters typed this frame (keyboard layout and IME applied; control keys excluded). |
+| `input.edit_text(current: str, max_chars: int)` | `str` — `current` with this frame's typing applied (Backspace deletes), at most `max_chars` characters (0-4096). One line makes a name-entry field: `name = input.edit_text(name, 16)`. |
+
+**Edges in fixed steps.** `*_pressed` and `*_released` (keys, mouse
+buttons, gamepad buttons, actions) are tracked separately for rendered
+frames and for fixed steps: in `on_update` they report what happened since
+the previous frame, in `on_fixed_update` (and collision hooks) what happened
+since the previous fixed step. Every press is therefore seen by exactly one
+`on_update` *and* exactly one `on_fixed_update`, even when a frame runs no
+fixed step (fast displays) or several (slow ones), and even for a tap shorter
+than one step. While gameplay time is stopped (`time.set_scale(0.0)`), edges
+are only delivered to `on_update`: presses made in a pause menu do not reach
+gameplay when it resumes. `mouse_delta`, `scroll` and `text` are per frame.
+
+```spark
+fn on_fixed_update(dt: float) {
+    // Safe here: one jump per press, whatever the frame rate.
+    if input.action_pressed("jump") and self.velocity.y <= 0.0 {
+        self.apply_impulse(vec3(0, 5, 0))
+    }
+}
+```
+
+## Input actions
+
+Actions name what the player wants to do ("jump", "move") instead of which
+key does it. They are defined in the project's `input.ron` (path set by
+`simulation.input_actions` in `ember.project.ron`); a malformed file stops
+the game from starting with the file, line and column of the problem. Every
+binding of an action is live at once, so keyboard, mouse and every connected
+gamepad all work without a settings menu.
+
+```ron
+(
+    version: 1,
+    actions: {
+        "jump": (bindings: [Key(Space), Button(South)]),
+        "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive, deadzone: 0.1)], threshold: 0.5),
+        "steer": (kind: Axis, bindings: [KeyAxis(negative: A, positive: D), Axis(axis: LeftX, deadzone: 0.2)]),
+        "move": (kind: Vector, bindings: [Keys(up: W, down: S, left: A, right: D), Stick(stick: Left, deadzone: 0.15, mode: Radial)]),
+    },
+)
+```
+
+| Binding | Meaning |
+|---------|---------|
+| `Key(Space)` | A key (names as in [`input`](#input), e.g. `W`, `Digit1`, `LeftBracket`). |
+| `Mouse(Left)` | `Left`, `Right`, `Middle`, `Back`, `Forward`. |
+| `Button(South)` | A gamepad button on any pad (see [`gamepad`](#gamepad)). |
+| `Axis(axis: LeftX, half: Full, deadzone: 0.15)` | A gamepad axis on any pad; `half: Positive`/`Negative` reads one direction as 0..1. |
+| `KeyAxis(negative: A, positive: D)` | Two keys as a -1..1 axis. |
+| `Keys(up: W, down: S, left: A, right: D)` | Four keys as a 2D vector (diagonals normalized). |
+| `Stick(stick: Left, deadzone: 0.15, mode: Radial)` | `Left`, `Right` or `DPad`; `mode: Axial` snaps small diagonals to the axes. |
+
+Kinds: `Button` (default; value 0..1, the strongest binding), `Axis`
+(-1..1, the binding with the largest magnitude) and `Vector` (2D bindings
+summed, length clamped to 1). An action is *down* while its value's
+magnitude is at least `threshold` (default 0.5); *pressed*/*released* are
+crossings of that threshold, so an analog trigger presses exactly once when
+pulled past half-way. Deadzones ignore small deflections and rescale the
+rest to start at 0; a radial deadzone works on the stick vector's length
+and keeps its direction.
+
+| Function | Returns |
+|----------|---------|
+| `input.action_down(name: str)` / `action_pressed` / `action_released` | `bool` |
+| `input.action_value(name: str)` | `float` — Button 0..1, Axis -1..1, Vector length |
+| `input.action_vector(name: str)` | `vec2` — Vector actions (+Y up); other kinds `(value, 0)` |
+| `input.has_action(name: str)` | `bool` |
+| `input.action_bindings(name: str)` | `[str]` — bindings in text form |
+| `input.add_binding(name: str, binding: str)` | Add a binding at run time (duplicates are ignored). |
+| `input.remove_binding(name: str, index: int)` | Remove the binding at `index`. |
+| `input.clear_bindings(name: str)` | Remove all bindings of an action. |
+| `input.reset_bindings()` | Restore every action from `input.ron`. |
+| `input.pressed_binding()` | `str` — the key, mouse button or gamepad button pressed this frame (`""` if none), for "press a key" rebinding screens. |
+
+Binding text form: `key:Space`, `mouse:Left` (or `mouse:0`),
+`button:South`, `axis:LeftX`, `axis:RightTrigger+` / `axis:LeftY-` (one
+half), `axis:LeftX@0.2` (deadzone), `keyaxis:A,D`, `keys:W,S,A,D` (up, down,
+left, right), `stick:Left`, `stick:Right@0.2`, `stick:Left@0.1:axial`,
+`stick:DPad`. Unknown action names and malformed bindings are script errors.
+
+```spark
+// A rebinding screen: wait for a key or button, then make it the only jump binding.
+var waiting = true
+fn on_update(dt: float) {
+    let pressed = input.pressed_binding()
+    if waiting and pressed != "" {
+        input.clear_bindings("jump")
+        input.add_binding("jump", pressed)
+        prefs.set_str("bind.jump", pressed)
+        prefs.save()
+        waiting = false
+    }
+}
+```
+
+## `gamepad`
+
+Up to 8 gamepads, hot-pluggable. A pad keeps its id (0-7) while connected;
+a newly connected pad takes the lowest free id. Button names (Xbox and
+PlayStation aliases in parentheses): `South` (`A`, `Cross`), `East` (`B`,
+`Circle`), `West` (`X`, `Square`), `North` (`Y`, `Triangle`), `LeftBumper`
+(`LB`), `RightBumper` (`RB`), `LeftTrigger` (`LT`), `RightTrigger` (`RT`),
+`Select` (`Back`), `Start` (`Menu`), `Guide`, `LeftStick` (`L3`),
+`RightStick` (`R3`), `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`. Axes:
+`LeftX`, `LeftY`, `RightX`, `RightY` (-1..1, +Y is **up**) and
+`LeftTrigger`, `RightTrigger` (0..1). Unplugging a pad while a button is
+held reports a release; when the window loses focus every button is
+released and the sticks return to rest.
+
+| Function | Returns |
+|----------|---------|
+| `gamepad.connected()` | `[int]` — ids of connected pads |
+| `gamepad.is_connected(pad: int)` / `just_connected` / `just_disconnected` | `bool` |
+| `gamepad.name(pad: int)` | `str` — device name (`""` if not connected) |
+| `gamepad.button_down(pad: int, button: str)` / `button_pressed` / `button_released` | `bool` |
+| `gamepad.any_pressed(button: str)` | `bool` — pressed on any pad ("press Start to join") |
+| `gamepad.axis(pad: int, axis: str)` | `float` — raw value, no deadzone |
+| `gamepad.stick(pad: int, stick: str, deadzone: float)` | `vec2` — `"left"` or `"right"` stick with a radial deadzone (0-0.95) |
+| `gamepad.rumble(pad: int, strength: float, seconds: float)` | Vibrate (strength 0..1, at most 10 s; 0 stops). Silently ignored for pads without force feedback. |
+
+Pad ids outside 0-7 and unknown button/axis names are script errors;
+querying a slot without a pad returns `false` / `0`.
 
 ## `time`
 
 `time.delta()`, `time.elapsed()`, `time.frame() -> int`,
 `time.fixed_delta()`, `time.scale()`, `time.set_scale(s: float)` (0 pauses
 gameplay time).
+
+`time.unscaled_delta()` and `time.unscaled_elapsed()` are real seconds that
+ignore the time scale (with the same clamping of long hitches as `delta`):
+use them for pause menus, UI animations and anything that must keep moving
+while the game is paused.
+
+```spark
+var paused = false
+fn on_update(dt: float) {
+    if input.key_pressed("Escape") {
+        paused = not paused
+        if paused { time.set_scale(0.0) } else { time.set_scale(1.0) }
+    }
+    if paused {
+        let pulse = 0.5 + 0.5 * math.sin(time.unscaled_elapsed() * 4.0)
+        ui.text_alpha("PAUSED", ui.screen_size() * 0.5, 48.0, vec3(1, 1, 1), pulse)
+    }
+}
+```
 
 `time.fixed_alpha() -> float` is the fraction (0..1) of a fixed step that
 has passed since the last physics step. Physics bodies are drawn
@@ -208,6 +445,7 @@ simulated pose) to move in step with what is drawn.
 | `physics.overlap_sphere(center: vec3, radius: float)` | `[entity]` | Colliders overlapping a sphere. |
 | `physics.overlap_sphere_masked(center, radius, mask: int)` | `[entity]` | Same, filtered by layers. |
 | `physics.overlap_box(center: vec3, half_extents: vec3, rotation: quat, mask: int)` | `[entity]` | Colliders overlapping a box (sensors included). |
+| `physics.world_anchor()` | `entity` | The "world" joint target: pass it to `add_*_joint` to pin a body to a fixed point. |
 | `physics.overlap_capsule(center: vec3, half_height: float, radius: float, rotation: quat, mask: int)` | `[entity]` | Colliders overlapping a capsule. |
 | `physics.layer(name: str)` | `int` | Bit of a named collision layer (project setting `simulation.collision_layers`; default `["default"]`). Unknown names are an error. |
 | `physics.mask(names: str)` | `int` | Mask of several layers: `"player\|enemy"` (also `,`), `"all"`, `"none"`. Masks are plain ints: `physics.layer("a") + physics.layer("b")` works too. |
@@ -215,7 +453,13 @@ simulated pose) to move in step with what is drawn.
 | `physics.substeps()` | `int` | Solver substeps per physics step (project setting `simulation.physics_substeps`, default 4). A constant force `f` on mass `m` moves a body by `v*dt + (f/m)*dt*dt*(n+1)/(2n)` per step, so trajectory previews can integrate exactly like the engine. With 1 substep the step is symplectic Euler, which keeps orbits under script gravity from gaining energy. |
 
 Query masks select colliders by their *layers* only; a collider's own mask
-only decides what it touches. Casts and rays ignore sensors, overlaps
+only decides what it touches. Overlaps return *collider* entities (the
+`hit_*` functions return the body, `hit_collider_at` the collider).
+Editing a collider or body (material, layers, mass, damping...) never
+re-creates it: touching colliders stay touching without new
+`on_collision` / `on_collision_end` events, a layer change that separates
+them reports one end, and switching a collider between solid and sensor
+reports one end and one start. Casts and rays ignore sensors, overlaps
 include them. Sizes must be positive and finite, directions non-zero and
 masks between 0 and 4294967295 — anything else is a script error.
 
@@ -246,9 +490,19 @@ fn on_update(dt: float) {
 ### Joints
 
 Joints connect the entity's body to another entity's body (or to the world
-when the target is invalid). Anchors and axes are given in world space when
-the joint is added; limits and positions are measured from that pose. If
-either body is destroyed the joint simply stops acting.
+with `physics.world_anchor()`). Anchors and axes are given in world space
+when the joint is added; limits and positions are measured from that pose
+for the joint's whole life — changing motors, limits or break forces later
+(even every frame) never moves that zero. If either body is destroyed the
+joint simply stops acting.
+
+* **Mass ratios.** The solver cannot hold a heavy body with a chain of very
+  light ones: keep connected bodies within about 1:10 of each other (a
+  0.1 m sphere at the default density weighs 4 g — give links `set_mass`)
+  and raise `simulation.physics_substeps` for long chains.
+* **Break forces** compare with the instantaneous force (`joint_force()`),
+  which includes dynamic peaks: a load that drops onto a rope pulls up to
+  about twice its weight. Leave a margin.
 
 ```spark
 fn on_start() {
@@ -297,20 +551,126 @@ fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float) {
 
 ## `audio`
 
-Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids.
+Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids;
+calls on a voice that already finished are ignored (getters return 0 /
+`false`), a negative id is an error. Non-finite numbers, negative volumes or
+times, unknown buses, effects and parameters, and missing files raise a
+script error. The subsystem (streaming, mixer, voice limits, 3D model) is
+described in [audio.md](audio.md).
 
-`audio.play(path) -> int`, `audio.play_at(path, position: vec3) -> int`
-(spatial), `audio.play_looped(path, volume: float) -> int`,
-`audio.stop(voice)`, `audio.is_playing(voice) -> bool`,
-`audio.set_volume(voice, volume)`, `audio.set_master_volume(volume)`.
+### Playing sounds
 
-Continuous sounds that follow gameplay (engine loops, tire screech):
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.play(path)` | `int` | One-shot on the `sfx` bus. |
+| `audio.play_at(path, position: vec3)` | `int` | Spatial one-shot on `sfx`. |
+| `audio.play_looped(path, volume: float)` | `int` | Looping voice on `sfx`. |
+| `audio.play_looped_at(path, position: vec3, volume: float)` | `int` | Spatial looping voice (engine loops). |
+| `audio.play_on(path, bus: str)` | `int` | One-shot on a bus (`"ui"` for menu clicks). |
+| `audio.play_at_on(path, position: vec3, bus: str)` | `int` | Spatial one-shot on a bus. |
+| `audio.play_looped_on(path, bus: str, volume: float)` | `int` | Looping voice on a bus. |
+| `audio.play_fade(path, bus: str, seconds: float)` | `int` | One-shot on a bus that fades in from silence. |
+| `audio.stop(voice)` | | Stop now (a 10 ms declick fade). |
+| `audio.stop_fade(voice, seconds: float)` | | Fade out, then stop. `is_playing` is `false` immediately. |
+| `audio.is_playing(voice)` | `bool` | |
+| `audio.pause(voice)` / `audio.resume(voice)` / `audio.is_paused(voice)` | / / `bool` | Pause one voice in place. |
+| `audio.set_volume(voice, volume: float)` | | Linear volume (1 = clip level, clamped to 4). |
+| `audio.fade_to(voice, volume: float, seconds: float)` | | Fade the voice's volume. |
+| `audio.volume(voice)` | `float` | Current volume (follows fades). |
+| `audio.set_pitch(voice, pitch: float)` | | Playback rate (1 = original; clamped to 0.05..8, must be > 0), e.g. engine RPM. Doppler multiplies it. |
+| `audio.position(voice)` | `float` | Playback position in seconds. |
+| `audio.set_priority(voice, priority: int)` / `audio.priority(voice)` | / `int` | -1000..1000 (default 0, music 900). Past the voice limit the lowest-priority, oldest voice is stolen. |
+| `audio.set_persistent(voice, on: bool)` / `audio.is_persistent(voice)` | / `bool` | Persistent voices keep playing across `scene.load`. |
+| `audio.voice_count()` | `int` | Live voices (including silent virtual ones and voices fading out). At most 4 × `max_voices` exist; starting more raises an error (a script starting sounds every frame). |
+| `audio.set_max_instances(path, n: int)` | | At most `n` voices of a clip (0 = unlimited); one more recycles the oldest (one-shot pooling for rapid fire). |
+| `audio.limit_instances(path, n: int, refuse: bool)` | | Same with a choice: `refuse = true` skips the new sound instead (it returns voice 0, which never plays) — footsteps that should not pile up. |
+
+### Music
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.play_music(path)` | `int` | Streams the clip from disk (unless it is already decoded and playing elsewhere), looping, on the `music` bus, persistent across scene loads. Replaces the current music; requesting the track that is already playing keeps it going. |
+| `audio.crossfade_music(path, seconds: float)` | `int` | Same, fading the old music out while the new one fades in. |
+| `audio.stop_music(seconds: float)` | | Fade the music out. |
+| `audio.music()` | `int` | Current music voice, -1 if none. |
+
+### Mixer buses
+
+Every voice plays on a bus: `master` (everything), `music`, `sfx` (the
+default), `voice`, `ui`, plus buses declared in the project manifest
+(`audio.buses`, see [audio.md](audio.md)). A bus multiplies the volume of
+everything routed through it and its child buses.
+
+Volumes are **linear** (`1` = unchanged, `0.5` ≈ -6 dB, `0` = silent, at
+most `4` ≈ +12 dB) or, in the `_db` variants, **decibels** (`0` = unchanged,
+`-6` = half amplitude, `-60` or lower = silent, at most `+12`).
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.has_bus(name)` | `bool` | |
+| `audio.set_bus_volume(bus, volume: float)` / `audio.bus_volume(bus)` | / `float` | Linear volume. |
+| `audio.set_bus_volume_db(bus, db: float)` / `audio.bus_volume_db(bus)` | / `float` | Volume in decibels. |
+| `audio.fade_bus(bus, volume: float, seconds: float)` | | Fade to a linear volume (real time: also while paused), e.g. ducking music under dialogue. |
+| `audio.set_bus_muted(bus, muted: bool)` / `audio.bus_muted(bus)` | / `bool` | Mute keeps the volume setting. |
+| `audio.set_bus_pausable(bus, on: bool)` / `audio.bus_pausable(bus)` | / `bool` | Pausable buses freeze while the game is paused (default: all but `master` and `ui`). |
+| `audio.bus_paused(bus)` | `bool` | Paused now (itself or through its parent). |
+| `audio.set_master_volume(volume: float)` / `audio.master_volume()` | / `float` | The `master` bus volume. |
+| `audio.game_paused()` | `bool` | `true` while the time scale is 0 or the editor pauses play mode. Paused voices resume where they stopped. |
+
+### Bus effects
+
+Each bus has a fixed chain `high_pass → low_pass → compressor → delay →
+reverb`; adding an effect blends it in, removing it fades it out (no
+clicks, sounds keep playing). Out-of-range values are clamped.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.add_effect(bus, kind: str)` / `audio.remove_effect(bus, kind)` | | `kind`: `low_pass`, `high_pass`, `compressor`, `delay`, `reverb`. |
+| `audio.has_effect(bus, kind)` | `bool` | |
+| `audio.set_effect_param(bus, kind, param: str, value: float)` / `audio.effect_param(bus, kind, param)` | / `float` | Parameters below. Kept while the effect is removed. |
+
+| Effect | Parameters (range, default) |
+|--------|-----------------------------|
+| `low_pass` / `high_pass` | `cutoff` Hz (20–20000; 1500 / 200), `resonance` (0–1, 0), `mix` (0–1, 1) |
+| `compressor` | `threshold` dB (-60–0, -18), `ratio` (1–20, 4), `attack` s (0.0001–1, 0.01), `release` s (0.001–5, 0.15), `makeup_gain` dB (-24–24, 0), `mix` (0–1, 1) |
+| `delay` | `feedback` dB (-60–0, -6), `mix` (0–1, 0.35); the echo time is the bus's `delay_time` from the manifest |
+| `reverb` | `feedback` (0–0.99, 0.85), `damping` (0–1, 0.3), `stereo_width` (0–1, 1), `mix` (0–1, 0.3) |
+
+### Memory
+
+Short clips are decoded into memory the first time they play; clips at
+least `audio.stream_min_seconds` long (manifest, default 10) are streamed.
+Loading a scene unloads every clip that is not playing or pinned.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.preload(path)` | | Load now (avoids a hitch on first play). |
+| `audio.unload(path)` | `bool` | Unload; `false` if not loaded or still playing. |
+| `audio.is_loaded(path)` / `audio.is_streamed(path)` | `bool` | |
+| `audio.keep_loaded(path, on: bool)` | | Pin (loading it if needed) so scene changes keep it. |
+
+### 3D
+
+Spatial voices are attenuated by distance, panned by direction and,
+optionally, pitch-shifted by doppler. Doppler uses the physics velocity of
+emitters and of the listener entity (the first `audio_listener` or the
+active camera) when they ride a dynamic or velocity-driven body, and
+otherwise their measured motion. The default attenuation (`audio.play_at`,
+`audio_source` without a `rolloff`) is `linear_db` from 1 m to 50 m (or the
+source's `max_distance`): about -11 dB at 10 m, silent at the maximum.
 
 | Function | Description |
 |----------|-------------|
-| `audio.play_looped_at(path, position: vec3, volume: float) -> int` | Spatial looping voice. |
-| `audio.set_pitch(voice, pitch: float)` | Playback rate while playing (1 = original; clamped to 0.05..8, must be > 0), e.g. engine RPM. |
-| `audio.set_position(voice, position: vec3)` | Move a spatial voice (call every frame to follow a vehicle). |
+| `audio.set_position(voice, position: vec3)` | Move a spatial voice (voices started by an entity follow it automatically). |
+| `audio.set_direction(voice, dir: vec3)` | Facing of a directional voice. |
+| `audio.set_attenuation(voice, model: str, min: float, max: float)` | `linear_db` (default), `linear`, `inverse` or `exponential`; full volume within `min`, silent beyond `max`. |
+| `audio.set_rolloff_factor(voice, factor: float)` | Steepness of the curve (0–10, 1 = nominal; `exponential` with 2 is inverse-square). |
+| `audio.set_cone(voice, inner_deg: float, outer_deg: float, outer_volume: float)` | Directional emitter: full volume inside the inner cone, `outer_volume` outside the outer one. |
+| `audio.set_doppler(voice, factor: float)` | 0 = off (default), 1 = physical. |
+| `audio.spatial_gain(voice) -> float` | Distance × cone gain applied last frame. |
+
+Non-spatial voices reject the direction, cone, attenuation and doppler calls
+with an error.
 
 ```spark
 var engine = -1
@@ -320,9 +680,26 @@ fn on_update(dt: float) {
     audio.set_position(engine, self.position)
 }
 ```
-At most 256 voices are audible at once. Sounds started beyond that play
-silently (they still get a voice id and report `is_playing` for their
-duration), so a busy scene never turns a sound into a script error.
+
+```spark
+fn on_start() {
+    audio.crossfade_music("assets/audio/theme.ogg", 2.0)
+}
+fn on_update(dt: float) {
+    if input.key_pressed("Escape") {
+        time.set_scale(0.0)                       // game audio pauses in place
+        audio.play_on("assets/audio/click.wav", "ui")  // ui keeps playing
+        audio.add_effect("music", "low_pass")     // muffle the music in the menu
+    }
+}
+```
+
+At most `audio.max_voices` (manifest, default 256) voices are audible and
+`audio.max_streams` (default 16) of them stream. Past the limit the least
+important voice — lowest priority, then quietest, then oldest — becomes
+*virtual*: it keeps its id, position and timing and reports `is_playing`,
+but is silent until a slot frees up, when it resumes where it is. Sounds
+beyond their maximum distance or on a muted bus are virtual too.
 
 ## `ui` (HUD)
 
@@ -330,9 +707,16 @@ Drawn over the game view every frame (commands are cleared at the start of
 each frame, so draw from `on_update`). Positions are pixels from the top-left
 of the view; colors are display RGB in 0..1.
 
+HUD pixels are *logical* pixels: on a HiDPI display (scale factor 2) the
+player maps one HUD pixel to two physical pixels, so text and bars keep
+their size instead of shrinking. `ui.screen_size()` and
+`input.mouse_position()` use the same logical units, so layouts written
+against them work at every scale.
+
 | Function | Description |
 |----------|-------------|
-| `ui.screen_size() -> vec2` | Size of the game view in pixels. |
+| `ui.screen_size() -> vec2` | Size of the game view in (logical) pixels. |
+| `ui.scale_factor() -> float` | Physical pixels per HUD pixel (1 on standard displays, 2 on typical HiDPI ones). |
 | `ui.text(text: str, pos: vec2, size: float, color: vec3)` | Text with its top-left at `pos`; `size` is the font height in pixels. |
 | `ui.text_centered(...)` / `ui.text_right(...)` | Same, anchored at the top-centre / top-right. |
 | `ui.text_alpha(text: str, pos: vec2, size: float, color: vec3, alpha: float)` | Like `ui.text` with opacity (`alpha` clamped to 0..1) — fading messages and damage numbers. |
@@ -408,19 +792,31 @@ Imported glTF models with animations get an `animator` component on their
 root entity (`world.spawn_model`, the editor's model import or the RPC
 `model.import`). Its clips are the glTF animations (translation, rotation,
 scale and morph-target weight channels; STEP, LINEAR and CUBICSPLINE
-interpolation). Call the methods below on the entity with the animator. Each
-frame the animators advance after every script's `on_update` and before world
-transforms are recomputed, so poses are deterministic under fixed stepping
-(`play.step`); bones written by a clip override script changes to the same
-property, other bones stay script-controlled.
+interpolation; single-key clips are zero-length *poses*). Call the methods below
+on the entity with the animator. Each frame the animators advance after every
+script's `on_update`, then `on_late_update` runs, then world transforms are
+recomputed, so poses are deterministic under fixed stepping (`play.step`);
+bones written by a clip override `on_update` changes to the same property
+(write them in `on_late_update` to post-process the pose), other bones stay
+script-controlled.
+
+`play_animation` always restarts the clip, so call it once (on an event or a
+state change). `crossfade_animation` is idempotent and is the call to make
+every frame from input-driven logic: requesting the clip that is already
+playing changes nothing (a running fade continues), and requesting a clip that
+is fading out resumes it from its current time and weight.
 
 | Method / property | Returns | Description |
 |-------------------|---------|-------------|
-| `play_animation(clip: str)` | | Play a clip on the base layer from its start (hard cut). Loops according to the animator's `looping` (default true). |
-| `crossfade_animation(clip: str, duration: float)` | | Fade from whatever plays into `clip` over `duration` seconds (weights always sum to 1). Crossfading into the clip already playing keeps its time. |
-| `play_animation_layer(layer: int, clip: str, looping: bool, fade: float)` | | Play on layer 0–7 (`fade` 0 cuts). Higher layers blend over lower ones. |
+| `play_animation(clip: str)` | | Play a clip on the base layer from its start (hard cut; calling it again restarts). Loops according to the animator's `looping` (default true). |
+| `crossfade_animation(clip: str, duration: float)` | | Fade into `clip` over `duration` seconds (weights always sum to 1); idempotent, see above. |
+| `play_animation_layer(layer: int, clip: str, looping: bool, fade: float)` | | Play on layer 0–7 (`fade` 0 cuts, otherwise an idempotent crossfade). Higher layers blend over lower ones. |
 | `set_animation_layer(layer: int, weight: float, additive: bool)` | | Layer weight (0–1) and mode: override (blend towards the layer's pose) or additive (add the clip's motion relative to its first frame, e.g. breathing on top of walking). |
-| `stop_animation()` / `stop_animation_layer(layer: int)` | | Stop every layer / one layer (the pose stays where it is). |
+| `set_animation_layer_weight(layer: int, weight: float)` | | Layer weight only (0–1); animate it for smooth layer blends. |
+| `set_animation_layer_mask(layer: int, nodes: str)` | | Bone mask: the layer only animates the subtrees of the comma-separated node names (e.g. `"Spine"` for an upper-body attack over a walk); `""` removes the mask. Unknown names are errors. |
+| `set_animation_clip_speed(layer: int, speed: float)` | | Speed of the layer's current clip (negative plays backwards; the animator speed multiplies it). |
+| `stop_animation()` / `stop_animation_layer(layer: int, fade: float)` | | Stop every layer at once / fade one layer out over `fade` seconds (0 stops at once; the pose below shows through). |
+| `animation_layer_clip(layer: int)` / `animation_layer_time(layer: int)` / `animation_layer_playing(layer: int)` | `str` / `float` / `bool` | The layer's current clip (`""` when idle), its time, and whether it plays and has not finished. |
 | `animation_time` | `float` | Base-layer clip time in seconds; setting it seeks (no events fire for the skipped time). |
 | `animation_speed` | `float` | Speed multiplier for every layer (negative plays backwards); stored in the component. |
 | `animation_length()` | `float` | Length of the base layer's clip (0 when idle). |
@@ -429,14 +825,25 @@ property, other bones stay script-controlled.
 | `animation_clips()` | `[str]` | Every clip of the model. |
 | `clip_length(clip: str)` | `float` | Length of a clip. |
 | `add_animation_event(clip: str, name: str, time: float)` | | Add an event marker; crossing it calls `on_animation_event(name)` on this entity. Markers can also be authored in the scene (`animator.events`). |
-| `root_motion` | `bool` | When on, the root node's horizontal motion moves this entity instead of the bone (`animator.root_node` picks the node; default: the topmost translated node). |
+| `root_motion` | `bool` | When on, the root node's horizontal motion (and, with `animator.root_motion_yaw`, its turning) moves this entity instead of the bone (`animator.root_node` picks the node; default: the topmost translated node). With `animator.root_motion_manual` the motion is computed but not applied. |
+| `root_motion_delta()` / `root_motion_yaw()` | `vec3` / `float` | This frame's root motion: world-space displacement and yaw change in radians (read them in `on_late_update` and feed your own movement, e.g. a character controller, in manual mode). |
 | `set_morph_weight(index: int, weight: float)` / `morph_weight(index: int)` | `float` | Morph-target weights of a mesh entity (overridden by clips that animate them). |
 
 Events fire exactly once per crossing, in playback order, even when a long
 frame skips over several markers or loops; a marker at a frame boundary fires
-in one frame only. Only the current clip of each layer fires events (clips
-fading out do not). Unknown clips, layers outside 0–7 and non-finite numbers
-are errors that name the problem (unknown clips list the available ones).
+in one frame only. On each layer the *dominant* clip fires events: the
+heaviest playback (the current one on ties), as long as its weight times the
+layer weight is at least 0.1. During a crossfade the clip fading out keeps
+firing until the incoming one outweighs it, so footsteps are neither lost nor
+doubled, and layers with weight 0 are silent. Unknown clips, layers outside
+0–7 and non-finite numbers are errors that name the problem (unknown clips
+list the available ones).
+
+The `animator` component also has `unscaled_time` (advance with real time, so
+pause-menu animations keep playing while `time.set_scale(0.0)` freezes the
+game). Its node bindings are glTF node indices: when a re-exported model's
+hierarchy no longer matches (node count or names), the engine log says so and
+the animator rebinds by node name where names are unique.
 
 ```spark
 export var steps: int = 0
@@ -486,9 +893,129 @@ fn on_update(dt: float) {
 }
 ```
 
+## `save` and `prefs`
+
+Persistent data. `save.*` edits a working *save game* that is written to a
+named slot with `save.commit(slot)` and replaced by `save.load(slot)`;
+`prefs.*` edits the player's *preferences* (one set shared by all slots),
+written with `prefs.save()` (the player also saves changed preferences when
+the game exits). Exported games store both in the per-user data directory
+(`%APPDATA%\Ember\<game>`, `~/Library/Application Support/Ember/<game>`,
+`~/.local/share/ember/<game>`; the folder name comes from the manifest's
+`identifier`, or its `name`); writes are atomic, so a crash mid-save keeps
+the previous save. In the editor, play mode uses an in-memory store unless
+configured otherwise (see `save.mode` in [rpc.md](rpc.md)).
+
+Both modules have the same typed key/value functions for `int`, `float`,
+`bool`, `str`, `vec2` and `vec3`:
+
+| Function | Description |
+|----------|-------------|
+| `save.set_int(key: str, value: int)` (`set_float`, `set_bool`, `set_str`, `set_vec2`, `set_vec3`) | Store a value. Floats must be finite; strings at most 64 KiB; at most 4096 keys. |
+| `save.get_int(key: str, default: int) -> int` (`get_float`, ...) | The value, or `default` if the key is missing. Reading a key as the wrong type is an error. |
+| `save.has(key: str) -> bool` / `save.type_of(key: str) -> str` | Presence / stored type name (`""` if missing). |
+| `save.remove(key: str) -> bool` / `save.keys() -> [str]` / `save.clear()` | |
+| `save.commit(slot: str) -> bool` | Write the working save to a slot. |
+| `save.load(slot: str) -> bool` | Replace the working save with a slot; `false` if it does not exist or is damaged. |
+| `save.exists(slot: str) -> bool` / `save.delete(slot: str) -> bool` / `save.list() -> [str]` | Slot management. |
+| `prefs.set_*` / `prefs.get_*` / `prefs.has` / `prefs.type_of` / `prefs.remove` / `prefs.keys` / `prefs.clear` | Same as above, on the preferences. |
+| `prefs.save() -> bool` / `prefs.reload() -> bool` | Write the preferences / discard unsaved changes. |
+
+Slot names are 1-64 characters of ASCII letters, digits, `_` and `-` (not a
+Windows device name such as `CON`); anything else — `../x`, spaces, dots —
+is a script error, as are invalid keys and values. Problems with the
+player's disk or files (I/O errors, a truncated or corrupt slot) are not:
+the call returns `false` and the reason is logged, so the game can offer a
+new game instead.
+
+```spark
+fn on_start() {
+    if save.load("slot1") {
+        self.position = save.get_vec3("checkpoint", self.position)
+    }
+    audio.set_master_volume(prefs.get_float("volume", 1.0))
+}
+
+fn on_collision(other: entity) {
+    if other.has_tag("checkpoint") {
+        save.set_vec3("checkpoint", other.world_position)
+        save.set_int("coins", save.get_int("coins", 0) + 1)
+        if not save.commit("slot1") {
+            debug.warn("could not save the game")
+        }
+    }
+}
+```
+
+## `display`
+
+Window settings for settings menus. Requests are validated immediately and
+applied by the player after the frame; headless and in the editor they are
+only recorded, so menus are testable. Persist the player's choice in
+`prefs` and re-apply it in `on_start`.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `display.fullscreen()` / `display.set_fullscreen(mode: str)` | `str` | `"windowed"`, `"borderless"` (desktop resolution) or `"exclusive"` (the video mode matching `display.size()`; falls back to borderless when the monitor has no such mode). |
+| `display.size()` / `display.set_size(width: int, height: int)` | `vec2` | Window size (or exclusive video mode) in physical pixels, 320-16384 per side. |
+| `display.vsync()` / `display.set_vsync(on: bool)` | `bool` | Synchronize presentation with the display. |
+| `display.cursor_visible()` / `display.set_cursor_visible(visible: bool)` | `bool` | Show or hide the OS cursor (a locked cursor is always hidden). |
+| `display.resolutions()` | `[vec2]` | Resolutions of the current monitor, largest first (empty without a window). |
+
+```spark
+fn on_start() {
+    display.set_fullscreen(prefs.get_str("display.mode", "windowed"))
+    let r = display.resolutions()
+    if r.len() > 0 and prefs.get_str("display.mode", "") == "exclusive" {
+        display.set_size(int(r[0].x), int(r[0].y))
+    }
+}
+```
+
 ## `scene`, `game`, `debug`
 
-* `scene.load(path: str)` — switch scenes at the end of the frame.
+* `scene.load(path: str)` — switch scenes at the end of the frame. The
+  switch is atomic: if the file is missing or invalid the current scene keeps
+  running and the error is logged. Every script that goes away gets
+  `on_destroy` once; entities marked `persistent` survive (see below).
 * `game.quit()` — request exit (the player closes; the editor stops play).
 * `debug.line(a: vec3, b: vec3, color: vec3)` — draw a line this frame.
 * `debug.warn(message: str)` — log a warning. (`print(...)` logs info.)
+
+### Scene management
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `scene.load_async(path: str)` | | Start loading a scene in the background (reading, parsing, prefab expansion, and decoding its textures, models and sounds on a worker thread). The running scene continues; it is replaced at the end of the frame in which loading completes (a host with a renderer first uploads the decoded assets, a few megabytes per frame). Errors: the file does not exist, or a load is already in flight. A load that fails later is logged and the current scene keeps running. A `scene.load` cancels it. |
+| `scene.is_loading()` | `bool` | An asynchronous load is in flight. |
+| `scene.progress()` | `float` | Progress of the asynchronous load in 0..1. It never decreases and reaches 1 when no load is in flight; use it for loading bars. |
+| `scene.current()` | `str` | Path of the running main scene (empty for scenes built in memory). |
+| `scene.load_additive(path: str)` | `int` | Load a scene into the running world next to the current one (its settings are ignored) and return a handle. Its entities get fresh ids; references inside it are remapped. At most 256 additive scenes at a time. |
+| `scene.unload(handle: int)` | | Destroy the entities of an additive scene at the end of the frame (`on_destroy` runs). Unknown handles are an error. |
+| `scene.is_loaded(handle: int)` | `bool` | The additive scene is loaded. A main scene change unloads every additive scene. |
+
+**Persistent entities.** `self.persistent = true` keeps the entity and its
+children across `scene.load` / `scene.load_async`. Entities of the incoming
+scene then get fresh ids above every id used so far (their references are
+remapped), so an entity id a persistent script remembered from the old
+scene reads as destroyed (`valid()` is false) instead of naming something in
+the new scene. A persistent entity whose parent is not persistent becomes a
+root at its current world position.
+
+```spark
+// A music manager that plays across levels.
+var music = -1
+fn on_start() {
+    self.persistent = true
+    music = audio.play_looped("audio/theme.ogg", 0.6)
+}
+```
+
+```spark
+// A loading screen.
+fn on_start() { scene.load_async("scenes/level2.scene.ron") }
+fn on_update(dt: float) {
+    ui.text("Loading " + str(math.floor(scene.progress() * 100.0)) + "%", vec2(40, 40), 24.0, vec3(1, 1, 1))
+}
+```
+

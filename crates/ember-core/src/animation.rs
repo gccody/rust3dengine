@@ -4,7 +4,10 @@
 //! reflection handle them without special cases. They reference the entities of a model's
 //! hierarchy by [`EntityId`] (remapped like `Parent` when a prefab is instantiated or a subtree
 //! duplicated) and the animation data itself by asset path: clips and inverse bind matrices stay
-//! in the glTF file, so re-exporting a model updates every scene that uses it.
+//! in the glTF file, so updated keyframes reach every scene that uses it. The bindings are by
+//! glTF node index; when a re-exported model adds, removes or reorders nodes, the runtime
+//! detects the mismatch (node count and names), reports it in the engine log and rebinds by
+//! node name where the names are unique, so re-import the model when its hierarchy changed.
 //!
 //! The runtime state of an animator (clip times, crossfades, layers) is deliberately *not* part
 //! of the component: it lives in the running game, so saving a scene never captures a
@@ -30,12 +33,21 @@ pub struct Animator {
     pub looping: bool,
     /// Playback speed multiplier for every layer (negative plays in reverse).
     pub speed: f32,
-    /// Moves this entity by the root node's horizontal motion instead of letting the clip
-    /// move the root node (the node's X/Z stay at the clip's first frame).
+    /// Extracts the root node's horizontal motion from the base layer (the node's X/Z stay
+    /// at each clip's first frame) and moves this entity by it, unless
+    /// `root_motion_manual` is set.
     pub root_motion: bool,
     /// Node index of the root-motion node; `None` picks the topmost node with a translation
     /// channel.
     pub root_node: Option<usize>,
+    /// Also extract the root node's rotation about +Y (yaw) and turn this entity by it.
+    pub root_motion_yaw: bool,
+    /// Compute root motion but do not apply it: scripts read `root_motion_delta()` /
+    /// `root_motion_yaw()` and feed their own movement (character controllers, physics).
+    pub root_motion_manual: bool,
+    /// Advance with real time instead of scaled game time (keeps playing while the game is
+    /// paused with `time_scale` 0, e.g. pause menus).
+    pub unscaled_time: bool,
     /// Named markers in clip time; crossing one calls the script hook
     /// `on_animation_event(name)` on this entity.
     pub events: Vec<AnimationEvent>,
@@ -51,6 +63,9 @@ impl Default for Animator {
             speed: 1.0,
             root_motion: false,
             root_node: None,
+            root_motion_yaw: false,
+            root_motion_manual: false,
+            unscaled_time: false,
             events: Vec::new(),
         }
     }
@@ -112,6 +127,9 @@ mod tests {
             speed: 0.5,
             root_motion: true,
             root_node: Some(2),
+            root_motion_yaw: true,
+            root_motion_manual: true,
+            unscaled_time: true,
             events: vec![AnimationEvent {
                 clip: "wave".into(),
                 name: "peak".into(),

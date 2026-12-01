@@ -3,12 +3,20 @@
 //! in play mode.
 //!
 //! Edit-mode previews write the sampled pose into the edited world through
-//! [`EditorCore::edit`], so they are undoable like any other change (and mark the scene dirty;
-//! undo restores the previous pose). In play mode the running animator itself is seeked, so
-//! subsequent `play.step` calls continue from the previewed time.
+//! [`EditorCore::edit`], so they are undoable like any other change (and mark the scene dirty).
+//! Scrubbing must stay cheap: clip libraries are cached per asset (reloaded when the file's
+//! size or modification time changes), and consecutive previews of the same animator replace
+//! each other in the history, so one undo restores the pose from before the first preview.
+//! In play mode the running animator itself is seeked, so subsequent `play.step` calls
+//! continue from the previewed time.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use ember_runtime::animation::{
-    apply_pose, load_library, rest_pose, sample_clip_pose, seek, snapshot,
+    ClipLibrary, apply_pose, load_library, rest_pose, sample_clip_pose, seek, snapshot,
 };
 use ember_runtime::core::assets::normalize_path;
 use ember_runtime::core::{Animator, EntityId, Transform};
@@ -17,7 +25,40 @@ use serde_json::{Value, json};
 
 use super::{EditorCore, EditorError, EditorResult, invalid};
 
+/// File identity used to invalidate a cached library.
+type FileStamp = (u64, Option<SystemTime>);
+
+/// Editor-side preview state (see the module docs).
+#[derive(Debug, Default)]
+pub(crate) struct PreviewState {
+    libraries: RefCell<HashMap<String, (FileStamp, Arc<ClipLibrary>)>>,
+    /// The animator and history label of the last edit-mode preview.
+    last: Option<(EntityId, String)>,
+}
+
 impl EditorCore {
+    /// The clip library of `path`, cached until the file changes.
+    fn preview_library(&self, path: &str) -> EditorResult<Arc<ClipLibrary>> {
+        let stamp: FileStamp = self
+            .assets
+            .full_path(path)
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or((0, None), |m| (m.len(), m.modified().ok()));
+        if let Some((cached, library)) = self.animation_preview.libraries.borrow().get(path)
+            && *cached == stamp
+            && stamp.1.is_some()
+        {
+            return Ok(library.clone());
+        }
+        let library = Arc::new(load_library(self.assets.as_ref(), path).map_err(invalid)?);
+        self.animation_preview
+            .libraries
+            .borrow_mut()
+            .insert(path.to_owned(), (stamp, library.clone()));
+        Ok(library)
+    }
+
     /// Instantiates a glTF/GLB model's node hierarchy into the active world (skinned meshes
     /// get a `skin`, animated models an `animator` on the returned root entity).
     pub fn import_model(
@@ -63,7 +104,7 @@ impl EditorCore {
     /// events}], warnings}`.
     pub fn animation_clips(&self, id: EntityId) -> EditorResult<Value> {
         let animator = self.animator(id)?;
-        let library = load_library(self.assets.as_ref(), &animator.source).map_err(invalid)?;
+        let library = self.preview_library(&animator.source)?;
         let clips: Vec<Value> = library
             .clips()
             .iter()
@@ -112,7 +153,7 @@ impl EditorCore {
             seek(&mut play.sim.state, id, clip, time).map_err(invalid)?;
             return Ok(json!({"clip": clip, "time": time, "playing": true}));
         }
-        let library = load_library(self.assets.as_ref(), &animator.source).map_err(invalid)?;
+        let library = self.preview_library(&animator.source)?;
         let pose = match clip {
             Some(name) => {
                 let index = library.clip_index(name).ok_or_else(|| {
@@ -130,7 +171,17 @@ impl EditorCore {
             None => "Rest pose".to_string(),
         };
         let nodes = animator.nodes.clone();
+        // Replace the previous preview of the same animator instead of stacking entries.
+        let replaces = self
+            .animation_preview
+            .last
+            .as_ref()
+            .is_some_and(|(e, l)| *e == id && self.history.undo_label() == Some(l.as_str()));
+        if replaces {
+            self.history.undo(&mut self.world, &mut self.settings);
+        }
         let written = self.edit(&label, |w, _| Ok(apply_pose(w, &nodes, &pose)))?;
+        self.animation_preview.last = Some((id, label));
         Ok(json!({"clip": clip, "time": time, "playing": false, "nodes": written}))
     }
 

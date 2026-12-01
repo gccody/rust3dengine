@@ -5,6 +5,7 @@
 
 pub mod assets;
 pub mod commands;
+pub mod completion;
 pub mod console;
 pub mod dialogs;
 pub mod hierarchy;
@@ -12,6 +13,7 @@ pub mod icons;
 pub mod inspector;
 pub mod launcher;
 pub mod layout;
+pub mod prefab_ui;
 pub mod reflect;
 pub mod script_editor;
 pub mod state;
@@ -38,7 +40,7 @@ use winit::window::{Window, WindowId};
 
 use crate::camera::screen_ray;
 use crate::core::EditorCore;
-use crate::host::{capture_with, pump_requests, remove_session, start_server};
+use crate::host::{capture_view_with, capture_with, pump_requests, remove_session, start_server};
 use crate::rpc::RpcServer;
 use crate::rpc::methods::{CameraChoice, FrameCapture};
 use state::{Action, Dialog, PendingAction, Prefs, ProjectSession, UiState};
@@ -76,6 +78,17 @@ impl FrameCapture for GuiCapture<'_> {
     ) -> Result<Vec<u8>, String> {
         capture_with(self.ctx, self.scene, core, width, height, camera)
     }
+
+    fn capture_view(
+        &mut self,
+        core: &EditorCore,
+        width: u32,
+        height: u32,
+        camera: CameraChoice,
+        view: ember_runtime::renderer::DebugView,
+    ) -> Result<Vec<u8>, String> {
+        capture_view_with(self.ctx, self.scene, core, width, height, camera, view)
+    }
 }
 
 struct App {
@@ -96,6 +109,10 @@ struct App {
     quit_confirmed: bool,
     /// Warned about the scene changing on disk while dirty.
     warned_scene_disk: bool,
+    /// The editor window has keyboard focus.
+    focused: bool,
+    /// Gamepads for play mode (opened on first play).
+    gamepads: Option<ember_runtime::gamepad::GamepadBackend>,
 }
 
 // ---------------------------------------------------------------- persistence
@@ -357,15 +374,18 @@ impl App {
     }
 
     fn title(&self) -> String {
-        let dirty = if self.core.dirty || !script_editor::dirty_scripts(&self.ui).is_empty() {
+        let dirty = if self.core.has_unsaved_changes()
+            || !script_editor::dirty_scripts(&self.ui).is_empty()
+        {
             "● "
         } else {
             ""
         };
-        format!(
-            "{dirty}{} — {} — Ember Editor",
-            self.core.scene_name, self.core.manifest.name
-        )
+        let what = match self.core.prefab_mode() {
+            Some(prefab) => format!("Prefab {prefab}"),
+            None => self.core.scene_name.clone(),
+        };
+        format!("{dirty}{what} — {} — Ember Editor", self.core.manifest.name)
     }
 
     fn selection_bounds(&mut self, id: EntityId) -> Option<(Vec3, Vec3)> {
@@ -692,9 +712,19 @@ impl App {
             self.ui.frame_ms * 0.9 + ms * 0.1
         };
 
+        if let Some(g) = &self.gpu {
+            self.ui.game_scale = (g.window.scale_factor() as f32).clamp(0.25, 8.0);
+        }
         if let Some(play) = &mut self.core.play {
             let (w, h) = self.ui.viewport_pixels;
-            play.sim.state.screen_size = Vec2::new(w as f32, h as f32);
+            let scale = self.ui.game_scale;
+            play.sim.state.scale_factor = scale;
+            play.sim.state.screen_size = Vec2::new(w as f32, h as f32) / scale;
+            // Real gamepads reach the running game like in the player.
+            let pads = self
+                .gamepads
+                .get_or_insert_with(ember_runtime::gamepad::GamepadBackend::new);
+            pads.poll(&mut play.sim.state.input, self.focused);
         }
         self.core.tick(dt);
         self.sync_cursor_grab();
@@ -805,6 +835,17 @@ impl App {
         if gpu.viewport.as_ref().is_none_or(|v| v.size != wanted) {
             create_viewport(gpu, wanted);
         }
+        // Assets decoded by an asynchronous scene load of the running game
+        // reach the GPU within a per-frame budget.
+        if let Some(play) = &mut self.core.play {
+            let state = &mut play.sim.state;
+            gpu.scene.upload_pending(
+                &gpu.ctx,
+                state.assets.as_ref(),
+                &mut state.asset_uploads,
+                ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET,
+            );
+        }
         if let Some(vp) = &gpu.viewport {
             let (world, settings, lines) = match &self.core.play {
                 Some(p) => (
@@ -820,10 +861,16 @@ impl App {
             } else {
                 self.core.editor_camera.desc()
             };
-            let ui_cmds = match (&self.core.play, game_view) {
-                (Some(p), true) => p.sim.state.ui.as_slice(),
-                _ => &[][..],
-            };
+            // HUD commands are in logical pixels; scale them to the view.
+            let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
+                match (&self.core.play, game_view) {
+                    (Some(p), true) => std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
+                        &p.sim.state.ui,
+                        p.sim.state.screen_size,
+                        Vec2::new(wanted.0 as f32, wanted.1 as f32),
+                    )),
+                    _ => std::borrow::Cow::Borrowed(&[][..]),
+                };
             gpu.scene.render(
                 &gpu.ctx,
                 world,
@@ -832,7 +879,7 @@ impl App {
                 camera,
                 lines,
                 &overlay,
-                ui_cmds,
+                &ui_cmds,
                 &vp.view,
                 vp.size.0,
                 vp.size.1,
@@ -954,7 +1001,7 @@ impl App {
             return;
         }
         let dirty_scripts = !script_editor::dirty_scripts(&self.ui).is_empty();
-        if self.core.dirty || dirty_scripts {
+        if self.core.has_unsaved_changes() || dirty_scripts {
             self.ui.dialog = Some(Dialog::UnsavedChanges(PendingAction::Quit));
             if let Some(g) = &self.gpu {
                 g.window.focus_window();
@@ -1020,7 +1067,9 @@ impl ApplicationHandler for App {
                         .error(format!("Cannot import {}: {e}", path.display())),
                 }
             }
+            WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
+                self.focused = false;
                 // Never leave game keys stuck when the window loses focus.
                 if let Some(p) = &mut self.core.play {
                     p.sim.state.input.reset();
@@ -1078,12 +1127,14 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         cursor_grabbed: false,
         quit_confirmed: false,
         warned_scene_disk: false,
+        focused: true,
+        gamepads: None,
     };
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     save_session(&app.core, &app.ui);
     save_prefs(&app.ui.prefs);
     remove_session(&project_dir);
-    if app.core.dirty {
+    if app.core.has_unsaved_changes() {
         log::warn!("exiting with unsaved scene changes");
     }
     if let Some(e) = app.error {

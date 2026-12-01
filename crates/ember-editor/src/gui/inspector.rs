@@ -120,6 +120,24 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Audio",
             "The ears of the scene (usually on the camera).",
         ),
+        "animator" => (
+            "Animator",
+            icons::FILM_STRIP,
+            "Animation",
+            "Plays the animation clips of a glTF model on its node hierarchy.",
+        ),
+        "skin" => (
+            "Skin",
+            icons::BONE,
+            "Animation",
+            "Deforms a mesh with joint entities (set up automatically on model import).",
+        ),
+        "morph_weights" => (
+            "Morph Weights",
+            icons::SLIDERS_HORIZONTAL,
+            "Animation",
+            "Blend-shape weights of a morph-target mesh.",
+        ),
         "joint" => (
             "Joint",
             icons::LINK,
@@ -154,7 +172,10 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
 
 /// Components the user never edits directly.
 fn hidden_kind(kind: ComponentKind) -> bool {
-    matches!(kind.name(), "name" | "tags" | "parent" | "sibling_order")
+    matches!(
+        kind.name(),
+        "name" | "tags" | "parent" | "sibling_order" | "prefab_instance" | "inactive"
+    )
 }
 
 /// Entity display label for the hierarchy and pickers.
@@ -244,6 +265,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut paste: Option<(ComponentKind, Json)> = None;
     let mut copy: Option<(ComponentKind, Json)> = None;
     let mut actions: Vec<InspectorAction> = Vec::new();
+    let mut prefab_actions: Vec<super::prefab_ui::PrefabAction> = Vec::new();
+    let membership = super::prefab_ui::membership(core, id);
+    let prefab_overrides = match &membership {
+        Some(m) => {
+            let now = u.input(|i| i.time);
+            super::prefab_ui::overrides(core, ui, m.root, now)
+        }
+        None => Vec::new(),
+    };
 
     // ---- Header: icon, name, id, tags.
     egui::Frame::new()
@@ -252,6 +282,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .inner_margin(egui::Margin::same(8))
         .show(u, |u| {
             u.horizontal(|u| {
+                let mut active = rec.inactive.is_none();
+                if u.checkbox(&mut active, "")
+                    .on_hover_text("Active: inactive entities (and everything under them) are not drawn, simulated or scripted")
+                    .changed()
+                {
+                    rec.inactive = (!active).then(ember_runtime::core::Inactive::default);
+                }
                 let world = core.active_world();
                 u.label(RichText::new(super::hierarchy::entity_icon(world, id)).size(20.0).color(PALETTE.text_dim));
                 let mut name = rec.name.clone().unwrap_or_default().0;
@@ -311,6 +348,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             });
         });
+    if let Some(m) = &membership {
+        u.add_space(4.0);
+        prefab_actions.extend(super::prefab_ui::inspector_bar(u, core, ui, id, m));
+    }
     u.add_space(4.0);
 
     let mut ctx = FieldCtx {
@@ -342,6 +383,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         if !info.description.is_empty() {
                             // Shown on hover of the card body's first line.
                             u.set_min_width(0.0);
+                        }
+                        if let Some(m) = &membership {
+                            prefab_actions.extend(super::prefab_ui::override_strip(
+                                u,
+                                id,
+                                &m.key,
+                                kind,
+                                &prefab_overrides,
+                            ));
                         }
                         component_body(
                             u,
@@ -380,6 +430,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
 
     // ---- Apply.
+    if let Some(a) = prefab_actions.into_iter().next() {
+        super::prefab_ui::perform(core, ui, a);
+        end_if_idle(u, core, ui);
+        return;
+    }
     if let Some((k, j)) = copy {
         ui.component_clipboard = Some((k.name().to_string(), j));
         ui.status(format!("Copied {} values", component_info(k).title));
@@ -514,6 +569,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     attach_to: Some(id),
                 })
             }
+            InspectorAction::PreviewAnimation(clip, t) => {
+                let r = core.preview_animation(id, clip.as_deref(), t);
+                ui.report(r.map(|_| ()), |_| String::new());
+            }
             InspectorAction::LookThrough => {
                 let g = core.active_world().global_transform(id).to_transform();
                 core.editor_camera.look_from(g.translation, g.rotation);
@@ -527,6 +586,26 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     end_if_idle(u, core, ui);
+}
+
+/// For the transform rows (position, rotation, scale): do the other
+/// selected entities hold different values than the primary?
+fn mixed_transform_rows(core: &EditorCore, id: EntityId, t: &Transform) -> [bool; 3] {
+    let world = core.active_world();
+    let mut out = [false; 3];
+    let e = t.euler_degrees();
+    for &o in core.selection.ids() {
+        if o == id {
+            continue;
+        }
+        let Some(ot) = world.get::<Transform>(o).map(|x| *x) else {
+            continue;
+        };
+        out[0] |= !ot.translation.abs_diff_eq(t.translation, 1e-4);
+        out[1] |= !ot.euler_degrees().abs_diff_eq(e, 1e-3);
+        out[2] |= !ot.scale.abs_diff_eq(t.scale, 1e-4);
+    }
+    out
 }
 
 /// Applies the change `before -> after` (made on the primary entity) to
@@ -570,6 +649,7 @@ fn rec_kind_known(k: ComponentKind) -> bool {
             | "audio_source"
             | "audio_listener"
             | "joint"
+            | "animator"
     )
 }
 
@@ -579,6 +659,7 @@ enum InspectorAction {
     OpenScript(String),
     NewScript,
     AlignWithView(Transform),
+    PreviewAnimation(Option<String>, f32),
     LookThrough,
 }
 
@@ -607,20 +688,54 @@ fn component_body(
     match kind.name() {
         "transform" => {
             if let Some(t) = &mut rec.transform {
+                // With several objects selected, flag rows whose values
+                // differ: edits there offset each object (see
+                // `relative_transform`) instead of copying the value.
+                let mixed = mixed_transform_rows(core, id, t);
+                let label = |name: &str, m: bool| {
+                    if m {
+                        format!("{name}  ≠")
+                    } else {
+                        name.to_string()
+                    }
+                };
+                const MIXED_TIP: &str = "The selected objects have different values here. Dragging or typing moves each of them by the same amount.";
                 clean_vec(&mut t.translation);
-                c |= widgets::vec3_row(u, "Position", &mut t.translation, 0.02);
+                let before_t = t.translation;
+                c |= row_with_tip(
+                    u,
+                    &label("Position", mixed[0]),
+                    mixed[0].then_some(MIXED_TIP),
+                    |u| widgets::vec3_fields(u, &mut t.translation, 0.02),
+                );
                 let mut euler = t.euler_degrees();
                 clean_vec(&mut euler);
                 let before = euler;
-                if widgets::vec3_row(u, "Rotation", &mut euler, 0.5) && euler != before {
+                if row_with_tip(
+                    u,
+                    &label("Rotation", mixed[1]),
+                    mixed[1].then_some(MIXED_TIP),
+                    |u| widgets::vec3_fields(u, &mut euler, 0.5),
+                ) && euler != before
+                    && euler.is_finite()
+                {
                     t.set_euler_degrees(euler);
                     c = true;
                 }
                 let mut s = t.scale;
                 clean_vec(&mut s);
-                if widgets::vec3_row(u, "Scale", &mut s, 0.01) {
+                if row_with_tip(
+                    u,
+                    &label("Scale", mixed[2]),
+                    mixed[2].then_some(MIXED_TIP),
+                    |u| widgets::vec3_fields(u, &mut s, 0.01),
+                ) && s.is_finite()
+                {
                     t.scale = s;
                     c = true;
+                }
+                if !t.translation.is_finite() {
+                    t.translation = before_t;
                 }
             }
         }
@@ -945,6 +1060,82 @@ fn component_body(
                     c |= widgets::f32_row(u, "Max distance", &mut a.max_distance, 0.1, 0.1..=1e4);
                 }
                 c |= widgets::bool_row(u, "Play on start", &mut a.play_on_start);
+                // Mixer routing.
+                let mut buses: Vec<String> = ["sfx", "music", "voice", "ui", "master"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                for b in &core.manifest.audio.buses {
+                    if !buses.contains(&b.name) {
+                        buses.push(b.name.clone());
+                    }
+                }
+                let current = if a.bus.is_empty() {
+                    "sfx".to_string()
+                } else {
+                    a.bus.clone()
+                };
+                if !buses.contains(&current) {
+                    buses.push(current.clone());
+                }
+                let mut idx = buses.iter().position(|b| *b == current).unwrap_or(0);
+                let refs: Vec<&str> = buses.iter().map(String::as_str).collect();
+                if row_with_tip(
+                    u,
+                    "Bus",
+                    Some("Mixer bus this sound plays on (volume, effects, pausing)."),
+                    |u| widgets::combo(u, ("bus", id.0), &mut idx, &refs),
+                ) {
+                    a.bus = buses[idx].clone();
+                    c = true;
+                }
+                egui::CollapsingHeader::new(RichText::new(format!("{}  Playback", icons::SLIDERS)).color(PALETTE.text_dim))
+                    .id_salt(("audio_more", id.0))
+                    .show(u, |u| {
+                        c |= row_with_tip(u, "Stream", Some("Stream from disk instead of decoding into memory (long music/ambience). Long clips stream automatically."), |u| u.checkbox(&mut a.stream, "").changed());
+                        c |= row_with_tip(u, "Priority", Some("-1000..1000. Past the voice limit, new sounds replace the lowest-priority, oldest voice."), |u| {
+                            u.add(egui::DragValue::new(&mut a.priority).range(-1000..=1000)).changed()
+                        });
+                        c |= row_with_tip(u, "Max instances", Some("Most simultaneous copies of this clip (0 = unlimited); one more recycles the oldest."), |u| {
+                            u.add(egui::DragValue::new(&mut a.max_instances).range(0..=256)).changed()
+                        });
+                        if a.max_instances > 0 {
+                            c |= row_with_tip(u, "Over limit", Some("What happens when one more copy starts: recycle the oldest copy, or refuse the new one."), |u| {
+                                let mut i = usize::from(a.refuse_over_limit);
+                                let changed = widgets::combo(u, ("over_limit", id.0), &mut i, &["Recycle oldest", "Refuse new"]);
+                                a.refuse_over_limit = i == 1;
+                                changed
+                            });
+                        }
+                        c |= row_with_tip(u, "Fade in", Some("Seconds to fade in when the sound starts."), |u| {
+                            widgets::drag_f32(u, &mut a.fade_in, 0.01, 0.0..=60.0).changed()
+                        });
+                    });
+                if a.spatial {
+                    egui::CollapsingHeader::new(RichText::new(format!("{}  3D sound", icons::EAR)).color(PALETTE.text_dim))
+                        .id_salt(("audio_3d", id.0))
+                        .show(u, |u| {
+                            let models = ember_runtime::core::AudioRolloff::ALL;
+                            let names = models.map(rolloff_label);
+                            let mut i = models.iter().position(|m| *m == a.rolloff).unwrap_or(0);
+                            if widgets::combo_row(u, "Falloff", ("rolloff", id.0), &mut i, &names) {
+                                a.rolloff = models[i];
+                                c = true;
+                            }
+                            c |= widgets::f32_row(u, "Falloff factor", &mut a.rolloff_factor, 0.01, 0.01..=10.0);
+                            c |= row_with_tip(u, "Min distance", Some("Full volume within this distance (m)."), |u| {
+                                widgets::drag_f32(u, &mut a.min_distance, 0.05, 0.01..=1e4).changed()
+                            });
+                            c |= row_with_tip(u, "Doppler", Some("0 = off, 1 = physically accurate pitch shift with motion."), |u| {
+                                widgets::drag_f32(u, &mut a.doppler, 0.01, 0.0..=10.0).changed()
+                            });
+                            c |= row_with_tip(u, "Cone inner", Some("Full-volume cone angle around the entity's forward axis (360 = all around)."), |u| {
+                                widgets::drag_f32(u, &mut a.cone_inner_angle, 1.0, 0.0..=360.0).changed()
+                            });
+                            c |= widgets::f32_row(u, "Cone outer", &mut a.cone_outer_angle, 1.0, 0.0..=360.0);
+                            c |= widgets::slider_row(u, "Outer volume", &mut a.cone_outer_volume, 0.0..=1.0);
+                        });
+                }
             }
         }
         "audio_listener" => {
@@ -957,11 +1148,164 @@ fn component_body(
                 c |= joint_ui(u, id, j, ctx);
             }
         }
+        "animator" => {
+            if let Some(a) = &mut rec.animator {
+                c |= animator_ui(u, core, id, a, ctx, actions);
+            }
+        }
         _ => {
             if let Some(j) = json.get_mut(&kind) {
                 c |= reflect::edit_object(u, kind.name(), j, ctx);
             }
         }
+    }
+    c
+}
+
+fn animator_ui(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    a: &mut ember_runtime::core::Animator,
+    ctx: &mut FieldCtx<'_>,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut c = false;
+    let mut src = (!a.source.is_empty()).then(|| a.source.clone());
+    if row_with_tip(
+        u,
+        "Model",
+        Some("The glTF/GLB file whose clips play here."),
+        |u| reflect::asset_field(u, ("anim_src", id.0), &mut src, &[".glb", ".gltf"], ctx),
+    ) {
+        a.source = src.unwrap_or_default();
+        c = true;
+    }
+    // Clip list from the model.
+    let clips: Vec<(String, f64)> = core
+        .animation_clips(id)
+        .ok()
+        .and_then(|v| v.get("clips").and_then(|c| c.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| {
+            Some((
+                c.get("name")?.as_str()?.to_string(),
+                c.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0),
+            ))
+        })
+        .collect();
+    let mut names: Vec<String> = vec!["(none)".to_string()];
+    names.extend(clips.iter().map(|(n, d)| format!("{n}  ({d:.2}s)")));
+    let mut idx = clips
+        .iter()
+        .position(|(n, _)| *n == a.autoplay)
+        .map_or(0, |i| i + 1);
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    if row_with_tip(
+        u,
+        "Autoplay",
+        Some("Clip that starts when the game starts."),
+        |u| widgets::combo(u, ("autoplay", id.0), &mut idx, &refs),
+    ) {
+        a.autoplay = if idx == 0 {
+            String::new()
+        } else {
+            clips[idx - 1].0.clone()
+        };
+        c = true;
+    }
+    c |= widgets::bool_row(u, "Loop", &mut a.looping);
+    c |= row_with_tip(
+        u,
+        "Speed",
+        Some("Playback speed; negative plays backwards."),
+        |u| widgets::drag_f32(u, &mut a.speed, 0.01, -10.0..=10.0).changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Root motion",
+        Some(
+            "Move the entity by the root bone's horizontal motion instead of animating it in place.",
+        ),
+        |u| u.checkbox(&mut a.root_motion, "").changed(),
+    );
+    if a.root_motion {
+        c |= row_with_tip(
+            u,
+            "Turn with root",
+            Some("Also turn the entity by the root bone's rotation around the up axis."),
+            |u| u.checkbox(&mut a.root_motion_yaw, "").changed(),
+        );
+        c |= row_with_tip(
+            u,
+            "Script applies",
+            Some(
+                "Compute the motion but don't move the entity: scripts read root_motion_delta() and move it themselves (character controllers, physics).",
+            ),
+            |u| u.checkbox(&mut a.root_motion_manual, "").changed(),
+        );
+    }
+    c |= row_with_tip(
+        u,
+        "Ignore pause",
+        Some(
+            "Keep animating with real time while the game is paused (time scale 0), e.g. for pause menus.",
+        ),
+        |u| u.checkbox(&mut a.unscaled_time, "").changed(),
+    );
+    if !a.events.is_empty() {
+        widgets::hint(
+            u,
+            &format!(
+                "{} animation event marker(s) — edit them in the scene file or via scripts.",
+                a.events.len()
+            ),
+        );
+    }
+    if clips.is_empty() {
+        if !a.source.is_empty() {
+            widgets::hint(u, "This model has no animation clips.");
+        }
+        return c;
+    }
+    // Preview (edit mode): pose the model at a clip time; undoable.
+    if !core.is_playing() {
+        egui::CollapsingHeader::new(
+            RichText::new(format!("{}  Preview", icons::PLAY)).color(PALETTE.text_dim),
+        )
+        .id_salt(("anim_preview", id.0))
+        .default_open(true)
+        .show(u, |u| {
+            let key = u.make_persistent_id(("anim_prev_state", id.0));
+            let (mut ci, mut t): (usize, f32) = u.data_mut(|d| d.get_temp(key)).unwrap_or((0, 0.0));
+            ci = ci.min(clips.len() - 1);
+            let cnames: Vec<&str> = clips.iter().map(|(n, _)| n.as_str()).collect();
+            let mut changed =
+                widgets::combo_row(u, "Clip", ("anim_prev_clip", id.0), &mut ci, &cnames);
+            let dur = clips[ci].1.max(0.0) as f32;
+            changed |= row(u, "Time", |u| {
+                u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
+                u.add(
+                    egui::Slider::new(&mut t, 0.0..=dur.max(0.001))
+                        .suffix(" s")
+                        .max_decimals(2),
+                )
+                .changed()
+            });
+            u.data_mut(|d| d.insert_temp(key, (ci, t)));
+            if changed {
+                actions.push(InspectorAction::PreviewAnimation(
+                    Some(clips[ci].0.clone()),
+                    t,
+                ));
+            }
+            if u.small_button(format!("{}  Rest pose", icons::ARROW_COUNTER_CLOCKWISE))
+                .clicked()
+            {
+                actions.push(InspectorAction::PreviewAnimation(None, 0.0));
+            }
+        });
     }
     c
 }
@@ -1725,9 +2069,57 @@ fn end_if_idle(u: &Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// Display name of a distance falloff model in the audio source inspector.
+fn rolloff_label(model: ember_runtime::core::AudioRolloff) -> &'static str {
+    use ember_runtime::core::AudioRolloff as R;
+    match model {
+        R::LinearDb => "Smooth (dB, default)",
+        R::Linear => "Linear",
+        R::Inverse => "Inverse (natural)",
+        R::Exponential => "Exponential",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_owned_components_are_not_listed_as_cards() {
+        // The header edits these (name, tags, active flag) or the prefab bar
+        // shows them; a second, generic card would be confusing.
+        for name in [
+            "name",
+            "tags",
+            "parent",
+            "sibling_order",
+            "prefab_instance",
+            "inactive",
+        ] {
+            let kind = ComponentKind::from_name(name).unwrap();
+            assert!(hidden_kind(kind), "{name}");
+        }
+        assert!(!hidden_kind(ComponentKind::from_name("transform").unwrap()));
+        assert!(!hidden_kind(
+            ComponentKind::from_name("persistent").unwrap()
+        ));
+    }
+
+    #[test]
+    fn every_rolloff_model_has_a_distinct_label() {
+        let labels = ember_runtime::core::AudioRolloff::ALL.map(rolloff_label);
+        for (i, a) in labels.iter().enumerate() {
+            assert!(
+                labels[i + 1..].iter().all(|b| b != a),
+                "duplicate label {a}"
+            );
+        }
+        // The default model is listed first so a new source shows it selected.
+        assert_eq!(
+            ember_runtime::core::AudioRolloff::ALL[0],
+            ember_runtime::core::AudioRolloff::default()
+        );
+    }
 
     #[test]
     fn every_kind_has_a_title_and_category() {
@@ -1757,6 +2149,23 @@ mod tests {
         rotated.set_euler_degrees(Vec3::new(0.0, 30.0, 0.0));
         let r = relative_transform(&before, &rotated, &other);
         assert!((r.euler_degrees().y - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mixed_rows_detect_differences() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let a = core
+            .create_entity("A", None, Some(Transform::from_translation(Vec3::X)))
+            .unwrap();
+        let b = core
+            .create_entity("B", None, Some(Transform::from_translation(Vec3::Y)))
+            .unwrap();
+        core.selection.set_many([b, a]);
+        let t = *core.world.get::<Transform>(a).unwrap();
+        assert_eq!(mixed_transform_rows(&core, a, &t), [true, false, false]);
+        core.selection.set(Some(a));
+        assert_eq!(mixed_transform_rows(&core, a, &t), [false, false, false]);
     }
 
     #[test]
