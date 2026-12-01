@@ -34,6 +34,7 @@ use ron::ser::PrettyConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::compact::{CaptureError, Node};
+pub use crate::lookdev::{AutoExposureSettings, ColorGradingSettings, FogMode, FogSettings};
 pub use crate::world::EntityRecord;
 use crate::world::OutsideRefs;
 use crate::{EntityId, Transform, World, WorldError};
@@ -298,8 +299,10 @@ pub struct SsaoSettings {
     pub enabled: bool,
     /// Sample radius in world units.
     pub radius: f32,
-    /// Occlusion strength.
+    /// Occlusion strength (an exponent: 1 is physically plausible, larger is darker).
     pub intensity: f32,
+    /// Fraction of the occlusion also applied to direct light (0–1).
+    pub direct_lighting: f32,
 }
 
 impl Default for SsaoSettings {
@@ -308,6 +311,7 @@ impl Default for SsaoSettings {
             enabled: true,
             radius: 0.5,
             intensity: 1.0,
+            direct_lighting: 0.25,
         }
     }
 }
@@ -326,6 +330,14 @@ pub struct ShadowSettings {
     pub max_distance: f32,
     /// PCF filter radius in texels.
     pub pcf_radius: f32,
+    /// Shadow maps for point and spot lights with `cast_shadows`.
+    pub local_shadows: bool,
+    /// Most point/spot lights shadowed per frame (the most important ones; 0–32).
+    pub max_local_shadows: u32,
+    /// Local shadow atlas size in texels (512–8192).
+    pub local_atlas_resolution: u32,
+    /// Size of one atlas tile in texels (a spot light uses one tile, a point light six).
+    pub local_tile_resolution: u32,
 }
 
 impl Default for ShadowSettings {
@@ -336,6 +348,10 @@ impl Default for ShadowSettings {
             resolution: 2048,
             max_distance: 80.0,
             pcf_radius: 1.5,
+            local_shadows: true,
+            max_local_shadows: 8,
+            local_atlas_resolution: 4096,
+            local_tile_resolution: 512,
         }
     }
 }
@@ -351,8 +367,14 @@ pub struct EnvironmentSettings {
     pub exposure: f32,
     /// Tonemapping operator.
     pub tonemapping: Tonemapping,
-    /// Scale of image-based lighting.
+    /// Scale of image-based (ambient) lighting.
     pub ibl_intensity: f32,
+    /// Brightness of the visible sky relative to `ibl_intensity`.
+    pub sky_intensity: f32,
+    /// Linear RGB tint of the environment (sky and ambient light).
+    pub sky_tint: Vec3,
+    /// Rotation of the environment around the vertical axis, in degrees.
+    pub hdri_rotation: f32,
     /// Draw the environment as the background.
     pub show_skybox: bool,
     /// Background color when the skybox is hidden.
@@ -363,6 +385,18 @@ pub struct EnvironmentSettings {
     pub ssao: SsaoSettings,
     /// Shadows.
     pub shadows: ShadowSettings,
+    /// Distance and height fog.
+    pub fog: FogSettings,
+    /// Color grading and lens effects.
+    pub grading: ColorGradingSettings,
+    /// Optional 3D color LUT asset: a `.cube` file or a PNG strip (size² × size pixels).
+    pub color_lut: Option<String>,
+    /// Eye adaptation.
+    pub auto_exposure: AutoExposureSettings,
+    /// MSAA samples: 1 (off), 2, 4 or 8 (unsupported counts fall back).
+    pub msaa_samples: u32,
+    /// Fast approximate anti-aliasing.
+    pub fxaa: bool,
 }
 
 impl Default for EnvironmentSettings {
@@ -372,11 +406,20 @@ impl Default for EnvironmentSettings {
             exposure: 1.0,
             tonemapping: Tonemapping::Aces,
             ibl_intensity: 1.0,
+            sky_intensity: 1.0,
+            sky_tint: Vec3::ONE,
+            hdri_rotation: 0.0,
             show_skybox: true,
             clear_color: Vec3::new(0.1, 0.1, 0.12),
             bloom: BloomSettings::default(),
             ssao: SsaoSettings::default(),
             shadows: ShadowSettings::default(),
+            fog: FogSettings::default(),
+            grading: ColorGradingSettings::default(),
+            color_lut: None,
+            auto_exposure: AutoExposureSettings::default(),
+            msaa_samples: 1,
+            fxaa: true,
         }
     }
 }

@@ -1231,6 +1231,8 @@ impl EditorCore {
 }
 
 mod animation;
+mod materials;
+pub use materials::ExtractedMaterials;
 #[cfg(test)]
 mod prefab_tests;
 #[cfg(test)]

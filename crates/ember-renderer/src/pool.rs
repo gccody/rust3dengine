@@ -54,6 +54,13 @@ impl<T> Pool<T> {
             .and_then(|s| s.value.as_ref())
     }
 
+    /// Mutable [`Self::get_index`].
+    pub(crate) fn get_index_mut(&mut self, index: u32) -> Option<&mut T> {
+        self.slots
+            .get_mut(index as usize)
+            .and_then(|s| s.value.as_mut())
+    }
+
     /// Removes and returns the value; the slot's generation is bumped so old handles go stale.
     pub(crate) fn remove(&mut self, index: u32, generation: u32) -> Option<T> {
         let slot = self.slots.get_mut(index as usize)?;

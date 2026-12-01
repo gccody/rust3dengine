@@ -1,5 +1,7 @@
-// Final composite: exposure, bloom, tonemapping (ACES fitted / AgX / clamp) and optional sRGB
-// encoding for non-sRGB output formats.
+// Final composite: chromatic aberration, exposure (manual, compensation and eye
+// adaptation), bloom, white balance, contrast, saturation, tonemapping (ACES fitted / AgX /
+// clamp), lift/gamma/gain, 3D LUT, vignette, film grain and optional sRGB encoding for
+// non-sRGB output formats. Debug views bypass everything but the encoding.
 
 override ENCODE_SRGB: bool = false;
 
@@ -7,12 +9,35 @@ struct TonemapParams {
     // x: exposure, y: tonemapper (0 ACES, 1 AgX, 2 none), z: bloom intensity divided by the
     // number of bloom mips (the upsample chain sums all levels), w: bloom enabled.
     params: vec4<f32>,
+    // Columns of the white balance matrix.
+    wb0: vec4<f32>,
+    wb1: vec4<f32>,
+    wb2: vec4<f32>,
+    // x: contrast, y: saturation, z: LUT strength, w: LUT size.
+    grade: vec4<f32>,
+    // rgb: lift, w: vignette intensity.
+    lift: vec4<f32>,
+    // rgb: 1 / gamma, w: vignette smoothness.
+    inv_gamma: vec4<f32>,
+    // rgb: gain, w: chromatic aberration.
+    gain: vec4<f32>,
+    // x: grain intensity, y: frame seed, z: auto exposure, w: debug view id.
+    misc: vec4<f32>,
+    // rgb: LUT domain minimum.
+    lut_min: vec4<f32>,
+    // rgb: 1 / LUT domain size.
+    lut_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var t_hdr: texture_2d<f32>;
 @group(0) @binding(1) var t_bloom: texture_2d<f32>;
 @group(0) @binding(2) var s_linear: sampler;
 @group(0) @binding(3) var<uniform> tonemap: TonemapParams;
+@group(0) @binding(4) var t_lut: texture_3d<f32>;
+// x: adapted EV (eye adaptation).
+@group(0) @binding(5) var<storage, read> exposure_state: array<f32, 4>;
+
+const VIEW_OVERDRAW: u32 = 8u;
 
 // Stephen Hill's fitted ACES RRT + ODT (sRGB primaries).
 fn aces_fitted(color: vec3<f32>) -> vec3<f32> {
@@ -61,14 +86,79 @@ fn agx(color: vec3<f32>) -> vec3<f32> {
     return pow(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
 }
 
+
+fn tm_srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x / 12.92;
+    let hi = pow((x + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, x <= vec3<f32>(0.04045));
+}
+
+fn heat_map(count: f32) -> vec3<f32> {
+    if count < 0.5 {
+        return vec3<f32>(0.0);
+    }
+    let t = clamp((count - 1.0) / 7.0, 0.0, 1.0);
+    let cold = vec3<f32>(0.1, 0.25, 1.0);
+    let mid = vec3<f32>(0.1, 1.0, 0.2);
+    let hot = vec3<f32>(1.0, 0.1, 0.05);
+    return select(mix(mid, hot, (t - 0.43) / 0.57), mix(cold, mid, t / 0.43), t < 0.43);
+}
+
+// Interleaved gradient noise in [0, 1).
+fn grain_noise(px: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn output(c: vec3<f32>) -> vec4<f32> {
+    var o = c;
+    if ENCODE_SRGB {
+        o = linear_to_srgb(o);
+    }
+    return vec4<f32>(o, 1.0);
+}
+
 @fragment
 fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.position.xy);
-    var c = textureLoad(t_hdr, px, 0).rgb * tonemap.params.x;
+    let debug_view = u32(tonemap.misc.w);
+    if debug_view == VIEW_OVERDRAW {
+        return output(tm_srgb_decode(heat_map(textureLoad(t_hdr, px, 0).r)));
+    }
+    if debug_view != 0u && debug_view != 2u && debug_view != 7u {
+        // Data views wrote display values already.
+        return output(clamp(textureLoad(t_hdr, px, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
+
+    var hdr = textureLoad(t_hdr, px, 0).rgb;
+    let ca = tonemap.gain.w;
+    if ca > 0.0 {
+        // Lateral chromatic aberration: red and blue sampled at radially offset positions.
+        let offset = (in.uv - vec2<f32>(0.5)) * (ca * 0.02);
+        hdr.r = textureSampleLevel(t_hdr, s_linear, in.uv - offset, 0.0).r;
+        hdr.b = textureSampleLevel(t_hdr, s_linear, in.uv + offset, 0.0).b;
+    }
+    var exposure = tonemap.params.x;
+    if tonemap.misc.z > 0.5 {
+        exposure *= exp2(-exposure_state[0]);
+    }
+    var c = hdr * exposure;
     if tonemap.params.w > 0.5 {
+        // The bloom chain is already exposed (its prefilter applies the same exposure).
         c += textureSampleLevel(t_bloom, s_linear, in.uv, 0.0).rgb * tonemap.params.z;
     }
     c = clamp(c, vec3<f32>(0.0), vec3<f32>(65504.0));
+
+    // Scene-linear grading: white balance, contrast around middle grey, saturation.
+    c = max(mat3x3<f32>(tonemap.wb0.xyz, tonemap.wb1.xyz, tonemap.wb2.xyz) * c, vec3<f32>(0.0));
+    let contrast = tonemap.grade.x;
+    if contrast != 1.0 {
+        let grey = 0.18;
+        c = grey * pow(max(c, vec3<f32>(1e-6)) / grey, vec3<f32>(contrast));
+    }
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    c = max(vec3<f32>(luma) + (c - vec3<f32>(luma)) * tonemap.grade.y, vec3<f32>(0.0));
+
     let mode = u32(tonemap.params.y);
     if mode == 0u {
         c = aces_fitted(c);
@@ -77,8 +167,45 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
     } else {
         c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    if ENCODE_SRGB {
-        c = linear_to_srgb(c);
+
+    // Display-linear lift / gamma / gain.
+    c = gain_lift(c);
+    c = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), tonemap.inv_gamma.xyz);
+
+    // 3D LUT on sRGB-encoded values.
+    if tonemap.grade.z > 0.0 {
+        let n = tonemap.grade.w;
+        let enc = linear_to_srgb(c);
+        let coord = clamp((enc - tonemap.lut_min.xyz) * tonemap.lut_scale.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+        let lut = textureSampleLevel(t_lut, s_linear, coord * ((n - 1.0) / n) + vec3<f32>(0.5 / n), 0.0).rgb;
+        c = tm_srgb_decode(mix(enc, lut, clamp(tonemap.grade.z, 0.0, 1.0)));
     }
-    return vec4<f32>(c, 1.0);
+
+    // Vignette: corners darken by `intensity`, the falloff width is the smoothness.
+    let vignette = tonemap.lift.w;
+    if vignette > 0.0 {
+        let dims = vec2<f32>(textureDimensions(t_hdr));
+        let aspect = dims.x / dims.y;
+        let p = (in.uv - vec2<f32>(0.5)) * vec2<f32>(aspect, 1.0);
+        let corner = length(vec2<f32>(aspect, 1.0) * 0.5);
+        let dist = length(p) / corner;
+        let smoothness = clamp(tonemap.inv_gamma.w, 0.01, 1.0);
+        let f = smoothstep(1.0 - smoothness, 1.0, dist);
+        c *= 1.0 - clamp(vignette, 0.0, 1.0) * f;
+    }
+
+    // Animated film grain, strongest in the mid-tones.
+    let grain = tonemap.misc.x;
+    if grain > 0.0 {
+        let noise = grain_noise(vec2<f32>(px) + vec2<f32>(tonemap.misc.y * 5.588238, tonemap.misc.y * 3.141592)) - 0.5;
+        let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let response = 1.0 - abs(sqrt(clamp(l, 0.0, 1.0)) * 2.0 - 1.0) * 0.5;
+        c = max(c + c * noise * grain * response, vec3<f32>(0.0));
+    }
+    return output(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+// Lift raises the blacks towards the lift color, gain scales the whites.
+fn gain_lift(c: vec3<f32>) -> vec3<f32> {
+    return tonemap.gain.xyz * (c + tonemap.lift.xyz * (vec3<f32>(1.0) - c));
 }

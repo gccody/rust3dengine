@@ -696,6 +696,7 @@ fn garbage_frame_values_do_not_break_rendering() {
         color: Vec3::ONE,
         intensity: 1.0,
         range: 1.0,
+        cast_shadows: false,
     }];
     let camera = CameraDesc {
         view: Mat4::IDENTITY,
@@ -703,6 +704,9 @@ fn garbage_frame_values_do_not_break_rendering() {
         fov_y_radians: -4.0,
         near: 0.0,
         far: -1.0,
+        ortho_half_height: None,
+        exposure_compensation: 0.0,
+        grading: None,
     };
     let frame = FrameDesc {
         sun: Some(DirectionalLightDesc {
@@ -735,6 +739,7 @@ fn point_lights_illuminate_nearby_surfaces() {
             color: Vec3::new(1.0, 0.8, 0.6),
             intensity: 2.0,
             range: 1.5,
+            cast_shadows: false,
         })
         .collect();
     let camera = CameraDesc::look_at(Vec3::new(0.0, 8.0, 6.0), Vec3::ZERO, 1.2, 0.1, 50.0);
@@ -1138,6 +1143,7 @@ fn huge_emissive_stays_finite() {
             color: Vec3::ONE,
             intensity: light_intensity,
             range: 2.0,
+            cast_shadows: false,
         }];
         let frame = FrameDesc {
             sun: Some(DirectionalLightDesc {

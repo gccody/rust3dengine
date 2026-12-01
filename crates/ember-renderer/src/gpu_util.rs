@@ -24,6 +24,8 @@ pub(crate) mod src {
     pub const TONEMAP: &str = include_str!("shaders/tonemap.wgsl");
     pub const MIPGEN: &str = include_str!("shaders/mipgen.wgsl");
     pub const FXAA: &str = include_str!("shaders/fxaa.wgsl");
+    pub const EXPOSURE: &str = include_str!("shaders/exposure.wgsl");
+    pub const MSAA_RESOLVE: &str = include_str!("shaders/msaa_resolve.wgsl");
     pub const IBL_COMMON: &str = include_str!("shaders/ibl_common.wgsl");
     pub const IBL_EQUIRECT: &str = include_str!("shaders/ibl_equirect.wgsl");
     pub const IBL_DOWNSAMPLE: &str = include_str!("shaders/ibl_downsample.wgsl");
@@ -179,6 +181,8 @@ pub(crate) struct FullscreenPipeline<'a> {
     pub blend: Option<wgpu::BlendState>,
     pub depth: Option<wgpu::DepthStencilState>,
     pub constants: &'a [(&'a str, f64)],
+    /// MSAA sample count of the color (and depth) target.
+    pub samples: u32,
 }
 
 pub(crate) fn fullscreen_pipeline(
@@ -196,7 +200,10 @@ pub(crate) fn fullscreen_pipeline(
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: p.depth.clone(),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: p.samples.max(1),
+            ..Default::default()
+        },
         fragment: Some(wgpu::FragmentState {
             module: p.module,
             entry_point: Some(p.fragment),
@@ -304,6 +311,7 @@ impl MipGenerator {
                         blend: None,
                         depth: None,
                         constants: &[],
+                        samples: 1,
                     },
                 )
             })

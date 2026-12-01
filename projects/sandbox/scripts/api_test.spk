@@ -349,6 +349,7 @@ fn on_start() {
 
     physics_lab_setup()
     animation_checks_start()
+    lookdev_checks()
     audio_mixer_start()
     gameplay_services_checks()
 }
@@ -806,6 +807,158 @@ fn animation_checks_update() {
         arm.play_animation("wave")
         check(arm.animation_playing() and arm.animation_clip() == "wave", "play_animation")
     }
+}
+
+// ======================================================================
+// ---- look development: the "Spot Lamp" (shadowed spot light with a
+// color temperature), the "Material Ball" (a .material.ron asset), the
+// camera's projection and exposure, and the scene environment (fog,
+// color grading, LUT, sky, eye adaptation, MSAA). Values are restored
+// so the rest of the run renders the authored look.
+// ======================================================================
+
+fn lookdev_checks() {
+    let spot = world.find("Spot Lamp")
+    check(spot.valid(), "spot lamp in the scene")
+    spot.light_intensity = 30.0
+    check(near(spot.light_intensity, 30.0), "spot light_intensity")
+    spot.light_range = 12.0
+    check(near(spot.light_range, 12.0), "spot light_range")
+    spot.light_color = vec3(1, 0.9, 0.8)
+    check(near3(spot.light_color, vec3(1, 0.9, 0.8)), "spot light_color")
+    spot.spot_outer_angle = 35.0
+    check(near(spot.spot_outer_angle, 35.0), "spot_outer_angle")
+    spot.spot_inner_angle = 20.0
+    check(near(spot.spot_inner_angle, 20.0), "spot_inner_angle")
+    spot.spot_inner_angle = 40.0
+    check(near(spot.spot_outer_angle, 40.0), "spot cone widens to contain the inner angle")
+    spot.spot_outer_angle = 28.0
+    check(near(spot.spot_inner_angle, 28.0), "spot inner angle never exceeds the outer")
+    spot.spot_inner_angle = 18.0
+    check(near(spot.light_temperature, 3200.0), "light_temperature from the scene")
+    spot.light_temperature = 2700.0
+    check(near(spot.light_temperature, 2700.0), "light_temperature")
+    spot.light_temperature = 0.0
+    check(near(spot.light_temperature, 0.0), "light_temperature 0 disables")
+    spot.light_temperature = 100000.0
+    check(near(spot.light_temperature, 40000.0), "light_temperature is clamped")
+    spot.light_temperature = 3200.0
+    check(spot.light_shadows, "light_shadows")
+    spot.light_shadows = false
+    check(not spot.light_shadows, "light_shadows off")
+    spot.light_shadows = true
+    let lamp_b = world.find("Lamp B")
+    check(lamp_b.light_shadows, "point light shadows from the scene")
+
+    let ball = world.find("Material Ball")
+    check(ball.material_asset == "assets/materials/brushed_copper.material.ron", "material_asset")
+    ball.material_asset = "assets/materials/blue_glaze.material.ron"
+    check(ball.material_asset == "assets/materials/blue_glaze.material.ron", "set material_asset")
+    ball.material_asset = ""
+    check(ball.material_asset == "", "clear material_asset")
+    ball.material_asset = "assets/materials/brushed_copper.material.ron"
+
+    let cam = world.find("Main Camera")
+    check(not cam.camera_orthographic, "camera_orthographic")
+    cam.camera_ortho_size = 8.0
+    check(near(cam.camera_ortho_size, 8.0), "camera_ortho_size")
+    cam.camera_orthographic = true
+    check(cam.camera_orthographic, "set camera_orthographic")
+    cam.camera_orthographic = false
+    cam.camera_exposure = -0.5
+    check(near(cam.camera_exposure, -0.5), "camera_exposure")
+    cam.camera_exposure = 0.0
+
+    check(env.fog_enabled(), "env.fog_enabled")
+    env.set_fog_enabled(false)
+    check(not env.fog_enabled(), "env.set_fog_enabled")
+    env.set_fog_enabled(true)
+    let density = env.fog_density()
+    env.set_fog_density(0.05)
+    check(near(env.fog_density(), 0.05), "env.fog_density")
+    env.set_fog_density(density)
+    let fog_color = env.fog_color()
+    env.set_fog_color(vec3(0.5, 0.4, 0.3))
+    check(near3(env.fog_color(), vec3(0.5, 0.4, 0.3)), "env.fog_color")
+    env.set_fog_color(fog_color)
+    check(env.fog_mode() == "exponential", "env.fog_mode")
+    env.set_fog_mode("linear")
+    env.set_fog_distance(5.0, 60.0)
+    check(env.fog_mode() == "linear" and near(env.fog_start(), 5.0) and near(env.fog_end(), 60.0), "env.set_fog_distance")
+    env.set_fog_distance(8.0, 100.0)
+    env.set_fog_mode("exponential")
+    let height_density = env.height_fog_density()
+    env.set_height_fog(true, 1.0, 0.2, 0.5)
+    check(near(env.height_fog_density(), 0.2), "env.set_height_fog")
+    env.set_height_fog(true, 0.0, height_density, 0.35)
+    env.set_height_fog_density(height_density)
+    check(near(env.height_fog_density(), height_density), "env.set_height_fog_density")
+
+    env.set_exposure_compensation(0.5)
+    check(near(env.exposure_compensation(), 0.5), "env.exposure_compensation")
+    env.set_exposure_compensation(0.0)
+    let saturation = env.saturation()
+    env.set_saturation(0.0)
+    check(near(env.saturation(), 0.0), "env.saturation")
+    env.set_saturation(saturation)
+    let contrast = env.contrast()
+    env.set_contrast(1.4)
+    check(near(env.contrast(), 1.4), "env.contrast")
+    env.set_contrast(contrast)
+    let balance = env.white_balance()
+    env.set_white_balance(250.0)
+    check(near(env.white_balance(), 100.0), "env.white_balance is clamped")
+    env.set_white_balance(balance)
+    env.set_tint(-10.0)
+    check(near(env.tint(), -10.0), "env.tint")
+    env.set_tint(0.0)
+    let vignette = env.vignette()
+    env.set_vignette(0.6)
+    check(near(env.vignette(), 0.6), "env.vignette")
+    env.set_vignette(vignette)
+    let lut_strength = env.lut_strength()
+    env.set_lut_strength(1.0)
+    check(near(env.lut_strength(), 1.0), "env.lut_strength")
+    env.set_lut_strength(lut_strength)
+    env.set_chromatic_aberration(0.3)
+    check(near(env.chromatic_aberration(), 0.3), "env.chromatic_aberration")
+    env.set_chromatic_aberration(0.0)
+    env.set_film_grain(0.2)
+    check(near(env.film_grain(), 0.2), "env.film_grain")
+    env.set_film_grain(0.0)
+    env.set_lift(vec3(0.02, 0.0, 0.0))
+    check(near3(env.lift(), vec3(0.02, 0.0, 0.0)), "env.lift")
+    env.set_lift(vec3(0, 0, 0))
+    env.set_gamma(vec3(1.1, 1.0, 1.0))
+    check(near3(env.gamma(), vec3(1.1, 1.0, 1.0)), "env.gamma")
+    env.set_gamma(vec3(1, 1, 1))
+    env.set_gain(vec3(1.0, 0.9, 0.9))
+    check(near3(env.gain(), vec3(1.0, 0.9, 0.9)), "env.gain")
+    env.set_gain(vec3(1, 1, 1))
+    check(env.color_lut() == "assets/luts/warm.cube", "env.color_lut")
+    env.set_color_lut("")
+    check(env.color_lut() == "", "env.set_color_lut clears")
+    env.set_color_lut("assets/luts/warm.cube")
+
+    let sky = env.sky_intensity()
+    env.set_sky_intensity(0.5)
+    check(near(env.sky_intensity(), 0.5), "env.sky_intensity")
+    env.set_sky_intensity(sky)
+    let tint = env.sky_tint()
+    env.set_sky_tint(vec3(1.0, 0.8, 0.7))
+    check(near3(env.sky_tint(), vec3(1.0, 0.8, 0.7)), "env.sky_tint")
+    env.set_sky_tint(tint)
+    env.set_hdri_rotation(90.0)
+    check(near(env.hdri_rotation(), 90.0), "env.hdri_rotation")
+    env.set_hdri_rotation(30.0)
+    check(not env.auto_exposure(), "env.auto_exposure")
+    env.set_auto_exposure(true)
+    check(env.auto_exposure(), "env.set_auto_exposure")
+    env.set_auto_exposure(false)
+    check(env.msaa_samples() == 4, "env.msaa_samples")
+    env.set_msaa_samples(1)
+    check(env.msaa_samples() == 1, "env.set_msaa_samples")
+    env.set_msaa_samples(4)
 }
 
 // ---- scenes and prefabs: additive loading and unloading, load state,

@@ -40,7 +40,7 @@ use winit::window::{Window, WindowId};
 
 use crate::camera::screen_ray;
 use crate::core::EditorCore;
-use crate::host::{capture_with, pump_requests, remove_session, start_server};
+use crate::host::{capture_view_with, capture_with, pump_requests, remove_session, start_server};
 use crate::rpc::RpcServer;
 use crate::rpc::methods::{CameraChoice, FrameCapture};
 use state::{Action, Dialog, PendingAction, Prefs, ProjectSession, UiState};
@@ -77,6 +77,17 @@ impl FrameCapture for GuiCapture<'_> {
         camera: CameraChoice,
     ) -> Result<Vec<u8>, String> {
         capture_with(self.ctx, self.scene, core, width, height, camera)
+    }
+
+    fn capture_view(
+        &mut self,
+        core: &EditorCore,
+        width: u32,
+        height: u32,
+        camera: CameraChoice,
+        view: ember_runtime::renderer::DebugView,
+    ) -> Result<Vec<u8>, String> {
+        capture_view_with(self.ctx, self.scene, core, width, height, camera, view)
     }
 }
 

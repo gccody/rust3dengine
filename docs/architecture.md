@@ -30,7 +30,7 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL/CSM/SSAO/bloom/tonemap renderer with GPU skinning and morph targets; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, debug views, GPU skinning and morph targets; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, `SceneRenderer`, gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
@@ -127,7 +127,8 @@ hooks and resume without a second `on_start`.
 
 The renderer is driven separately by whoever owns the window (player or
 editor): `SceneRenderer` extracts draws, lights and debug lines from the
-world and submits a `FrameDesc`. Transforms are taken from
+world (resolving `.material.ron` material assets, which it hot-reloads) and
+submits a `FrameDesc`. Transforms are taken from
 `ember_core::physics::render_transform`, which applies a body's
 interpolated pose to it and its descendants as long as the body's global
 transform still equals the simulated one — so teleports and script edits

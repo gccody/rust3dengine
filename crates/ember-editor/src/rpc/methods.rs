@@ -10,6 +10,7 @@ use ember_runtime::bindings::field_value;
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{ComponentKind, EntityId, World};
+use ember_runtime::renderer::DebugView;
 use serde_json::{Map, Value, json};
 
 use super::server::{RpcError, codes};
@@ -35,6 +36,26 @@ pub trait FrameCapture {
         height: u32,
         camera: CameraChoice,
     ) -> Result<Vec<u8>, String>;
+
+    /// Like [`Self::capture`] in a debug view. Hosts that cannot render debug views keep
+    /// this default, which only supports [`DebugView::Lit`].
+    fn capture_view(
+        &mut self,
+        core: &EditorCore,
+        width: u32,
+        height: u32,
+        camera: CameraChoice,
+        view: DebugView,
+    ) -> Result<Vec<u8>, String> {
+        if view == DebugView::Lit {
+            self.capture(core, width, height, camera)
+        } else {
+            Err(format!(
+                "this editor host cannot render the `{}` debug view",
+                view.name()
+            ))
+        }
+    }
 }
 
 /// Side effects a method can request from the host loop.
@@ -459,8 +480,33 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "render.screenshot",
-        params: "path?: string, width?: int, height?: int, camera?: \"game\"|\"editor\"",
-        doc: "Render the active world to a PNG (absolute or project-relative path). Returns {path}.",
+        params: "path?: string, width?: int, height?: int, camera?: \"game\"|\"editor\", view?: string",
+        doc: "Render the active world to a PNG (absolute or project-relative path), optionally in a debug view (see render.debug_views). Returns {path}.",
+    },
+    MethodDoc {
+        name: "render.debug_views",
+        params: "",
+        doc: "Names of the debug views accepted by render.screenshot `view` (lit, unlit, normals, ...).",
+    },
+    MethodDoc {
+        name: "material.create",
+        params: "path: string, material?: object, overwrite?: bool",
+        doc: "Create a .material.ron asset (fields of a mesh renderer's material; missing ones use defaults). Returns {path}.",
+    },
+    MethodDoc {
+        name: "material.read",
+        params: "path: string",
+        doc: "Read a material asset. Returns {path, material}.",
+    },
+    MethodDoc {
+        name: "material.write",
+        params: "path: string, material: object",
+        doc: "Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}.",
+    },
+    MethodDoc {
+        name: "material.extract_gltf",
+        params: "path: string, out_dir?: string, overwrite?: bool",
+        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. Returns {materials, textures}.",
     },
     MethodDoc {
         name: "export.game",
@@ -1539,8 +1585,16 @@ pub fn dispatch(
                     )));
                 }
             };
+            let view = match opt_str(p, "view")? {
+                None => DebugView::Lit,
+                Some(name) => DebugView::from_name(name).ok_or_else(|| {
+                    RpcError::invalid_params(format!(
+                        "unknown debug view `{name}` (see render.debug_views)"
+                    ))
+                })?,
+            };
             let pixels = capture
-                .capture(core, width, height, camera)
+                .capture_view(core, width, height, camera, view)
                 .map_err(RpcError::app)?;
             let path = match opt_str(p, "path")? {
                 Some(path) if std::path::Path::new(path).is_absolute() => PathBuf::from(path),
@@ -1555,6 +1609,41 @@ pub fn dispatch(
             }
             write_png(&path, width, height, &pixels).map_err(RpcError::app)?;
             Ok(json!({"path": path.display().to_string(), "width": width, "height": height}))
+        }
+        "render.debug_views" => Ok(json!({
+            "views": DebugView::ALL.iter().map(|v| v.name()).collect::<Vec<_>>()
+        })),
+        "material.create" => {
+            let material = param(p, "material").cloned();
+            let overwrite = param(p, "overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let path = core
+                .create_material(req_str(p, "path")?, material, overwrite)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "material.read" => {
+            let path = req_str(p, "path")?;
+            let material = core.read_material(path).map_err(from_editor)?;
+            Ok(json!({"path": path, "material": material}))
+        }
+        "material.write" => {
+            let path = req_str(p, "path")?;
+            let patch = param(p, "material")
+                .cloned()
+                .ok_or_else(|| RpcError::invalid_params("missing object parameter `material`"))?;
+            let material = core.write_material(path, patch).map_err(from_editor)?;
+            Ok(json!({"path": path, "material": material}))
+        }
+        "material.extract_gltf" => {
+            let overwrite = param(p, "overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let out = core
+                .extract_gltf_materials(req_str(p, "path")?, opt_str(p, "out_dir")?, overwrite)
+                .map_err(from_editor)?;
+            serde_json::to_value(&out).map_err(|e| RpcError::app(e.to_string()))
         }
         "export.game" => {
             let out = PathBuf::from(req_str(p, "out_dir")?);
@@ -1837,6 +1926,132 @@ mod tests {
         assert!(stats["scripts/wheel.spk"]["instructions"].as_u64().unwrap() > 0);
         let stats = rpc(&mut core, "script.stats", json!({})).unwrap();
         assert_eq!(stats, json!({}), "reset");
+    }
+
+    /// A capture host that renders a flat image and keeps the default (lit-only) debug view
+    /// support.
+    struct FlatCapture;
+
+    impl FrameCapture for FlatCapture {
+        fn capture(
+            &mut self,
+            _core: &EditorCore,
+            width: u32,
+            height: u32,
+            _camera: CameraChoice,
+        ) -> Result<Vec<u8>, String> {
+            Ok(vec![128; (width * height * 4) as usize])
+        }
+    }
+
+    #[test]
+    fn material_assets_and_debug_views_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let created = rpc(
+            &mut core,
+            "material.create",
+            json!({"path": "assets/m/gold.material.ron", "material": {"metallic": 1.0}}),
+        )
+        .unwrap();
+        assert_eq!(created["path"], "assets/m/gold.material.ron");
+        assert!(
+            rpc(
+                &mut core,
+                "material.create",
+                json!({"path": "assets/m/gold.material.ron"})
+            )
+            .is_err()
+        );
+        let read = rpc(
+            &mut core,
+            "material.read",
+            json!({"path": "assets/m/gold.material.ron"}),
+        )
+        .unwrap();
+        assert_eq!(read["material"]["metallic"], json!(1.0));
+        let written = rpc(
+            &mut core,
+            "material.write",
+            json!({"path": "assets/m/gold.material.ron", "material": {"roughness": 0.2}}),
+        )
+        .unwrap();
+        assert_eq!(written["material"]["metallic"], json!(1.0));
+        assert!((written["material"]["roughness"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+        assert!(
+            rpc(
+                &mut core,
+                "material.write",
+                json!({"path": "assets/m/gold.material.ron"})
+            )
+            .is_err()
+        );
+        assert!(rpc(&mut core, "material.read", json!({"path": "nope.png"})).is_err());
+
+        let glb = ember_runtime::renderer::samples::crate_glb().unwrap();
+        core.write_asset_bytes("assets/crate.glb", &glb).unwrap();
+        let out = rpc(
+            &mut core,
+            "material.extract_gltf",
+            json!({"path": "assets/crate.glb", "out_dir": "assets/crate_mats"}),
+        )
+        .unwrap();
+        assert!(!out["materials"].as_array().unwrap().is_empty());
+        assert!(!out["textures"].as_array().unwrap().is_empty());
+
+        // A mesh renderer can reference the asset through component reflection.
+        let cube = core.world.find_by_name("Cube").unwrap();
+        rpc(
+            &mut core,
+            "component.patch",
+            json!({"id": cube.0, "component": "mesh_renderer", "value": {"material_asset": "assets/m/gold.material.ron"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            core.world
+                .get::<ember_runtime::core::MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some("assets/m/gold.material.ron")
+        );
+
+        let views = rpc(&mut core, "render.debug_views", json!({})).unwrap();
+        assert_eq!(views["views"][0], "lit");
+        assert!(
+            views["views"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "wireframe")
+        );
+        // Screenshots: unknown views are invalid; hosts without debug views report it.
+        let mut capture = FlatCapture;
+        let mut shot = |core: &mut EditorCore, params: Value| {
+            let mut fx = Effects::default();
+            dispatch(
+                core,
+                Some(&mut capture),
+                "render.screenshot",
+                &params,
+                &mut fx,
+            )
+        };
+        let lit = shot(
+            &mut core,
+            json!({"path": "shots/lit.png", "width": 16, "height": 16}),
+        )
+        .unwrap();
+        assert!(std::path::Path::new(lit["path"].as_str().unwrap()).is_file());
+        let err = shot(&mut core, json!({"path": "shots/x.png", "view": "bogus"})).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        let err = shot(&mut core, json!({"path": "shots/n.png", "view": "normals"})).unwrap_err();
+        assert!(err.message.contains("normals"), "{}", err.message);
     }
 
     #[test]

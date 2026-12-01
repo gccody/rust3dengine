@@ -13,6 +13,8 @@
 //! * [`components`] — the closed set of built-in components (transform,
 //!   camera, mesh renderer, lights, rigid bodies, colliders, scripts, audio),
 //!   plus the [`animation`] components (animator, skin, morph weights).
+//! * [`lookdev`] — spot lights, material texture transforms and samplers, fog, color
+//!   grading, eye adaptation and `.material.ron` assets.
 //! * [`physics`] — joints, character controllers, mesh colliders, named
 //!   collision layers and the render interpolation pose.
 //! * [`scene`] — RON scene and prefab documents with versioning.
@@ -40,6 +42,7 @@ pub mod fsutil;
 pub mod hierarchy;
 pub mod id;
 pub mod input;
+pub mod lookdev;
 pub mod pak;
 pub mod persistent;
 pub mod physics;
@@ -57,6 +60,7 @@ pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, Aud
 pub use components::*;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
+pub use lookdev::SpotLight;
 pub use persistent::Persistent;
 pub use physics::{
     CharacterController, CollisionLayers, InterpolatedPose, Joint, JointKind, JointMotor,

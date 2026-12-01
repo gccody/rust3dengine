@@ -13,6 +13,7 @@ use crate::animation::{Animator, MorphWeights, Skin};
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::hierarchy::SiblingOrder;
+use crate::lookdev::SpotLight;
 use crate::persistent::Persistent;
 use crate::physics::{CharacterController, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
@@ -325,6 +326,7 @@ define_components! {
     Animator => animator: Animator,
     Skin => skin: Skin,
     MorphWeights => morph_weights: MorphWeights,
+    SpotLight => spot_light: SpotLight,
     PrefabInstance => prefab_instance: PrefabInstance,
     Persistent => persistent: Persistent,
 }

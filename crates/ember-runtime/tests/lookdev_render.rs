@@ -1,0 +1,360 @@
+//! GPU tests of the look-development path from scene data to pixels: material assets (with
+//! hot reload and error reporting), spot lights with temperatures, color LUT assets and
+//! debug views through the `SceneRenderer`. Skips without a GPU adapter.
+
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
+
+use ember_runtime::core::assets::{AssetSource, FsAssetSource};
+use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::scene::SceneSettings;
+use ember_runtime::core::{Material, MeshRenderer, Primitive, SpotLight, Transform, World};
+use ember_runtime::render::SceneRenderer;
+use ember_runtime::renderer::{CameraDesc, DebugView, GpuContext, wgpu};
+
+fn gpu() -> Option<GpuContext> {
+    static CTX: OnceLock<Option<GpuContext>> = OnceLock::new();
+    CTX.get_or_init(|| match GpuContext::new_headless() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+    })
+    .clone()
+}
+
+fn write(dir: &Path, path: &str, text: &str) {
+    let full = dir.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(&full, text).unwrap();
+}
+
+/// Moves a file's modification time forward so change detection never depends on the
+/// file system's timestamp resolution.
+fn touch_later(dir: &Path, path: &str, seconds: u64) {
+    let file = std::fs::File::options()
+        .write(true)
+        .open(dir.join(path))
+        .unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(seconds))
+        .unwrap();
+}
+
+fn dark_settings() -> SceneSettings {
+    let mut s = SceneSettings::default();
+    let env = &mut s.environment;
+    env.show_skybox = false;
+    env.clear_color = Vec3::ZERO;
+    env.ibl_intensity = 0.0;
+    env.bloom.enabled = false;
+    env.ssao.enabled = false;
+    env.fxaa = false;
+    env.tonemapping = ember_runtime::core::scene::Tonemapping::None;
+    s
+}
+
+fn camera() -> CameraDesc {
+    CameraDesc::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.6, 0.1, 50.0)
+}
+
+/// An emissive-only cube filling the view center, rendered with an optional material asset.
+fn shoot(
+    renderer: &mut SceneRenderer,
+    ctx: &GpuContext,
+    world: &World,
+    settings: &SceneSettings,
+    assets: &dyn AssetSource,
+) -> [u8; 4] {
+    let px = renderer
+        .render_to_rgba(ctx, world, settings, assets, camera(), &[], &[], 32, 32)
+        .unwrap();
+    let i = (16 * 32 + 16) * 4;
+    [px[i], px[i + 1], px[i + 2], px[i + 3]]
+}
+
+fn cube_world(asset: Option<&str>) -> World {
+    let mut world = World::new();
+    let id = world.spawn_named("Cube");
+    world
+        .insert(
+            id,
+            MeshRenderer {
+                material_asset: asset.map(str::to_string),
+                ..MeshRenderer::primitive(Primitive::Cube, Material::default())
+            },
+        )
+        .unwrap();
+    world.update_global_transforms();
+    world
+}
+
+#[test]
+fn material_assets_render_hot_reload_and_report_errors() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = "materials/glow.material.ron";
+    write(
+        dir.path(),
+        path,
+        "(base_color: (0.0, 0.0, 0.0, 1.0), emissive: (1.0, 0.0, 0.0))",
+    );
+    let assets = FsAssetSource::new(dir.path());
+    let settings = dark_settings();
+    let world = cube_world(Some(path));
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let red = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(red[0] > 200 && red[2] < 20, "asset material drawn: {red:?}");
+    assert!(renderer.take_errors().is_empty());
+
+    // Edit the file: the change is picked up (forced check; rendering polls by itself).
+    write(
+        dir.path(),
+        path,
+        "(base_color: (0.0, 0.0, 0.0, 1.0), emissive: (0.0, 0.0, 1.0))",
+    );
+    touch_later(dir.path(), path, 10);
+    assert_eq!(renderer.reload_changed_materials(&assets), 1);
+    assert_eq!(
+        renderer.reload_changed_materials(&assets),
+        0,
+        "nothing else changed"
+    );
+    let blue = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(blue[2] > 200 && blue[0] < 20, "reloaded: {blue:?}");
+
+    // A broken edit is reported once and falls back to the inline material (white, unlit
+    // here: black).
+    write(dir.path(), path, "(roughness: \"oops\")");
+    touch_later(dir.path(), path, 20);
+    renderer.reload_changed_materials(&assets);
+    let fallback = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(fallback[0] < 20 && fallback[2] < 20, "{fallback:?}");
+    let errors = renderer.take_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("glow.material.ron"), "{errors:?}");
+    shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(renderer.take_errors().is_empty(), "reported once");
+
+    // Missing and invalid paths are errors, never panics.
+    for bad in [
+        "materials/missing.material.ron",
+        "../escape.material.ron",
+        "not_a_material.png",
+    ] {
+        let world = cube_world(Some(bad));
+        shoot(&mut renderer, &ctx, &world, &settings, &assets);
+        assert_eq!(renderer.take_errors().len(), 1, "{bad}");
+    }
+
+    // The inline material tints the asset; a cleared asset uses the inline material.
+    write(
+        dir.path(),
+        path,
+        "(base_color: (0.0, 0.0, 0.0, 1.0), emissive: (1.0, 1.0, 1.0))",
+    );
+    touch_later(dir.path(), path, 30);
+    renderer.reload_changed_materials(&assets);
+    let tinted = cube_world(Some(path));
+    let id = tinted.find_by_name("Cube").unwrap();
+    tinted
+        .get_mut::<MeshRenderer>(id)
+        .unwrap()
+        .material
+        .emissive = Vec3::new(0.0, 1.0, 0.0);
+    let green_added = shoot(&mut renderer, &ctx, &tinted, &settings, &assets);
+    assert!(
+        green_added[1] > 250 && green_added[0] > 200,
+        "{green_added:?}"
+    );
+}
+
+#[test]
+fn spot_lights_with_temperature_and_lut_assets() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // A LUT that maps everything to pure green.
+    let mut cube = String::from("LUT_3D_SIZE 2\n");
+    for _ in 0..8 {
+        cube.push_str("0 1 0\n");
+    }
+    write(dir.path(), "luts/green.cube", &cube);
+    write(dir.path(), "luts/broken.cube", "LUT_3D_SIZE 99999\n");
+    let assets = FsAssetSource::new(dir.path());
+    let mut world = World::new();
+    let floor = world.spawn_named("Floor");
+    world
+        .insert(
+            floor,
+            MeshRenderer::primitive(Primitive::Plane, Material::color(Vec3::ONE)),
+        )
+        .unwrap();
+    world
+        .insert(
+            floor,
+            Transform {
+                scale: Vec3::splat(20.0),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    let lamp = world.spawn_named("Lamp");
+    world
+        .insert(
+            lamp,
+            SpotLight {
+                use_temperature: true,
+                temperature: 2000.0,
+                ..SpotLight::default()
+            },
+        )
+        .unwrap();
+    // Pointing straight down from 4 units up.
+    world
+        .insert(
+            lamp,
+            Transform {
+                translation: Vec3::new(0.0, 4.0, 0.0),
+                rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                scale: Vec3::ONE,
+            },
+        )
+        .unwrap();
+    world.update_global_transforms();
+    let mut settings = dark_settings();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 8.0, 0.01), Vec3::ZERO, 0.9, 0.1, 50.0);
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let shot = |renderer: &mut SceneRenderer, settings: &SceneSettings| {
+        let px = renderer
+            .render_to_rgba(&ctx, &world, settings, &assets, camera, &[], &[], 64, 64)
+            .unwrap();
+        let at = |x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        (at(32, 32), at(2, 2))
+    };
+    let (center, corner) = shot(&mut renderer, &settings);
+    assert!(center[0] > 120, "spot lights the floor: {center:?}");
+    assert!(center[0] > center[2] + 40, "2000 K is warm: {center:?}");
+    assert!(corner[0] < 5, "outside the cone: {corner:?}");
+
+    settings.environment.color_lut = Some("luts/green.cube".into());
+    let (graded, _) = shot(&mut renderer, &settings);
+    assert!(graded[1] > 240 && graded[0] < 10, "LUT applied: {graded:?}");
+    settings.environment.grading.lut_strength = 0.0;
+    let (off, _) = shot(&mut renderer, &settings);
+    assert_eq!(off, center, "zero strength is a no-op");
+    assert!(renderer.take_errors().is_empty());
+
+    settings.environment.color_lut = Some("luts/broken.cube".into());
+    settings.environment.grading.lut_strength = 1.0;
+    let (broken, _) = shot(&mut renderer, &settings);
+    assert_eq!(broken, center, "a broken LUT is reported and ignored");
+    assert_eq!(renderer.take_errors().len(), 1);
+
+    renderer.set_debug_view(DebugView::Unlit);
+    assert_eq!(renderer.debug_view(), DebugView::Unlit);
+    let (unlit, _) = shot(&mut renderer, &settings);
+    assert_eq!(unlit, [255, 255, 255], "albedo view");
+    renderer.set_debug_view(DebugView::Lit);
+}
+
+/// Frame-time impact of the look-development passes on the sandbox scene (headless, includes
+/// readback). Run with
+/// `cargo test --release -p ember-runtime --test lookdev_render -- --ignored --nocapture`.
+#[test]
+#[ignore = "performance report"]
+fn lookdev_frame_time_report() {
+    use ember_runtime::core::scene::SceneFile;
+    use ember_runtime::render::game_camera;
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");
+    let assets = FsAssetSource::new(&dir);
+    let text = std::fs::read_to_string(dir.join("scenes/main.scene.ron")).unwrap();
+    let scene = SceneFile::from_ron(&text).unwrap();
+    let world = scene.to_world().unwrap();
+    let camera = game_camera(&world);
+    let authored = scene.settings.clone();
+    let mut base = authored.clone();
+    {
+        let env = &mut base.environment;
+        env.fog.enabled = false;
+        env.grading = Default::default();
+        env.color_lut = None;
+        env.msaa_samples = 1;
+        env.fxaa = true;
+        env.shadows.local_shadows = false;
+        env.auto_exposure.enabled = false;
+    }
+    type Variant<'a> = (&'a str, Box<dyn Fn(&mut SceneSettings) + 'a>);
+    let variants: Vec<Variant<'_>> = vec![
+        ("baseline (new passes off, FXAA)", Box::new(|_| {})),
+        (
+            "+ fog",
+            Box::new(|s| s.environment.fog = authored.environment.fog),
+        ),
+        (
+            "+ grading + LUT",
+            Box::new(|s| {
+                s.environment.grading = authored.environment.grading;
+                s.environment.color_lut = authored.environment.color_lut.clone();
+            }),
+        ),
+        (
+            "+ local shadows (1 spot, 1 point)",
+            Box::new(|s| s.environment.shadows.local_shadows = true),
+        ),
+        (
+            "+ eye adaptation",
+            Box::new(|s| s.environment.auto_exposure.enabled = true),
+        ),
+        (
+            "MSAA 4x instead of FXAA",
+            Box::new(|s| {
+                s.environment.msaa_samples = 4;
+                s.environment.fxaa = false;
+            }),
+        ),
+    ];
+    let (w, h) = (1920u32, 1080u32);
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    // Each variant adds to the previous one.
+    let mut cumulative = Vec::new();
+    let mut settings = base.clone();
+    for (label, apply) in &variants {
+        apply(&mut settings);
+        cumulative.push((*label, settings.clone()));
+    }
+    // Interleaved rounds, best of each: other GPU work on the machine only adds time.
+    let mut best = vec![f64::MAX; cumulative.len()];
+    for _round in 0..10 {
+        for (i, (_, settings)) in cumulative.iter().enumerate() {
+            for _ in 0..3 {
+                renderer
+                    .render_to_rgba(&ctx, &world, settings, &assets, camera, &[], &[], w, h)
+                    .unwrap();
+            }
+            let frames = 20;
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                renderer
+                    .render_to_rgba(&ctx, &world, settings, &assets, camera, &[], &[], w, h)
+                    .unwrap();
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+            best[i] = best[i].min(ms);
+        }
+    }
+    for ((label, _), ms) in cumulative.iter().zip(&best) {
+        eprintln!("{label:40} {ms:7.2} ms/frame at {w}x{h}");
+    }
+    assert!(renderer.take_errors().is_empty());
+}
