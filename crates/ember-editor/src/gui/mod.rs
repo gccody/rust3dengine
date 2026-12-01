@@ -10,6 +10,7 @@ pub mod dialogs;
 pub mod hierarchy;
 pub mod icons;
 pub mod inspector;
+pub mod launcher;
 pub mod layout;
 pub mod reflect;
 pub mod script_editor;

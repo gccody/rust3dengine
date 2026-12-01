@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ember_editor::core::EditorCore;
+use ember_editor::gui::launcher::{is_project, run_launcher};
 use ember_editor::gui::run_gui;
 use ember_editor::host::run_headless;
 use ember_runtime::core::project::create_project;
@@ -33,7 +34,8 @@ usage:
   ember-editor export [--project <dir>] --out <dir> [--player <path>]
 
 options:
-  --project <dir>  project directory (default: current directory)
+  --project <dir>  project directory (default: current directory; without a
+                   project there, the project launcher opens)
   --new            create a project in <dir> if it has none
   --headless       run without a window (JSON-RPC only)
   --port <n>       RPC port on 127.0.0.1 (default: 0 = any free port)
@@ -136,6 +138,30 @@ fn run(a: Args) -> Result<(), String> {
         }
         Some(other) => Err(format!("unknown command `{other}`")),
         None => {
+            // No project given and none here: show the project launcher.
+            if a.project.is_none() && !a.new && !a.headless && !is_project(&project) {
+                let start = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                return match run_launcher(start)? {
+                    Some(dir) => {
+                        // Start the editor for the chosen project in a fresh
+                        // process (a process can only create one event loop).
+                        // `current_exe` points at a deleted file if the
+                        // binary was replaced (updated) while running.
+                        let exe = std::env::current_exe()
+                            .ok()
+                            .filter(|p| p.exists())
+                            .or_else(|| std::env::args_os().next().map(PathBuf::from))
+                            .ok_or("cannot locate the editor executable")?;
+                        std::process::Command::new(exe)
+                            .arg("--project")
+                            .arg(&dir)
+                            .spawn()
+                            .map_err(|e| format!("cannot start the editor: {e}"))?;
+                        Ok(())
+                    }
+                    None => Ok(()),
+                };
+            }
             let core = EditorCore::open(&project, a.new).map_err(|e| e.to_string())?;
             if a.headless {
                 let mut core = core;

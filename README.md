@@ -29,7 +29,10 @@ cargo build --release
 # Open the feature showcase / test scene in the editor
 cargo run --release -p ember-editor -- --project projects/sandbox
 
-# New project
+# Project launcher (recent projects, new project from a template, open folder)
+cargo run --release -p ember-editor
+
+# Or from the command line
 cargo run --release -p ember-editor -- new games/my_game --name "My Game"
 cargo run --release -p ember-editor -- --project games/my_game
 
