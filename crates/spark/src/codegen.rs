@@ -5,15 +5,27 @@
 //! allocated above them and released after each statement. Call arguments
 //! are evaluated into a contiguous window at the top of the allocation so
 //! the callee's frame can start directly at the first argument (no copying).
+//!
+//! Structs and enums are copy-on-write values: writing a field of a shared
+//! value clones it first. To keep `a[i].hp -= 1` or `state.score += 1` from
+//! copying the whole struct on every write, a field store first *detaches*
+//! the container's reference (`ClearIndex`, `ClearGlobal`, `ClearField`), so
+//! the loaded value is uniquely owned and updated in place, and then writes
+//! it back. Detaching and writing back are emitted as one uninterrupted
+//! instruction sequence, so no script code (and no fault) can observe the
+//! container in between.
 
 use crate::bytecode::{
-    ExportInfo, Function, GlobalInfo, GlobalInit, HostImport, Instr, Module, Reg,
+    ExportInfo, ExportSlot, Function, GlobalInfo, GlobalInit, HostImport, Instr, MessageHandler,
+    Module, Reg,
 };
 use crate::diagnostic::Diagnostic;
 use crate::host::HostRegistry;
+use crate::modules::Dependency;
 use crate::span::Span;
 use crate::tir::{
-    BinOp, LocalId, TExpr, TExprKind, TFunction, TGlobalInit, TPlace, TProgram, TStmt, UnOp,
+    BinOp, LocalId, TEnumArm, TExpr, TExprKind, TFunction, TGlobalInit, TPlace, TProgram, TStmt,
+    UnOp,
 };
 use crate::types::Type;
 use crate::value::Value;
@@ -21,11 +33,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Generates a module from a checked program.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn generate<C>(
     program: TProgram,
     registry: &HostRegistry<C>,
     path: &str,
     warnings: Vec<Diagnostic>,
+    dependencies: Vec<Dependency>,
 ) -> Result<Module<C>, Vec<Diagnostic>> {
     let mut errors = Vec::new();
     let limit = usize::from(u16::MAX);
@@ -42,28 +56,38 @@ pub(crate) fn generate<C>(
             whole_file,
         ));
     }
+    if program.struct_types.len() > limit || program.variant_ctors.len() > limit {
+        errors.push(Diagnostic::error(
+            format!("too many struct types or enum variants used (the limit is {limit})"),
+            whole_file,
+        ));
+    }
+    let root_path: Rc<str> = Rc::from(path);
 
-    let num_user = program.functions.len();
-    let mut functions = Vec::with_capacity(num_user + program.globals.len());
-    let mut fn_map = HashMap::new();
-    for (i, f) in program.functions.iter().enumerate() {
-        fn_map.insert(f.name.clone(), u32::try_from(i).unwrap_or(u32::MAX));
+    let mut functions = Vec::with_capacity(program.functions.len() + program.globals.len());
+    for f in &program.functions {
         let (func, errs) = FnGen::function(f);
         functions.push(func);
         errors.extend(errs);
+    }
+    let mut fn_map = HashMap::new();
+    for &i in &program.root_functions {
+        if let Some(f) = functions.get(i as usize) {
+            fn_map.insert(f.name.to_string(), i);
+        }
     }
 
     let mut globals = Vec::with_capacity(program.globals.len());
     let mut global_inits = Vec::with_capacity(program.globals.len());
     let mut exports = Vec::new();
-    let mut export_globals = Vec::new();
+    let mut export_slots = Vec::new();
     for (i, g) in program.globals.into_iter().enumerate() {
         let idx = u16::try_from(i).unwrap_or(u16::MAX);
         let init = match g.init {
             TGlobalInit::Default => GlobalInit::Default,
             TGlobalInit::Const(v) => GlobalInit::Const(v),
             TGlobalInit::Expr(e) => {
-                let (func, errs) = FnGen::global_init(&g.name, idx, &e);
+                let (func, errs) = FnGen::global_init(&g.name, idx, &e, &root_path);
                 errors.extend(errs);
                 functions.push(func);
                 GlobalInit::Func(u32::try_from(functions.len() - 1).unwrap_or(u32::MAX))
@@ -74,12 +98,15 @@ pub(crate) fn generate<C>(
                 GlobalInit::Const(v) => v.clone(),
                 _ => g.ty.default_value(),
             };
-            exports.push(ExportInfo {
-                name: g.name.clone(),
-                ty: g.ty.clone(),
-                default,
-            });
-            export_globals.push(u32::try_from(i).unwrap_or(u32::MAX));
+            flatten_export(
+                &g.name,
+                &g.ty,
+                &default,
+                u32::try_from(i).unwrap_or(u32::MAX),
+                &mut Vec::new(),
+                &mut exports,
+                &mut export_slots,
+            );
         }
         global_inits.push(init);
         globals.push(GlobalInfo {
@@ -131,19 +158,65 @@ pub(crate) fn generate<C>(
         .collect();
 
     Ok(Module {
-        path: Rc::from(path),
+        path: root_path,
         functions,
-        num_user_functions: num_user,
+        root_functions: program.root_functions,
         imports,
         globals,
         global_inits,
         exports,
-        export_globals,
+        export_slots,
+        struct_types: program.struct_types,
+        variant_ctors: program.variant_ctors,
+        message_handler: program.message_handler.map(|h| MessageHandler {
+            func: h.func,
+            ty: h.ty,
+            with_sender: h.with_sender,
+        }),
+        dependencies,
         fn_map,
         hook_table,
         hook_names,
         warnings,
     })
+}
+
+/// Lists the exported leaves of a global: the global itself, or for a
+/// struct every (nested) field as `name.field`.
+fn flatten_export(
+    name: &str,
+    ty: &Type,
+    default: &Value,
+    global: u32,
+    path: &mut Vec<u16>,
+    exports: &mut Vec<ExportInfo>,
+    slots: &mut Vec<ExportSlot>,
+) {
+    if let (Type::Struct(st), Value::Struct(sv)) = (ty, default) {
+        for (i, (f, v)) in st.fields.iter().zip(sv.fields.iter()).enumerate() {
+            path.push(u16::try_from(i).unwrap_or(u16::MAX));
+            flatten_export(
+                &format!("{name}.{}", f.name),
+                &f.ty,
+                v,
+                global,
+                path,
+                exports,
+                slots,
+            );
+            path.pop();
+        }
+        return;
+    }
+    exports.push(ExportInfo {
+        name: name.to_string(),
+        ty: ty.clone(),
+        default: default.clone(),
+    });
+    slots.push(ExportSlot {
+        global,
+        path: path.clone().into_boxed_slice(),
+    });
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -190,6 +263,15 @@ enum EPlace {
         holder: Reg,
         comp: u8,
     },
+    Field {
+        inner: Box<EPlace>,
+        holder: Reg,
+        field: u16,
+    },
+    MapEntry {
+        map: Reg,
+        key: Reg,
+    },
 }
 
 struct LoopLabels {
@@ -204,11 +286,13 @@ struct FnGen {
     const_map: HashMap<ConstKey, u16>,
     fconsts: Vec<f64>,
     fconst_map: HashMap<u64, u16>,
+    jump_tables: Vec<Box<[u32]>>,
     next_reg: u32,
     max_reg: u32,
     locals: HashMap<LocalId, Reg>,
     loops: Vec<LoopLabels>,
     clear: bool,
+    keep_receiver: bool,
     errors: Vec<Diagnostic>,
     fn_span: Span,
     overflow_reported: bool,
@@ -227,11 +311,13 @@ impl FnGen {
             const_map: HashMap::new(),
             fconsts: Vec::new(),
             fconst_map: HashMap::new(),
+            jump_tables: Vec::new(),
             next_reg: 0,
             max_reg: 0,
             locals: HashMap::new(),
             loops: Vec::new(),
             clear: false,
+            keep_receiver: false,
             errors: Vec::new(),
             fn_span,
             overflow_reported: false,
@@ -240,6 +326,7 @@ impl FnGen {
 
     fn function(f: &TFunction) -> (Function, Vec<Diagnostic>) {
         let mut g = FnGen::new(f.span);
+        g.keep_receiver = f.keep_receiver;
         for (i, p) in f.params.iter().enumerate() {
             let r = g.alloc();
             g.locals.insert(u32::try_from(i).unwrap_or(u32::MAX), r);
@@ -247,21 +334,28 @@ impl FnGen {
         }
         g.stmts(&f.body);
         g.emit(Instr::ReturnUnit, f.span);
-        g.finish(&f.name, f.params.clone(), f.ret.clone())
+        g.finish(&f.name, &f.path, f.params.clone(), f.ret.clone())
     }
 
-    fn global_init(name: &str, idx: u16, e: &TExpr) -> (Function, Vec<Diagnostic>) {
+    fn global_init(name: &str, idx: u16, e: &TExpr, path: &Rc<str>) -> (Function, Vec<Diagnostic>) {
         let mut g = FnGen::new(e.span);
         let r = g.expr_any(e);
         g.emit(Instr::SetGlobal { idx, src: r }, e.span);
         g.emit(Instr::ReturnUnit, e.span);
-        g.finish(&format!("<init {name}>"), Vec::new(), Type::Unit)
+        g.finish(&format!("<init {name}>"), path, Vec::new(), Type::Unit)
     }
 
-    fn finish(self, name: &str, params: Vec<Type>, ret: Type) -> (Function, Vec<Diagnostic>) {
+    fn finish(
+        self,
+        name: &str,
+        path: &Rc<str>,
+        params: Vec<Type>,
+        ret: Type,
+    ) -> (Function, Vec<Diagnostic>) {
         (
             Function {
                 name: Rc::from(name),
+                path: Rc::clone(path),
                 params,
                 ret,
                 num_regs: self.max_reg.max(1),
@@ -270,6 +364,8 @@ impl FnGen {
                 consts: self.consts,
                 fconsts: self.fconsts,
                 clear_on_return: self.clear,
+                keep_receiver: self.keep_receiver,
+                jump_tables: self.jump_tables,
             },
             self.errors,
         )
@@ -292,7 +388,10 @@ impl FnGen {
             | Instr::JumpIfTrue { target: t, .. }
             | Instr::ForPrep { target: t, .. }
             | Instr::ForLoop { target: t, .. }
-            | Instr::ForEach { target: t, .. } => *t = target,
+            | Instr::ForPrepStep { target: t, .. }
+            | Instr::ForLoopStep { target: t, .. }
+            | Instr::ForEach { target: t, .. }
+            | Instr::ForMap { target: t, .. } => *t = target,
             _ => {}
         }
     }
@@ -347,6 +446,13 @@ impl FnGen {
         self.locals.get(&id).copied().unwrap_or(0)
     }
 
+    fn new_loop(&mut self) {
+        self.loops.push(LoopLabels {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+    }
+
     // ------------------------------------------------------------------
     // Statements
     // ------------------------------------------------------------------
@@ -372,15 +478,15 @@ impl FnGen {
                 return;
             }
             TStmt::Assign {
-                place: place @ TPlace::Comp { .. },
+                place: place @ (TPlace::Comp { .. } | TPlace::Field { .. }),
                 value,
                 span,
             } => {
-                // Writing one component reads the containing value. Evaluate
-                // the right-hand side first so that side effects it has on
-                // the container (`v.x = f()` where `f` reassigns `v`, or a
-                // host property changed by a call) are not overwritten with
-                // stale components.
+                // Writing one component or field reads the containing
+                // value. Evaluate the right-hand side first so that side
+                // effects it has on the container (`v.x = f()` where `f`
+                // reassigns `v`, or a host property changed by a call) are
+                // not overwritten with stale values.
                 let v = self.expr_any(value);
                 let ep = self.eval_place(place, *span);
                 self.store(&ep, v, *span);
@@ -443,10 +549,7 @@ impl FnGen {
                 let c = self.expr_any(cond);
                 let exit = self.emit(Instr::JumpIfFalse { cond: c, target: 0 }, cond.span);
                 self.next_reg = mark;
-                self.loops.push(LoopLabels {
-                    breaks: Vec::new(),
-                    continues: Vec::new(),
-                });
+                self.new_loop();
                 self.stmts(body);
                 self.emit(Instr::Jump { target: top }, cond.span);
                 let end = self.here();
@@ -457,33 +560,44 @@ impl FnGen {
                 var,
                 start,
                 end,
+                step,
                 body,
             } => {
-                let counter = self.alloc_n(2);
+                let counter = self.alloc_n(if step.is_some() { 3 } else { 2 });
                 self.expr_to(start, counter);
                 self.expr_to(end, counter.saturating_add(1));
+                if let Some(step) = step {
+                    self.expr_to(step, counter.saturating_add(2));
+                }
                 self.locals.insert(*var, counter);
-                let prep = self.emit(Instr::ForPrep { counter, target: 0 }, start.span);
+                let prep = if step.is_some() {
+                    self.emit(Instr::ForPrepStep { counter, target: 0 }, start.span)
+                } else {
+                    self.emit(Instr::ForPrep { counter, target: 0 }, start.span)
+                };
                 let body_start = self.here();
-                self.loops.push(LoopLabels {
-                    breaks: Vec::new(),
-                    continues: Vec::new(),
-                });
+                self.new_loop();
                 self.stmts(body);
                 let cont = self.here();
-                self.emit(
+                let back = if step.is_some() {
+                    Instr::ForLoopStep {
+                        counter,
+                        target: body_start,
+                    }
+                } else {
                     Instr::ForLoop {
                         counter,
                         target: body_start,
-                    },
-                    start.span,
-                );
+                    }
+                };
+                self.emit(back, start.span);
                 let exit = self.here();
                 self.patch(prep, exit);
                 self.finish_loop(exit, cont);
             }
             TStmt::ForEach {
                 var,
+                index,
                 array,
                 body,
                 span,
@@ -499,21 +613,84 @@ impl FnGen {
                     *span,
                 );
                 self.locals.insert(*var, base.saturating_add(2));
+                let index_reg = index.map(|i| {
+                    let r = self.alloc();
+                    self.locals.insert(i, r);
+                    r
+                });
                 let top = self.here();
                 let step = self.emit(Instr::ForEach { base, target: 0 }, array.span);
-                self.loops.push(LoopLabels {
-                    breaks: Vec::new(),
-                    continues: Vec::new(),
-                });
+                if let Some(r) = index_reg {
+                    // The step already advanced the cursor past the element.
+                    self.emit(
+                        Instr::AddIntImm {
+                            dst: r,
+                            a: base.saturating_add(1),
+                            imm: -1,
+                        },
+                        *span,
+                    );
+                }
+                self.new_loop();
                 self.stmts(body);
                 self.emit(Instr::Jump { target: top }, *span);
                 let exit = self.here();
                 self.patch(step, exit);
                 self.finish_loop(exit, top);
             }
+            TStmt::ForMap {
+                key,
+                value,
+                map,
+                body,
+                span,
+            } => {
+                let base = self.alloc_n(4);
+                self.clear = true;
+                self.expr_to(map, base);
+                self.emit(
+                    Instr::LoadBool {
+                        dst: base.saturating_add(1),
+                        value: false,
+                    },
+                    *span,
+                );
+                self.locals.insert(*key, base.saturating_add(2));
+                if let Some(v) = value {
+                    self.locals.insert(*v, base.saturating_add(3));
+                }
+                let top = self.here();
+                let step = self.emit(Instr::ForMap { base, target: 0 }, map.span);
+                self.new_loop();
+                self.stmts(body);
+                self.emit(Instr::Jump { target: top }, *span);
+                let exit = self.here();
+                self.patch(step, exit);
+                self.finish_loop(exit, top);
+            }
+            TStmt::MatchEnum {
+                value,
+                arms,
+                default,
+                variants,
+                span,
+            } => self.match_enum(value, arms, default.as_deref(), *variants, *span),
+            TStmt::MatchValue {
+                value,
+                arms,
+                default,
+                span,
+            } => self.match_value(value, arms, default.as_deref(), *span),
             TStmt::Return(value, span) => match value {
                 Some(e) => {
-                    let r = self.expr_any(e);
+                    let mut r = self.expr_any(e);
+                    if self.keep_receiver && r == 0 {
+                        // `Return` moves its operand out of the register; a
+                        // `mut fn` must keep `this` in register 0.
+                        let t = self.alloc();
+                        self.emit(Instr::Move { dst: t, src: 0 }, *span);
+                        r = t;
+                    }
                     self.emit(Instr::Return { src: r }, *span);
                 }
                 None => {
@@ -535,6 +712,131 @@ impl FnGen {
             TStmt::Block(body) => self.stmts(body),
         }
         self.next_reg = mark;
+    }
+
+    fn match_enum(
+        &mut self,
+        value: &TExpr,
+        arms: &[TEnumArm],
+        default: Option<&[TStmt]>,
+        variants: u32,
+        span: Span,
+    ) {
+        self.clear = true;
+        let v = self.expr_any(value);
+        let t = self.alloc();
+        self.emit(Instr::GetTag { dst: t, src: v }, span);
+        let n = variants as usize;
+        let table = narrow(self.jump_tables.len());
+        if self.jump_tables.len() >= usize::from(u16::MAX) {
+            self.overflow("more than 65535 match statements");
+        }
+        self.jump_tables.push(vec![0; n].into_boxed_slice());
+        self.emit(Instr::Switch { src: t, table }, span);
+        let arms_mark = self.next_reg;
+        let mut targets: Vec<Option<u32>> = vec![None; n];
+        let mut end_jumps = Vec::new();
+        for arm in arms {
+            let start = self.here();
+            for &tag in &arm.tags {
+                if let Some(slot) = targets.get_mut(tag as usize)
+                    && slot.is_none()
+                {
+                    *slot = Some(start);
+                }
+            }
+            for &(local, field) in &arm.bindings {
+                let r = self.alloc();
+                self.locals.insert(local, r);
+                self.emit(
+                    Instr::GetField {
+                        dst: r,
+                        src: v,
+                        field,
+                    },
+                    span,
+                );
+            }
+            self.stmts(&arm.body);
+            self.next_reg = arms_mark;
+            end_jumps.push(self.emit(Instr::Jump { target: 0 }, span));
+        }
+        let default_start = self.here();
+        if let Some(body) = default {
+            self.stmts(body);
+        }
+        let end = self.here();
+        for j in end_jumps {
+            self.patch(j, end);
+        }
+        let fallback = if default.is_some() {
+            default_start
+        } else {
+            end
+        };
+        if let Some(tab) = self.jump_tables.get_mut(usize::from(table)) {
+            for (slot, t) in tab.iter_mut().zip(targets) {
+                *slot = t.unwrap_or(fallback);
+            }
+        }
+    }
+
+    fn match_value(
+        &mut self,
+        value: &TExpr,
+        arms: &[(Vec<Value>, Vec<TStmt>)],
+        default: Option<&[TStmt]>,
+        span: Span,
+    ) {
+        let v = self.expr_any(value);
+        let t = self.alloc();
+        let k = self.alloc();
+        let mut tests: Vec<(usize, usize)> = Vec::new();
+        for (i, (lits, _)) in arms.iter().enumerate() {
+            for lit in lits {
+                match lit {
+                    Value::Int(x) if i16::try_from(*x).is_ok() => {
+                        let imm = i16::try_from(*x).unwrap_or(0);
+                        self.emit(Instr::EqIntImm { dst: t, a: v, imm }, span);
+                    }
+                    Value::Int(_) => {
+                        self.load_const(lit, k, span);
+                        self.emit(Instr::EqInt { dst: t, a: v, b: k }, span);
+                    }
+                    other => {
+                        if other.kind_name() == "str" {
+                            self.clear = true;
+                        }
+                        self.load_const(other, k, span);
+                        self.emit(Instr::Eq { dst: t, a: v, b: k }, span);
+                    }
+                }
+                tests.push((i, self.emit(Instr::JumpIfTrue { cond: t, target: 0 }, span)));
+            }
+        }
+        let to_default = self.emit(Instr::Jump { target: 0 }, span);
+        let arms_mark = self.next_reg;
+        let mut end_jumps = Vec::new();
+        for (i, (_, body)) in arms.iter().enumerate() {
+            let start = self.here();
+            for &(arm, j) in &tests {
+                if arm == i {
+                    self.patch(j, start);
+                }
+            }
+            self.stmts(body);
+            self.next_reg = arms_mark;
+            end_jumps.push(self.emit(Instr::Jump { target: 0 }, span));
+        }
+        let default_start = self.here();
+        self.patch(to_default, default_start);
+        if let Some(body) = default {
+            self.stmts(body);
+        }
+        let end = self.here();
+        for j in end_jumps {
+            self.patch(j, end);
+        }
     }
 
     fn finish_loop(&mut self, break_target: u32, continue_target: u32) {
@@ -582,65 +884,157 @@ impl FnGen {
                     comp: *comp,
                 }
             }
+            TPlace::Field { inner, field } => {
+                let inner = self.eval_place(inner, span);
+                let holder = self.load(&inner, span);
+                EPlace::Field {
+                    inner: Box::new(inner),
+                    holder,
+                    field: *field,
+                }
+            }
+            TPlace::MapEntry { map, key } => {
+                self.clear = true;
+                let map = self.expr_any(map);
+                let key = self.expr_any(key);
+                EPlace::MapEntry { map, key }
+            }
         }
     }
 
     /// Returns a register holding the place's current value. For locals this
     /// is the local's own register; otherwise a fresh temporary.
     fn load(&mut self, p: &EPlace, span: Span) -> Reg {
+        if let EPlace::Local(r) = p {
+            return *r;
+        }
+        let t = self.alloc();
+        self.load_into(p, t, span);
+        t
+    }
+
+    /// Loads the place's current value into `dst`.
+    fn load_into(&mut self, p: &EPlace, dst: Reg, span: Span) {
         if !matches!(p, EPlace::Local(_)) {
             // The loaded value may be reference counted (e.g. a `str` global
             // or array element); make sure the frame is cleared on return.
             self.clear = true;
         }
         match p {
-            EPlace::Local(r) => *r,
+            EPlace::Local(r) => {
+                if *r != dst {
+                    self.emit(Instr::Move { dst, src: *r }, span);
+                }
+            }
             EPlace::Global(idx) => {
-                let t = self.alloc();
-                self.emit(Instr::GetGlobal { dst: t, idx: *idx }, span);
-                t
+                self.emit(Instr::GetGlobal { dst, idx: *idx }, span);
             }
             EPlace::Index { arr, idx } => {
-                let t = self.alloc();
                 self.emit(
                     Instr::GetIndex {
-                        dst: t,
+                        dst,
                         arr: *arr,
                         idx: *idx,
                     },
                     span,
                 );
-                t
             }
             EPlace::Prop { obj, getter, .. } => {
-                let t = self.alloc();
-                self.emit(Instr::Move { dst: t, src: *obj }, span);
+                self.emit(Instr::Move { dst, src: *obj }, span);
                 self.emit(
                     Instr::CallHost {
                         import: *getter,
-                        args: t,
-                        dst: t,
+                        args: dst,
+                        dst,
                     },
                     span,
                 );
-                t
             }
             EPlace::Comp { holder, comp, .. } => {
-                let t = self.alloc();
                 self.emit(
                     Instr::GetComp {
-                        dst: t,
+                        dst,
                         src: *holder,
                         comp: *comp,
                     },
                     span,
                 );
-                t
+            }
+            EPlace::Field { holder, field, .. } => {
+                self.emit(
+                    Instr::GetField {
+                        dst,
+                        src: *holder,
+                        field: *field,
+                    },
+                    span,
+                );
+            }
+            EPlace::MapEntry { map, key } => {
+                self.emit(
+                    Instr::GetMap {
+                        dst,
+                        map: *map,
+                        key: *key,
+                    },
+                    span,
+                );
+            }
+        }
+    }
+
+    /// Drops the reference the place's container holds to the place's
+    /// value, so that a copy of the value loaded earlier is the only
+    /// reference and can be updated in place. Must be followed by a store
+    /// to the same place with no script code in between.
+    fn detach(&mut self, p: &EPlace, span: Span) {
+        match p {
+            EPlace::Local(_) | EPlace::Prop { .. } | EPlace::Comp { .. } => {}
+            EPlace::Global(idx) => {
+                self.emit(Instr::ClearGlobal { idx: *idx }, span);
+            }
+            EPlace::Index { arr, idx } => {
+                self.emit(
+                    Instr::ClearIndex {
+                        arr: *arr,
+                        idx: *idx,
+                    },
+                    span,
+                );
+            }
+            EPlace::MapEntry { map, key } => {
+                self.emit(
+                    Instr::ClearMapValue {
+                        map: *map,
+                        key: *key,
+                    },
+                    span,
+                );
+            }
+            EPlace::Field {
+                inner,
+                holder,
+                field,
+            } => {
+                self.detach(inner, span);
+                self.emit(
+                    Instr::ClearField {
+                        dst: *holder,
+                        field: *field,
+                    },
+                    span,
+                );
             }
         }
     }
 
     fn store(&mut self, p: &EPlace, src: Reg, span: Span) {
+        self.store_impl(p, src, false, span);
+    }
+
+    /// Stores `src` into the place. `detached` means the containers on the
+    /// path were already detached (see [`FnGen::detach`]).
+    fn store_impl(&mut self, p: &EPlace, src: Reg, detached: bool, span: Span) {
         match p {
             EPlace::Local(r) => {
                 if *r != src {
@@ -655,6 +1049,16 @@ impl FnGen {
                     Instr::SetIndex {
                         arr: *arr,
                         idx: *idx,
+                        src,
+                    },
+                    span,
+                );
+            }
+            EPlace::MapEntry { map, key } => {
+                self.emit(
+                    Instr::SetMap {
+                        map: *map,
+                        key: *key,
                         src,
                     },
                     span,
@@ -698,7 +1102,25 @@ impl FnGen {
                     },
                     span,
                 );
-                self.store(inner, *holder, span);
+                self.store_impl(inner, *holder, detached, span);
+            }
+            EPlace::Field {
+                inner,
+                holder,
+                field,
+            } => {
+                if !detached {
+                    self.detach(inner, span);
+                }
+                self.emit(
+                    Instr::SetField {
+                        dst: *holder,
+                        field: *field,
+                        src,
+                    },
+                    span,
+                );
+                self.store_impl(inner, *holder, true, span);
             }
         }
     }
@@ -744,6 +1166,7 @@ impl FnGen {
     }
 
     /// Evaluates `e` into `dst`. Temporaries used along the way are released.
+    #[allow(clippy::too_many_lines)]
     fn expr_to(&mut self, e: &TExpr, dst: Reg) {
         let mark = self.next_reg;
         if e.ty.is_heap() {
@@ -789,6 +1212,9 @@ impl FnGen {
                     Some(m) if is_imm_candidate(a) && !is_imm_candidate(b) => (m, b, a),
                     _ => (*op, a, b),
                 };
+                if a.ty.is_heap() || b.ty.is_heap() {
+                    self.clear = true;
+                }
                 let ra = self.expr_any(a);
                 self.binop_with(op, dst, ra, b, span);
             }
@@ -820,6 +1246,37 @@ impl FnGen {
                     span,
                 );
             }
+            TExprKind::CallMut { func, place, args } => {
+                self.clear = true;
+                let ep = self.eval_place(place, span);
+                let base = self.alloc_n(args.len() + 1);
+                let detached = place.is_local_rooted();
+                match &ep {
+                    // A local is invisible to the callee: move it into the
+                    // window so the method updates it in place.
+                    EPlace::Local(r) => {
+                        self.emit(Instr::Take { dst: base, src: *r }, span);
+                    }
+                    _ => {
+                        self.load_into(&ep, base, span);
+                        if detached {
+                            self.detach(&ep, span);
+                        }
+                    }
+                }
+                for (i, a) in args.iter().enumerate() {
+                    self.expr_to(a, base.saturating_add(narrow(i + 1)));
+                }
+                self.emit(
+                    Instr::Call {
+                        func: u16::try_from(*func).unwrap_or(u16::MAX),
+                        args: base,
+                        dst,
+                    },
+                    span,
+                );
+                self.store_impl(&ep, base, detached, span);
+            }
             TExprKind::CallHost(import, args) => {
                 let base = self.args_window(args);
                 let import = u16::try_from(*import).unwrap_or(u16::MAX);
@@ -833,6 +1290,9 @@ impl FnGen {
                 );
             }
             TExprKind::CallBuiltin(builtin, args) => {
+                if args.iter().any(|a| a.ty.is_heap()) {
+                    self.clear = true;
+                }
                 let base = self.args_window(args);
                 self.emit(
                     Instr::CallBuiltin {
@@ -889,6 +1349,89 @@ impl FnGen {
                     },
                     span,
                 );
+            }
+            TExprKind::NewStruct(ty, fields) => {
+                let start = self.args_window(fields);
+                self.emit(
+                    Instr::NewStruct {
+                        dst,
+                        start,
+                        ty: u16::try_from(*ty).unwrap_or(u16::MAX),
+                    },
+                    span,
+                );
+            }
+            TExprKind::NewVariant(ctor, _, payload) => {
+                let start = self.args_window(payload);
+                self.emit(
+                    Instr::NewVariant {
+                        dst,
+                        start,
+                        ctor: u16::try_from(*ctor).unwrap_or(u16::MAX),
+                    },
+                    span,
+                );
+            }
+            TExprKind::Field(obj, field) => {
+                self.clear = true;
+                let src = self.expr_any(obj);
+                self.emit(
+                    Instr::GetField {
+                        dst,
+                        src,
+                        field: *field,
+                    },
+                    span,
+                );
+            }
+            TExprKind::NewMap(pairs) => {
+                let start = self.alloc_n(pairs.len() * 2);
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    self.expr_to(k, start.saturating_add(narrow(2 * i)));
+                    self.expr_to(v, start.saturating_add(narrow(2 * i + 1)));
+                }
+                self.emit(
+                    Instr::NewMap {
+                        dst,
+                        start,
+                        count: narrow(pairs.len()),
+                    },
+                    span,
+                );
+            }
+            TExprKind::MapGet(map, key) => {
+                self.clear = true;
+                let m = self.expr_any(map);
+                let k = self.expr_any(key);
+                self.emit(
+                    Instr::GetMap {
+                        dst,
+                        map: m,
+                        key: k,
+                    },
+                    span,
+                );
+            }
+            TExprKind::Format(parts) => {
+                let start = self.args_window(parts);
+                self.emit(
+                    Instr::ConcatN {
+                        dst,
+                        start,
+                        count: narrow(parts.len()),
+                    },
+                    span,
+                );
+            }
+            TExprKind::Send(target, msg) => {
+                self.clear = true;
+                let args = self.args_window(&[(**target).clone(), (**msg).clone()]);
+                self.emit(Instr::Send { args }, span);
+            }
+            TExprKind::Broadcast(msg) => {
+                self.clear = true;
+                let src = self.expr_any(msg);
+                self.emit(Instr::Broadcast { src }, span);
             }
             TExprKind::Error => {}
         }

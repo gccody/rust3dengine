@@ -56,24 +56,33 @@ mod host;
 mod instance;
 pub mod lexer;
 mod meter;
+mod modules;
 pub mod parser;
 mod rng;
 pub mod span;
+mod suggest;
 mod tir;
 pub mod types;
 pub mod value;
 mod vm;
 
-pub use builtins::{MAX_ARRAY_LEN, MAX_STRING_LEN};
+pub use builtins::{MAX_ARRAY_LEN, MAX_MAP_LEN, MAX_STRING_LEN};
 pub use bytecode::{ExportInfo, GlobalInfo, Module};
 pub use diagnostic::{Diagnostic, Severity, render_all};
 pub use host::{HookDecl, HookId, HostFn, HostFnId, HostRegistry, RegistryError, StandardHooks};
-pub use instance::{ExportError, Instance, MigrationReport};
+pub use instance::{Delivery, ExportError, Instance, MigrationReport};
+pub use modules::{
+    Dependency, ImportResolver, MAX_IMPORT_DEPTH, MAX_MODULES, MAX_TOTAL_SOURCE, ResolvedImport,
+    SourceMap,
+};
 pub use rng::DEFAULT_SEED;
 pub use span::Span;
-pub use types::Type;
-pub use value::{ArrayRef, INVALID_ENTITY, Value};
-pub use vm::{MAX_BUFFERED_OUTPUT, RuntimeError, TraceFrame, Vm, VmConfig};
+pub use types::{EnumType, FieldDef, StructType, Type, VariantDef};
+pub use value::{ArrayRef, EnumValue, INVALID_ENTITY, MapKey, MapRef, StructValue, Value};
+pub use vm::{
+    DEFAULT_MESSAGE_LIMIT, MAX_BUFFERED_OUTPUT, MAX_PENDING_MESSAGES, Message, MessageTarget,
+    RuntimeError, TraceFrame, Vm, VmConfig,
+};
 
 /// Maximum number of diagnostics reported by a single compilation.
 pub const MAX_DIAGNOSTICS: usize = 200;
@@ -89,12 +98,35 @@ pub const MAX_SOURCE_LEN: usize = 8 << 20;
 /// [`Module::warnings`]; on failure the returned list contains errors and
 /// warnings sorted by position.
 ///
+/// Scripts compiled with this function cannot use `import`; use
+/// [`compile_with_imports`] to supply imported modules.
+///
 /// # Errors
 /// Returns the diagnostics if the source contains any error.
 pub fn compile<C>(
     source: &str,
     path: &str,
     registry: &HostRegistry<C>,
+) -> Result<Module<C>, Vec<Diagnostic>> {
+    compile_with_imports(source, path, registry, &mut modules::NoImports)
+}
+
+/// Compiles Spark source code that may `import` other modules, whose source
+/// is supplied by `resolver`.
+///
+/// Imported modules are type checked and compiled into the returned module
+/// (see [`Module::dependencies`]). Errors inside an imported module are
+/// reported at the `import` declaration that brought the module in, with
+/// the module's own error locations in the notes.
+///
+/// # Errors
+/// Returns the diagnostics if the source or an imported module contains any
+/// error.
+pub fn compile_with_imports<C>(
+    source: &str,
+    path: &str,
+    registry: &HostRegistry<C>,
+    resolver: &mut dyn ImportResolver,
 ) -> Result<Module<C>, Vec<Diagnostic>> {
     if source.len() > MAX_SOURCE_LEN {
         return Err(vec![Diagnostic::error(
@@ -105,17 +137,23 @@ pub fn compile<C>(
             Span::new(0, 0, 1, 1),
         )]);
     }
-    let (program, mut diags) = parser::parse(source);
-    if diags.iter().any(Diagnostic::is_error) {
-        return Err(finish_diagnostics(diags));
+    let (program, diags) = parser::parse(source);
+    let mut graph = modules::load(path, source, program, diags, resolver);
+    if graph.has_errors() {
+        return Err(finish_diagnostics(graph.into_root_diagnostics()));
     }
-    let (typed, check_diags) = check::check(&program, registry);
-    diags.extend(check_diags);
-    if diags.iter().any(Diagnostic::is_error) {
+    let (typed, unit_diags) = check::check(&graph, registry);
+    for (unit, diags) in graph.units.iter_mut().zip(unit_diags) {
+        unit.diags.extend(diags);
+    }
+    let failed = graph.has_errors();
+    let dependencies = graph.dependencies();
+    let diags = graph.into_root_diagnostics();
+    if failed {
         return Err(finish_diagnostics(diags));
     }
     let warnings = finish_diagnostics(diags);
-    codegen::generate(typed, registry, path, warnings).map_err(finish_diagnostics)
+    codegen::generate(typed, registry, path, warnings, dependencies).map_err(finish_diagnostics)
 }
 
 fn finish_diagnostics(mut diags: Vec<Diagnostic>) -> Vec<Diagnostic> {

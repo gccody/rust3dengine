@@ -134,6 +134,7 @@ pub struct HostRegistry<C> {
     properties: HashMap<Type, HashMap<String, PropertyEntry>>,
     hooks: Vec<HookDecl>,
     hook_map: HashMap<String, u32>,
+    message_hook: Option<String>,
 }
 
 impl<C> Default for HostRegistry<C> {
@@ -176,6 +177,17 @@ fn check_value_type(ty: &Type, what: &str) -> Result<(), RegistryError> {
             "{what} cannot have type `unit`"
         ))),
         Type::Array(e) => check_value_type(e, what),
+        Type::Map(k, v) => {
+            if !k.is_map_key() {
+                return Err(RegistryError::InvalidType(format!(
+                    "map keys must be `int`, `str`, `bool` or `entity`, not `{k}`"
+                )));
+            }
+            check_value_type(v, what)
+        }
+        Type::Struct(_) | Type::Enum(_) => Err(RegistryError::InvalidType(format!(
+            "{what} cannot have the script-declared type `{ty}`"
+        ))),
         _ => Ok(()),
     }
 }
@@ -199,6 +211,7 @@ impl<C> HostRegistry<C> {
             properties: HashMap::new(),
             hooks: Vec::new(),
             hook_map: HashMap::new(),
+            message_hook: None,
         }
     }
 
@@ -441,7 +454,7 @@ impl<C> HostRegistry<C> {
         for p in params {
             check_value_type(p, "a hook parameter")?;
         }
-        if self.hook_map.contains_key(name) {
+        if self.hook_map.contains_key(name) || self.message_hook.as_deref() == Some(name) {
             return Err(RegistryError::Duplicate(name.to_string()));
         }
         let id = u32::try_from(self.hooks.len()).unwrap_or(u32::MAX);
@@ -469,6 +482,35 @@ impl<C> HostRegistry<C> {
             on_collision_end: self.hook("on_collision_end", &[Type::Entity])?,
             on_destroy: self.hook("on_destroy", &[])?,
         })
+    }
+
+    /// Enables typed messages between script instances.
+    ///
+    /// Scripts can then call `target.send(value)` and `broadcast(value)`,
+    /// which queue `(sender, target, value)` on the [`Vm`](crate::Vm) (drain
+    /// them with [`Vm::take_messages`](crate::Vm::take_messages)), and may
+    /// define a handler `fn <hook>(msg: T)` or
+    /// `fn <hook>(msg: T, from: entity)` for any one value type `T` (usually
+    /// an enum shared through an imported module). Deliver messages with
+    /// [`Instance::deliver_message`](crate::Instance::deliver_message), which
+    /// checks the value against `T`.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid, messages are already enabled, or the
+    /// name is a declared hook.
+    pub fn enable_messages(&mut self, hook: &str) -> Result<(), RegistryError> {
+        check_name(hook)?;
+        if self.message_hook.is_some() || self.hook_map.contains_key(hook) {
+            return Err(RegistryError::Duplicate(hook.to_string()));
+        }
+        self.message_hook = Some(hook.to_string());
+        Ok(())
+    }
+
+    /// The message handler name, if messages are enabled.
+    #[must_use]
+    pub fn message_hook(&self) -> Option<&str> {
+        self.message_hook.as_deref()
     }
 
     /// Looks up a declared hook by name.
@@ -507,6 +549,38 @@ impl<C> HostRegistry<C> {
 
     pub(crate) fn lookup_global(&self, name: &str) -> Option<u32> {
         self.globals.get(name).copied()
+    }
+
+    /// Names of the global functions (for suggestions).
+    pub(crate) fn global_names(&self) -> impl Iterator<Item = &str> {
+        self.globals.keys().map(String::as_str)
+    }
+
+    /// Names of the functions of a host module (for suggestions).
+    pub(crate) fn module_function_names(&self, module: &str) -> Vec<&str> {
+        self.modules
+            .get(module)
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// Names of the methods and properties of a receiver type (for
+    /// suggestions).
+    pub(crate) fn member_names(&self, receiver: &Type) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .methods
+            .get(receiver)
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        if let Some(p) = self.properties.get(receiver) {
+            names.extend(p.keys().map(String::as_str));
+        }
+        names
+    }
+
+    /// Names of the declared hooks (for suggestions).
+    pub(crate) fn hook_names(&self) -> impl Iterator<Item = &str> {
+        self.hooks.iter().map(|h| h.name.as_str())
     }
 
     pub(crate) fn lookup_module_fn(&self, module: &str, name: &str) -> Option<u32> {
@@ -624,5 +698,41 @@ mod tests {
                 .to_string()
                 .contains("reserved")
         );
+    }
+
+    #[test]
+    fn messages_and_map_types() {
+        let mut r: HostRegistry<()> = HostRegistry::new();
+        r.register_standard_hooks().unwrap();
+        assert_eq!(r.message_hook(), None);
+        assert!(matches!(
+            r.enable_messages("on_start"),
+            Err(RegistryError::Duplicate(_))
+        ));
+        r.enable_messages("on_message").unwrap();
+        assert_eq!(r.message_hook(), Some("on_message"));
+        assert!(matches!(
+            r.enable_messages("on_message"),
+            Err(RegistryError::Duplicate(_))
+        ));
+        // `send` is reserved on entities.
+        assert!(matches!(
+            r.method(Type::Entity, "send", &[Type::Int], Type::Unit, noop),
+            Err(RegistryError::Reserved(_))
+        ));
+        assert!(
+            r.global_function("counts", &[], Type::map(Type::Str, Type::Int), noop)
+                .is_ok()
+        );
+        assert!(matches!(
+            r.global_function("bad", &[], Type::map(Type::Float, Type::Int), noop),
+            Err(RegistryError::InvalidType(_))
+        ));
+        assert!(matches!(
+            r.global_function("broadcast", &[], Type::Unit, noop),
+            Err(RegistryError::Reserved(_))
+        ));
+        assert!(r.global_names().any(|n| n == "counts"));
+        assert!(r.hook_names().any(|n| n == "on_update"));
     }
 }

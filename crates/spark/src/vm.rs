@@ -13,10 +13,37 @@ use crate::diagnostic::render_snippet;
 use crate::meter::Meter;
 use crate::rng::{DEFAULT_SEED, Rng};
 use crate::span::Span;
-use crate::value::Value;
-use std::collections::VecDeque;
+use crate::value::{MapKey, StructValue, Value};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::ops::Bound;
 use std::rc::Rc;
+
+/// Maximum number of messages a [`Vm`] keeps queued until the host drains
+/// them with [`Vm::take_messages`]. Sending beyond it is a runtime error.
+pub const MAX_PENDING_MESSAGES: usize = 65_536;
+
+/// Who receives a [`Message`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageTarget {
+    /// One entity (`target.send(value)`).
+    Entity(u64),
+    /// Every instance whose handler accepts the value (`broadcast(value)`).
+    Broadcast,
+}
+
+/// A message queued by `send` or `broadcast` (see
+/// [`HostRegistry::enable_messages`](crate::HostRegistry::enable_messages)).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    /// The `self` entity of the instance that sent the message.
+    pub sender: u64,
+    /// The receiver(s).
+    pub target: MessageTarget,
+    /// The message value (a deep copy: it shares no mutable state with the
+    /// sender).
+    pub value: Value,
+}
 
 /// Limits applied to every top-level call into the VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +62,9 @@ pub struct VmConfig {
     /// `None` means unlimited. Exceeding it raises "memory limit exceeded".
     pub max_allocation_bytes: Option<u64>,
 }
+
+/// Default for [`Vm::set_message_limit`].
+pub const DEFAULT_MESSAGE_LIMIT: u32 = 1024;
 
 impl Default for VmConfig {
     fn default() -> Self {
@@ -99,8 +129,11 @@ impl OutputBuffer {
 /// One entry of a runtime stack trace (innermost first).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceFrame {
-    /// Script function name.
+    /// Script function name (`util.lerp` for imported functions,
+    /// `Point.length` for methods).
     pub function: String,
+    /// Path of the file the function was compiled from.
+    pub path: String,
     /// 1-based line of the active instruction in that function.
     pub line: u32,
     /// 1-based column of the active instruction in that function.
@@ -112,7 +145,8 @@ pub struct TraceFrame {
 pub struct RuntimeError {
     /// What went wrong.
     pub message: String,
-    /// Path of the script module.
+    /// Path of the file `span` refers to: the script module, or the
+    /// imported module whose function faulted.
     pub path: String,
     /// Location of the faulting instruction, if execution had started.
     pub span: Option<Span>,
@@ -162,7 +196,7 @@ impl RuntimeError {
         for frame in &self.trace {
             out.push_str(&format!(
                 "    at {} ({}:{}:{})\n",
-                frame.function, self.path, frame.line, frame.col
+                frame.function, frame.path, frame.line, frame.col
             ));
         }
         out
@@ -183,7 +217,7 @@ impl fmt::Display for RuntimeError {
             write!(
                 f,
                 "\n    at {} ({}:{}:{})",
-                frame.function, self.path, frame.line, frame.col
+                frame.function, frame.path, frame.line, frame.col
             )?;
         }
         Ok(())
@@ -211,6 +245,8 @@ pub struct Vm {
     print_handler: Option<Box<dyn FnMut(&str)>>,
     output: OutputBuffer,
     last_instructions: u64,
+    outbox: Vec<Message>,
+    message_limit: u32,
 }
 
 impl fmt::Debug for Vm {
@@ -220,6 +256,7 @@ impl fmt::Debug for Vm {
             .field("registers", &self.regs.len())
             .field("has_print_handler", &self.print_handler.is_some())
             .field("buffered_output", &self.output.lines.len())
+            .field("pending_messages", &self.outbox.len())
             .finish_non_exhaustive()
     }
 }
@@ -248,7 +285,34 @@ impl Vm {
             print_handler: None,
             output: OutputBuffer::default(),
             last_instructions: 0,
+            outbox: Vec::new(),
+            message_limit: DEFAULT_MESSAGE_LIMIT,
         }
+    }
+
+    /// Sets the maximum number of messages (`send`/`broadcast`) a single
+    /// top-level call may queue (default [`DEFAULT_MESSAGE_LIMIT`]).
+    /// Exceeding it raises "message limit exceeded".
+    pub fn set_message_limit(&mut self, limit: u32) {
+        self.message_limit = limit;
+    }
+
+    /// The per-call message limit (see [`Vm::set_message_limit`]).
+    #[must_use]
+    pub fn message_limit(&self) -> u32 {
+        self.message_limit
+    }
+
+    /// Takes the messages queued by `send`/`broadcast` since the last call,
+    /// in the order they were sent.
+    pub fn take_messages(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Number of queued messages.
+    #[must_use]
+    pub fn pending_messages(&self) -> usize {
+        self.outbox.len()
     }
 
     /// Current limits.
@@ -288,7 +352,7 @@ impl Vm {
 
     /// A fresh meter with this VM's limits.
     pub(crate) fn new_meter(&self) -> Meter {
-        Meter::new(&self.config)
+        Meter::new(&self.config, self.message_limit)
     }
 
     /// Number of instructions executed by the most recent top-level call.
@@ -339,6 +403,8 @@ impl Vm {
             print_handler,
             output,
             last_instructions,
+            outbox,
+            message_limit: _,
         } = self;
         frames.clear();
         let max_depth = config.max_call_depth.max(1);
@@ -547,10 +613,18 @@ impl Vm {
                     bin!(dst, a, b, Float, Float, |x, y| Value::Bool(x != y))
                 }
                 Instr::Eq { dst, a, b } | Instr::Ne { dst, a, b } => {
-                    // String comparison is linear in the string length.
-                    if let (Value::Str(x), Value::Str(y)) = (&reg!(a), &reg!(b)) {
-                        let work = x.len().min(y.len());
-                        metered!(meter.charge_work(work));
+                    // String and struct comparisons are linear in the size
+                    // of the operands.
+                    match (&reg!(a), &reg!(b)) {
+                        (Value::Str(x), Value::Str(y)) => {
+                            let work = x.len().min(y.len());
+                            metered!(meter.charge_work(work));
+                        }
+                        (x @ (Value::Struct(_) | Value::Enum(_)), _) => {
+                            let work = x.deep_size();
+                            metered!(meter.charge_work(work));
+                        }
+                        _ => {}
                     }
                     let equal = reg!(a) == reg!(b);
                     reg!(dst) = Value::Bool(equal == matches!(instr, Instr::Eq { .. }));
@@ -893,6 +967,316 @@ impl Vm {
                     }
                 }
 
+                Instr::Take { dst, src } => {
+                    let v = std::mem::take(&mut reg!(src));
+                    reg!(dst) = v;
+                }
+                Instr::ClearGlobal { idx } => match globals.get_mut(idx as usize) {
+                    Some(slot) => *slot = Value::Unit,
+                    None => fault!("internal error: invalid global index"),
+                },
+                Instr::ClearIndex { arr, idx } => {
+                    let r = match (&reg!(arr), &reg!(idx)) {
+                        (Value::Array(items), Value::Int(i)) => match items.try_borrow_mut() {
+                            Ok(mut items) => {
+                                let len = items.len();
+                                match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
+                                    Some(slot) => {
+                                        *slot = Value::Unit;
+                                        Ok(())
+                                    }
+                                    None => Err(format!(
+                                        "index {i} out of bounds for array of length {len}"
+                                    )),
+                                }
+                            }
+                            Err(_) => Err("array is currently borrowed by the host".to_string()),
+                        },
+                        _ => Err(TYPE_FAULT.to_string()),
+                    };
+                    if let Err(e) = r {
+                        fault!(e);
+                    }
+                }
+                Instr::NewStruct { dst, start, ty } => {
+                    let Some(st) = module.struct_types.get(ty as usize) else {
+                        fault!("internal error: invalid struct type");
+                    };
+                    let n = st.fields.len();
+                    let s = base + start as usize;
+                    metered!(meter.alloc(n * size_of::<Value>()));
+                    let Some(values) = regs.get(s..s + n) else {
+                        fault!("internal error: field window out of range");
+                    };
+                    let fields: Box<[Value]> = values.into();
+                    reg!(dst) = Value::Struct(Rc::new(StructValue {
+                        ty: Rc::clone(st),
+                        fields,
+                    }));
+                }
+                Instr::GetField { dst, src, field } => {
+                    let v = match &reg!(src) {
+                        Value::Struct(s) => s.fields.get(field as usize).cloned(),
+                        Value::Enum(e) => e.payload.get(field as usize).cloned(),
+                        _ => None,
+                    };
+                    match v {
+                        Some(v) => reg!(dst) = v,
+                        None => fault!(TYPE_FAULT),
+                    }
+                }
+                Instr::SetField { dst, field, src } => {
+                    let v = reg!(src).clone();
+                    if let Value::Struct(s) = &reg!(dst)
+                        && Rc::strong_count(s) > 1
+                    {
+                        // Copy on write: the shared struct is cloned.
+                        metered!(meter.alloc(s.fields.len() * size_of::<Value>()));
+                    }
+                    let ok = match &mut reg!(dst) {
+                        Value::Struct(s) => match Rc::make_mut(s).fields.get_mut(field as usize) {
+                            Some(slot) => {
+                                *slot = v;
+                                true
+                            }
+                            None => false,
+                        },
+                        _ => false,
+                    };
+                    if !ok {
+                        fault!(TYPE_FAULT);
+                    }
+                }
+                Instr::ClearField { dst, field } => {
+                    if let Value::Struct(s) = &reg!(dst)
+                        && Rc::strong_count(s) > 1
+                    {
+                        metered!(meter.alloc(s.fields.len() * size_of::<Value>()));
+                    }
+                    let ok = match &mut reg!(dst) {
+                        Value::Struct(s) => match Rc::make_mut(s).fields.get_mut(field as usize) {
+                            Some(slot) => {
+                                *slot = Value::Unit;
+                                true
+                            }
+                            None => false,
+                        },
+                        _ => false,
+                    };
+                    if !ok {
+                        fault!(TYPE_FAULT);
+                    }
+                }
+                Instr::NewVariant { dst, start, ctor } => {
+                    let Some((ty, tag)) = module.variant_ctors.get(ctor as usize) else {
+                        fault!("internal error: invalid enum constructor");
+                    };
+                    let n = ty.variants.get(*tag as usize).map_or(0, |v| v.fields.len());
+                    let s = base + start as usize;
+                    metered!(meter.alloc(n * size_of::<Value>()));
+                    let Some(values) = regs.get(s..s + n) else {
+                        fault!("internal error: payload window out of range");
+                    };
+                    reg!(dst) = ty.make(*tag, values.into());
+                }
+                Instr::GetTag { dst, src } => match &reg!(src) {
+                    Value::Enum(e) => reg!(dst) = Value::Int(i64::from(e.tag)),
+                    _ => fault!(TYPE_FAULT),
+                },
+                Instr::Switch { src, table } => {
+                    let target = match &reg!(src) {
+                        Value::Int(tag) => f
+                            .jump_tables
+                            .get(table as usize)
+                            .and_then(|t| t.get(usize::try_from(*tag).ok()?))
+                            .copied(),
+                        _ => None,
+                    };
+                    match target {
+                        Some(t) => pc = t as usize,
+                        None => fault!("internal error: invalid match jump"),
+                    }
+                }
+                Instr::NewMap { dst, start, count } => {
+                    let s = base + start as usize;
+                    let n = count as usize;
+                    metered!(meter.alloc(n * 2 * size_of::<Value>()));
+                    let Some(pairs) = regs.get(s..s + 2 * n) else {
+                        fault!("internal error: map window out of range");
+                    };
+                    let mut map = BTreeMap::new();
+                    for [k, v] in pairs.as_chunks::<2>().0 {
+                        let Some(k) = MapKey::from_value(k) else {
+                            fault!(TYPE_FAULT);
+                        };
+                        map.insert(k, v.clone());
+                    }
+                    reg!(dst) = Value::Map(Rc::new(std::cell::RefCell::new(map)));
+                }
+                Instr::GetMap { dst, map, key } => {
+                    let r = match (&reg!(map), MapKey::from_value(&reg!(key))) {
+                        (Value::Map(m), Some(k)) => match m.try_borrow() {
+                            Ok(m) => m.get(&k).cloned().ok_or_else(|| builtins::missing_key(&k)),
+                            Err(_) => Err("map is currently borrowed by the host".to_string()),
+                        },
+                        _ => Err(TYPE_FAULT.to_string()),
+                    };
+                    match r {
+                        Ok(v) => reg!(dst) = v,
+                        Err(e) => fault!(e),
+                    }
+                }
+                Instr::SetMap { map, key, src } => {
+                    let v = reg!(src).clone();
+                    let (Value::Map(m), Some(k)) = (&reg!(map), MapKey::from_value(&reg!(key)))
+                    else {
+                        fault!(TYPE_FAULT);
+                    };
+                    let m = Rc::clone(m);
+                    metered!(builtins::map_insert(&m, k, v, meter));
+                }
+                Instr::ClearMapValue { map, key } => {
+                    let r = match (&reg!(map), MapKey::from_value(&reg!(key))) {
+                        (Value::Map(m), Some(k)) => match m.try_borrow_mut() {
+                            Ok(mut m) => {
+                                if let Some(slot) = m.get_mut(&k) {
+                                    *slot = Value::Unit;
+                                }
+                                Ok(())
+                            }
+                            Err(_) => Err("map is currently borrowed by the host".to_string()),
+                        },
+                        _ => Err(TYPE_FAULT.to_string()),
+                    };
+                    if let Err(e) = r {
+                        fault!(e);
+                    }
+                }
+                Instr::ForMap { base: b, target } => {
+                    let s = base + b as usize;
+                    let next = match &regs[s] {
+                        Value::Map(m) => match m.try_borrow() {
+                            Ok(m) => {
+                                let entry = match &regs[s + 1] {
+                                    Value::Bool(false) => m.iter().next(),
+                                    cursor => match MapKey::from_value(cursor) {
+                                        Some(k) => {
+                                            m.range((Bound::Excluded(k), Bound::Unbounded)).next()
+                                        }
+                                        None => None,
+                                    },
+                                };
+                                Ok(entry.map(|(k, v)| (k.to_value(), v.clone())))
+                            }
+                            Err(_) => Err("map is currently borrowed by the host".to_string()),
+                        },
+                        _ => Err(TYPE_FAULT.to_string()),
+                    };
+                    match next {
+                        Ok(Some((k, v))) => {
+                            regs[s + 1] = k.clone();
+                            regs[s + 2] = k;
+                            regs[s + 3] = v;
+                        }
+                        Ok(None) => pc = target as usize,
+                        Err(e) => fault!(e),
+                    }
+                }
+                Instr::ForPrepStep { counter, target } => {
+                    let c = base + counter as usize;
+                    match (&regs[c], &regs[c + 1], &regs[c + 2]) {
+                        (_, _, Value::Int(0)) => {
+                            fault!("the step of a `for` loop must not be zero")
+                        }
+                        (Value::Int(x), Value::Int(end), Value::Int(step)) => {
+                            let empty = if *step > 0 { x >= end } else { x <= end };
+                            if empty {
+                                pc = target as usize;
+                            }
+                        }
+                        _ => fault!(TYPE_FAULT),
+                    }
+                }
+                Instr::ForLoopStep { counter, target } => {
+                    let c = base + counter as usize;
+                    let (end, step) = match (&regs[c + 1], &regs[c + 2]) {
+                        (Value::Int(end), Value::Int(step)) => (*end, *step),
+                        _ => fault!(TYPE_FAULT),
+                    };
+                    match &mut regs[c] {
+                        Value::Int(x) => {
+                            // Overflowing past the end of `int` ends the loop.
+                            if let Some(next) = x.checked_add(step) {
+                                *x = next;
+                                let more = if step > 0 { next < end } else { next > end };
+                                if more {
+                                    pc = target as usize;
+                                }
+                            }
+                        }
+                        _ => fault!(TYPE_FAULT),
+                    }
+                }
+                Instr::ConcatN { dst, start, count } => {
+                    let s = base + start as usize;
+                    let Some(parts) = regs.get(s..s + count as usize) else {
+                        fault!("internal error: format window out of range");
+                    };
+                    let mut len = 0usize;
+                    for p in parts {
+                        match p {
+                            Value::Str(x) => len = len.saturating_add(x.len()),
+                            _ => fault!(TYPE_FAULT),
+                        }
+                    }
+                    if len > MAX_STRING_LEN {
+                        fault!(format!(
+                            "string too large ({len} bytes; the limit is {MAX_STRING_LEN})"
+                        ));
+                    }
+                    metered!(meter.alloc(len));
+                    let mut out = String::with_capacity(len);
+                    for p in parts {
+                        if let Value::Str(x) = p {
+                            out.push_str(x);
+                        }
+                    }
+                    reg!(dst) = Value::Str(Rc::from(out));
+                }
+                Instr::Send { args } => {
+                    let s = base + args as usize;
+                    let target = match &regs[s] {
+                        Value::Entity(e) => MessageTarget::Entity(*e),
+                        _ => fault!(TYPE_FAULT),
+                    };
+                    let value = &regs[s + 1];
+                    metered!(meter.send(value.deep_size()));
+                    if outbox.len() >= MAX_PENDING_MESSAGES {
+                        fault!(format!(
+                            "message queue full ({MAX_PENDING_MESSAGES} messages are waiting to be delivered)"
+                        ));
+                    }
+                    outbox.push(Message {
+                        sender: self_entity,
+                        target,
+                        value: value.deep_clone(),
+                    });
+                }
+                Instr::Broadcast { src } => {
+                    let value = &reg!(src);
+                    metered!(meter.send(value.deep_size()));
+                    if outbox.len() >= MAX_PENDING_MESSAGES {
+                        fault!(format!(
+                            "message queue full ({MAX_PENDING_MESSAGES} messages are waiting to be delivered)"
+                        ));
+                    }
+                    outbox.push(Message {
+                        sender: self_entity,
+                        target: MessageTarget::Broadcast,
+                        value: value.deep_clone(),
+                    });
+                }
+
                 Instr::Return { src } => {
                     let v = std::mem::take(&mut reg!(src));
                     if let Some(caller) = finish_frame(regs, frames, f, base) {
@@ -959,8 +1343,11 @@ fn finish_frame(
     base: usize,
 ) -> Option<Frame> {
     if f.clear_on_return {
+        // A `mut fn` method keeps register 0 (`this`): the caller writes it
+        // back to the receiver.
+        let start = base + usize::from(f.keep_receiver);
         let end = (base + f.num_regs as usize).min(regs.len());
-        for r in &mut regs[base.min(end)..end] {
+        for r in &mut regs[start.min(end)..end] {
             *r = Value::Unit;
         }
     }
@@ -1011,35 +1398,40 @@ fn build_error<C>(
     pc: usize,
     message: String,
 ) -> RuntimeError {
-    let location = |func: u32, pc: usize| -> (String, Option<Span>) {
+    let location = |func: u32, pc: usize| -> (String, String, Option<Span>) {
         match module.functions.get(func as usize) {
-            Some(f) => (f.name.to_string(), f.spans.get(pc).copied()),
-            None => ("<unknown>".to_string(), None),
+            Some(f) => (
+                f.name.to_string(),
+                f.path.to_string(),
+                f.spans.get(pc).copied(),
+            ),
+            None => ("<unknown>".to_string(), module.path.to_string(), None),
         }
     };
-    let (name, span) = location(cur, pc);
+    let (name, path, span) = location(cur, pc);
     let mut trace = vec![TraceFrame {
         function: name,
+        path: path.clone(),
         line: span.map_or(0, |s| s.line),
         col: span.map_or(0, |s| s.col),
     }];
     for frame in frames.iter().rev() {
         // The saved pc points after the call instruction.
-        let (name, span) = location(frame.func, (frame.pc as usize).saturating_sub(1));
+        let (name, fpath, span) = location(frame.func, (frame.pc as usize).saturating_sub(1));
         trace.push(TraceFrame {
             function: name,
+            path: fpath,
             line: span.map_or(0, |s| s.line),
             col: span.map_or(0, |s| s.col),
         });
     }
     RuntimeError {
         message,
-        path: module.path.to_string(),
+        path,
         span,
         trace,
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,6 +1466,7 @@ mod tests {
             span: Some(Span::new(0, 3, 1, 1)),
             trace: vec![TraceFrame {
                 function: "main".into(),
+                path: "p.spark".into(),
                 line: 1,
                 col: 1,
             }],

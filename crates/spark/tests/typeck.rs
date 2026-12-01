@@ -262,7 +262,10 @@ fn return_type_errors() {
         2,
         12,
     );
-    assert!(d.notes.is_empty());
+    assert_eq!(
+        d.notes,
+        vec!["help: convert with `int(x)` (truncates toward zero)".to_string()]
+    );
     let d = assert_error(
         "fn f() {\n    return 1\n}",
         "mismatched types: expected `unit`, found `int`",
@@ -354,7 +357,10 @@ fn non_bool_conditions() {
     );
     assert_eq!(
         d.notes,
-        vec!["conditions must have type `bool`".to_string()]
+        vec![
+            "conditions must have type `bool`".to_string(),
+            "help: compare explicitly, e.g. `x != 0`".to_string()
+        ]
     );
     assert_error(
         "fn f() {\n    while \"x\" { }\n}",

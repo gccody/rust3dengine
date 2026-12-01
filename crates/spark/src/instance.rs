@@ -4,13 +4,12 @@
 //! instances of the same script share one [`Module`] (via `Rc`) and differ
 //! only in their global variables and `self` entity.
 
-use crate::bytecode::{GlobalInit, Module};
+use crate::bytecode::{ExportSlot, GlobalInit, Module};
 use crate::host::HookId;
 use crate::types::Type;
-use crate::value::Value;
-use crate::vm::{RuntimeError, Vm};
+use crate::value::{EnumValue, StructValue, Value};
+use crate::vm::{Message, RuntimeError, Vm};
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -63,6 +62,25 @@ pub struct MigrationReport {
     pub added: Vec<String>,
     /// Globals of the old module that no longer exist (values dropped).
     pub removed: Vec<String>,
+    /// `var`s whose type changed in a compatible way and whose value was
+    /// converted: structs (and arrays/maps of them) whose layout changed
+    /// keep the fields that still exist with the same type, enums keep
+    /// their variant if it still exists, `int` widens to `float`.
+    pub migrated: Vec<String>,
+    /// Human-readable details about migrated values (added, removed and
+    /// reset struct fields).
+    pub notes: Vec<String>,
+}
+
+/// The outcome of [`Instance::deliver_message`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// The message handler ran.
+    Delivered,
+    /// The script defines no message handler.
+    NoHandler,
+    /// The script's handler accepts a different type of message.
+    TypeMismatch,
 }
 
 /// A running script: shared module + per-instance globals + `self` entity.
@@ -82,16 +100,135 @@ impl<C> fmt::Debug for Instance<C> {
     }
 }
 
-/// Deep-copies arrays so that the copy shares no mutable state.
-fn deep_clone(v: &Value) -> Value {
-    match v {
-        Value::Array(items) => match items.try_borrow() {
-            Ok(items) => Value::Array(Rc::new(RefCell::new(
-                items.iter().map(deep_clone).collect(),
-            ))),
-            Err(_) => v.clone(),
+/// The value an export slot refers to (a global, or a field of a struct
+/// global).
+fn slot_value<'a>(globals: &'a [Value], slot: &ExportSlot) -> Option<&'a Value> {
+    let mut v = globals.get(slot.global as usize)?;
+    for &i in &slot.path {
+        match v {
+            Value::Struct(s) => v = s.fields.get(usize::from(i))?,
+            _ => return None,
+        }
+    }
+    Some(v)
+}
+
+/// Stores `value` at `path` inside `target` (copy on write for shared
+/// structs).
+fn store_at(target: &mut Value, path: &[u16], value: Value) -> bool {
+    match path.split_first() {
+        None => {
+            *target = value;
+            true
+        }
+        Some((&i, rest)) => match target {
+            Value::Struct(s) => match Rc::make_mut(s).fields.get_mut(usize::from(i)) {
+                Some(field) => store_at(field, rest, value),
+                None => false,
+            },
+            _ => false,
         },
-        other => other.clone(),
+    }
+}
+
+/// Converts a value of `old` type to the `new` type of a recompiled module,
+/// or returns `None` if the types are unrelated. See
+/// [`MigrationReport::migrated`].
+fn migrate_value(
+    v: &Value,
+    old: &Type,
+    new: &Type,
+    path: &str,
+    notes: &mut Vec<String>,
+) -> Option<Value> {
+    if old == new {
+        return Some(v.deep_clone());
+    }
+    match (old, new, v) {
+        #[allow(clippy::cast_precision_loss)]
+        (Type::Int, Type::Float, Value::Int(i)) => Some(Value::Float(*i as f64)),
+        (Type::Struct(o), Type::Struct(n), Value::Struct(sv)) if o.name == n.name => {
+            let mut fields = Vec::with_capacity(n.fields.len());
+            for nf in &n.fields {
+                let field_path = format!("{path}.{}", nf.name);
+                let migrated = o.field_index(&nf.name).and_then(|j| {
+                    migrate_value(
+                        sv.fields.get(j)?,
+                        &o.fields[j].ty,
+                        &nf.ty,
+                        &field_path,
+                        notes,
+                    )
+                });
+                fields.push(match migrated {
+                    Some(v) => v,
+                    None => {
+                        if o.field_index(&nf.name).is_some() {
+                            notes.push(format!(
+                                "`{field_path}` was reset (its type changed to `{}`)",
+                                nf.ty
+                            ));
+                        } else {
+                            notes.push(format!("`{field_path}` was added"));
+                        }
+                        match &nf.ty {
+                            Type::Array(_) | Type::Map(..) => nf.ty.default_value(),
+                            _ => nf.default.clone(),
+                        }
+                    }
+                });
+            }
+            for of in &o.fields {
+                if n.field_index(&of.name).is_none() {
+                    notes.push(format!("`{path}.{}` was removed", of.name));
+                }
+            }
+            Some(Value::Struct(Rc::new(StructValue {
+                ty: Rc::clone(n),
+                fields: fields.into_boxed_slice(),
+            })))
+        }
+        (Type::Enum(o), Type::Enum(n), Value::Enum(ev)) if o.name == n.name => {
+            let ov = o.variants.get(ev.tag as usize)?;
+            let tag = n.variant_index(&ov.name)?;
+            let nv = &n.variants[tag];
+            if nv.fields.len() != ov.fields.len() {
+                return None;
+            }
+            let payload: Option<Box<[Value]>> = ev
+                .payload
+                .iter()
+                .zip(ov.fields.iter().zip(&nv.fields))
+                .map(|(v, (ot, nt))| migrate_value(v, ot, nt, path, notes))
+                .collect();
+            Some(Value::Enum(Rc::new(EnumValue {
+                ty: Rc::clone(n),
+                tag: u32::try_from(tag).ok()?,
+                payload: payload?,
+            })))
+        }
+        (Type::Array(oe), Type::Array(ne), Value::Array(items)) => {
+            let items = items.try_borrow().ok()?;
+            let out: Option<Vec<Value>> = items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| migrate_value(v, oe, ne, &format!("{path}[{i}]"), notes))
+                .collect();
+            Some(Value::array(out?))
+        }
+        (Type::Map(ok, ov), Type::Map(nk, nv), Value::Map(map)) if ok == nk => {
+            let map = map.try_borrow().ok()?;
+            let out: Option<Vec<(Value, Value)>> = map
+                .iter()
+                .map(|(k, v)| {
+                    let key = k.to_value();
+                    let value = migrate_value(v, ov, nv, &format!("{path}[{key}]"), notes)?;
+                    Some((key, value))
+                })
+                .collect();
+            Some(Value::map(out?))
+        }
+        _ => None,
     }
 }
 
@@ -249,6 +386,44 @@ impl<C> Instance<C> {
         }
     }
 
+    /// The type of message the script's handler accepts, if it has one.
+    #[must_use]
+    pub fn message_type(&self) -> Option<&Type> {
+        self.module.message_type()
+    }
+
+    /// Delivers a message to the script's message handler (see
+    /// [`HostRegistry::enable_messages`](crate::HostRegistry::enable_messages)).
+    ///
+    /// The handler runs only if the message value has the handler's
+    /// parameter type (`int` values are widened for `float` handlers);
+    /// otherwise nothing runs and [`Delivery::NoHandler`] or
+    /// [`Delivery::TypeMismatch`] is returned. The handler call has the
+    /// usual instruction and allocation budgets.
+    ///
+    /// # Errors
+    /// Returns the handler's runtime error.
+    pub fn deliver_message(
+        &mut self,
+        vm: &mut Vm,
+        message: &Message,
+        ctx: &mut C,
+    ) -> Result<Delivery, RuntimeError> {
+        let Some(handler) = &self.module.message_handler else {
+            return Ok(Delivery::NoHandler);
+        };
+        let Some(value) = message.value.clone().coerce_to(&handler.ty) else {
+            return Ok(Delivery::TypeMismatch);
+        };
+        let func = handler.func;
+        if handler.with_sender {
+            self.call_index(vm, func, &[value, Value::Entity(message.sender)], ctx)?;
+        } else {
+            self.call_index(vm, func, &[value], ctx)?;
+        }
+        Ok(Delivery::Delivered)
+    }
+
     fn call_index(
         &mut self,
         vm: &mut Vm,
@@ -265,16 +440,16 @@ impl<C> Instance<C> {
         vm.execute(module, globals, *self_entity, func, &args, ctx)
     }
 
-    /// Current value of an exported variable.
+    /// Current value of an exported variable (for fields of exported
+    /// structs: `"stats.hp"`).
     #[must_use]
     pub fn get_export(&self, name: &str) -> Option<&Value> {
         let pos = self.module.exports.iter().position(|e| e.name == name)?;
-        let g = *self.module.export_globals.get(pos)?;
-        self.globals.get(g as usize)
+        slot_value(&self.globals, self.module.export_slots.get(pos)?)
     }
 
-    /// Sets an exported variable. `int` values are accepted for `float`
-    /// exports.
+    /// Sets an exported variable (for fields of exported structs:
+    /// `"stats.hp"`). `int` values are accepted for `float` exports.
     ///
     /// # Errors
     /// Fails if there is no such export or the type does not match.
@@ -282,17 +457,35 @@ impl<C> Instance<C> {
         let Some(pos) = self.module.exports.iter().position(|e| e.name == name) else {
             return Err(ExportError::Unknown(name.to_string()));
         };
-        let g = self.module.export_globals[pos] as usize;
-        self.store_global(g, value)
+        let info = &self.module.exports[pos];
+        let found = value.kind_name();
+        let Some(value) = value.coerce_to(&info.ty) else {
+            return Err(ExportError::TypeMismatch {
+                name: info.name.clone(),
+                expected: info.ty.clone(),
+                found,
+            });
+        };
+        let slot = &self.module.export_slots[pos];
+        let ok = match self.globals.get_mut(slot.global as usize) {
+            Some(g) => store_at(g, &slot.path, value),
+            None => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(ExportError::Unknown(name.to_string()))
+        }
     }
 
-    /// Iterates over `(name, current value)` of every exported variable.
+    /// Iterates over `(name, current value)` of every exported variable
+    /// (struct exports are listed field by field).
     pub fn exports(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.module
             .exports
             .iter()
-            .zip(&self.module.export_globals)
-            .map(|(e, &g)| (e.name.as_str(), &self.globals[g as usize]))
+            .zip(&self.module.export_slots)
+            .filter_map(|(e, slot)| Some((e.name.as_str(), slot_value(&self.globals, slot)?)))
     }
 
     /// Current value of any global variable (exported or not).
@@ -336,11 +529,15 @@ impl<C> Instance<C> {
     /// instance's script) that carries over this instance's state.
     ///
     /// Rules: a global is preserved if both versions declare a `var` with the
-    /// same name and identical type (arrays are deep-copied). Every other
-    /// global of the new module is initialized from its initializer exactly
-    /// as by [`Instance::init_globals`] (initializers can read preserved
-    /// values). `let` constants always take the new value. `self` is kept.
-    /// Hooks such as `on_start` are **not** called.
+    /// same name and identical type (arrays and maps are deep-copied). A
+    /// `var` whose type changed compatibly is *migrated* (see
+    /// [`MigrationReport::migrated`]): a struct whose layout changed keeps
+    /// its fields that still exist with the same type, and new fields take
+    /// their defaults. Every other global of the new module is initialized
+    /// from its initializer exactly as by [`Instance::init_globals`]
+    /// (initializers can read preserved values). `let` constants always take
+    /// the new value. `self` is kept. Hooks such as `on_start` are **not**
+    /// called.
     ///
     /// # Errors
     /// Returns a runtime error if a re-run initializer faults.
@@ -359,9 +556,22 @@ impl<C> Instance<C> {
                 Some(j) => {
                     let og = &old.globals[j];
                     if g.mutable && og.mutable && og.ty == g.ty {
-                        inst.globals[i] = deep_clone(&self.globals[j]);
+                        inst.globals[i] = self.globals[j].deep_clone();
                         preserved[i] = true;
                         report.preserved.push(g.name.clone());
+                    } else if g.mutable
+                        && og.mutable
+                        && let Some(v) = migrate_value(
+                            &self.globals[j],
+                            &og.ty,
+                            &g.ty,
+                            &g.name,
+                            &mut report.notes,
+                        )
+                    {
+                        inst.globals[i] = v;
+                        preserved[i] = true;
+                        report.migrated.push(g.name.clone());
                     } else {
                         report.reset.push(g.name.clone());
                     }
