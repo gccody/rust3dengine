@@ -979,6 +979,15 @@ mod tests {
     }
 
     #[test]
+    fn highlights_new_language_keywords() {
+        let src = "import \"scripts/lib/u.spk\"\nstruct P { x: int }\nenum S { A, B }\nconst N = 1\nfn f(s: S) {\n    match s {\n        S.A => {}\n        S.B => {}\n    }\n}\n";
+        let job = highlight(src, FontId::monospace(13.0), &[]);
+        for kw in ["import", "struct", "enum", "const", "match"] {
+            assert_eq!(colors(&job, src, kw), syntax::KEYWORD, "{kw}");
+        }
+    }
+
+    #[test]
     fn highlight_survives_garbage_and_unicode() {
         for src in [
             "",
