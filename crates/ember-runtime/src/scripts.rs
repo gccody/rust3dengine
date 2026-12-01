@@ -3,8 +3,9 @@
 //! This module is the only place that talks to the Spark compiler/VM API;
 //! the rest of the runtime works in terms of entity ids and hook kinds.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use ember_core::assets::AssetSource;
 use ember_core::{EntityId, Script};
@@ -58,6 +59,18 @@ pub enum Hook {
     Destroy,
 }
 
+/// Accumulated cost of one script's hooks, for profiling by measurement
+/// (see [`ScriptRuntime::stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScriptStats {
+    /// Hook invocations.
+    pub calls: u64,
+    /// Spark instructions executed (excluding host function bodies).
+    pub instructions: u64,
+    /// Wall-clock time spent in the hooks, host calls included.
+    pub time: Duration,
+}
+
 struct CompiledScript {
     module: Option<Rc<Module>>,
     source: String,
@@ -71,6 +84,7 @@ pub struct ScriptRuntime {
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     last_errors: HashMap<EntityId, String>,
+    stats: BTreeMap<String, ScriptStats>,
 }
 
 impl std::fmt::Debug for ScriptRuntime {
@@ -109,6 +123,7 @@ impl ScriptRuntime {
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
+            stats: BTreeMap::new(),
         })
     }
 
@@ -283,7 +298,9 @@ impl ScriptRuntime {
         };
         let path = slot.path.clone();
         if instance.has_hook_id(hook_id) {
+            let started = Instant::now();
             let result = instance.call_hook_id(&mut self.vm, hook_id, args, state);
+            self.record(&path, started.elapsed());
             self.flush_prints(state, &path);
             if let Err(e) = result {
                 self.report(state, id, &path, &e);
@@ -410,6 +427,29 @@ impl ScriptRuntime {
         let mut v: Vec<String> = self.modules.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    fn record(&mut self, path: &str, elapsed: Duration) {
+        let instructions = self.vm.last_instruction_count();
+        if !self.stats.contains_key(path) {
+            self.stats.insert(path.to_string(), ScriptStats::default());
+        }
+        if let Some(entry) = self.stats.get_mut(path) {
+            entry.calls += 1;
+            entry.instructions += instructions;
+            entry.time += elapsed;
+        }
+    }
+
+    /// Accumulated cost per script path since the runtime was created or
+    /// [`ScriptRuntime::reset_stats`] was last called.
+    pub fn stats(&self) -> &BTreeMap<String, ScriptStats> {
+        &self.stats
+    }
+
+    /// Clears the accumulated [`ScriptStats`].
+    pub fn reset_stats(&mut self) {
+        self.stats.clear();
     }
 
     /// Forgets the error-suppression state of an entity.

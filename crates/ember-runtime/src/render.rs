@@ -55,8 +55,12 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
 
 /// The camera description of a camera entity (using its world transform).
 pub fn camera_desc(world: &World, id: EntityId) -> Option<CameraDesc> {
+    camera_desc_at(world, id, world.global_transform(id))
+}
+
+fn camera_desc_at(world: &World, id: EntityId, global: GlobalTransform) -> Option<CameraDesc> {
     let cam = *world.get::<Camera>(id)?;
-    let g = world.global_transform(id).to_transform();
+    let g = global.to_transform();
     let view = Mat4::from_rotation_translation(g.rotation, g.translation).inverse();
     Some(CameraDesc {
         view,
@@ -81,6 +85,17 @@ pub fn game_camera(world: &World) -> CameraDesc {
                 500.0,
             )
         })
+}
+
+/// Like [`game_camera`], but computes the camera's world transform from the
+/// current local transforms ([`World::live_global_transform`]) instead of
+/// the cached global transforms. Script bindings use it mid-frame: it is
+/// O(hierarchy depth) where refreshing every cached transform is
+/// O(entities).
+pub fn live_game_camera(world: &World) -> CameraDesc {
+    active_camera(world)
+        .and_then(|id| camera_desc_at(world, id, world.live_global_transform(id)))
+        .unwrap_or_else(|| game_camera(world))
 }
 
 /// A world-space ray through a view pixel. `pos` is relative to the view's

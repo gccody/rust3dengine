@@ -119,6 +119,7 @@ press a key, step frames, release it.
 | `script.check` | `path?: string, source?: string` | Compile without saving: one script, given source, or the whole project. Returns {diagnostics}. |
 | `script.fields` | `id: int` | Live exported field values of an entity's script (play mode) or its overrides. |
 | `script.api` | — | The Spark engine API reference (markdown). |
+| `script.stats` | `reset?: bool` | Play-mode profiling: per script `{calls, instructions, time_us}` since play started or the last reset (`reset` clears after reading). |
 | `play.start` | — | Enter play mode. |
 | `play.stop` | — | Leave play mode (game state discarded). |
 | `play.pause` | `paused: bool` | Pause or resume real-time play. |
@@ -127,6 +128,7 @@ press a key, step frames, release it.
 | `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |
 | `input.mouse_button` | `button: int, down: bool` | Press/release a mouse button (0 left, 1 right, 2 middle). |
 | `input.mouse_move` | `x: float, y: float` | Move the cursor (pixels from the top-left). |
+| `input.mouse_scroll` | `dy: float, dx?: float (0)` | Scroll the mouse wheel (lines; positive `dy` scrolls up), seen by `input.scroll()` on the next frame. |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |
 | `history.undo` | — | Undo the last edit. |

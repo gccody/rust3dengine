@@ -329,6 +329,13 @@ let GRAVITY = 9.81               // immutable
 * Initializers that are constant expressions (literals, arithmetic on
   constants, `vec2/vec3/quat` constructors, pure builtins such as
   `math.pi()`) are folded at compile time.
+* A `let` global whose initializer folds to a constant (any type except an
+  array) is a **compile-time constant**: every use is replaced by its value,
+  so `let W = 64` costs nothing in a hot loop, `i + W` compiles to an
+  immediate operand and `W * W` folds to `4096`. The global still exists
+  (hosts and tools can read it). Arithmetic on constants is folded the same
+  way inside function bodies; operations that would fault (integer division
+  by zero) are left to fail at run time.
 * `export var` declares an editor-visible variable. Exported variables must
   be `var` (not `let`), must have one of the types `bool`, `int`, `float`,
   `str`, `vec2`, `vec3`, `quat`, `entity`, and their initializer (if any) must

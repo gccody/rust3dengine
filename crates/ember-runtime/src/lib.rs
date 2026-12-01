@@ -18,7 +18,7 @@ pub mod state;
 pub mod window;
 
 pub use log::{EngineLog, LogEntry, LogLevel};
-pub use scripts::{Hook, ScriptDiagnostic, ScriptRuntime};
+pub use scripts::{Hook, ScriptDiagnostic, ScriptRuntime, ScriptStats};
 pub use simulation::{Simulation, active_camera};
 pub use state::{DebugLine, GameState};
 

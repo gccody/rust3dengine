@@ -79,6 +79,14 @@ scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  pri
 * **Cross-entity data:** `world.find("GameManager").get_int("score")`.
 * **Ground check:** `physics.raycast_from(self, self.world_position, vec3(0, -1, 0), half_height + 0.1)`.
 * **Despawn safely:** `world.destroy(e)` is deferred; `e.valid()` is false right away.
+* **Hot loops (hundreds of entities per frame):** `let` constants are free
+  (inlined at compile time), but every *global* access costs an instruction
+  and a reference-count bump — copy global arrays into a local once
+  (`let bp = bpos`) before the loop. Prefer `d.length_squared()` over
+  `d.x * d.x + d.z * d.z`. Neighbour queries: a uniform hash grid in `[int]`
+  arrays (`head[cell]`, `next[i]`), clearing only the cells used last frame.
+  See `projects/swarm/scripts/game.spk`. Measure with `script.stats` (RPC)
+  or `Simulation::scripts().stats()`.
 
 ## Pitfalls / error messages
 

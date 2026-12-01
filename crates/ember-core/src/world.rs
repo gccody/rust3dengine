@@ -632,10 +632,127 @@ impl World {
             .unwrap_or_default()
     }
 
+    /// The world transform of one entity computed from the *current* local
+    /// transforms of it and its ancestors (O(depth)), without touching the
+    /// cached [`GlobalTransform`]s. Use it where one fresh transform is
+    /// needed mid-frame (camera queries, `world_position` in scripts)
+    /// instead of [`World::update_global_transforms`], which is O(entities).
+    /// Matches what `update_global_transforms` would compute; entities in a
+    /// parent cycle (only possible through direct ECS edits) count as roots.
+    pub fn live_global_transform(&self, id: EntityId) -> GlobalTransform {
+        let local = |id: EntityId| {
+            self.get::<Transform>(id)
+                .map(|t| t.to_affine())
+                .unwrap_or(Affine3A::IDENTITY)
+        };
+        let mut m = local(id);
+        let mut cursor = self.parent(id);
+        let mut depth = 0usize;
+        while let Some(p) = cursor {
+            depth += 1;
+            if p == id || depth > self.index.len() {
+                // A cycle: treat the entity as a root, like
+                // `update_global_transforms` does.
+                return GlobalTransform(local(id));
+            }
+            m = local(p) * m;
+            cursor = self.parent(p);
+        }
+        GlobalTransform(m)
+    }
+
     /// Recomputes [`GlobalTransform`] for every entity from the hierarchy.
     /// Entities trapped in a parent cycle (only possible through direct ECS
     /// edits) are treated as roots.
+    ///
+    /// This runs several times per frame, so it is written for speed: roots
+    /// (usually most entities) are updated in one linear pass over the ECS
+    /// archetypes, and only parented entities walk the hierarchy.
     pub fn update_global_transforms(&mut self) {
+        // Every entity carries a GlobalTransform. Adding one moves the entity
+        // to another archetype, so it happens once per entity, not per frame.
+        let missing: Vec<Entity> = self
+            .ecs
+            .query::<Entity>()
+            .without::<&GlobalTransform>()
+            .iter()
+            .collect();
+        for e in missing {
+            let _ = self.ecs.insert_one(e, GlobalTransform::default());
+        }
+
+        // Roots (no live parent): the world transform is the local one.
+        let index = &self.index;
+        let mut parented = false;
+        for (t, p, g) in self
+            .ecs
+            .query_mut::<(Option<&Transform>, Option<&Parent>, &mut GlobalTransform)>()
+        {
+            if p.is_some_and(|p| index.contains_key(&p.0)) {
+                parented = true;
+                continue;
+            }
+            g.0 = t.map_or(Affine3A::IDENTITY, Transform::to_affine);
+        }
+        if !parented {
+            return;
+        }
+
+        // Children: walk down from every root that has children.
+        let map = self.children_map();
+        let local = |world: &World, id: EntityId| -> Affine3A {
+            world
+                .get::<Transform>(id)
+                .map(|t| t.to_affine())
+                .unwrap_or(Affine3A::IDENTITY)
+        };
+        let mut roots: Vec<EntityId> = map
+            .keys()
+            .copied()
+            .filter(|p| self.contains(*p) && self.parent(*p).is_none())
+            .collect();
+        roots.sort_unstable();
+        let mut visited: HashSet<EntityId> = HashSet::new();
+        let mut stack: Vec<(EntityId, Affine3A)> = Vec::new();
+        for root in roots {
+            let root_m = self.global_transform(root).0;
+            if let Some(kids) = map.get(&root) {
+                stack.extend(kids.iter().map(|&k| (k, root_m)));
+            }
+            while let Some((cur, parent_m)) = stack.pop() {
+                if !visited.insert(cur) {
+                    continue;
+                }
+                let world_m = parent_m * local(self, cur);
+                if let Some(mut g) = self.get_mut::<GlobalTransform>(cur) {
+                    g.0 = world_m;
+                }
+                if let Some(kids) = map.get(&cur) {
+                    stack.extend(kids.iter().map(|&k| (k, world_m)));
+                }
+            }
+        }
+        // Parented entities that no root reaches are part of a cycle.
+        let mut stranded: Vec<EntityId> = map
+            .iter()
+            .filter(|(p, _)| self.contains(**p))
+            .flat_map(|(_, kids)| kids.iter().copied())
+            .filter(|k| !visited.contains(k))
+            .collect();
+        stranded.sort_unstable();
+        for id in stranded {
+            log::warn!("entity {id} is part of a parent cycle; treating it as a root");
+            let m = local(self, id);
+            if let Some(mut g) = self.get_mut::<GlobalTransform>(id) {
+                g.0 = m;
+            }
+        }
+    }
+
+    /// The straightforward hierarchy walk `update_global_transforms` must
+    /// agree with (kept as a test oracle).
+    #[cfg(test)]
+    fn reference_global_transforms(&self) -> HashMap<EntityId, Affine3A> {
         let map = self.children_map();
         let mut computed: HashMap<EntityId, Affine3A> = HashMap::with_capacity(self.index.len());
         let mut stack: Vec<(EntityId, Affine3A)> = Vec::new();
@@ -663,16 +780,9 @@ impl World {
             }
         }
         for &id in &ids {
-            if let std::collections::hash_map::Entry::Vacant(slot) = computed.entry(id) {
-                log::warn!("entity {id} is part of a parent cycle; treating it as a root");
-                slot.insert(local(self, id));
-            }
+            computed.entry(id).or_insert_with(|| local(self, id));
         }
-        for (id, m) in computed {
-            if let Some(e) = self.index.get(&id) {
-                let _ = self.ecs.insert_one(*e, GlobalTransform(m));
-            }
-        }
+        computed
     }
 
     /// Duplicates an entity and its descendants. Returns the new root id.
@@ -833,6 +943,123 @@ mod tests {
         assert_eq!(w.descendants(root), vec![child, grandchild]);
         assert_eq!(w.roots(), vec![root]);
         assert_eq!(w.parent(grandchild), Some(child));
+    }
+
+    #[test]
+    fn live_global_transform_matches_the_cached_hierarchy() {
+        let mut w = World::new();
+        let root = w.spawn();
+        let child = w.spawn();
+        let grandchild = w.spawn();
+        let loner = w.spawn();
+        w.insert(
+            root,
+            Transform::from_translation(Vec3::new(1.0, 0.0, 0.0))
+                .with_rotation(Quat::from_rotation_y(0.7))
+                .with_scale(Vec3::splat(2.0)),
+        )
+        .unwrap();
+        w.insert(child, Transform::from_translation(Vec3::new(0.0, 1.0, 3.0)))
+            .unwrap();
+        w.insert(
+            grandchild,
+            Transform::from_translation(Vec3::new(0.5, 0.0, 1.0))
+                .with_rotation(Quat::from_rotation_x(0.3)),
+        )
+        .unwrap();
+        w.insert(
+            loner,
+            Transform::from_translation(Vec3::new(-4.0, 2.0, 0.0)),
+        )
+        .unwrap();
+        w.set_parent(child, Some(root)).unwrap();
+        w.set_parent(grandchild, Some(child)).unwrap();
+        // Moving the root after the last update: the live value sees it,
+        // the cached one does not (until the next update).
+        w.update_global_transforms();
+        w.get_mut::<Transform>(root).unwrap().translation = Vec3::new(9.0, 0.0, 0.0);
+        let live = w.live_global_transform(grandchild);
+        assert!(!live.0.abs_diff_eq(w.global_transform(grandchild).0, 1e-4));
+        w.update_global_transforms();
+        for id in [root, child, grandchild, loner] {
+            assert!(
+                w.live_global_transform(id)
+                    .0
+                    .abs_diff_eq(w.global_transform(id).0, 1e-5),
+                "{id}"
+            );
+        }
+        // Parent cycles (raw ECS edits) count as roots, as in the update.
+        let a = w.spawn();
+        let b = w.spawn();
+        let c = w.spawn();
+        w.insert(a, Transform::from_translation(Vec3::X)).unwrap();
+        w.insert(c, Transform::from_translation(Vec3::Z)).unwrap();
+        w.insert(a, Parent(b)).unwrap();
+        w.insert(b, Parent(a)).unwrap();
+        w.insert(c, Parent(a)).unwrap();
+        w.update_global_transforms();
+        for id in [a, b, c] {
+            assert_eq!(w.live_global_transform(id), w.global_transform(id));
+        }
+        assert_eq!(
+            w.live_global_transform(EntityId(999)),
+            GlobalTransform::default()
+        );
+    }
+
+    #[test]
+    fn fast_global_transforms_match_the_reference_walk() {
+        let mut w = World::new();
+        let mut ids = Vec::new();
+        // A deterministic pseudo-random forest with dead parents, an
+        // entity without a transform and a raw-ECS parent cycle.
+        let mut seed = 12345u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..300u64 {
+            let id = w.spawn();
+            let f = |n: u64| (n % 1000) as f32 / 100.0 - 5.0;
+            let t = Transform::from_translation(Vec3::new(f(next()), f(next()), f(next())))
+                .with_rotation(Quat::from_rotation_y(f(next())))
+                .with_scale(Vec3::splat(0.5 + (next() % 100) as f32 / 100.0));
+            w.insert(id, t).unwrap();
+            if i > 0 && next() % 3 == 0 {
+                let parent = ids[(next() % ids.len() as u64) as usize];
+                w.set_parent(id, Some(parent)).unwrap();
+            }
+            ids.push(id);
+        }
+        let bare = w.spawn();
+        w.remove::<Transform>(bare);
+        w.set_parent(bare, Some(ids[3])).unwrap();
+        let orphan = w.spawn();
+        w.insert(orphan, Parent(EntityId(99_999))).unwrap();
+        let a = w.spawn();
+        let b = w.spawn();
+        let c = w.spawn();
+        w.insert(a, Parent(b)).unwrap();
+        w.insert(b, Parent(a)).unwrap();
+        w.insert(c, Parent(a)).unwrap();
+        w.despawn_one(ids[10]).unwrap(); // its children become roots
+        for _ in 0..2 {
+            w.update_global_transforms();
+            let reference = w.reference_global_transforms();
+            assert_eq!(reference.len(), w.len());
+            for (id, m) in reference {
+                assert!(w.global_transform(id).0.abs_diff_eq(m, 1e-4), "entity {id}");
+            }
+            // Move things and update again (stale values must not survive).
+            for &id in ids.iter().step_by(7) {
+                if let Some(mut t) = w.get_mut::<Transform>(id) {
+                    t.translation.y += 1.0;
+                }
+            }
+        }
     }
 
     #[test]

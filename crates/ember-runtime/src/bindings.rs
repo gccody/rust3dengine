@@ -18,7 +18,7 @@ use ember_core::{
 use spark::{HostRegistry, StandardHooks, Type, Value};
 
 use crate::hud::{MAX_UI_COMMANDS, MAX_UI_TEXT, TextAlign, UiCommand};
-use crate::render::{game_camera, screen_ray, world_to_screen};
+use crate::render::{live_game_camera, screen_ray, world_to_screen};
 use crate::state::{DebugLine, GameState};
 
 type R = Result<Value, String>;
@@ -123,7 +123,14 @@ fn transform(state: &GameState, id: EntityId) -> Result<Transform, String> {
 }
 
 fn edit_transform(state: &mut GameState, id: EntityId, f: impl FnOnce(&mut Transform)) -> R {
-    let mut t = transform(state, id)?;
+    alive(state, id)?;
+    // Edit in place: scripts write transforms of hundreds of entities per
+    // frame, and re-inserting the component costs an archetype lookup.
+    if let Some(mut t) = state.world.get_mut::<Transform>(id) {
+        f(&mut t);
+        return unit();
+    }
+    let mut t = Transform::default();
     f(&mut t);
     state.world.insert(id, t).map_err(|e| e.to_string())?;
     unit()
@@ -139,9 +146,13 @@ fn mesh_renderer(state: &GameState, id: EntityId) -> Result<MeshRenderer, String
 }
 
 fn edit_mesh(state: &mut GameState, id: EntityId, f: impl FnOnce(&mut MeshRenderer)) -> R {
-    let mut m = mesh_renderer(state, id)?;
+    alive(state, id)?;
+    // In place, without cloning the material (which owns texture paths).
+    let mut m = state
+        .world
+        .get_mut::<MeshRenderer>(id)
+        .ok_or_else(|| format!("entity {id} has no mesh_renderer"))?;
     f(&mut m);
-    state.world.insert(id, m).map_err(|e| e.to_string())?;
     unit()
 }
 
@@ -271,8 +282,7 @@ fn play_entity_sound(state: &mut GameState, id: EntityId) -> R {
         state.audio.stop(v);
     }
     ensure_clip(state, &source.path)?;
-    state.world.update_global_transforms();
-    let pos = state.world.global_transform(id).translation();
+    let pos = state.world.live_global_transform(id).translation();
     let voice = state
         .audio
         .play(
@@ -338,6 +348,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_misc(&mut r)?;
     register_ui(&mut r)?;
     register_camera(&mut r)?;
+    register_environment(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -415,8 +426,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
-            s.world.update_global_transforms();
-            Ok(Value::Vec3(s.world.global_transform(id).translation()))
+            Ok(Value::Vec3(s.world.live_global_transform(id).translation()))
         }
     ));
     for (name, dir) in [
@@ -431,8 +441,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             move |s: &mut GameState, a: &[Value]| {
                 let id = entity(a, 0)?;
                 alive(s, id)?;
-                s.world.update_global_transforms();
-                let rot = s.world.global_transform(id).to_transform().rotation;
+                let rot = s.world.live_global_transform(id).to_transform().rotation;
                 Ok(Value::Vec3((rot * dir).normalize_or_zero()))
             }
         ));
@@ -1798,10 +1807,7 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         "position",
         &[],
         Type::Vec3,
-        |s: &mut GameState, _a: &[Value]| {
-            s.world.update_global_transforms();
-            Ok(Value::Vec3(game_camera(&s.world).position))
-        }
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Vec3(live_game_camera(&s.world).position)) }
     ));
     reg!(r.function(
         "camera",
@@ -1809,8 +1815,7 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[],
         Type::Vec3,
         |s: &mut GameState, _a: &[Value]| {
-            s.world.update_global_transforms();
-            let cam = game_camera(&s.world);
+            let cam = live_game_camera(&s.world);
             Ok(Value::Vec3(
                 cam.view
                     .inverse()
@@ -1826,8 +1831,7 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Vec3,
         |s: &mut GameState, a: &[Value]| {
             let p = vec2(a, 0)?;
-            s.world.update_global_transforms();
-            let (_, dir) = screen_ray(&game_camera(&s.world), p, s.screen_size);
+            let (_, dir) = screen_ray(&live_game_camera(&s.world), p, s.screen_size);
             Ok(Value::Vec3(dir))
         }
     ));
@@ -1838,8 +1842,7 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Vec2,
         |s: &mut GameState, a: &[Value]| {
             let p = finite3(vec3(a, 0)?, "point")?;
-            s.world.update_global_transforms();
-            let v = world_to_screen(&game_camera(&s.world), p, s.screen_size)
+            let v = world_to_screen(&live_game_camera(&s.world), p, s.screen_size)
                 .unwrap_or(Vec2::splat(-1.0));
             Ok(Value::Vec2(v))
         }
@@ -1851,11 +1854,123 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Bool,
         |s: &mut GameState, a: &[Value]| {
             let p = finite3(vec3(a, 0)?, "point")?;
-            s.world.update_global_transforms();
             let size = s.screen_size;
-            let visible = world_to_screen(&game_camera(&s.world), p, size)
+            let visible = world_to_screen(&live_game_camera(&s.world), p, size)
                 .is_some_and(|q| q.x >= 0.0 && q.y >= 0.0 && q.x <= size.x && q.y <= size.y);
             Ok(Value::Bool(visible))
+        }
+    ));
+    Ok(())
+}
+
+/// Point light range and the scene environment (`env.*`): what a day/night
+/// cycle needs to animate the mood of a scene from a script. Environment
+/// changes made while playing affect the running game only.
+fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.property(
+        Type::Entity,
+        "light_range",
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            s.world
+                .get::<PointLight>(id)
+                .map(|l| Value::Float(f64::from(l.range)))
+                .ok_or_else(|| format!("entity {id} has no point_light"))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let v = finite_f32(float(a, 1)?, "light_range")?.max(0.0);
+            let mut light = s
+                .world
+                .get_mut::<PointLight>(id)
+                .ok_or_else(|| format!("entity {id} has no point_light"))?;
+            light.range = v;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "clear_color",
+        &[],
+        Type::Vec3,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Vec3(s.settings.environment.clear_color)) }
+    ));
+    reg!(r.function(
+        "env",
+        "set_clear_color",
+        &[Type::Vec3],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let c = finite3(vec3(a, 0)?, "clear color")?.max(Vec3::ZERO);
+            s.settings.environment.clear_color = c;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "ibl_intensity",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Float(f64::from(
+                s.settings.environment.ibl_intensity,
+            )))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_ibl_intensity",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite_f32(float(a, 0)?, "ibl intensity")?.max(0.0);
+            s.settings.environment.ibl_intensity = v;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "exposure",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Float(f64::from(s.settings.environment.exposure)))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_exposure",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite_f32(float(a, 0)?, "exposure")?.max(0.0);
+            s.settings.environment.exposure = v;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "bloom_intensity",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Float(f64::from(
+                s.settings.environment.bloom.intensity,
+            )))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_bloom_intensity",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite_f32(float(a, 0)?, "bloom intensity")?.max(0.0);
+            s.settings.environment.bloom.intensity = v;
+            unit()
         }
     ));
     Ok(())
