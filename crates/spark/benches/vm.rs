@@ -1,5 +1,5 @@
-//! Spark VM benchmarks: recursion, float loops, vector math, host calls and
-//! compilation speed.
+//! Spark VM benchmarks: recursion, float loops, vector math, host calls,
+//! structs, enums, maps and compilation speed.
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use glam::Vec3;
@@ -84,6 +84,56 @@ fn property_rmw(n: int) {
 }
 ";
 
+/// Structs, enums and maps (kept out of `SOURCE`, which is also the
+/// compile-speed corpus).
+const DATA_SOURCE: &str = "
+struct Particle {
+    pos: vec3
+    vel: vec3
+    life: float = 1.0
+}
+enum Kind { Spark, Smoke(float), Ember(int) }
+var particles: [Particle]
+
+fn setup(n: int) {
+    particles.clear()
+    for i in 0..n { particles.push(Particle { vel: vec3(1, 2, 3) }) }
+}
+
+fn struct_update(rounds: int) -> float {
+    let n = particles.len()
+    for r in 0..rounds {
+        for i in 0..n {
+            particles[i].pos += particles[i].vel * 0.016
+            particles[i].life -= 0.001
+        }
+    }
+    return particles[0].life
+}
+
+fn enum_match(n: int) -> int {
+    var acc = 0
+    for i in 0..n {
+        var k = Kind.Spark
+        if i % 3 == 1 { k = Kind.Smoke(0.5) } else if i % 3 == 2 { k = Kind.Ember(i) }
+        match k {
+            Spark => acc += 1
+            Smoke(_) => acc += 2
+            Ember(v) => acc += v % 7
+        }
+    }
+    return acc
+}
+
+fn map_ops(n: int) -> int {
+    var m: {int: int} = {}
+    for i in 0..n { m[i % 512] = i }
+    var acc = 0
+    for i in 0..n { acc += m.get(i % 1024, 0) }
+    return acc
+}
+";
+
 fn setup() -> (Vm, Instance<Ctx>, Ctx) {
     let reg = registry();
     let module = Rc::new(compile(SOURCE, "bench.spark", &reg).expect("bench source compiles"));
@@ -148,6 +198,47 @@ fn benches(c: &mut Criterion) {
         });
     });
     let reg = registry();
+    let data = Rc::new(compile(DATA_SOURCE, "data.spark", &reg).expect("data source compiles"));
+    let mut data_inst = Instance::new(data, 1);
+    data_inst
+        .call(&mut vm, "setup", &[Value::Int(1000)], &mut ctx)
+        .expect("setup runs");
+    c.bench_function("struct array field update 1000x10", |b| {
+        b.iter(|| {
+            data_inst
+                .call(
+                    &mut vm,
+                    "struct_update",
+                    &[Value::Int(black_box(10))],
+                    &mut ctx,
+                )
+                .expect("struct update runs")
+        });
+    });
+    c.bench_function("enum construct + match 100k", |b| {
+        b.iter(|| {
+            data_inst
+                .call(
+                    &mut vm,
+                    "enum_match",
+                    &[Value::Int(black_box(100_000))],
+                    &mut ctx,
+                )
+                .expect("enum match runs")
+        });
+    });
+    c.bench_function("map set + get 10k", |b| {
+        b.iter(|| {
+            data_inst
+                .call(
+                    &mut vm,
+                    "map_ops",
+                    &[Value::Int(black_box(10_000))],
+                    &mut ctx,
+                )
+                .expect("map ops run")
+        });
+    });
     let big: String = (0..250)
         .map(|i| {
             [

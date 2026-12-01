@@ -530,7 +530,8 @@ Functions declared inside a `struct` or `enum` body are methods, called as
 `this`. A method declared with `mut fn` may modify `this`; it can only be
 called on a mutable place (`var` local or global, array element, map entry,
 field of one of these), and the receiver is written back when the method
-returns (if the method faults, the receiver is unchanged). `this` is not a
+returns (if the method faults, the receiver is unchanged). The arguments are
+evaluated before the receiver is passed, so they may read it. `this` is not a
 keyword: outside methods it is an ordinary name (and `self` is still the
 entity).
 

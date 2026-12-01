@@ -9,7 +9,7 @@ contributor. Read it before changing code.
 | Path | What |
 |------|------|
 | `crates/ember-core` | ECS world (hecs, stable `EntityId`s), components, scenes/prefabs (RON), input, time, project manifest, asset sources, `.pak` bundles |
-| `crates/spark` (package `spark-lang`, lib `spark`) | Spark lexer → parser → type checker → register bytecode → VM. Engine-agnostic |
+| `crates/spark` (package `spark-lang`, lib `spark`) | Spark lexer → parser → module loader (`import`) → type checker → register bytecode → VM. Engine-agnostic (imports are resolved by the host through `ImportResolver`) |
 | `crates/ember-physics` | rapier3d integration (sync, step, write-back, events, queries) |
 | `crates/ember-audio` | kira playback + spatial voices, silent fallback |
 | `crates/ember-renderer` | wgpu PBR renderer (IBL, CSM+PCF, SSAO, bloom, ACES/AgX), glTF import. No ECS knowledge |

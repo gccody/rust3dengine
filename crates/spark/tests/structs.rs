@@ -117,6 +117,17 @@ fn mutating_methods_can_return_values_and_this() {
 }
 
 #[test]
+fn mutating_method_arguments_may_read_the_receiver() {
+    let src = with_point(
+        "struct W { inner: P }\n\
+         fn f() -> float {\n var p = P { x: 1.0 }\n p.shift(p.x + p.y)\n var w = W { inner: P { x: 2.0 } }\n w.inner.shift(w.inner.x)\n return p.x * 100.0 + w.inner.x\n}",
+    );
+    let mut h = Harness::new(&src);
+    // p.x = 1 + 3, w.inner.x = 2 + 2.
+    assert_eq!(h.call_ok("f", &[]), Value::Float(400.0 + 4.0));
+}
+
+#[test]
 fn faulting_mutating_method_leaves_the_receiver_unchanged() {
     let src = "struct C { n: int\n mut fn bad() { this.n = 99\n let z = 0\n this.n = 1 / z } }\nvar c = C { n: 5 }\n\
                fn f() { c.bad() }\nfn n() -> int { return c.n }";

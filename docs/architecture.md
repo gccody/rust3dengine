@@ -45,6 +45,10 @@ dependencies. Lower layers never know about higher ones.
 4. Lifecycle: instances are created (and `on_start` runs) for new `Script`
    components; entities destroyed via `world.destroy` run `on_destroy` and are
    despawned; a requested scene change is applied.
+4b. Script messages (`send`/`broadcast`, queued since the last delivery) are
+   delivered to `on_message` handlers in send order, within a per-frame
+   budget (`ember_runtime::messages`); if any handler ran, a second lifecycle
+   pass applies the spawns and destructions it caused.
 5. Global transforms recomputed; audio listener and spatial voices follow
    their entities.
 6. Input edge state is cleared.

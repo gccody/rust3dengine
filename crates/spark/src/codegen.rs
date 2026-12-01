@@ -1251,6 +1251,11 @@ impl FnGen {
                 let ep = self.eval_place(place, span);
                 let base = self.alloc_n(args.len() + 1);
                 let detached = place.is_local_rooted();
+                // Arguments first: they may read the receiver, which is
+                // moved out of a local place below.
+                for (i, a) in args.iter().enumerate() {
+                    self.expr_to(a, base.saturating_add(narrow(i + 1)));
+                }
                 match &ep {
                     // A local is invisible to the callee: move it into the
                     // window so the method updates it in place.
@@ -1263,9 +1268,6 @@ impl FnGen {
                             self.detach(&ep, span);
                         }
                     }
-                }
-                for (i, a) in args.iter().enumerate() {
-                    self.expr_to(a, base.saturating_add(narrow(i + 1)));
                 }
                 self.emit(
                     Instr::Call {
