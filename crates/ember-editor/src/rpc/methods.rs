@@ -510,8 +510,7 @@ pub fn dispatch(
     };
     match method {
         "rpc.methods" => Ok(json!(
-            METHODS
-                .iter()
+            all_methods()
                 .map(|m| json!({"name": m.name, "params": m.params, "doc": m.doc}))
                 .collect::<Vec<_>>()
         )),
@@ -1110,11 +1109,19 @@ pub fn dispatch(
             let report = core.export(&out, &player).map_err(from_editor)?;
             serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
         }
-        _ => Err(RpcError::new(
-            codes::METHOD_NOT_FOUND,
-            format!("unknown method `{method}` (see rpc.methods)"),
-        )),
+        _ => super::gameplay::dispatch(core, method, p).unwrap_or_else(|| {
+            Err(RpcError::new(
+                codes::METHOD_NOT_FOUND,
+                format!("unknown method `{method}` (see rpc.methods)"),
+            ))
+        }),
     }
+}
+
+/// Every method of every table ([`METHODS`] and the subsystem tables such
+/// as [`super::gameplay::METHODS`]), in documentation order.
+pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
+    METHODS.iter().chain(super::gameplay::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {
@@ -1170,12 +1177,12 @@ mod tests {
 
     #[test]
     fn method_table_is_unique_and_documented() {
-        let mut names: Vec<&str> = METHODS.iter().map(|m| m.name).collect();
+        let mut names: Vec<&str> = all_methods().map(|m| m.name).collect();
         let n = names.len();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), n, "duplicate method names");
-        for m in METHODS {
+        for m in all_methods() {
             assert!(!m.doc.is_empty(), "{} undocumented", m.name);
         }
     }
@@ -1183,7 +1190,7 @@ mod tests {
     #[test]
     fn docs_list_every_method() {
         let docs = include_str!("../../../../docs/rpc.md");
-        for m in METHODS {
+        for m in all_methods() {
             assert!(
                 docs.contains(&format!("`{}`", m.name)),
                 "docs/rpc.md is missing {}",

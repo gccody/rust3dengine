@@ -14,10 +14,12 @@ without a human at the keyboard.
 | **Physics** | rapier3d rigid bodies (dynamic, fixed, kinematic), box/sphere/capsule/cylinder colliders, sensors, collision events, ray casts and overlap queries; deterministic |
 | **Audio** | kira playback with spatial voices that follow entities |
 | **Scripting** | Spark: a statically typed language compiled to a register bytecode VM, with `vec2`/`vec3`/`quat`/`entity` as first-class types, lifecycle hooks, reference counting instead of a GC, and hot reload that keeps scene state |
-| **ECS** | Archetype ECS (hecs) with stable entity ids, RON scenes and prefabs |
+| **ECS** | Archetype ECS (hecs) with stable entity ids, RON scenes and prefabs, subtree activation (inactive entities are not drawn, simulated or scripted) |
+| **Input** | Keyboard, mouse and hot-pluggable gamepads (gilrs, rumble); rebindable input actions from `input.ron` with radial/axial deadzones and 2D composites; typed text for name entry; exact press/release edges in both `on_update` and `on_fixed_update` |
+| **Saves** | Typed save slots and player preferences in the per-user data directory: atomic writes, checksummed versioned format, validated slot names; in-memory while playing in the editor |
 | **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
-| **Automation** | Localhost JSON-RPC server (48 methods), `ember-ctl` CLI client, headless mode |
-| **Shipping** | `ember-editor export` produces a standalone executable and a checksummed `.pak` asset bundle |
+| **Automation** | Localhost JSON-RPC server (63 methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
+| **Shipping** | `ember-editor export` produces a standalone executable and a checksummed `.pak` asset bundle; the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
 
 ## Quick start
 

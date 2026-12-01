@@ -4,6 +4,12 @@
 //! lifecycle, audio), the engine's Spark scripting API ([`bindings`]), the
 //! [`render`] bridge from the ECS to the wgpu renderer, the `ember-player`
 //! executable and game [`export`].
+//!
+//! Platform services for window hosts live here too: [`gamepad`] (gilrs),
+//! [`window_settings`] (fullscreen/resolution/vsync requested by scripts),
+//! [`surface_recovery`] and [`window::watch_device`] (lost surfaces and GPU
+//! devices), and the shipping helpers [`logfile`] (rotating log files) and
+//! [`crash`] (crash reports).
 
 pub mod bindings;
 mod bindings_input;

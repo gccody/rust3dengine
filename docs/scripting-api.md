@@ -39,6 +39,15 @@ fn on_update(dt: float) {
 
 `self` is the entity the script runs on.
 
+Entities that are not active in the hierarchy (see `active` below) get no
+hooks: their script is not instantiated and `on_start` does not run until
+the entity is first active; a running script pauses (keeping its
+variables) while the entity is inactive and resumes where it stopped.
+`on_destroy` still runs when an inactive entity is destroyed.
+
+Module names (`input`, `time`, `save`, `display`, ...) cannot be used as
+variable names.
+
 ## Entities
 
 `entity` values are handles. `world.find` returns an invalid entity when
@@ -70,6 +79,8 @@ nothing matches; check with `e.valid()`.
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
 | `light_range` | `float` | Point light range (distance at which it fades to zero). |
+| `active` | `bool` | The entity's own activation flag (the `inactive` component). `false` switches the entity *and its whole subtree* off: not drawn, no physics body or collider (no contacts, no ray hits), no script hooks. Setting it back to `true` resumes everything: bodies are rebuilt at the current transform with the stored `velocity`, scripts continue without a second `on_start`. Inactive entities can still be found with `world.find`. |
+| `active_in_hierarchy` | `bool` | Read-only: the entity and all its ancestors are active. |
 
 ### Methods
 
@@ -133,12 +144,155 @@ Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`
 | `input.scroll()` | `vec2` — wheel movement this frame |
 | `input.lock_cursor(locked: bool)` | Hide and lock the cursor for mouse-look (`mouse_delta` keeps reporting motion). |
 | `input.cursor_locked()` | `bool` |
+| `input.text()` | `str` — characters typed this frame (keyboard layout and IME applied; control keys excluded). |
+| `input.edit_text(current: str, max_chars: int)` | `str` — `current` with this frame's typing applied (Backspace deletes), at most `max_chars` characters (0-4096). One line makes a name-entry field: `name = input.edit_text(name, 16)`. |
+
+**Edges in fixed steps.** `*_pressed` and `*_released` (keys, mouse
+buttons, gamepad buttons, actions) are tracked separately for rendered
+frames and for fixed steps: in `on_update` they report what happened since
+the previous frame, in `on_fixed_update` (and collision hooks) what happened
+since the previous fixed step. Every press is therefore seen by exactly one
+`on_update` *and* exactly one `on_fixed_update`, even when a frame runs no
+fixed step (fast displays) or several (slow ones), and even for a tap shorter
+than one step. While gameplay time is stopped (`time.set_scale(0.0)`), edges
+are only delivered to `on_update`: presses made in a pause menu do not reach
+gameplay when it resumes. `mouse_delta`, `scroll` and `text` are per frame.
+
+```spark
+fn on_fixed_update(dt: float) {
+    // Safe here: one jump per press, whatever the frame rate.
+    if input.action_pressed("jump") and self.velocity.y <= 0.0 {
+        self.apply_impulse(vec3(0, 5, 0))
+    }
+}
+```
+
+## Input actions
+
+Actions name what the player wants to do ("jump", "move") instead of which
+key does it. They are defined in the project's `input.ron` (path set by
+`simulation.input_actions` in `ember.project.ron`); a malformed file stops
+the game from starting with the file, line and column of the problem. Every
+binding of an action is live at once, so keyboard, mouse and every connected
+gamepad all work without a settings menu.
+
+```ron
+(
+    version: 1,
+    actions: {
+        "jump": (bindings: [Key(Space), Button(South)]),
+        "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive, deadzone: 0.1)], threshold: 0.5),
+        "steer": (kind: Axis, bindings: [KeyAxis(negative: A, positive: D), Axis(axis: LeftX, deadzone: 0.2)]),
+        "move": (kind: Vector, bindings: [Keys(up: W, down: S, left: A, right: D), Stick(stick: Left, deadzone: 0.15, mode: Radial)]),
+    },
+)
+```
+
+| Binding | Meaning |
+|---------|---------|
+| `Key(Space)` | A key (names as in [`input`](#input), e.g. `W`, `Digit1`, `LeftBracket`). |
+| `Mouse(Left)` | `Left`, `Right`, `Middle`, `Back`, `Forward`. |
+| `Button(South)` | A gamepad button on any pad (see [`gamepad`](#gamepad)). |
+| `Axis(axis: LeftX, half: Full, deadzone: 0.15)` | A gamepad axis on any pad; `half: Positive`/`Negative` reads one direction as 0..1. |
+| `KeyAxis(negative: A, positive: D)` | Two keys as a -1..1 axis. |
+| `Keys(up: W, down: S, left: A, right: D)` | Four keys as a 2D vector (diagonals normalized). |
+| `Stick(stick: Left, deadzone: 0.15, mode: Radial)` | `Left`, `Right` or `DPad`; `mode: Axial` snaps small diagonals to the axes. |
+
+Kinds: `Button` (default; value 0..1, the strongest binding), `Axis`
+(-1..1, the binding with the largest magnitude) and `Vector` (2D bindings
+summed, length clamped to 1). An action is *down* while its value's
+magnitude is at least `threshold` (default 0.5); *pressed*/*released* are
+crossings of that threshold, so an analog trigger presses exactly once when
+pulled past half-way. Deadzones ignore small deflections and rescale the
+rest to start at 0; a radial deadzone works on the stick vector's length
+and keeps its direction.
+
+| Function | Returns |
+|----------|---------|
+| `input.action_down(name: str)` / `action_pressed` / `action_released` | `bool` |
+| `input.action_value(name: str)` | `float` — Button 0..1, Axis -1..1, Vector length |
+| `input.action_vector(name: str)` | `vec2` — Vector actions (+Y up); other kinds `(value, 0)` |
+| `input.has_action(name: str)` | `bool` |
+| `input.action_bindings(name: str)` | `[str]` — bindings in text form |
+| `input.add_binding(name: str, binding: str)` | Add a binding at run time (duplicates are ignored). |
+| `input.remove_binding(name: str, index: int)` | Remove the binding at `index`. |
+| `input.clear_bindings(name: str)` | Remove all bindings of an action. |
+| `input.reset_bindings()` | Restore every action from `input.ron`. |
+| `input.pressed_binding()` | `str` — the key, mouse button or gamepad button pressed this frame (`""` if none), for "press a key" rebinding screens. |
+
+Binding text form: `key:Space`, `mouse:Left` (or `mouse:0`),
+`button:South`, `axis:LeftX`, `axis:RightTrigger+` / `axis:LeftY-` (one
+half), `axis:LeftX@0.2` (deadzone), `keyaxis:A,D`, `keys:W,S,A,D` (up, down,
+left, right), `stick:Left`, `stick:Right@0.2`, `stick:Left@0.1:axial`,
+`stick:DPad`. Unknown action names and malformed bindings are script errors.
+
+```spark
+// A rebinding screen: wait for a key or button, then make it the only jump binding.
+var waiting = true
+fn on_update(dt: float) {
+    let pressed = input.pressed_binding()
+    if waiting and pressed != "" {
+        input.clear_bindings("jump")
+        input.add_binding("jump", pressed)
+        prefs.set_str("bind.jump", pressed)
+        prefs.save()
+        waiting = false
+    }
+}
+```
+
+## `gamepad`
+
+Up to 8 gamepads, hot-pluggable. A pad keeps its id (0-7) while connected;
+a newly connected pad takes the lowest free id. Button names (Xbox and
+PlayStation aliases in parentheses): `South` (`A`, `Cross`), `East` (`B`,
+`Circle`), `West` (`X`, `Square`), `North` (`Y`, `Triangle`), `LeftBumper`
+(`LB`), `RightBumper` (`RB`), `LeftTrigger` (`LT`), `RightTrigger` (`RT`),
+`Select` (`Back`), `Start` (`Menu`), `Guide`, `LeftStick` (`L3`),
+`RightStick` (`R3`), `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`. Axes:
+`LeftX`, `LeftY`, `RightX`, `RightY` (-1..1, +Y is **up**) and
+`LeftTrigger`, `RightTrigger` (0..1). Unplugging a pad while a button is
+held reports a release; when the window loses focus every button is
+released and the sticks return to rest.
+
+| Function | Returns |
+|----------|---------|
+| `gamepad.connected()` | `[int]` — ids of connected pads |
+| `gamepad.is_connected(pad: int)` / `just_connected` / `just_disconnected` | `bool` |
+| `gamepad.name(pad: int)` | `str` — device name (`""` if not connected) |
+| `gamepad.button_down(pad: int, button: str)` / `button_pressed` / `button_released` | `bool` |
+| `gamepad.any_pressed(button: str)` | `bool` — pressed on any pad ("press Start to join") |
+| `gamepad.axis(pad: int, axis: str)` | `float` — raw value, no deadzone |
+| `gamepad.stick(pad: int, stick: str, deadzone: float)` | `vec2` — `"left"` or `"right"` stick with a radial deadzone (0-0.95) |
+| `gamepad.rumble(pad: int, strength: float, seconds: float)` | Vibrate (strength 0..1, at most 10 s; 0 stops). Silently ignored for pads without force feedback. |
+
+Pad ids outside 0-7 and unknown button/axis names are script errors;
+querying a slot without a pad returns `false` / `0`.
 
 ## `time`
 
 `time.delta()`, `time.elapsed()`, `time.frame() -> int`,
 `time.fixed_delta()`, `time.scale()`, `time.set_scale(s: float)` (0 pauses
 gameplay time).
+
+`time.unscaled_delta()` and `time.unscaled_elapsed()` are real seconds that
+ignore the time scale (with the same clamping of long hitches as `delta`):
+use them for pause menus, UI animations and anything that must keep moving
+while the game is paused.
+
+```spark
+var paused = false
+fn on_update(dt: float) {
+    if input.key_pressed("Escape") {
+        paused = not paused
+        if paused { time.set_scale(0.0) } else { time.set_scale(1.0) }
+    }
+    if paused {
+        let pulse = 0.5 + 0.5 * math.sin(time.unscaled_elapsed() * 4.0)
+        ui.text_alpha("PAUSED", ui.screen_size() * 0.5, 48.0, vec3(1, 1, 1), pulse)
+    }
+}
+```
 
 `time.fixed_alpha() -> float` is the fraction (0..1) of a fixed step that
 has passed since the last physics step. Rendered frames usually fall between
@@ -194,9 +348,16 @@ Drawn over the game view every frame (commands are cleared at the start of
 each frame, so draw from `on_update`). Positions are pixels from the top-left
 of the view; colors are display RGB in 0..1.
 
+HUD pixels are *logical* pixels: on a HiDPI display (scale factor 2) the
+player maps one HUD pixel to two physical pixels, so text and bars keep
+their size instead of shrinking. `ui.screen_size()` and
+`input.mouse_position()` use the same logical units, so layouts written
+against them work at every scale.
+
 | Function | Description |
 |----------|-------------|
-| `ui.screen_size() -> vec2` | Size of the game view in pixels. |
+| `ui.screen_size() -> vec2` | Size of the game view in (logical) pixels. |
+| `ui.scale_factor() -> float` | Physical pixels per HUD pixel (1 on standard displays, 2 on typical HiDPI ones). |
 | `ui.text(text: str, pos: vec2, size: float, color: vec3)` | Text with its top-left at `pos`; `size` is the font height in pixels. |
 | `ui.text_centered(...)` / `ui.text_right(...)` | Same, anchored at the top-centre / top-right. |
 | `ui.text_alpha(text: str, pos: vec2, size: float, color: vec3, alpha: float)` | Like `ui.text` with opacity (`alpha` clamped to 0..1) — fading messages and damage numbers. |
@@ -232,6 +393,85 @@ any reload cost.
 | `env.bloom_intensity()` / `env.set_bloom_intensity(v: float)` | `float` | Bloom strength. |
 
 Values must be finite; negative values are clamped to 0.
+
+## `save` and `prefs`
+
+Persistent data. `save.*` edits a working *save game* that is written to a
+named slot with `save.commit(slot)` and replaced by `save.load(slot)`;
+`prefs.*` edits the player's *preferences* (one set shared by all slots),
+written with `prefs.save()` (the player also saves changed preferences when
+the game exits). Exported games store both in the per-user data directory
+(`%APPDATA%\Ember\<game>`, `~/Library/Application Support/Ember/<game>`,
+`~/.local/share/ember/<game>`; the folder name comes from the manifest's
+`identifier`, or its `name`); writes are atomic, so a crash mid-save keeps
+the previous save. In the editor, play mode uses an in-memory store unless
+configured otherwise (see `save.mode` in [rpc.md](rpc.md)).
+
+Both modules have the same typed key/value functions for `int`, `float`,
+`bool`, `str`, `vec2` and `vec3`:
+
+| Function | Description |
+|----------|-------------|
+| `save.set_int(key: str, value: int)` (`set_float`, `set_bool`, `set_str`, `set_vec2`, `set_vec3`) | Store a value. Floats must be finite; strings at most 64 KiB; at most 4096 keys. |
+| `save.get_int(key: str, default: int) -> int` (`get_float`, ...) | The value, or `default` if the key is missing. Reading a key as the wrong type is an error. |
+| `save.has(key: str) -> bool` / `save.type_of(key: str) -> str` | Presence / stored type name (`""` if missing). |
+| `save.remove(key: str) -> bool` / `save.keys() -> [str]` / `save.clear()` | |
+| `save.commit(slot: str) -> bool` | Write the working save to a slot. |
+| `save.load(slot: str) -> bool` | Replace the working save with a slot; `false` if it does not exist or is damaged. |
+| `save.exists(slot: str) -> bool` / `save.delete(slot: str) -> bool` / `save.list() -> [str]` | Slot management. |
+| `prefs.set_*` / `prefs.get_*` / `prefs.has` / `prefs.type_of` / `prefs.remove` / `prefs.keys` / `prefs.clear` | Same as above, on the preferences. |
+| `prefs.save() -> bool` / `prefs.reload() -> bool` | Write the preferences / discard unsaved changes. |
+
+Slot names are 1-64 characters of ASCII letters, digits, `_` and `-` (not a
+Windows device name such as `CON`); anything else — `../x`, spaces, dots —
+is a script error, as are invalid keys and values. Problems with the
+player's disk or files (I/O errors, a truncated or corrupt slot) are not:
+the call returns `false` and the reason is logged, so the game can offer a
+new game instead.
+
+```spark
+fn on_start() {
+    if save.load("slot1") {
+        self.position = save.get_vec3("checkpoint", self.position)
+    }
+    audio.set_master_volume(prefs.get_float("volume", 1.0))
+}
+
+fn on_collision(other: entity) {
+    if other.has_tag("checkpoint") {
+        save.set_vec3("checkpoint", other.world_position)
+        save.set_int("coins", save.get_int("coins", 0) + 1)
+        if not save.commit("slot1") {
+            debug.warn("could not save the game")
+        }
+    }
+}
+```
+
+## `display`
+
+Window settings for settings menus. Requests are validated immediately and
+applied by the player after the frame; headless and in the editor they are
+only recorded, so menus are testable. Persist the player's choice in
+`prefs` and re-apply it in `on_start`.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `display.fullscreen()` / `display.set_fullscreen(mode: str)` | `str` | `"windowed"`, `"borderless"` (desktop resolution) or `"exclusive"` (the video mode matching `display.size()`; falls back to borderless when the monitor has no such mode). |
+| `display.size()` / `display.set_size(width: int, height: int)` | `vec2` | Window size (or exclusive video mode) in physical pixels, 320-16384 per side. |
+| `display.vsync()` / `display.set_vsync(on: bool)` | `bool` | Synchronize presentation with the display. |
+| `display.cursor_visible()` / `display.set_cursor_visible(visible: bool)` | `bool` | Show or hide the OS cursor (a locked cursor is always hidden). |
+| `display.resolutions()` | `[vec2]` | Resolutions of the current monitor, largest first (empty without a window). |
+
+```spark
+fn on_start() {
+    display.set_fullscreen(prefs.get_str("display.mode", "windowed"))
+    let r = display.resolutions()
+    if r.len() > 0 and prefs.get_str("display.mode", "") == "exclusive" {
+        display.set_size(int(r[0].x), int(r[0].y))
+    }
+}
+```
 
 ## `scene`, `game`, `debug`
 

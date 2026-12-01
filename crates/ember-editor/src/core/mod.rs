@@ -16,6 +16,10 @@ use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
 use crate::camera::EditorCamera;
 use crate::history::{Change, History, Snapshot};
 
+mod gameplay;
+
+pub use gameplay::{MAX_TYPED_TEXT, PlaySaveMode, PlaySaves};
+
 /// Errors from editor operations (reported to users and RPC clients).
 #[derive(Debug, thiserror::Error)]
 pub enum EditorError {
@@ -84,6 +88,7 @@ pub struct EditorCore {
     pending: Option<(String, Snapshot)>,
     play_log_seq: u64,
     audio_enabled: bool,
+    play_saves: PlaySaves,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -134,6 +139,7 @@ impl EditorCore {
             pending: None,
             play_log_seq: 0,
             audio_enabled: true,
+            play_saves: PlaySaves::default(),
             manifest,
         };
         let startup = core.manifest.startup_scene.clone();
@@ -420,7 +426,8 @@ impl EditorCore {
         self.write_asset_bytes(path, text.as_bytes())
     }
 
-    /// Writes a binary asset inside the project (creating directories).
+    /// Writes a binary asset inside the project (creating directories). The
+    /// write is atomic (temporary file + rename).
     pub fn write_asset_bytes(&mut self, path: &str, bytes: &[u8]) -> EditorResult<()> {
         let normalized = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
         // Hidden files and directories (.git, .ember, ...) are tool state,
@@ -439,7 +446,8 @@ impl EditorCore {
             std::fs::create_dir_all(dir)
                 .map_err(|e| EditorError::Io(format!("{}: {e}", dir.display())))?;
         }
-        std::fs::write(&full, bytes)
+        // Atomic: a crash mid-save keeps the previous scene/script intact.
+        ember_runtime::core::fsutil::atomic_write(&full, bytes)
             .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))
     }
 
@@ -517,6 +525,7 @@ impl EditorCore {
         let assets: Arc<dyn AssetSource> = self.assets.clone();
         let mut sim = Simulation::new(&self.scene_file(), assets, audio, &self.manifest.simulation)
             .map_err(EditorError::State)?;
+        sim.set_save_backend(self.play_save_backend()?);
         sim.start();
         self.play_log_seq = 0;
         self.play = Some(PlayState { sim, paused: false });
