@@ -25,6 +25,10 @@ impl MemAssets {
         let version = files.get(path).map(|(_, v)| v + 1).unwrap_or(1);
         files.insert(path.to_string(), (text.as_bytes().to_vec(), version));
     }
+
+    fn remove(&self, path: &str) {
+        self.files.lock().unwrap().remove(path);
+    }
 }
 
 impl AssetSource for MemAssets {
@@ -139,16 +143,10 @@ fn instantiate_links_and_maps_every_entity() {
     assert_eq!(w.parent(bulb), Some(inst));
     assert_eq!(w.name(bulb), "Bulb");
     assert_eq!(w.get::<Transform>(inst).unwrap().translation, Vec3::X);
-    // The transform is the only override.
+    // The root's translation is its placement, not an override.
     cache.sync_instance(&mut w, inst).unwrap();
     let data = inst_of(&w, inst);
-    assert_eq!(data.overrides.len(), 1);
-    assert_eq!(
-        data.overrides["1"].set["transform"]
-            .keys()
-            .collect::<Vec<_>>(),
-        vec!["translation"]
-    );
+    assert!(data.overrides.is_empty(), "{:?}", data.overrides);
     // Unlinked instances are plain copies.
     let plain = cache.instantiate(&mut w, &path, None, None, false).unwrap();
     assert!(!w.has::<PrefabInstance>(plain));
@@ -656,10 +654,13 @@ fn unpack_breaks_the_link() {
     assert_eq!(inst.path, lamp);
     assert_eq!(inst.entities["2"], bulb_a);
     assert!(inst.overrides["2"].set.contains_key("point_light"));
-    assert!(inst.overrides["1"].set.contains_key("transform"));
-    // Rebuilding the unpacked lamp keeps the state.
+    // The lamp's position in the street is its placement, not an override.
+    assert!(!inst.overrides.contains_key("1"), "{:?}", inst.overrides);
+    let placed = *w.get::<Transform>(lamp_a).unwrap();
+    // Rebuilding the unpacked lamp keeps the state and the placement.
     cache.rebuild_instance(&mut w, lamp_a).unwrap();
     assert_eq!(w.get::<PointLight>(bulb_a).unwrap().range, 7.0);
+    assert_eq!(*w.get::<Transform>(lamp_a).unwrap(), placed);
     // Unpacking completely leaves plain entities.
     assert!(cache.unpack(&mut w, lamp_a, true).unwrap().is_empty());
     assert!(!w.has::<PrefabInstance>(lamp_a));
@@ -789,6 +790,7 @@ fn missing_prefab_keeps_instance_data() {
             },
         )]),
         removed: BTreeSet::new(),
+        ..PrefabInstance::default()
     };
     w.insert(r, inst.clone()).unwrap();
     let errors = cache.materialize_instances(&mut w);
@@ -865,3 +867,5 @@ fn unchanged_files_are_not_reported_as_changed() {
     assets.write(&lamp, &text.replace("Lamp", "Lantern"));
     assert_eq!(cache.changed_paths(), vec![lamp]);
 }
+
+mod regressions;

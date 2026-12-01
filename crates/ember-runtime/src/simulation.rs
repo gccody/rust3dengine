@@ -129,7 +129,8 @@ impl Simulation {
         audio: Audio,
         settings: &SimulationSettings,
     ) -> Result<Self, String> {
-        let text = assets.read_string(path).map_err(|e| e.to_string())?;
+        let text = ember_core::scene::read_scene_text(assets.as_ref(), path)
+            .map_err(|e| format!("{path}: {e}"))?;
         let (scene, warnings) =
             SceneFile::from_ron_with_warnings(&text).map_err(|e| format!("{path}: {e}"))?;
         let mut sim = Self::new(&scene, assets, audio, settings)?;
@@ -232,7 +233,14 @@ impl Simulation {
         self.state.rumble_requests.clear();
         self.state.time.advance(real_dt);
         self.state.input.set_fixed_context(false);
-        self.state.actions.update(&self.state.input);
+        // UI input first: clicks on UI are captured before gameplay (scripts and input
+        // actions) sees them, and the `on_ui_*` hooks run before this frame's updates.
+        crate::ui::begin_frame(&mut self.state);
+        self.update_actions();
+        if !self.state.ui_system.events().is_empty() {
+            self.dispatch_ui_events();
+            self.process_lifecycle();
+        }
         let steps = self.stepper.advance(self.state.time.delta);
         for _ in 0..steps {
             self.fixed_step();
@@ -268,6 +276,8 @@ impl Simulation {
         // a hitch): fades and menu sounds continue while the game is paused;
         // pausable buses freeze instead.
         self.sync_audio(real_dt);
+        // The UI is laid out and drawn from the frame's final state.
+        crate::ui::end_frame(&mut self.state);
         self.state.input.end_frame();
         if let Some(path) = self.state.requested_scene.take() {
             // A synchronous load wins over one in flight.
@@ -296,6 +306,55 @@ impl Simulation {
     pub fn step_frames(&mut self, frames: u32, dt: f64) {
         for _ in 0..frames {
             self.frame(dt);
+        }
+    }
+
+    /// Updates the input actions from the input the UI did not consume.
+    fn update_actions(&mut self) {
+        let state = &mut self.state;
+        match state.ui_system.unconsumed_input(&state.input) {
+            Some(view) => state.actions.update(&view),
+            None => state.actions.update(&state.input),
+        }
+    }
+
+    /// Delivers this frame's UI events to the `on_ui_*` hooks: each goes to the element's own
+    /// script if it defines the hook, otherwise to the nearest ancestor whose script does.
+    fn dispatch_ui_events(&mut self) {
+        use crate::ui::UiEvent;
+        let events = self.state.ui_system.events().to_vec();
+        for ev in events {
+            let (hook, args) = match &ev {
+                UiEvent::Click(e) => (Hook::UiClick, vec![Value::Entity(e.0)]),
+                UiEvent::Hover(e, on) => {
+                    (Hook::UiHover, vec![Value::Entity(e.0), Value::Bool(*on)])
+                }
+                UiEvent::ValueChanged(e, v) => (
+                    Hook::UiValueChanged,
+                    vec![Value::Entity(e.0), Value::Float(f64::from(*v))],
+                ),
+                UiEvent::TextChanged(e, t) => {
+                    (Hook::UiTextChanged, vec![Value::Entity(e.0), Value::str(t)])
+                }
+                UiEvent::Submit(e, t) => (Hook::UiSubmit, vec![Value::Entity(e.0), Value::str(t)]),
+                UiEvent::Focus(e, on) => {
+                    (Hook::UiFocus, vec![Value::Entity(e.0), Value::Bool(*on)])
+                }
+                UiEvent::Cancel(e) => (Hook::UiCancel, vec![Value::Entity(e.0)]),
+            };
+            let mut target = Some(ev.entity());
+            let mut depth = 0;
+            while let Some(t) = target {
+                if depth > 256 || !self.state.is_alive(t) {
+                    break;
+                }
+                if self.scripts.has_hook(&self.state, t, hook) {
+                    self.scripts.call(&mut self.state, t, hook, &args);
+                    break;
+                }
+                target = self.state.world.parent(t);
+                depth += 1;
+            }
         }
     }
 
@@ -345,7 +404,7 @@ impl Simulation {
         let fixed = self.stepper.step();
         // Everything in a fixed step reads the fixed-step input layer.
         self.state.input.set_fixed_context(true);
-        self.state.actions.update(&self.state.input);
+        self.update_actions();
         self.scripts
             .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
         self.update_navigation(fixed);
@@ -671,7 +730,52 @@ impl Simulation {
             decoded: _,
             clips,
         } = prepared;
-        let persistent = persistent_entities(&self.state.world);
+        let survivors = persistent_entities(&self.state.world);
+        // Persistent entities need fresh ids for the incoming scene above
+        // everything used so far; refuse before anything runs if they would
+        // not fit, so the running scene stays untouched.
+        if !survivors.is_empty()
+            && self
+                .state
+                .world
+                .next_id()
+                .0
+                .checked_add(incoming.len() as u64 + survivors.len() as u64)
+                .is_none_or(|end| end > EntityId::MAX.0)
+        {
+            self.state.log.error(
+                "engine",
+                format!("cannot load scene {path}: entity ids exhausted"),
+            );
+            return;
+        }
+        // on_destroy, once, for every instance that goes away (id order).
+        // It runs before persistent entities are copied, so whatever it
+        // changes on them (results saved to a game manager on level exit)
+        // is carried over.
+        let had_job = self.state.is_loading_scene();
+        let doomed: Vec<EntityId> = self
+            .state
+            .instances
+            .keys()
+            .copied()
+            .filter(|id| !survivors.contains(id))
+            .collect();
+        for &id in &doomed {
+            self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
+        }
+        let doomed_set: std::collections::HashSet<EntityId> = doomed.iter().copied().collect();
+        for id in doomed {
+            self.state.instances.remove(&id);
+            self.scripts.forget(id);
+        }
+        // What survives is decided now (on_destroy may have marked or
+        // spawned entities), except that entities whose scripts were just
+        // destroyed never survive.
+        let mut persistent: BTreeSet<EntityId> = persistent_entities(&self.state.world)
+            .into_iter()
+            .filter(|id| !doomed_set.contains(id))
+            .collect();
         if !persistent.is_empty() {
             // Fresh ids above everything used so far, so ids held by
             // surviving scripts never name an entity of the new scene.
@@ -681,28 +785,29 @@ impl Simulation {
             {
                 Ok(w) => incoming = w,
                 Err(e) => {
-                    self.state
-                        .log
-                        .error("engine", format!("cannot load scene {path}: {e}"));
-                    return;
+                    // Only id exhaustion caused by on_destroy itself gets
+                    // here: the switch goes on without persistent entities.
+                    self.state.log.error(
+                        "engine",
+                        format!("scene {path}: persistent entities dropped: {e}"),
+                    );
+                    let kept: Vec<EntityId> = self
+                        .state
+                        .instances
+                        .keys()
+                        .copied()
+                        .filter(|id| persistent.contains(id))
+                        .collect();
+                    for &id in &kept {
+                        self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
+                    }
+                    for id in kept {
+                        self.state.instances.remove(&id);
+                        self.scripts.forget(id);
+                    }
+                    persistent.clear();
                 }
             }
-        }
-        // on_destroy, once, for every instance that goes away (id order).
-        let had_job = self.state.is_loading_scene();
-        let doomed: Vec<EntityId> = self
-            .state
-            .instances
-            .keys()
-            .copied()
-            .filter(|id| !persistent.contains(id))
-            .collect();
-        for &id in &doomed {
-            self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
-        }
-        for id in doomed {
-            self.state.instances.remove(&id);
-            self.scripts.forget(id);
         }
         // Scene loads requested from `on_destroy` during a switch are
         // ignored.
@@ -735,6 +840,8 @@ impl Simulation {
         // Scene-specific state of everything that goes away.
         self.state.messages.clear();
         self.state.navigation.reset();
+        // Focus, hover and layout refer to the old scene's ids.
+        self.state.ui_system.reset();
         self.state
             .animation
             .retain_players(|id| persistent.contains(&id));

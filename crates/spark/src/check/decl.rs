@@ -40,6 +40,14 @@ pub(crate) enum PendingType {
     Enum(EnumDecl),
 }
 
+/// Kinds of module members (for "did you mean `util.x`?").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Member {
+    Func,
+    Type,
+    Const,
+}
+
 /// What a static path (`util`, `State`, `util.State`) names.
 #[derive(Clone, Debug)]
 pub(super) enum StaticPath {
@@ -65,6 +73,14 @@ impl<'r, C> Checker<'r, C> {
     /// with an import alias, type or constant.
     pub(super) fn check_unique_name(&mut self, ident: &Ident, kind: &str) -> bool {
         let name = ident.name.as_str();
+        let unit = self.unit();
+        if unit.imports.is_empty()
+            && unit.types.is_empty()
+            && unit.consts.is_empty()
+            && self.pending_types.is_empty()
+        {
+            return true;
+        }
         let clash = if self.unit().imports.contains_key(name) {
             Some("an imported module")
         } else if self.unit().types.contains_key(name) || self.pending_types.contains_key(name) {
@@ -124,24 +140,43 @@ impl<'r, C> Checker<'r, C> {
     /// and rejects per-instance state in imported modules.
     pub(super) fn declare_items(&mut self, program: &Program) {
         self.pending_types.clear();
-        // Function names are known before the functions are declared, for
-        // the "cannot be called in a constant" message.
-        self.fn_names_ahead = program
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Fn(f) => Some(f.name.name.clone()),
-                Item::Global(_) => None,
-            })
-            .collect();
-        self.vars_ahead = program
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Global(g) if !g.constant && self.is_root() => Some(g.name.name.clone()),
-                _ => None,
-            })
-            .collect();
+        // Function and variable names are known before they are declared,
+        // for the "cannot be used in a constant" messages. Only needed when
+        // the file has constants or types (the only constant contexts).
+        self.consts_ahead.clear();
+        let has_const_context = !program.types.is_empty()
+            || program
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Global(g) if g.constant || !self.is_root()));
+        self.fn_names_ahead.clear();
+        self.vars_ahead.clear();
+        if has_const_context {
+            self.fn_names_ahead = program
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Fn(f) => Some(f.name.name.clone()),
+                    Item::Global(_) => None,
+                })
+                .collect();
+            self.vars_ahead = program
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Global(g) if !g.constant && self.is_root() => Some(g.name.name.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.consts_ahead = program
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Global(g) if g.constant || !self.is_root() => Some(g.name.name.clone()),
+                    _ => None,
+                })
+                .collect();
+        }
         for decl in &program.types {
             let name = decl.name();
             let pending = match decl {
@@ -178,7 +213,7 @@ impl<'r, C> Checker<'r, C> {
                 Decl::Type(name) => {
                     let _ = self.build_type(&name.name, name.span);
                 }
-                Decl::Global(g) if g.constant => self.declare_const(g),
+                Decl::Global(g) if g.constant => self.declare_const_tracked(g),
                 Decl::Global(g) if !self.is_root() => {
                     if g.mutable || g.export {
                         self.push_diag(
@@ -194,7 +229,7 @@ impl<'r, C> Checker<'r, C> {
                             ),
                         );
                     } else {
-                        self.declare_const(g);
+                        self.declare_const_tracked(g);
                     }
                 }
                 _ => {}
@@ -456,6 +491,83 @@ impl<'r, C> Checker<'r, C> {
         ))
     }
 
+    /// Declares a constant and remembers it as failed if its declaration
+    /// had an error, so that its uses are not reported again.
+    fn declare_const_tracked(&mut self, g: &GlobalDecl) {
+        let name = &g.name.name;
+        let existed = self.unit().consts.contains_key(name);
+        self.declare_const(g);
+        self.consts_ahead.remove(name);
+        if !existed && !self.unit().consts.contains_key(name) {
+            let cur = self.cur;
+            self.units[cur].failed_consts.insert(name.clone());
+        }
+    }
+
+    /// `alias.name` if an imported module declares a member `name` of the
+    /// given kind (the first such import, by alias).
+    pub(super) fn imported_member(&self, name: &str, kind: Member) -> Option<String> {
+        let unit = self.unit();
+        if unit.imports.is_empty() {
+            return None;
+        }
+        let mut aliases: Vec<(&String, &usize)> = unit.imports.iter().collect();
+        aliases.sort();
+        aliases.into_iter().find_map(|(alias, &u)| {
+            let target = &self.units[u];
+            let found = match kind {
+                Member::Func => target.funcs.contains_key(name),
+                Member::Type => target.types.contains_key(name),
+                Member::Const => target.consts.contains_key(name),
+            };
+            found.then(|| format!("{alias}.{name}"))
+        })
+    }
+
+    /// "add the import" help when `name` is the default alias of a module
+    /// that the program loads (through another import) but the current
+    /// unit does not import.
+    pub(super) fn missing_import_help(&self, name: &str) -> Option<String> {
+        let unit = self.unit();
+        if unit.imports.contains_key(name) {
+            return None;
+        }
+        let mut paths: Vec<&str> = self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.cur)
+            .map(|(_, u)| &*u.path)
+            .filter(|p| {
+                let file = p.rsplit('/').next().unwrap_or(p);
+                file.split('.').next() == Some(name)
+            })
+            .collect();
+        paths.sort_unstable();
+        let path = paths.first()?;
+        Some(format!(
+            "help: module `{name}` is not imported by this script; add `import \"{path}\"`"
+        ))
+    }
+
+    /// `Enum.Variant` if an enum of the current unit has a variant `name`
+    /// (for a variant written without its enum).
+    pub(super) fn variant_named(&self, name: &str) -> Option<String> {
+        let mut found: Vec<String> = self
+            .unit()
+            .types
+            .iter()
+            .filter_map(|(tname, t)| match t {
+                NamedType::Enum(e) if e.variant_index(name).is_some() => {
+                    Some(format!("{tname}.{name}"))
+                }
+                _ => None,
+            })
+            .collect();
+        found.sort();
+        found.into_iter().next()
+    }
+
     /// Declares a `const` (or a `let` of an imported module).
     fn declare_const(&mut self, g: &GlobalDecl) {
         if self.unit().consts.contains_key(&g.name.name) {
@@ -530,11 +642,12 @@ impl<'r, C> Checker<'r, C> {
         let mut pending = Vec::new();
         for item in &program.items {
             if let Item::Fn(f) = item {
-                let idx = self.declare_fn(f, None);
+                let (sig, ok) = self.declare_fn(f, None);
                 pending.push(PendingFn {
                     unit: self.cur,
                     decl: f,
-                    idx,
+                    idx: ok.then_some(sig),
+                    sig,
                     method: None,
                 });
             }
@@ -569,8 +682,8 @@ impl<'r, C> Checker<'r, C> {
                     ok = false;
                 }
                 let recv = (ty.clone(), m.mutating);
-                let idx = self.declare_fn(&m.func, Some(&recv));
-                let idx = idx.filter(|_| ok);
+                let (sig, declared) = self.declare_fn(&m.func, Some(&recv));
+                let idx = (ok && declared).then_some(sig);
                 if let Some(func) = idx {
                     self.methods.entry(key).or_default().insert(
                         mname.name.clone(),
@@ -584,6 +697,7 @@ impl<'r, C> Checker<'r, C> {
                     unit: self.cur,
                     decl: &m.func,
                     idx,
+                    sig,
                     method: Some(recv),
                 });
             }
@@ -641,7 +755,8 @@ impl<'r, C> Checker<'r, C> {
                 self.unknown_type(name, None, t.span);
                 None
             }
-            TypeExprKind::Qualified(module, name) => {
+            TypeExprKind::Qualified(path) => {
+                let (module, name) = &**path;
                 let Some(&u) = self.unit().imports.get(&module.name) else {
                     let suggestion =
                         did_you_mean(&module.name, self.unit().imports.keys().map(String::as_str));
@@ -696,6 +811,16 @@ impl<'r, C> Checker<'r, C> {
                 self.units[u].types.keys().cloned().collect(),
             ),
             None => {
+                if let Some(q) = self.imported_member(name, Member::Type) {
+                    self.push_diag(
+                        Diagnostic::error(format!("unknown type `{name}`"), span).with_note(
+                            format!(
+                                "help: did you mean `{q}`? Imported names need their module prefix"
+                            ),
+                        ),
+                    );
+                    return;
+                }
                 let mut c: Vec<String> = Type::BUILTIN_NAMES
                     .iter()
                     .map(|s| (*s).to_string())
@@ -740,6 +865,12 @@ impl<'r, C> Checker<'r, C> {
     pub(super) fn static_path(&mut self, e: &Expr) -> Option<StaticPath> {
         match &e.kind {
             ExprKind::Ident(name) => {
+                let unit = self.unit();
+                // Most scripts import nothing and declare no types.
+                if unit.imports.is_empty() && unit.types.is_empty() && self.pending_types.is_empty()
+                {
+                    return None;
+                }
                 if self.is_variable(name) {
                     return None;
                 }

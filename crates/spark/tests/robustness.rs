@@ -312,6 +312,42 @@ fn worst_case_legal_nesting_fits_in_a_small_stack() {
     assert_eq!(handle.join().expect("no stack overflow"), Some(381));
 }
 
+/// Guards against compile-time regressions without depending on the
+/// machine's speed: compiling must stay within a fixed factor of tokenizing
+/// the same source (both measured as the best of several runs).
+#[test]
+fn compile_time_stays_proportional_to_lexing() {
+    let src = generate_script(6000);
+    let (reg, _) = registry();
+    let best = |f: &mut dyn FnMut()| {
+        (0..11)
+            .map(|_| {
+                let t = Instant::now();
+                f();
+                t.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    let lex = best(&mut || {
+        std::hint::black_box(spark::lexer::tokenize(&src));
+    });
+    let full = best(&mut || {
+        std::hint::black_box(compile(&src, "big.spark", &reg).expect("compiles"));
+    });
+    let ratio = full.as_secs_f64() / lex.as_secs_f64().max(1e-9);
+    eprintln!("compile/lex ratio: {ratio:.2} ({full:?} / {lex:?})");
+    assert!(
+        ratio < MAX_COMPILE_TO_LEX_RATIO,
+        "compiling took {ratio:.1}x as long as lexing ({full:?} vs {lex:?})"
+    );
+}
+
+/// The ratio measured when the guard was added was about 4.7 (debug test
+/// profile, best of 11); the bound allows ~25% for noise, so a regression
+/// of that size fails.
+const MAX_COMPILE_TO_LEX_RATIO: f64 = 6.0;
+
 #[test]
 fn deeply_nested_type_chains_are_rejected_without_overflow() {
     // Long chains of structs, declared forwards (built recursively on

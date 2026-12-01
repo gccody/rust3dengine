@@ -48,7 +48,9 @@ fn helper(a: float, b: float) -> float { return a * b }   // params need types
 * Builtins: `print`, `assert`, `math.*` (`sin cos sqrt abs floor clamp lerp
   pow min max random random_range pi …`), `vec3.up/forward/…`, vector methods
   `length normalized dot cross distance lerp`, quat `inverse slerp rotate
-  to_euler`, `quat.from_axis_angle`, `quat.look_rotation`.
+  to_euler`, `quat.from_axis_angle`, `quat.look_rotation`; strings `len
+  contains starts_with ends_with to_upper to_lower find substring replace
+  split`, `[str].join(sep)`, `a.copy()`/`m.copy()` (deep copies).
 
 ## Structured data, modules and messages
 
@@ -127,12 +129,25 @@ model.play_animation("walk")  crossfade_animation("run", 0.25)  play_animation_l
 animation_time / animation_speed (properties)  animation_clip()  animation_playing()  animation_clips()
 add_animation_event("walk", "step", 0.4) -> fn on_animation_event(name: str)  set_morph_weight(i, w)
 tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, "sine_in_out")
+ui.text/rect/image/button(...) (immediate HUD)   retained UI entities (docs/ui.md):
+fn on_ui_click(e: entity)  on_ui_value_changed(e, v: float)  on_ui_text_changed(e, t: str)  on_ui_submit(e, t: str)
+on_ui_hover(e, entered: bool)  on_ui_focus(e, focused: bool)  on_ui_cancel(e)   (bubble to the nearest ancestor script)
+ui.set_text(e, s) set_value(e, v) set_on(e, b) set_fill(e, f) set_visible(e, b) focus(e) pointer_over_ui()
 scene.load_async(path)  scene.progress()  scene.is_loading()  self.persistent = true
 scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
 ```
 
 ## Patterns
 
+* **Menus and HUDs:** build them from UI entities (editor presets or
+  `ui.create` over RPC), put one script on the canvas that handles every
+  widget's `on_ui_*` hook, call `ui.focus(first_button)` in `on_start` for
+  keyboard players, and toggle screens with `ui.set_visible`. Clicks on UI
+  never reach `input.mouse_*`. See `projects/sandbox/scripts/ui_menu.spk`.
+
+* **Movement with physics:** apply forces in `on_fixed_update`, read input
+  edges (`key_pressed`) in `on_update` (fixed steps may run 0 or 2 times per
+  frame and would miss/duplicate edges).
 * **Movement with physics:** apply forces and read input in
   `on_fixed_update`; edges (`key_pressed`, `action_pressed`) are tracked per
   fixed step there, so each press is seen exactly once whatever the frame
@@ -199,7 +214,13 @@ scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
   entity. Calling a `mut fn` needs a `var` (not `let`, a parameter or a
   temporary).
 * Structs are values: `let e = enemies[i]; e.hp -= 1` changes a copy — write
-  `enemies[i].hp -= 1`. Arrays and maps are references.
+  `enemies[i].hp -= 1`. Arrays and maps are references, also inside a
+  copied struct: take a snapshot with `saved = items.copy()`.
+* A `mut fn` works on a copy of its receiver that is written back when it
+  returns; a method that replaces the array or map holding its own receiver
+  (`arr.clear()` inside `arr[0].update()`) is a runtime error.
+* `A(x) | B(x) => use(x)` works when every alternative binds the same names
+  with the same types.
 * A struct or enum cannot contain itself (even through arrays); store an
   index or an entity instead.
 * `m[key]` on a missing key is a runtime error; use `m.get(key, default)`

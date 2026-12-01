@@ -28,6 +28,19 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
 | `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
 | `fn on_destination_reached()` | This entity's nav agent reached the end of its path (once per `set_destination`; see [Navigation](#navigation)). Runs in the fixed step, after `on_fixed_update`. |
+| `fn on_ui_click(e: entity)` | UI button or toggle `e` was clicked (or submitted with Enter/Space while focused). See [Retained UI](#retained-ui). |
+| `fn on_ui_hover(e: entity, entered: bool)` | The pointer entered or left interactive UI element `e`. |
+| `fn on_ui_value_changed(e: entity, value: float)` | The player moved slider `e` (its new value) or flipped toggle `e` (1 or 0). |
+| `fn on_ui_text_changed(e: entity, text: str)` | The player edited text field `e`. |
+| `fn on_ui_submit(e: entity, text: str)` | Enter was pressed in text field `e` (editing ends). |
+| `fn on_ui_focus(e: entity, focused: bool)` | UI element `e` gained or lost keyboard focus. |
+| `fn on_ui_cancel(e: entity)` | Escape was pressed while `e` had focus (a text field also stops editing). |
+
+UI hooks run at the start of the frame, before `on_fixed_update` and
+`on_update`, on the script of the element itself or, if it has none that
+defines the hook, of its nearest ancestor that does — so one script on a
+menu's canvas can handle every widget of the menu (compare `e` with the
+widgets it found in `on_start`).
 
 Script globals are per entity: each entity running the script has its own
 copy. `export var` globals appear in the editor inspector and can be
@@ -84,6 +97,33 @@ recompiles every script that imports it; running instances keep their state,
 and struct values whose layout changed keep the fields that still exist
 (new fields take their defaults; the log lists what changed).
 
+## Strings, arrays and maps
+
+The full list of builtin methods is in the
+[language reference](spark/spec.md#94-methods). Text and collection helpers
+that game code uses most:
+
+| Call | Result |
+|------|--------|
+| `s.find(sub)` | Character index of the first `sub` in `s`, or `-1`. |
+| `s.substring(start, end)` | Characters `start..end` (end excluded); error unless `0 <= start <= end <= s.len()`. |
+| `s.replace(from, to)` | `s` with every `from` replaced by `to`. |
+| `s.split(sep)` | `[str]` of the parts between the separators. |
+| `parts.join(sep)` | The `[str]` elements joined with `sep`. |
+| `a.copy()`, `m.copy()` | A deep copy of an array or map: changing it never changes the original (assignment shares arrays and maps). |
+| `a & b`, `a \| b`, `a ^ b`, `a << n`, `a >> n` | Bitwise operators on `int`s (layer masks, packed flags); `n` must be in `0..=63`. |
+
+```spark
+let fields = "name=Ada;level=3".split(";")
+var values: {str: str} = {}
+for f in fields {
+    let eq = f.find("=")
+    values[f.substring(0, eq)] = f.substring(eq + 1, f.len())
+}
+var inventory = ["sword", "rope"]
+let snapshot = inventory.copy()      // later pushes to `inventory` do not show up here
+```
+
 ## Messages between entities
 
 Scripts talk to each other with typed messages instead of reading and
@@ -120,7 +160,9 @@ fn on_message(msg: Alarm, from: entity) {
   were sent. Broadcasts reach scripts in ascending entity order. Messages
   sent by `on_message` handlers are delivered in the same frame.
 * Messages to destroyed entities are dropped silently. The value is copied
-  when it is sent, so later changes by the sender are not seen.
+  when it is sent, so later changes by the sender are not seen, and every
+  receiver of a broadcast gets its own copy (one receiver changing an array
+  in the message never affects another).
 * **Budgets:** every `on_message` call has the normal per-hook instruction
   budget; a script can send at most 1024 messages per hook call, and a frame
   processes at most 4096 messages and 16384 deliveries (the rest are dropped
@@ -391,6 +433,14 @@ released and the sticks return to rest.
 
 Pad ids outside 0-7 and unknown button/axis names are script errors;
 querying a slot without a pad returns `false` / `0`.
+
+The UI consumes the input it uses: a mouse button pressed over a UI element
+that receives hits reads as up through `input.mouse_*` until it is released
+(clicking a button never also fires the weapon), the wheel reads as zero
+while it scrolls a UI scroll view, and every key reads as up while a UI text
+field is being edited (`input.text()` is then empty too). Input actions see
+the same filtered input. `ui.pointer_over_ui()` tells whether the pointer is
+over UI.
 
 ## `time`
 
@@ -725,6 +775,60 @@ against them work at every scale.
 | `ui.line(a: vec2, b: vec2, width: float, color: vec3)` | Line segment. |
 | `ui.circle(center: vec2, radius: float, color: vec3, alpha: float)` | Filled circle. |
 | `ui.ring(center: vec2, radius: float, width: float, color: vec3)` | Circle outline. |
+| `ui.image(path: str, pos: vec2, size: vec2, tint: vec3, alpha: float)` | A PNG/JPEG image asset stretched over the rect (error if it cannot be loaded). |
+| `ui.text_font(text: str, font: str, pos: vec2, size: float, color: vec3)` | Text in a project `.ttf`/`.otf` font (empty `font`: built-in). Error if the font cannot be loaded. |
+| `ui.button(id: str, text: str, pos: vec2, size: vec2) -> bool` | A quick debug button; returns `true` in the frame it is clicked (pressed and released over it). `id` (1–256 bytes) identifies it across frames. It captures the click like retained UI. |
+
+Retained canvases (below) are drawn over this HUD, except canvases with a
+negative `sort_order`, which are drawn under it.
+
+### Retained UI
+
+Menus and HUDs are usually built from UI entities in the scene (`ui_canvas`,
+`ui_rect`, `ui_image`, `ui_text`, `ui_button`, `ui_toggle`, `ui_slider`,
+`ui_text_field`, `ui_scroll_view`, layout components) — see
+[ui.md](ui.md) — and scripts react to their [hooks](#lifecycle-hooks) and
+change them with these functions. `e` is any UI entity; every function fails
+with a clear error if `e` is destroyed or lacks the component it needs.
+Setters never trigger `on_ui_*` hooks (those report what the player did).
+
+| Function | Description |
+|----------|-------------|
+| `ui.get_text(e: entity) -> str` / `ui.set_text(e: entity, text: str)` | Text of a `ui_text`, or of a `ui_text_field` (truncated to its `max_length`). |
+| `ui.get_color(e: entity) -> vec3` / `ui.set_color(e: entity, c: vec3)` | Color of the element's `ui_image` (or of its `ui_text` without an image), display RGB 0..1. |
+| `ui.get_alpha(e: entity) -> float` / `ui.set_alpha(e: entity, a: float)` | Its opacity (clamped to 0..1). |
+| `ui.get_image(e: entity) -> str` / `ui.set_image(e: entity, path: str)` | Texture of a `ui_image` (validated project path; empty: solid color). |
+| `ui.get_fill(e: entity) -> float` / `ui.set_fill(e: entity, amount: float)` | Fill amount of a filled `ui_image` (0..1) — health bars, cooldowns. |
+| `ui.get_value(e: entity) -> float` / `ui.set_value(e: entity, v: float)` | Slider value (clamped to its range and snapped to its step). |
+| `ui.is_on(e: entity) -> bool` / `ui.set_on(e: entity, on: bool)` | Toggle state (turning a radio-group toggle on turns the others of its group off). |
+| `ui.is_interactable(e: entity) -> bool` / `ui.set_interactable(e: entity, b: bool)` | Whether a button, toggle, slider or text field reacts to input. |
+| `ui.is_visible(e: entity) -> bool` / `ui.set_visible(e: entity, b: bool)` | `ui_rect.visible`: hidden elements and their children are not drawn, hit, navigated or laid out. |
+| `ui.get_position(e: entity) -> vec2` / `ui.set_position(e: entity, p: vec2)` | `ui_rect.position` (canvas units, offset of the pivot from the anchors). |
+| `ui.get_size(e: entity) -> vec2` / `ui.set_size(e: entity, s: vec2)` | `ui_rect.size` (canvas units). |
+| `ui.rect_position(e: entity) -> vec2` / `ui.rect_size(e: entity) -> vec2` | The element's on-screen bounding rect in pixels as last laid out (zero until it was drawn once). |
+| `ui.get_scroll(e: entity) -> vec2` / `ui.set_scroll(e: entity, offset: vec2)` | Scroll offset of a `ui_scroll_view` (canvas units, clamped to the content). |
+| `ui.focus(e: entity)` / `ui.clear_focus()` / `ui.focused() -> entity` | Keyboard/gamepad focus. Focus a menu's first button in `on_start` so keyboard players can navigate; arrows do not take the focus by themselves (Tab does). Only buttons, toggles, sliders and text fields can be focused. |
+| `ui.clicked(e: entity) -> bool` / `ui.hovered(e: entity) -> bool` / `ui.pressed(e: entity) -> bool` | Polling alternative to the hooks: clicked this frame, under the pointer, held down. |
+| `ui.pointer_over_ui() -> bool` | The pointer is over UI that receives hits (or a `ui.button`). |
+| `ui.screen_to_canvas(e: entity, p: vec2) -> vec2` / `ui.canvas_to_screen(e: entity, p: vec2) -> vec2` | Convert between screen pixels and canvas units of `e`'s canvas (for world-space canvases, the point on the canvas plane). |
+| `ui.canvas_scale(e: entity) -> float` | Pixels per canvas unit of `e`'s canvas. |
+
+```spark
+// On the menu canvas: one script for every widget.
+var start: entity
+var volume: entity
+fn on_start() {
+    start = world.find("Start Button")
+    volume = world.find("Volume Slider")
+    ui.focus(start)
+}
+fn on_ui_click(e: entity) {
+    if e == start { scene.load("scenes/level1.scene.ron") }
+}
+fn on_ui_value_changed(e: entity, value: float) {
+    if e == volume { audio.set_master_volume(value) }
+}
+```
 
 ## `camera`
 
@@ -1067,11 +1171,12 @@ fn on_start() {
 
 | Function | Returns | Description |
 |----------|---------|-------------|
-| `scene.load_async(path: str)` | | Start loading a scene in the background (reading, parsing, prefab expansion, and decoding its textures, models and sounds on a worker thread). The running scene continues; it is replaced at the end of the frame in which loading completes (a host with a renderer first uploads the decoded assets, a few megabytes per frame). Errors: the file does not exist, or a load is already in flight. A load that fails later is logged and the current scene keeps running. A `scene.load` cancels it. |
+| `scene.load_async(path: str)` | | Start loading a scene in the background (reading, parsing, prefab expansion, and decoding its textures, models and sounds on a worker thread). The running scene continues; it is replaced at the end of the frame in which loading completes (a host with a renderer first uploads the decoded assets, a few megabytes per frame). The scene's environment HDRI is decoded on the worker too. Errors: the file does not exist. A load already in flight for another scene is cancelled and replaced (the latest request wins); requesting the scene that is already loading keeps that load. A load that fails later is logged and the current scene keeps running. A `scene.load` cancels it. |
+| `scene.cancel_load()` | `bool` | Cancel the asynchronous load in flight: the current scene keeps running and the worker stops at its next checkpoint. Returns `true` if a load was cancelled, `false` if none was in flight. |
 | `scene.is_loading()` | `bool` | An asynchronous load is in flight. |
 | `scene.progress()` | `float` | Progress of the asynchronous load in 0..1. It never decreases and reaches 1 when no load is in flight; use it for loading bars. |
 | `scene.current()` | `str` | Path of the running main scene (empty for scenes built in memory). |
-| `scene.load_additive(path: str)` | `int` | Load a scene into the running world next to the current one (its settings are ignored) and return a handle. Its entities get fresh ids; references inside it are remapped. At most 256 additive scenes at a time. |
+| `scene.load_additive(path: str)` | `int` | Load a scene into the running world next to the current one (its settings are ignored) and return a handle. Its entities get fresh ids; references inside it are remapped, including references into its linked prefab instances, children added under instance members, and entity references held by instance overrides. At most 256 additive scenes at a time. |
 | `scene.unload(handle: int)` | | Destroy the entities of an additive scene at the end of the frame (`on_destroy` runs). Unknown handles are an error. |
 | `scene.is_loaded(handle: int)` | `bool` | The additive scene is loaded. A main scene change unloads every additive scene. |
 
@@ -1081,7 +1186,29 @@ scene then get fresh ids above every id used so far (their references are
 remapped), so an entity id a persistent script remembered from the old
 scene reads as destroyed (`valid()` is false) instead of naming something in
 the new scene. A persistent entity whose parent is not persistent becomes a
-root at its current world position.
+root at its current world position. `on_destroy` of the scripts that go away
+runs *before* the persistent entities are carried over, so a level script
+can save its results on a persistent game manager in `on_destroy` and the
+manager keeps them.
+
+**A persistent player placed in every level.** Persistence does not merge
+entities: if every level file contains the player prefab and the player is
+persistent, the second level has two players (the one carried over and the
+level's own). Place the player in the first scene only, or let the level's
+copy remove itself when a persistent one already exists:
+
+```spark
+// On the player prefab's root script (the root is tagged "player").
+fn on_start() {
+    for other in world.find_all("player") {
+        if other.id() != self.id() and other.persistent {
+            world.destroy(self)   // a player came with us from the last level
+            return
+        }
+    }
+    self.persistent = true
+}
+```
 
 ```spark
 // A music manager that plays across levels.

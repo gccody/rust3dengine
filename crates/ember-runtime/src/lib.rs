@@ -2,8 +2,8 @@
 //!
 //! Runs Ember games: the [`Simulation`] game loop (physics, Spark scripts,
 //! lifecycle, audio), the engine's Spark scripting API ([`bindings`]), the
-//! [`animation`] system, the [`navigation`] system, the [`render`] bridge
-//! from the ECS to the wgpu renderer, the `ember-player` executable and game [`export`].
+//! [`animation`] system, the [`navigation`] system, the retained game [`ui`], the [`render`] bridge from the ECS to the wgpu
+//! renderer, the `ember-player` executable and game [`export`].
 //!
 //! Platform services for window hosts live here too: [`gamepad`] (gilrs),
 //! [`window_settings`] (fullscreen/resolution/vsync requested by scripts),
@@ -22,6 +22,7 @@ mod bindings_physics;
 mod bindings_platform;
 mod bindings_save;
 mod bindings_scene;
+pub mod bindings_ui;
 pub mod crash;
 pub mod display;
 pub mod export;
@@ -39,6 +40,7 @@ pub mod scripts;
 pub mod simulation;
 pub mod state;
 pub mod surface_recovery;
+pub mod ui;
 pub mod window;
 pub mod window_settings;
 

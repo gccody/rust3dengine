@@ -538,143 +538,176 @@ fn agent_organises_the_hierarchy_and_assets() {
 }
 
 #[test]
-fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
+fn agent_builds_and_plays_a_ui_menu() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = EditorCore::open(dir.path(), true).unwrap();
     core.set_audio_enabled(false);
     serve(&mut core, move |info| {
         let mut c = RpcClient::connect(info.port).unwrap();
         call(&mut c, "session.auth", json!({"token": info.token}));
-        // Without a surface there is nothing to bake.
-        assert_eq!(call(&mut c, "nav.info", json!({}))["loaded"], false);
-        let err = c.call("nav.bake", json!({})).unwrap().unwrap_err();
-        assert!(err.message.contains("nav_mesh_surface"), "{err:?}");
-        // The starter scene has a 20 m floor and a cube at the origin; add a wall, a
-        // surface and an agent.
-        let wall = call(
+        let presets = call(&mut c, "ui.presets", json!({}));
+        assert!(
+            presets
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["label"] == "Button")
+        );
+        // A button without a canvas creates the canvas too.
+        let button = call(&mut c, "ui.create", json!({"preset": "button"}))["id"]
+            .as_u64()
+            .unwrap();
+        let canvas = call(&mut c, "entity.get", json!({"id": button}))["parent"]
+            .as_u64()
+            .unwrap();
+        let canvas_info = call(&mut c, "entity.get", json!({"id": canvas}));
+        assert!(canvas_info["ui_canvas"].is_object(), "{canvas_info}");
+        let field = call(
             &mut c,
-            "entity.create",
-            json!({"name": "Wall", "components": {
-                "transform": {"translation": [3.0, 1.0, -2.0]},
-                "rigid_body": {"body_type": "Fixed"},
-                "collider": {"shape": {"Box": {"half_extents": [0.25, 1.0, 6.0]}}},
-            }}),
+            "ui.create",
+            json!({"preset": "text_field", "parent": canvas}),
         )["id"]
             .as_u64()
             .unwrap();
-        let surface = call(
+        // Move the field with a screen rect, and pin the button to the top-left corner.
+        call(
             &mut c,
-            "entity.create",
-            json!({"name": "NavMesh", "components": {"nav_mesh_surface": {"cell_size": 0.15, "cell_height": 0.1}}}),
-        )["id"]
-            .as_u64()
-            .unwrap();
-        // Overrides are checked.
-        let bad = c
-            .call("nav.bake", json!({"settings": {"bogus": 1}}))
+            "ui.set_rect",
+            json!({"id": field, "rect": [800.0, 700.0, 320.0, 52.0], "width": 1920, "height": 1080}),
+        );
+        call(
+            &mut c,
+            "ui.anchor_preset",
+            json!({"id": button, "preset": "top_left", "pivot": true, "snap": true, "width": 1920, "height": 1080}),
+        );
+        let layout = call(&mut c, "ui.layout", json!({"width": 1920, "height": 1080}));
+        assert_eq!(layout["canvases"][0]["id"], canvas);
+        let el = |layout: &Value, id: u64| {
+            layout["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        let rect = |layout: &Value, id: u64| -> Vec<f64> {
+            el(layout, id)["rect"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect()
+        };
+        let f = rect(&layout, field);
+        assert!(
+            (f[0] - 800.0).abs() < 0.01 && (f[1] - 700.0).abs() < 0.01,
+            "{f:?}"
+        );
+        assert_eq!(rect(&layout, button)[..2], [0.0, 0.0]);
+        assert_eq!(el(&layout, button)["anchor_min"], json!([0.0, 0.0]));
+        // Half the resolution: the reference-scaled canvas halves every rect.
+        let small = call(&mut c, "ui.layout", json!({"width": 960, "height": 540}));
+        assert!((rect(&small, field)[0] - 400.0).abs() < 0.01);
+        // Hit testing finds the button's label first, then the button.
+        let hit = call(
+            &mut c,
+            "ui.hit",
+            json!({"x": 20.0, "y": 20.0, "width": 1920, "height": 1080}),
+        );
+        assert_eq!(hit["chain"][1], button, "{hit}");
+        let hit = call(
+            &mut c,
+            "ui.hit",
+            json!({"x": 20.0, "y": 20.0, "width": 1920, "height": 1080, "interactive": true}),
+        );
+        assert_eq!(hit["id"], button, "labels do not receive hits");
+        let miss = call(
+            &mut c,
+            "ui.hit",
+            json!({"x": 1900.0, "y": 1000.0, "width": 1920, "height": 1080}),
+        );
+        assert!(miss["id"].is_null());
+        // Bad requests are errors.
+        assert!(
+            c.call("ui.create", json!({"preset": "spaceship"}))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            c.call(
+                "ui.anchor_preset",
+                json!({"id": button, "preset": "middle_earth"})
+            )
             .unwrap()
-            .unwrap_err();
-        assert_eq!(bad.code, codes::INVALID_PARAMS);
-        let bad = c
-            .call("nav.bake", json!({"settings": {"cell_size": -1.0}}))
+            .is_err()
+        );
+        assert!(
+            c.call(
+                "ui.set_rect",
+                json!({"id": button, "rect": [0.0, 0.0, -1.0, 1.0]})
+            )
             .unwrap()
-            .unwrap_err();
-        assert!(bad.message.contains("cell_size"), "{bad:?}");
-        let report = call(&mut c, "nav.bake", json!({}));
-        assert_eq!(report["path"], "navmesh/main.navmesh");
-        assert!(report["polys"].as_u64().unwrap() > 0);
-        assert!(report["tiles"].as_u64().unwrap() >= 1);
-        assert!(report["bytes"].as_u64().unwrap() > 100);
-        assert!(report["total_ms"].as_f64().unwrap() >= 0.0);
-        let s = call(
+            .is_err()
+        );
+        assert!(c.call("ui.layout", json!({"width": 0})).unwrap().is_err());
+        // Undo restores the anchors.
+        call(&mut c, "history.undo", json!({}));
+        let rect_c = call(
             &mut c,
             "component.get",
-            json!({"id": surface, "component": "nav_mesh_surface"}),
+            json!({"id": button, "component": "ui_rect"}),
         );
-        assert_eq!(
-            s["baked_path"], "navmesh/main.navmesh",
-            "the asset path is stored in the scene"
-        );
-        let info = call(&mut c, "nav.info", json!({}));
-        assert_eq!(info["loaded"], true);
-        assert_eq!(info["asset_exists"], true);
-        assert_eq!(info["stale"], false);
-        // A debug path around the wall, without play mode.
-        let path = call(
-            &mut c,
-            "nav.path",
-            json!({"from": [0.0, 0.0, -4.0], "to": [6.0, 0.0, -4.0]}),
-        );
-        assert_eq!(path["found"], true);
-        assert_eq!(path["partial"], false);
-        assert!(path["length"].as_f64().unwrap() > 8.0, "{path}");
-        assert!(path["points"].as_array().unwrap().len() >= 3);
-        let off = call(
-            &mut c,
-            "nav.path",
-            json!({"from": [0.0, 0.0, -4.0], "to": [50.0, 0.0, 0.0]}),
-        );
-        assert_eq!(off["partial"], true);
-        let debug = call(&mut c, "nav.debug", json!({"max_lines": 10}));
-        assert!(debug["total_lines"].as_u64().unwrap() > 10);
-        assert_eq!(debug["lines"].as_array().unwrap().len(), 10);
-        assert_eq!(debug["lines"][0].as_array().unwrap().len(), 10);
-        assert!(debug["total_triangles"].as_u64().unwrap() > 0);
-        // Moving the wall makes the asset stale.
-        call(
-            &mut c,
-            "component.patch",
-            json!({"id": wall, "component": "transform", "value": {"translation": [3.5, 1.0, -2.0]}}),
-        );
-        assert_eq!(call(&mut c, "nav.info", json!({}))["stale"], true);
-        call(&mut c, "nav.bake", json!({}));
-        assert_eq!(call(&mut c, "nav.info", json!({}))["stale"], false);
-        // An agent walks around the wall in play mode.
-        call(
-            &mut c,
-            "script.write",
-            json!({"path": "scripts/walker.spk", "source": "export var arrived: int = 0\nfn on_start() {\n    self.set_destination(vec3(7, 0, -4))\n}\nfn on_destination_reached() {\n    arrived += 1\n}\n"}),
-        );
-        let agent = call(
-            &mut c,
-            "entity.create",
-            json!({"name": "Walker", "components": {
-                "transform": {"translation": [0.0, 0.0, -4.0]},
-                "nav_agent": {"speed": 4.0},
-                "script": {"path": "scripts/walker.spk"},
-            }}),
-        )["id"]
-            .as_u64()
-            .unwrap();
-        let checked = call(
-            &mut c,
-            "nav.path",
-            json!({"from": [0.0, 0.0, -4.0], "to": [7.0, 0.0, -4.0], "agent": agent}),
-        );
-        assert_eq!(checked["found"], true);
+        assert_eq!(rect_c["anchor_min"], json!([0.5, 0.5]));
+
+        // Play: click the field with simulated input and type into it.
         call(&mut c, "play.start", json!({}));
-        call(&mut c, "play.step", json!({"frames": 360}));
-        let fields = call(&mut c, "script.fields", json!({"id": agent}));
-        assert_eq!(fields["arrived"], 1, "{fields}");
-        let e = call(&mut c, "entity.get", json!({"id": agent}));
-        let t = &e["world_transform"]["translation"];
-        let (x, z) = (t[0].as_f64().unwrap(), t[2].as_f64().unwrap());
-        assert!((x - 7.0).abs() < 0.5 && (z + 4.0).abs() < 0.5, "{t}");
-        let info = call(&mut c, "nav.info", json!({}));
-        assert_eq!(info["source"], "play");
-        assert_eq!(info["agents"], 1);
-        let live = call(
+        call(&mut c, "play.step", json!({"frames": 2}));
+        let state = call(&mut c, "ui.state", json!({}));
+        assert!(state["focused"].is_null());
+        // The game view defaults to 1280×720: scale the 1920×1080 position.
+        let k = 1280.0 / 1920.0;
+        let (fx, fy) = ((f[0] + 100.0) * k, (f[1] + 20.0) * k);
+        call(&mut c, "input.mouse_move", json!({"x": fx, "y": fy}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let state = call(&mut c, "ui.state", json!({}));
+        assert_eq!(state["pointer_over_ui"], true, "{state}");
+        call(
             &mut c,
-            "nav.path",
-            json!({"from": [0.0, 0.0, -4.0], "to": [6.0, 0.0, -4.0]}),
+            "input.mouse_button",
+            json!({"button": 0, "down": true}),
         );
-        assert_eq!(live["found"], true);
+        call(&mut c, "play.step", json!({"frames": 1}));
+        call(
+            &mut c,
+            "input.mouse_button",
+            json!({"button": 0, "down": false}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let state = call(&mut c, "ui.state", json!({}));
+        assert_eq!(state["focused"], field, "{state}");
+        assert_eq!(state["keyboard_captured"], true);
+        call(&mut c, "input.text", json!({"text": "hello"}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let tf = call(
+            &mut c,
+            "component.get",
+            json!({"id": field, "component": "ui_text_field"}),
+        );
+        assert_eq!(tf["text"], "hello");
+        call(&mut c, "ui.focus", json!({"id": button}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        assert_eq!(call(&mut c, "ui.state", json!({}))["focused"], button);
+        assert!(
+            c.call("ui.focus", json!({"id": canvas})).unwrap().is_err(),
+            "a canvas cannot be focused"
+        );
         call(&mut c, "play.stop", json!({}));
-        let cleared = call(&mut c, "nav.clear", json!({}));
-        assert_eq!(cleared["deleted"], true);
-        let info = call(&mut c, "nav.info", json!({}));
-        assert_eq!(info["asset_exists"], false);
-        assert_eq!(info["loaded"], false);
+        assert!(
+            c.call("ui.state", json!({})).unwrap().is_err(),
+            "needs play mode"
+        );
+        assert!(c.call("input.text", json!({"text": "x"})).unwrap().is_err());
     });
 }
 
@@ -1006,4 +1039,145 @@ fn agent_drives_gamepads_actions_text_and_saves() {
         );
     });
     assert!(!project.join(".ember").join("saves").exists());
+}
+
+#[test]
+fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        // Without a surface there is nothing to bake.
+        assert_eq!(call(&mut c, "nav.info", json!({}))["loaded"], false);
+        let err = c.call("nav.bake", json!({})).unwrap().unwrap_err();
+        assert!(err.message.contains("nav_mesh_surface"), "{err:?}");
+        // The starter scene has a 20 m floor and a cube at the origin; add a wall, a
+        // surface and an agent.
+        let wall = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Wall", "components": {
+                "transform": {"translation": [3.0, 1.0, -2.0]},
+                "rigid_body": {"body_type": "Fixed"},
+                "collider": {"shape": {"Box": {"half_extents": [0.25, 1.0, 6.0]}}},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let surface = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "NavMesh", "components": {"nav_mesh_surface": {"cell_size": 0.15, "cell_height": 0.1}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        // Overrides are checked.
+        let bad = c
+            .call("nav.bake", json!({"settings": {"bogus": 1}}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+        let bad = c
+            .call("nav.bake", json!({"settings": {"cell_size": -1.0}}))
+            .unwrap()
+            .unwrap_err();
+        assert!(bad.message.contains("cell_size"), "{bad:?}");
+        let report = call(&mut c, "nav.bake", json!({}));
+        assert_eq!(report["path"], "navmesh/main.navmesh");
+        assert!(report["polys"].as_u64().unwrap() > 0);
+        assert!(report["tiles"].as_u64().unwrap() >= 1);
+        assert!(report["bytes"].as_u64().unwrap() > 100);
+        assert!(report["total_ms"].as_f64().unwrap() >= 0.0);
+        let s = call(
+            &mut c,
+            "component.get",
+            json!({"id": surface, "component": "nav_mesh_surface"}),
+        );
+        assert_eq!(
+            s["baked_path"], "navmesh/main.navmesh",
+            "the asset path is stored in the scene"
+        );
+        let info = call(&mut c, "nav.info", json!({}));
+        assert_eq!(info["loaded"], true);
+        assert_eq!(info["asset_exists"], true);
+        assert_eq!(info["stale"], false);
+        // A debug path around the wall, without play mode.
+        let path = call(
+            &mut c,
+            "nav.path",
+            json!({"from": [0.0, 0.0, -4.0], "to": [6.0, 0.0, -4.0]}),
+        );
+        assert_eq!(path["found"], true);
+        assert_eq!(path["partial"], false);
+        assert!(path["length"].as_f64().unwrap() > 8.0, "{path}");
+        assert!(path["points"].as_array().unwrap().len() >= 3);
+        let off = call(
+            &mut c,
+            "nav.path",
+            json!({"from": [0.0, 0.0, -4.0], "to": [50.0, 0.0, 0.0]}),
+        );
+        assert_eq!(off["partial"], true);
+        let debug = call(&mut c, "nav.debug", json!({"max_lines": 10}));
+        assert!(debug["total_lines"].as_u64().unwrap() > 10);
+        assert_eq!(debug["lines"].as_array().unwrap().len(), 10);
+        assert_eq!(debug["lines"][0].as_array().unwrap().len(), 10);
+        assert!(debug["total_triangles"].as_u64().unwrap() > 0);
+        // Moving the wall makes the asset stale.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": wall, "component": "transform", "value": {"translation": [3.5, 1.0, -2.0]}}),
+        );
+        assert_eq!(call(&mut c, "nav.info", json!({}))["stale"], true);
+        call(&mut c, "nav.bake", json!({}));
+        assert_eq!(call(&mut c, "nav.info", json!({}))["stale"], false);
+        // An agent walks around the wall in play mode.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/walker.spk", "source": "export var arrived: int = 0\nfn on_start() {\n    self.set_destination(vec3(7, 0, -4))\n}\nfn on_destination_reached() {\n    arrived += 1\n}\n"}),
+        );
+        let agent = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Walker", "components": {
+                "transform": {"translation": [0.0, 0.0, -4.0]},
+                "nav_agent": {"speed": 4.0},
+                "script": {"path": "scripts/walker.spk"},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let checked = call(
+            &mut c,
+            "nav.path",
+            json!({"from": [0.0, 0.0, -4.0], "to": [7.0, 0.0, -4.0], "agent": agent}),
+        );
+        assert_eq!(checked["found"], true);
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 360}));
+        let fields = call(&mut c, "script.fields", json!({"id": agent}));
+        assert_eq!(fields["arrived"], 1, "{fields}");
+        let e = call(&mut c, "entity.get", json!({"id": agent}));
+        let t = &e["world_transform"]["translation"];
+        let (x, z) = (t[0].as_f64().unwrap(), t[2].as_f64().unwrap());
+        assert!((x - 7.0).abs() < 0.5 && (z + 4.0).abs() < 0.5, "{t}");
+        let info = call(&mut c, "nav.info", json!({}));
+        assert_eq!(info["source"], "play");
+        assert_eq!(info["agents"], 1);
+        let live = call(
+            &mut c,
+            "nav.path",
+            json!({"from": [0.0, 0.0, -4.0], "to": [6.0, 0.0, -4.0]}),
+        );
+        assert_eq!(live["found"], true);
+        call(&mut c, "play.stop", json!({}));
+        let cleared = call(&mut c, "nav.clear", json!({}));
+        assert_eq!(cleared["deleted"], true);
+        let info = call(&mut c, "nav.info", json!({}));
+        assert_eq!(info["asset_exists"], false);
+        assert_eq!(info["loaded"], false);
+    });
 }

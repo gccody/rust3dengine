@@ -236,3 +236,242 @@ fn no_suggestion_for_unrelated_names() {
     );
     assert!(d.notes.is_empty(), "{:?}", d.notes);
 }
+
+/// Compiles a program made of `main.spk` and the given modules and returns
+/// its rendered diagnostics (panics if it compiles).
+fn render_program(src: &str, modules: &[(&str, &str)]) -> String {
+    let (reg, _) = registry();
+    let mut files = spark::SourceMap::new();
+    for (path, text) in modules {
+        files = files.with(*path, *text);
+    }
+    match spark::compile_with_imports(src, "scripts/main.spk", &reg, &mut files) {
+        Ok(_) => panic!("expected an error:\n{src}"),
+        Err(d) => spark::render_all(&d, src, "main.spk"),
+    }
+}
+
+/// Asserts the complete rendered output, so that no follow-on error can
+/// slip in unnoticed.
+#[track_caller]
+fn snapshot(src: &str, expected: &str) {
+    let d = compile_errs(src);
+    assert_eq!(spark::render_all(&d, src, "t.spk"), expected);
+}
+
+const UTIL: &str =
+    "const MAX = 10\nstruct P { x: float }\nfn clamp01(v: float) -> float { return v }\n";
+
+#[test]
+fn imported_names_need_their_module_prefix() {
+    for (src, line, col, name) in [
+        (
+            "fn f() -> float { return clamp01(1.0) }",
+            2,
+            26,
+            "util.clamp01",
+        ),
+        ("fn f() { let p = P { x: 1.0 } }", 2, 18, "util.P"),
+        ("fn f() -> int { return MAX }", 2, 24, "util.MAX"),
+        ("var p: P", 2, 8, "util.P"),
+    ] {
+        let src = format!("import \"scripts/util.spk\"\n{src}");
+        let out = render_program(&src, &[("scripts/util.spk", UTIL)]);
+        assert!(out.contains(&format!("main.spk:{line}:{col}\n")), "{out}");
+        assert!(
+            out.contains(&format!(
+                "= help: did you mean `{name}`? Imported names need their module prefix"
+            )),
+            "{out}"
+        );
+        assert_eq!(out.matches("error").count(), 1, "{out}");
+    }
+}
+
+#[test]
+fn missing_imports_are_named() {
+    let modules = [
+        ("lib/base.spk", "fn twice(n: int) -> int { return n * 2 }"),
+        (
+            "lib/a.spk",
+            "import \"lib/base.spk\"\nfn a(n: int) -> int { return base.twice(n) }",
+        ),
+    ];
+    let out = render_program(
+        "import \"lib/a.spk\"\nfn f() -> int { return base.twice(1) }",
+        &modules,
+    );
+    assert!(
+        out.contains(
+            "= help: module `base` is not imported by this script; add `import \"lib/base.spk\"`"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("did you mean"), "{out}");
+    let out = render_program("fn f() -> int { return zork.twice(1) }", &[]);
+    assert!(
+        out.contains(
+            "= help: if `zork` is a script, import it with its path in the project: `import \"scripts/zork.spk\"`"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_broken_module_is_listed_once() {
+    let modules = [
+        ("lib/broken.spk", "fn x( { }"),
+        ("lib/b1.spk", "import \"lib/broken.spk\"\nfn b1() { }"),
+        ("lib/b2.spk", "import \"lib/broken.spk\"\nfn b2() { }"),
+    ];
+    let out = render_program(
+        "import \"lib/b1.spk\"\nimport \"lib/b2.spk\"\nfn f() { }",
+        &modules,
+    );
+    assert_eq!(out.matches("expected parameter name").count(), 1, "{out}");
+    assert!(
+        out.contains("imported module `lib/b2.spk` has an error"),
+        "{out}"
+    );
+    assert!(
+        out.contains("= note: it imports `lib/broken.spk`, whose errors are listed above"),
+        "{out}"
+    );
+}
+
+#[test]
+fn types_with_the_same_name_are_qualified() {
+    let out = render_program(
+        "import \"scripts/util.spk\"\nimport \"scripts/other.spk\"\nfn f() { var a: util.P = other.P { } }",
+        &[
+            ("scripts/util.spk", UTIL),
+            ("scripts/other.spk", "struct P { y: int }"),
+        ],
+    );
+    assert!(
+        out.contains("mismatched types: expected `util.P`, found `other.P`"),
+        "{out}"
+    );
+}
+
+#[test]
+fn variants_written_without_their_enum() {
+    assert_help(
+        "enum S { Idle, Chase }\nvar s = S.Idle\nfn f() { s = Chase }",
+        "unknown variable `Chase`",
+        3,
+        14,
+        "did you mean `S.Chase`?",
+    );
+}
+
+#[test]
+fn struct_literals_in_conditions_need_parentheses() {
+    snapshot(
+        "struct P { x: int }\nfn f() -> int {\n    let p = P { }\n    if p == P { x: 0 } { return 1 }\n    return 0\n}",
+        "error: struct literals in a condition must be written in parentheses\n --> t.spk:4:15\n  |\n4 |     if p == P { x: 0 } { return 1 }\n  |               ^\n  = help: `{` after a name here starts the block; write `if (p == P { x: 0 }) { ... }`\n",
+    );
+    compile_ok(
+        "struct P { x: int }\nfn f() -> int {\n    let p = P { }\n    if (p == P { x: 0 }) { return 1 }\n    while p.x > 0 { }\n    return 0\n}",
+    );
+}
+
+#[test]
+fn no_follow_on_errors() {
+    // A bad pattern: no "must return a value on all paths".
+    snapshot(
+        "enum E { A, B }\nfn f(e: E) -> int { match e { A => return 1, Q => return 2 } }",
+        "error: enum `E` has no variant `Q`\n --> t.spk:2:46\n  |\n2 | fn f(e: E) -> int { match e { A => return 1, Q => return 2 } }\n  |                                              ^\n  = help: did you mean `A`?\n",
+    );
+    // A constant used before its declaration: no wrong suggestion.
+    snapshot(
+        "const A = B + 1\nconst B = 2\nconst C = 3\nfn f() -> int { return A }",
+        "error: constant `B` is used before its declaration\n --> t.spk:1:11\n  |\n1 | const A = B + 1\n  |           ^\n  = note: constants are evaluated in source order; move the declaration up\n",
+    );
+    for src in [
+        // An invalid map key or element type: no "cannot infer the type
+        // of an empty map".
+        "struct P { x: int }\nfn f() { var m: {P: int} = {} }",
+        "struct P { x: int }\nvar m: {P: int} = {}",
+        "fn f() { var a: [Nope] = [] }",
+        // A constant that failed: its uses are not reported again.
+        "struct B { items: [int] }\nconst C = B { }\nfn f() { let a = C\n let b = C }",
+        // A duplicate function still checks its body against its
+        // signature.
+        "fn g() -> int { return 1 }\nfn g() -> int { return 2 }",
+    ] {
+        let d = compile_errs(src);
+        assert_eq!(d.len(), 1, "{}", spark::render_all(&d, src, "t.spk"));
+    }
+    // A method named like a field: no false "has no return type".
+    snapshot(
+        "struct C { len: int\n fn len() -> int { return 1 } }",
+        "error: method `len` has the same name as a field of `C`\n --> t.spk:2:5\n  |\n2 |  fn len() -> int { return 1 } }\n  |     ^^^\n",
+    );
+}
+
+#[test]
+fn incomparable_structs_name_the_field() {
+    assert_help(
+        "struct Inner { tags: {str: int} }\nstruct Bag { n: int, inner: Inner }\nfn f() -> bool { return Bag { } == Bag { } }",
+        "operator `==` cannot be applied to types `Bag` and `Bag`",
+        3,
+        25,
+        "`Bag` cannot be compared because `inner.tags` has type `{str: int}`",
+    );
+}
+
+#[test]
+fn struct_types_have_no_constructors() {
+    assert_help(
+        "struct P { x: int }\nfn f() { let p = P.new(3) }",
+        "`P` is a struct type; methods are called on values",
+        2,
+        18,
+        "Spark has no constructors; create a value with a struct literal: `P { x: ... }`",
+    );
+    assert_help(
+        "struct P { x: int\n fn get() -> int { return 1 } }\nfn f() { let p = P.get() }",
+        "`P` is a struct type; methods are called on values",
+        3,
+        18,
+        "`get` is a method: create a value with `P { x: ... }` and call `value.get(...)`",
+    );
+    assert_help(
+        "struct P { x: int }\nfn f() { let p = P.zap() }",
+        "`P` is a struct type; methods are called on values",
+        2,
+        18,
+        "`P` has no method `zap`",
+    );
+}
+
+#[test]
+fn deeply_nested_format_strings_report_one_error() {
+    let src = format!(
+        "fn f() -> str {{ return {}1{} }}",
+        "f\"{".repeat(9),
+        "}\"".repeat(9)
+    );
+    let d = compile_errs(&src);
+    assert_eq!(d.len(), 1, "{}", spark::render_all(&d, &src, "t.spk"));
+    assert_eq!(
+        d[0].message,
+        "format strings are nested too deeply (the limit is 8 levels)"
+    );
+}
+
+#[test]
+fn unreachable_literal_patterns_are_shown_as_written() {
+    let m = compile_ok(
+        "fn f(n: int, s: str) {\n match n { 1 => { }, 1 => { }, _ => { } }\n match s { \"a\" => { }, \"a\" => { }, _ => { } }\n}",
+    );
+    let msgs: Vec<&str> = m.warnings().iter().map(|w| w.message.as_str()).collect();
+    assert_eq!(
+        msgs,
+        [
+            "unreachable pattern: `1` is already covered",
+            "unreachable pattern: `\"a\"` is already covered"
+        ]
+    );
+}

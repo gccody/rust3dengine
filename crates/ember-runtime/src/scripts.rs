@@ -77,6 +77,20 @@ pub enum Hook {
     LateUpdate,
     /// `on_destination_reached()`, when a nav agent arrives
     DestinationReached,
+    /// `on_ui_click(e)`
+    UiClick,
+    /// `on_ui_hover(e, entered)`
+    UiHover,
+    /// `on_ui_value_changed(e, value)`
+    UiValueChanged,
+    /// `on_ui_text_changed(e, text)`
+    UiTextChanged,
+    /// `on_ui_submit(e, text)`
+    UiSubmit,
+    /// `on_ui_focus(e, focused)`
+    UiFocus,
+    /// `on_ui_cancel(e)`
+    UiCancel,
 }
 
 /// Accumulated cost of one script's hooks, for profiling by measurement
@@ -161,6 +175,8 @@ pub struct ScriptRuntime {
     on_animation_event: HookId,
     on_late_update: HookId,
     on_destination_reached: HookId,
+    /// UI hooks in [`Hook::UiClick`]..=[`Hook::UiCancel`] order.
+    ui_hooks: [HookId; 7],
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     last_errors: HashMap<EntityId, String>,
@@ -207,6 +223,16 @@ impl ScriptRuntime {
             .hook_id(crate::bindings_animation::LATE_UPDATE_HOOK)
             .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
         let on_destination_reached = hook(crate::bindings_nav::DESTINATION_REACHED_HOOK)?;
+        use crate::bindings_ui as ui;
+        let ui_hooks = [
+            hook(ui::CLICK_HOOK)?,
+            hook(ui::HOVER_HOOK)?,
+            hook(ui::VALUE_CHANGED_HOOK)?,
+            hook(ui::TEXT_CHANGED_HOOK)?,
+            hook(ui::SUBMIT_HOOK)?,
+            hook(ui::FOCUS_HOOK)?,
+            hook(ui::CANCEL_HOOK)?,
+        ];
         let vm = Vm::with_config(VmConfig {
             instruction_budget: Some(budget),
             ..VmConfig::default()
@@ -219,6 +245,7 @@ impl ScriptRuntime {
             on_animation_event,
             on_late_update,
             on_destination_reached,
+            ui_hooks,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -339,6 +366,13 @@ impl ScriptRuntime {
             Hook::AnimationEvent => self.on_animation_event,
             Hook::LateUpdate => self.on_late_update,
             Hook::DestinationReached => self.on_destination_reached,
+            Hook::UiClick => self.ui_hooks[0],
+            Hook::UiHover => self.ui_hooks[1],
+            Hook::UiValueChanged => self.ui_hooks[2],
+            Hook::UiTextChanged => self.ui_hooks[3],
+            Hook::UiSubmit => self.ui_hooks[4],
+            Hook::UiFocus => self.ui_hooks[5],
+            Hook::UiCancel => self.ui_hooks[6],
         }
     }
 
@@ -467,6 +501,16 @@ impl ScriptRuntime {
         if let Some(slot) = state.instances.get_mut(&id) {
             slot.instance = Some(instance);
         }
+    }
+
+    /// Does the script running on `id` define `hook`?
+    pub fn has_hook(&self, state: &GameState, id: EntityId, hook: Hook) -> bool {
+        let hook_id = self.hook_id(hook);
+        state
+            .instances
+            .get(&id)
+            .and_then(|s| s.instance.as_ref())
+            .is_some_and(|i| i.has_hook_id(hook_id))
     }
 
     /// Invokes a hook on every instance in ascending entity order, skipping
@@ -608,16 +652,19 @@ impl ScriptRuntime {
                             .log
                             .info(path, format!("entity {id}: hot reload reset `{reset}`"));
                     }
+                    // One line per migrated variable, with its changes.
                     for name in &report.migrated {
-                        state.log.info(
-                            path,
-                            format!("entity {id}: hot reload migrated `{name}` to its new type"),
-                        );
-                    }
-                    for note in &report.notes {
-                        state
-                            .log
-                            .info(path, format!("entity {id}: hot reload: {note}"));
+                        let prefix = format!("`{name}`: ");
+                        let line = match report.notes.iter().find(|n| n.starts_with(&prefix)) {
+                            Some(note) => format!(
+                                "entity {id}: hot reload migrated `{name}` to its new type ({})",
+                                &note[prefix.len()..]
+                            ),
+                            None => {
+                                format!("entity {id}: hot reload migrated `{name}` to its new type")
+                            }
+                        };
+                        state.log.info(path, line);
                     }
                     inst
                 }

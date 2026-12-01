@@ -216,11 +216,12 @@ fn unhandled_messages_warn_once() {
     s.step_frames(5, DT);
     let warnings: Vec<String> = log_lines(&s, LogLevel::Warn)
         .into_iter()
-        .filter(|w| w.contains("message was dropped"))
+        .filter(|w| w.contains("was dropped because"))
         .collect();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
-        warnings[0].contains("a `str` message was dropped because its `on_message` accepts `int`")
+        warnings[0]
+            .contains("a message of type `str` was dropped because its `on_message` accepts `int`")
     );
     assert_eq!(s.state.message_stats().dropped_unhandled, 5);
 }
@@ -311,6 +312,28 @@ fn the_message_queue_is_bounded() {
 }
 
 #[test]
+fn truncated_broadcasts_are_counted() {
+    // 200 scripts broadcast to each other: 40 000 deliveries for a budget of
+    // 16 384. The 82nd broadcast is cut off part way, the rest are dropped.
+    let script = "fn on_update(dt: float) { broadcast(1) }\nfn on_message(n: int) { }";
+    let names: Vec<String> = (0..200).map(|i| format!("E{i}")).collect();
+    let entries: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "e.spk")).collect();
+    let mut s = sim_with(&scene(&entries), assets(&[("e.spk", script)]));
+    s.step_frames(1, DT);
+    let stats = s.state.message_stats();
+    assert_eq!(stats.sent, 200);
+    assert_eq!(stats.delivered, 16_384);
+    assert_eq!(stats.dropped_budget, 1 + (200 - 82), "{stats:?}");
+    let warnings = log_lines(&s, LogLevel::Warn);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("a broadcast reached only some receivers")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
 fn hot_reload_of_an_imported_module_migrates_dependents() {
     let mut s = game();
     let enemy = id(&s, "Enemy");
@@ -325,15 +348,15 @@ fn hot_reload_of_an_imported_module_migrates_dependents() {
     let migrated = s.hot_reload("scripts/lib/combat.spk", &v2).unwrap();
     assert_eq!(migrated, 2, "player and enemy import the module");
     let infos = log_lines(&s, LogLevel::Info);
+    // One line per migrated variable, listing what changed.
+    let lines: Vec<&String> = infos
+        .iter()
+        .filter(|l| l.contains("hot reload migrated `health`"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{infos:?}");
     assert!(
-        infos
-            .iter()
-            .any(|l| l.contains("hot reload migrated `health` to its new type")),
-        "{infos:?}"
-    );
-    assert!(
-        infos.iter().any(|l| l.contains("`health.armor` was added")),
-        "{infos:?}"
+        lines[0].ends_with("to its new type (`Health.armor` was added)"),
+        "{lines:?}"
     );
 
     // A broken module keeps the old code running and reports the error at

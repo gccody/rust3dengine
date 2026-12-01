@@ -1,0 +1,184 @@
+// Retained-UI demo (scenes/ui_demo.scene.ron): main menu, pause menu and HUD.
+//
+// The widgets live in the scene as UI entities; this script sits on the menu
+// canvas and receives every widget's events, because UI hooks go to the
+// element's own script or, failing that, to the nearest ancestor that defines
+// them. `crates/ember-runtime/tests/ui_menu.rs` drives it headless with the
+// mouse and with the keyboard only, and checks these exports.
+
+export var started: bool = false
+export var paused: bool = false
+export var start_clicks: int = 0
+export var options_clicks: int = 0
+export var quit_clicks: int = 0
+export var resume_clicks: int = 0
+export var volume: float = 0.8
+export var player_name: str = ""
+export var submitted: str = ""
+export var hovers: int = 0
+export var focus_gained: int = 0
+export var cancels: int = 0
+export var show_minimap: bool = true
+export var game_clicks: int = 0
+export var over_ui: bool = false
+export var health: float = 100.0
+export var ammo: int = 30
+export var escapes: int = 0
+
+var main_menu: entity
+var pause_menu: entity
+var hud: entity
+var start_btn: entity
+var options_btn: entity
+var quit_btn: entity
+var resume_btn: entity
+var menu_btn: entity
+var volume_slider: entity
+var name_field: entity
+var minimap_toggle: entity
+var credits: entity
+var health_fill: entity
+var health_label: entity
+var ammo_label: entity
+var minimap: entity
+var sweep: entity
+var cube_bar: entity
+var t = 0.0
+
+fn on_start() {
+    main_menu = world.find("Main Menu")
+    pause_menu = world.find("Pause Menu")
+    hud = world.find("HUD")
+    start_btn = world.find("Start Button")
+    options_btn = world.find("Options Button")
+    quit_btn = world.find("Quit Button")
+    resume_btn = world.find("Resume Button")
+    menu_btn = world.find("Main Menu Button")
+    volume_slider = world.find("Volume Slider")
+    name_field = world.find("Name Field")
+    minimap_toggle = world.find("Minimap Toggle")
+    credits = world.find("Credits")
+    health_fill = world.find("Health Fill")
+    health_label = world.find("Health Label")
+    ammo_label = world.find("Ammo")
+    minimap = world.find("Minimap")
+    sweep = world.find("Minimap Sweep")
+    cube_bar = world.find("Cube Health Fill")
+    volume = ui.get_value(volume_slider)
+    // Keyboard and gamepad players start on the first button.
+    ui.focus(start_btn)
+}
+
+fn show_game(on: bool) {
+    started = on
+    paused = false
+    ui.set_visible(main_menu, not on)
+    ui.set_visible(pause_menu, false)
+    ui.set_visible(hud, on)
+    time.set_scale(1.0)
+    if not on {
+        ui.focus(start_btn)
+    }
+}
+
+fn set_paused(on: bool) {
+    paused = on
+    ui.set_visible(pause_menu, on)
+    if on {
+        time.set_scale(0.0)
+        ui.focus(resume_btn)
+    } else {
+        time.set_scale(1.0)
+        ui.clear_focus()
+    }
+}
+
+fn on_ui_click(e: entity) {
+    if e == start_btn {
+        start_clicks += 1
+        show_game(true)
+        ui.clear_focus()
+    } else if e == options_btn {
+        options_clicks += 1
+        ui.set_visible(credits, not ui.is_visible(credits))
+    } else if e == quit_btn {
+        quit_clicks += 1
+        game.quit()
+    } else if e == resume_btn {
+        resume_clicks += 1
+        set_paused(false)
+    } else if e == menu_btn {
+        show_game(false)
+    }
+}
+
+fn on_ui_value_changed(e: entity, value: float) {
+    if e == volume_slider {
+        volume = value
+        audio.set_master_volume(value)
+    } else if e == minimap_toggle {
+        show_minimap = value > 0.5
+        ui.set_visible(minimap, show_minimap)
+    }
+}
+
+fn on_ui_text_changed(e: entity, text: str) {
+    if e == name_field {
+        player_name = text
+    }
+}
+
+fn on_ui_submit(e: entity, text: str) {
+    submitted = text
+}
+
+fn on_ui_hover(e: entity, entered: bool) {
+    if entered {
+        hovers += 1
+    }
+}
+
+fn on_ui_focus(e: entity, focused: bool) {
+    if focused {
+        focus_gained += 1
+    }
+}
+
+fn on_ui_cancel(e: entity) {
+    cancels += 1
+}
+
+fn on_update(dt: float) {
+    over_ui = ui.pointer_over_ui()
+    // Clicks on UI are captured: this only counts clicks that reach the game.
+    if input.mouse_pressed(0) {
+        game_clicks += 1
+    }
+    if input.key_pressed("Escape") {
+        escapes += 1
+    }
+    if started and input.key_pressed("Escape") {
+        set_paused(not paused)
+    }
+    if not started or paused {
+        return
+    }
+    t += dt
+    health = 100.0 - (t * 7.0) % 100.0
+    ui.set_fill(health_fill, health / 100.0)
+    ui.set_text(health_label, "HP " + str(int(health)))
+    if health < 30.0 {
+        ui.set_color(health_fill, vec3(0.95, 0.2, 0.15))
+    } else {
+        ui.set_color(health_fill, vec3(0.3, 0.85, 0.35))
+    }
+    if input.key_pressed("R") {
+        ammo = 30
+    }
+    if input.mouse_pressed(0) and ammo > 0 {
+        ammo -= 1
+    }
+    ui.set_text(ammo_label, str(ammo) + " <color=#9aa3b5>/ 90</color>")
+    ui.set_fill(sweep, (t * 0.5) % 1.0)
+    ui.set_fill(cube_bar, health / 100.0)
+}

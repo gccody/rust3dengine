@@ -24,6 +24,23 @@ fn construction_printing_and_equality() {
 }
 
 #[test]
+fn or_patterns_bind_values_from_each_alternative() {
+    // `x` is the first payload of `A` but the second of `B`: each tag
+    // loads its own field.
+    let src = "enum E {\n A(int)\n B(str, int)\n C(int, int)\n D\n}\n\
+        fn pick(e: E) -> int {\n match e {\n  A(x) | B(_, x) => return x\n  C(x, y) | C(y, x) => return x * 10 + y\n  D => return -1\n }\n}\n\
+        fn f() -> str { return f\"{pick(E.A(4))} {pick(E.B(\"q\", 7))} {pick(E.C(1, 2))} {pick(E.D)}\" }";
+    let mut h = Harness::new(src);
+    assert_eq!(h.call_ok("f", &[]), Value::str("4 7 12 -1"));
+    // Without a return in every arm the bindings stay usable after `|`.
+    let src = "enum E { A(float), B(float), C }\n\
+        fn g(e: E) -> float {\n var r = 0.0\n match e {\n  A(v) | B(v) => r = v * 2.0\n  C => { }\n }\n return r\n}\n\
+        fn f() -> float { return g(E.A(1.5)) + g(E.B(2.0)) + g(E.C) }";
+    let mut h = Harness::new(src);
+    assert_eq!(h.call_ok("f", &[]), Value::Float(7.0));
+}
+
+#[test]
 fn match_with_bindings_and_or_patterns() {
     let src = with_state(
         "fn describe(s: State) -> str {\n match s {\n  State.Idle => { return \"idle\" }\n  Chase(t) => return \"chase \" + str(t)\n  State.Attack(_, dmg) => { return \"attack \" + str(dmg) }\n }\n}\n\
@@ -119,7 +136,7 @@ fn unreachable_patterns_are_warned() {
         "{msgs:?}"
     );
     assert!(
-        msgs.iter().any(|m| m.contains("Int(1) is already covered")),
+        msgs.contains(&"unreachable pattern: `1` is already covered"),
         "{msgs:?}"
     );
     assert!(
@@ -144,9 +161,36 @@ fn pattern_errors() {
         8,
         3,
     );
+    for arm in [
+        "Chase(a) | Idle",
+        "Chase(a) | Attack(_, a)",
+        "Chase(a) | Attack(b, _)",
+        "Attack(a, b) | Chase(a)",
+    ] {
+        let d = assert_error(
+            &with_state(&format!(
+                "fn f(s: State) {{\n match s {{\n  {arm} => {{ let x = a }}\n  _ => {{ }}\n }}\n}}"
+            )),
+            "all alternatives of a `|` pattern must bind the same names with the same types",
+            8,
+            3,
+        );
+        assert!(d.notes.iter().any(|n| n.contains("separate arms")));
+        // The binding is declared anyway: no "unknown variable" follow-on.
+        let all = compile_errs(&with_state(&format!(
+            "fn f(s: State) -> int {{\n match s {{\n  {arm} => {{ let x = a }}\n  _ => {{ }}\n }}\n}}"
+        )));
+        assert_eq!(all.len(), 1, "{all:?}");
+    }
     assert_error(
-        &with_state("fn f(s: State) {\n match s {\n  Chase(a) | Idle => { }\n  _ => { }\n }\n}"),
-        "patterns combined with `|` cannot bind values",
+        &with_state("fn f(s: State) {\n match s {\n  Attack(a, a) => { }\n  _ => { }\n }\n}"),
+        "`a` is bound twice in this pattern",
+        8,
+        13,
+    );
+    assert_error(
+        &with_state("fn f(s: State) {\n match s {\n  _ | Chase(a) => { }\n }\n}"),
+        "all alternatives of a `|` pattern must bind the same names",
         8,
         3,
     );

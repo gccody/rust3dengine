@@ -105,6 +105,24 @@ pub enum TokenKind {
     SlashAssign,
     /// `%=`
     PercentAssign,
+    /// `&`
+    Amp,
+    /// `^`
+    Caret,
+    /// `<<`
+    Shl,
+    /// `>>`
+    Shr,
+    /// `&=`
+    AmpAssign,
+    /// `|=`
+    PipeAssign,
+    /// `^=`
+    CaretAssign,
+    /// `<<=`
+    ShlAssign,
+    /// `>>=`
+    ShrAssign,
     /// `(`
     LParen,
     /// `)`
@@ -154,32 +172,50 @@ impl TokenKind {
     /// Looks up the keyword for an identifier-like word.
     #[must_use]
     pub fn keyword(word: &str) -> Option<TokenKind> {
-        Some(match word {
-            "fn" => TokenKind::Fn,
-            "let" => TokenKind::Let,
-            "var" => TokenKind::Var,
-            "export" => TokenKind::Export,
-            "if" => TokenKind::If,
-            "else" => TokenKind::Else,
-            "while" => TokenKind::While,
-            "for" => TokenKind::For,
-            "in" => TokenKind::In,
-            "return" => TokenKind::Return,
-            "break" => TokenKind::Break,
-            "continue" => TokenKind::Continue,
-            "true" => TokenKind::True,
-            "false" => TokenKind::False,
-            "and" => TokenKind::And,
-            "or" => TokenKind::Or,
-            "not" => TokenKind::Not,
-            "self" => TokenKind::SelfKw,
-            "struct" => TokenKind::Struct,
-            "enum" => TokenKind::Enum,
-            "match" => TokenKind::Match,
-            "import" => TokenKind::Import,
-            "const" => TokenKind::Const,
-            _ => return None,
-        })
+        // Dispatch on the first byte so that the (very common) identifiers
+        // are rejected after at most a few comparisons.
+        let kw = |k: &str, t: TokenKind| (word == k).then_some(t);
+        match word.as_bytes().first()? {
+            b'a' => kw("and", TokenKind::And),
+            b'b' => kw("break", TokenKind::Break),
+            b'c' => match word {
+                "continue" => Some(TokenKind::Continue),
+                "const" => Some(TokenKind::Const),
+                _ => None,
+            },
+            b'e' => match word {
+                "else" => Some(TokenKind::Else),
+                "export" => Some(TokenKind::Export),
+                "enum" => Some(TokenKind::Enum),
+                _ => None,
+            },
+            b'f' => match word {
+                "fn" => Some(TokenKind::Fn),
+                "for" => Some(TokenKind::For),
+                "false" => Some(TokenKind::False),
+                _ => None,
+            },
+            b'i' => match word {
+                "if" => Some(TokenKind::If),
+                "in" => Some(TokenKind::In),
+                "import" => Some(TokenKind::Import),
+                _ => None,
+            },
+            b'l' => kw("let", TokenKind::Let),
+            b'm' => kw("match", TokenKind::Match),
+            b'n' => kw("not", TokenKind::Not),
+            b'o' => kw("or", TokenKind::Or),
+            b'r' => kw("return", TokenKind::Return),
+            b's' => match word {
+                "self" => Some(TokenKind::SelfKw),
+                "struct" => Some(TokenKind::Struct),
+                _ => None,
+            },
+            b't' => kw("true", TokenKind::True),
+            b'v' => kw("var", TokenKind::Var),
+            b'w' => kw("while", TokenKind::While),
+            _ => None,
+        }
     }
 
     /// Human readable description used in diagnostics.
@@ -245,6 +281,15 @@ impl TokenKind {
             TokenKind::StarAssign => "*=",
             TokenKind::SlashAssign => "/=",
             TokenKind::PercentAssign => "%=",
+            TokenKind::Amp => "&",
+            TokenKind::Caret => "^",
+            TokenKind::Shl => "<<",
+            TokenKind::Shr => ">>",
+            TokenKind::AmpAssign => "&=",
+            TokenKind::PipeAssign => "|=",
+            TokenKind::CaretAssign => "^=",
+            TokenKind::ShlAssign => "<<=",
+            TokenKind::ShrAssign => ">>=",
             TokenKind::LParen => "(",
             TokenKind::RParen => ")",
             TokenKind::LBrace => "{",
@@ -420,6 +465,7 @@ impl Lexer<'_> {
     }
 
     /// Lexes one token (or skips whitespace/comments) starting with byte `b`.
+    #[inline(always)]
     fn token(&mut self, b: u8) {
         let m = self.mark();
         match b {
@@ -467,11 +513,11 @@ impl Lexer<'_> {
         self.push(TokenKind::FStrStart, m);
         if self.fstring_depth >= MAX_FSTRING_NESTING {
             let span = self.span_from(m);
-            self.error("format strings are nested too deeply", span);
-            // Skip the rest of the line instead of recursing further.
-            while self.peek().is_some_and(|c| c != b'\n') {
-                self.bump();
-            }
+            self.error(
+                format!("format strings are nested too deeply (the limit is {MAX_FSTRING_NESTING} levels)"),
+                span,
+            );
+            self.skip_format_string();
             let end = self.mark();
             self.push(TokenKind::FStrEnd, end);
             return;
@@ -544,6 +590,55 @@ impl Lexer<'_> {
             }
         }
         self.fstring_depth -= 1;
+    }
+
+    /// Skips the rest of a format string that is nested too deeply, with an
+    /// explicit stack instead of recursion, so that the enclosing format
+    /// strings continue at the right place and report nothing more. Stops
+    /// at the end of the line (the enclosing string reports that).
+    fn skip_format_string(&mut self) {
+        // `true`: format string text; `false`: inside `{ ... }`.
+        let mut stack = vec![true];
+        while let Some(&in_text) = stack.last() {
+            let Some(c) = self.peek() else { return };
+            if c == b'\n' {
+                return;
+            }
+            match (in_text, c) {
+                (true, b'"') | (false, b'}') => {
+                    stack.pop();
+                }
+                (true, b'{' | b'}') if self.peek_at(1) == Some(c) => {
+                    self.bump();
+                }
+                (true, b'{') | (false, b'{') => stack.push(false),
+                (true, b'\\') => {
+                    self.bump();
+                }
+                (false, b'f') if self.peek_at(1) == Some(b'"') => {
+                    self.bump();
+                    stack.push(true);
+                }
+                (false, b'"') => {
+                    // A plain string inside an interpolation.
+                    self.bump();
+                    while let Some(s) = self.peek() {
+                        if s == b'"' || s == b'\n' {
+                            break;
+                        }
+                        if s == b'\\' {
+                            self.bump();
+                        }
+                        self.bump();
+                    }
+                    if self.peek() != Some(b'"') {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            self.bump();
+        }
     }
 
     /// Pushes the pending literal text of a format string as a `Str` token.
@@ -884,7 +979,15 @@ impl Lexer<'_> {
 
     fn punct(&mut self, m: Mark, b: u8) {
         let next = self.peek_at(1);
+        let third = self.peek_at(2);
         let (kind, len) = match (b, next) {
+            (b'<', Some(b'<')) if third == Some(b'=') => (TokenKind::ShlAssign, 3),
+            (b'>', Some(b'>')) if third == Some(b'=') => (TokenKind::ShrAssign, 3),
+            (b'<', Some(b'<')) => (TokenKind::Shl, 2),
+            (b'>', Some(b'>')) => (TokenKind::Shr, 2),
+            (b'&', Some(b'=')) => (TokenKind::AmpAssign, 2),
+            (b'|', Some(b'=')) => (TokenKind::PipeAssign, 2),
+            (b'^', Some(b'=')) => (TokenKind::CaretAssign, 2),
             (b'+', Some(b'=')) => (TokenKind::PlusAssign, 2),
             (b'-', Some(b'=')) => (TokenKind::MinusAssign, 2),
             (b'*', Some(b'=')) => (TokenKind::StarAssign, 2),
@@ -909,6 +1012,8 @@ impl Lexer<'_> {
             (b'>', _) => (TokenKind::Gt, 1),
             (b'!', _) => (TokenKind::Not, 1),
             (b'|', _) => (TokenKind::Pipe, 1),
+            (b'&', _) => (TokenKind::Amp, 1),
+            (b'^', _) => (TokenKind::Caret, 1),
             (b'(', _) => (TokenKind::LParen, 1),
             (b')', _) => (TokenKind::RParen, 1),
             (b'{', _) => (TokenKind::LBrace, 1),
@@ -931,8 +1036,8 @@ impl Lexer<'_> {
         }
         let span = self.span_from(m);
         match (b, len) {
-            (b'&', 2) => self.error("use `and` instead of `&&`", span),
-            (b'|', 2) => self.error("use `or` instead of `||`", span),
+            (b'&', 2) if kind == TokenKind::And => self.error("use `and` instead of `&&`", span),
+            (b'|', 2) if kind == TokenKind::Or => self.error("use `or` instead of `||`", span),
             (b'!', 1) => self.error("use `not` instead of `!` for logical negation", span),
             _ => {}
         }
@@ -1112,6 +1217,38 @@ mod tests {
     }
 
     #[test]
+    fn bitwise_operators() {
+        use TokenKind as K;
+        assert_eq!(
+            kinds("& | ^ << >> &= |= ^= <<= >>= < <= > >= << = >>="),
+            vec![
+                K::Amp,
+                K::Pipe,
+                K::Caret,
+                K::Shl,
+                K::Shr,
+                K::AmpAssign,
+                K::PipeAssign,
+                K::CaretAssign,
+                K::ShlAssign,
+                K::ShrAssign,
+                K::Lt,
+                K::Le,
+                K::Gt,
+                K::Ge,
+                K::Shl,
+                K::Assign,
+                K::ShrAssign,
+                K::Eof
+            ]
+        );
+        // `&=` and `|=` are not mistaken for `&&` and `||`.
+        assert!(tokenize("a &= b |= c").1.is_empty());
+        assert_eq!(tokenize("a && b").1[0].message, "use `and` instead of `&&`");
+        assert_eq!(tokenize("a || b").1[0].message, "use `or` instead of `||`");
+    }
+
+    #[test]
     fn format_strings() {
         assert_eq!(
             kinds(r#"f"hp {hp} / {max:.1} {{x}}""#),
@@ -1155,5 +1292,29 @@ mod tests {
         let deep = format!("{}x{}", "f\"{".repeat(20), "}\"".repeat(20));
         let (_, d) = tokenize(&deep);
         assert!(d.iter().any(|d| d.message.contains("nested too deeply")));
+    }
+
+    #[test]
+    fn too_deep_format_strings_report_one_error_and_resynchronise() {
+        // The skipped part holds strings, escapes, doubled braces and
+        // nested blocks; lexing continues after the outermost string.
+        let deep = format!(
+            "{}f\"{{{{ \\\" {{ {{ \"}}\" }} }}\"{} y\nz",
+            "f\"{".repeat(8),
+            "}\"".repeat(8)
+        );
+        let (toks, d) = tokenize(&deep);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].message.contains("the limit is 8 levels"));
+        let tail: Vec<&TokenKind> = toks.iter().rev().take(4).map(|t| &t.kind).collect();
+        assert_eq!(
+            tail,
+            [
+                &TokenKind::Eof,
+                &TokenKind::Ident("z".into()),
+                &TokenKind::Newline,
+                &TokenKind::Ident("y".into())
+            ]
+        );
     }
 }

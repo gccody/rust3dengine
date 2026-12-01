@@ -61,8 +61,11 @@ pub struct GameState {
     pub assets: Arc<dyn AssetSource>,
     /// Debug lines requested this frame.
     pub debug_lines: Vec<DebugLine>,
-    /// HUD commands recorded by scripts this frame.
+    /// HUD commands of this frame: the immediate-mode `ui.*` drawing of the scripts, and
+    /// (after the frame) the retained UI drawn around it.
     pub ui: Vec<crate::hud::UiCommand>,
+    /// The retained UI: layout, interaction state, fonts and images.
+    pub ui_system: crate::ui::UiSystem,
     /// Input actions (`input.ron`) with their per-frame and per-fixed-step
     /// state.
     pub actions: ActionSet,
@@ -156,6 +159,7 @@ impl GameState {
             assets,
             debug_lines: Vec::new(),
             ui: Vec::new(),
+            ui_system: crate::ui::UiSystem::default(),
             actions: ActionSet::default(),
             saves: SaveSystem::default(),
             window: WindowState::default(),

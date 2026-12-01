@@ -31,6 +31,8 @@
 //! * [`audio`] — audio data shared by scenes and the manifest (attenuation
 //!   models, mixer bus declarations).
 //! * [`navigation`] — navmesh surface, agent, obstacle, link and area components.
+//! * [`ui`] — retained game UI components (canvases, rects, images, text,
+//!   widgets, layout); laid out, drawn and made interactive by the runtime.
 
 pub mod actions;
 pub mod activation;
@@ -53,6 +55,7 @@ pub mod project;
 pub mod save;
 pub mod scene;
 pub mod time;
+pub mod ui;
 pub mod userdata;
 pub mod world;
 
@@ -72,6 +75,10 @@ pub use physics::{
     MeshCollider, MeshColliderShape,
 };
 pub use prefab::{EntityOverride, PrefabInstance};
+pub use ui::{
+    UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
+    UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
+};
 pub use world::{ComponentKind, OutsideRefs, World, WorldError};
 
 /// Re-export of the math library used throughout the engine.

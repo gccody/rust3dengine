@@ -13,6 +13,11 @@
 const MAX_LEN: usize = 64;
 
 /// Returns the candidate closest to `name`, if any is close enough.
+///
+/// Candidates whose length differs from the name's by more than the
+/// allowed distance are skipped without computing a distance, and the
+/// distance computation reuses its buffers, so even thousands of
+/// candidates per lookup stay cheap.
 pub(crate) fn did_you_mean<'a, I>(name: &str, candidates: I) -> Option<String>
 where
     I: IntoIterator<Item = &'a str>,
@@ -20,22 +25,34 @@ where
     if name.is_empty() || name.len() > MAX_LEN {
         return None;
     }
-    let limit = match name.chars().count() {
+    let target: Vec<char> = name.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let limit = match target.len() {
         0..=2 => 1,
         3..=5 => 2,
         n => (n / 3).max(2),
     };
-    let lower = name.to_ascii_lowercase();
+    let mut cand_chars: Vec<char> = Vec::with_capacity(MAX_LEN);
+    let mut scratch: Vec<usize> = Vec::new();
     let mut best: Option<(usize, &str)> = None;
     for cand in candidates {
         if cand == name || cand.is_empty() || cand.len() > MAX_LEN {
             continue;
         }
+        // Byte length bounds the character count from above, and character
+        // count bounds it from below by a factor of 4.
+        if cand.len() + limit < target.len() || cand.len() > (target.len() + limit) * 4 {
+            continue;
+        }
+        cand_chars.clear();
+        cand_chars.extend(cand.chars().map(|c| c.to_ascii_lowercase()));
+        if cand_chars.len().abs_diff(target.len()) > limit {
+            continue;
+        }
         // A difference in case only is the best possible match.
-        let d = if cand.eq_ignore_ascii_case(name) {
+        let d = if cand_chars == target {
             0
         } else {
-            distance(&lower, &cand.to_ascii_lowercase())
+            distance(&target, &cand_chars, &mut scratch)
         };
         if d > limit {
             continue;
@@ -51,10 +68,8 @@ where
     best.map(|(_, c)| c.to_string())
 }
 
-/// Optimal string alignment distance between two strings.
-fn distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+/// Optimal string alignment distance between two character sequences.
+fn distance(a: &[char], b: &[char], d: &mut Vec<usize>) -> usize {
     if a.is_empty() {
         return b.len();
     }
@@ -62,7 +77,8 @@ fn distance(a: &str, b: &str) -> usize {
         return a.len();
     }
     let w = b.len() + 1;
-    let mut d = vec![0usize; (a.len() + 1) * w];
+    d.clear();
+    d.resize((a.len() + 1) * w, 0);
     for (i, row) in d.chunks_mut(w).enumerate() {
         row[0] = i;
     }
@@ -137,13 +153,36 @@ mod tests {
         assert_eq!(did_you_mean("ab", ["aa", "ac"]), Some("aa".into()));
     }
 
+    fn dist(a: &str, b: &str) -> usize {
+        let a: Vec<char> = a.chars().collect();
+        let b: Vec<char> = b.chars().collect();
+        distance(&a, &b, &mut Vec::new())
+    }
+
     #[test]
     fn distance_metric() {
-        assert_eq!(distance("kitten", "sitting"), 3);
-        assert_eq!(distance("ab", "ba"), 1);
-        assert_eq!(distance("", "abc"), 3);
-        assert_eq!(distance("abc", ""), 3);
-        assert_eq!(distance("same", "same"), 0);
+        assert_eq!(dist("kitten", "sitting"), 3);
+        assert_eq!(dist("ab", "ba"), 1);
+        assert_eq!(dist("", "abc"), 3);
+        assert_eq!(dist("abc", ""), 3);
+        assert_eq!(dist("same", "same"), 0);
+    }
+
+    #[test]
+    fn many_candidates_are_cheap() {
+        let names: Vec<String> = (0..20_000).map(|i| format!("name_{i}")).collect();
+        let started = std::time::Instant::now();
+        for _ in 0..150 {
+            assert_eq!(
+                did_you_mean("name_1999x", names.iter().map(String::as_str)),
+                Some("name_1999".into())
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

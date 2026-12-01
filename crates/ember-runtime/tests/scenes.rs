@@ -347,7 +347,9 @@ fn async_loading_reports_monotonic_progress_and_completes() {
     assert_eq!(sim.state.scene_load_progress(), 1.0);
     sim.state.load_scene_async("scenes/b.scene.ron").unwrap();
     assert!(sim.state.is_loading_scene());
-    assert!(sim.state.load_scene_async("scenes/b.scene.ron").is_err());
+    // Requesting the scene that is already loading keeps that load.
+    sim.state.load_scene_async("scenes/b.scene.ron").unwrap();
+    assert_eq!(sim.state.scenes().loading(), Some("scenes/b.scene.ron"));
     let mut seen = vec![sim.state.scene_load_progress()];
     sim.step_frames(1, DT);
     seen.push(sim.state.scene_load_progress());

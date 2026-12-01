@@ -29,6 +29,10 @@ use std::rc::Rc;
 /// the host overrides `valid`.
 pub const INVALID_ENTITY: u64 = 0;
 
+// Registers hold `Value`s, so their size matters for the interpreter loop:
+// numbers, vectors, quaternions and handles stay inline in at most 32 bytes.
+const _: () = assert!(size_of::<Value>() <= 32);
+
 /// Shared, mutable array storage.
 pub type ArrayRef = Rc<RefCell<Vec<Value>>>;
 
@@ -394,21 +398,38 @@ impl Value {
                 Ok(items) => items.iter().all(|v| v.matches_type(elem)),
                 Err(_) => false,
             },
-            (Value::Map(map), Type::Map(k, v)) => match map.try_borrow() {
-                Ok(map) => map
-                    .iter()
-                    .all(|(key, val)| key.to_value().shallow_matches(k) && val.matches_type(v)),
+            (Value::Map(map), Type::Map(kv)) => match map.try_borrow() {
+                Ok(map) => map.iter().all(|(key, val)| {
+                    key.to_value().shallow_matches(&kv.0) && val.matches_type(&kv.1)
+                }),
                 Err(_) => false,
             },
             _ => self.shallow_matches(ty),
         }
     }
 
+    /// Returns `true` if the value contains an array or map, i.e. a copy that
+    /// shares no mutable state with it needs [`Value::deep_clone`].
+    #[must_use]
+    pub fn needs_deep_copy(&self) -> bool {
+        match self {
+            Value::Array(_) | Value::Map(_) => true,
+            Value::Struct(s) => s.ty.has_container,
+            Value::Enum(e) => e.ty.has_container,
+            _ => false,
+        }
+    }
+
     /// A copy that shares no mutable state with `self`: arrays and maps are
-    /// copied recursively (struct and enum payloads too, since they may hold
-    /// arrays). Used for hot-reload migration and cross-entity messages.
+    /// copied recursively, and so are the structs and enums that hold them.
+    /// Structs and enums without arrays or maps are immutable (copy on
+    /// write), so they are shared. Used for hot-reload migration and
+    /// cross-entity messages.
     #[must_use]
     pub fn deep_clone(&self) -> Value {
+        if !self.needs_deep_copy() {
+            return self.clone();
+        }
         match self {
             Value::Array(items) => match items.try_borrow() {
                 Ok(items) => Value::array(items.iter().map(Value::deep_clone).collect()),
@@ -426,7 +447,7 @@ impl Value {
                 ty: Rc::clone(&s.ty),
                 fields: s.fields.iter().map(Value::deep_clone).collect(),
             })),
-            Value::Enum(e) if !e.payload.is_empty() => Value::Enum(Rc::new(EnumValue {
+            Value::Enum(e) => Value::Enum(Rc::new(EnumValue {
                 ty: Rc::clone(&e.ty),
                 tag: e.tag,
                 payload: e.payload.iter().map(Value::deep_clone).collect(),
@@ -435,22 +456,128 @@ impl Value {
         }
     }
 
-    /// Approximate number of bytes [`Value::deep_clone`] allocates (used to
-    /// charge allocation budgets).
-    pub(crate) fn deep_size(&self) -> usize {
+    /// Approximate number of bytes [`Value::deep_clone`] allocates, or a
+    /// number larger than `limit` as soon as the count exceeds it (so the
+    /// walk itself never does more than about `limit / 32` steps). Used to
+    /// charge allocation budgets before copying.
+    pub(crate) fn deep_size(&self, limit: usize) -> usize {
+        let mut total = 0usize;
+        self.add_deep_size(limit, &mut total);
+        total
+    }
+
+    fn add_deep_size(&self, limit: usize, total: &mut usize) {
+        if *total > limit || !self.needs_deep_copy() {
+            return;
+        }
         let slot = size_of::<Value>();
-        let sum = |n: usize, v: &Value| n.saturating_add(v.deep_size());
+        let mut walk = |n: usize, items: &mut dyn Iterator<Item = &Value>| {
+            *total = total.saturating_add(n.saturating_mul(slot));
+            for v in items {
+                if *total > limit {
+                    return;
+                }
+                if let Value::Str(s) = v {
+                    *total = total.saturating_add(s.len());
+                } else {
+                    v.add_deep_size(limit, total);
+                }
+            }
+        };
         match self {
-            Value::Array(items) => items
-                .try_borrow()
-                .map_or(0, |items| items.iter().fold(items.len() * slot, sum)),
-            Value::Map(map) => map
-                .try_borrow()
-                .map_or(0, |map| map.values().fold(map.len() * 2 * slot, sum)),
-            Value::Struct(s) => s.fields.iter().fold(s.fields.len() * slot, sum),
-            Value::Enum(e) => e.payload.iter().fold(e.payload.len() * slot, sum),
-            Value::Str(s) => s.len(),
-            _ => 0,
+            Value::Array(items) => {
+                if let Ok(items) = items.try_borrow() {
+                    walk(items.len(), &mut items.iter());
+                }
+            }
+            Value::Map(map) => {
+                if let Ok(map) = map.try_borrow() {
+                    walk(map.len() * 2, &mut map.values());
+                }
+            }
+            Value::Struct(s) => walk(s.fields.len(), &mut s.fields.iter()),
+            Value::Enum(e) => walk(e.payload.len(), &mut e.payload.iter()),
+            _ => {}
+        }
+    }
+
+    /// Compares like `==`, visiting at most `*steps` values (strings count
+    /// one step per 64 bytes). Shared sub-values are recognized by pointer
+    /// and not walked. Returns `None` if the step budget ran out; `*steps`
+    /// is reduced by the work done.
+    pub(crate) fn eq_bounded(&self, other: &Value, steps: &mut u64) -> Option<bool> {
+        if *steps == 0 {
+            return None;
+        }
+        *steps -= 1;
+        let all = |a: &[Value], b: &[Value], steps: &mut u64| -> Option<bool> {
+            if a.len() != b.len() {
+                return Some(false);
+            }
+            for (x, y) in a.iter().zip(b) {
+                if !x.eq_bounded(y, steps)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        };
+        match (self, other) {
+            (Value::Str(a), Value::Str(b)) => {
+                let work = (a.len().min(b.len()) / 64) as u64;
+                if *steps < work {
+                    *steps = 0;
+                    return None;
+                }
+                *steps -= work;
+                Some(a == b)
+            }
+            (Value::Struct(a), Value::Struct(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return Some(true);
+                }
+                if a.ty != b.ty {
+                    return Some(false);
+                }
+                all(&a.fields, &b.fields, steps)
+            }
+            (Value::Enum(a), Value::Enum(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return Some(true);
+                }
+                if a.ty != b.ty || a.tag != b.tag {
+                    return Some(false);
+                }
+                all(&a.payload, &b.payload, steps)
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return Some(true);
+                }
+                match (a.try_borrow(), b.try_borrow()) {
+                    (Ok(a), Ok(b)) => all(&a, &b, steps),
+                    _ => Some(false),
+                }
+            }
+            (Value::Map(a), Value::Map(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return Some(true);
+                }
+                match (a.try_borrow(), b.try_borrow()) {
+                    (Ok(a), Ok(b)) => {
+                        if a.len() != b.len() {
+                            return Some(false);
+                        }
+                        for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+                            if ka != kb || !va.eq_bounded(vb, steps)? {
+                                return Some(false);
+                            }
+                        }
+                        Some(true)
+                    }
+                    _ => Some(false),
+                }
+            }
+            _ => Some(self == other),
         }
     }
 
@@ -755,7 +882,8 @@ mod tests {
             .borrow_mut()
             .insert(MapKey::new(Value::str("c")).unwrap(), Value::Int(3));
         assert_ne!(copy, m, "deep clones share no storage");
-        assert!(copy.deep_size() > 0);
+        assert!(copy.deep_size(usize::MAX) > 0);
+        assert!(copy.deep_size(10) > 10, "the walk stops past the limit");
     }
 
     #[test]

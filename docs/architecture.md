@@ -34,13 +34,19 @@ dependencies. Lower layers never know about higher ones.
 | `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, debug views, GPU skinning and morph targets; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
-| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, `SceneRenderer`, gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
+| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), `SceneRenderer`, gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
 ## Data flow of one frame (`Simulation::frame`)
 
 1. `Time::advance(real_dt)` (clamped; scaled and unscaled clocks); input
-   actions are evaluated in the frame context (`ActionSet::update`).
+   actions are evaluated in the frame context (`ActionSet::update`), after
+   the UI took what it consumed (1b).
+1b. UI input (`ui::begin_frame`, before the actions): the pointer and keys
+   are hit-tested against the layout drawn last frame; widgets update their
+   components, input the UI consumed is hidden from `input.*` and from the
+   actions (`UiSystem::unconsumed_input`), and `on_ui_*` hooks run (then a
+   lifecycle pass).
 2. Fixed steps (`FixedStepper`, default 60 Hz): input switches to its
    fixed-step context and actions are re-evaluated → `on_fixed_update(dt)` →
    navigation (`navigation::fixed_update`: links and carving obstacles
@@ -74,6 +80,9 @@ dependencies. Lower layers never know about higher ones.
 6. Global transforms recomputed; audio listener and entity voices follow
    their entities, pausable buses pause when the time scale is 0 (or the
    host pauses), and the audio system advances by real time.
+6b. UI output (`ui::end_frame`): the layout is recomputed from the final
+   world and drawn into HUD commands around the frame's immediate-mode
+   `ui.*` commands (`GameState::ui`).
 7. Frame input edges, mouse motion and typed text are cleared; a requested
    scene change (or a finished asynchronous load) is applied (see *Scenes and
    prefabs*).
@@ -221,6 +230,39 @@ checklist item "navigation/pathfinding": done (baking, queries, partial paths,
 areas, links, carving, crowds, serialisation, editor RPC, Spark API; see
 `navigation.md` for limitations).
 
+## Game UI
+
+Retained UI is data: `ember_core::ui` components on ordinary entities, so
+scenes, prefabs (widget references are remapped like `Parent`), undo and RPC
+reflection need nothing special. `ember_runtime::ui` does the rest, in
+modules that can be tested without a GPU:
+
+* `layout` — a pure function from (world, screen size, DPI scale, camera) to
+  a `ComputedLayout`: canvas scale modes, anchors/pivots, `UiLayout`
+  min/preferred/flexible distribution (widths, then heights for those
+  widths), content fitting, rotation/scale transforms, clip rects, group
+  state, world-space projection, hit testing. Widget-driven values (slider
+  fill/handle anchors, toggle graphics, scroll offsets, text-field text) are
+  applied virtually, never written back.
+* `text` — fonts from project assets (validated with `ab_glyph` before egui
+  sees them), rich-text parsing and the egui `LayoutJob` shared by
+  measurement and drawing, so measured wrap points and ellipses are exactly
+  the drawn ones; `TextMeasurer` caches measurements per style.
+* `image` — bounded PNG/JPEG decoding and element geometry (9-slice, fills,
+  UV rects, rounded rects).
+* `interact` / `nav` / `text_edit` — the pointer state machine (hover,
+  press, drag, scroll, capture), geometric keyboard navigation with explicit
+  overrides, and char-indexed single-line editing.
+* `draw` — layout to `hud::UiCommand`s: textured meshes (batched by texture
+  and clip) and text boxes, with widget transition states, carets and scroll
+  bars.
+
+`hud::HudRenderer` draws every command through egui's tessellator and wgpu
+renderer, registering fonts and uploading images on demand, so the player,
+the editor viewport and headless screenshots all show the same UI without
+knowing about UI entities. The editor reuses the same layout for its `ui.*`
+RPC methods (rects, hits, anchor presets) for any view size. See
+[ui.md](ui.md).
 ## Scenes and prefabs
 
 **Files.** Scenes (`*.scene.ron`) and prefabs (`*.prefab.ron`) are lists of
@@ -244,38 +286,64 @@ each prefab entity *key* (the prefab-local id, `"7/2"` for entities of a
 prefab nested at entity 7), the overrides (per entity and component, a map
 from a field path such as `material/base_color` to the value; objects are
 only descended into when both sides have the same keys, so applying a patch
-is exact), and the prefab entities the instance deleted. While editing, the
-entities are the truth: `PrefabCache::sync_instance` recomputes the
-overrides after every edit, `rebuild_instance` rebuilds the entities from
-the prefab plus the overrides when a prefab changes (added and removed
-prefab entities propagate, children the instance added are kept). Files
-store an instance as its root record only; loading expands it
-(`materialize_instances`). Prefabs nest the same way and are expanded
-recursively with cycle detection and depth/size limits. References from a
-prefab to entities outside it are cleared when a prefab is created,
-migrated or instantiated (`OutsideRefs::Clear`); `World::duplicate` keeps
-them (`OutsideRefs::Keep`).
+is exact, except script fields, which are merged per field so an instance
+adding one never hides later prefab changes to the others; arrays of objects
+of equal length are compared per element, vectors and colors whole), and the
+prefab entities the instance deleted. While editing, the entities are the
+truth: `PrefabCache::sync_instance` recomputes the overrides after an edit
+(the editor syncs only the instances the edit touched), `rebuild_instance`
+rebuilds the entities from the prefab plus the overrides when a prefab
+changes (added and removed prefab entities propagate, children the instance
+added are kept). Overrides are always computed against the expansion the
+instance was built from (`PrefabInstance::built`, not saved), so a prefab
+file that is briefly missing, half-written or broken never turns into
+overrides. The root's translation and rotation are the instance's
+*placement*: never overrides, never applied to the prefab, kept by revert
+(its scale is an ordinary override). Members keep the parent the prefab
+gives them: the editor refuses to move them, and a member moved by a raw
+world edit is detached (counted as removed, kept as a plain entity). Files
+store an instance as its root record (placement and `PrefabInstance`) only;
+loading expands it (`materialize_instances`, linear in the number of
+instances, at most `MAX_DOCUMENT_EXPANSION` entities per document; scene
+files are limited to `MAX_SCENE_BYTES`). An instance whose prefab cannot be
+loaded when the document is saved is written in full as a placeholder
+(`PrefabCache::document_records`) and relinks when the prefab returns (or
+via `PrefabCache::relink` / `prefab.relink` after a move). Prefabs nest the
+same way and are expanded recursively with cycle detection and depth/size
+limits. References from a prefab to entities outside it are cleared when a
+prefab is created, migrated or instantiated (`OutsideRefs::Clear`);
+`World::duplicate` keeps them (`OutsideRefs::Keep`). Entity references held
+by override values are remapped together with the entities whenever a world
+is renumbered, instantiated or duplicated.
 
 **Editor.** `EditorCore` wraps every prefab operation (create, instantiate,
 apply, revert, unpack, prefab edit mode) in one undo step; steps carry the
 prefab files they wrote (`history::FileChange`), so undo restores the scene
-and its prefabs together. Prefab files changed outside the editor update
+and its prefabs together; an asset rename records the moved files and the
+rewritten references the same way, so undoing it moves the file back.
+`prefab.create` never replaces an existing file unless asked to
+(`overwrite`). Prefab files changed outside the editor update
 their instances when assets are polled (and clear the undo history, whose
 steps no longer match).
 
 **Runtime scene switches** (`ember_runtime::scene_manager`) are two-phase.
 *Prepare* (fallible, no side effects) parses the file, builds the world and
 expands prefabs — on a worker thread for `scene.load_async`, which also
-decodes the scene's textures, glTF models and sounds there. *Apply* runs
-`on_destroy` once for every script that goes away, stops their sounds,
-carries `Persistent` entities over with their ids, script instances and
-voices (the incoming scene is renumbered above every id used so far, so
-stale ids held by persistent scripts read as destroyed), swaps the world and
-starts it. A failed prepare leaves the running scene untouched. Decoded
+decodes the scene's textures, glTF models, sounds and environment HDRI there
+(a newer `load_async` replaces it; `scene.cancel_load` cancels it and the
+worker stops at its next checkpoint). *Apply* runs `on_destroy` once for
+every script that goes away, then carries `Persistent` entities over with
+their ids, script instances and voices (so changes `on_destroy` made to them
+survive; the incoming scene is renumbered above every id used so far, so
+stale ids held by persistent scripts read as destroyed), stops the other
+sounds, swaps the world and starts it. A failed prepare leaves the running
+scene untouched. Decoded
 assets wait in `GameState::asset_uploads`; a host with a renderer drains
 them within a per-frame byte budget (`SceneRenderer::upload_pending`)
-before the switch. Additive scenes are instantiated into the running world
-with fresh ids and tracked by handle.
+before the switch. Additive scenes are expanded in their own id space first,
+exactly like a main scene, then copied into the running world with fresh
+ids (instance maps, children added under members and references into
+instances are remapped with them) and tracked by handle.
 
 **Asset caches and hot reload.** `SceneRenderer` remembers the modification
 times of the files behind every cached model, texture and HDRI; about twice

@@ -385,7 +385,13 @@ fn register_text(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         "text",
         &[],
         Type::Str,
-        |s: &mut GameState, _a: &[Value]| { Ok(Value::str(&s.input.text())) }
+        |s: &mut GameState, _a: &[Value]| {
+            // Text typed into a UI text field is not also typed into the game.
+            if s.ui_system.keyboard_captured() {
+                return Ok(Value::str(""));
+            }
+            Ok(Value::str(&s.input.text()))
+        }
     ));
     reg!(r.function(
         "input",
@@ -398,11 +404,12 @@ fn register_text(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if !(0..=MAX_EDIT_CHARS).contains(&max) {
                 return Err(format!("max_chars must be 0-{MAX_EDIT_CHARS}, got {max}"));
             }
-            Ok(Value::str(&apply_text_edits(
-                current,
-                s.input.text_stream(),
-                max as usize,
-            )))
+            let stream = if s.ui_system.keyboard_captured() {
+                ""
+            } else {
+                s.input.text_stream()
+            };
+            Ok(Value::str(&apply_text_edits(current, stream, max as usize)))
         }
     ));
     Ok(())

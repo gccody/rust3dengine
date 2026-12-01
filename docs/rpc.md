@@ -137,6 +137,22 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 (`scene.get` / `scene.set_settings`, `environment.fog`, `environment.grading`,
 ...); spot lights are the `spot_light` component.
 
+## Game UI
+
+UI elements are entities with `ui_*` components (see [ui.md](ui.md)), so the
+generic `entity.*` / `component.*` methods edit them. The `ui.*` methods add
+what a visual UI editor needs: `ui.create` builds elements from presets,
+`ui.layout` returns every element's computed screen rect, corners, anchor
+points and pivot for any game-view size and DPI (selection outlines,
+handles, layout checks), `ui.hit` picks the element under a point,
+`ui.set_rect` turns a dragged rect back into position and size, and
+`ui.anchor_preset` applies Unity-style anchor presets. Coordinates are game
+view pixels with the origin at the top-left corner. In play mode,
+`input.mouse_*` clicks widgets, `input.key` navigates (arrows, Tab, Enter,
+Escape), `input.text` types into the focused text field, and `ui.state`
+reports focus, hover, pointer capture and this frame's UI events. Edit-mode
+screenshots from the game camera include the UI.
+
 ## Methods
 
 | Method | Params | Description |
@@ -148,7 +164,7 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 | `project.files` | `prefix?: string` | List project asset paths. |
 | `asset.read` | `path: string` | Read a text asset. Returns {text}. |
 | `asset.write` | `path: string, text?: string, base64?: string` | Write a text or binary asset inside the project. |
-| `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene. Returns {path}. |
+| `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. One undo step moves the file back and restores the rewritten files (folders above 64 MB are not moved back). Returns {path}. |
 | `asset.delete` | `path: string` | Delete an asset file or folder (recursively). |
 | `asset.mkdir` | `path: string` | Create a folder in the project. Returns {path}. |
 | `asset.dirs` | — | All project folders (including empty ones). Returns {dirs}. |
@@ -165,11 +181,11 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 | `entity.create` | `name?: string, parent?: int, components?: object` | Create an entity; components maps component name -> value (partial objects allowed). Returns {id}. |
 | `entity.delete` | `id: int` | Delete an entity and its children. Returns {removed}. |
 | `entity.duplicate` | `id: int` | Duplicate an entity subtree. Returns {id}. |
-| `entity.set_parent` | `id: int, parent: int\|null` | Re-parent keeping the world transform. |
+| `entity.set_parent` | `id: int, parent: int\|null` | Re-parent keeping the world transform. Members of a linked prefab instance cannot move to another parent (unpack the instance or edit the prefab); the instance root and entities added to an instance can. |
 | `entity.rename` | `id: int, name: string` | Rename an entity (undoable). |
 | `entity.delete_many` | `ids: [int]` | Delete several entities and their children as one undo step. Returns {removed}. |
 | `entity.duplicate_many` | `ids: [int]` | Duplicate several entity subtrees as one undo step. Returns {ids}. |
-| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. |
+| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. Same prefab rule as `entity.set_parent`. |
 | `entity.children` | `id?: int` | Children of an entity (roots when omitted) in hierarchy display order. Returns {ids}. |
 | `entity.copy` | `ids: [int]` | Serialize entity subtrees for the clipboard. Returns {text}. |
 | `entity.paste` | `text: string, parent?: int` | Paste entities from `entity.copy` text as one undo step. Returns {ids}. |
@@ -179,12 +195,13 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 | `component.set` | `id: int, component: string, value: object` | Replace a component (missing fields use defaults). |
 | `component.patch` | `id: int, component: string, value: object` | Merge fields into a component (adds it if absent). |
 | `component.remove` | `id: int, component: string` | Remove a component. |
-| `prefab.create` | `id: int, path: string` | Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. Undoable (the file too). Returns {path}. |
+| `prefab.create` | `id: int, path: string, overwrite?: bool` | Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. An existing file is an error unless `overwrite: true`. Undoable (the file too). Returns {path}. |
+| `prefab.relink` | `id: int, path: string` | Point the instance the entity belongs to at another prefab file (a prefab renamed or moved outside the editor) and rebuild it; overrides carry over by prefab entity key. Undoable. Returns {root, path}. |
 | `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}. |
 | `prefab.info` | `id: int` | Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities). |
-| `prefab.overrides` | `id: int` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. |
-| `prefab.apply` | `id: int, key?: string, component?: string` | Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. Undoable (the prefab file too). Returns {applied}. |
-| `prefab.revert` | `id: int, key?: string, component?: string` | Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. Undoable. Returns {reverted}. |
+| `prefab.overrides` | `id: int` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. The root's translation and rotation are its placement and never listed; a non-unit root scale is a normal override. |
+| `prefab.apply` | `id: int, key?: string, component?: string` | Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. The root's placement (translation, rotation) is never written into the prefab. Undoable (the prefab file too). Returns {applied}. |
+| `prefab.revert` | `id: int, key?: string, component?: string` | Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. The root keeps its placement. Undoable. Returns {reverted}. |
 | `prefab.unpack` | `id: int, completely?: bool` | Break the link of an instance root. Nested prefabs stay linked unless `completely`. Undoable. Returns {nested}. |
 | `prefab.instances` | `path: string` | Instance roots in the edited world using the prefab: [{id, direct}] (`direct: false` = through a nested prefab). |
 | `prefab.edit` | `path: string` | Open a prefab for editing (the scene waits with its undo history); scene.save saves the prefab and updates the scene's instances. Returns {root}. |
@@ -215,11 +232,20 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 | `input.mouse_motion` | `dx: float, dy: float` | Relative mouse motion (as from a locked cursor) for mouse-look; the cursor stays put. |
 | `input.scroll` | `x?: float (0), y: float` | Scroll the mouse wheel (lines; positive y is away from the user). |
 | `input.mouse_scroll` | `dy: float, dx?: float (0)` | Scroll the mouse wheel (lines; positive `dy` scrolls up), seen by `input.scroll()` on the next frame. |
+| `ui.presets` | | UI element presets for a Create menu: `[{name, label}]`. |
+| `ui.create` | `preset: string, parent?: int` | Create a UI element from a preset (`canvas`, `world_canvas`, `panel`, `text`, `image`, `button`, `toggle`, `slider`, `text_field`, `scroll_view`, `vertical_layout`, `horizontal_layout`, `grid_layout`) with sensible defaults. Non-canvas presets go under `parent` when it is a canvas or UI element, else under the first screen canvas (created if there is none). Undoable. Returns `{id}`. |
+| `ui.layout` | `width?: float, height?: float, dpi?: float (1)` | The computed UI layout for a game view of that size (default: the running game's view, else 1920×1080): `{screen, dpi, canvases: [{id, name, scale, size, sort_order, world_space}], elements: [{id, name, canvas, parent, depth, rect, corners, local_rect, parent_rect, anchor_min, anchor_max, pivot, clip, controlled, interactable, alpha}], errors}`. Elements are in draw order; `rect` is the screen bounding box `[x, y, w, h]`, `corners` the four rotated corners, `anchor_*`/`pivot` screen points (for handles), `local_rect`/`parent_rect` canvas units, `controlled` means a parent `ui_layout` places it. |
+| `ui.hit` | `x: float, y: float, width?, height?, dpi?, interactive?: bool (false)` | Topmost UI element under a screen point: `{id, chain: [id, ancestors…]}` (`id` null when none). With `interactive` only elements that receive pointer hits count (what a click would hit). |
+| `ui.set_rect` | `id: int, rect: [x, y, w, h], width?, height?, dpi?` | Move/resize an element to a screen rect (before rotation), keeping its anchors and pivot. Fails for elements placed by a parent `ui_layout`. Undoable. |
+| `ui.anchor_preset` | `id: int, preset: string, pivot?: bool, snap?: bool, width?, height?, dpi?` | Apply an anchor preset (`top_left`, `top`, `top_right`, `left`, `center`, `right`, `bottom_left`, `bottom`, `bottom_right`, `stretch_top`, `stretch_middle`, `stretch_bottom`, `stretch_left`, `stretch_center`, `stretch_right`, `stretch_all`) keeping the on-screen rect; `pivot` also moves the pivot, `snap` moves the element onto the anchors. Undoable. |
+| `ui.native_size` | `id: int` | Size an image element to its texture (times its UV rect). Undoable. Returns `{size}`. |
+| `ui.state` | | Play mode UI state: `{focused, hovered, pressed, pointer_over_ui, keyboard_captured, text_edit: {caret, selection}, dpi, events: [{entity, event}]}`. |
+| `ui.focus` | `id?: int` | Play mode: focus a button, toggle, slider or text field (keyboard navigation starts there); without `id` the focus is cleared. |
 | `input.gamepad_connect` | `name?: string ("Virtual Gamepad")` | Plug a simulated gamepad into the running game. Returns {pad} (the lowest free id, 0-7). |
 | `input.gamepad_disconnect` | `pad: int` | Unplug a gamepad; buttons it held are released (scripts see the release). |
 | `input.gamepad_button` | `pad: int, button: string, down: bool` | Press/release a gamepad button (`South`/`A`, `East`/`B`, `West`/`X`, `North`/`Y`, `LeftBumper`, `RightBumper`, `LeftTrigger`, `RightTrigger`, `Select`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`/`Down`/`Left`/`Right`). |
 | `input.gamepad_axis` | `pad: int, axis: string, value: float` | Set a gamepad axis (`LeftX`, `LeftY`, `RightX`, `RightY`: -1..1, +Y up; `LeftTrigger`, `RightTrigger`: 0..1). Values are clamped. |
-| `input.text` | `text: string` | Type text into the running game (seen by `input.text()` / `input.edit_text()` next frame; `"\b"` is Backspace). At most 4096 bytes. |
+| `input.text` | `text: string` | Type text into the running game (seen by `input.text()` / `input.edit_text()` next frame, or by the focused UI text field, which then keeps it from scripts; `"\b"` is Backspace). At most 4096 bytes. |
 | `input.action` | `name: string` | State of an input action at the last frame: {down, pressed, released, value, vector, bindings}. |
 | `save.mode` | `mode?: "memory"\|"project"\|"user"` | Where play mode keeps saves and prefs (see above). Sets it when given; applies from the next `play.start`. Returns {mode}. |
 | `save.list` | `store?: "saves"\|"prefs" (saves)` | Slot names in the play-mode store. Returns {slots}. |

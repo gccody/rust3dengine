@@ -446,6 +446,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         }
         Dialog::CreatePrefab(id, mut path) => {
             let err = path_error(&path, ".prefab.ron");
+            let exists = err.is_none() && core.project_dir.join(path.trim()).is_file();
             let ((ok, cancel), esc) = modal(
                 ctx,
                 "prefab",
@@ -459,18 +460,28 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     if let Some(e) = &err {
                         u.label(RichText::new(e).color(PALETTE.error).small());
                     }
+                    if exists {
+                        u.label(
+                            RichText::new(format!(
+                                "{}  A prefab with this name already exists. Saving replaces it, and instances of it in other scenes may lose their overrides.",
+                                icons::WARNING
+                            ))
+                            .color(PALETTE.warning)
+                            .small(),
+                        );
+                    }
                     widgets::hint(
                         u,
                         "Saves this entity and its children so you can place copies from the Assets panel.",
                     );
-                    buttons(u, "Save", err.is_none())
+                    buttons(u, if exists { "Replace" } else { "Save" }, err.is_none())
                 },
             );
             if cancel || esc {
                 ui.dialog = None;
             } else if ok {
                 ui.dialog = None;
-                let r = core.create_prefab(id, path.trim());
+                let r = core.create_prefab_with(id, path.trim(), exists);
                 if let Some(p) = ui.report(r, |p| format!("Saved prefab {p}")) {
                     ui.toast(ember_runtime::LogLevel::Info, format!("Prefab saved: {p}"));
                     super::assets::refresh(core, ui, true);

@@ -18,6 +18,10 @@ use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle}
 use crate::persistent::Persistent;
 use crate::physics::{CharacterController, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
+use crate::ui::{
+    UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
+    UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
+};
 
 /// Errors produced by [`World`] operations.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -335,6 +339,20 @@ define_components! {
     SpotLight => spot_light: SpotLight,
     PrefabInstance => prefab_instance: PrefabInstance,
     Persistent => persistent: Persistent,
+    UiCanvas => ui_canvas: UiCanvas,
+    UiRect => ui_rect: UiRect,
+    UiImage => ui_image: UiImage,
+    UiText => ui_text: UiText,
+    UiButton => ui_button: UiButton,
+    UiToggle => ui_toggle: UiToggle,
+    UiSlider => ui_slider: UiSlider,
+    UiTextField => ui_text_field: UiTextField,
+    UiScrollView => ui_scroll_view: UiScrollView,
+    UiLayout => ui_layout: UiLayout,
+    UiLayoutElement => ui_layout_element: UiLayoutElement,
+    UiContentFit => ui_content_fit: UiContentFit,
+    UiGroup => ui_group: UiGroup,
+    UiNavigation => ui_navigation: UiNavigation,
 }
 
 /// What [`World::instantiate_records`] does with entity references (parent
@@ -355,7 +373,10 @@ pub enum OutsideRefs {
 impl EntityRecord {
     /// Rewrites every entity reference the record holds: the parent link,
     /// a joint target, entity-typed script fields, skin joints, animator
-    /// nodes and the entity map of a prefab instance. `f` maps an id to its replacement, or to `None` to
+    /// nodes, UI widget references (slider fill/handle, toggle graphic,
+    /// text-field text, scroll-view content, navigation targets), the entity
+    /// map of a prefab instance and the references held by its override
+    /// values. `f` maps an id to its replacement, or to `None` to
     /// drop the reference (the parent is removed, a joint target or script
     /// field becomes [`EntityId::INVALID`], a prefab map entry is removed).
     /// Invalid ids are left untouched.
@@ -394,6 +415,30 @@ impl EntityRecord {
         if let Some(animator) = &mut self.animator {
             remap_list(&mut animator.nodes);
         }
+        // UI widgets point at helper elements; a dropped one becomes invalid.
+        let mut remap_one = |e: &mut EntityId| {
+            if e.is_valid() {
+                *e = f(*e).unwrap_or(EntityId::INVALID);
+            }
+        };
+        if let Some(s) = &mut self.ui_slider {
+            remap_one(&mut s.fill);
+            remap_one(&mut s.handle);
+        }
+        if let Some(t) = &mut self.ui_toggle {
+            remap_one(&mut t.graphic);
+        }
+        if let Some(t) = &mut self.ui_text_field {
+            remap_one(&mut t.text_entity);
+        }
+        if let Some(s) = &mut self.ui_scroll_view {
+            remap_one(&mut s.content);
+        }
+        if let Some(n) = &mut self.ui_navigation {
+            for t in n.targets_mut() {
+                remap_one(t);
+            }
+        }
         if let Some(instance) = &mut self.prefab_instance {
             instance.entities.retain(|_, id| match f(*id) {
                 Some(n) => {
@@ -402,6 +447,7 @@ impl EntityRecord {
                 }
                 None => false,
             });
+            instance.remap_override_refs(f);
         }
     }
 }
@@ -1023,6 +1069,11 @@ impl World {
                 r.parent = None;
             }
             if let Some(mut instance) = instance {
+                instance.remap_override_refs(&mut |old| match remap.get(&old) {
+                    Some(n) => Some(*n),
+                    None if outside == OutsideRefs::Keep => Some(old),
+                    None => None,
+                });
                 instance.entities.retain(|_, e| match remap.get(e) {
                     Some(n) => {
                         *e = *n;

@@ -15,7 +15,7 @@ use ember_runtime::export::{ExportOptions, ExportReport, export_game};
 use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
-use crate::history::{Change, History, Snapshot};
+use crate::history::{Change, FileChange, History, Snapshot};
 use crate::selection::Selection;
 
 mod gameplay;
@@ -107,6 +107,13 @@ pub struct EditorCore {
     animation_preview: animation::PreviewState,
     /// The cached navmesh of the edited scene.
     navigation: navigation::NavEditorState,
+    /// Fonts, images and text measurement for UI layout queries and previews.
+    ui_resources: std::cell::RefCell<ember_runtime::ui::layout::UiResources>,
+    /// Display scale factor of the game view (physical pixels per logical pixel), used
+    /// for edit-mode UI previews and as the default of UI layout queries. The GUI sets it
+    /// to the window's scale factor; headless and RPC use 1. (The running game reads its
+    /// own `GameState::scale_factor`, which the host sets.)
+    pub ui_dpi_scale: f32,
     /// Prefab documents and expansions (linked instances).
     prefabs: PrefabCache,
     /// The prefab open for editing (the scene waits inside).
@@ -168,6 +175,8 @@ impl EditorCore {
             scene_mtime: None,
             animation_preview: animation::PreviewState::default(),
             navigation: navigation::NavEditorState::default(),
+            ui_resources: Default::default(),
+            ui_dpi_scale: 1.0,
             manifest,
             prefabs: PrefabCache::new(shared),
             prefab_mode: None,
@@ -212,10 +221,8 @@ impl EditorCore {
     /// migrations and broken instances are reported in the log.
     pub fn open_scene(&mut self, path: &str) -> EditorResult<()> {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
-        let text = self
-            .assets
-            .read_string(&path)
-            .map_err(|e| EditorError::Io(e.to_string()))?;
+        let text = ember_runtime::core::scene::read_scene_text(self.assets.as_ref(), &path)
+            .map_err(|e| EditorError::Io(format!("{path}: {e}")))?;
         let (scene, warnings) = SceneFile::from_ron_with_warnings(&text)
             .map_err(|e| invalid(format!("{path}: {e}")))?;
         let mut world = scene.to_world().map_err(|e| invalid(e.to_string()))?;
@@ -272,13 +279,18 @@ impl EditorCore {
 
     /// The edited scene as it is saved: compact, with linked prefab
     /// instances stored as their root and overrides.
+    ///
+    /// Instances whose prefab cannot be loaded right now are stored in full
+    /// as placeholders (with a warning in the log), so edits made while a
+    /// prefab is missing or broken are never lost.
     pub fn scene_document(&mut self) -> SceneFile {
         self.prefabs.sync_all(&mut self.world);
-        let mut scene = SceneFile::from_world_document(
-            &self.world,
-            self.scene_name.clone(),
-            self.settings.clone(),
-        );
+        let (records, warnings) = self.prefabs.document_records(&self.world, None);
+        for w in warnings {
+            self.log.warn("editor", format!("{}: {w}", self.scene_path));
+        }
+        let mut scene =
+            SceneFile::from_records(self.scene_name.clone(), self.settings.clone(), records);
         scene.header = self.scene_header.clone();
         scene
     }
@@ -347,12 +359,12 @@ impl EditorCore {
         };
         let before = Snapshot::capture(world, settings);
         let result = f(world, settings);
+        let mut after = Snapshot::capture(world, settings);
         if recording && result.is_ok() {
-            // Linked prefab instances record their new overrides in the same
-            // undo step.
-            self.prefabs.sync_all(world);
+            // Linked prefab instances the edit touched record their new
+            // overrides in the same undo step.
+            prefabs::sync_touched(&mut self.prefabs, world, &before, &mut after);
         }
-        let after = Snapshot::capture(world, settings);
         let change = Change::diff(label, &before, &after);
         match (&result, change) {
             // A failed edit must not leave half-applied changes behind.
@@ -366,6 +378,7 @@ impl EditorCore {
             _ => {}
         }
         world.update_global_transforms();
+        self.log_prefab_warnings();
         self.prune_selection();
         result
     }
@@ -384,12 +397,13 @@ impl EditorCore {
     /// Finishes a long edit started with [`EditorCore::begin_edit`].
     pub fn end_edit(&mut self) {
         if let Some((label, before)) = self.pending.take() {
-            self.prefabs.sync_all(&mut self.world);
-            let after = Snapshot::capture(&self.world, &self.settings);
+            let mut after = Snapshot::capture(&self.world, &self.settings);
+            prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
             if let Some(change) = Change::diff(label, &before, &after) {
                 self.history.push(change);
                 self.dirty = true;
             }
+            self.log_prefab_warnings();
         }
     }
 
@@ -493,6 +507,7 @@ impl EditorCore {
 
     /// Re-parents an entity keeping its world transform.
     pub fn set_parent(&mut self, id: EntityId, parent: Option<EntityId>) -> EditorResult<()> {
+        self.check_prefab_structure(&[id], parent)?;
         self.edit("Reparent", |w, _| {
             w.set_parent_keep_world(id, parent)
                 .map_err(|e| invalid(e.to_string()))
@@ -598,6 +613,7 @@ impl EditorCore {
         ids: &[EntityId],
         parent: Option<EntityId>,
     ) -> EditorResult<()> {
+        self.check_prefab_structure(ids, parent)?;
         self.edit("Reparent", |w, _| {
             for &id in ids {
                 w.set_parent_keep_world(id, parent)
@@ -621,6 +637,7 @@ impl EditorCore {
         {
             return Err(invalid("cannot move an entity into itself"));
         }
+        self.check_prefab_structure(ids, parent)?;
         self.edit("Move in hierarchy", |w, _| {
             for &id in ids {
                 if w.parent(id) != parent {
@@ -752,7 +769,11 @@ impl EditorCore {
 
     /// Renames or moves an asset file or folder inside the project and
     /// updates every reference to it in the open scene (scripts, models,
-    /// textures, sounds, sky) as one undo step. Returns the new path.
+    /// textures, sounds, sky, prefab links) and in the other scene, prefab
+    /// and script files. One undo step covers all of it: undoing moves the
+    /// file back and restores every rewritten file (a folder holding more
+    /// than [`MAX_UNDOABLE_MOVE_BYTES`] is moved for good, with a warning).
+    /// Returns the new path.
     pub fn rename_asset(&mut self, from: &str, to: &str) -> EditorResult<String> {
         let (from_n, from_full) = self.checked_asset_path(from)?;
         let (to_n, to_full) = self.checked_asset_path(to)?;
@@ -765,6 +786,13 @@ impl EditorCore {
         if to_n.starts_with(&format!("{from_n}/")) {
             return Err(invalid("cannot move a folder into itself"));
         }
+        // The moved files' contents, so the undo step can move them back.
+        let moved = moved_files(&from_full, &from_n, &to_n);
+        let recording = self.play.is_none();
+        if recording {
+            self.end_edit();
+        }
+        let before = Snapshot::capture(&self.world, &self.settings);
         if let Some(dir) = to_full.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| EditorError::Io(format!("{}: {e}", dir.display())))?;
@@ -788,27 +816,63 @@ impl EditorCore {
             mode.path = n;
         }
         self.prefabs.invalidate(&from_n);
-        if self.play.is_none() {
-            let _ = self.edit(&format!("Rename {from_n}"), |w, settings| {
-                for id in w.entities() {
-                    for kind in w.component_kinds(id).unwrap_or_default() {
-                        let Ok(mut j) = w.get_component_json(id, kind) else {
-                            continue;
-                        };
-                        if remap_strings(&mut j, &remap) {
-                            let _ = w.set_component_json(id, kind, j);
-                        }
+        if recording {
+            let w = &mut self.world;
+            for id in w.entities() {
+                for kind in w.component_kinds(id).unwrap_or_default() {
+                    let Ok(mut j) = w.get_component_json(id, kind) else {
+                        continue;
+                    };
+                    if remap_strings(&mut j, &remap) {
+                        let _ = w.set_component_json(id, kind, j);
                     }
                 }
-                if let Some(h) = &settings.environment.hdri
-                    && let Some(n) = remap(h)
-                {
-                    settings.environment.hdri = Some(n);
-                }
-                Ok(())
-            });
+            }
+            if let Some(h) = &self.settings.environment.hdri
+                && let Some(n) = remap(h)
+            {
+                self.settings.environment.hdri = Some(n);
+            }
         }
-        let updated = self.rewrite_references_on_disk(&from_n, &to_n);
+        let rewrites = self.rewrite_references_on_disk(&from_n, &to_n);
+        let updated: Vec<String> = rewrites.iter().map(|c| c.path.clone()).collect();
+        if recording {
+            let after = Snapshot::capture(&self.world, &self.settings);
+            let mut files = Vec::new();
+            match moved {
+                Some(list) => {
+                    for (old, new, bytes) in list {
+                        files.push(FileChange {
+                            path: old,
+                            before: Some(bytes.clone()),
+                            after: None,
+                        });
+                        files.push(FileChange {
+                            path: new,
+                            before: None,
+                            after: Some(bytes),
+                        });
+                    }
+                }
+                None => {
+                    self.log.warn(
+                        "editor",
+                        format!(
+                            "`{from_n}` is too large to keep for undo; undoing the rename restores references but does not move it back"
+                        ),
+                    );
+                }
+            }
+            files.extend(rewrites);
+            if let Some(change) =
+                Change::diff_with_files(format!("Rename {from_n}"), &before, &after, files)
+            {
+                if change.entity_count() > 0 || before.settings != after.settings {
+                    self.dirty = true;
+                }
+                self.history.push(change);
+            }
+        }
         self.log.info(
             "editor",
             if updated.is_empty() {
@@ -827,8 +891,8 @@ impl EditorCore {
     /// `to` in every scene, prefab and script file except the open scene
     /// (which is updated in memory). Text-level replacement of the exact
     /// quoted path keeps each file's formatting and comments. Returns the
-    /// files that changed.
-    fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<String> {
+    /// changes made (for undo).
+    fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<FileChange> {
         let mut changed = Vec::new();
         let exact = (format!("\"{from}\""), format!("\"{to}\""));
         let prefix = (format!("\"{from}/"), format!("\"{to}/"));
@@ -854,7 +918,11 @@ impl EditorCore {
             match self.write_asset_text(&file, &new) {
                 Ok(()) => {
                     self.prefabs.invalidate(&file);
-                    changed.push(file);
+                    changed.push(FileChange {
+                        path: file,
+                        before: Some(text.into_bytes()),
+                        after: Some(new.into_bytes()),
+                    });
                 }
                 Err(e) => {
                     self.log.warn(
@@ -1241,9 +1309,14 @@ pub use navigation::{NavBakeReport, default_navmesh_path};
 mod materials;
 pub use materials::ExtractedMaterials;
 #[cfg(test)]
+mod prefab_regression_tests;
+#[cfg(test)]
 mod prefab_tests;
 #[cfg(test)]
 mod tests;
+mod ui;
+
+pub use ui::UiPreset;
 
 /// Clipboard payload for copied entities.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -1252,6 +1325,60 @@ struct ClipboardEntities {
     /// The scene the entities were copied from.
     #[serde(default)]
     scene: Option<String>,
+}
+
+/// Largest total size of the files an asset rename keeps in its undo step
+/// (larger folders are moved without being restorable by undo).
+pub const MAX_UNDOABLE_MOVE_BYTES: u64 = 64 << 20;
+
+/// The files a rename of `from_full` (project path `from`) to `to` moves:
+/// `(old path, new path, contents)`, or `None` if they exceed
+/// [`MAX_UNDOABLE_MOVE_BYTES`] or cannot all be read. Symbolic links are
+/// not followed.
+fn moved_files(from_full: &Path, from: &str, to: &str) -> Option<Vec<(String, String, Vec<u8>)>> {
+    fn walk(
+        dir: &Path,
+        rel: &str,
+        out: &mut Vec<(String, Vec<u8>)>,
+        budget: &mut u64,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > 32 {
+            return None;
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().to_string();
+            let kind = e.file_type().ok()?;
+            let sub = format!("{rel}/{name}");
+            if kind.is_dir() {
+                walk(&e.path(), &sub, out, budget, depth + 1)?;
+            } else if kind.is_file() {
+                let len = e.metadata().ok()?.len();
+                *budget = budget.checked_sub(len)?;
+                out.push((sub, std::fs::read(e.path()).ok()?));
+            }
+        }
+        Some(())
+    }
+    let meta = std::fs::symlink_metadata(from_full).ok()?;
+    let mut files = Vec::new();
+    let mut budget = MAX_UNDOABLE_MOVE_BYTES;
+    if meta.is_dir() {
+        walk(from_full, "", &mut files, &mut budget, 0)?;
+    } else if meta.is_file() {
+        budget.checked_sub(meta.len())?;
+        files.push((String::new(), std::fs::read(from_full).ok()?));
+    } else {
+        return None;
+    }
+    Some(
+        files
+            .into_iter()
+            .map(|(rel, bytes)| (format!("{from}{rel}"), format!("{to}{rel}"), bytes))
+            .collect(),
+    )
 }
 
 /// Validates a project-relative path for writing: normalized, not hidden.

@@ -67,6 +67,8 @@ struct Player {
     /// Cursor lock and visibility currently applied to the window.
     cursor_applied: (bool, bool),
     focused: bool,
+    /// IME (text composition) currently enabled on the window.
+    ime_applied: bool,
     manifest: ProjectManifest,
     sim: Simulation,
     gfx: Option<Gfx>,
@@ -197,6 +199,7 @@ impl Player {
         }
         self.apply_window_changes();
         self.apply_cursor();
+        self.apply_ime();
         if self.sim.state.quit_requested {
             event_loop.exit();
             return;
@@ -420,6 +423,18 @@ impl Player {
             }
         }
         self.sync_window_state();
+    }
+
+    /// Enables text composition (IME) while a UI text field is being edited.
+    fn apply_ime(&mut self) {
+        let want = self.sim.state.ui_system.wants_text_input();
+        if want == self.ime_applied {
+            return;
+        }
+        if let Some(gfx) = &self.gfx {
+            gfx.window.set_ime_allowed(want);
+        }
+        self.ime_applied = want;
     }
 
     /// Mirrors the script-requested cursor lock and visibility onto the
@@ -682,6 +697,7 @@ fn run(
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut player = Player {
         cursor_applied: (false, true),
+        ime_applied: false,
         focused: true,
         manifest,
         sim,

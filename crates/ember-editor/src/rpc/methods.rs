@@ -14,7 +14,8 @@ use ember_runtime::renderer::DebugView;
 use serde_json::{Map, Value, json};
 
 use super::server::{RpcError, codes};
-use crate::core::{EditorCore, EditorError};
+use crate::core::{EditorCore, EditorError, UiPreset};
+use ember_runtime::ui::layout::{AnchorPreset, Rect2};
 
 /// Which camera a screenshot is taken from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +117,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.rename",
         params: "from: string, to: string",
-        doc: "Rename/move an asset file or folder and update references to it in the open scene. Returns {path}.",
+        doc: "Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. One undo step moves the file back and restores the rewritten files (folders above 64 MB are not moved back). Returns {path}.",
     },
     MethodDoc {
         name: "asset.delete",
@@ -201,7 +202,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "entity.set_parent",
         params: "id: int, parent: int|null",
-        doc: "Re-parent keeping the world transform.",
+        doc: "Re-parent keeping the world transform. Members of a linked prefab instance cannot move to another parent (unpack the instance or edit the prefab).",
     },
     MethodDoc {
         name: "entity.find",
@@ -235,8 +236,13 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "prefab.create",
+        params: "id: int, path: string, overwrite?: bool",
+        doc: "Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. An existing file is an error unless `overwrite: true`. Undoable (the file too). Returns {path}.",
+    },
+    MethodDoc {
+        name: "prefab.relink",
         params: "id: int, path: string",
-        doc: "Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. Undoable (the file too). Returns {path}.",
+        doc: "Point the instance the entity belongs to at another prefab file (a prefab renamed or moved outside the editor) and rebuild it; overrides carry over by prefab entity key. Undoable. Returns {root, path}.",
     },
     MethodDoc {
         name: "prefab.instantiate",
@@ -414,6 +420,51 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Scroll the mouse wheel (lines; positive dy scrolls up). Seen by `input.scroll()` on the next frame.",
     },
     MethodDoc {
+        name: "ui.presets",
+        params: "",
+        doc: "UI element presets for a Create menu: [{name, label}].",
+    },
+    MethodDoc {
+        name: "ui.create",
+        params: "preset: string, parent?: int",
+        doc: "Create a UI element from a preset (canvas, world_canvas, panel, text, image, button, toggle, slider, text_field, scroll_view, vertical_layout, horizontal_layout, grid_layout). Non-canvas presets go under `parent` if it is a canvas or UI element, else under the first screen canvas (created if missing). Undoable. Returns {id}.",
+    },
+    MethodDoc {
+        name: "ui.layout",
+        params: "width?: float, height?: float, dpi?: float (1)",
+        doc: "Computed UI layout for a game view of that size (default: the running game's, else 1920x1080): {screen, dpi, canvases [{id, name, scale, size, sort_order, world_space}], elements [{id, name, canvas, parent, depth, rect [x,y,w,h] screen bounds, corners [[x,y]x4], local_rect, parent_rect (canvas units), anchor_min, anchor_max, pivot (screen points), clip, controlled, interactable, alpha}] in draw order, errors}.",
+    },
+    MethodDoc {
+        name: "ui.hit",
+        params: "x: float, y: float, width?: float, height?: float, dpi?: float, interactive?: bool (false)",
+        doc: "Topmost UI element under a screen point ({id, chain: [id, ancestors...]}; id null when none). `interactive` only counts elements that receive pointer hits.",
+    },
+    MethodDoc {
+        name: "ui.set_rect",
+        params: "id: int, rect: [x, y, w, h], width?: float, height?: float, dpi?: float",
+        doc: "Move/resize a UI element to a screen rect (pre-rotation) keeping its anchors and pivot (solves position and size). Fails for elements placed by a parent ui_layout. Undoable.",
+    },
+    MethodDoc {
+        name: "ui.anchor_preset",
+        params: "id: int, preset: string, pivot?: bool (false), snap?: bool (false), width?: float, height?: float, dpi?: float",
+        doc: "Apply an anchor preset (top_left, top, top_right, left, center, right, bottom_left, bottom, bottom_right, stretch_top, stretch_middle, stretch_bottom, stretch_left, stretch_center, stretch_right, stretch_all) keeping the on-screen rect; `pivot` also sets the pivot, `snap` moves the element onto the anchors. Undoable.",
+    },
+    MethodDoc {
+        name: "ui.native_size",
+        params: "id: int",
+        doc: "Size an image element to its texture (times its UV rect). Undoable. Returns {size}.",
+    },
+    MethodDoc {
+        name: "ui.state",
+        params: "",
+        doc: "Play mode UI state: {focused, hovered, pressed, pointer_over_ui, keyboard_captured, text_edit {caret, selection}, dpi, events [{entity, event}]}.",
+    },
+    MethodDoc {
+        name: "ui.focus",
+        params: "id?: int",
+        doc: "Play mode: focus a button, toggle, slider or text field for keyboard navigation (no id clears the focus).",
+    },
+    MethodDoc {
         name: "log.read",
         params: "since?: int",
         doc: "Log entries after sequence number `since`.",
@@ -461,7 +512,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "entity.move",
         params: "ids: [int], parent?: int|null, index?: int",
-        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step.",
+        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. Same prefab rule as entity.set_parent.",
     },
     MethodDoc {
         name: "entity.children",
@@ -576,6 +627,19 @@ fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcErro
             .as_str()
             .map(Some)
             .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a string"))),
+    }
+}
+
+/// An optional bool parameter: absent (or null) is `None`; any other
+/// non-bool value (such as the string `"true"`) is an error instead of
+/// silently meaning `false`.
+fn opt_bool(params: &Value, name: &str) -> Result<Option<bool>, RpcError> {
+    match param(params, name) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a bool"))),
     }
 }
 
@@ -810,7 +874,7 @@ pub fn dispatch(
             "prefab_mode": core.prefab_mode(),
         })),
         "editor.quit" => {
-            if param(p, "save").and_then(Value::as_bool).unwrap_or(false) {
+            if opt_bool(p, "save")?.unwrap_or(false) {
                 core.stop_play();
                 core.save_all().map_err(from_editor)?;
             }
@@ -1097,10 +1161,18 @@ pub fn dispatch(
         "prefab.create" => {
             let id = req_id(p, "id")?;
             require_entity(core.active_world(), id)?;
+            let overwrite = opt_bool(p, "overwrite")?.unwrap_or(false);
             let path = core
-                .create_prefab(id, req_str(p, "path")?)
+                .create_prefab_with(id, req_str(p, "path")?, overwrite)
                 .map_err(from_editor)?;
             Ok(json!({"path": path}))
+        }
+        "prefab.relink" => {
+            let id = req_id(p, "id")?;
+            let root = core
+                .relink_prefab(id, req_str(p, "path")?)
+                .map_err(from_editor)?;
+            Ok(json!({"root": root.0, "path": core.prefab_info(root).map(|m| m.path)}))
         }
         "prefab.instantiate" => {
             let path = req_str(p, "path")?;
@@ -1159,13 +1231,7 @@ pub fn dispatch(
         }
         "prefab.unpack" => {
             let id = req_id(p, "id")?;
-            let completely = param(p, "completely")
-                .map(|v| {
-                    v.as_bool()
-                        .ok_or_else(|| RpcError::invalid_params("`completely` must be a bool"))
-                })
-                .transpose()?
-                .unwrap_or(false);
+            let completely = opt_bool(p, "completely")?.unwrap_or(false);
             let nested = core.unpack_prefab(id, completely).map_err(from_editor)?;
             Ok(json!({"nested": nested.iter().map(|e| e.0).collect::<Vec<_>>()}))
         }
@@ -1188,7 +1254,7 @@ pub fn dispatch(
             Ok(json!({"path": path}))
         }
         "prefab.close" => {
-            let save = param(p, "save").and_then(Value::as_bool).unwrap_or(false);
+            let save = opt_bool(p, "save")?.unwrap_or(false);
             core.close_prefab(save).map_err(from_editor)?;
             Ok(json!({"scene_path": core.scene_path}))
         }
@@ -1205,7 +1271,7 @@ pub fn dispatch(
         "script.write" => {
             let path = req_str(p, "path")?;
             let source = req_str(p, "source")?;
-            let force = param(p, "force").and_then(Value::as_bool).unwrap_or(false);
+            let force = opt_bool(p, "force")?.unwrap_or(false);
             let diags = core
                 .write_script(path, source, force)
                 .map_err(from_editor)?;
@@ -1227,7 +1293,7 @@ pub fn dispatch(
             Ok(json!({"ok": diags.is_empty(), "diagnostics": diags}))
         }
         "script.stats" => {
-            let reset = param(p, "reset").and_then(Value::as_bool).unwrap_or(false);
+            let reset = opt_bool(p, "reset")?.unwrap_or(false);
             let play = core
                 .play
                 .as_mut()
@@ -1356,13 +1422,7 @@ pub fn dispatch(
                     }),
                 }
             };
-            let muted = match param(p, "muted") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    v.as_bool()
-                        .ok_or_else(|| RpcError::invalid_params("`muted` must be a bool"))?,
-                ),
-            };
+            let muted = opt_bool(p, "muted")?;
             core.set_audio_bus(bus, num("volume")?, num("volume_db")?, muted, num("fade")?)
                 .map_err(from_editor)?;
             let state = core.audio_state().map_err(from_editor)?;
@@ -1372,6 +1432,85 @@ pub fn dispatch(
                 .find(|b| b.name == bus)
                 .ok_or_else(|| RpcError::app(format!("bus `{bus}` disappeared")))?;
             serde_json::to_value(entry).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "ui.presets" => Ok(Value::Array(
+            UiPreset::ALL
+                .iter()
+                .map(|p| json!({"name": p.name(), "label": p.label()}))
+                .collect(),
+        )),
+        "ui.create" => {
+            let name = req_str(p, "preset")?;
+            let preset = UiPreset::from_name(name).ok_or_else(|| {
+                let names: Vec<&str> = UiPreset::ALL.iter().map(|p| p.name()).collect();
+                RpcError::invalid_params(format!(
+                    "unknown preset `{name}`; expected one of {}",
+                    names.join(", ")
+                ))
+            })?;
+            let parent = opt_id(p, "parent")?;
+            let id = core.create_ui(preset, parent).map_err(from_editor)?;
+            Ok(json!({"id": id.0}))
+        }
+        "ui.layout" => {
+            let (screen, dpi) = ui_view(core, p)?;
+            Ok(core.ui_layout_json(screen, dpi))
+        }
+        "ui.hit" => {
+            let (screen, dpi) = ui_view(core, p)?;
+            let x = finite_param(p, "x")?.ok_or_else(|| RpcError::invalid_params("missing `x`"))?;
+            let y = finite_param(p, "y")?.ok_or_else(|| RpcError::invalid_params("missing `y`"))?;
+            let interactive = param(p, "interactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let chain = core.ui_hit(glam::Vec2::new(x, y), screen, dpi, interactive);
+            Ok(json!({
+                "id": chain.first().map(|e| e.0),
+                "chain": chain.iter().map(|e| e.0).collect::<Vec<_>>(),
+            }))
+        }
+        "ui.set_rect" => {
+            let id = req_id(p, "id")?;
+            let (screen, dpi) = ui_view(core, p)?;
+            let r = param(p, "rect")
+                .and_then(|v| serde_json::from_value::<[f32; 4]>(v.clone()).ok())
+                .filter(|r| r.iter().all(|x| x.is_finite()) && r[2] >= 0.0 && r[3] >= 0.0)
+                .ok_or_else(|| {
+                    RpcError::invalid_params(
+                        "`rect` must be [x, y, w, h] with finite values and w, h >= 0",
+                    )
+                })?;
+            let rect =
+                Rect2::from_min_size(glam::Vec2::new(r[0], r[1]), glam::Vec2::new(r[2], r[3]));
+            core.ui_set_rect(id, rect, screen, dpi)
+                .map_err(from_editor)?;
+            Ok(json!({"id": id.0}))
+        }
+        "ui.anchor_preset" => {
+            let id = req_id(p, "id")?;
+            let name = req_str(p, "preset")?;
+            let preset = AnchorPreset::from_name(name).ok_or_else(|| {
+                let names: Vec<&str> = AnchorPreset::ALL.iter().map(|p| p.name()).collect();
+                RpcError::invalid_params(format!(
+                    "unknown anchor preset `{name}`; expected one of {}",
+                    names.join(", ")
+                ))
+            })?;
+            let pivot = param(p, "pivot").and_then(Value::as_bool).unwrap_or(false);
+            let snap = param(p, "snap").and_then(Value::as_bool).unwrap_or(false);
+            let (screen, dpi) = ui_view(core, p)?;
+            core.ui_anchor_preset(id, preset, pivot, snap, screen, dpi)
+                .map_err(from_editor)?;
+            Ok(json!({"id": id.0}))
+        }
+        "ui.native_size" => {
+            let size = core.ui_native_size(req_id(p, "id")?).map_err(from_editor)?;
+            Ok(json!({"size": [size.x, size.y]}))
+        }
+        "ui.state" => core.ui_state().map_err(from_editor),
+        "ui.focus" => {
+            core.ui_focus(opt_id(p, "id")?).map_err(from_editor)?;
+            Ok(json!({"focused": opt_id(p, "id")?.map(|e| e.0)}))
         }
         "input.key" => {
             let name = req_str(p, "key")?;
@@ -1741,6 +1880,36 @@ pub fn dispatch(
             ))
         }),
     }
+}
+
+/// An optional finite number parameter.
+fn finite_param(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
+    match param(params, name) {
+        None => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .map(|f| f as f32)
+            .filter(|f| f.is_finite())
+            .map(Some)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a finite number"))),
+    }
+}
+
+/// The game view (`width`, `height`, `dpi`) a UI query is about.
+fn ui_view(core: &EditorCore, params: &Value) -> Result<(glam::Vec2, f32), RpcError> {
+    let default = core.ui_default_screen();
+    let w = finite_param(params, "width")?.unwrap_or(default.x);
+    let h = finite_param(params, "height")?.unwrap_or(default.y);
+    if !(1.0..=16384.0).contains(&w) || !(1.0..=16384.0).contains(&h) {
+        return Err(RpcError::invalid_params(
+            "width and height must be in 1..=16384",
+        ));
+    }
+    let dpi = finite_param(params, "dpi")?.unwrap_or_else(|| core.ui_default_dpi());
+    if !(0.25..=8.0).contains(&dpi) {
+        return Err(RpcError::invalid_params("dpi must be in 0.25..=8"));
+    }
+    Ok((glam::Vec2::new(w, h), dpi))
 }
 
 /// Every method of every table ([`METHODS`] and the subsystem tables such

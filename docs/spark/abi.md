@@ -268,7 +268,10 @@ for msg in vm.take_messages() {           // in send order
 ```
 
 `Instance::deliver_message` runs the handler only if the value has exactly
-the handler's type (`Int` is widened for a `float` handler) and returns
+the handler's type (`Int` is widened for a `float` handler) and hands the
+handler its own deep copy of the value, so the receivers of one broadcast
+never share arrays or maps with each other or with the queued message. It
+returns
 `Delivery::Delivered`, `Delivery::NoHandler` or `Delivery::TypeMismatch`.
 The handler call is an ordinary top-level call with the usual budgets.
 `Vm::set_message_limit(n)` bounds the messages one top-level call may send
@@ -455,12 +458,19 @@ impl Vm {
 }
 ```
 
+* **Faults raised by operators**: integer `/` and `%` by zero and shift
+  counts outside `0..=63` (`<<`, `>>`) are runtime errors; they are never
+  constant-folded away, so they fail at run time with a location.
 * **Instruction budget**: each *top-level* call (hook or function) may
   execute at most `instruction_budget` instructions; the limit protects the
   editor from infinite loops. Builtins that do work proportional to their
-  input (string search/case conversion/concatenation/comparison, array
-  insert/remove/contains/clear, formatting) are charged one extra unit per 64
-  bytes or elements, so no instruction does unbounded work for one unit.
+  input (string search/case conversion/concatenation/comparison/`find`/
+  `substring`/`replace`/`split`/`join`, array insert/remove/contains/clear,
+  `copy`, formatting, `==` on structs and enums) are charged one extra unit
+  per 64 bytes or elements, so no instruction does unbounded work for one
+  unit. A budget fault never leaves a variable without a value of its
+  declared type: the faulting statement either completed or left the place
+  as it was.
   All global initializers run by one `init_globals` or `migrate` call share
   **one** budget.
 * **Allocation budget**: every string and array a call creates (and every
@@ -513,6 +523,12 @@ frames) and `render(&self, source) -> String` (rustc-style snippet plus the
 trace). `line()`/`col()` return 0 when there is no span. Global initializer
 frames are named `<init NAME>`.
 
+Deep traces (a runaway recursion reaches 1 024 frames) keep the innermost
+`TRACE_INNER_FRAMES` (24) and outermost `TRACE_OUTER_FRAMES` (8) frames; one
+marker frame between them (`TraceFrame::is_omission()`: empty `path`, line
+0, `function` = `"... 992 frames omitted ..."`) stands for the rest and
+renders as that text alone.
+
 Script faults abort only the current top-level call; instance globals keep
 the values they had at the time of the fault, and the instance remains
 usable. Malformed source never panics the compiler, and no script can panic,
@@ -545,9 +561,15 @@ new module for the same `self` entity and carries state over:
    fields are dropped; an enum keeps its variant if a variant of that name
    still exists with the same number of payload values; arrays and maps of
    such values are migrated element by element; `int` widens to `float`.
-   `notes` describe what changed (``"`stats.armor` was added"``,
-   ``"`stats.name` was reset (its type changed to `[int]`)"``). Values that
-   cannot be migrated are reset.
+   `notes` describe what changed, **one note per global**, each change
+   listed once per type however many array elements or map entries it
+   affected (``"`party`: `Stats.armor` was added; `Stats.old` was removed"``,
+   ``"`stats`: `Stats.name` was reset (its type changed to `[int]`)"``).
+   Values that cannot be migrated are reset; in an array or map only the
+   elements that cannot be migrated (for example values of a removed enum
+   variant) take the default, the others are kept. Migration converts each
+   distinct shared value once, so deeply shared struct graphs migrate in
+   time proportional to their distinct parts.
 2. Every other global of the new module is initialized as in
    `init_globals`, in declaration order, **after** the preserved values are in
    place, so new initializers can read preserved state. This covers:

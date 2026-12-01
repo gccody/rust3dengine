@@ -49,7 +49,7 @@ pub enum Type {
     Array(Box<Type>),
     /// `{K: V}` — ordered map with reference semantics. Keys are `int`,
     /// `str`, `bool` or `entity`.
-    Map(Box<Type>, Box<Type>),
+    Map(Box<(Type, Type)>),
     /// A user-declared `struct` (value semantics).
     Struct(Rc<StructType>),
     /// A user-declared `enum` (value semantics).
@@ -93,6 +93,11 @@ pub struct StructType {
     pub(crate) fingerprint: u64,
     /// Nesting depth of values of this type (see [`type_depth`]).
     pub(crate) depth: u32,
+    /// Values contain an array or map somewhere (they need a deep copy to
+    /// share no mutable state).
+    pub(crate) has_container: bool,
+    /// `==` is defined for the type.
+    pub(crate) comparable: bool,
 }
 
 impl StructType {
@@ -108,12 +113,16 @@ impl StructType {
         }
         let fingerprint = h.finish();
         let depth = 1 + fields.iter().map(|f| type_depth(&f.ty)).max().unwrap_or(0);
+        let has_container = fields.iter().any(|f| f.ty.has_container());
+        let comparable = fields.iter().all(|f| f.ty.is_comparable());
         Self {
             name,
             module,
             fields,
             fingerprint,
             depth,
+            has_container,
+            comparable,
         }
     }
 
@@ -184,7 +193,7 @@ impl PartialEq for StructType {
                     .fields
                     .iter()
                     .zip(&other.fields)
-                    .all(|(a, b)| a.name == b.name && a.ty == b.ty))
+                    .all(|(a, b)| a.name == b.name && same_type(&a.ty, &b.ty)))
     }
 }
 
@@ -197,7 +206,7 @@ impl Hash for StructType {
 }
 
 /// One variant of an [`EnumType`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct VariantDef {
     pub(crate) name: Rc<str>,
     pub(crate) fields: Vec<Type>,
@@ -225,6 +234,11 @@ pub struct EnumType {
     pub(crate) fingerprint: u64,
     /// Nesting depth of values of this type (see [`type_depth`]).
     pub(crate) depth: u32,
+    /// Values contain an array or map somewhere (they need a deep copy to
+    /// share no mutable state).
+    pub(crate) has_container: bool,
+    /// `==` is defined for the type.
+    pub(crate) comparable: bool,
 }
 
 impl EnumType {
@@ -247,12 +261,20 @@ impl EnumType {
             .flat_map(|v| v.fields.iter().map(type_depth))
             .max()
             .unwrap_or(0);
+        let has_container = variants
+            .iter()
+            .any(|v| v.fields.iter().any(Type::has_container));
+        let comparable = variants
+            .iter()
+            .all(|v| v.fields.iter().all(Type::is_comparable));
         Self {
             name,
             module,
             variants,
             fingerprint,
             depth,
+            has_container,
+            comparable,
         }
     }
 
@@ -317,7 +339,33 @@ impl PartialEq for EnumType {
             || (self.fingerprint == other.fingerprint
                 && self.name == other.name
                 && self.module == other.module
-                && self.variants == other.variants)
+                && self.variants.len() == other.variants.len()
+                && self.variants.iter().zip(&other.variants).all(|(a, b)| {
+                    a.name == b.name
+                        && a.fields.len() == b.fields.len()
+                        && a.fields.iter().zip(&b.fields).all(|(x, y)| same_type(x, y))
+                }))
+    }
+}
+
+/// Type equality that compares nested struct and enum types by identity
+/// (pointer, or fingerprint + module + name) instead of recursively. The
+/// fingerprint already covers the nested layout, and a recursive comparison
+/// would take exponential time on types whose sub-types are shared (two
+/// fields of the same struct type at every level).
+fn same_type(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (Type::Struct(x), Type::Struct(y)) => {
+            Rc::ptr_eq(x, y)
+                || (x.fingerprint == y.fingerprint && x.name == y.name && x.module == y.module)
+        }
+        (Type::Enum(x), Type::Enum(y)) => {
+            Rc::ptr_eq(x, y)
+                || (x.fingerprint == y.fingerprint && x.name == y.name && x.module == y.module)
+        }
+        (Type::Array(x), Type::Array(y)) => same_type(x, y),
+        (Type::Map(a), Type::Map(b)) => same_type(&a.0, &b.0) && same_type(&a.1, &b.1),
+        _ => a == b,
     }
 }
 
@@ -368,7 +416,7 @@ pub(crate) fn type_depth(t: &Type) -> u32 {
         Type::Struct(s) => s.depth,
         Type::Enum(e) => e.depth,
         Type::Array(e) => type_depth(e).saturating_add(1),
-        Type::Map(k, v) => type_depth(k).max(type_depth(v)).saturating_add(1),
+        Type::Map(kv) => type_depth(&kv.0).max(type_depth(&kv.1)).saturating_add(1),
         _ => 1,
     }
 }
@@ -383,10 +431,10 @@ fn type_fingerprint(t: &Type) -> u64 {
             h.write_str("[]");
             h.write_u64(type_fingerprint(e));
         }
-        Type::Map(k, v) => {
+        Type::Map(kv) => {
             h.write_str("{}");
-            h.write_u64(type_fingerprint(k));
-            h.write_u64(type_fingerprint(v));
+            h.write_u64(type_fingerprint(&kv.0));
+            h.write_u64(type_fingerprint(&kv.1));
         }
         other => h.write_str(&other.to_string()),
     }
@@ -403,7 +451,7 @@ impl Type {
     /// Convenience constructor for `{key: value}`.
     #[must_use]
     pub fn map(key: Type, value: Type) -> Type {
-        Type::Map(Box::new(key), Box::new(value))
+        Type::Map(Box::new((key, value)))
     }
 
     /// Resolves a named built-in (non-array) type as written in source.
@@ -494,12 +542,47 @@ impl Type {
     pub fn is_comparable(&self) -> bool {
         match self {
             Type::Unit | Type::Array(_) | Type::Map(..) => false,
-            Type::Struct(s) => s.fields.iter().all(|f| f.ty.is_comparable()),
-            Type::Enum(e) => e
-                .variants
-                .iter()
-                .all(|v| v.fields.iter().all(Type::is_comparable)),
+            Type::Struct(s) => s.comparable,
+            Type::Enum(e) => e.comparable,
             _ => true,
+        }
+    }
+
+    /// For a struct or enum that `==` cannot compare, the path to the first
+    /// part that prevents it and that part's type: `("items", [int])` or
+    /// `("inner.tags", {str: int})`, `("A.0", [int])` for a variant payload.
+    #[must_use]
+    pub(crate) fn incomparable_part(&self) -> Option<(String, Type)> {
+        let (name, ty) = match self {
+            Type::Struct(s) if !s.comparable => s
+                .fields
+                .iter()
+                .find(|f| !f.ty.is_comparable())
+                .map(|f| (f.name.to_string(), f.ty.clone()))?,
+            Type::Enum(e) if !e.comparable => e.variants.iter().find_map(|v| {
+                v.fields
+                    .iter()
+                    .position(|t| !t.is_comparable())
+                    .map(|i| (format!("{}.{i}", v.name), v.fields[i].clone()))
+            })?,
+            _ => return None,
+        };
+        // Nesting is bounded by the type depth limit.
+        match ty.incomparable_part() {
+            Some((inner, t)) => Some((format!("{name}.{inner}"), t)),
+            None => Some((name, ty)),
+        }
+    }
+
+    /// Returns `true` if values of the type contain an array or map (so a
+    /// copy that shares no mutable state needs a deep copy).
+    #[must_use]
+    pub fn has_container(&self) -> bool {
+        match self {
+            Type::Array(_) | Type::Map(..) => true,
+            Type::Struct(s) => s.has_container,
+            Type::Enum(e) => e.has_container,
+            _ => false,
         }
     }
 
@@ -527,6 +610,42 @@ impl Type {
     }
 }
 
+/// `util.Point` for a type declared in `scripts/util.spk`.
+fn qualified_name(module: &str, name: &str) -> String {
+    let file = module.rsplit('/').next().unwrap_or(module);
+    let stem = file.split('.').next().unwrap_or(file);
+    if stem.is_empty() {
+        name.to_string()
+    } else {
+        format!("{stem}.{name}")
+    }
+}
+
+impl Type {
+    /// The type's name with script types qualified by their module
+    /// (`[util.Point]`), for messages where two types display alike.
+    pub(crate) fn qualified(&self) -> String {
+        match self {
+            Type::Array(e) => format!("[{}]", e.qualified()),
+            Type::Map(kv) => format!("{{{}: {}}}", kv.0.qualified(), kv.1.qualified()),
+            Type::Struct(s) => qualified_name(&s.module, &s.name),
+            Type::Enum(e) => qualified_name(&e.module, &e.name),
+            other => other.to_string(),
+        }
+    }
+
+    /// Names for two types in one message: qualified when they would
+    /// otherwise print the same (`expected util.P, found other.P`).
+    pub(crate) fn distinct_names(a: &Type, b: &Type) -> (String, String) {
+        let (x, y) = (a.to_string(), b.to_string());
+        if x == y && a != b {
+            (a.qualified(), b.qualified())
+        } else {
+            (x, y)
+        }
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -540,7 +659,7 @@ impl fmt::Display for Type {
             Type::Quat => f.write_str("quat"),
             Type::Entity => f.write_str("entity"),
             Type::Array(e) => write!(f, "[{e}]"),
-            Type::Map(k, v) => write!(f, "{{{k}: {v}}}"),
+            Type::Map(kv) => write!(f, "{{{}: {}}}", kv.0, kv.1),
             Type::Struct(s) => f.write_str(&s.name),
             Type::Enum(e) => f.write_str(&e.name),
         }
@@ -557,6 +676,16 @@ mod tests {
             assert_eq!(Type::from_name(name).unwrap().to_string(), *name);
         }
         assert_eq!(Type::from_name("nope"), None);
+        let a = Type::Struct(point("scripts/util.spk", &[("x", Type::Int)]));
+        let b = Type::Struct(point("scripts/other.spk", &[("x", Type::Int)]));
+        assert_eq!(
+            Type::distinct_names(&Type::array(a.clone()), &Type::array(b)),
+            ("[util.Point]".to_string(), "[other.Point]".to_string())
+        );
+        assert_eq!(
+            Type::distinct_names(&a, &Type::Int),
+            ("Point".to_string(), "int".to_string())
+        );
         assert_eq!(Type::array(Type::array(Type::Int)).to_string(), "[[int]]");
         assert_eq!(Type::map(Type::Str, Type::Int).to_string(), "{str: int}");
     }
@@ -576,6 +705,21 @@ mod tests {
         assert!(!Type::Unit.is_exportable());
         assert!(Type::Str.is_map_key() && !Type::Float.is_map_key());
         assert!(!Type::array(Type::Int).is_comparable());
+    }
+
+    #[test]
+    fn incomparable_parts_are_named() {
+        let inner = Type::Struct(point("s.spk", &[("tags", Type::map(Type::Str, Type::Int))]));
+        let outer = Type::Struct(point(
+            "s.spk",
+            &[("x", Type::Int), ("inner", inner.clone())],
+        ));
+        assert_eq!(
+            outer.incomparable_part(),
+            Some(("inner.tags".to_string(), Type::map(Type::Str, Type::Int)))
+        );
+        let ok = Type::Struct(point("s.spk", &[("x", Type::Int)]));
+        assert_eq!(ok.incomparable_part(), None);
     }
 
     fn point(module: &str, fields: &[(&str, Type)]) -> Rc<StructType> {
