@@ -328,6 +328,34 @@ fn hidden_asset_paths_are_refused() {
 }
 
 #[test]
+fn asset_writes_are_atomic_and_leave_no_temporaries() {
+    use ember_runtime::core::fsutil::{TEMP_PREFIX, is_temp_file_name};
+    let (dir, mut core) = project();
+    core.write_asset_text("data/a.txt", "one").unwrap();
+    core.write_asset_text("data/a.txt", "two").unwrap();
+    core.save_scene(None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("data").join("a.txt")).unwrap(),
+        "two"
+    );
+    for sub in ["", "data", "scenes"] {
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join(sub))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(is_temp_file_name))
+            .collect();
+        assert!(leftovers.is_empty(), "{sub}: {leftovers:?}");
+    }
+    // A temporary orphaned by a crash is not a project asset.
+    std::fs::write(
+        dir.path().join(format!("{TEMP_PREFIX}9-9-x.txt")),
+        "partial",
+    )
+    .unwrap();
+    assert!(!core.assets.list().iter().any(|p| p.contains(TEMP_PREFIX)));
+}
+
+#[test]
 fn prefab_instantiation_keeps_rotation_and_scale() {
     let (_dir, mut core) = project();
     let cube = core.world.find_by_name("Cube").unwrap();

@@ -174,7 +174,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
 fn hidden_kind(kind: ComponentKind) -> bool {
     matches!(
         kind.name(),
-        "name" | "tags" | "parent" | "sibling_order" | "prefab_instance"
+        "name" | "tags" | "parent" | "sibling_order" | "prefab_instance" | "inactive"
     )
 }
 
@@ -282,6 +282,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .inner_margin(egui::Margin::same(8))
         .show(u, |u| {
             u.horizontal(|u| {
+                let mut active = rec.inactive.is_none();
+                if u.checkbox(&mut active, "")
+                    .on_hover_text("Active: inactive entities (and everything under them) are not drawn, simulated or scripted")
+                    .changed()
+                {
+                    rec.inactive = (!active).then(ember_runtime::core::Inactive::default);
+                }
                 let world = core.active_world();
                 u.label(RichText::new(super::hierarchy::entity_icon(world, id)).size(20.0).color(PALETTE.text_dim));
                 let mut name = rec.name.clone().unwrap_or_default().0;
@@ -2076,6 +2083,27 @@ fn rolloff_label(model: ember_runtime::core::AudioRolloff) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_owned_components_are_not_listed_as_cards() {
+        // The header edits these (name, tags, active flag) or the prefab bar
+        // shows them; a second, generic card would be confusing.
+        for name in [
+            "name",
+            "tags",
+            "parent",
+            "sibling_order",
+            "prefab_instance",
+            "inactive",
+        ] {
+            let kind = ComponentKind::from_name(name).unwrap();
+            assert!(hidden_kind(kind), "{name}");
+        }
+        assert!(!hidden_kind(ComponentKind::from_name("transform").unwrap()));
+        assert!(!hidden_kind(
+            ComponentKind::from_name("persistent").unwrap()
+        ));
+    }
 
     #[test]
     fn every_rolloff_model_has_a_distinct_label() {

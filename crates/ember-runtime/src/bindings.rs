@@ -348,6 +348,9 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_camera_fov(&mut r)?;
     register_mesh_flags(&mut r)?;
     register_environment(&mut r)?;
+    crate::bindings_input::register(&mut r)?;
+    crate::bindings_save::register(&mut r)?;
+    crate::bindings_platform::register(&mut r)?;
     crate::bindings_physics::register(&mut r)?;
     crate::bindings_animation::register(&mut r)?;
     crate::bindings_audio::register(&mut r)?;
@@ -1737,7 +1740,7 @@ fn register_misc(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     Ok(())
 }
 
-fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
+pub(crate) fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
     let v = args
         .get(i)
         .and_then(Value::as_vec2)

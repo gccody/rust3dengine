@@ -87,6 +87,23 @@ mouse-look use `input.mouse_motion` (relative motion, like a locked cursor);
 changes a live exported field to stage a situation (give the player 1 HP,
 disable a spawner) without editing the scene.
 
+Gamepads are simulated the same way: `input.gamepad_connect` plugs in a
+virtual pad and returns its id, `input.gamepad_button` / `input.gamepad_axis`
+drive it and `input.gamepad_disconnect` unplugs it (held buttons are
+released, as with a real cable pull). `input.text` types text for name-entry
+fields, and `input.action` reports the state of an input action (from the
+project's `input.ron`) after the last frame, so a test can check bindings
+without a script.
+
+### Save games in play mode
+
+Play mode never touches the shipped game's save files by default: saves and
+preferences go to an in-memory store that lives as long as the editor (so
+"save, stop, play again, load" works). `save.mode` switches to
+`"project"` (`<project>/.ember/saves`, persistent) or `"user"` (the real
+per-user directory of the exported game) from the next `play.start`.
+`save.list`, `save.read` and `save.clear` inspect and reset whichever store
+is selected, with or without a running game.
 ## Animation
 
 `model.import` brings a glTF/GLB model into the scene; if it has animations its
@@ -181,6 +198,16 @@ audible without a sound card; `audio.set_bus` drives the mixer.
 | `input.mouse_motion` | `dx: float, dy: float` | Relative mouse motion (as from a locked cursor) for mouse-look; the cursor stays put. |
 | `input.scroll` | `x?: float (0), y: float` | Scroll the mouse wheel (lines; positive y is away from the user). |
 | `input.mouse_scroll` | `dy: float, dx?: float (0)` | Scroll the mouse wheel (lines; positive `dy` scrolls up), seen by `input.scroll()` on the next frame. |
+| `input.gamepad_connect` | `name?: string ("Virtual Gamepad")` | Plug a simulated gamepad into the running game. Returns {pad} (the lowest free id, 0-7). |
+| `input.gamepad_disconnect` | `pad: int` | Unplug a gamepad; buttons it held are released (scripts see the release). |
+| `input.gamepad_button` | `pad: int, button: string, down: bool` | Press/release a gamepad button (`South`/`A`, `East`/`B`, `West`/`X`, `North`/`Y`, `LeftBumper`, `RightBumper`, `LeftTrigger`, `RightTrigger`, `Select`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`/`Down`/`Left`/`Right`). |
+| `input.gamepad_axis` | `pad: int, axis: string, value: float` | Set a gamepad axis (`LeftX`, `LeftY`, `RightX`, `RightY`: -1..1, +Y up; `LeftTrigger`, `RightTrigger`: 0..1). Values are clamped. |
+| `input.text` | `text: string` | Type text into the running game (seen by `input.text()` / `input.edit_text()` next frame; `"\b"` is Backspace). At most 4096 bytes. |
+| `input.action` | `name: string` | State of an input action at the last frame: {down, pressed, released, value, vector, bindings}. |
+| `save.mode` | `mode?: "memory"\|"project"\|"user"` | Where play mode keeps saves and prefs (see above). Sets it when given; applies from the next `play.start`. Returns {mode}. |
+| `save.list` | `store?: "saves"\|"prefs" (saves)` | Slot names in the play-mode store. Returns {slots}. |
+| `save.read` | `slot: string, store?: "saves"\|"prefs" (saves)` | Decoded contents of a slot: {exists, values: {key: {type, value}}}. Corrupt slots are an error. |
+| `save.clear` | `store?: "saves"\|"prefs" (both)` | Delete every slot of the play-mode store. Returns {deleted}. |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |
 | `history.undo` | — | Undo the last edit. |

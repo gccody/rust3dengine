@@ -335,6 +335,9 @@ pub struct UiState {
     pub viewport_rect: Rect,
     /// Viewport size in physical pixels.
     pub viewport_pixels: (u32, u32),
+    /// The window's display scale factor: the running game sees the view in
+    /// logical pixels (physical / this), like in the exported player.
+    pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
     /// Active gizmo drag: (drag, entity) for each moved root.
@@ -488,6 +491,7 @@ impl Default for UiState {
             dialog: None,
             viewport_rect: Rect::from_min_size(Pos2::ZERO, EVec2::new(640.0, 480.0)),
             viewport_pixels: (640, 480),
+            game_scale: 1.0,
             game_input: false,
             drag: None,
             hovered_axis: None,

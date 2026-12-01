@@ -792,7 +792,8 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
     let unscaled = finite(state.time.unscaled_delta);
     let mut fired = Vec::new();
     for &id in &ids {
-        if !state.is_alive(id) {
+        // Inactive animators pause and keep their playback state.
+        if !state.is_alive(id) || !state.world.is_active(id) {
             continue;
         }
         if ensure_runtime(state, id).is_err() {

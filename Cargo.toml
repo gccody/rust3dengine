@@ -59,9 +59,10 @@ gltf = { version = "1.4", features = ["names", "utils", "extensions", "KHR_mater
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
 pollster = "1"
 
-# Physics / audio
+# Physics / audio / gamepads
 rapier3d = "0.36"
 kira = "0.12"
+gilrs = "0.11"
 # The version kira decodes with (features unify with kira's): Ember's own
 # streaming decoder and audio file validation.
 symphonia = { version = "0.6", default-features = false }

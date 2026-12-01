@@ -18,7 +18,10 @@ use crate::camera::EditorCamera;
 use crate::history::{Change, History, Snapshot};
 use crate::selection::Selection;
 
+mod gameplay;
 mod prefabs;
+
+pub use gameplay::{MAX_TYPED_TEXT, PlaySaveMode, PlaySaves};
 
 /// Errors from editor operations (reported to users and RPC clients).
 #[derive(Debug, thiserror::Error)]
@@ -99,6 +102,7 @@ pub struct EditorCore {
     pending: Option<(String, Snapshot)>,
     play_log_seq: u64,
     audio_enabled: bool,
+    play_saves: PlaySaves,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
     /// Prefab documents and expansions (linked instances).
@@ -158,6 +162,7 @@ impl EditorCore {
             pending: None,
             play_log_seq: 0,
             audio_enabled: true,
+            play_saves: PlaySaves::default(),
             scene_mtime: None,
             animation_preview: animation::PreviewState::default(),
             manifest,
@@ -879,7 +884,8 @@ impl EditorCore {
         self.write_asset_bytes(path, text.as_bytes())
     }
 
-    /// Writes a binary asset inside the project (creating directories).
+    /// Writes a binary asset inside the project (creating directories). The
+    /// write is atomic (temporary file + rename).
     pub fn write_asset_bytes(&mut self, path: &str, bytes: &[u8]) -> EditorResult<()> {
         write_project_file(&self.assets, path, bytes)
     }
@@ -1013,6 +1019,7 @@ impl EditorCore {
             .map_err(EditorError::State)?;
         self.log.info("editor", "play mode started");
         sim.configure_audio(&self.manifest.audio);
+        sim.set_save_backend(self.play_save_backend()?);
         sim.start();
         self.play_log_seq = 0;
         self.play = Some(PlayState { sim, paused: false });
@@ -1266,7 +1273,9 @@ pub(crate) fn write_project_file(
         std::fs::create_dir_all(dir)
             .map_err(|e| EditorError::Io(format!("{}: {e}", dir.display())))?;
     }
-    std::fs::write(&full, bytes).map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))
+    // Atomic: a crash mid-save keeps the previous scene/script intact.
+    ember_runtime::core::fsutil::atomic_write(&full, bytes)
+        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))
 }
 
 /// Deletes a project file (missing files are fine).

@@ -38,8 +38,13 @@
 //! Invalid mesh colliders, joints without bodies and similar problems never
 //! panic or stop the game: the object is left out and a message is queued
 //! for [`Physics::drain_diagnostics`] (once per problem, not every step).
+//! Entities that are not active in the hierarchy (see
+//! [`ember_core::activation`]) have no physics presence: their bodies and
+//! colliders are removed while inactive (no contacts, no query hits) and
+//! rebuilt from the current transform and [`Velocity`] when they become
+//! active again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use ember_core::glam::{Affine3A, Quat, Vec3};
@@ -963,8 +968,9 @@ impl Physics {
     /// global transforms to be up to date.
     pub fn sync_from_world(&mut self, world: &World) {
         let mut mass_dirty: BTreeSet<EntityId> = BTreeSet::new();
-        self.sync_bodies(world, &mut mass_dirty);
-        self.sync_colliders(world, &mut mass_dirty);
+        let inactive = world.inactive_entities();
+        self.sync_bodies(world, &inactive, &mut mass_dirty);
+        self.sync_colliders(world, &inactive, &mut mass_dirty);
         self.update_mass_properties(&mass_dirty);
         self.sync_joints(world);
         self.characters.retain(|id, _| world.contains(*id));
@@ -981,11 +987,17 @@ impl Physics {
         self.refresh_query_aabbs();
     }
 
-    fn sync_bodies(&mut self, world: &World, mass_dirty: &mut BTreeSet<EntityId>) {
+    fn sync_bodies(
+        &mut self,
+        world: &World,
+        inactive: &HashSet<EntityId>,
+        mass_dirty: &mut BTreeSet<EntityId>,
+    ) {
         let mut body_entities: Vec<(EntityId, RigidBody)> = world
             .ecs()
             .query::<(&Uid, &RigidBody)>()
             .iter()
+            .filter(|(u, _)| !inactive.contains(&u.0))
             .map(|(u, rb)| (u.0, *rb))
             .collect();
         // Deterministic insertion order keeps the simulation reproducible.
@@ -1065,12 +1077,17 @@ impl Physics {
         }
     }
 
-    fn sync_colliders(&mut self, world: &World, mass_dirty: &mut BTreeSet<EntityId>) {
+    fn sync_colliders(
+        &mut self,
+        world: &World,
+        inactive: &HashSet<EntityId>,
+        mass_dirty: &mut BTreeSet<EntityId>,
+    ) {
         let mut entities: Vec<(EntityId, Collider)> = world
             .ecs()
             .query::<(&Uid, Option<&Collider>, Option<&MeshCollider>)>()
             .iter()
-            .filter(|(_, c, m)| c.is_some() || m.is_some())
+            .filter(|(u, c, m)| (c.is_some() || m.is_some()) && !inactive.contains(&u.0))
             .map(|(u, c, _)| (u.0, c.copied().unwrap_or_default()))
             .collect();
         entities.sort_unstable_by_key(|(id, _)| *id);

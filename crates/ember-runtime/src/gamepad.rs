@@ -1,0 +1,464 @@
+//! Gamepad support for window hosts (the player), built on `gilrs`.
+//!
+//! The engine's gamepad model lives in [`ember_core::input`] (pad ids,
+//! buttons, axes, edges) so the simulation, scripts and the RPC server's
+//! simulated pads never depend on a platform library. This module is the
+//! thin platform layer: [`GamepadBackend`] polls `gilrs`, and
+//! [`PadRouter`] (pure, unit-tested) translates device events into
+//! [`InputState`] calls, assigning each physical device a stable engine pad
+//! id for as long as it stays connected.
+//!
+//! Hot-plugging is handled end to end: a device that disconnects while a
+//! button is held produces a release (via
+//! [`InputState::disconnect_gamepad`]), and devices already connected at
+//! startup are registered immediately. While the window is unfocused,
+//! button and axis events are ignored (the focus-loss reset already
+//! released everything), but connections are still tracked.
+//!
+//! Rumble is best effort: requests for pads without force feedback, or on
+//! platforms `gilrs` does not support, are silently dropped.
+
+use std::collections::{BTreeMap, HashMap};
+
+use ember_core::input::{GamepadAxis, GamepadButton, InputState};
+
+/// Longest rumble accepted from scripts, in seconds.
+pub const MAX_RUMBLE_SECONDS: f64 = 10.0;
+/// Most rumble requests kept per frame (excess requests are dropped).
+pub const MAX_RUMBLE_REQUESTS: usize = 32;
+
+/// A script request to vibrate a gamepad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RumbleRequest {
+    /// Engine pad id.
+    pub pad: u32,
+    /// Motor strength 0..1 (0 stops).
+    pub strength: f32,
+    /// Duration in seconds (0..[`MAX_RUMBLE_SECONDS`]).
+    pub seconds: f64,
+}
+
+/// Maps a `gilrs` button to an engine button. `gilrs` calls the shoulder
+/// buttons "triggers" and the analog triggers "trigger 2".
+pub fn map_button(button: gilrs::Button) -> Option<GamepadButton> {
+    use gilrs::Button as B;
+    Some(match button {
+        B::South => GamepadButton::South,
+        B::East => GamepadButton::East,
+        B::West => GamepadButton::West,
+        B::North => GamepadButton::North,
+        B::LeftTrigger => GamepadButton::LeftBumper,
+        B::RightTrigger => GamepadButton::RightBumper,
+        B::LeftTrigger2 => GamepadButton::LeftTrigger,
+        B::RightTrigger2 => GamepadButton::RightTrigger,
+        B::Select => GamepadButton::Select,
+        B::Start => GamepadButton::Start,
+        B::Mode => GamepadButton::Guide,
+        B::LeftThumb => GamepadButton::LeftStick,
+        B::RightThumb => GamepadButton::RightStick,
+        B::DPadUp => GamepadButton::DPadUp,
+        B::DPadDown => GamepadButton::DPadDown,
+        B::DPadLeft => GamepadButton::DPadLeft,
+        B::DPadRight => GamepadButton::DPadRight,
+        B::C | B::Z | B::Unknown => return None,
+    })
+}
+
+/// Maps a `gilrs` stick axis to an engine axis. Trigger values arrive as
+/// analog button values instead (see [`trigger_axis`]); the raw Z and d-pad
+/// axes are device specific and ignored (`gilrs` maps them to buttons).
+pub fn map_axis(axis: gilrs::Axis) -> Option<GamepadAxis> {
+    use gilrs::Axis as A;
+    Some(match axis {
+        A::LeftStickX => GamepadAxis::LeftX,
+        A::LeftStickY => GamepadAxis::LeftY,
+        A::RightStickX => GamepadAxis::RightX,
+        A::RightStickY => GamepadAxis::RightY,
+        A::LeftZ | A::RightZ | A::DPadX | A::DPadY | A::Unknown => return None,
+    })
+}
+
+/// The analog axis carried by a trigger button's value.
+pub fn trigger_axis(button: gilrs::Button) -> Option<GamepadAxis> {
+    match button {
+        gilrs::Button::LeftTrigger2 => Some(GamepadAxis::LeftTrigger),
+        gilrs::Button::RightTrigger2 => Some(GamepadAxis::RightTrigger),
+        _ => None,
+    }
+}
+
+/// A device event, decoupled from `gilrs`' non-constructible event codes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PadEvent {
+    /// A device appeared (with its display name).
+    Connected(String),
+    /// The device went away.
+    Disconnected,
+    /// A button went down.
+    ButtonPressed(gilrs::Button),
+    /// A button went up.
+    ButtonReleased(gilrs::Button),
+    /// An analog button value changed (0..1).
+    ButtonChanged(gilrs::Button, f32),
+    /// An axis value changed (-1..1).
+    AxisChanged(gilrs::Axis, f32),
+}
+
+/// Routes device events to engine pads (see the module docs).
+#[derive(Debug, Default)]
+pub struct PadRouter {
+    pads: BTreeMap<usize, u32>,
+}
+
+impl PadRouter {
+    /// An empty router.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The engine pad id of a device, if connected.
+    pub fn pad_of(&self, device: usize) -> Option<u32> {
+        self.pads.get(&device).copied()
+    }
+
+    /// The device of an engine pad id.
+    pub fn device_of(&self, pad: u32) -> Option<usize> {
+        self.pads.iter().find(|(_, p)| **p == pad).map(|(d, _)| *d)
+    }
+
+    /// Applies one device event. Button and axis events are dropped while
+    /// `focused` is false and for unknown devices.
+    pub fn apply(&mut self, input: &mut InputState, device: usize, event: PadEvent, focused: bool) {
+        match event {
+            PadEvent::Connected(name) => {
+                if self.pads.contains_key(&device) {
+                    return;
+                }
+                match input.connect_gamepad(&name) {
+                    Ok(pad) => {
+                        log::info!("gamepad {pad} connected: {name}");
+                        self.pads.insert(device, pad);
+                    }
+                    Err(e) => log::warn!("ignoring gamepad `{name}`: {e}"),
+                }
+            }
+            PadEvent::Disconnected => {
+                if let Some(pad) = self.pads.remove(&device) {
+                    let _ = input.disconnect_gamepad(pad);
+                    log::info!("gamepad {pad} disconnected");
+                }
+            }
+            other => {
+                let Some(pad) = self.pads.get(&device).copied() else {
+                    return;
+                };
+                if !focused {
+                    return;
+                }
+                // The pad is known to be connected, so these cannot fail.
+                let _ = match other {
+                    PadEvent::ButtonPressed(b) => match map_button(b) {
+                        Some(b) => input.press_gamepad_button(pad, b),
+                        None => Ok(()),
+                    },
+                    PadEvent::ButtonReleased(b) => match map_button(b) {
+                        Some(b) => input.release_gamepad_button(pad, b),
+                        None => Ok(()),
+                    },
+                    PadEvent::ButtonChanged(b, v) => match trigger_axis(b) {
+                        Some(a) => input.set_gamepad_axis(pad, a, v),
+                        None => Ok(()),
+                    },
+                    PadEvent::AxisChanged(a, v) => match map_axis(a) {
+                        Some(a) => input.set_gamepad_axis(pad, a, v),
+                        None => Ok(()),
+                    },
+                    PadEvent::Connected(_) | PadEvent::Disconnected => Ok(()),
+                };
+            }
+        }
+    }
+}
+
+/// Polls physical gamepads through `gilrs` (see the module docs).
+pub struct GamepadBackend {
+    gilrs: Option<gilrs::Gilrs>,
+    router: PadRouter,
+    effects: HashMap<u32, gilrs::ff::Effect>,
+    pending_initial: Vec<(usize, String)>,
+}
+
+impl std::fmt::Debug for GamepadBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GamepadBackend")
+            .field("available", &self.gilrs.is_some())
+            .field("router", &self.router)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GamepadBackend {
+    /// Opens the platform gamepad API. Failure is logged and leaves a
+    /// backend without pads (the game still runs with keyboard and mouse).
+    pub fn new() -> Self {
+        let gilrs = match gilrs::Gilrs::new() {
+            Ok(g) => Some(g),
+            Err(gilrs::Error::NotImplemented(_)) => {
+                log::info!("gamepads are not supported on this platform");
+                None
+            }
+            Err(e) => {
+                log::warn!("gamepads unavailable: {e}");
+                None
+            }
+        };
+        let pending_initial = gilrs
+            .as_ref()
+            .map(|g| {
+                g.gamepads()
+                    .map(|(id, pad)| (usize::from(id), pad.name().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            gilrs,
+            router: PadRouter::new(),
+            effects: HashMap::new(),
+            pending_initial,
+        }
+    }
+
+    /// Is a platform gamepad API available?
+    pub fn is_available(&self) -> bool {
+        self.gilrs.is_some()
+    }
+
+    /// Feeds all pending device events into `input`.
+    pub fn poll(&mut self, input: &mut InputState, focused: bool) {
+        for (device, name) in std::mem::take(&mut self.pending_initial) {
+            self.router
+                .apply(input, device, PadEvent::Connected(name), focused);
+        }
+        let Some(gilrs) = &mut self.gilrs else { return };
+        while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
+            use gilrs::EventType as E;
+            let ev = match event {
+                E::Connected => PadEvent::Connected(gilrs.gamepad(id).name().to_string()),
+                E::Disconnected => PadEvent::Disconnected,
+                E::ButtonPressed(b, _) => PadEvent::ButtonPressed(b),
+                E::ButtonReleased(b, _) => PadEvent::ButtonReleased(b),
+                E::ButtonChanged(b, v, _) => PadEvent::ButtonChanged(b, v),
+                E::AxisChanged(a, v, _) => PadEvent::AxisChanged(a, v),
+                _ => continue,
+            };
+            if ev == PadEvent::Disconnected
+                && let Some(pad) = self.router.pad_of(usize::from(id))
+            {
+                self.effects.remove(&pad);
+            }
+            self.router.apply(input, usize::from(id), ev, focused);
+        }
+    }
+
+    /// Starts (or with strength 0, stops) a rumble. No-op for unknown pads
+    /// and pads without force feedback.
+    pub fn rumble(&mut self, request: &RumbleRequest) {
+        let Some(gilrs) = &mut self.gilrs else { return };
+        let Some(device) = self.router.device_of(request.pad) else {
+            return;
+        };
+        let Some(id) = gilrs
+            .gamepads()
+            .map(|(id, _)| id)
+            .find(|id| usize::from(*id) == device)
+        else {
+            return;
+        };
+        if !gilrs.gamepad(id).is_ff_supported() {
+            return;
+        }
+        // Dropping the previous effect stops it.
+        self.effects.remove(&request.pad);
+        let strength = request.strength.clamp(0.0, 1.0);
+        let seconds = request.seconds.clamp(0.0, MAX_RUMBLE_SECONDS);
+        if strength <= 0.0 || seconds <= 0.0 {
+            return;
+        }
+        let magnitude = (strength * f32::from(u16::MAX)).round() as u16;
+        let ticks = gilrs::ff::Ticks::from_ms((seconds * 1000.0).round() as u32);
+        let replay = gilrs::ff::Replay {
+            play_for: ticks,
+            ..Default::default()
+        };
+        let effect = gilrs::ff::EffectBuilder::new()
+            .add_effect(gilrs::ff::BaseEffect {
+                kind: gilrs::ff::BaseEffectType::Strong { magnitude },
+                scheduling: replay,
+                envelope: Default::default(),
+            })
+            .add_effect(gilrs::ff::BaseEffect {
+                kind: gilrs::ff::BaseEffectType::Weak { magnitude },
+                scheduling: replay,
+                envelope: Default::default(),
+            })
+            .gamepads(&[id])
+            .repeat(gilrs::ff::Repeat::For(ticks))
+            .finish(gilrs);
+        match effect.and_then(|e| e.play().map(|()| e)) {
+            Ok(e) => {
+                self.effects.insert(request.pad, e);
+            }
+            Err(e) => log::debug!("rumble on gamepad {} failed: {e}", request.pad),
+        }
+    }
+}
+
+impl Default for GamepadBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_engine_button_is_reachable() {
+        use gilrs::Button as B;
+        let all = [
+            B::South,
+            B::East,
+            B::North,
+            B::West,
+            B::C,
+            B::Z,
+            B::LeftTrigger,
+            B::LeftTrigger2,
+            B::RightTrigger,
+            B::RightTrigger2,
+            B::Select,
+            B::Start,
+            B::Mode,
+            B::LeftThumb,
+            B::RightThumb,
+            B::DPadUp,
+            B::DPadDown,
+            B::DPadLeft,
+            B::DPadRight,
+            B::Unknown,
+        ];
+        let mapped: Vec<GamepadButton> = all.iter().filter_map(|b| map_button(*b)).collect();
+        for b in GamepadButton::ALL {
+            assert!(mapped.contains(b), "{b:?} unreachable");
+        }
+        assert_eq!(map_button(B::LeftTrigger), Some(GamepadButton::LeftBumper));
+        assert_eq!(map_button(B::Unknown), None);
+        assert_eq!(map_axis(gilrs::Axis::LeftStickY), Some(GamepadAxis::LeftY));
+        assert_eq!(map_axis(gilrs::Axis::DPadX), None);
+        assert_eq!(
+            trigger_axis(B::RightTrigger2),
+            Some(GamepadAxis::RightTrigger)
+        );
+        assert_eq!(trigger_axis(B::South), None);
+    }
+
+    #[test]
+    fn router_assigns_stable_ids_and_releases_on_disconnect() {
+        let mut input = InputState::new();
+        let mut r = PadRouter::new();
+        r.apply(&mut input, 40, PadEvent::Connected("Pad A".into()), true);
+        r.apply(&mut input, 41, PadEvent::Connected("Pad B".into()), true);
+        r.apply(&mut input, 40, PadEvent::Connected("dup".into()), true);
+        assert_eq!(input.gamepads(), vec![0, 1]);
+        assert_eq!(r.pad_of(41), Some(1));
+        assert_eq!(r.device_of(1), Some(41));
+
+        r.apply(
+            &mut input,
+            40,
+            PadEvent::ButtonPressed(gilrs::Button::South),
+            true,
+        );
+        r.apply(
+            &mut input,
+            41,
+            PadEvent::AxisChanged(gilrs::Axis::LeftStickX, 0.7),
+            true,
+        );
+        r.apply(
+            &mut input,
+            41,
+            PadEvent::ButtonChanged(gilrs::Button::LeftTrigger2, 0.4),
+            true,
+        );
+        assert!(input.gamepad_button_down(0, GamepadButton::South));
+        assert!(!input.gamepad_button_down(1, GamepadButton::South));
+        assert_eq!(input.gamepad_axis(1, GamepadAxis::LeftX), 0.7);
+        assert_eq!(input.gamepad_axis(0, GamepadAxis::LeftX), 0.0);
+        assert_eq!(input.gamepad_axis(1, GamepadAxis::LeftTrigger), 0.4);
+
+        // Disconnect while held: released, id freed, later events ignored.
+        r.apply(&mut input, 40, PadEvent::Disconnected, true);
+        assert!(input.gamepad_button_released(0, GamepadButton::South));
+        assert_eq!(input.gamepads(), vec![1]);
+        r.apply(
+            &mut input,
+            40,
+            PadEvent::ButtonPressed(gilrs::Button::East),
+            true,
+        );
+        assert!(!input.gamepad_button_down(0, GamepadButton::East));
+        // The id is reused by the next device; pad 1 keeps its id.
+        r.apply(&mut input, 50, PadEvent::Connected("Pad C".into()), true);
+        assert_eq!(r.pad_of(50), Some(0));
+        assert_eq!(r.pad_of(41), Some(1));
+    }
+
+    #[test]
+    fn unfocused_input_is_ignored_but_connections_tracked() {
+        let mut input = InputState::new();
+        let mut r = PadRouter::new();
+        r.apply(&mut input, 1, PadEvent::Connected("Pad".into()), false);
+        assert_eq!(input.gamepads(), vec![0]);
+        r.apply(
+            &mut input,
+            1,
+            PadEvent::ButtonPressed(gilrs::Button::Start),
+            false,
+        );
+        r.apply(
+            &mut input,
+            1,
+            PadEvent::AxisChanged(gilrs::Axis::RightStickY, 1.0),
+            false,
+        );
+        assert!(!input.gamepad_button_down(0, GamepadButton::Start));
+        assert_eq!(input.gamepad_axis(0, GamepadAxis::RightY), 0.0);
+        r.apply(&mut input, 1, PadEvent::Disconnected, false);
+        assert!(input.gamepads().is_empty());
+        // Unknown devices and unmapped controls are ignored.
+        r.apply(
+            &mut input,
+            9,
+            PadEvent::ButtonPressed(gilrs::Button::South),
+            true,
+        );
+        r.apply(&mut input, 9, PadEvent::Disconnected, true);
+        assert!(input.gamepads().is_empty());
+    }
+
+    #[test]
+    fn too_many_devices_are_ignored() {
+        let mut input = InputState::new();
+        let mut r = PadRouter::new();
+        for d in 0..12 {
+            r.apply(&mut input, d, PadEvent::Connected(format!("pad {d}")), true);
+        }
+        assert_eq!(
+            input.gamepads().len(),
+            ember_core::input::MAX_GAMEPADS as usize
+        );
+        assert_eq!(r.pad_of(11), None);
+    }
+}

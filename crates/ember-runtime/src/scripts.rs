@@ -463,11 +463,14 @@ impl ScriptRuntime {
         }
     }
 
-    /// Invokes a hook on every instance in ascending entity order.
+    /// Invokes a hook on every instance in ascending entity order, skipping
+    /// destroyed and inactive entities (activity is checked right before
+    /// each call, so an entity deactivated by an earlier script this frame
+    /// is skipped too).
     pub fn call_all(&mut self, state: &mut GameState, hook: Hook, args: &[Value]) {
         let ids: Vec<EntityId> = state.instances.keys().copied().collect();
         for id in ids {
-            if !state.is_alive(id) {
+            if !state.is_alive(id) || !state.world.is_active(id) {
                 continue;
             }
             self.call(state, id, hook, args);

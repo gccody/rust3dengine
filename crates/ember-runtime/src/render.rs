@@ -3,7 +3,8 @@
 //! [`SceneRenderer`] owns a [`Renderer`] plus caches of GPU resources
 //! created from assets (primitive meshes, glTF models, textures, the
 //! environment HDRI). Each frame it extracts draws, lights and debug lines
-//! from a [`World`] and submits one [`FrameDesc`].
+//! from a [`World`] and submits one [`FrameDesc`]. Entities that are not
+//! active in the hierarchy ([`ember_core::activation`]) are not extracted.
 //!
 //! Entities are drawn with [`render_transform`]: physics bodies (and
 //! everything attached to them) at the pose interpolated between the last
@@ -274,6 +275,11 @@ impl SceneRenderer {
             morph_weights: Vec::new(),
             hud: HudRenderer::new(),
         })
+    }
+
+    /// The color format this renderer draws into (must match the target).
+    pub fn output_format(&self) -> ember_renderer::wgpu::TextureFormat {
+        self.renderer.output_format()
     }
 
     /// Asset errors encountered since the last call (each reported once).
@@ -629,33 +635,15 @@ impl SceneRenderer {
         extra_lines: &[DebugLine],
     ) -> Option<DirectionalLightDesc> {
         self.maintain(world, assets);
-        let has_sun = world
-            .ecs()
-            .query::<&DirectionalLight>()
-            .iter()
-            .next()
-            .is_some();
-        self.sync_environment(ctx, assets, &settings.environment, has_sun);
+        let scene = SceneContents::gather(world);
+        self.sync_environment(ctx, assets, &settings.environment, !scene.suns.is_empty());
         self.draws.clear();
         self.point_lights.clear();
         self.lines.clear();
         self.joint_matrices.clear();
         self.morph_weights.clear();
 
-        let mut renderables: Vec<(EntityId, MeshRenderer, Mat4)> = world
-            .ecs()
-            .query::<(&Uid, &MeshRenderer, Option<&GlobalTransform>)>()
-            .iter()
-            .filter(|(_, mr, _)| mr.visible)
-            .map(|(u, mr, g)| {
-                (
-                    u.0,
-                    mr.clone(),
-                    g.map(|g| g.matrix()).unwrap_or(Mat4::IDENTITY),
-                )
-            })
-            .collect();
-        renderables.sort_by_key(|(id, _, _)| *id);
+        let mut renderables = scene.meshes;
         let interpolated = has_interpolation(world);
         if interpolated {
             for (id, _, transform) in &mut renderables {
@@ -713,13 +701,7 @@ impl SceneRenderer {
             }
         }
 
-        let mut suns: Vec<(EntityId, DirectionalLight)> = world
-            .ecs()
-            .query::<(&Uid, &DirectionalLight)>()
-            .iter()
-            .map(|(u, l)| (u.0, *l))
-            .collect();
-        suns.sort_by_key(|(id, _)| *id);
+        let suns = scene.suns;
         let drawn = |id: EntityId| {
             if interpolated {
                 render_transform(world, id)
@@ -737,14 +719,7 @@ impl SceneRenderer {
             }
         });
 
-        let mut lights: Vec<(EntityId, PointLight)> = world
-            .ecs()
-            .query::<(&Uid, &PointLight)>()
-            .iter()
-            .map(|(u, l)| (u.0, *l))
-            .collect();
-        lights.sort_by_key(|(id, _)| *id);
-        for (id, l) in lights {
+        for (id, l) in scene.point_lights {
             self.point_lights.push(PointLightDesc {
                 position: drawn(id).translation(),
                 color: l.color,
@@ -924,11 +899,12 @@ impl SceneRenderer {
         origin: Vec3,
         dir: Vec3,
     ) -> Option<EntityId> {
+        let inactive = world.inactive_entities();
         let mut ids: Vec<EntityId> = world
             .ecs()
             .query::<(&Uid, &MeshRenderer)>()
             .iter()
-            .filter(|(_, m)| m.visible)
+            .filter(|(u, m)| m.visible && !inactive.contains(&u.0))
             .map(|(u, _)| u.0)
             .collect();
         ids.sort_unstable();
@@ -945,6 +921,62 @@ impl SceneRenderer {
             }
         }
         best.map(|(_, id)| id)
+    }
+}
+
+/// What a frame draws from a world: visible meshes, directional and point
+/// lights of active entities, each in ascending entity order. Separated
+/// from the GPU work so it can be tested without an adapter.
+#[derive(Debug, Default)]
+pub struct SceneContents {
+    /// `(entity, mesh, world matrix)` of every visible, active mesh.
+    pub meshes: Vec<(EntityId, MeshRenderer, Mat4)>,
+    /// Active directional lights (the first one is the sun).
+    pub suns: Vec<(EntityId, DirectionalLight)>,
+    /// Active point lights.
+    pub point_lights: Vec<(EntityId, PointLight)>,
+}
+
+impl SceneContents {
+    /// Gathers the drawable contents of `world` (using the cached global
+    /// transforms).
+    pub fn gather(world: &World) -> Self {
+        let inactive = world.inactive_entities();
+        let mut meshes: Vec<(EntityId, MeshRenderer, Mat4)> = world
+            .ecs()
+            .query::<(&Uid, &MeshRenderer, Option<&GlobalTransform>)>()
+            .iter()
+            .filter(|(u, mr, _)| mr.visible && !inactive.contains(&u.0))
+            .map(|(u, mr, g)| {
+                (
+                    u.0,
+                    mr.clone(),
+                    g.map(|g| g.matrix()).unwrap_or(Mat4::IDENTITY),
+                )
+            })
+            .collect();
+        meshes.sort_by_key(|(id, _, _)| *id);
+        let mut suns: Vec<(EntityId, DirectionalLight)> = world
+            .ecs()
+            .query::<(&Uid, &DirectionalLight)>()
+            .iter()
+            .filter(|(u, _)| !inactive.contains(&u.0))
+            .map(|(u, l)| (u.0, *l))
+            .collect();
+        suns.sort_by_key(|(id, _)| *id);
+        let mut point_lights: Vec<(EntityId, PointLight)> = world
+            .ecs()
+            .query::<(&Uid, &PointLight)>()
+            .iter()
+            .filter(|(u, _)| !inactive.contains(&u.0))
+            .map(|(u, l)| (u.0, *l))
+            .collect();
+        point_lights.sort_by_key(|(id, _)| *id);
+        Self {
+            meshes,
+            suns,
+            point_lights,
+        }
     }
 }
 
@@ -1226,6 +1258,51 @@ mod tests {
         assert_eq!(s.exposure, 2.0);
         assert_eq!(s.shadows.cascades, 4);
         assert!(!s.bloom.enabled);
+    }
+
+    #[test]
+    fn inactive_entities_are_not_drawn() {
+        let mut w = World::new();
+        let group = w.spawn_named("group");
+        let mesh = w.spawn_named("mesh");
+        w.insert(
+            mesh,
+            MeshRenderer::primitive(Primitive::Cube, Material::default()),
+        )
+        .unwrap();
+        w.set_parent(mesh, Some(group)).unwrap();
+        let lamp = w.spawn_named("lamp");
+        w.insert(lamp, PointLight::default()).unwrap();
+        w.set_parent(lamp, Some(group)).unwrap();
+        let sun = w.spawn_named("sun");
+        w.insert(sun, DirectionalLight::default()).unwrap();
+        let cam = w.spawn_named("cam");
+        w.insert(cam, Camera::default()).unwrap();
+        let cam2 = w.spawn_named("cam2");
+        w.insert(cam2, Camera::default()).unwrap();
+        w.update_global_transforms();
+        let c = SceneContents::gather(&w);
+        assert_eq!(
+            (c.meshes.len(), c.suns.len(), c.point_lights.len()),
+            (1, 1, 1)
+        );
+        assert_eq!(active_camera(&w), Some(cam));
+
+        w.set_active(group, false).unwrap();
+        w.set_active(sun, false).unwrap();
+        w.set_active(cam, false).unwrap();
+        let c = SceneContents::gather(&w);
+        assert!(c.meshes.is_empty() && c.suns.is_empty() && c.point_lights.is_empty());
+        assert_eq!(
+            active_camera(&w),
+            Some(cam2),
+            "inactive cameras are skipped"
+        );
+
+        w.set_active(group, true).unwrap();
+        let c = SceneContents::gather(&w);
+        assert_eq!(c.meshes[0].0, mesh, "drawn again after reactivation");
+        assert_eq!(c.point_lights[0].0, lamp);
     }
 
     #[test]

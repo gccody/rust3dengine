@@ -8,6 +8,7 @@ use hecs::Entity;
 use serde::{Deserialize, Serialize};
 
 use crate::EntityId;
+use crate::activation::Inactive;
 use crate::animation::{Animator, MorphWeights, Skin};
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
@@ -316,6 +317,7 @@ define_components! {
     Script => script: Script,
     AudioSource => audio_source: AudioSource,
     AudioListener => audio_listener: AudioListener,
+    Inactive => inactive: Inactive,
     SiblingOrder => sibling_order: SiblingOrder,
     Joint => joint: Joint,
     CharacterController => character_controller: CharacterController,

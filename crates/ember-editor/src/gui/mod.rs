@@ -98,6 +98,10 @@ struct App {
     quit_confirmed: bool,
     /// Warned about the scene changing on disk while dirty.
     warned_scene_disk: bool,
+    /// The editor window has keyboard focus.
+    focused: bool,
+    /// Gamepads for play mode (opened on first play).
+    gamepads: Option<ember_runtime::gamepad::GamepadBackend>,
 }
 
 // ---------------------------------------------------------------- persistence
@@ -697,9 +701,19 @@ impl App {
             self.ui.frame_ms * 0.9 + ms * 0.1
         };
 
+        if let Some(g) = &self.gpu {
+            self.ui.game_scale = (g.window.scale_factor() as f32).clamp(0.25, 8.0);
+        }
         if let Some(play) = &mut self.core.play {
             let (w, h) = self.ui.viewport_pixels;
-            play.sim.state.screen_size = Vec2::new(w as f32, h as f32);
+            let scale = self.ui.game_scale;
+            play.sim.state.scale_factor = scale;
+            play.sim.state.screen_size = Vec2::new(w as f32, h as f32) / scale;
+            // Real gamepads reach the running game like in the player.
+            let pads = self
+                .gamepads
+                .get_or_insert_with(ember_runtime::gamepad::GamepadBackend::new);
+            pads.poll(&mut play.sim.state.input, self.focused);
         }
         self.core.tick(dt);
         self.sync_cursor_grab();
@@ -836,10 +850,16 @@ impl App {
             } else {
                 self.core.editor_camera.desc()
             };
-            let ui_cmds = match (&self.core.play, game_view) {
-                (Some(p), true) => p.sim.state.ui.as_slice(),
-                _ => &[][..],
-            };
+            // HUD commands are in logical pixels; scale them to the view.
+            let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
+                match (&self.core.play, game_view) {
+                    (Some(p), true) => std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
+                        &p.sim.state.ui,
+                        p.sim.state.screen_size,
+                        Vec2::new(wanted.0 as f32, wanted.1 as f32),
+                    )),
+                    _ => std::borrow::Cow::Borrowed(&[][..]),
+                };
             gpu.scene.render(
                 &gpu.ctx,
                 world,
@@ -848,7 +868,7 @@ impl App {
                 camera,
                 lines,
                 &overlay,
-                ui_cmds,
+                &ui_cmds,
                 &vp.view,
                 vp.size.0,
                 vp.size.1,
@@ -1036,7 +1056,9 @@ impl ApplicationHandler for App {
                         .error(format!("Cannot import {}: {e}", path.display())),
                 }
             }
+            WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
+                self.focused = false;
                 // Never leave game keys stuck when the window loses focus.
                 if let Some(p) = &mut self.core.play {
                     p.sim.state.input.reset();
@@ -1094,6 +1116,8 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         cursor_grabbed: false,
         quit_confirmed: false,
         warned_scene_disk: false,
+        focused: true,
+        gamepads: None,
     };
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     save_session(&app.core, &app.ui);

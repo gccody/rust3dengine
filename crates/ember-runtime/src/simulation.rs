@@ -3,13 +3,35 @@
 //! Scene switches (`scene.load`, `scene.load_async`, [`Simulation::load_scene`])
 //! are atomic and run `on_destroy`; persistent entities survive them. See
 //! [`crate::scene_manager`].
+//!
+//! ## Input edges and fixed steps
+//!
+//! Input edges ("pressed this frame") are consumed by two kinds of hooks
+//! that run at different rates. Each rendered frame evaluates the input
+//! actions in the frame context for `on_update`; each fixed step switches
+//! the input into its fixed context, re-evaluates the actions and runs the
+//! collision hooks and `on_fixed_update`, then clears the fixed edges. A
+//! press is therefore seen by exactly one `on_update` and exactly one
+//! `on_fixed_update` (see [`ember_core::input`]). Frames that run no fixed
+//! step carry fixed edges over to the next step, except while gameplay
+//! time is stopped (`time.set_scale(0)`): presses made in a pause menu are
+//! discarded instead of being delivered to gameplay on resume.
+//!
+//! ## Inactive entities
+//!
+//! Entities that are not active in the hierarchy
+//! ([`ember_core::activation`]) receive no hooks: their scripts are not
+//! instantiated (and `on_start` does not run) until they first become
+//! active, and running instances pause, keeping their state.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ember_audio::Audio;
+use ember_core::actions::{ActionMap, ActionSet};
 use ember_core::assets::AssetSource;
 use ember_core::project::SimulationSettings;
+use ember_core::save::{SaveBackend, SaveSystem};
 use ember_core::scene::SceneFile;
 use ember_core::time::FixedStepper;
 use ember_core::{
@@ -60,12 +82,14 @@ impl Simulation {
         audio: Audio,
         settings: &SimulationSettings,
     ) -> Result<Self, String> {
+        let actions = load_input_actions(assets.as_ref(), &settings.input_actions)?;
         let mut state = GameState::new(World::new(), scene.settings.clone(), assets, audio);
         let prepared = build_scene(scene, "", &mut state.prefabs)?;
         state.world = prepared.world;
         for w in prepared.warnings {
             state.log.warn("engine", w);
         }
+        state.actions = ActionSet::new(actions);
         let fixed = 1.0 / settings.fixed_hz.clamp(1.0, 1000.0);
         state.time.fixed_delta = fixed;
         state.physics.set_solver_substeps(settings.physics_substeps);
@@ -107,6 +131,21 @@ impl Simulation {
         }
         sim.state.scenes.current = path.to_string();
         Ok(sim)
+    }
+
+    /// Replaces the save-game backend (the default keeps saves in memory)
+    /// and loads the preferences from it. A preferences file that cannot be
+    /// read is logged and replaced by defaults.
+    pub fn set_save_backend(&mut self, backend: Arc<dyn SaveBackend>) {
+        let location = backend.location();
+        let (saves, warning) = SaveSystem::new(backend);
+        self.state.saves = saves;
+        if let Some(e) = warning {
+            self.state.log.warn(
+                "engine",
+                format!("preferences in {location} could not be loaded ({e}); using defaults"),
+            );
+        }
     }
 
     /// Applies the project's audio configuration (voice limit, streaming
@@ -182,10 +221,18 @@ impl Simulation {
         }
         self.state.debug_lines.clear();
         self.state.ui.clear();
+        self.state.rumble_requests.clear();
         self.state.time.advance(real_dt);
+        self.state.input.set_fixed_context(false);
+        self.state.actions.update(&self.state.input);
         let steps = self.stepper.advance(self.state.time.delta);
         for _ in 0..steps {
             self.fixed_step();
+        }
+        if steps == 0 && self.state.time.delta <= 0.0 {
+            // Gameplay time is stopped: edges belong to whatever runs in
+            // `on_update` (a pause menu), not to the next fixed step.
+            self.state.input.end_fixed_step();
         }
         self.state.time.fixed_alpha = self.stepper.alpha().clamp(0.0, 1.0);
         // Render poses between the last two steps; scripts can read them
@@ -252,7 +299,7 @@ impl Simulation {
             return;
         }
         for (id, name) in events {
-            if self.state.is_alive(id) {
+            if self.state.is_alive(id) && self.state.world.is_active(id) {
                 self.scripts.call(
                     &mut self.state,
                     id,
@@ -274,6 +321,9 @@ impl Simulation {
     /// drawn interpolated between steps.
     fn fixed_step(&mut self) {
         let fixed = self.stepper.step();
+        // Everything in a fixed step reads the fixed-step input layer.
+        self.state.input.set_fixed_context(true);
+        self.state.actions.update(&self.state.input);
         self.scripts
             .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
         let state = &mut self.state;
@@ -302,7 +352,7 @@ impl Simulation {
                 targets.push((ev.body_b, ev.body_a));
             }
             for (target, other) in targets {
-                if self.state.is_alive(target) {
+                if self.state.is_alive(target) && self.state.world.is_active(target) {
                     self.scripts
                         .call(&mut self.state, target, hook, &[Value::Entity(other.0)]);
                 }
@@ -330,7 +380,7 @@ impl Simulation {
                     targets.push(body);
                 }
                 for target in targets {
-                    if self.state.is_alive(target) {
+                    if self.state.is_alive(target) && self.state.world.is_active(target) {
                         let args = [
                             Value::Entity(other.0),
                             Value::Vec3(impact.point),
@@ -349,7 +399,7 @@ impl Simulation {
                 targets.push(b.body);
             }
             for target in targets {
-                if self.state.is_alive(target) {
+                if self.state.is_alive(target) && self.state.world.is_active(target) {
                     self.scripts.call(
                         &mut self.state,
                         target,
@@ -359,6 +409,8 @@ impl Simulation {
                 }
             }
         }
+        self.state.input.end_fixed_step();
+        self.state.input.set_fixed_context(false);
     }
 
     /// Creates instances for new scripts, runs `on_start`, destroys pending
@@ -407,6 +459,7 @@ impl Simulation {
                 }
                 if !self.state.instances.contains_key(id)
                     && !self.state.pending_destroy.contains(id)
+                    && self.state.world.is_active(*id)
                 {
                     self.scripts.instantiate(&mut self.state, *id, script);
                     changed = true;
@@ -418,7 +471,7 @@ impl Simulation {
                 .state
                 .instances
                 .iter()
-                .filter(|(_, s)| !s.started)
+                .filter(|(id, s)| !s.started && self.state.world.is_active(**id))
                 .map(|(id, _)| *id)
                 .collect();
             for id in to_start {
@@ -438,6 +491,7 @@ impl Simulation {
                 .iter()
                 .filter(|(u, a)| a.play_on_start && !self.audio_started.contains(&u.0))
                 .map(|(u, a)| (u.0, a.clone()))
+                .filter(|(id, _)| self.state.world.is_active(*id))
                 .collect();
             for (id, source) in audio {
                 self.audio_started.insert(id);
@@ -499,13 +553,14 @@ impl Simulation {
     }
 
     /// The entity whose transform the audio listener follows: the first
-    /// entity with an [`AudioListener`], else the active camera.
+    /// active entity with an [`AudioListener`], else the active camera.
     pub fn listener_entity(world: &World) -> Option<EntityId> {
         let mut listeners: Vec<EntityId> = world
             .ecs()
             .query::<(&Uid, &AudioListener)>()
             .iter()
             .map(|(u, _)| u.0)
+            .filter(|id| world.is_active(*id))
             .collect();
         listeners.sort_unstable();
         listeners.first().copied().or_else(|| active_camera(world))
@@ -807,18 +862,33 @@ fn path_is_model(path: &str) -> bool {
     ember_core::assets::extension(path).is_some_and(|e| e == "glb" || e == "gltf")
 }
 
-/// The camera used for the game view: the lowest-id camera marked
-/// `primary`, else the lowest-id camera.
+/// The camera used for the game view: the lowest-id active camera marked
+/// `primary`, else the lowest-id active camera (inactive cameras are
+/// ignored, see [`ember_core::activation`]).
 pub fn active_camera(world: &World) -> Option<EntityId> {
     let mut cams: Vec<(EntityId, bool)> = world
         .ecs()
         .query::<(&Uid, &Camera)>()
         .iter()
         .map(|(u, c)| (u.0, c.primary))
+        .filter(|(id, _)| world.is_active(*id))
         .collect();
     cams.sort_unstable_by_key(|(id, _)| *id);
     cams.iter()
         .find(|(_, p)| *p)
         .or_else(|| cams.first())
         .map(|(id, _)| *id)
+}
+
+/// Loads the input action map at `path`. An empty path or a missing file
+/// means "no actions"; a malformed file is an error naming the file, line
+/// and column.
+pub fn load_input_actions(assets: &dyn AssetSource, path: &str) -> Result<ActionMap, String> {
+    if path.is_empty() || !assets.exists(path) {
+        return Ok(ActionMap::new());
+    }
+    let text = assets
+        .read_string(path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    ActionMap::from_ron(&text).map_err(|e| format!("{path}:{e}"))
 }

@@ -114,11 +114,14 @@ impl PakWriter {
         Ok(())
     }
 
-    /// Writes the bundle to a file.
+    /// Writes the bundle to a file atomically: a crash mid-export leaves
+    /// the previous bundle intact (see [`crate::fsutil`]).
     pub fn write_to_file(&self, path: &Path) -> io::Result<()> {
-        let mut file = io::BufWriter::new(File::create(path)?);
-        self.write(&mut file)?;
-        file.flush()
+        crate::fsutil::atomic_write_with(path, |file| {
+            let mut out = io::BufWriter::new(file);
+            self.write(&mut out)?;
+            out.flush()
+        })
     }
 
     /// Serializes the bundle into memory.

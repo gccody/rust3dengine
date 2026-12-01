@@ -1,4 +1,11 @@
 //! Frame timing and fixed-timestep accumulation.
+//!
+//! Gameplay time ([`Time::delta`], [`Time::elapsed`]) is scaled by
+//! [`Time::time_scale`] so a game can slow down or pause the world by
+//! setting the scale to 0. Pause menus, UI animations and "real time" timers
+//! must keep running while the world is paused, so the unscaled clock
+//! ([`Time::unscaled_delta`], [`Time::unscaled_elapsed`]) advances with the
+//! same hitch clamping but ignores the scale.
 
 /// Timing information for the current frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -7,6 +14,11 @@ pub struct Time {
     pub delta: f64,
     /// Scaled seconds since play started.
     pub elapsed: f64,
+    /// Real seconds since the previous frame, ignoring [`Time::time_scale`]
+    /// (still clamped to [`Time::max_delta`]).
+    pub unscaled_delta: f64,
+    /// Real seconds since play started (sum of [`Time::unscaled_delta`]).
+    pub unscaled_elapsed: f64,
     /// Frames since play started.
     pub frame: u64,
     /// Fixed simulation step in seconds.
@@ -22,9 +34,6 @@ pub struct Time {
     /// removes the judder of a camera riding a physics body on displays
     /// faster than the physics rate.
     pub fixed_alpha: f64,
-    /// Real (unscaled, clamped) seconds since the previous frame: keeps pause menus and UI
-    /// animations running while `time_scale` is 0.
-    pub unscaled_delta: f64,
 }
 
 impl Default for Time {
@@ -32,12 +41,13 @@ impl Default for Time {
         Self {
             delta: 0.0,
             elapsed: 0.0,
+            unscaled_delta: 0.0,
+            unscaled_elapsed: 0.0,
             frame: 0,
             fixed_delta: 1.0 / 60.0,
             time_scale: 1.0,
             max_delta: 0.25,
             fixed_alpha: 0.0,
-            unscaled_delta: 0.0,
         }
     }
 }
@@ -51,6 +61,7 @@ impl Time {
             0.0
         };
         self.unscaled_delta = real;
+        self.unscaled_elapsed += real;
         self.delta = real * self.time_scale.max(0.0);
         self.elapsed += self.delta;
         self.frame += 1;
@@ -140,10 +151,17 @@ mod tests {
         };
         t.advance(0.1);
         assert_eq!(t.delta, 0.0);
-        assert_eq!(t.unscaled_delta, 0.1);
+        assert_eq!(t.elapsed, 0.0);
+        assert!((t.unscaled_delta - 0.1).abs() < 1e-12, "real time runs on");
         t.time_scale = 2.0;
         t.advance(0.1);
         assert!((t.delta - 0.2).abs() < 1e-12);
+        assert!((t.unscaled_delta - 0.1).abs() < 1e-12);
+        assert!((t.unscaled_elapsed - 0.2).abs() < 1e-12);
+        t.advance(f64::NAN);
+        assert_eq!(t.unscaled_delta, 0.0);
+        t.advance(100.0);
+        assert_eq!(t.unscaled_delta, t.max_delta, "hitches are clamped too");
     }
 
     #[test]

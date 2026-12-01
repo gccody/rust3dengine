@@ -366,6 +366,25 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            m.separator();
+            m.menu_button(format!("{}  Save games while playing", icons::FLOPPY_DISK), |m| {
+                use crate::core::PlaySaveMode;
+                for (mode, label, tip) in [
+                    (PlaySaveMode::Memory, "Keep in memory", "Saves made while playing in the editor are thrown away when play stops (default)."),
+                    (PlaySaveMode::Project, "Project folder (.ember/saves)", "Saves persist between play sessions, inside the project."),
+                    (PlaySaveMode::User, "Real player data folder", "Use the same save files as the exported game on this computer."),
+                ] {
+                    let on = core.play_save_mode() == mode;
+                    if m.add(egui::Button::new(label).selected(on))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        core.set_play_save_mode(mode);
+                        ui.status(format!("Save games while playing: {label}"));
+                        m.close();
+                    }
+                }
+            });
         });
         m.menu_button("Help", |m| {
             for (label, file) in [

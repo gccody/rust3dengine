@@ -750,3 +750,109 @@ fn agent_works_with_linked_prefabs() {
         );
     });
 }
+
+/// An agent tests a gamepad-driven game headless: input actions from
+/// `input.ron`, simulated pads and typed text, and the play-mode save store.
+#[test]
+fn agent_drives_gamepads_actions_text_and_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let project = dir.path().to_path_buf();
+
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "input.ron", "text": "(actions: {\"jump\": (bindings: [Key(Space), Button(South)]), \"move\": (kind: Vector, bindings: [Stick(stick: Left, deadzone: 0.1)])})"}),
+        );
+        let cube = call(&mut c, "entity.find", json!({"name": "Cube"}))[0]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "script.write",
+            json!({
+                "path": "scripts/hero.spk",
+                "source": "export var jumps: int = 0\nexport var mx: float = 0.0\nexport var name: str = \"\"\nfn on_update(dt: float) {\n    if input.action_pressed(\"jump\") {\n        jumps += 1\n        save.set_int(\"jumps\", jumps)\n        save.commit(\"auto\")\n    }\n    mx = input.action_vector(\"move\").x\n    name = input.edit_text(name, 12)\n}\n"
+            }),
+        );
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": cube, "component": "script", "value": {"path": "scripts/hero.spk"}}),
+        );
+
+        // Gamepads need play mode.
+        assert!(c.call("input.gamepad_connect", json!({})).unwrap().is_err());
+        call(&mut c, "play.start", json!({}));
+        assert_eq!(call(&mut c, "save.mode", json!({}))["mode"], "memory");
+        let pad = call(&mut c, "input.gamepad_connect", json!({"name": "Bot Pad"}))["pad"]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "input.gamepad_button",
+            json!({"pad": pad, "button": "A", "down": true}),
+        );
+        call(
+            &mut c,
+            "input.gamepad_axis",
+            json!({"pad": pad, "axis": "LeftX", "value": 1.0}),
+        );
+        call(&mut c, "input.text", json!({"text": "Bob\u{8}x"}));
+        call(&mut c, "play.step", json!({"frames": 2}));
+        let action = call(&mut c, "input.action", json!({"name": "jump"}));
+        assert_eq!(action["down"], true);
+        assert_eq!(action["bindings"], json!(["key:Space", "button:South"]));
+        assert!(
+            c.call("input.action", json!({"name": "fly"}))
+                .unwrap()
+                .is_err()
+        );
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(fields["mx"], json!(1.0), "full stick deflection");
+        // Unplug while held: one release, the action goes up.
+        call(&mut c, "input.gamepad_disconnect", json!({"pad": pad}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        assert_eq!(
+            call(&mut c, "input.action", json!({"name": "jump"}))["down"],
+            false
+        );
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(fields["jumps"], json!(1));
+        assert_eq!(fields["mx"], json!(0.0), "the stick left with the pad");
+        assert_eq!(fields["name"], json!("Box"));
+
+        // The save went to the in-memory store, not to disk.
+        assert_eq!(
+            call(&mut c, "save.list", json!({}))["slots"],
+            json!(["auto"])
+        );
+        let read = call(&mut c, "save.read", json!({"slot": "auto"}));
+        assert_eq!(read["values"]["jumps"], json!({"type": "int", "value": 1}));
+        call(&mut c, "play.stop", json!({}));
+        assert_eq!(
+            call(&mut c, "save.list", json!({}))["slots"],
+            json!(["auto"])
+        );
+        assert_eq!(call(&mut c, "save.clear", json!({}))["deleted"], json!(1));
+        let hostile = format!("..{0}..{0}etc{0}passwd", '/');
+        assert!(
+            c.call("save.read", json!({"slot": hostile}))
+                .unwrap()
+                .is_err()
+        );
+        let methods = call(&mut c, "rpc.methods", json!({}));
+        assert!(
+            methods
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "input.gamepad_axis")
+        );
+    });
+    assert!(!project.join(".ember").join("saves").exists());
+}

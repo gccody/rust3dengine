@@ -430,11 +430,14 @@ fn draw_row(
     // prefab colour on every member).
     let prefab = ember_runtime::core::prefab::membership_of(world, id);
     let icon_x = x0 + 18.0;
-    let (icon, icon_col) = match &prefab {
+    let (icon, mut icon_col) = match &prefab {
         Some(m) if m.is_root => (icons::PACKAGE, PALETTE.prefab),
         Some(_) => (entity_icon(world, id), PALETTE.prefab),
         None => (entity_icon(world, id), icon_color(world, id)),
     };
+    if !world.is_active(id) {
+        icon_col = icon_col.gamma_multiply(0.4);
+    }
     painter.text(
         Pos2::new(icon_x, rect.center().y),
         Align2::LEFT_CENTER,
@@ -455,7 +458,8 @@ fn draw_row(
     if prefab.is_some() && !selected {
         text_color = PALETTE.prefab;
     }
-    if hidden {
+    let inactive = !world.is_active(id);
+    if hidden || inactive {
         text_color = PALETTE.text_faint;
     }
     let renaming_this = matches!(&ui.renaming, Some((rid, _)) if *rid == id);
