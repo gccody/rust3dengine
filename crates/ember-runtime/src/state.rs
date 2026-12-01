@@ -72,7 +72,8 @@ pub struct GameState {
     pub(crate) last_hits: Vec<RayHit>,
     /// The project's named collision layers.
     pub(crate) collision_layers: CollisionLayers,
-    pub(crate) entity_voices: HashMap<EntityId, VoiceId>,
+    /// Voices started by each entity (several may overlap).
+    pub(crate) entity_voices: BTreeMap<EntityId, Vec<VoiceId>>,
     pub(crate) model_cache: HashMap<String, crate::render::ModelLayout>,
     /// Animation clip libraries and the playback state of every animator.
     pub animation: crate::animation::Animations,
@@ -122,7 +123,7 @@ impl GameState {
             last_hit: None,
             last_hits: Vec::new(),
             collision_layers: CollisionLayers::default(),
-            entity_voices: HashMap::new(),
+            entity_voices: BTreeMap::new(),
             model_cache: HashMap::new(),
             animation: crate::animation::Animations::default(),
         }

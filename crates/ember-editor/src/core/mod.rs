@@ -920,6 +920,7 @@ impl EditorCore {
         let mut sim = Simulation::new(&self.scene_file(), assets, audio, &self.manifest.simulation)
             .map_err(EditorError::State)?;
         self.log.info("editor", "play mode started");
+        sim.configure_audio(&self.manifest.audio);
         sim.start();
         self.play_log_seq = 0;
         self.play = Some(PlayState { sim, paused: false });
@@ -927,7 +928,8 @@ impl EditorCore {
         Ok(())
     }
 
-    /// Leaves play mode, discarding the game state.
+    /// Leaves play mode, discarding the game state. Every sound stops,
+    /// including persistent music.
     pub fn stop_play(&mut self) {
         if let Some(mut p) = self.play.take() {
             p.sim.state.audio.stop_all();
@@ -970,13 +972,77 @@ impl EditorCore {
             .map_err(EditorError::Invalid)
     }
 
-    /// Pauses or resumes play mode.
+    /// Pauses or resumes play mode. Game audio pauses with it (sounds on
+    /// unpausable buses such as `ui` keep playing) and resumes in place.
     pub fn set_paused(&mut self, paused: bool) -> EditorResult<()> {
         let play = self
             .play
             .as_mut()
             .ok_or_else(|| EditorError::State("not in play mode".into()))?;
         play.paused = paused;
+        play.sim.set_paused(paused);
+        Ok(())
+    }
+
+    /// Snapshot of the running game's audio (voices, buses, clips).
+    pub fn audio_state(&self) -> EditorResult<ember_runtime::audio::AudioState> {
+        let play = self
+            .play
+            .as_ref()
+            .ok_or_else(|| EditorError::State("not in play mode".into()))?;
+        Ok(play.sim.audio_state())
+    }
+
+    /// Changes a mixer bus of the running game: linear `volume` or
+    /// `volume_db` (faded over `fade` seconds when given) and `muted`.
+    pub fn set_audio_bus(
+        &mut self,
+        bus: &str,
+        volume: Option<f32>,
+        volume_db: Option<f32>,
+        muted: Option<bool>,
+        fade: Option<f32>,
+    ) -> EditorResult<()> {
+        use ember_runtime::audio::{bus as mixer, db_to_linear};
+        let play = self
+            .play
+            .as_mut()
+            .ok_or_else(|| EditorError::State("not in play mode".into()))?;
+        let audio = &mut play.sim.state.audio;
+        if !audio.has_bus(bus) {
+            return Err(invalid(format!(
+                "unknown audio bus `{bus}` (buses: {})",
+                audio.bus_names().join(", ")
+            )));
+        }
+        let target = match (volume, volume_db) {
+            (Some(_), Some(_)) => {
+                return Err(invalid("pass either `volume` or `volume_db`, not both"));
+            }
+            (Some(v), None) => Some(v),
+            (None, Some(db)) if db.is_finite() => {
+                Some(db_to_linear(db.clamp(mixer::MIN_DB, mixer::MAX_DB)))
+            }
+            (None, Some(_)) => return Err(invalid("`volume_db` must be finite")),
+            (None, None) => None,
+        };
+        let fade = fade.unwrap_or(0.0);
+        if !(fade.is_finite() && fade >= 0.0) {
+            return Err(invalid("`fade` must be a finite number >= 0"));
+        }
+        if let Some(v) = target {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(invalid("`volume` must be a finite number >= 0"));
+            }
+            audio
+                .fade_bus(bus, v, fade)
+                .map_err(|e| invalid(e.to_string()))?;
+        }
+        if let Some(m) = muted {
+            audio
+                .set_bus_muted(bus, m)
+                .map_err(|e| invalid(e.to_string()))?;
+        }
         Ok(())
     }
 

@@ -1,57 +1,65 @@
 //! # ember-audio
 //!
-//! Audio playback and spatial sound for Ember, built on `kira`.
+//! Audio playback, mixing and spatial sound for Ember, built on `kira`.
 //!
-//! [`Audio`] owns decoded clips (keyed by asset path), a single listener and
-//! the set of playing *voices*. Spatial voices each get their own kira spatial
-//! track positioned in the world, so volume attenuation and panning follow the
-//! emitting entity and the listener.
+//! [`Audio`] owns the clip cache, a listener, a tree of mixer buses and the
+//! set of playing *voices*:
+//!
+//! * **Clips** ([`clip`]) are decoded into memory when short and *streamed*
+//!   from disk when long (music, ambience), chosen by duration or forced per
+//!   source, so a soundtrack costs a few hundred kilobytes instead of tens
+//!   of megabytes. The cache is cleared on scene changes except for clips
+//!   still playing or pinned with [`Audio::set_clip_keep_loaded`].
+//! * **Buses** ([`bus`]) — `master`, `music`, `sfx`, `voice`, `ui` plus
+//!   project buses — each have a volume (linear or dB, with fades), mute,
+//!   pausability and a fixed effect chain ([`effects`]).
+//! * **Voices** ([`voice`]) carry a priority; past the voice limit the
+//!   lowest-priority, oldest voice is stolen. Voices fade in and out, pause
+//!   with their bus when the game pauses and resume at the same position.
+//! * **3D** ([`spatial`]): distance attenuation models, directional cones
+//!   and doppler computed per frame from listener and emitter motion.
 //!
 //! When no audio device is available (CI, headless servers) [`Audio::new`]
-//! falls back to kira's mock backend: every API keeps working and voices are
-//! tracked logically (one-shot voices finish after their clip duration), so
-//! game logic and tests behave identically with and without sound hardware.
-//!
-//! The number of audible voices is capped at [`MAX_VOICES`]. Sounds started
-//! beyond the cap (or when the backend runs out of resources) become
-//! *virtual* voices: silent, but tracked like any other voice, so a busy
-//! scene (a shooter firing ten times a second next to a dozen enemies) never
-//! turns a sound into a gameplay error.
+//! falls back to kira's mock backend: the whole mixer graph still runs and
+//! every voice is also tracked *logically* (position, fades, gains), so game
+//! logic, tests and the `audio.state` report behave identically with and
+//! without sound hardware.
 
-use std::collections::{BTreeMap, HashMap};
-use std::io::Cursor;
+pub mod bus;
+pub mod clip;
+mod driver;
+pub mod effects;
+pub mod spatial;
+pub mod state;
+pub mod voice;
+
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use glam::{Quat, Vec3};
-use kira::backend::Backend;
-use kira::backend::mock::{MockBackend, MockBackendSettings};
 use kira::listener::ListenerHandle;
-use kira::sound::PlaybackState;
-use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
-use kira::track::{
-    MainTrackBuilder, SpatialTrackBuilder, SpatialTrackDistances, SpatialTrackHandle,
-};
-use kira::{AudioManager, AudioManagerSettings, Capacities, Decibels, DefaultBackend, Tween};
+use kira::{Decibels, Tween};
 
-/// Maximum number of simultaneously audible voices; further sounds play as
-/// silent virtual voices.
+pub use bus::{BusConfig, EffectConfig};
+pub use clip::{ClipSource, LoadMode};
+pub use effects::{EffectKind, ParamSpec};
+pub use spatial::{Attenuation, Cone, Rolloff};
+pub use state::AudioState;
+
+use crate::bus::{BUILTIN_BUSES, MASTER, valid_bus_name};
+use crate::clip::Clip;
+use crate::driver::Driver;
+use crate::spatial::VelocityTracker;
+use crate::voice::Voice;
+
+/// Hard upper bound of simultaneously audible voices.
 pub const MAX_VOICES: usize = 256;
-
-/// Manager settings with room for [`MAX_VOICES`] spatial and non-spatial
-/// voices (kira's defaults allow only 128 of each).
-fn manager_settings<B: Backend>() -> AudioManagerSettings<B>
-where
-    B::Settings: Default,
-{
-    AudioManagerSettings {
-        capacities: Capacities {
-            sub_track_capacity: MAX_VOICES + 16,
-            ..Capacities::default()
-        },
-        main_track_builder: MainTrackBuilder::new().sound_capacity(MAX_VOICES + 16),
-        ..AudioManagerSettings::default()
-    }
-}
+/// Smallest configurable voice limit.
+pub const MIN_VOICES: usize = 8;
+/// Most buses (built-in and project) a game can have.
+pub const MAX_BUSES: usize = 40;
+/// Most clips with an instance limit ([`Audio::set_clip_max_instances`]).
+pub const MAX_CLIP_LIMITS: usize = 4096;
 
 /// Errors produced by the audio system.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -75,6 +83,59 @@ pub enum AudioError {
         /// Backend message.
         message: String,
     },
+    /// No bus has this name.
+    #[error("unknown audio bus `{name}` (buses: {known})")]
+    UnknownBus {
+        /// Requested name.
+        name: String,
+        /// Existing bus names.
+        known: String,
+    },
+    /// A bus could not be created.
+    #[error("invalid audio bus `{name}`: {message}")]
+    InvalidBus {
+        /// Bus name.
+        name: String,
+        /// What is wrong.
+        message: String,
+    },
+    /// No effect has this name.
+    #[error("unknown audio effect `{name}` (effects: {known})")]
+    UnknownEffect {
+        /// Requested name.
+        name: String,
+        /// Valid effect names.
+        known: String,
+    },
+    /// The effect has no such parameter.
+    #[error("effect `{effect}` has no parameter `{param}` (parameters: {known})")]
+    UnknownParam {
+        /// Effect name.
+        effect: String,
+        /// Requested parameter.
+        param: String,
+        /// Valid parameters.
+        known: String,
+    },
+    /// A numeric argument is not finite or out of its domain.
+    #[error("{what} must be a finite, valid number, got {value}")]
+    InvalidValue {
+        /// What the value is.
+        what: String,
+        /// The rejected value.
+        value: String,
+    },
+    /// The clip cannot be unloaded while voices use it.
+    #[error("audio clip `{path}` is used by {voices} playing voice(s)")]
+    ClipInUse {
+        /// Asset path.
+        path: String,
+        /// Voices using it.
+        voices: usize,
+    },
+    /// The operation needs a spatial voice.
+    #[error("voice {0} is not spatial")]
+    NotSpatial(u64),
 }
 
 /// Identifies a playing sound.
@@ -82,9 +143,9 @@ pub enum AudioError {
 pub struct VoiceId(pub u64);
 
 /// Parameters for starting playback.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlayParams {
-    /// Linear volume (1 = unchanged).
+    /// Linear volume (1 = unchanged, clamped to 0..=4).
     pub volume: f32,
     /// Playback rate (1 = unchanged; affects pitch).
     pub pitch: f32,
@@ -92,8 +153,27 @@ pub struct PlayParams {
     pub looping: bool,
     /// World position for spatial playback; `None` plays non-spatially.
     pub position: Option<Vec3>,
-    /// Distance beyond which a spatial voice is silent.
-    pub max_distance: f32,
+    /// Facing direction of a spatial voice (for its cone).
+    pub direction: Vec3,
+    /// Bus to play on (`sfx` when empty).
+    pub bus: String,
+    /// Priority (-1000..=1000, higher wins when voices run out).
+    pub priority: i32,
+    /// Fade-in time in seconds.
+    pub fade_in: f32,
+    /// Most simultaneous voices of this clip (0 = the clip's limit, see
+    /// [`Audio::set_clip_max_instances`]).
+    pub max_instances: u32,
+    /// Distance attenuation of a spatial voice.
+    pub attenuation: Attenuation,
+    /// Directivity cone of a spatial voice.
+    pub cone: Cone,
+    /// Doppler strength of a spatial voice (0 = off, 1 = physical).
+    pub doppler: f32,
+    /// Keep playing across scene changes.
+    pub persistent: bool,
+    /// Owner tag shown in state reports (the runtime stores the entity id).
+    pub owner: Option<u64>,
 }
 
 impl Default for PlayParams {
@@ -103,7 +183,16 @@ impl Default for PlayParams {
             pitch: 1.0,
             looping: false,
             position: None,
-            max_distance: 50.0,
+            direction: Vec3::NEG_Z,
+            bus: String::new(),
+            priority: 0,
+            fade_in: 0.0,
+            max_instances: 0,
+            attenuation: Attenuation::default(),
+            cone: Cone::default(),
+            doppler: 0.0,
+            persistent: false,
+            owner: None,
         }
     }
 }
@@ -113,7 +202,8 @@ pub const MIN_PITCH: f32 = 0.05;
 /// Highest playback rate accepted by [`Audio::set_voice_pitch`].
 pub const MAX_PITCH: f32 = 8.0;
 
-/// Converts linear amplitude to decibels (silence below -60 dB).
+/// Converts linear amplitude to decibels (silence, -60 dB, at or below
+/// 0.001).
 pub fn linear_to_db(volume: f32) -> f32 {
     if !volume.is_finite() || volume <= 0.001 {
         Decibels::SILENCE.0
@@ -122,108 +212,102 @@ pub fn linear_to_db(volume: f32) -> f32 {
     }
 }
 
-struct Voice {
-    sound: Option<StaticSoundHandle>,
-    paused: bool,
-    track: Option<SpatialTrackHandle>,
-    looping: bool,
-    remaining: f64,
-    path: String,
-    /// Current playback rate (see [`Audio::set_voice_pitch`]).
-    pitch: f32,
+/// Converts decibels to linear amplitude (0 at or below -60 dB).
+pub fn db_to_linear(db: f32) -> f32 {
+    if db.is_nan() || db <= Decibels::SILENCE.0 {
+        0.0
+    } else {
+        10f32.powf(db / 20.0)
+    }
 }
 
-trait Driver: Send {
-    fn add_listener(&mut self, position: Vec3, rotation: Quat) -> Option<ListenerHandle>;
-    fn play_main(&mut self, data: StaticSoundData) -> Result<StaticSoundHandle, String>;
-    fn add_spatial(
-        &mut self,
-        listener: &ListenerHandle,
-        position: Vec3,
-        max_distance: f32,
-    ) -> Result<SpatialTrackHandle, String>;
-    fn set_master_volume(&mut self, db: f32);
-    fn is_device(&self) -> bool;
-    /// Lets the backend reclaim finished and dropped resources.
-    fn maintain(&mut self);
+/// A volume that can fade over time. Fades interpolate in decibels, like
+/// kira's tweens, so the logical value matches what is heard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Ramp {
+    from: f32,
+    to: f32,
+    elapsed: f32,
+    duration: f32,
 }
 
-struct KiraDriver<B: Backend> {
-    manager: AudioManager<B>,
-    device: bool,
-    /// Drives the renderer of backends without an audio thread (the mock
-    /// backend): without it, finished sounds and dropped tracks are never
-    /// freed and the resource capacity eventually runs out.
-    pump: Option<fn(&mut AudioManager<B>)>,
+impl Ramp {
+    pub(crate) fn new(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            elapsed: 0.0,
+            duration: 0.0,
+        }
+    }
+
+    pub(crate) fn value(&self) -> f32 {
+        if self.duration <= 0.0 || self.elapsed >= self.duration {
+            return self.to;
+        }
+        let t = self.elapsed / self.duration;
+        let (a, b) = (linear_to_db(self.from), linear_to_db(self.to));
+        db_to_linear(a + (b - a) * t)
+    }
+
+    pub(crate) fn target(&self) -> f32 {
+        self.to
+    }
+
+    pub(crate) fn start(&mut self, to: f32, duration: f32) {
+        self.from = self.value();
+        self.to = to;
+        self.elapsed = 0.0;
+        self.duration = duration.max(0.0);
+    }
+
+    pub(crate) fn advance(&mut self, dt: f32) {
+        if self.elapsed < self.duration {
+            self.elapsed += dt;
+        }
+    }
 }
 
-fn pump_mock(manager: &mut AudioManager<MockBackend>) {
-    let backend = manager.backend_mut();
-    // Apply queued commands (new sounds, stops), render one short block so
-    // stopped sounds reach their end, then remove the finished sounds and,
-    // in a second pass, their now empty spatial tracks.
-    backend.on_start_processing();
-    backend.process();
-    backend.on_start_processing();
-    backend.on_start_processing();
+/// Audio system configuration (from the project manifest).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioConfig {
+    /// Maximum audible voices ([`MIN_VOICES`]..=[`MAX_VOICES`]).
+    pub max_voices: usize,
+    /// Clips at least this long (seconds) stream in [`LoadMode::Auto`].
+    pub stream_min_seconds: f64,
+    /// Built-in bus overrides and project buses.
+    pub buses: Vec<BusConfig>,
 }
 
-impl<B: Backend> Driver for KiraDriver<B>
-where
-    AudioManager<B>: Send,
-{
-    fn add_listener(&mut self, position: Vec3, rotation: Quat) -> Option<ListenerHandle> {
-        self.manager.add_listener(position, rotation).ok()
-    }
-
-    fn play_main(&mut self, data: StaticSoundData) -> Result<StaticSoundHandle, String> {
-        self.manager.play(data).map_err(|e| e.to_string())
-    }
-
-    fn add_spatial(
-        &mut self,
-        listener: &ListenerHandle,
-        position: Vec3,
-        max_distance: f32,
-    ) -> Result<SpatialTrackHandle, String> {
-        let builder = SpatialTrackBuilder::new()
-            .distances(SpatialTrackDistances {
-                min_distance: 1.0,
-                max_distance: max_distance.max(1.01),
-            })
-            .persist_until_sounds_finish(true);
-        self.manager
-            .add_spatial_sub_track(listener, position, builder)
-            .map_err(|e| e.to_string())
-    }
-
-    fn set_master_volume(&mut self, db: f32) {
-        self.manager
-            .main_track()
-            .set_volume(Decibels(db), Tween::default());
-    }
-
-    fn is_device(&self) -> bool {
-        self.device
-    }
-
-    fn maintain(&mut self) {
-        if let Some(pump) = self.pump {
-            pump(&mut self.manager);
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            max_voices: MAX_VOICES,
+            stream_min_seconds: 10.0,
+            buses: Vec::new(),
         }
     }
 }
 
 /// The audio system.
 pub struct Audio {
-    driver: Option<Box<dyn Driver>>,
-    listener: Option<ListenerHandle>,
-    clips: HashMap<String, StaticSoundData>,
-    voices: BTreeMap<VoiceId, Voice>,
-    next_voice: u64,
-    master_volume: f32,
-    listener_volume: f32,
-    dropped_voices: u64,
+    pub(crate) driver: Option<Box<dyn Driver>>,
+    pub(crate) listener: Option<ListenerHandle>,
+    pub(crate) listener_position: Vec3,
+    pub(crate) listener_velocity: VelocityTracker,
+    pub(crate) clips: BTreeMap<String, Clip>,
+    pub(crate) clip_limits: BTreeMap<String, u32>,
+    pub(crate) voices: BTreeMap<VoiceId, Voice>,
+    pub(crate) buses: Vec<bus::Bus>,
+    pub(crate) next_voice: u64,
+    pub(crate) listener_volume: f32,
+    pub(crate) game_paused: bool,
+    pub(crate) max_voices: usize,
+    pub(crate) stream_min_seconds: f64,
+    pub(crate) music: Option<VoiceId>,
+    pub(crate) dropped_voices: u64,
+    pub(crate) stolen_voices: u64,
+    pub(crate) recycled_voices: u64,
 }
 
 impl std::fmt::Debug for Audio {
@@ -232,6 +316,7 @@ impl std::fmt::Debug for Audio {
             .field("device", &self.has_device())
             .field("clips", &self.clips.len())
             .field("voices", &self.voices.len())
+            .field("buses", &self.buses.len())
             .finish()
     }
 }
@@ -246,12 +331,8 @@ impl Audio {
     /// Opens the default audio device, falling back to silent (mock) output
     /// if none is available.
     pub fn new() -> Self {
-        match AudioManager::<DefaultBackend>::new(manager_settings()) {
-            Ok(manager) => Self::with_driver(Box::new(KiraDriver {
-                manager,
-                device: true,
-                pump: None,
-            })),
+        match driver::device() {
+            Ok(d) => Self::with_driver(Some(d)),
             Err(err) => {
                 log::warn!("no audio device available ({err}); audio is silent");
                 Self::silent()
@@ -261,45 +342,42 @@ impl Audio {
 
     /// Silent audio that never touches a device (tests, headless tools).
     pub fn silent() -> Self {
-        // A realistic sample rate keeps rendering cheap: the mock's default
-        // of 1 Hz makes kira resample every clip thousands of times over.
-        let settings = AudioManagerSettings {
-            backend_settings: MockBackendSettings {
-                sample_rate: 48_000,
-            },
-            ..manager_settings()
-        };
-        match AudioManager::<MockBackend>::new(settings) {
-            Ok(manager) => Self::with_driver(Box::new(KiraDriver {
-                manager,
-                device: false,
-                pump: Some(pump_mock),
-            })),
+        match driver::mock() {
+            Ok(d) => Self::with_driver(Some(d)),
             Err(err) => {
                 // The mock backend does not fail in practice; degrade to a
                 // purely logical audio system rather than aborting.
-                log::error!("audio mock backend failed ({err:?}); audio disabled");
-                Self::from_parts(None, None)
+                log::error!("audio mock backend failed ({err}); audio disabled");
+                Self::with_driver(None)
             }
         }
     }
 
-    fn with_driver(mut driver: Box<dyn Driver>) -> Self {
-        let listener = driver.add_listener(Vec3::ZERO, Quat::IDENTITY);
-        Self::from_parts(Some(driver), listener)
-    }
-
-    fn from_parts(driver: Option<Box<dyn Driver>>, listener: Option<ListenerHandle>) -> Self {
-        Self {
+    fn with_driver(mut driver: Option<Box<dyn Driver>>) -> Self {
+        let listener = driver
+            .as_mut()
+            .and_then(|d| d.add_listener(Vec3::ZERO, Quat::IDENTITY));
+        let mut audio = Self {
             driver,
             listener,
-            clips: HashMap::new(),
+            listener_position: Vec3::ZERO,
+            listener_velocity: VelocityTracker::default(),
+            clips: BTreeMap::new(),
+            clip_limits: BTreeMap::new(),
             voices: BTreeMap::new(),
+            buses: Vec::new(),
             next_voice: 1,
-            master_volume: 1.0,
             listener_volume: 1.0,
+            game_paused: false,
+            max_voices: MAX_VOICES,
+            stream_min_seconds: 10.0,
+            music: None,
             dropped_voices: 0,
-        }
+            stolen_voices: 0,
+            recycled_voices: 0,
+        };
+        audio.reset_buses(&BTreeMap::new());
+        audio
     }
 
     /// `true` when sound is actually output to a device.
@@ -307,215 +385,227 @@ impl Audio {
         self.driver.as_ref().is_some_and(|d| d.is_device())
     }
 
-    /// Decodes and caches a clip (wav, ogg, mp3, flac) under `path`.
-    pub fn load_clip(&mut self, path: &str, bytes: Vec<u8>) -> Result<(), AudioError> {
-        let data =
-            StaticSoundData::from_cursor(Cursor::new(bytes)).map_err(|e| AudioError::Decode {
-                path: path.to_string(),
-                message: e.to_string(),
-            })?;
-        self.clips.insert(path.to_string(), data);
-        Ok(())
-    }
-
-    /// Returns `true` if the clip is loaded.
-    pub fn has_clip(&self, path: &str) -> bool {
-        self.clips.contains_key(path)
-    }
-
-    /// Duration of a loaded clip.
-    pub fn clip_duration(&self, path: &str) -> Option<Duration> {
-        self.clips.get(path).map(|c| c.duration())
-    }
-
-    /// Forgets a clip (playing voices continue).
-    pub fn unload_clip(&mut self, path: &str) {
-        self.clips.remove(path);
-    }
-
-    /// Starts playing a loaded clip.
-    pub fn play(&mut self, path: &str, params: PlayParams) -> Result<VoiceId, AudioError> {
-        let clip = self
-            .clips
-            .get(path)
-            .ok_or_else(|| AudioError::UnknownClip(path.to_string()))?;
-        let pitch = if params.pitch.is_finite() && params.pitch > 0.0 {
-            params.pitch
-        } else {
-            1.0
-        };
-        let mut data = clip
-            .volume(Decibels(linear_to_db(params.volume)))
-            .playback_rate(f64::from(pitch));
-        if params.looping {
-            data = data.loop_region(..);
+    /// Applies a configuration: voice limit, streaming threshold, built-in
+    /// bus settings and project buses. Returns human-readable warnings for
+    /// entries that were invalid and skipped or corrected (nothing fails).
+    ///
+    /// Without playing voices the bus graph is rebuilt from scratch, so bus
+    /// delay times take effect; with playing voices existing buses are
+    /// updated in place and new buses added.
+    pub fn configure(&mut self, config: &AudioConfig) -> Vec<String> {
+        let mut warnings = Vec::new();
+        self.max_voices = config.max_voices.clamp(MIN_VOICES, MAX_VOICES);
+        if config.max_voices != self.max_voices {
+            warnings.push(format!(
+                "audio.max_voices {} clamped to {}",
+                config.max_voices, self.max_voices
+            ));
         }
-        let remaining = clip.duration().as_secs_f64() / f64::from(pitch);
-        let audible = self.voices.values().filter(|v| v.sound.is_some()).count();
-        let started = match (&mut self.driver, params.position, &self.listener) {
-            (None, _, _) => Ok((None, None)),
-            // Over the voice cap: track the sound as a silent virtual voice.
-            _ if audible >= MAX_VOICES => Err("voice limit reached".to_string()),
-            (Some(driver), Some(pos), Some(listener)) => driver
-                .add_spatial(listener, pos, params.max_distance)
-                .and_then(|mut track| {
-                    track
-                        .play(data)
-                        .map(|sound| (Some(sound), Some(track)))
-                        .map_err(|e| e.to_string())
-                }),
-            (Some(driver), _, _) => driver.play_main(data).map(|sound| (Some(sound), None)),
-        };
-        let (sound, track) = started.unwrap_or_else(|message| {
-            self.dropped_voices += 1;
-            if self.dropped_voices == 1 || self.dropped_voices.is_multiple_of(256) {
-                log::warn!(
-                    "`{path}` plays silently: {message} ({} sounds dropped so far)",
-                    self.dropped_voices
-                );
+        self.stream_min_seconds =
+            if config.stream_min_seconds.is_finite() && config.stream_min_seconds >= 0.0 {
+                config.stream_min_seconds
+            } else {
+                warnings.push(format!(
+                    "audio.stream_min_seconds {} is invalid; using 10",
+                    config.stream_min_seconds
+                ));
+                10.0
+            };
+
+        // Validate names and drop duplicates.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut entries: Vec<&BusConfig> = Vec::new();
+        for b in &config.buses {
+            if !valid_bus_name(&b.name) {
+                warnings.push(format!(
+                    "audio bus name `{}` is invalid (use 1-32 characters of a-z, 0-9, _); skipped",
+                    b.name
+                ));
+            } else if !seen.insert(b.name.as_str()) {
+                warnings.push(format!(
+                    "audio bus `{}` is declared twice; later entry skipped",
+                    b.name
+                ));
+            } else {
+                entries.push(b);
             }
-            (None, None)
-        });
-        let id = VoiceId(self.next_voice);
-        self.next_voice += 1;
-        self.voices.insert(
-            id,
-            Voice {
-                sound,
-                paused: false,
-                track,
-                looping: params.looping,
-                remaining,
-                path: path.to_string(),
-                pitch,
+        }
+        let is_builtin = |n: &str| BUILTIN_BUSES.iter().any(|(b, _)| *b == n);
+
+        if self.voices.is_empty() {
+            let delays = entries
+                .iter()
+                .filter(|b| is_builtin(&b.name))
+                .map(|b| (b.name.clone(), b.delay_time))
+                .collect();
+            self.reset_buses(&delays);
+        }
+
+        // Built-ins first, then project buses with their parent resolved,
+        // in dependency order (parents before children).
+        let mut pending: Vec<&BusConfig> = Vec::new();
+        for b in &entries {
+            if is_builtin(&b.name) {
+                if b.parent
+                    .as_deref()
+                    .is_some_and(|p| p != MASTER && b.name != MASTER)
+                {
+                    warnings.push(format!(
+                        "built-in bus `{}` always feeds `master`; parent ignored",
+                        b.name
+                    ));
+                }
+                if let Ok(i) = self.bus_index(&b.name) {
+                    self.apply_bus_config(i, b, &mut warnings);
+                }
+            } else {
+                pending.push(b);
+            }
+        }
+        while !pending.is_empty() {
+            let before = pending.len();
+            let mut rest = Vec::new();
+            for b in pending {
+                let parent = b
+                    .parent
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or(MASTER);
+                let declared = entries.iter().any(|e| e.name == parent);
+                match self.bus_index(parent) {
+                    Ok(p) => self.add_configured_bus(b, p, &mut warnings),
+                    Err(_) if declared && parent != b.name => rest.push(b),
+                    Err(_) => {
+                        warnings.push(format!(
+                            "audio bus `{}`: parent `{parent}` does not exist; routed to `master`",
+                            b.name
+                        ));
+                        self.add_configured_bus(b, 0, &mut warnings);
+                    }
+                }
+            }
+            if rest.len() == before {
+                // Only cycles are left.
+                for b in rest {
+                    warnings.push(format!(
+                        "audio bus `{}`: parent chain forms a cycle; routed to `master`",
+                        b.name
+                    ));
+                    self.add_configured_bus(b, 0, &mut warnings);
+                }
+                break;
+            }
+            pending = rest;
+        }
+        for w in &warnings {
+            log::warn!("{w}");
+        }
+        warnings
+    }
+
+    fn add_configured_bus(&mut self, b: &BusConfig, parent: usize, warnings: &mut Vec<String>) {
+        let index = match self.bus_index(&b.name) {
+            Ok(i) => {
+                if self.buses[i].parent != Some(parent) {
+                    warnings.push(format!(
+                        "audio bus `{}` already exists with another parent; parent unchanged until the next restart",
+                        b.name
+                    ));
+                }
+                i
+            }
+            Err(_) => match self.create_bus(
+                &b.name,
+                Some(parent),
+                b.pausable.unwrap_or(true),
+                b.delay_time,
+                false,
+            ) {
+                Ok(i) => i,
+                Err(e) => {
+                    warnings.push(e.to_string());
+                    return;
+                }
             },
-        );
-        Ok(id)
+        };
+        self.apply_bus_config(index, b, warnings);
     }
 
-    /// Stops a voice (no-op if it already finished).
-    pub fn stop(&mut self, voice: VoiceId) {
-        if let Some(mut v) = self.voices.remove(&voice)
-            && let Some(s) = &mut v.sound
+    fn apply_bus_config(&mut self, index: usize, b: &BusConfig, warnings: &mut Vec<String>) {
+        let name = self.buses[index].name.clone();
+        let (lo, hi) = effects::DELAY_TIME_RANGE;
+        if !(b.delay_time.is_finite() && (lo..=hi).contains(&b.delay_time)) {
+            warnings.push(format!(
+                "audio bus `{name}`: delay_time {} is outside {lo}..={hi} s; clamped",
+                b.delay_time
+            ));
+        } else if (b.delay_time - self.buses[index].effects.delay_time()).abs() > 1.0e-4 {
+            warnings.push(format!(
+                "audio bus `{name}`: delay_time changes apply when no sound is playing during configuration"
+            ));
+        }
+        if let Some(p) = b.pausable
+            && let Err(e) = self.set_bus_pausable(&name, p)
         {
-            s.stop(Tween::default());
+            warnings.push(e.to_string());
         }
-    }
-
-    /// Stops every voice.
-    pub fn stop_all(&mut self) {
-        for (_, mut v) in std::mem::take(&mut self.voices) {
-            if let Some(s) = &mut v.sound {
-                s.stop(Tween::default());
+        if let Err(e) = self.set_bus_volume(&name, b.volume) {
+            warnings.push(format!("audio bus `{name}`: {e}; volume unchanged"));
+        }
+        if let Err(e) = self.set_bus_muted(&name, b.muted) {
+            warnings.push(e.to_string());
+        }
+        for effect in &b.effects {
+            if let Err(e) = self.add_bus_effect(&name, &effect.kind) {
+                warnings.push(format!("audio bus `{name}`: {e}"));
+                continue;
+            }
+            for (param, value) in &effect.params {
+                if let Err(e) = self.set_bus_effect_param(&name, &effect.kind, param, *value) {
+                    warnings.push(format!("audio bus `{name}`: {e}"));
+                }
             }
         }
-    }
-
-    /// Pauses a voice.
-    pub fn pause(&mut self, voice: VoiceId) {
-        if let Some(v) = self.voices.get_mut(&voice) {
-            v.paused = true;
-            if let Some(s) = &mut v.sound {
-                s.pause(Tween::default());
-            }
-        }
-    }
-
-    /// Resumes a paused voice.
-    pub fn resume(&mut self, voice: VoiceId) {
-        if let Some(v) = self.voices.get_mut(&voice) {
-            v.paused = false;
-            if let Some(s) = &mut v.sound {
-                s.resume(Tween::default());
-            }
-        }
-    }
-
-    /// Sets the linear volume of a voice.
-    pub fn set_voice_volume(&mut self, voice: VoiceId, volume: f32) {
-        if let Some(s) = self.voices.get_mut(&voice).and_then(|v| v.sound.as_mut()) {
-            s.set_volume(Decibels(linear_to_db(volume)), Tween::default());
-        }
-    }
-
-    /// Changes the playback rate (pitch) of a playing voice, e.g. an engine
-    /// loop following the RPM. Non-finite or non-positive rates are ignored
-    /// and the rate is clamped to [`MIN_PITCH`]..=[`MAX_PITCH`]. The
-    /// remaining time of one-shot voices is rescaled so they still expire
-    /// when the clip ends.
-    pub fn set_voice_pitch(&mut self, voice: VoiceId, pitch: f32) {
-        if !(pitch.is_finite() && pitch > 0.0) {
-            return;
-        }
-        let pitch = pitch.clamp(MIN_PITCH, MAX_PITCH);
-        if let Some(v) = self.voices.get_mut(&voice) {
-            v.remaining *= f64::from(v.pitch) / f64::from(pitch);
-            v.pitch = pitch;
-            if let Some(s) = &mut v.sound {
-                s.set_playback_rate(f64::from(pitch), Tween::default());
-            }
-        }
-    }
-
-    /// Playback rate of a live voice.
-    pub fn voice_pitch(&self, voice: VoiceId) -> Option<f32> {
-        self.voices.get(&voice).map(|v| v.pitch)
-    }
-
-    /// Moves a spatial voice.
-    pub fn set_voice_position(&mut self, voice: VoiceId, position: Vec3) {
-        if let Some(track) = self.voices.get_mut(&voice).and_then(|v| v.track.as_mut()) {
-            track.set_position(position, Tween::default());
-        }
-    }
-
-    /// Returns `true` if the voice is paused.
-    pub fn is_paused(&self, voice: VoiceId) -> bool {
-        self.voices.get(&voice).is_some_and(|v| v.paused)
-    }
-
-    /// Returns `true` while the voice is playing (or paused).
-    pub fn is_playing(&self, voice: VoiceId) -> bool {
-        self.voices.contains_key(&voice)
-    }
-
-    /// Clip path of a live voice.
-    pub fn voice_clip(&self, voice: VoiceId) -> Option<&str> {
-        self.voices.get(&voice).map(|v| v.path.as_str())
-    }
-
-    /// Number of live voices (including silent virtual ones).
-    pub fn voice_count(&self) -> usize {
-        self.voices.len()
-    }
-
-    /// How many sounds were started as silent virtual voices because the
-    /// voice limit or the backend's resources were exhausted.
-    pub fn dropped_voice_count(&self) -> u64 {
-        self.dropped_voices
     }
 
     /// Moves the listener.
     pub fn set_listener(&mut self, position: Vec3, rotation: Quat) {
+        if !position.is_finite() || !rotation.is_finite() {
+            return;
+        }
+        self.listener_position = position;
         if let Some(l) = &mut self.listener {
             l.set_position(position, Tween::default());
             l.set_orientation(rotation, Tween::default());
         }
     }
 
-    /// Sets the master linear volume (the game-controlled factor).
+    /// Listener position.
+    pub fn listener_position(&self) -> Vec3 {
+        self.listener_position
+    }
+
+    /// Listener velocity estimated from its motion (used for doppler).
+    pub fn listener_velocity(&self) -> Vec3 {
+        self.listener_velocity.velocity()
+    }
+
+    /// Sets the master linear volume (the `master` bus; the game-controlled
+    /// factor). Non-finite values reset it to 1, negative ones to 0.
     pub fn set_master_volume(&mut self, volume: f32) {
-        self.master_volume = if volume.is_finite() {
+        let v = if volume.is_finite() {
             volume.max(0.0)
         } else {
             1.0
         };
-        self.apply_volume();
+        if let Err(e) = self.set_bus_volume(MASTER, v) {
+            log::error!("cannot set the master volume: {e}");
+        }
     }
 
     /// Master linear volume.
     pub fn master_volume(&self) -> f32 {
-        self.master_volume
+        self.bus_volume(MASTER).unwrap_or(1.0)
     }
 
     /// Sets the listener's linear volume (from the `AudioListener`
@@ -528,7 +618,10 @@ impl Audio {
         };
         if (v - self.listener_volume).abs() > f32::EPSILON {
             self.listener_volume = v;
-            self.apply_volume();
+            if let Some(d) = &mut self.driver {
+                d.main_track()
+                    .set_volume(Decibels(linear_to_db(v)), Tween::default());
+            }
         }
     }
 
@@ -539,42 +632,23 @@ impl Audio {
 
     /// The effective output volume (`master × listener`).
     pub fn output_volume(&self) -> f32 {
-        self.master_volume * self.listener_volume
+        self.master_volume() * self.listener_volume
     }
 
-    fn apply_volume(&mut self) {
-        let db = linear_to_db(self.output_volume());
-        if let Some(d) = &mut self.driver {
-            d.set_master_volume(db);
-        }
-    }
-
-    /// Advances bookkeeping by `dt` seconds and forgets finished voices.
+    /// Advances fades, timers, spatial gains and doppler by `dt` seconds of
+    /// *real* time and forgets finished voices. Voices on paused buses (and
+    /// paused voices) do not advance.
     pub fn update(&mut self, dt: f64) {
-        let device = self.has_device();
-        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        self.voices.retain(|_, v| match (&v.sound, device) {
-            (Some(s), true) => s.state() != PlaybackState::Stopped,
-            // Virtual voices on a device finish by their duration, too.
-            _ => {
-                if v.looping || v.paused {
-                    return true;
-                }
-                v.remaining -= dt;
-                if v.remaining > 0.0 {
-                    return true;
-                }
-                // Without a device the backend's sound is still "playing":
-                // stop it so the mock can free its resources.
-                if let Some(s) = &mut v.sound {
-                    s.stop(Tween {
-                        duration: Duration::ZERO,
-                        ..Tween::default()
-                    });
-                }
-                false
-            }
-        });
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let listener_dt = if self.game_paused { 0.0 } else { dt };
+        self.listener_velocity
+            .update(self.listener_position, listener_dt);
+        self.update_buses(dt);
+        self.update_voices(dt);
         // After dropping finished voices, so their resources are reclaimed now.
         if let Some(d) = &mut self.driver {
             d.maintain();
@@ -582,253 +656,134 @@ impl Audio {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl Audio {
+    /// Decodes and caches a clip from encoded bytes (wav, ogg, mp3, flac),
+    /// streaming it if it is long (see [`LoadMode::Auto`]).
+    pub fn load_clip(&mut self, path: &str, bytes: Vec<u8>) -> Result<(), AudioError> {
+        self.load_clip_from(path, ClipSource::Bytes(bytes), LoadMode::Auto)
+    }
 
-    /// Builds a mono 16-bit PCM WAV file in memory.
-    fn wav(seconds: f32, sample_rate: u32) -> Vec<u8> {
-        let samples = (seconds * sample_rate as f32) as u32;
-        let data_len = samples * 2;
-        let mut b = Vec::new();
-        b.extend_from_slice(b"RIFF");
-        b.extend_from_slice(&(36 + data_len).to_le_bytes());
-        b.extend_from_slice(b"WAVEfmt ");
-        b.extend_from_slice(&16u32.to_le_bytes());
-        b.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        b.extend_from_slice(&1u16.to_le_bytes()); // mono
-        b.extend_from_slice(&sample_rate.to_le_bytes());
-        b.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-        b.extend_from_slice(&2u16.to_le_bytes());
-        b.extend_from_slice(&16u16.to_le_bytes());
-        b.extend_from_slice(b"data");
-        b.extend_from_slice(&data_len.to_le_bytes());
-        for i in 0..samples {
-            let t = i as f32 / sample_rate as f32;
-            let s = ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16;
-            b.extend_from_slice(&s.to_le_bytes());
+    /// Loads a clip from a source with an explicit mode. Loading a path that
+    /// is already cached replaces the entry (voices keep playing their data).
+    pub fn load_clip_from(
+        &mut self,
+        path: &str,
+        source: ClipSource,
+        mode: LoadMode,
+    ) -> Result<(), AudioError> {
+        let keep = self.clips.get(path).is_some_and(|c| c.keep_loaded);
+        let mut clip = clip::load(path, source, mode, self.stream_min_seconds)?;
+        clip.keep_loaded = keep;
+        self.clips.insert(path.to_string(), clip);
+        Ok(())
+    }
+
+    /// Returns `true` if the clip is loaded.
+    pub fn has_clip(&self, path: &str) -> bool {
+        self.clips.contains_key(path)
+    }
+
+    /// Duration of a loaded clip.
+    pub fn clip_duration(&self, path: &str) -> Option<Duration> {
+        self.clips.get(path).map(clip::duration_of)
+    }
+
+    /// `Some(true)` if a loaded clip is streamed, `Some(false)` if decoded.
+    pub fn is_clip_streamed(&self, path: &str) -> Option<bool> {
+        self.clips.get(path).map(Clip::streamed)
+    }
+
+    /// Voices currently playing a clip.
+    pub fn clip_voice_count(&self, path: &str) -> usize {
+        self.voices.values().filter(|v| v.clip == path).count()
+    }
+
+    /// Forgets a clip. Fails if it is not loaded or voices still play it
+    /// (stop them first); this keeps the memory accounting honest.
+    pub fn unload_clip(&mut self, path: &str) -> Result<(), AudioError> {
+        if !self.clips.contains_key(path) {
+            return Err(AudioError::UnknownClip(path.to_string()));
         }
-        b
-    }
-
-    #[test]
-    fn db_conversion() {
-        assert_eq!(linear_to_db(1.0), 0.0);
-        assert!((linear_to_db(0.5) + 6.0206).abs() < 1e-3);
-        assert_eq!(linear_to_db(0.0), -60.0);
-        assert_eq!(linear_to_db(-1.0), -60.0);
-        assert_eq!(linear_to_db(f32::NAN), -60.0);
-        assert!(linear_to_db(2.0) > 0.0);
-    }
-
-    #[test]
-    fn load_and_decode() {
-        let mut a = Audio::silent();
-        assert!(!a.has_device());
-        a.load_clip("sfx/beep.wav", wav(0.5, 22050)).unwrap();
-        assert!(a.has_clip("sfx/beep.wav"));
-        let d = a.clip_duration("sfx/beep.wav").unwrap();
-        assert!((d.as_secs_f64() - 0.5).abs() < 0.01, "{d:?}");
-        let err = a.load_clip("bad.wav", b"not audio".to_vec()).unwrap_err();
-        assert!(matches!(err, AudioError::Decode { .. }));
-        assert!(!a.has_clip("bad.wav"));
-        a.unload_clip("sfx/beep.wav");
-        assert!(!a.has_clip("sfx/beep.wav"));
-    }
-
-    #[test]
-    fn play_unknown_clip_fails() {
-        let mut a = Audio::silent();
-        assert_eq!(
-            a.play("missing.wav", PlayParams::default()),
-            Err(AudioError::UnknownClip("missing.wav".into()))
-        );
-    }
-
-    #[test]
-    fn busy_scenes_never_run_out_of_voices() {
-        let mut a = Audio::silent();
-        a.load_clip("shot", wav(0.2, 8000)).unwrap();
-        // Far more simultaneous spatial and plain sounds than the cap.
-        for i in 0..(MAX_VOICES * 2) {
-            let params = PlayParams {
-                position: (i % 2 == 0).then_some(Vec3::new(i as f32, 0.0, 0.0)),
-                ..PlayParams::default()
-            };
-            a.play("shot", params).unwrap();
+        let voices = self.clip_voice_count(path);
+        if voices > 0 {
+            return Err(AudioError::ClipInUse {
+                path: path.to_string(),
+                voices,
+            });
         }
-        assert_eq!(a.voice_count(), MAX_VOICES * 2, "every voice is tracked");
-        assert!(a.dropped_voice_count() >= MAX_VOICES as u64);
-        // Once they finish, the backend resources are reclaimed and new
-        // sounds are audible again (thousands of shots over a long game).
-        for _ in 0..20 {
-            a.update(0.25);
-            let dropped = a.dropped_voice_count();
-            for _ in 0..200 {
-                a.play(
-                    "shot",
-                    PlayParams {
-                        position: Some(Vec3::ONE),
-                        ..PlayParams::default()
-                    },
-                )
-                .unwrap();
-            }
-            assert_eq!(a.dropped_voice_count(), dropped, "resources were reclaimed");
-        }
+        self.clips.remove(path);
+        Ok(())
     }
 
-    #[test]
-    fn one_shot_voices_finish() {
-        let mut a = Audio::silent();
-        a.load_clip("beep", wav(0.25, 8000)).unwrap();
-        let v = a.play("beep", PlayParams::default()).unwrap();
-        assert!(a.is_playing(v));
-        assert_eq!(a.voice_clip(v), Some("beep"));
-        a.update(0.1);
-        assert!(a.is_playing(v));
-        a.update(0.2);
-        assert!(!a.is_playing(v));
-        assert_eq!(a.voice_count(), 0);
-    }
-
-    #[test]
-    fn pitch_scales_duration() {
-        let mut a = Audio::silent();
-        a.load_clip("beep", wav(0.4, 8000)).unwrap();
-        let v = a
-            .play(
-                "beep",
-                PlayParams {
-                    pitch: 2.0,
-                    ..PlayParams::default()
-                },
-            )
-            .unwrap();
-        a.update(0.25);
-        assert!(!a.is_playing(v), "double speed finishes in 0.2s");
-    }
-
-    #[test]
-    fn voice_pitch_changes_while_playing() {
-        let mut a = Audio::silent();
-        a.load_clip("beep", wav(0.4, 8000)).unwrap();
-        let v = a.play("beep", PlayParams::default()).unwrap();
-        assert_eq!(a.voice_pitch(v), Some(1.0));
-        a.update(0.1);
-        // 0.3 s of clip left; at double speed that is 0.15 s.
-        a.set_voice_pitch(v, 2.0);
-        assert_eq!(a.voice_pitch(v), Some(2.0));
-        a.update(0.1);
-        assert!(a.is_playing(v));
-        a.update(0.1);
-        assert!(!a.is_playing(v), "rescaled remaining time expired");
-
-        let looped = a
-            .play(
-                "beep",
-                PlayParams {
-                    looping: true,
-                    ..PlayParams::default()
-                },
-            )
-            .unwrap();
-        a.set_voice_pitch(looped, f32::NAN);
-        a.set_voice_pitch(looped, -1.0);
-        assert_eq!(a.voice_pitch(looped), Some(1.0), "invalid rates ignored");
-        a.set_voice_pitch(looped, 100.0);
-        assert_eq!(a.voice_pitch(looped), Some(MAX_PITCH));
-        a.set_voice_pitch(looped, 0.001);
-        assert_eq!(a.voice_pitch(looped), Some(MIN_PITCH));
-        a.set_voice_pitch(VoiceId(999), 2.0); // unknown voices are ignored
-        assert_eq!(a.voice_pitch(VoiceId(999)), None);
-    }
-
-    #[test]
-    fn looping_spatial_voice_lives_until_stopped() {
-        let mut a = Audio::silent();
-        a.load_clip("hum", wav(0.1, 8000)).unwrap();
-        let v = a
-            .play(
-                "hum",
-                PlayParams {
-                    looping: true,
-                    position: Some(Vec3::new(3.0, 0.0, 0.0)),
-                    volume: 0.5,
-                    ..PlayParams::default()
-                },
-            )
-            .unwrap();
-        a.update(5.0);
-        assert!(a.is_playing(v));
-        a.set_voice_position(v, Vec3::new(-3.0, 0.0, 1.0));
-        a.set_voice_volume(v, 0.2);
-        a.set_listener(Vec3::new(0.0, 1.0, 0.0), Quat::from_rotation_y(1.0));
-        a.pause(v);
-        a.resume(v);
-        a.stop(v);
-        assert!(!a.is_playing(v));
-        a.stop(v); // idempotent
-    }
-
-    #[test]
-    fn stop_all_and_master_volume() {
-        let mut a = Audio::silent();
-        a.load_clip("beep", wav(1.0, 8000)).unwrap();
-        let ids: Vec<_> = (0..5)
-            .map(|_| a.play("beep", PlayParams::default()).unwrap())
+    /// Unloads every clip that no voice plays and that is not pinned with
+    /// [`Audio::set_clip_keep_loaded`]. Returns the unloaded paths (sorted).
+    pub fn unload_unused_clips(&mut self) -> Vec<String> {
+        let in_use: std::collections::BTreeSet<&str> =
+            self.voices.values().map(|v| v.clip.as_str()).collect();
+        let doomed: Vec<String> = self
+            .clips
+            .iter()
+            .filter(|(path, clip)| !clip.keep_loaded && !in_use.contains(path.as_str()))
+            .map(|(path, _)| path.clone())
             .collect();
-        assert_eq!(a.voice_count(), 5);
-        assert_eq!(
-            ids.iter().collect::<std::collections::HashSet<_>>().len(),
-            5
-        );
-        a.set_master_volume(0.5);
-        assert_eq!(a.master_volume(), 0.5);
-        a.set_master_volume(-1.0);
-        assert_eq!(a.master_volume(), 0.0);
-        a.set_master_volume(0.5);
-        a.set_listener_volume(0.5);
-        assert_eq!(a.output_volume(), 0.25);
-        a.set_listener_volume(f32::NAN);
-        assert_eq!(a.listener_volume(), 1.0);
-        a.stop_all();
-        assert_eq!(a.voice_count(), 0);
+        for path in &doomed {
+            self.clips.remove(path);
+        }
+        doomed
     }
 
-    #[test]
-    fn paused_voices_do_not_expire() {
-        let mut a = Audio::silent();
-        a.load_clip("beep", wav(0.1, 8000)).unwrap();
-        let v = a.play("beep", PlayParams::default()).unwrap();
-        a.pause(v);
-        assert!(a.is_paused(v));
-        a.update(1.0);
-        assert!(a.is_playing(v), "paused voices are kept");
-        a.resume(v);
-        assert!(!a.is_paused(v));
-        a.update(1.0);
-        assert!(!a.is_playing(v));
+    /// Pins a loaded clip so scene changes do not unload it.
+    pub fn set_clip_keep_loaded(&mut self, path: &str, keep: bool) -> Result<(), AudioError> {
+        let clip = self
+            .clips
+            .get_mut(path)
+            .ok_or_else(|| AudioError::UnknownClip(path.to_string()))?;
+        clip.keep_loaded = keep;
+        Ok(())
     }
 
-    #[test]
-    fn invalid_params_are_sanitized() {
-        let mut a = Audio::silent();
-        a.load_clip("beep", wav(0.1, 8000)).unwrap();
-        let v = a
-            .play(
-                "beep",
-                PlayParams {
-                    pitch: f32::NAN,
-                    volume: f32::INFINITY,
-                    max_distance: -5.0,
-                    position: Some(Vec3::ZERO),
-                    ..PlayParams::default()
-                },
-            )
-            .unwrap();
-        assert!(a.is_playing(v));
-        a.update(f64::NAN);
-        assert!(a.is_playing(v));
+    /// Caps simultaneous voices of a clip (0 = unlimited). Starting one more
+    /// recycles the oldest instance. The limit survives unloading; at most
+    /// [`MAX_CLIP_LIMITS`] clips can have one.
+    pub fn set_clip_max_instances(&mut self, path: &str, max: u32) -> Result<(), AudioError> {
+        if max == 0 {
+            self.clip_limits.remove(path);
+        } else if self.clip_limits.len() >= MAX_CLIP_LIMITS && !self.clip_limits.contains_key(path)
+        {
+            return Err(AudioError::InvalidValue {
+                what: format!(
+                    "instance limit for `{path}` (at most {MAX_CLIP_LIMITS} clips can have one)"
+                ),
+                value: max.to_string(),
+            });
+        } else {
+            self.clip_limits.insert(path.to_string(), max);
+        }
+        Ok(())
+    }
+
+    /// Loaded clip paths, sorted.
+    pub fn loaded_clips(&self) -> Vec<String> {
+        self.clips.keys().cloned().collect()
+    }
+
+    /// Bytes held by the clip cache (decoded frames and in-memory encoded
+    /// streams; file-backed streams hold none).
+    pub fn clip_cache_bytes(&self) -> usize {
+        self.clips.values().map(Clip::resident_bytes).sum()
+    }
+
+    /// Estimated audio memory: the clip cache plus the decode buffers of
+    /// playing streams ([`clip::STREAM_VOICE_BYTES`] each).
+    pub fn resident_bytes(&self) -> usize {
+        let streams = self
+            .voices
+            .values()
+            .filter(|v| v.streamed && v.sound.is_some())
+            .count();
+        self.clip_cache_bytes() + streams * clip::STREAM_VOICE_BYTES
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -70,7 +70,9 @@ physics.hit_count() hit_entity_at(i) hit_point_at(i) ...   self.render_position 
 self.add_hinge_joint(other, world_anchor, axis) add_ball/fixed/slider/distance/spring_joint  set_joint_limits/motor
 self.add_character_controller()  self.move_and_slide(velocity, dt) -> vec3  self.is_grounded
 self.add_mesh_collider("convex"|"trimesh")  self.lock_translation(x, y, z)  self.set_mass(kg)
-audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()
+audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()  self.play_clip(path)
+audio.play_on(path, "ui")  audio.play_music(path)  audio.crossfade_music(path, 2.0)  audio.stop_fade(v, 0.5)
+audio.set_bus_volume("music", 0.5)  audio.fade_bus("music", 0.1, 0.3)  audio.add_effect("music", "low_pass")
 scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  print(...)
 model.play_animation("walk")  crossfade_animation("run", 0.25)  play_animation_layer(1, "wave", false, 0.2)
 animation_time / animation_speed (properties)  animation_clip()  animation_playing()  animation_clips()

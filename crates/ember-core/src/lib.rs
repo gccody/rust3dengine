@@ -20,9 +20,12 @@
 //! * [`project`] — the `ember.project.ron` project manifest.
 //! * [`assets`] and [`pak`] — virtual asset paths, filesystem and packed
 //!   bundle sources used by exported games.
+//! * [`audio`] — audio data shared by scenes and the manifest (attenuation
+//!   models, mixer bus declarations).
 
 pub mod animation;
 pub mod assets;
+pub mod audio;
 pub mod components;
 pub mod hierarchy;
 pub mod id;
@@ -35,6 +38,7 @@ pub mod time;
 pub mod world;
 
 pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
+pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, AudioRolloff};
 pub use components::*;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;

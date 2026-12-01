@@ -276,7 +276,7 @@ fn main() -> Result<()> {
     let assets = open_assets()?;
     let manifest = ProjectManifest::from_ron(&assets.read_string(PROJECT_FILE)?)
         .context("reading project manifest")?;
-    let sim = Simulation::from_scene_path(
+    let mut sim = Simulation::from_scene_path(
         &manifest.startup_scene,
         assets,
         Audio::new(),
@@ -284,6 +284,7 @@ fn main() -> Result<()> {
     )
     .map_err(anyhow::Error::msg)
     .context("loading startup scene")?;
+    sim.configure_audio(&manifest.audio);
     for (k, v) in &session_env {
         log::info!("{k} was not set; using the desktop session's {k}={v}");
     }

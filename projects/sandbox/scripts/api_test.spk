@@ -11,6 +11,10 @@ export var frames: int = 0
 
 var spawned: entity
 var collisions = 0
+// audio mixer checks that span frames (see audio_mixer_frame)
+var mix_amb = -1
+var mix_at = -1
+var mix_pos = 0.0
 
 fn check(cond: bool, what: str) {
     checks += 1
@@ -278,6 +282,126 @@ fn on_start() {
 
     physics_lab_setup()
     animation_checks_start()
+    audio_mixer_start()
+}
+
+// ---- audio: mixer buses, effects, voice management, music streaming,
+// clip memory and 3D (ember-audio). Frame-dependent checks (fades, pause at
+// time scale 0) run in audio_mixer_frame().
+fn audio_mixer_start() {
+    check(audio.has_bus("master") and audio.has_bus("music") and audio.has_bus("sfx"), "audio.has_bus built-ins")
+    check(audio.has_bus("voice") and audio.has_bus("ui"), "audio.has_bus voice/ui")
+    check(audio.has_bus("ambience"), "project bus from the manifest")
+    check(not audio.has_bus("nope"), "audio.has_bus unknown")
+    audio.set_bus_volume("sfx", 0.5)
+    check(near(audio.bus_volume("sfx"), 0.5), "audio.set_bus_volume / bus_volume")
+    audio.set_bus_volume_db("sfx", -6.0)
+    check(near(audio.bus_volume_db("sfx"), -6.0), "audio.set_bus_volume_db / bus_volume_db")
+    audio.set_bus_volume("sfx", 1.0)
+    check(math.abs(audio.bus_volume_db("ambience") + 3.0) < 0.01, "manifest bus volume_db")
+    audio.set_bus_muted("voice", true)
+    check(audio.bus_muted("voice"), "audio.set_bus_muted / bus_muted")
+    audio.set_bus_muted("voice", false)
+    check(audio.bus_pausable("sfx") and not audio.bus_pausable("ui"), "audio.bus_pausable defaults")
+    audio.set_bus_pausable("voice", false)
+    check(not audio.bus_pausable("voice"), "audio.set_bus_pausable")
+    audio.set_bus_pausable("voice", true)
+    check(not audio.bus_paused("sfx"), "audio.bus_paused")
+    audio.fade_bus("voice", 0.0, 0.5)
+    check(audio.bus_volume("voice") > 0.99, "audio.fade_bus starts from the current volume")
+    check(near(audio.master_volume(), 1.0), "audio.master_volume")
+    check(not audio.game_paused(), "audio.game_paused")
+
+    audio.add_effect("music", "low_pass")
+    check(audio.has_effect("music", "low_pass"), "audio.add_effect / has_effect")
+    audio.set_effect_param("music", "low_pass", "cutoff", 800.0)
+    check(near(audio.effect_param("music", "low_pass", "cutoff"), 800.0), "audio.set_effect_param / effect_param")
+    audio.set_effect_param("music", "low_pass", "cutoff", 99999.0)
+    check(near(audio.effect_param("music", "low_pass", "cutoff"), 20000.0), "effect parameters are clamped")
+    audio.remove_effect("music", "low_pass")
+    check(not audio.has_effect("music", "low_pass"), "audio.remove_effect")
+    check(audio.has_effect("ambience", "low_pass") and audio.has_effect("ambience", "reverb"), "manifest effects enabled")
+
+    let click = audio.play_on("assets/audio/beep.wav", "ui")
+    check(audio.is_playing(click), "audio.play_on")
+    mix_amb = audio.play_looped_on("assets/audio/hum.wav", "ambience", 0.4)
+    check(audio.is_playing(mix_amb), "audio.play_looped_on")
+    check(near(audio.volume(mix_amb), 0.4), "audio.volume")
+    audio.fade_to(mix_amb, 0.1, 0.25)
+    audio.set_priority(mix_amb, 50)
+    check(audio.priority(mix_amb) == 50, "audio.set_priority / priority")
+    audio.set_persistent(mix_amb, true)
+    check(audio.is_persistent(mix_amb), "audio.set_persistent / is_persistent")
+    audio.set_persistent(mix_amb, false)
+    audio.pause(mix_amb)
+    check(audio.is_paused(mix_amb), "audio.pause / is_paused")
+    audio.resume(mix_amb)
+    check(not audio.is_paused(mix_amb), "audio.resume")
+    check(audio.position(mix_amb) >= 0.0, "audio.position")
+    let faded = audio.play_fade("assets/audio/hum.wav", "sfx", 1.0)
+    check(audio.volume(faded) < 0.01, "audio.play_fade starts silent")
+    audio.stop_fade(faded, 0.1)
+    check(not audio.is_playing(faded), "audio.stop_fade")
+
+    mix_at = audio.play_at_on("assets/audio/hum.wav", camera.position() + vec3(0, 0, -3), "ambience")
+    check(audio.is_playing(mix_at), "audio.play_at_on")
+    audio.set_attenuation(mix_at, "linear", 1.0, 40.0)
+    audio.set_cone(mix_at, 90.0, 180.0, 0.25)
+    audio.set_direction(mix_at, vec3(0, 0, 1))
+    audio.set_doppler(mix_at, 1.0)
+    check(audio.spatial_gain(mix_at) > 0.0, "audio.spatial_gain")
+
+    let m = audio.play_music("assets/audio/hum.wav")
+    check(audio.music() == m and audio.is_streamed("assets/audio/hum.wav"), "audio.play_music streams")
+    let m2 = audio.crossfade_music("assets/audio/hum.wav", 0.5)
+    check(audio.music() == m2 and not audio.is_playing(m), "audio.crossfade_music")
+    audio.stop_music(0.2)
+    check(audio.music() == -1, "audio.stop_music")
+
+    audio.preload("assets/audio/beep.wav")
+    check(audio.is_loaded("assets/audio/beep.wav"), "audio.preload / is_loaded")
+    check(not audio.is_streamed("assets/audio/beep.wav"), "short clips are decoded")
+    audio.keep_loaded("assets/audio/beep.wav", true)
+    check(not audio.unload("assets/audio/beep.wav"), "audio.unload refuses clips in use")
+    audio.keep_loaded("assets/audio/beep.wav", false)
+    audio.set_max_instances("assets/audio/beep.wav", 2)
+    let b1 = audio.play("assets/audio/beep.wav")
+    let b2 = audio.play("assets/audio/beep.wav")
+    let b3 = audio.play("assets/audio/beep.wav")
+    check(not audio.is_playing(b1) and audio.is_playing(b2) and audio.is_playing(b3), "audio.set_max_instances recycles the oldest")
+    audio.set_max_instances("assets/audio/beep.wav", 0)
+    check(audio.voice_count() >= 4, "audio.voice_count")
+
+    let speaker = world.find("Speaker")
+    let c1 = speaker.play_clip("assets/audio/beep.wav")
+    let c2 = speaker.play_clip("assets/audio/hum.wav")
+    check(audio.is_playing(c1) and audio.is_playing(c2) and speaker.sound_count() >= 2, "entity play_clip tracks several voices")
+    speaker.stop_sound_fade(0.1)
+    check(speaker.sound_count() == 0 and not audio.is_playing(c2), "entity stop_sound_fade")
+}
+
+fn audio_mixer_frame() {
+    if frames == 2 {
+        mix_pos = audio.position(mix_amb)
+        time.set_scale(0.0)
+    }
+    if frames == 3 {
+        check(audio.game_paused() and audio.bus_paused("ambience"), "time scale 0 pauses game audio")
+        check(not audio.bus_paused("ui"), "the ui bus keeps playing")
+        check(near(audio.position(mix_amb), mix_pos), "paused voices keep their position")
+        time.set_scale(1.0)
+    }
+    if frames == 4 {
+        check(not audio.game_paused(), "audio resumes with the time scale")
+        check(audio.position(mix_amb) > mix_pos, "voices resume from where they paused")
+    }
+    if frames == 60 {
+        check(near(audio.bus_volume("voice"), 0.0), "audio.fade_bus reaches its target")
+        audio.set_bus_volume("voice", 1.0)
+        check(math.abs(audio.volume(mix_amb) - 0.1) < 0.001, "audio.fade_to reaches its target")
+        audio.stop(mix_amb)
+        audio.stop(mix_at)
+    }
 }
 
 fn on_fixed_update(dt: float) {
@@ -288,6 +412,7 @@ fn on_fixed_update(dt: float) {
 fn on_update(dt: float) {
     frames += 1
     animation_checks_update()
+    audio_mixer_frame()
     ui.text("API checks: " + str(checks) + "  failures: " + str(failures), vec2(16, 16), 20.0, vec3(1, 1, 1))
     if frames == 1 {
         check(dt > 0.0, "dt positive")

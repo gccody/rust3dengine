@@ -105,6 +105,15 @@ pub trait AssetSource: Send + Sync + fmt::Debug {
         None
     }
 
+    /// The asset's location on the local filesystem, if the source is backed
+    /// by plain files. Long sounds are streamed straight from this file, so
+    /// a source that returns a path lets the audio system play music with
+    /// bounded memory instead of holding the whole encoded file. Packed
+    /// bundles return `None` (callers fall back to [`AssetSource::read`]).
+    fn file_path(&self, _path: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// Reads an asset as UTF-8 text.
     fn read_string(&self, path: &str) -> Result<String, AssetError> {
         let bytes = self.read(path)?;
@@ -205,6 +214,10 @@ impl AssetSource for FsAssetSource {
         let full = self.full_path(path).ok()?;
         std::fs::metadata(full).ok()?.modified().ok()
     }
+
+    fn file_path(&self, path: &str) -> Option<PathBuf> {
+        self.full_path(path).ok().filter(|p| p.is_file())
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +302,13 @@ mod tests {
             Err(AssetError::InvalidPath(_))
         ));
         assert!(src.modified("readme.txt").is_some());
+        assert_eq!(
+            src.file_path("readme.txt"),
+            Some(dir.path().join("readme.txt"))
+        );
+        assert_eq!(src.file_path("missing.txt"), None);
+        assert_eq!(src.file_path("scripts"), None, "directories are not files");
+        assert_eq!(src.file_path("../secret"), None, "escapes are rejected");
         assert_eq!(
             src.asset_path_of(&dir.path().join("scripts/a.spk"))
                 .as_deref(),

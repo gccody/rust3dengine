@@ -1,0 +1,64 @@
+// Mixer demonstration.
+//
+// The entity's audio_source (scene file) plays a looping hum on the
+// project bus `ambience` (declared in ember.project.ron with a low-pass and
+// reverb). This script flies the emitter around the scene so its doppler
+// shift, linear rolloff and directional cone are audible, sweeps the bus's
+// low-pass cutoff, ducks the music bus while `Space` is held and toggles a
+// pause with `P` (time scale 0 pauses every pausable bus; the `ui` bus keeps
+// playing the click).
+//
+// Keys: Space duck music, M mute ambience, P pause/resume, U ui click.
+
+export var radius: float = 6.0
+export var speed: float = 1.2
+
+var angle = 0.0
+var sweep = 0.0
+var music = -1
+var paused = false
+
+fn on_update(dt: float) {
+    if music < 0 and time.frame() > 10 {
+        // Music streams from disk and keeps playing across scene loads.
+        audio.set_bus_volume("music", 0.25)
+        music = audio.crossfade_music("assets/audio/hum.wav", 2.0)
+        audio.set_pitch(music, 0.5)
+    }
+
+    angle += speed * dt
+    self.position = vec3(math.cos(angle) * radius, 1.0, math.sin(angle) * radius - 4.0)
+    // Face along the path: the cone points where the emitter is heading.
+    self.look_at(self.position + vec3(-math.sin(angle), 0, math.cos(angle)))
+
+    sweep += dt
+    let cutoff = 1500.0 + math.sin(sweep * 0.5) * 1200.0
+    audio.set_effect_param("ambience", "low_pass", "cutoff", cutoff)
+
+    if input.key_pressed("Space") {
+        audio.fade_bus("music", 0.05, 0.3)
+    }
+    if input.key_released("Space") {
+        audio.fade_bus("music", 0.25, 0.6)
+    }
+    if input.key_pressed("M") {
+        audio.set_bus_muted("ambience", not audio.bus_muted("ambience"))
+    }
+    if input.key_pressed("U") {
+        audio.play_on("assets/audio/beep.wav", "ui")
+    }
+    if input.key_pressed("P") {
+        paused = not paused
+        if paused {
+            time.set_scale(0.0)
+        } else {
+            time.set_scale(1.0)
+        }
+        audio.play_on("assets/audio/beep.wav", "ui")
+    }
+
+    let ss = ui.screen_size()
+    let y = ss.y - 120.0
+    ui.text("Mixer  music " + str(audio.bus_volume("music")) + "  ambience " + str(audio.bus_volume_db("ambience")) + " dB  cutoff " + str(math.round(cutoff)) + " Hz", vec2(16, y), 16.0, vec3(1, 0.85, 0.5))
+    ui.text("voices " + str(audio.voice_count()) + "  paused " + str(audio.game_paused()) + "   [Space] duck  [M] mute  [P] pause  [U] click", vec2(16, y + 22.0), 16.0, vec3(1, 0.85, 0.5))
+}

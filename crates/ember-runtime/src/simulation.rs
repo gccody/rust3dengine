@@ -3,17 +3,18 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use ember_audio::{Audio, PlayParams};
+use ember_audio::Audio;
 use ember_core::assets::AssetSource;
 use ember_core::project::SimulationSettings;
 use ember_core::scene::SceneFile;
 use ember_core::time::FixedStepper;
 use ember_core::{
-    AudioListener, AudioSource, Camera, CollisionLayers, EntityId, Script, World, world::Uid,
+    AudioListener, AudioProjectSettings, AudioSource, Camera, CollisionLayers, EntityId, Script,
+    World, world::Uid,
 };
 use spark::Value;
 
-use crate::bindings::ensure_clip;
+use crate::bindings_audio;
 use crate::scripts::{Hook, ScriptDiagnostic, ScriptRuntime};
 use crate::state::GameState;
 
@@ -31,6 +32,8 @@ pub struct Simulation {
     started: bool,
     audio_started: BTreeSet<EntityId>,
     scene_name: String,
+    /// Paused by the host (the editor's pause button).
+    host_paused: bool,
 }
 
 impl std::fmt::Debug for Simulation {
@@ -74,6 +77,7 @@ impl Simulation {
             started: false,
             audio_started: BTreeSet::new(),
             scene_name: scene.name.clone(),
+            host_paused: false,
         })
     }
 
@@ -87,6 +91,39 @@ impl Simulation {
         let text = assets.read_string(path).map_err(|e| e.to_string())?;
         let scene = SceneFile::from_ron(&text).map_err(|e| format!("{path}: {e}"))?;
         Self::new(&scene, assets, audio, settings)
+    }
+
+    /// Applies the project's audio configuration (voice limit, streaming
+    /// threshold, mixer buses). Call before [`Simulation::start`]; problems
+    /// in the configuration are reported in the engine log.
+    pub fn configure_audio(&mut self, settings: &AudioProjectSettings) {
+        let config = bindings_audio::audio_config(settings);
+        for warning in self.state.audio.configure(&config) {
+            self.state.log.warn("audio", warning);
+        }
+    }
+
+    /// Pauses or resumes the game from the host (the editor's pause). Game
+    /// audio on pausable buses pauses immediately and resumes where it
+    /// stopped; time scale 0 has the same effect on audio.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.host_paused = paused;
+        self.apply_audio_pause();
+    }
+
+    /// Paused by the host?
+    pub fn is_paused(&self) -> bool {
+        self.host_paused
+    }
+
+    fn apply_audio_pause(&mut self) {
+        let paused = self.host_paused || self.state.time.time_scale <= 0.0;
+        self.state.audio.set_game_paused(paused);
+    }
+
+    /// A snapshot of the audio system (voices, buses, clips).
+    pub fn audio_state(&self) -> ember_audio::AudioState {
+        self.state.audio.state()
     }
 
     /// Has [`Simulation::start`] run?
@@ -147,7 +184,14 @@ impl Simulation {
         self.process_lifecycle();
         self.update_animation(dt);
         self.state.world.update_global_transforms();
-        self.sync_audio(dt);
+        // Audio runs on real time: fades and menu sounds continue while the
+        // game is paused; pausable buses freeze instead.
+        let audio_dt = if real_dt.is_finite() {
+            real_dt.clamp(0.0, self.state.time.max_delta)
+        } else {
+            0.0
+        };
+        self.sync_audio(audio_dt);
         self.state.input.end_frame();
         if let Some(path) = self.state.requested_scene.take() {
             self.switch_scene(&path);
@@ -376,9 +420,7 @@ impl Simulation {
                 for &id in &doomed {
                     self.state.instances.remove(&id);
                     self.scripts.forget(id);
-                    if let Some(v) = self.state.entity_voices.remove(&id) {
-                        self.state.audio.stop(v);
-                    }
+                    bindings_audio::release_entity_voices(&mut self.state, id);
                     self.audio_started.remove(&id);
                     let _ = self.state.world.despawn_one(id);
                 }
@@ -398,32 +440,12 @@ impl Simulation {
         if source.path.is_empty() {
             return;
         }
-        if let Err(e) = ensure_clip(&mut self.state, &source.path) {
+        // The voice starts at the entity's current world transform
+        // (computed from its ancestors).
+        if let Err(e) = bindings_audio::play_from_entity(&mut self.state, id, None) {
             self.state
                 .log
                 .error(&source.path, format!("entity {id}: {e}"));
-            return;
-        }
-        self.state.world.update_global_transforms();
-        let pos = self.state.world.global_transform(id).translation();
-        match self.state.audio.play(
-            &source.path,
-            PlayParams {
-                volume: source.volume,
-                pitch: source.pitch,
-                looping: source.looping,
-                position: source.spatial.then_some(pos),
-                max_distance: source.max_distance,
-            },
-        ) {
-            Ok(v) => {
-                self.state.entity_voices.insert(id, v);
-            }
-            Err(e) => {
-                self.state
-                    .log
-                    .error(&source.path, format!("entity {id}: {e}"));
-            }
         }
     }
 
@@ -441,6 +463,7 @@ impl Simulation {
     }
 
     fn sync_audio(&mut self, dt: f64) {
+        self.apply_audio_pause();
         let state = &mut self.state;
         if let Some(l) = Self::listener_entity(&state.world) {
             let t = state.world.global_transform(l).to_transform();
@@ -454,16 +477,7 @@ impl Simulation {
                 .unwrap_or(1.0);
             state.audio.set_listener_volume(volume);
         }
-        let voices: Vec<(EntityId, ember_audio::VoiceId)> =
-            state.entity_voices.iter().map(|(e, v)| (*e, *v)).collect();
-        for (id, voice) in voices {
-            if !state.audio.is_playing(voice) {
-                state.entity_voices.remove(&id);
-            } else if state.world.contains(id) {
-                let pos = state.world.global_transform(id).translation();
-                state.audio.set_voice_position(voice, pos);
-            }
-        }
+        bindings_audio::follow_entities(state);
         state.audio.update(dt);
     }
 
@@ -495,8 +509,20 @@ impl Simulation {
     /// Replaces the running scene (instances are dropped without
     /// `on_destroy`, as when a game changes level).
     pub fn load_scene(&mut self, scene: &SceneFile) {
-        self.state.audio.stop_all();
+        // Persistent voices (music) carry over; the clip cache keeps only
+        // what they still play and what scripts pinned.
+        self.state.audio.stop_scene_voices();
         self.state.entity_voices.clear();
+        let unloaded = self.state.audio.unload_unused_clips();
+        if !unloaded.is_empty() {
+            self.state.log.info(
+                "audio",
+                format!(
+                    "unloaded {} audio clip(s) from the previous scene",
+                    unloaded.len()
+                ),
+            );
+        }
         self.state.instances.clear();
         self.state.pending_destroy.clear();
         self.state.animation.clear_players();
