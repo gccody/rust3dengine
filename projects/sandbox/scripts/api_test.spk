@@ -106,6 +106,7 @@ fn sum_to(n: int) -> int {
 
 fn on_start() {
     language_features()
+    scene_checks_start()
     // ---- language & math
     check(1 + 2 * 3 == 7, "int precedence")
     check(7 / 2 == 3 and 7 % 2 == 1, "int division")
@@ -349,7 +350,9 @@ fn on_start() {
 
     physics_lab_setup()
     animation_checks_start()
+    lookdev_checks()
     audio_mixer_start()
+    gameplay_services_checks()
 }
 
 // ---- audio: mixer buses, effects, voice management, music streaming,
@@ -551,7 +554,6 @@ fn ui_retained_checks() {
     check(not ui.focused().valid(), "ui.clear_focus")
     check(not ui.clicked(probe_button) and not ui.hovered(probe_button) and not ui.pressed(probe_button), "ui.clicked / hovered / pressed")
     check(not ui.pointer_over_ui(), "ui.pointer_over_ui")
-    check(near(ui.dpi_scale(), 1.0), "ui.dpi_scale")
     // The sandbox view is 1280x720; the canvas scales a 1920x1080 reference.
     let k = ui.canvas_scale(probe_canvas)
     check(near(k, 1280.0 / 1920.0), "ui.canvas_scale")
@@ -580,10 +582,15 @@ fn on_update(dt: float) {
     if frames == 1 {
         check(dt > 0.0, "dt positive")
         check(time.frame() >= 1, "time.frame")
+        check(time.unscaled_delta() > 0.0, "time.unscaled_delta")
+        check(time.unscaled_elapsed() >= time.unscaled_delta(), "time.unscaled_elapsed")
     }
     if frames == 3 {
         physics_lab_queries()
         ui_layout_checks()
+    }
+    if frames == 5 {
+        scene_checks_later()
     }
     if frames == 100 {
         physics_lab_results()
@@ -882,4 +889,328 @@ fn animation_checks_update() {
         arm.play_animation("wave")
         check(arm.animation_playing() and arm.animation_clip() == "wave", "play_animation")
     }
+}
+
+// ======================================================================
+// ---- look development: the "Spot Lamp" (shadowed spot light with a
+// color temperature), the "Material Ball" (a .material.ron asset), the
+// camera's projection and exposure, and the scene environment (fog,
+// color grading, LUT, sky, eye adaptation, MSAA). Values are restored
+// so the rest of the run renders the authored look.
+// ======================================================================
+
+fn lookdev_checks() {
+    let spot = world.find("Spot Lamp")
+    check(spot.valid(), "spot lamp in the scene")
+    spot.light_intensity = 30.0
+    check(near(spot.light_intensity, 30.0), "spot light_intensity")
+    spot.light_range = 12.0
+    check(near(spot.light_range, 12.0), "spot light_range")
+    spot.light_color = vec3(1, 0.9, 0.8)
+    check(near3(spot.light_color, vec3(1, 0.9, 0.8)), "spot light_color")
+    spot.spot_outer_angle = 35.0
+    check(near(spot.spot_outer_angle, 35.0), "spot_outer_angle")
+    spot.spot_inner_angle = 20.0
+    check(near(spot.spot_inner_angle, 20.0), "spot_inner_angle")
+    spot.spot_inner_angle = 40.0
+    check(near(spot.spot_outer_angle, 40.0), "spot cone widens to contain the inner angle")
+    spot.spot_outer_angle = 28.0
+    check(near(spot.spot_inner_angle, 28.0), "spot inner angle never exceeds the outer")
+    spot.spot_inner_angle = 18.0
+    check(near(spot.light_temperature, 3200.0), "light_temperature from the scene")
+    spot.light_temperature = 2700.0
+    check(near(spot.light_temperature, 2700.0), "light_temperature")
+    spot.light_temperature = 0.0
+    check(near(spot.light_temperature, 0.0), "light_temperature 0 disables")
+    spot.light_temperature = 100000.0
+    check(near(spot.light_temperature, 40000.0), "light_temperature is clamped")
+    spot.light_temperature = 3200.0
+    check(spot.light_shadows, "light_shadows")
+    spot.light_shadows = false
+    check(not spot.light_shadows, "light_shadows off")
+    spot.light_shadows = true
+    let lamp_b = world.find("Lamp B")
+    check(lamp_b.light_shadows, "point light shadows from the scene")
+
+    let ball = world.find("Material Ball")
+    check(ball.material_asset == "assets/materials/brushed_copper.material.ron", "material_asset")
+    ball.material_asset = "assets/materials/blue_glaze.material.ron"
+    check(ball.material_asset == "assets/materials/blue_glaze.material.ron", "set material_asset")
+    ball.material_asset = ""
+    check(ball.material_asset == "", "clear material_asset")
+    ball.material_asset = "assets/materials/brushed_copper.material.ron"
+
+    let cam = world.find("Main Camera")
+    check(not cam.camera_orthographic, "camera_orthographic")
+    cam.camera_ortho_size = 8.0
+    check(near(cam.camera_ortho_size, 8.0), "camera_ortho_size")
+    cam.camera_orthographic = true
+    check(cam.camera_orthographic, "set camera_orthographic")
+    cam.camera_orthographic = false
+    cam.camera_exposure = -0.5
+    check(near(cam.camera_exposure, -0.5), "camera_exposure")
+    cam.camera_exposure = 0.0
+
+    check(env.fog_enabled(), "env.fog_enabled")
+    env.set_fog_enabled(false)
+    check(not env.fog_enabled(), "env.set_fog_enabled")
+    env.set_fog_enabled(true)
+    let density = env.fog_density()
+    env.set_fog_density(0.05)
+    check(near(env.fog_density(), 0.05), "env.fog_density")
+    env.set_fog_density(density)
+    let fog_color = env.fog_color()
+    env.set_fog_color(vec3(0.5, 0.4, 0.3))
+    check(near3(env.fog_color(), vec3(0.5, 0.4, 0.3)), "env.fog_color")
+    env.set_fog_color(fog_color)
+    check(env.fog_mode() == "exponential", "env.fog_mode")
+    env.set_fog_mode("linear")
+    env.set_fog_distance(5.0, 60.0)
+    check(env.fog_mode() == "linear" and near(env.fog_start(), 5.0) and near(env.fog_end(), 60.0), "env.set_fog_distance")
+    env.set_fog_distance(8.0, 100.0)
+    env.set_fog_mode("exponential")
+    let height_density = env.height_fog_density()
+    env.set_height_fog(true, 1.0, 0.2, 0.5)
+    check(near(env.height_fog_density(), 0.2), "env.set_height_fog")
+    env.set_height_fog(true, 0.0, height_density, 0.35)
+    env.set_height_fog_density(height_density)
+    check(near(env.height_fog_density(), height_density), "env.set_height_fog_density")
+
+    env.set_exposure_compensation(0.5)
+    check(near(env.exposure_compensation(), 0.5), "env.exposure_compensation")
+    env.set_exposure_compensation(0.0)
+    let saturation = env.saturation()
+    env.set_saturation(0.0)
+    check(near(env.saturation(), 0.0), "env.saturation")
+    env.set_saturation(saturation)
+    let contrast = env.contrast()
+    env.set_contrast(1.4)
+    check(near(env.contrast(), 1.4), "env.contrast")
+    env.set_contrast(contrast)
+    let balance = env.white_balance()
+    env.set_white_balance(250.0)
+    check(near(env.white_balance(), 100.0), "env.white_balance is clamped")
+    env.set_white_balance(balance)
+    env.set_tint(-10.0)
+    check(near(env.tint(), -10.0), "env.tint")
+    env.set_tint(0.0)
+    let vignette = env.vignette()
+    env.set_vignette(0.6)
+    check(near(env.vignette(), 0.6), "env.vignette")
+    env.set_vignette(vignette)
+    let lut_strength = env.lut_strength()
+    env.set_lut_strength(1.0)
+    check(near(env.lut_strength(), 1.0), "env.lut_strength")
+    env.set_lut_strength(lut_strength)
+    env.set_chromatic_aberration(0.3)
+    check(near(env.chromatic_aberration(), 0.3), "env.chromatic_aberration")
+    env.set_chromatic_aberration(0.0)
+    env.set_film_grain(0.2)
+    check(near(env.film_grain(), 0.2), "env.film_grain")
+    env.set_film_grain(0.0)
+    env.set_lift(vec3(0.02, 0.0, 0.0))
+    check(near3(env.lift(), vec3(0.02, 0.0, 0.0)), "env.lift")
+    env.set_lift(vec3(0, 0, 0))
+    env.set_gamma(vec3(1.1, 1.0, 1.0))
+    check(near3(env.gamma(), vec3(1.1, 1.0, 1.0)), "env.gamma")
+    env.set_gamma(vec3(1, 1, 1))
+    env.set_gain(vec3(1.0, 0.9, 0.9))
+    check(near3(env.gain(), vec3(1.0, 0.9, 0.9)), "env.gain")
+    env.set_gain(vec3(1, 1, 1))
+    check(env.color_lut() == "assets/luts/warm.cube", "env.color_lut")
+    env.set_color_lut("")
+    check(env.color_lut() == "", "env.set_color_lut clears")
+    env.set_color_lut("assets/luts/warm.cube")
+
+    let sky = env.sky_intensity()
+    env.set_sky_intensity(0.5)
+    check(near(env.sky_intensity(), 0.5), "env.sky_intensity")
+    env.set_sky_intensity(sky)
+    let tint = env.sky_tint()
+    env.set_sky_tint(vec3(1.0, 0.8, 0.7))
+    check(near3(env.sky_tint(), vec3(1.0, 0.8, 0.7)), "env.sky_tint")
+    env.set_sky_tint(tint)
+    env.set_hdri_rotation(90.0)
+    check(near(env.hdri_rotation(), 90.0), "env.hdri_rotation")
+    env.set_hdri_rotation(30.0)
+    check(not env.auto_exposure(), "env.auto_exposure")
+    env.set_auto_exposure(true)
+    check(env.auto_exposure(), "env.set_auto_exposure")
+    env.set_auto_exposure(false)
+    check(env.msaa_samples() == 4, "env.msaa_samples")
+    env.set_msaa_samples(1)
+    check(env.msaa_samples() == 1, "env.set_msaa_samples")
+    env.set_msaa_samples(4)
+}
+
+// ---- scenes and prefabs: additive loading and unloading, load state,
+// persistent entities, nested prefab instantiation. Scene switches
+// (scene.load / scene.load_async) are exercised by
+// crates/ember-runtime/tests/scenes.rs since they end this scene.
+
+var additive_handle = 0
+var additive_marker: entity
+
+fn scene_checks_start() {
+    check(not scene.is_loading(), "scene.is_loading when idle")
+    check(near(scene.progress(), 1.0), "scene.progress when idle")
+    check(scene.current() == "scenes/main.scene.ron", "scene.current")
+    additive_handle = scene.load_additive("scenes/additive_test.scene.ron")
+    check(additive_handle > 0 and scene.is_loaded(additive_handle), "scene.load_additive")
+    additive_marker = world.find("Additive Marker")
+    let partner = world.find("Additive Partner")
+    check(additive_marker.valid() and partner.valid(), "additive scene entities exist")
+    check(additive_marker.id() != 1 and partner.id() != 2, "additive entities get fresh ids")
+    check(not self.persistent, "entity.persistent defaults to false")
+    self.persistent = true
+    check(self.persistent and self.has_component("persistent"), "entity.persistent set")
+    self.persistent = false
+    check(not self.has_component("persistent"), "entity.persistent cleared")
+    let pair = world.instantiate("prefabs/crate_pair.prefab.ron", vec3(30, 2, 30))
+    let crates = pair.children()
+    check(crates.len() == 2 and crates[0].has_tag("crate") and crates[1].has_tag("crate"), "nested prefab instantiates")
+    check(near(crates[1].position.x - crates[0].position.x, 0.8), "nested prefab overrides apply")
+    world.destroy(pair)
+}
+
+fn scene_checks_later() {
+    check(additive_marker.get_entity("partner") == world.find("Additive Partner"), "additive references follow new ids")
+    check(additive_marker.get_bool("started"), "additive scene scripts start")
+    scene.unload(additive_handle)
+    check(not scene.is_loaded(additive_handle), "scene.unload")
+    check(not additive_marker.valid(), "unloaded scene entities are destroyed")
+}
+
+// ---------------------------------------------------------------------------
+// Gameplay services: gamepads, input actions (projects/sandbox/input.ron),
+// typed text, save games and preferences, display settings, real time and
+// entity activation. Runs headless: no gamepad is connected, the save store
+// is in memory and there is no window.
+fn gameplay_services_checks() {
+    // ---- gamepads (in the player real pads may be plugged in; slot 7 is
+    // assumed free)
+    let pads = gamepad.connected()
+    check(pads.len() <= 8, "gamepad.connected")
+    var all_connected = true
+    for i in 0..pads.len() {
+        all_connected = all_connected and gamepad.is_connected(pads[i])
+    }
+    check(all_connected, "gamepad.is_connected")
+    if not gamepad.is_connected(7) {
+        check(not gamepad.just_connected(7), "gamepad.just_connected")
+        check(not gamepad.just_disconnected(7), "gamepad.just_disconnected")
+        check(gamepad.name(7) == "", "gamepad.name of an empty slot")
+        check(not gamepad.button_down(7, "A"), "gamepad.button_down")
+        check(not gamepad.button_pressed(7, "South"), "gamepad.button_pressed")
+        check(not gamepad.button_released(7, "Start"), "gamepad.button_released")
+        check(gamepad.axis(7, "LeftX") == 0.0, "gamepad.axis")
+        check(gamepad.stick(7, "right", 0.15).length() == 0.0, "gamepad.stick")
+        gamepad.rumble(7, 0.5, 0.25)
+        check(true, "gamepad.rumble on a missing pad is a no-op")
+    }
+    if pads.len() == 0 {
+        check(not gamepad.any_pressed("RightBumper"), "gamepad.any_pressed")
+    }
+
+    // ---- input actions
+    check(input.has_action("jump") and not input.has_action("nope"), "input.has_action")
+    check(not input.action_down("jump"), "input.action_down")
+    check(not input.action_pressed("jump"), "input.action_pressed")
+    check(not input.action_released("jump"), "input.action_released")
+    check(input.action_value("fire") == 0.0, "input.action_value")
+    check(input.action_vector("move").length() == 0.0, "input.action_vector")
+    let jump_bindings = input.action_bindings("jump")
+    check(jump_bindings.len() == 2 and jump_bindings[0] == "key:Space", "input.action_bindings")
+    input.add_binding("jump", "key:J")
+    check(input.action_bindings("jump").len() == 3, "input.add_binding")
+    input.remove_binding("jump", 2)
+    check(input.action_bindings("jump").len() == 2, "input.remove_binding")
+    input.clear_bindings("pause")
+    check(input.action_bindings("pause").len() == 0, "input.clear_bindings")
+    input.reset_bindings()
+    check(input.action_bindings("pause").len() == 2, "input.reset_bindings")
+    check(input.pressed_binding() == "", "input.pressed_binding")
+
+    // ---- typed text
+    check(input.text() == "", "input.text")
+    check(input.edit_text("abc", 2) == "ab", "input.edit_text")
+
+    // ---- save games (in memory while testing)
+    save.clear()
+    save.set_int("coins", 7)
+    save.set_float("best", 12.5)
+    save.set_bool("door", true)
+    save.set_str("hero", "Ada")
+    save.set_vec2("aim", vec2(0.5, 1))
+    save.set_vec3("spawn", vec3(1, 2, 3))
+    check(save.has("coins") and not save.has("gems"), "save.has")
+    check(save.type_of("best") == "float" and save.type_of("gems") == "", "save.type_of")
+    check(save.keys().len() == 6, "save.keys")
+    check(save.commit("api_test"), "save.commit")
+    check(save.exists("api_test") and not save.exists("other"), "save.exists")
+    check(save.list().contains("api_test"), "save.list")
+    save.clear()
+    check(save.get_int("coins", -1) == -1, "save.clear")
+    check(save.load("api_test"), "save.load")
+    check(save.get_int("coins", 0) == 7, "save.get_int")
+    check(near(save.get_float("best", 0.0), 12.5), "save.get_float")
+    check(save.get_bool("door", false), "save.get_bool")
+    check(save.get_str("hero", "") == "Ada", "save.get_str")
+    check(save.get_vec2("aim", vec2(0, 0)).distance(vec2(0.5, 1)) < 0.001, "save.get_vec2")
+    check(near3(save.get_vec3("spawn", vec3(0, 0, 0)), vec3(1, 2, 3)), "save.get_vec3")
+    check(save.remove("coins") and not save.remove("coins"), "save.remove")
+    check(not save.load("never_saved"), "save.load of a missing slot")
+    check(save.delete("api_test") and not save.delete("api_test"), "save.delete")
+
+    // ---- preferences
+    prefs.set_float("volume", 0.75)
+    prefs.set_int("fov", 90)
+    prefs.set_bool("subtitles", true)
+    prefs.set_str("language", "en")
+    prefs.set_vec2("sensitivity", vec2(1, 1))
+    prefs.set_vec3("crosshair", vec3(1, 0, 0))
+    check(prefs.has("volume") and prefs.type_of("fov") == "int", "prefs.has / type_of")
+    check(prefs.save(), "prefs.save")
+    prefs.set_float("volume", 0.1)
+    check(prefs.reload(), "prefs.reload")
+    check(near(prefs.get_float("volume", 0.0), 0.75), "prefs.reload discards unsaved changes")
+    check(prefs.get_int("fov", 0) == 90 and prefs.get_bool("subtitles", false), "prefs.get_int / get_bool")
+    check(prefs.get_str("language", "") == "en", "prefs.get_str")
+    check(prefs.get_vec2("sensitivity", vec2(0, 0)).x == 1.0, "prefs.get_vec2")
+    check(prefs.get_vec3("crosshair", vec3(0, 0, 0)).x == 1.0, "prefs.get_vec3")
+    check(prefs.keys().len() == 6, "prefs.keys")
+    check(prefs.remove("crosshair"), "prefs.remove")
+    prefs.clear()
+    check(prefs.keys().len() == 0, "prefs.clear")
+
+    // ---- display settings (recorded headless; the player applies them)
+    check(display.fullscreen() == "windowed", "display.fullscreen")
+    display.set_fullscreen("borderless")
+    check(display.fullscreen() == "borderless", "display.set_fullscreen")
+    display.set_fullscreen("windowed")
+    display.set_size(1600, 900)
+    check(display.size() == vec2(1600, 900), "display.set_size / size")
+    display.set_vsync(false)
+    check(not display.vsync(), "display.set_vsync / vsync")
+    display.set_vsync(true)
+    display.set_cursor_visible(false)
+    check(not display.cursor_visible(), "display.set_cursor_visible / cursor_visible")
+    display.set_cursor_visible(true)
+    check(display.resolutions().len() == 0, "display.resolutions without a monitor")
+    check(ui.scale_factor() == 1.0, "ui.scale_factor")
+
+    // ---- real time
+    check(time.unscaled_elapsed() >= 0.0, "time.unscaled_elapsed")
+
+    // ---- entity activation
+    let group = world.spawn("Activation Group")
+    let member = world.spawn("Activation Member")
+    member.parent = group
+    check(group.active and member.active_in_hierarchy, "entity.active defaults")
+    group.active = false
+    check(not group.active, "entity.active = false")
+    check(member.active and not member.active_in_hierarchy, "entity.active_in_hierarchy")
+    group.active = true
+    check(member.active_in_hierarchy, "entity reactivated")
+    world.destroy(group)
 }

@@ -207,14 +207,16 @@ fn scale_modes_at_several_resolutions_and_dpi() {
     assert!((canvas_scale(&c, Vec2::new(1920.0, 540.0), 1.0) - 1.0).abs() < 1e-5);
     c.match_width_or_height = 1.0;
     assert!((canvas_scale(&c, Vec2::new(1920.0, 540.0), 1.0) - 0.5).abs() < 1e-5);
-    // Constant pixel size ignores the screen and the DPI.
+    // Scales are logical pixels per unit. Constant pixel size: `scale_factor` physical
+    // pixels whatever the display, so fewer logical pixels at DPI 2.
     c.scale_mode = UiScaleMode::ConstantPixelSize;
     c.scale_factor = 1.5;
-    assert_eq!(canvas_scale(&c, Vec2::new(100.0, 100.0), 2.0), 1.5);
-    // Constant physical size follows the DPI.
+    assert_eq!(canvas_scale(&c, Vec2::new(100.0, 100.0), 1.0), 1.5);
+    assert_eq!(canvas_scale(&c, Vec2::new(100.0, 100.0), 2.0), 0.75);
+    // Constant physical size: logical pixels already follow the DPI.
     c.scale_mode = UiScaleMode::ConstantPhysicalSize;
     c.scale_factor = 1.0;
-    assert_eq!(canvas_scale(&c, Vec2::new(100.0, 100.0), 2.0), 2.0);
+    assert_eq!(canvas_scale(&c, Vec2::new(100.0, 100.0), 2.0), 1.0);
     assert_eq!(canvas_scale(&c, Vec2::new(100.0, 100.0), f32::NAN), 1.0);
     c.scale_factor = -3.0;
     assert_eq!(canvas_scale(&c, Vec2::new(100.0, 100.0), 1.0), 1.0);
@@ -234,7 +236,8 @@ fn scale_modes_at_several_resolutions_and_dpi() {
         assert!(near(r.size(), screen * 0.5), "{screen}: {r:?}");
         assert!(near(r.center(), screen * 0.5));
     }
-    // Physical size: twice the pixels at DPI 2, so it looks the same size.
+    // Physical size: the same logical size at every DPI (the host turns it into twice the
+    // physical pixels at DPI 2); constant pixel size halves in logical pixels at DPI 2.
     w.insert(
         canvas,
         UiCanvas {
@@ -249,11 +252,15 @@ fn scale_modes_at_several_resolutions_and_dpi() {
         UiRect::centered(Vec2::ZERO, Vec2::new(100.0, 50.0)),
     );
     let l1 = run(&w, Vec2::new(800.0, 600.0), 1.0);
-    let l2 = run(&w, Vec2::new(1600.0, 1200.0), 2.0);
+    let l2 = run(&w, Vec2::new(800.0, 600.0), 2.0);
     let r1 = l1.screen_rect(l1.index_of(small).unwrap());
     let r2 = l2.screen_rect(l2.index_of(small).unwrap());
     assert!(near(r1.size(), Vec2::new(100.0, 50.0)));
-    assert!(near(r2.size(), Vec2::new(200.0, 100.0)));
+    assert!(near(r2.size(), Vec2::new(100.0, 50.0)));
+    w.get_mut::<UiCanvas>(canvas).unwrap().scale_mode = UiScaleMode::ConstantPixelSize;
+    let l3 = run(&w, Vec2::new(800.0, 600.0), 2.0);
+    let r3 = l3.screen_rect(l3.index_of(small).unwrap());
+    assert!(near(r3.size(), Vec2::new(50.0, 25.0)), "{r3:?}");
 }
 
 fn layout_with(kind: UiLayoutKind) -> UiLayout {

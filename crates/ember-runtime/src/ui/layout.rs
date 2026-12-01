@@ -120,8 +120,8 @@ impl Rect2 {
     }
 }
 
-/// Physical pixels per canvas unit of a screen canvas for a screen of `screen` pixels and a
-/// display DPI scale factor `dpi`.
+/// Logical pixels per canvas unit of a screen canvas, for a game view of `screen` logical
+/// pixels on a display with scale factor `dpi` (physical pixels per logical pixel).
 pub fn canvas_scale(canvas: &UiCanvas, screen: Vec2, dpi: f32) -> f32 {
     let extra = if canvas.scale_factor.is_finite() && canvas.scale_factor > 0.0 {
         canvas.scale_factor
@@ -134,8 +134,9 @@ pub fn canvas_scale(canvas: &UiCanvas, screen: Vec2, dpi: f32) -> f32 {
         1.0
     };
     let scale = match canvas.scale_mode {
-        UiScaleMode::ConstantPixelSize => extra,
-        UiScaleMode::ConstantPhysicalSize => dpi * extra,
+        // Logical pixels already include the scale factor.
+        UiScaleMode::ConstantPixelSize => extra / dpi,
+        UiScaleMode::ConstantPhysicalSize => extra,
         UiScaleMode::ScaleWithScreenSize => {
             let reference = canvas.reference_resolution.max(Vec2::ONE);
             let screen = screen.max(Vec2::ONE);
@@ -807,8 +808,10 @@ struct Pass<'a> {
     res: &'a mut UiResources,
     drives: &'a Drives,
     children: &'a HashMap<EntityId, Vec<EntityId>>,
-    /// Pixels per unit of the canvas being laid out (text is measured at this scale).
+    /// Logical pixels per unit of the canvas being laid out.
     scale: f32,
+    /// Physical pixels per logical pixel (text is measured at `scale * dpi`).
+    dpi: f32,
     cache_x: HashMap<EntityId, Sizes>,
     cache_y: HashMap<(EntityId, u32), Sizes>,
     out: ComputedLayout,
@@ -903,6 +906,11 @@ pub fn compute_layout(
         drives: &drives,
         children: &children,
         scale: 1.0,
+        dpi: if params.dpi.is_finite() && params.dpi > 0.0 {
+            params.dpi
+        } else {
+            1.0
+        },
         cache_x: HashMap::new(),
         cache_y: HashMap::new(),
         out: ComputedLayout {
@@ -1084,14 +1092,14 @@ impl Pass<'_> {
             &text,
             self.drives.text.get(&e),
             font,
-            self.scale,
-            width.map(|w| w * self.scale),
+            self.scale * self.dpi,
+            width.map(|w| w * self.scale * self.dpi),
         );
         if style.sections.iter().all(|s| s.text.is_empty()) {
             return Some(Vec2::ZERO);
         }
         let m = self.res.measurer.measure(&style);
-        Some(m.size / self.scale)
+        Some(m.size / (self.scale * self.dpi))
     }
 
     fn image_native(&mut self, e: EntityId) -> Option<Vec2> {

@@ -1,0 +1,31 @@
+#![enable(implicit_some)]
+// Two crates side by side: a prefab made of nested crate.prefab.ron
+// instances. Changing crate.prefab.ron changes both crates here too.
+(
+  version: 2,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Crate Pair",
+    ),
+    (
+      id: 2,
+      parent: 1,
+      prefab_instance: (
+        path: "prefabs/crate.prefab.ron",
+        entities: {"1": 2},
+        overrides: {"1": (set: {"transform": {"translation": [-0.4, 0.3, 0.0]}})},
+      ),
+    ),
+    (
+      id: 3,
+      parent: 1,
+      prefab_instance: (
+        path: "prefabs/crate.prefab.ron",
+        entities: {"1": 3},
+        overrides: {"1": (set: {"transform": {"translation": [0.4, 0.3, 0.0]}})},
+      ),
+    ),
+  ],
+)

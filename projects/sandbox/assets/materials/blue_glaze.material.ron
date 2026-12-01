@@ -1,0 +1,6 @@
+// A glossy blue ceramic glaze (used by the API test to swap material assets at run time).
+(
+  base_color: (0.08, 0.22, 0.75, 1.0),
+  metallic: 0.0,
+  roughness: 0.12,
+)

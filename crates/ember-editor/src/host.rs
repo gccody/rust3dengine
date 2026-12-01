@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use ember_runtime::core::glam::Vec2;
 use ember_runtime::hud::scale_commands;
 use ember_runtime::render::{SceneRenderer, game_camera};
-use ember_runtime::renderer::{GpuContext, wgpu};
+use ember_runtime::renderer::{DebugView, GpuContext, wgpu};
 
 use crate::core::EditorCore;
 use crate::rpc::methods::{CameraChoice, Effects, FrameCapture, dispatch};
@@ -114,6 +114,35 @@ pub fn capture_with(
     height: u32,
     camera: CameraChoice,
 ) -> Result<Vec<u8>, String> {
+    capture_view_with(ctx, renderer, core, width, height, camera, DebugView::Lit)
+}
+
+/// Like [`capture_with`] in a debug view. The renderer's own debug view (e.g. the one the
+/// editor viewport shows) is restored afterwards.
+pub fn capture_view_with(
+    ctx: &GpuContext,
+    renderer: &mut SceneRenderer,
+    core: &EditorCore,
+    width: u32,
+    height: u32,
+    camera: CameraChoice,
+    view: DebugView,
+) -> Result<Vec<u8>, String> {
+    let previous = renderer.debug_view();
+    renderer.set_debug_view(view);
+    let result = capture_lit(ctx, renderer, core, width, height, camera);
+    renderer.set_debug_view(previous);
+    result
+}
+
+fn capture_lit(
+    ctx: &GpuContext,
+    renderer: &mut SceneRenderer,
+    core: &EditorCore,
+    width: u32,
+    height: u32,
+    camera: CameraChoice,
+) -> Result<Vec<u8>, String> {
     let (world, settings, lines) = match &core.play {
         Some(p) => (
             &p.sim.state.world,
@@ -168,6 +197,25 @@ impl FrameCapture for HeadlessCapture {
         camera: CameraChoice,
     ) -> Result<Vec<u8>, String> {
         capture_with(&self.ctx, &mut self.renderer, core, width, height, camera)
+    }
+
+    fn capture_view(
+        &mut self,
+        core: &EditorCore,
+        width: u32,
+        height: u32,
+        camera: CameraChoice,
+        view: DebugView,
+    ) -> Result<Vec<u8>, String> {
+        capture_view_with(
+            &self.ctx,
+            &mut self.renderer,
+            core,
+            width,
+            height,
+            camera,
+            view,
+        )
     }
 }
 

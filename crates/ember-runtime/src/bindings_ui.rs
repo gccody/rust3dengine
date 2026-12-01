@@ -214,13 +214,6 @@ fn register_state(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             Ok(Value::Bool(s.ui_system.pressed() == Some(e)))
         }
     ));
-    reg!(r.function(
-        "ui",
-        "dpi_scale",
-        &[],
-        Type::Float,
-        |s: &mut GameState, _a: &[Value]| { Ok(Value::Float(f64::from(s.ui_system.dpi_scale()))) }
-    ));
     Ok(())
 }
 
@@ -708,7 +701,7 @@ fn canvas_map(s: &GameState, e: EntityId) -> Result<crate::ui::layout::CanvasMap
             "world-space canvas {c} is not on screen (behind the camera or not laid out yet)"
         ));
     }
-    let scale = crate::ui::layout::canvas_scale(&canvas, s.screen_size, s.ui_system.dpi_scale());
+    let scale = crate::ui::layout::canvas_scale(&canvas, s.screen_size, s.scale_factor);
     Ok(crate::ui::layout::CanvasMap::Screen { scale })
 }
 

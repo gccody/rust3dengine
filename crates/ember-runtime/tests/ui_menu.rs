@@ -118,7 +118,7 @@ fn tap(sim: &mut Simulation, key: Key) {
 }
 
 fn typed(sim: &mut Simulation, s: &str) {
-    sim.state.ui_system.push_text(s);
+    sim.state.input.push_text(s);
     sim.step_frames(1, DT);
 }
 
@@ -710,4 +710,59 @@ fn on_update(dt: float) {
     sim.step_frames(1, DT);
     assert_eq!(get(&sim, "clicks"), Value::Int(1));
     assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+}
+
+/// On a HiDPI display the host gives logical pixels and a scale factor: the UI lays out in
+/// logical pixels (no double scaling), text is measured at its physical size, and typed
+/// text reaches a focused field through `InputState::push_text` without reaching scripts.
+#[test]
+fn hidpi_layout_is_logical_and_typed_text_is_shared() {
+    let mut normal = demo();
+    let mut hidpi = demo();
+    hidpi.state.scale_factor = 2.0;
+    hidpi.step_frames(1, DT);
+    normal.step_frames(1, DT);
+    assert_eq!(rect(&normal, "Start Button"), rect(&hidpi, "Start Button"));
+    let label = |sim: &Simulation| {
+        sim.state
+            .ui
+            .iter()
+            .find_map(|c| match c {
+                UiCommand::TextBox(t) if t.style.text() == "Start" => Some(t.style.size),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(
+        (label(&normal) - label(&hidpi)).abs() < 1e-3,
+        "logical sizes match"
+    );
+    // The host scales HUD commands to physical pixels: twice the size at 2x.
+    let physical = ember_runtime::hud::scale_commands(
+        &hidpi.state.ui,
+        hidpi.state.screen_size,
+        hidpi.state.screen_size * 2.0,
+    );
+    let big = physical
+        .iter()
+        .find_map(|c| match c {
+            UiCommand::TextBox(t) if t.style.text() == "Start" => Some(t.style.size),
+            _ => None,
+        })
+        .unwrap();
+    assert!((big - 2.0 * label(&hidpi)).abs() < 1e-3);
+    // Clicks use logical coordinates.
+    click_on(&mut hidpi, "Name Field");
+    assert_eq!(focused(&hidpi).as_deref(), Some("Name Field"));
+    hidpi.state.input.push_text("Zoë");
+    hidpi.step_frames(1, DT);
+    assert_eq!(text(&hidpi, "player_name"), "Zoë");
+    assert!(hidpi.state.ui_system.keyboard_captured());
+    assert!(
+        hidpi
+            .state
+            .ui_system
+            .unconsumed_input(&hidpi.state.input)
+            .is_some()
+    );
 }

@@ -104,7 +104,13 @@ self.has_tag("enemy")  e.get_float("hp")  e.set_int("score", 3)
 world.spawn("Name")  world.spawn_primitive("cube", pos)  world.instantiate("prefabs/x.prefab.ron", pos)
 world.destroy(e)  world.find("Player")  world.find_all("enemy")  world.count()
 input.key_down("Space") key_pressed key_released axis("A", "D") mouse_down(0) mouse_position() mouse_delta()
-time.delta() elapsed() frame() set_scale(s)
+input.action_down("jump") action_pressed action_value("throttle") action_vector("move")   (input.ron)
+input.text()  name = input.edit_text(name, 16)
+gamepad.connected() button_down(pad, "A") axis(pad, "LeftX") stick(pad, "left", 0.15) rumble(pad, 0.5, 0.2)
+time.delta() elapsed() frame() set_scale(s) unscaled_delta() unscaled_elapsed()
+save.set_int("coins", 3) get_int("coins", 0) commit("slot1") load("slot1")   prefs.set_float(...) prefs.save()
+display.set_fullscreen("borderless") set_size(1920, 1080) set_vsync(b) resolutions()   ui.scale_factor()
+e.active = false   (whole subtree: not drawn, no physics, no hooks)   e.active_in_hierarchy
 physics.raycast(origin, dir, dist) -> bool, then hit_entity() hit_point() hit_normal() hit_distance()
 physics.raycast_from(self, ...)  physics.overlap_sphere(c, r)  physics.set_gravity(g)
 physics.layer("enemy") mask("player|enemy")  self.collision_layers / collision_mask (ints)
@@ -125,6 +131,8 @@ ui.text/rect/image/button(...) (immediate HUD)   retained UI entities (docs/ui.m
 fn on_ui_click(e: entity)  on_ui_value_changed(e, v: float)  on_ui_text_changed(e, t: str)  on_ui_submit(e, t: str)
 on_ui_hover(e, entered: bool)  on_ui_focus(e, focused: bool)  on_ui_cancel(e)   (bubble to the nearest ancestor script)
 ui.set_text(e, s) set_value(e, v) set_on(e, b) set_fill(e, f) set_visible(e, b) focus(e) pointer_over_ui()
+scene.load_async(path)  scene.progress()  scene.is_loading()  self.persistent = true
+scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
 ```
 
 ## Patterns
@@ -138,6 +146,15 @@ ui.set_text(e, s) set_value(e, v) set_on(e, b) set_fill(e, f) set_visible(e, b) 
 * **Movement with physics:** apply forces in `on_fixed_update`, read input
   edges (`key_pressed`) in `on_update` (fixed steps may run 0 or 2 times per
   frame and would miss/duplicate edges).
+* **Movement with physics:** apply forces and read input in
+  `on_fixed_update`; edges (`key_pressed`, `action_pressed`) are tracked per
+  fixed step there, so each press is seen exactly once whatever the frame
+  rate. Prefer input actions (`input.ron`) over raw keys: keyboard and
+  gamepads then work together and players can rebind.
+* **Pause menus:** `time.set_scale(0.0)` stops gameplay; animate the menu
+  with `time.unscaled_delta()`.
+* **Object pools / hidden level parts:** `e.active = false` instead of
+  destroy + respawn; the script keeps its state.
 * **Grid games (Tetris, Snake):** keep the board in an `[int]` array
   (`board[y * W + x]`), move with a timer (`t += dt; if t >= step { t -= step; tick() }`),
   and spawn/destroy cube entities to display it.
@@ -175,8 +192,12 @@ ui.set_text(e, s) set_value(e, v) set_on(e, b) set_fill(e, f) set_visible(e, b) 
 * Exported vars need constant initializers (`export var p = self.position` is
   rejected; assign it in `on_start`).
 * Runtime errors name `path:line:col`; read them with `log.read`.
-* Module names (`game`, `world`, `scene`, `time`, `camera`, `ui`, ...) cannot
-  be variable names: `var game: entity` fails; use `director` or similar.
+* Module names (`game`, `world`, `scene`, `time`, `camera`, `ui`, `save`,
+  `prefs`, `display`, `gamepad`, ...) cannot be variable names:
+  `var game: entity` fails; use `director` or similar.
+* `save.load` / `save.commit` return `false` (and log why) for disk problems
+  and corrupt files; invalid slot names (`"../x"`, `"CON"`, spaces) are
+  errors. Slots: letters, digits, `_`, `-`.
 * Right after `world.instantiate`, other scripts can *set* the new entity's
   exports (applied before its `on_start`) but only *read* the ones the prefab
   overrides. Pass data in (`e.set_int("wave", 3)`) and let `on_start` derive

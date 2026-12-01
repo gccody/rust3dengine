@@ -4,8 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
 
-use crate::frame::{DrawItem, PointLightDesc};
-use crate::math::Frustum;
+use crate::frame::DrawItem;
 
 /// Largest finite half-float value: HDR render targets are `Rgba16Float`.
 pub(crate) const MAX_HALF: f32 = 65504.0;
@@ -23,10 +22,16 @@ pub(crate) fn clamp_radiance(c: Vec3) -> Vec3 {
 
 /// Maximum number of point lights shaded per frame (the most relevant ones are kept).
 pub const MAX_POINT_LIGHTS: usize = 64;
-/// Number of SSAO kernel vectors uploaded.
-pub(crate) const SSAO_KERNEL_SIZE: usize = 32;
-/// Number of SSAO samples taken per pixel.
-pub(crate) const SSAO_SAMPLES: u32 = 16;
+/// Maximum number of spot lights shaded per frame (the most relevant ones are kept).
+pub const MAX_SPOT_LIGHTS: usize = 64;
+/// Size of the GPU local light array (point lights + spot lights).
+pub(crate) const MAX_LOCAL_LIGHTS: usize = MAX_POINT_LIGHTS + MAX_SPOT_LIGHTS;
+/// Maximum number of additional (unshadowed) directional lights besides the primary sun.
+pub const MAX_DIRECTIONAL_LIGHTS: usize = 4;
+/// Number of local-light shadow atlas tiles the lighting uniform can describe.
+pub const MAX_SHADOW_TILES: usize = 64;
+/// Most SSAO samples per pixel.
+pub(crate) const MAX_SSAO_SAMPLES: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -41,7 +46,16 @@ pub(crate) struct ViewUniform {
 }
 
 impl ViewUniform {
-    pub(crate) fn new(view: Mat4, proj: Mat4, camera_pos: Vec3, width: u32, height: u32) -> Self {
+    /// The camera view. `camera_pos.w` is 1 for perspective and 0 for orthographic
+    /// projections (parallel view rays).
+    pub(crate) fn new(
+        view: Mat4,
+        proj: Mat4,
+        camera_pos: Vec3,
+        orthographic: bool,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let view_proj = proj * view;
         let (w, h) = (width.max(1) as f32, height.max(1) as f32);
         Self {
@@ -50,7 +64,9 @@ impl ViewUniform {
             proj: proj.to_cols_array_2d(),
             inv_proj: proj.inverse().to_cols_array_2d(),
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
-            camera_pos: camera_pos.extend(1.0).to_array(),
+            camera_pos: camera_pos
+                .extend(if orthographic { 0.0 } else { 1.0 })
+                .to_array(),
             viewport: [w, h, 1.0 / w, 1.0 / h],
         }
     }
@@ -140,10 +156,9 @@ pub(crate) struct UvTransformUniform {
 }
 
 impl UvTransformUniform {
-    pub(crate) fn new(transforms: &[crate::frame::UvTransform; 5]) -> Self {
+    pub(crate) fn new(material: &crate::frame::MaterialParams) -> Self {
         let mut rows = [[0.0; 4]; 10];
-        for (i, t) in transforms.iter().enumerate() {
-            let [r0, r1] = t.rows();
+        for (i, [r0, r1]) in material.slot_uv_rows().into_iter().enumerate() {
             rows[i * 2] = [r0[0], r0[1], r0[2], 0.0];
             rows[i * 2 + 1] = [r1[0], r1[1], r1[2], 0.0];
         }
@@ -151,11 +166,42 @@ impl UvTransformUniform {
     }
 }
 
+/// A point or spot light as the forward shader sees it.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub(crate) struct GpuPointLight {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct GpuLocalLight {
+    /// xyz: position, w: range.
     pub position_range: [f32; 4],
+    /// rgb: color × intensity, w: first shadow tile index or -1.
+    pub color_shadow: [f32; 4],
+    /// xyz: spot axis (direction the light shines), w: 0 point, 1 spot.
+    pub direction_kind: [f32; 4],
+    /// x: cone scale `1 / (cos inner − cos outer)`, y: cone offset `−cos outer × scale`
+    /// (point lights: 0 and 1, so the cone factor is always 1).
+    pub cone: [f32; 4],
+}
+
+/// Additional (unshadowed) directional light.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct GpuDirLight {
+    /// xyz: unit vector towards the light.
+    pub direction: [f32; 4],
+    /// rgb: color × intensity.
     pub color: [f32; 4],
+}
+
+/// One tile of the local-light shadow atlas.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct GpuShadowTile {
+    /// World to the tile's clip space (standard depth, 0 at the light's near plane).
+    pub view_proj: [[f32; 4]; 4],
+    /// x, y: atlas UV of the tile's top-left corner, z: tile size in UV, w: unused.
+    pub rect: [f32; 4],
+    /// x: world size of one texel at distance 1 along the tile's axis, y: depth bias
+    /// (texels), z: normal bias (texels), w: unused.
+    pub params: [f32; 4],
 }
 
 #[repr(C)]
@@ -169,9 +215,49 @@ pub(crate) struct LightsUniform {
     pub cascade_bias: [f32; 4],
     pub shadow_params: [f32; 4],
     pub shadow_fade: [f32; 4],
+    /// x: IBL intensity, y: max prefiltered mip, z: SSAO enabled, w: SSAO direct-light
+    /// strength.
     pub env_params: [f32; 4],
+    /// x, y: cos/sin of the environment rotation, z: debug view id, w: unused.
+    pub env_rotation: [f32; 4],
+    /// rgb: environment tint.
+    pub env_tint: [f32; 4],
+    /// x: local light count, y: additional directional light count.
     pub counts: [u32; 4],
-    pub points: [GpuPointLight; MAX_POINT_LIGHTS],
+    /// x: local PCF radius (atlas texels), y: 1 / atlas size.
+    pub local_shadow: [f32; 4],
+    pub dir_lights: [GpuDirLight; MAX_DIRECTIONAL_LIGHTS],
+    pub local_lights: [GpuLocalLight; MAX_LOCAL_LIGHTS],
+    pub shadow_tiles: [GpuShadowTile; MAX_SHADOW_TILES],
+}
+
+/// Fog parameters shared by the forward and sky shaders.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct FogUniform {
+    /// rgb: fog color, w: mode (0 linear, 1 exp, 2 exp²).
+    pub color_mode: [f32; 4],
+    /// x: density, y: start, z: end, w: max opacity.
+    pub params: [f32; 4],
+    /// x: height fog enabled, y: reference height, z: height density, w: falloff.
+    pub height: [f32; 4],
+    /// x: fog enabled, y: sky tint, z: sun scattering, w: sky amount.
+    pub extra: [f32; 4],
+    /// xyz: unit vector towards the primary sun, w: 1 when there is a sun.
+    pub sun_direction: [f32; 4],
+    /// rgb: sun color × intensity.
+    pub sun_color: [f32; 4],
+}
+
+/// Skybox parameters.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct SkyUniform {
+    /// x: intensity, y, z: cos/sin of the environment rotation, w: 1 for data debug views
+    /// (the sky is black).
+    pub params: [f32; 4],
+    /// rgb: tint.
+    pub tint: [f32; 4],
 }
 
 #[repr(C)]
@@ -179,15 +265,45 @@ pub(crate) struct LightsUniform {
 pub(crate) struct SsaoUniform {
     pub proj: [[f32; 4]; 4],
     pub inv_proj: [[f32; 4]; 4],
-    pub kernel: [[f32; 4]; SSAO_KERNEL_SIZE],
+    /// x: radius (view-space units), y: bias, z: intensity (power), w: sample count.
     pub params: [f32; 4],
+    /// x, y: target size in pixels, z, w: their reciprocals.
+    pub screen: [f32; 4],
 }
 
-/// Small `vec4` parameter blocks (bloom, tonemap, sky).
+/// Tonemapping, color grading and lens effects.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(crate) struct Params4 {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct TonemapUniform {
+    /// x: exposure (manual × 2^compensation), y: tonemapper, z: bloom intensity / mips,
+    /// w: bloom enabled.
     pub params: [f32; 4],
+    /// Columns of the white balance matrix.
+    pub white_balance: [[f32; 4]; 3],
+    /// x: contrast, y: saturation, z: LUT strength (0 without a LUT), w: LUT size.
+    pub grade: [f32; 4],
+    /// rgb: lift, w: vignette intensity.
+    pub lift: [f32; 4],
+    /// rgb: 1 / gamma, w: vignette smoothness.
+    pub inv_gamma: [f32; 4],
+    /// rgb: gain, w: chromatic aberration.
+    pub gain: [f32; 4],
+    /// x: grain intensity, y: frame seed, z: auto exposure enabled, w: debug view id.
+    pub misc: [f32; 4],
+    /// rgb: LUT domain minimum.
+    pub lut_min: [f32; 4],
+    /// rgb: `1 / (domain max − domain min)`.
+    pub lut_scale: [f32; 4],
+}
+
+/// Bloom pass parameters.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct BloomUniform {
+    /// x: threshold, y: knee, z: upsample radius (texels), w: exposure.
+    pub params: [f32; 4],
+    /// x: auto exposure enabled.
+    pub auto: [f32; 4],
 }
 
 #[repr(C)]
@@ -197,95 +313,14 @@ pub(crate) struct LineVertex {
     pub color: [f32; 4],
 }
 
-/// Deterministic xorshift PRNG (stable SSAO kernels across runs and platforms).
-#[derive(Debug)]
-pub(crate) struct XorShift(u32);
-
-impl XorShift {
-    pub(crate) fn new(seed: u32) -> Self {
-        Self(seed.max(1))
-    }
-
-    /// Uniform value in `[0, 1)`.
-    pub(crate) fn next_f32(&mut self) -> f32 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.0 = x;
-        (x >> 8) as f32 / (1u32 << 24) as f32
-    }
-}
-
-/// Hemisphere kernel (z >= 0) with samples concentrated near the origin.
-pub(crate) fn ssao_kernel() -> [[f32; 4]; SSAO_KERNEL_SIZE] {
-    let mut rng = XorShift::new(0x5EED_A0A0);
-    let mut kernel = [[0.0; 4]; SSAO_KERNEL_SIZE];
-    for (i, k) in kernel.iter_mut().enumerate() {
-        let v = loop {
-            let v = Vec3::new(
-                rng.next_f32() * 2.0 - 1.0,
-                rng.next_f32() * 2.0 - 1.0,
-                rng.next_f32().max(0.05),
-            );
-            if v.length_squared() <= 1.0 && v.length_squared() > 1e-4 {
-                break v.normalize();
-            }
-        };
-        let t = i as f32 / SSAO_KERNEL_SIZE as f32;
-        let scale = 0.1 + 0.9 * t * t;
-        let s = v * scale * (0.5 + 0.5 * rng.next_f32());
-        *k = [s.x, s.y, s.z, 0.0];
-    }
-    kernel
-}
-
-/// 4x4 tile of random rotation vectors in the XY plane (RGBA32F texels).
-pub(crate) fn ssao_noise() -> Vec<f32> {
-    let mut rng = XorShift::new(0xC0FF_EE11);
-    (0..16)
-        .flat_map(|_| {
-            let a = rng.next_f32() * std::f32::consts::TAU;
-            [a.cos(), a.sin(), 0.0, 0.0]
-        })
-        .collect()
-}
-
-/// Picks the point lights to shade: those whose range sphere intersects the view frustum,
-/// nearest first when there are more than [`MAX_POINT_LIGHTS`].
-pub(crate) fn select_point_lights(
-    lights: &[PointLightDesc],
-    frustum: &Frustum,
-    camera_pos: Vec3,
-) -> Vec<GpuPointLight> {
-    let mut candidates: Vec<(f32, GpuPointLight)> = lights
-        .iter()
-        .filter(|l| {
-            l.position.is_finite()
-                && l.color.is_finite()
-                && l.intensity.is_finite()
-                && l.intensity > 0.0
-                && l.range.is_finite()
-                && l.range > 0.0
-                && frustum.intersects_sphere(l.position, l.range)
-        })
-        .map(|l| {
-            let dist = (l.position - camera_pos).length() - l.range;
-            let color = clamp_radiance(l.color.max(Vec3::ZERO) * l.intensity);
-            (
-                dist,
-                GpuPointLight {
-                    position_range: l.position.extend(l.range).to_array(),
-                    color: color.extend(0.0).to_array(),
-                },
-            )
-        })
-        .collect();
-    if candidates.len() > MAX_POINT_LIGHTS {
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-        candidates.truncate(MAX_POINT_LIGHTS);
-    }
-    candidates.into_iter().map(|(_, l)| l).collect()
+/// Eye adaptation compute parameters.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct ExposureUniform {
+    /// x: min EV, y: max EV, z: low percent, w: high percent.
+    pub range: [f32; 4],
+    /// x: speed up, y: speed down, z: delta time, w: 1 to adapt instantly.
+    pub adapt: [f32; 4],
 }
 
 /// One instanced draw call: `count` consecutive entries of the instance index buffer starting
@@ -395,7 +430,7 @@ pub(crate) fn padded_bytes_per_row(width: u32, bytes_per_pixel: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{CameraDesc, MaterialParams, MeshHandle};
+    use crate::frame::{MaterialParams, MeshHandle};
     use glam::Vec4;
 
     #[test]
@@ -403,9 +438,27 @@ mod tests {
         assert_eq!(size_of::<ViewUniform>(), 352);
         assert_eq!(size_of::<GpuDraw>(), 208);
         assert_eq!(size_of::<UvTransformUniform>(), 160);
-        assert_eq!(size_of::<GpuPointLight>(), 32);
-        assert_eq!(size_of::<LightsUniform>(), 32 + 256 + 6 * 16 + 16 + 64 * 32);
-        assert_eq!(size_of::<SsaoUniform>(), 128 + 32 * 16 + 16);
+        assert_eq!(size_of::<GpuLocalLight>(), 64);
+        assert_eq!(size_of::<GpuDirLight>(), 32);
+        assert_eq!(size_of::<GpuShadowTile>(), 96);
+        // Must match `struct Lights` in mesh.wgsl: 2 + 16 + 5 + 5 vec4s, then the arrays.
+        assert_eq!(
+            size_of::<LightsUniform>(),
+            32 + 256
+                + 5 * 16
+                + 5 * 16
+                + MAX_DIRECTIONAL_LIGHTS * 32
+                + MAX_LOCAL_LIGHTS * 64
+                + MAX_SHADOW_TILES * 96
+        );
+        // Uniform blocks stay below the guaranteed 64 KiB binding size.
+        assert!(size_of::<LightsUniform>() <= 65536);
+        assert_eq!(size_of::<FogUniform>(), 6 * 16);
+        assert_eq!(size_of::<SkyUniform>(), 2 * 16);
+        assert_eq!(size_of::<SsaoUniform>(), 128 + 2 * 16);
+        assert_eq!(size_of::<TonemapUniform>(), 11 * 16);
+        assert_eq!(size_of::<BloomUniform>(), 2 * 16);
+        assert_eq!(size_of::<ExposureUniform>(), 2 * 16);
         assert_eq!(size_of::<LineVertex>(), 28);
     }
 
@@ -562,58 +615,6 @@ mod tests {
 
     fn merged_range(b: &Batch, instances: &[u32]) -> Vec<u32> {
         instances[b.first as usize..(b.first + b.count) as usize].to_vec()
-    }
-
-    #[test]
-    fn point_light_selection() {
-        let cam = CameraDesc::look_at(Vec3::ZERO, Vec3::NEG_Z, 1.0, 0.1, 100.0);
-        let frustum = Frustum::from_view_proj(&(cam.projection(1.0) * cam.view));
-        let light = |z: f32| PointLightDesc {
-            position: Vec3::new(0.0, 0.0, z),
-            color: Vec3::ONE,
-            intensity: 1.0,
-            range: 1.0,
-        };
-        let mut lights: Vec<PointLightDesc> =
-            (0..100).map(|i| light(-2.0 - i as f32 * 0.5)).collect();
-        lights.push(light(50.0)); // behind the camera
-        lights.push(PointLightDesc {
-            intensity: f32::NAN,
-            ..light(-3.0)
-        });
-        lights.push(PointLightDesc {
-            range: 0.0,
-            ..light(-3.0)
-        });
-        let selected = select_point_lights(&lights, &frustum, Vec3::ZERO);
-        assert_eq!(selected.len(), MAX_POINT_LIGHTS);
-        // The nearest lights are kept.
-        let max_z = selected
-            .iter()
-            .map(|l| -l.position_range[2])
-            .fold(0.0, f32::max);
-        assert!(max_z <= 2.0 + 0.5 * (MAX_POINT_LIGHTS as f32 - 1.0) + 1e-3);
-        assert!(selected.iter().all(|l| l.position_range[2] < 0.0));
-        assert_eq!(
-            select_point_lights(&lights[..3], &frustum, Vec3::ZERO).len(),
-            3
-        );
-    }
-
-    #[test]
-    fn ssao_kernel_is_a_hemisphere() {
-        let k = ssao_kernel();
-        for v in k {
-            let v = Vec3::from_slice(&v[..3]);
-            assert!(v.z > 0.0);
-            assert!(v.length() <= 1.0 + 1e-5 && v.length() > 0.0);
-        }
-        assert_eq!(k, ssao_kernel(), "deterministic");
-        let noise = ssao_noise();
-        assert_eq!(noise.len(), 64);
-        for n in noise.chunks(4) {
-            assert!((Vec3::new(n[0], n[1], n[2]).length() - 1.0).abs() < 1e-5);
-        }
     }
 
     #[test]

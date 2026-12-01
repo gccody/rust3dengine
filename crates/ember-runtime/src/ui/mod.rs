@@ -17,7 +17,12 @@
 //!
 //! Every host (player window, editor viewport, headless screenshots) renders the resulting
 //! [`crate::hud::UiCommand`]s, so UI needs no host-specific code beyond feeding the DPI scale
-//! factor and typed text ([`UiSystem::set_dpi_scale`], [`UiSystem::push_text`]).
+//! factor ([`crate::GameState::scale_factor`]) and typed text (`InputState::push_text`, the
+//! same stream scripts read with `input.text()`).
+//!
+//! Coordinates are the HUD's *logical* pixels (`GameState::screen_size`); hosts scale the
+//! commands to physical pixels. Text is measured at its physical size so wrap points and
+//! ellipses match what the host finally rasterizes.
 
 pub mod draw;
 pub mod image;
@@ -29,7 +34,7 @@ pub mod text_edit;
 
 use ember_core::assets::AssetSource;
 use ember_core::glam::Vec2;
-use ember_core::input::MouseButton;
+use ember_core::input::{InputState, MouseButton};
 use ember_core::ui::{UiButton, UiSlider, UiTextField, UiToggle};
 use ember_core::{EntityId, World};
 use ember_renderer::CameraDesc;
@@ -115,7 +120,6 @@ pub struct UiSystem {
     /// clipboard).
     pub clipboard: String,
     layout: Option<ComputedLayout>,
-    dpi: f32,
     hovered: Option<EntityId>,
     pressed: Option<EntityId>,
     focus: Option<EntityId>,
@@ -133,7 +137,6 @@ pub struct UiSystem {
     field_font: Option<text::UiFont>,
     field_font_px: f32,
     field_password: bool,
-    text_input: String,
     repeat: Option<(ember_core::input::Key, f64)>,
     time: f64,
     caret_epoch: f64,
@@ -159,7 +162,6 @@ impl Default for UiSystem {
             nav: NavBindings::default(),
             clipboard: String::new(),
             layout: None,
-            dpi: 1.0,
             hovered: None,
             pressed: None,
             focus: None,
@@ -175,7 +177,6 @@ impl Default for UiSystem {
             field_font: None,
             field_font_px: 16.0,
             field_password: false,
-            text_input: String::new(),
             repeat: None,
             time: 0.0,
             caret_epoch: 0.0,
@@ -186,39 +187,11 @@ impl Default for UiSystem {
     }
 }
 
-/// Typed text accepted per frame.
-const MAX_TEXT_INPUT: usize = 1024;
-
 fn button_bit(b: MouseButton) -> u8 {
     1u8 << (b.index().min(7) as u8)
 }
 
 impl UiSystem {
-    /// Sets the display's DPI scale factor (the window's scale factor in the player, the
-    /// viewport's pixels-per-point in the editor; 1 = 96 DPI). Non-finite or non-positive
-    /// values are ignored.
-    pub fn set_dpi_scale(&mut self, scale: f32) {
-        if scale.is_finite() && scale > 0.0 {
-            self.dpi = scale.clamp(0.25, 8.0);
-        }
-    }
-
-    /// The DPI scale factor.
-    pub fn dpi_scale(&self) -> f32 {
-        self.dpi
-    }
-
-    /// Queues text typed this frame (from the window's text/IME events); control characters
-    /// are ignored by text fields.
-    pub fn push_text(&mut self, text: &str) {
-        for c in text.chars() {
-            if self.text_input.len() >= MAX_TEXT_INPUT {
-                break;
-            }
-            self.text_input.push(c);
-        }
-    }
-
     /// Does a text field want typed text (hosts may enable IME while it does)?
     pub fn wants_text_input(&self) -> bool {
         self.edit.is_some()
@@ -242,6 +215,22 @@ impl UiSystem {
     /// Does a focused text field capture the keyboard? Scripts see keys as up while it does.
     pub fn keyboard_captured(&self) -> bool {
         self.edit.is_some() || self.keys_consumed
+    }
+
+    /// The input with what the UI consumed removed (captured mouse buttons, the keyboard
+    /// while a text field is edited, the wheel that scrolled a scroll view), or `None` when
+    /// the UI consumed nothing.
+    pub fn unconsumed_input(&self, input: &InputState) -> Option<InputState> {
+        let mouse: Vec<MouseButton> = MouseButton::ALL
+            .iter()
+            .copied()
+            .filter(|b| self.mouse_captured(*b))
+            .collect();
+        let keyboard = self.keyboard_captured();
+        if mouse.is_empty() && !keyboard && !self.scroll_consumed {
+            return None;
+        }
+        Some(input.without(&mouse, keyboard, self.scroll_consumed))
     }
 
     /// The focused element.
@@ -349,12 +338,10 @@ impl UiSystem {
     pub fn reset(&mut self) {
         let resources = std::mem::take(&mut self.resources);
         let nav = std::mem::take(&mut self.nav);
-        let dpi = self.dpi;
         let clipboard = std::mem::take(&mut self.clipboard);
         *self = Self {
             resources,
             nav,
-            dpi,
             clipboard,
             ..Self::default()
         };

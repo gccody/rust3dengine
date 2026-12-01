@@ -5,16 +5,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use ember_audio::{Audio, VoiceId};
+use ember_core::actions::ActionSet;
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Vec2, Vec3, Vec4};
 use ember_core::input::InputState;
+use ember_core::prefab::PrefabCache;
+use ember_core::save::SaveSystem;
 use ember_core::scene::{Prefab, SceneSettings};
 use ember_core::time::Time;
 use ember_core::{CollisionLayers, EntityId, World};
 use ember_physics::{Physics, RayHit};
 
+use crate::gamepad::RumbleRequest;
 use crate::log::EngineLog;
 use crate::messages::MessageStats;
+use crate::scene_manager::{AssetUploadQueue, AssetWatch, SceneState};
+use crate::window_settings::WindowState;
 
 /// A world-space debug line requested by a script this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,17 +66,43 @@ pub struct GameState {
     pub ui: Vec<crate::hud::UiCommand>,
     /// The retained UI: layout, interaction state, fonts and images.
     pub ui_system: crate::ui::UiSystem,
-    /// Size of the game view in physical pixels (set by the host every frame).
+    /// Input actions (`input.ron`) with their per-frame and per-fixed-step
+    /// state.
+    pub actions: ActionSet,
+    /// Save games and preferences.
+    pub saves: SaveSystem,
+    /// Window settings requested by scripts (applied by the window host).
+    pub window: WindowState,
+    /// Gamepad rumble requested by scripts this frame (drained by the host).
+    pub rumble_requests: Vec<RumbleRequest>,
+    /// Size of the game view in *logical* pixels (physical pixels divided by
+    /// [`GameState::scale_factor`]), set by the host every frame. HUD
+    /// coordinates, `ui.screen_size()` and the cursor position use this
+    /// space, so a HUD keeps its physical size on HiDPI displays.
     pub screen_size: Vec2,
+    /// Physical pixels per logical pixel of the game view (1 on standard
+    /// displays, 2 on a typical HiDPI laptop), set by the host.
+    pub scale_factor: f32,
     /// Scripts want the cursor hidden and locked for mouse-look.
     pub cursor_locked: bool,
     /// Scene requested via `scene.load`, applied at the end of the frame.
     pub requested_scene: Option<String>,
     /// Set by `game.quit()`.
     pub quit_requested: bool,
+    /// Prefab documents and expansions (`world.instantiate`, scene loads).
+    pub prefabs: PrefabCache,
+    /// Decoded assets of an asynchronous scene load waiting for the GPU
+    /// (drained by `SceneRenderer::upload_pending`).
+    pub asset_uploads: AssetUploadQueue,
+    pub(crate) scenes: SceneState,
+    pub(crate) asset_watch: AssetWatch,
+    /// The entity whose script hook is running (attributes sounds started
+    /// by scripts to their entity).
+    pub(crate) current_entity: Option<EntityId>,
+    /// The entity whose script started each voice.
+    pub(crate) voice_owners: HashMap<VoiceId, EntityId>,
     pub(crate) instances: BTreeMap<EntityId, InstanceSlot>,
     pub(crate) pending_destroy: BTreeSet<EntityId>,
-    pub(crate) prefab_cache: HashMap<String, Prefab>,
     pub(crate) last_hit: Option<RayHit>,
     /// Every hit of the last query (`physics.hit_*_at`).
     pub(crate) last_hits: Vec<RayHit>,
@@ -109,6 +141,7 @@ impl GameState {
         assets: Arc<dyn AssetSource>,
         audio: Audio,
     ) -> Self {
+        let prefabs = PrefabCache::new(assets.clone());
         let mut physics = Physics::new(settings.gravity);
         physics.set_mesh_provider(Box::new(crate::physics_meshes::AssetMeshProvider::new(
             assets.clone(),
@@ -125,13 +158,23 @@ impl GameState {
             debug_lines: Vec::new(),
             ui: Vec::new(),
             ui_system: crate::ui::UiSystem::default(),
+            actions: ActionSet::default(),
+            saves: SaveSystem::default(),
+            window: WindowState::default(),
+            rumble_requests: Vec::new(),
             screen_size: Vec2::new(1280.0, 720.0),
+            scale_factor: 1.0,
             cursor_locked: false,
             requested_scene: None,
             quit_requested: false,
+            prefabs,
+            asset_uploads: AssetUploadQueue::default(),
+            scenes: SceneState::default(),
+            asset_watch: AssetWatch::default(),
+            current_entity: None,
+            voice_owners: HashMap::new(),
             instances: BTreeMap::new(),
             pending_destroy: BTreeSet::new(),
-            prefab_cache: HashMap::new(),
             last_hit: None,
             last_hits: Vec::new(),
             collision_layers: CollisionLayers::default(),
@@ -188,16 +231,35 @@ impl GameState {
         }
     }
 
-    /// Loads (and caches) a prefab asset.
-    pub fn prefab(&mut self, path: &str) -> Result<&Prefab, String> {
-        if !self.prefab_cache.contains_key(path) {
-            let text = self.assets.read_string(path).map_err(|e| e.to_string())?;
-            let prefab = Prefab::from_ron(&text).map_err(|e| format!("{path}: {e}"))?;
-            self.prefab_cache.insert(path.to_string(), prefab);
+    /// Loads (and caches) a prefab document.
+    pub fn prefab(&mut self, path: &str) -> Result<Arc<Prefab>, String> {
+        self.prefabs.load(path).map_err(|e| e.to_string())
+    }
+
+    /// Spawns a plain (unlinked) copy of a prefab with nested prefabs
+    /// expanded, its root at `position` with the prefab's rotation and
+    /// scale. Returns the root.
+    pub fn instantiate_prefab(&mut self, path: &str, position: Vec3) -> Result<EntityId, String> {
+        let expanded = self.prefabs.expand(path).map_err(|e| e.to_string())?;
+        let mut t = expanded
+            .root()
+            .and_then(|r| r.record.transform)
+            .unwrap_or_default();
+        t.translation = position;
+        let id = self
+            .prefabs
+            .instantiate(&mut self.world, path, None, Some(t), false)
+            .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// Attributes a voice started by a script to the entity whose hook is
+    /// running, so that a scene change stops it unless that entity is
+    /// persistent.
+    pub(crate) fn track_voice(&mut self, voice: VoiceId) {
+        if let Some(e) = self.current_entity {
+            self.voice_owners.insert(voice, e);
         }
-        self.prefab_cache
-            .get(path)
-            .ok_or_else(|| format!("prefab `{path}` unavailable"))
     }
 
     /// The named collision layers scripts resolve with `physics.layer`.

@@ -149,6 +149,33 @@ fn collect_tints(
     out
 }
 
+/// Physical pixels per logical pixel of the layout.
+fn display_scale(layout: &ComputedLayout) -> f32 {
+    if layout.dpi.is_finite() && layout.dpi > 0.0 {
+        layout.dpi
+    } else {
+        1.0
+    }
+}
+
+/// Converts a text box measured in physical pixels to the HUD's logical pixels (its
+/// `origin` already is); the host scales it back when drawing.
+fn logical(mut tb: UiTextBox, dpi: f32) -> UiTextBox {
+    if dpi == 1.0 {
+        return tb;
+    }
+    let k = 1.0 / dpi;
+    tb.size *= k;
+    tb.style.size *= k;
+    if tb.style.wrap_width.is_finite() {
+        tb.style.wrap_width *= k;
+    }
+    tb.scroll_x *= k;
+    tb.outline = tb.outline.map(|(w, c)| (w * k, c));
+    tb.shadow = tb.shadow.map(|(o, c)| (o * k, c));
+    tb
+}
+
 fn uniform_scale(layout: &ComputedLayout, i: usize) -> f32 {
     let d = layout.nodes[i].xform.matrix2.determinant().abs();
     if d.is_finite() && d > 1e-12 {
@@ -290,7 +317,9 @@ impl Drawer<'_> {
         let node = &layout.nodes[i];
         let e = node.entity;
         let canvas = &layout.canvases[node.canvas];
-        let px = canvas.scale * uniform_scale(layout, i);
+        // Text is laid out at its final *physical* size (wrap points, ellipses and shrink
+        // must match what the host rasterizes) and converted to logical pixels when pushed.
+        let px = canvas.scale * uniform_scale(layout, i) * display_scale(layout);
         if px <= 1e-4 {
             return;
         }
@@ -394,7 +423,10 @@ impl Drawer<'_> {
         } else if tb.style.sections.iter().any(|s| !s.text.is_empty())
             && cmds.len() < crate::hud::MAX_UI_COMMANDS
         {
-            cmds.push(UiCommand::TextBox(Box::new(tb)));
+            cmds.push(UiCommand::TextBox(Box::new(logical(
+                tb,
+                display_scale(layout),
+            ))));
         }
     }
 
@@ -469,7 +501,10 @@ impl Drawer<'_> {
             }
         }
         if tb.style.sections.iter().any(|s| !s.text.is_empty()) {
-            cmds.push(UiCommand::TextBox(Box::new(tb.clone())));
+            cmds.push(UiCommand::TextBox(Box::new(logical(
+                tb.clone(),
+                display_scale(self.layout),
+            ))));
         }
         if f.caret_visible {
             let x = offset.x + caret_px;

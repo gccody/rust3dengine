@@ -31,13 +31,17 @@ immediate-mode HUD. Sizes are in *canvas units*:
 | `ui_canvas.scale_mode` | One canvas unit is… |
 |---|---|
 | `ScaleWithScreenSize` (default) | scaled so `reference_resolution` (default 1920×1080) fills the screen; `match_width_or_height` blends between fitting the width (0) and the height (1) logarithmically. Design once at the reference size. |
-| `ConstantPixelSize` | `scale_factor` physical pixels, whatever the screen. |
-| `ConstantPhysicalSize` | one logical pixel: the display's DPI scale factor × `scale_factor`, so UI has the same physical size on every display. |
+| `ConstantPixelSize` | `scale_factor` physical pixels, whatever the screen and display. |
+| `ConstantPhysicalSize` | `scale_factor` logical pixels (the display's scale factor × `scale_factor` physical pixels), so UI has the same physical size on every display. |
 
-`scale_factor` multiplies every mode (a "UI size" option). Text is always
-rasterized at the final pixel size, so it stays crisp on hi-DPI displays.
-The player uses the window's scale factor; the editor uses
-`EditorCore::ui_dpi_scale` (the viewport's pixels per point).
+`scale_factor` multiplies every mode (a "UI size" option). Like the rest of
+the HUD, retained UI works in *logical* pixels (`ui.screen_size()`, the
+pointer): the host sets `GameState::scale_factor` (`ui.scale_factor()`, the
+window's scale factor in the player and the editor's play view) and scales
+the HUD to physical pixels, so nothing is scaled twice. Text is measured at
+its final physical size and rasterized there, so it stays crisp and wraps
+the same on hi-DPI displays. Edit-mode previews and `ui.layout` use
+`EditorCore::ui_dpi_scale` (the window's scale factor, set by the GUI).
 
 `sort_order` orders canvases (higher on top, also for input). Canvases with a
 negative order are drawn below the immediate-mode HUD, the others above it.
@@ -141,8 +145,11 @@ hooks. See the retained UI section of [scripting-api.md](scripting-api.md).
 A mouse button pressed over a UI element that receives hits is *captured*:
 `input.mouse_down/pressed/released` report it as up until it is released, so
 clicking "Resume" never also fires the gun. The wheel reads as zero while it
-scrolls a scroll view, and every key reads as up while a text field is being
-edited. `ui.pointer_over_ui()` tells scripts whether the pointer is over UI.
+scrolls a scroll view, and every key reads as up (and `input.text()` as
+empty) while a text field is being edited. Input actions see the same
+filtered input, so an action bound to the left mouse button does not fire
+when a button is clicked. Text fields read the typed text hosts push into
+the input (`InputState::push_text`), the same stream scripts read. `ui.pointer_over_ui()` tells scripts whether the pointer is over UI.
 Elements receive hits when they are widgets, scroll views, or images/texts
 with `raycast_target`; `ui_group.blocks_raycasts: false` lets the pointer
 through a whole subtree.
@@ -229,4 +236,5 @@ host renders to. Everything is computed on the CPU deterministically.
 * The text-field clipboard is internal to the game (hosts may sync
   `UiSystem::clipboard` with the OS clipboard); IME composition is shown
   only when committed.
-* Navigation uses fixed keys until input actions land (see `NavBindings`).
+* Navigation reads keys (`NavBindings`: arrows, Tab, Enter/Space, Escape),
+  not yet input actions or gamepad buttons.

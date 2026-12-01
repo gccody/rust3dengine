@@ -1,0 +1,19 @@
+// Input actions of the sandbox (docs/scripting-api.md, "Input actions").
+// Every binding of an action works at the same time, so the player can use
+// the keyboard or any connected gamepad without a settings menu.
+(
+    version: 1,
+    actions: {
+        // Walk: WASD, arrow keys, the left stick or the d-pad.
+        "move": (kind: Vector, bindings: [
+            Keys(up: W, down: S, left: A, right: D),
+            Keys(up: Up, down: Down, left: Left, right: Right),
+            Stick(stick: Left, deadzone: 0.15),
+            Stick(stick: DPad),
+        ]),
+        "jump": (bindings: [Key(Space), Button(South)]),
+        // An analog trigger past half-way counts as a click.
+        "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive, deadzone: 0.1)]),
+        "pause": (bindings: [Key(Escape), Button(Start)]),
+    },
+)

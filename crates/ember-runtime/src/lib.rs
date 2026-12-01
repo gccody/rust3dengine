@@ -2,28 +2,45 @@
 //!
 //! Runs Ember games: the [`Simulation`] game loop (physics, Spark scripts,
 //! lifecycle, audio), the engine's Spark scripting API ([`bindings`]), the
-//! [`animation`] system, the retained game [`ui`], the [`render`] bridge from
-//! the ECS to the wgpu renderer, the `ember-player` executable and game [`export`].
+//! [`animation`] system, the retained game [`ui`], the [`render`] bridge from the ECS to the wgpu
+//! renderer, the `ember-player` executable and game [`export`].
+//!
+//! Platform services for window hosts live here too: [`gamepad`] (gilrs),
+//! [`window_settings`] (fullscreen/resolution/vsync requested by scripts),
+//! [`surface_recovery`] and [`window::watch_device`] (lost surfaces and GPU
+//! devices), and the shipping helpers [`logfile`] (rotating log files) and
+//! [`crash`] (crash reports).
 
 pub mod animation;
 pub mod bindings;
 pub mod bindings_animation;
 pub mod bindings_audio;
+mod bindings_input;
+pub mod bindings_lookdev;
 mod bindings_physics;
+mod bindings_platform;
+mod bindings_save;
+mod bindings_scene;
 pub mod bindings_ui;
+pub mod crash;
 pub mod display;
 pub mod export;
+pub mod gamepad;
 pub mod hud;
 pub mod input_map;
 pub mod log;
+pub mod logfile;
 pub mod messages;
 pub mod physics_meshes;
 pub mod render;
+pub mod scene_manager;
 pub mod scripts;
 pub mod simulation;
 pub mod state;
+pub mod surface_recovery;
 pub mod ui;
 pub mod window;
+pub mod window_settings;
 
 pub use log::{EngineLog, LogEntry, LogLevel};
 pub use messages::MessageStats;

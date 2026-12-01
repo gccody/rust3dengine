@@ -1,0 +1,416 @@
+//! Spark bindings for gamepads (`gamepad.*`), input actions
+//! (`input.action_*`, rebinding) and typed text (`input.text`).
+//!
+//! Edge queries (`*_pressed`, `*_released`, actions) answer from the layer
+//! of the running hook: the frame layer in `on_update`, the fixed-step
+//! layer in `on_fixed_update` and collision hooks (see
+//! [`ember_core::input`]).
+
+use ember_core::actions::{ActionSample, Binding, pressed_binding};
+use ember_core::glam::Vec2;
+use ember_core::input::{GamepadAxis, GamepadButton, InputState, MAX_GAMEPADS, apply_text_edits};
+use spark::{HostRegistry, Type, Value};
+
+use crate::bindings::{float, int, string, unit};
+use crate::gamepad::{MAX_RUMBLE_REQUESTS, MAX_RUMBLE_SECONDS, RumbleRequest};
+use crate::state::GameState;
+
+/// Longest string `input.edit_text` produces.
+pub const MAX_EDIT_CHARS: i64 = 4096;
+
+macro_rules! reg {
+    ($e:expr) => {
+        $e.map_err(|e| e.to_string())?
+    };
+}
+
+fn pad(args: &[Value], i: usize) -> Result<u32, String> {
+    let v = int(args, i)?;
+    u32::try_from(v)
+        .ok()
+        .filter(|p| *p < MAX_GAMEPADS)
+        .ok_or_else(|| {
+            format!(
+                "gamepad id must be 0-{}, got {v}",
+                MAX_GAMEPADS.saturating_sub(1)
+            )
+        })
+}
+
+fn button(args: &[Value], i: usize) -> Result<GamepadButton, String> {
+    let name = string(args, i)?;
+    GamepadButton::from_name(name).ok_or_else(|| {
+        let names: Vec<&str> = GamepadButton::ALL.iter().map(|b| b.name()).collect();
+        format!(
+            "unknown gamepad button `{name}` (expected one of {})",
+            names.join(", ")
+        )
+    })
+}
+
+fn axis(args: &[Value], i: usize) -> Result<GamepadAxis, String> {
+    let name = string(args, i)?;
+    GamepadAxis::from_name(name).ok_or_else(|| {
+        let names: Vec<&str> = GamepadAxis::ALL.iter().map(|a| a.name()).collect();
+        format!(
+            "unknown gamepad axis `{name}` (expected one of {})",
+            names.join(", ")
+        )
+    })
+}
+
+fn action(s: &GameState, args: &[Value]) -> Result<ActionSample, String> {
+    let name = string(args, 0)?;
+    s.actions
+        .sample(name, s.input.in_fixed_context())
+        .map_err(|e| e.to_string())
+}
+
+fn binding_list(bindings: &[Binding]) -> Value {
+    Value::array(
+        bindings
+            .iter()
+            .map(|b| Value::str(&b.to_string()))
+            .collect(),
+    )
+}
+
+fn stick(input: &InputState, pad: u32, which: &str) -> Result<Vec2, String> {
+    let (x, y) = match which.to_ascii_lowercase().as_str() {
+        "left" => (GamepadAxis::LeftX, GamepadAxis::LeftY),
+        "right" => (GamepadAxis::RightX, GamepadAxis::RightY),
+        other => {
+            return Err(format!("unknown stick `{other}` (expected left or right)"));
+        }
+    };
+    Ok(Vec2::new(
+        input.gamepad_axis(pad, x),
+        input.gamepad_axis(pad, y),
+    ))
+}
+
+/// Registers the bindings.
+pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    register_gamepad(r)?;
+    register_actions(r)?;
+    register_text(r)?;
+    Ok(())
+}
+
+fn register_gamepad(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "gamepad",
+        "connected",
+        &[],
+        Type::array(Type::Int),
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::array(
+                s.input
+                    .gamepads()
+                    .into_iter()
+                    .map(|p| Value::Int(i64::from(p)))
+                    .collect(),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "is_connected",
+        &[Type::Int],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| { Ok(Value::Bool(s.input.gamepad_connected(pad(a, 0)?))) }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "just_connected",
+        &[Type::Int],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(s.input.gamepad_just_connected(pad(a, 0)?)))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "just_disconnected",
+        &[Type::Int],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(s.input.gamepad_just_disconnected(pad(a, 0)?)))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "name",
+        &[Type::Int],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::str(s.input.gamepad_name(pad(a, 0)?).unwrap_or("")))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "button_down",
+        &[Type::Int, Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(
+                s.input.gamepad_button_down(pad(a, 0)?, button(a, 1)?),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "button_pressed",
+        &[Type::Int, Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(
+                s.input.gamepad_button_pressed(pad(a, 0)?, button(a, 1)?),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "button_released",
+        &[Type::Int, Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(
+                s.input.gamepad_button_released(pad(a, 0)?, button(a, 1)?),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "any_pressed",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(
+                s.input.any_gamepad_button_pressed(button(a, 0)?),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "axis",
+        &[Type::Int, Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Float(f64::from(
+                s.input.gamepad_axis(pad(a, 0)?, axis(a, 1)?),
+            )))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "stick",
+        &[Type::Int, Type::Str, Type::Float],
+        Type::Vec2,
+        |s: &mut GameState, a: &[Value]| {
+            let raw = stick(&s.input, pad(a, 0)?, string(a, 1)?)?;
+            let dz = float(a, 2)?;
+            if !(dz.is_finite()
+                && (0.0..=f64::from(ember_core::actions::MAX_DEADZONE)).contains(&dz))
+            {
+                return Err(format!(
+                    "deadzone must be between 0 and {}, got {dz}",
+                    ember_core::actions::MAX_DEADZONE
+                ));
+            }
+            Ok(Value::Vec2(ember_core::actions::radial_deadzone(
+                raw, dz as f32,
+            )))
+        }
+    ));
+    reg!(r.function(
+        "gamepad",
+        "rumble",
+        &[Type::Int, Type::Float, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let pad = pad(a, 0)?;
+            let strength = float(a, 1)?;
+            let seconds = float(a, 2)?;
+            if !strength.is_finite() || !seconds.is_finite() {
+                return Err("rumble strength and duration must be finite".into());
+            }
+            if !(0.0..=MAX_RUMBLE_SECONDS).contains(&seconds) {
+                return Err(format!(
+                    "rumble duration must be 0-{MAX_RUMBLE_SECONDS} seconds, got {seconds}"
+                ));
+            }
+            // Pads without force feedback (and hosts without gamepads)
+            // ignore the request; disconnected pads are not an error.
+            if s.input.gamepad_connected(pad) && s.rumble_requests.len() < MAX_RUMBLE_REQUESTS {
+                s.rumble_requests.push(RumbleRequest {
+                    pad,
+                    strength: strength.clamp(0.0, 1.0) as f32,
+                    seconds,
+                });
+            }
+            unit()
+        }
+    ));
+    Ok(())
+}
+
+fn register_actions(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "input",
+        "has_action",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(s.actions.map().get(string(a, 0)?).is_some()))
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "action_down",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| { Ok(Value::Bool(action(s, a)?.down)) }
+    ));
+    reg!(r.function(
+        "input",
+        "action_pressed",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| { Ok(Value::Bool(action(s, a)?.pressed)) }
+    ));
+    reg!(r.function(
+        "input",
+        "action_released",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| { Ok(Value::Bool(action(s, a)?.released)) }
+    ));
+    reg!(r.function(
+        "input",
+        "action_value",
+        &[Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| { Ok(Value::Float(f64::from(action(s, a)?.value))) }
+    ));
+    reg!(r.function(
+        "input",
+        "action_vector",
+        &[Type::Str],
+        Type::Vec2,
+        |s: &mut GameState, a: &[Value]| { Ok(Value::Vec2(action(s, a)?.vector)) }
+    ));
+    reg!(r.function(
+        "input",
+        "action_bindings",
+        &[Type::Str],
+        Type::array(Type::Str),
+        |s: &mut GameState, a: &[Value]| {
+            let b = s
+                .actions
+                .bindings(string(a, 0)?)
+                .map_err(|e| e.to_string())?;
+            Ok(binding_list(b))
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "add_binding",
+        &[Type::Str, Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let binding = Binding::parse(string(a, 1)?).map_err(|e| e.to_string())?;
+            s.actions
+                .add_binding(string(a, 0)?, binding)
+                .map_err(|e| e.to_string())?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "remove_binding",
+        &[Type::Str, Type::Int],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let index = int(a, 1)?;
+            let index = usize::try_from(index)
+                .map_err(|_| format!("binding index must be >= 0, got {index}"))?;
+            s.actions
+                .remove_binding(string(a, 0)?, index)
+                .map_err(|e| e.to_string())?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "clear_bindings",
+        &[Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            s.actions
+                .clear_bindings(string(a, 0)?)
+                .map_err(|e| e.to_string())?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "reset_bindings",
+        &[],
+        Type::Unit,
+        |s: &mut GameState, _a: &[Value]| {
+            s.actions.reset_bindings();
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "pressed_binding",
+        &[],
+        Type::Str,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::str(
+                &pressed_binding(&s.input)
+                    .map(|b| b.to_string())
+                    .unwrap_or_default(),
+            ))
+        }
+    ));
+    Ok(())
+}
+
+fn register_text(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "input",
+        "text",
+        &[],
+        Type::Str,
+        |s: &mut GameState, _a: &[Value]| {
+            // Text typed into a UI text field is not also typed into the game.
+            if s.ui_system.keyboard_captured() {
+                return Ok(Value::str(""));
+            }
+            Ok(Value::str(&s.input.text()))
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "edit_text",
+        &[Type::Str, Type::Int],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let current = string(a, 0)?;
+            let max = int(a, 1)?;
+            if !(0..=MAX_EDIT_CHARS).contains(&max) {
+                return Err(format!("max_chars must be 0-{MAX_EDIT_CHARS}, got {max}"));
+            }
+            let stream = if s.ui_system.keyboard_captured() {
+                ""
+            } else {
+                s.input.text_stream()
+            };
+            Ok(Value::str(&apply_text_edits(current, stream, max as usize)))
+        }
+    ));
+    Ok(())
+}

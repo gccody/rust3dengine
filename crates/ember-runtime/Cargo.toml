@@ -32,6 +32,7 @@ env_logger.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 pollster.workspace = true
+gilrs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

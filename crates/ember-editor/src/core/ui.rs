@@ -462,6 +462,15 @@ impl EditorCore {
         }
     }
 
+    /// The default display scale factor for layout queries: the running game's, or
+    /// [`EditorCore::ui_dpi_scale`].
+    pub fn ui_default_dpi(&self) -> f32 {
+        match &self.play {
+            Some(p) => p.sim.state.scale_factor,
+            None => self.ui_dpi_scale,
+        }
+    }
+
     /// Lays out the active world's UI for a `screen`-pixel game view at DPI scale `dpi`.
     pub fn ui_layout(&self, screen: Vec2, dpi: f32) -> ComputedLayout {
         let world = self.active_world();
@@ -719,7 +728,7 @@ impl EditorCore {
             "pointer_over_ui": ui.pointer_over_ui(),
             "keyboard_captured": ui.keyboard_captured(),
             "text_edit": ui.text_edit().map(|(caret, (a, b))| json!({"caret": caret, "selection": [a, b]})),
-            "dpi": ui.dpi_scale(),
+            "dpi": play.sim.state.scale_factor,
             "events": events,
         }))
     }
@@ -732,15 +741,5 @@ impl EditorCore {
             .ok_or_else(|| super::EditorError::State("not in play mode".into()))?;
         let state = &mut play.sim.state;
         state.ui_system.set_focus(&state.world, id).map_err(invalid)
-    }
-
-    /// Play mode: types text into the focused text field (as the window's text input would).
-    pub fn ui_type_text(&mut self, text: &str) -> EditorResult<()> {
-        let play = self
-            .play
-            .as_mut()
-            .ok_or_else(|| super::EditorError::State("not in play mode".into()))?;
-        play.sim.state.ui_system.push_text(text);
-        Ok(())
     }
 }

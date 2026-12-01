@@ -90,11 +90,21 @@ fn screen_size(state: &GameState) -> Vec2 {
     }
 }
 
+/// The display scale factor the host set (physical pixels per logical pixel).
+fn scale_factor(state: &GameState) -> f32 {
+    let s = state.scale_factor;
+    if s.is_finite() && s > 0.0 {
+        s.clamp(0.25, 8.0)
+    } else {
+        1.0
+    }
+}
+
 fn recompute(state: &mut GameState) -> ComputedLayout {
     let camera = crate::render::game_camera(&state.world);
     let params = LayoutParams {
         screen: screen_size(state),
-        dpi: state.ui_system.dpi,
+        dpi: scale_factor(state),
         camera: &camera,
     };
     compute_layout(
@@ -122,11 +132,12 @@ pub fn begin_frame(state: &mut GameState) {
     }
 
     let screen = screen_size(state);
-    let sys = &state.ui_system;
-    let stale = sys
+    let dpi = scale_factor(state);
+    let stale = state
+        .ui_system
         .layout
         .as_ref()
-        .is_none_or(|l| l.screen != screen || l.dpi != sys.dpi);
+        .is_none_or(|l| l.screen != screen || l.dpi != dpi);
     if stale {
         let l = recompute(state);
         state.ui_system.layout = Some(l);
@@ -138,7 +149,6 @@ pub fn begin_frame(state: &mut GameState) {
     process(state, &layout, &mut events);
     state.ui_system.events = events;
     state.ui_system.layout = Some(layout);
-    state.ui_system.text_input.clear();
 }
 
 fn process(state: &mut GameState, layout: &ComputedLayout, events: &mut Vec<UiEvent>) {
@@ -484,7 +494,8 @@ fn edit_text(
     events: &mut Vec<UiEvent>,
 ) {
     let Some(field) = sys.focus else { return };
-    let typed = std::mem::take(&mut sys.text_input);
+    // `text()` leaves out Backspace characters: the Backspace key is handled below.
+    let typed = input.text();
     let ctrl = input.key_down(Key::Control) || input.key_down(Key::Super);
     let shift = input.key_down(Key::Shift);
     let mut changed = false;
@@ -735,7 +746,8 @@ pub fn end_frame(state: &mut GameState) {
             sys.field_font = sys.resources.fonts.get(assets.as_ref(), &t.font);
             let px = layout
                 .node(field.text_entity)
-                .map_or(1.0, |n| layout.canvases[n.canvas].scale);
+                .map_or(1.0, |n| layout.canvases[n.canvas].scale)
+                * layout.dpi;
             sys.field_font_px = t.size.max(0.0) * px;
         }
     }

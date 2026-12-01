@@ -49,6 +49,8 @@ pub struct Palette {
     pub axis_y: Color32,
     /// Z axis.
     pub axis_z: Color32,
+    /// Linked prefab instances (names, markers, override strips).
+    pub prefab: Color32,
 }
 
 /// The editor palette (dark).
@@ -70,6 +72,7 @@ pub const PALETTE: Palette = Palette {
     axis_x: Color32::from_rgb(0xe5, 0x4d, 0x4d),
     axis_y: Color32::from_rgb(0x6c, 0xc2, 0x4a),
     axis_z: Color32::from_rgb(0x4a, 0x86, 0xe8),
+    prefab: Color32::from_rgb(0x6c, 0xb4, 0xf5),
 };
 
 /// Base UI font size in points.

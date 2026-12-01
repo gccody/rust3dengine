@@ -44,6 +44,7 @@ fn forward_game_input(
     viewport: Rect,
 ) {
     let Some(play) = &mut core.play else { return };
+    let game_scale = ui.game_scale.max(0.25);
     let locked = play.sim.state.cursor_locked;
     let input = &mut play.sim.state.input;
     ctx.input(|i| {
@@ -87,6 +88,7 @@ fn forward_game_input(
                 egui::Event::MouseWheel { delta, .. } => {
                     input.add_scroll(Vec2::new(delta.x, delta.y))
                 }
+                egui::Event::Text(text) => input.push_text(text),
                 _ => {}
             }
         }
@@ -102,8 +104,12 @@ fn forward_game_input(
             }
         }
         if let Some(p) = i.pointer.latest_pos() {
-            let ppp = i.pixels_per_point;
-            let pos = Vec2::new((p.x - viewport.min.x) * ppp, (p.y - viewport.min.y) * ppp);
+            // Logical pixels, like `ui.screen_size()` and the HUD.
+            let to_game = i.pixels_per_point / game_scale;
+            let pos = Vec2::new(
+                (p.x - viewport.min.x) * to_game,
+                (p.y - viewport.min.y) * to_game,
+            );
             if locked {
                 input.set_mouse_position_only(pos);
             } else {
@@ -111,6 +117,23 @@ fn forward_game_input(
             }
         }
     });
+}
+
+/// Menu label of a render mode.
+pub fn debug_view_label(v: ember_runtime::renderer::DebugView) -> &'static str {
+    use ember_runtime::renderer::DebugView as D;
+    match v {
+        D::Lit => "Lit",
+        D::Unlit => "Unlit (base color)",
+        D::LightingOnly => "Lighting only",
+        D::Normals => "Normals",
+        D::Roughness => "Roughness",
+        D::Metallic => "Metallic",
+        D::AmbientOcclusion => "Ambient occlusion",
+        D::Wireframe => "Wireframe",
+        D::Overdraw => "Overdraw",
+        D::LightComplexity => "Light complexity",
+    }
 }
 
 /// Scene objects that have no mesh but need a clickable icon.
@@ -561,7 +584,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
 
-    // ---- Context menu.
+    // ---- Context menu (on what was right-clicked).
+    if response.secondary_clicked()
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        match hovered_icon {
+            Some(id) if !core.selection.contains(id) => core.selection.set(Some(id)),
+            Some(_) => {}
+            None => ui.actions.push(Action::PickForMenu { pos: to_local(p) }),
+        }
+    }
     response.context_menu(|m| {
         if let Some(id) = core.selection.primary() {
             super::hierarchy::context_menu(m, core, ui, id);
@@ -833,6 +865,19 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                     snap_resp.context_menu(|m| {
                         m.label(RichText::new("Snap increments").strong());
                         let mut changed = false;
+                        m.horizontal(|m| {
+                            m.label(RichText::new("Move").small().color(PALETTE.text_dim));
+                            for v in [0.1f32, 0.25, 0.5, 1.0, 2.0] {
+                                let on = (ui.prefs.snap_translate - v).abs() < 1e-4;
+                                if m.add(egui::Button::new(format!("{v}")).selected(on))
+                                    .clicked()
+                                {
+                                    ui.prefs.snap_translate = v;
+                                    ui.snap = true;
+                                    changed = true;
+                                }
+                            }
+                        });
                         changed |= widgets::f32_row(
                             m,
                             "Move",
@@ -875,6 +920,21 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                         m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
                         m.checkbox(&mut ui.view.stats, "Statistics");
                         m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
+                        m.separator();
+                        m.label(
+                            RichText::new("Render mode")
+                                .small()
+                                .color(PALETTE.text_faint),
+                        );
+                        for (i, v) in ember_runtime::renderer::DebugView::ALL.iter().enumerate() {
+                            let selected = usize::from(ui.view.debug_view) == i;
+                            if m.add(egui::Button::new(debug_view_label(*v)).selected(selected))
+                                .clicked()
+                            {
+                                ui.view.debug_view = i as u8;
+                                m.close();
+                            }
+                        }
                         m.separator();
                         m.label(RichText::new("Camera").small().color(PALETTE.text_faint));
                         let mut changed = false;
@@ -1369,6 +1429,18 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_render_mode_has_a_distinct_label() {
+        let labels: Vec<&str> = ember_runtime::renderer::DebugView::ALL
+            .iter()
+            .map(|v| debug_view_label(*v))
+            .collect();
+        for (i, a) in labels.iter().enumerate() {
+            assert!(!labels[i + 1..].contains(a), "{a}");
+        }
+        assert!(ember_runtime::renderer::DebugView::ALL.len() <= u8::MAX as usize);
+    }
 
     #[test]
     fn icons_for_scene_objects() {

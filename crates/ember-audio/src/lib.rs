@@ -230,6 +230,39 @@ pub const MIN_PITCH: f32 = 0.05;
 /// Highest playback rate accepted by [`Audio::set_voice_pitch`].
 pub const MAX_PITCH: f32 = 8.0;
 
+/// A sound clip decoded (or, for long clips, probed and validated for
+/// streaming) by [`decode_clip`] and cached with [`Audio::insert_clip`].
+/// Decoding is the expensive part of loading a sound and needs no audio
+/// device, so loaders run it off the main thread.
+pub struct DecodedClip(Clip);
+
+impl std::fmt::Debug for DecodedClip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedClip")
+            .field("duration", &self.0.duration)
+            .field("streamed", &self.0.streamed())
+            .finish()
+    }
+}
+
+/// Decodes a clip (wav, ogg, mp3, flac) from encoded bytes. Thread-safe.
+/// Clips at least `stream_min_seconds` long (see
+/// [`AudioConfig::stream_min_seconds`]) are validated and kept encoded for
+/// streaming instead, as [`Audio::load_clip`] does.
+pub fn decode_clip(
+    path: &str,
+    bytes: Vec<u8>,
+    stream_min_seconds: f64,
+) -> Result<DecodedClip, AudioError> {
+    clip::load(
+        path,
+        ClipSource::Bytes(bytes),
+        LoadMode::Auto,
+        stream_min_seconds,
+    )
+    .map(DecodedClip)
+}
+
 /// Converts linear amplitude to decibels (silence, -60 dB, at or below
 /// 0.001).
 pub fn linear_to_db(volume: f32) -> f32 {
@@ -765,6 +798,34 @@ impl Audio {
         clip.keep_loaded = keep;
         self.clips.insert(path.to_string(), clip);
         Ok(())
+    }
+
+    /// Caches a clip prepared with [`decode_clip`] (possibly on another
+    /// thread) under `path`. Like [`Audio::load_clip_from`] it replaces an
+    /// existing entry (keeping its pin) unless voices still play it.
+    pub fn insert_clip(&mut self, path: &str, clip: DecodedClip) -> Result<(), AudioError> {
+        let voices = self.clip_voice_count(path);
+        if voices > 0 {
+            return Err(AudioError::ClipInUse {
+                path: path.to_string(),
+                voices,
+            });
+        }
+        let mut clip = clip.0;
+        clip.keep_loaded = self.clips.get(path).is_some_and(|c| c.keep_loaded);
+        self.clips.insert(path.to_string(), clip);
+        Ok(())
+    }
+
+    /// Clip length from which [`LoadMode::Auto`] streams instead of decoding
+    /// (pass it to [`decode_clip`]).
+    pub fn stream_min_seconds(&self) -> f64 {
+        self.stream_min_seconds
+    }
+
+    /// `true` if a loaded clip is pinned with [`Audio::set_clip_keep_loaded`].
+    pub fn is_clip_kept_loaded(&self, path: &str) -> bool {
+        self.clips.get(path).is_some_and(|c| c.keep_loaded)
     }
 
     /// Returns `true` if the clip is loaded.

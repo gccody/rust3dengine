@@ -282,6 +282,16 @@ fn agent_builds_and_plays_a_game() {
         let screenshot_ok = shot.is_ok();
         if let Ok(v) = &shot {
             assert!(std::path::Path::new(v["path"].as_str().unwrap()).is_file());
+            // Every debug view renders through the headless host.
+            let views = call(&mut c, "render.debug_views", json!({}));
+            for view in views["views"].as_array().unwrap() {
+                let shot = call(
+                    &mut c,
+                    "render.screenshot",
+                    json!({"path": format!("shots/{}.png", view.as_str().unwrap()), "width": 96, "height": 64, "camera": "editor", "view": view}),
+                );
+                assert!(std::path::Path::new(shot["path"].as_str().unwrap()).is_file());
+            }
         }
 
         call(&mut c, "play.stop", json!({}));
@@ -699,4 +709,334 @@ fn agent_builds_and_plays_a_ui_menu() {
         );
         assert!(c.call("input.text", json!({"text": "x"})).unwrap().is_err());
     });
+}
+
+#[test]
+fn agent_works_with_linked_prefabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let project = dir.path().to_path_buf();
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let id = |v: &Value| v["id"].as_u64().unwrap();
+        let err = |c: &mut RpcClient, method: &str, params: Value| -> i64 {
+            c.call(method, params).unwrap().unwrap_err().code
+        };
+        let tower = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Tower", "components": {"mesh_renderer": {}}}),
+        ));
+        let flag = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Flag", "parent": tower, "components": {"point_light": {"range": 2.0}}}),
+        ));
+
+        // Create: the tower becomes a linked instance of the new prefab.
+        let path = call(
+            &mut c,
+            "prefab.create",
+            json!({"id": tower, "path": "prefabs/tower.prefab.ron"}),
+        )["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let info_root = call(&mut c, "prefab.info", json!({"id": tower}));
+        assert_eq!(info_root["linked"], true);
+        assert_eq!(info_root["is_root"], true);
+        assert_eq!(info_root["path"], json!(path));
+        assert_eq!(info_root["overrides"], 0);
+        let info_flag = call(&mut c, "prefab.info", json!({"id": flag}));
+        assert_eq!(info_flag["root"], json!(tower));
+        assert_eq!(info_flag["key"], "2");
+        assert_eq!(
+            err(
+                &mut c,
+                "prefab.create",
+                json!({"id": tower, "path": "prefabs/t.txt"})
+            ),
+            codes::INVALID_PARAMS
+        );
+
+        // A second, linked instance.
+        let copy = id(&call(
+            &mut c,
+            "prefab.instantiate",
+            json!({"path": path, "position": [6, 0, 0]}),
+        ));
+        let instances = call(&mut c, "prefab.instances", json!({"path": path}));
+        assert_eq!(
+            instances,
+            json!([{"id": tower, "direct": true}, {"id": copy, "direct": true}])
+        );
+
+        // Override the flag's range on the tower; list it.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": flag, "component": "point_light", "value": {"range": 9.0}}),
+        );
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": tower, "component": "name", "value": "Tall Tower"}),
+        );
+        let overrides = call(&mut c, "prefab.overrides", json!({"id": flag}));
+        let list = overrides.as_array().unwrap();
+        assert!(list.iter().any(|o| o["component"] == "point_light"
+            && o["kind"] == "modified"
+            && o["fields"] == json!(["range"])));
+        assert!(list.iter().any(|o| o["component"] == "name"));
+
+        // Apply only the point light: the copy follows, the name does not.
+        let applied = call(
+            &mut c,
+            "prefab.apply",
+            json!({"id": tower, "key": "2", "component": "point_light"}),
+        );
+        assert_eq!(applied["applied"], 1);
+        let copy_flag = call(&mut c, "entity.children", json!({"id": copy}))["ids"][0]
+            .as_u64()
+            .unwrap();
+        let range = |c: &mut RpcClient, e: u64| {
+            call(
+                c,
+                "component.get",
+                json!({"id": e, "component": "point_light"}),
+            )["range"]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(range(&mut c, copy_flag), 9.0);
+        let prefab_text = std::fs::read_to_string(project.join(&path)).unwrap();
+        assert!(prefab_text.contains("range: 9.0"), "{prefab_text}");
+        // Undo restores the prefab file and the copy.
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(range(&mut c, copy_flag), 2.0);
+        assert!(
+            std::fs::read_to_string(project.join(&path))
+                .unwrap()
+                .contains("range: 2.0")
+        );
+        call(&mut c, "history.redo", json!({}));
+        assert_eq!(range(&mut c, copy_flag), 9.0);
+
+        // Revert the name override.
+        let reverted = call(
+            &mut c,
+            "prefab.revert",
+            json!({"id": tower, "component": "name"}),
+        );
+        assert_eq!(reverted["reverted"], 1);
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": tower}))["name"],
+            "Tower"
+        );
+        assert_eq!(
+            err(
+                &mut c,
+                "prefab.revert",
+                json!({"id": tower, "component": "warp_drive"})
+            ),
+            codes::INVALID_PARAMS
+        );
+
+        // Edit the prefab itself; saving updates both instances.
+        let root = call(&mut c, "prefab.edit", json!({"path": path}))["root"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            call(&mut c, "editor.info", json!({}))["prefab_mode"],
+            json!(path)
+        );
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": root, "component": "tags", "value": ["tower"]}),
+        );
+        call(&mut c, "prefab.save", json!({}));
+        call(&mut c, "prefab.close", json!({}));
+        assert_eq!(
+            call(&mut c, "editor.info", json!({}))["prefab_mode"],
+            Value::Null
+        );
+        assert_eq!(
+            call(&mut c, "entity.find", json!({"tag": "tower"})),
+            json!([tower, copy])
+        );
+        assert!(c.call("prefab.save", json!({})).unwrap().is_err());
+
+        // Writing the prefab file through the API propagates (undoably).
+        let text = call(&mut c, "asset.read", json!({"path": path}))["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": path, "text": text.replace("\"Flag\"", "\"Banner\"")}),
+        );
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": copy_flag}))["name"],
+            "Banner"
+        );
+        // An external edit is picked up by polling.
+        std::fs::write(project.join(&path), text.replace("\"Flag\"", "\"Pennant\"")).unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(project.join(&path))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+            .unwrap();
+        let changed = call(&mut c, "asset.poll", json!({}))["changed"].clone();
+        assert_eq!(changed, json!([path]));
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": copy_flag}))["name"],
+            "Pennant"
+        );
+
+        // Save: the scene stores the instances compactly.
+        call(&mut c, "scene.save", json!({}));
+        let scene = std::fs::read_to_string(project.join("scenes/main.scene.ron")).unwrap();
+        assert!(scene.contains("prefab_instance"));
+        assert!(!scene.contains("Pennant"));
+
+        // Unpack breaks the link; undo restores it.
+        let nested = call(&mut c, "prefab.unpack", json!({"id": copy}));
+        assert_eq!(nested["nested"], json!([]));
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": copy}))["linked"],
+            false
+        );
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": copy}))["linked"],
+            true
+        );
+        assert_eq!(
+            err(&mut c, "prefab.unpack", json!({"id": copy_flag})),
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            err(&mut c, "prefab.overrides", json!({"id": 999_999})),
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            err(
+                &mut c,
+                "prefab.edit",
+                json!({"path": "prefabs/missing.prefab.ron"})
+            ),
+            codes::INVALID_PARAMS
+        );
+    });
+}
+
+/// An agent tests a gamepad-driven game headless: input actions from
+/// `input.ron`, simulated pads and typed text, and the play-mode save store.
+#[test]
+fn agent_drives_gamepads_actions_text_and_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let project = dir.path().to_path_buf();
+
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "input.ron", "text": "(actions: {\"jump\": (bindings: [Key(Space), Button(South)]), \"move\": (kind: Vector, bindings: [Stick(stick: Left, deadzone: 0.1)])})"}),
+        );
+        let cube = call(&mut c, "entity.find", json!({"name": "Cube"}))[0]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "script.write",
+            json!({
+                "path": "scripts/hero.spk",
+                "source": "export var jumps: int = 0\nexport var mx: float = 0.0\nexport var name: str = \"\"\nfn on_update(dt: float) {\n    if input.action_pressed(\"jump\") {\n        jumps += 1\n        save.set_int(\"jumps\", jumps)\n        save.commit(\"auto\")\n    }\n    mx = input.action_vector(\"move\").x\n    name = input.edit_text(name, 12)\n}\n"
+            }),
+        );
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": cube, "component": "script", "value": {"path": "scripts/hero.spk"}}),
+        );
+
+        // Gamepads need play mode.
+        assert!(c.call("input.gamepad_connect", json!({})).unwrap().is_err());
+        call(&mut c, "play.start", json!({}));
+        assert_eq!(call(&mut c, "save.mode", json!({}))["mode"], "memory");
+        let pad = call(&mut c, "input.gamepad_connect", json!({"name": "Bot Pad"}))["pad"]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "input.gamepad_button",
+            json!({"pad": pad, "button": "A", "down": true}),
+        );
+        call(
+            &mut c,
+            "input.gamepad_axis",
+            json!({"pad": pad, "axis": "LeftX", "value": 1.0}),
+        );
+        call(&mut c, "input.text", json!({"text": "Bob\u{8}x"}));
+        call(&mut c, "play.step", json!({"frames": 2}));
+        let action = call(&mut c, "input.action", json!({"name": "jump"}));
+        assert_eq!(action["down"], true);
+        assert_eq!(action["bindings"], json!(["key:Space", "button:South"]));
+        assert!(
+            c.call("input.action", json!({"name": "fly"}))
+                .unwrap()
+                .is_err()
+        );
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(fields["mx"], json!(1.0), "full stick deflection");
+        // Unplug while held: one release, the action goes up.
+        call(&mut c, "input.gamepad_disconnect", json!({"pad": pad}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        assert_eq!(
+            call(&mut c, "input.action", json!({"name": "jump"}))["down"],
+            false
+        );
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(fields["jumps"], json!(1));
+        assert_eq!(fields["mx"], json!(0.0), "the stick left with the pad");
+        assert_eq!(fields["name"], json!("Box"));
+
+        // The save went to the in-memory store, not to disk.
+        assert_eq!(
+            call(&mut c, "save.list", json!({}))["slots"],
+            json!(["auto"])
+        );
+        let read = call(&mut c, "save.read", json!({"slot": "auto"}));
+        assert_eq!(read["values"]["jumps"], json!({"type": "int", "value": 1}));
+        call(&mut c, "play.stop", json!({}));
+        assert_eq!(
+            call(&mut c, "save.list", json!({}))["slots"],
+            json!(["auto"])
+        );
+        assert_eq!(call(&mut c, "save.clear", json!({}))["deleted"], json!(1));
+        let hostile = format!("..{0}..{0}etc{0}passwd", '/');
+        assert!(
+            c.call("save.read", json!({"slot": hostile}))
+                .unwrap()
+                .is_err()
+        );
+        let methods = call(&mut c, "rpc.methods", json!({}));
+        assert!(
+            methods
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "input.gamepad_axis")
+        );
+    });
+    assert!(!project.join(".ember").join("saves").exists());
 }

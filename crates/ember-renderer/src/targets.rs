@@ -1,4 +1,10 @@
 //! Size- and settings-dependent GPU resources, recreated lazily when they change.
+//!
+//! With MSAA the prepass and forward pass render into multisampled depth, normal and HDR
+//! targets; the HDR target resolves in hardware at the end of the forward pass, and a small
+//! fullscreen pass resolves depth and normals (nearest sample) into the single-sample targets
+//! that SSAO, the blur, eye adaptation, debug lines and the wireframe overlay read. Without
+//! MSAA those single-sample targets are rendered directly.
 
 use crate::gpu_util::{AO_FORMAT, DEPTH_FORMAT, HDR_FORMAT, LDR_FORMAT, NORMAL_FORMAT};
 use crate::pipelines::{Pipelines, Samplers};
@@ -10,20 +16,20 @@ const BLOOM_MAX_MIPS: u32 = 6;
 fn target(
     device: &wgpu::Device,
     label: &str,
-    width: u32,
-    height: u32,
+    size: (u32, u32),
     format: wgpu::TextureFormat,
     mips: u32,
+    samples: u32,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
-            width,
-            height,
+            width: size.0,
+            height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: mips,
-        sample_count: 1,
+        sample_count: samples,
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -31,7 +37,7 @@ fn target(
     })
 }
 
-fn bind_group(
+pub(crate) fn bind_group(
     device: &wgpu::Device,
     label: &str,
     layout: &wgpu::BindGroupLayout,
@@ -58,8 +64,18 @@ pub(crate) struct BloomChain {
     pub mip_views: Vec<wgpu::TextureView>,
     /// Prefilter reads the HDR target.
     pub prefilter_group: wgpu::BindGroup,
-    /// `down_groups[i]` reads mip `i` (used to render mip `i + 1`).
+    /// `mip_groups[i]` reads mip `i`.
     pub mip_groups: Vec<wgpu::BindGroup>,
+}
+
+/// Multisampled render targets (MSAA on).
+#[derive(Debug)]
+pub(crate) struct MsaaTargets {
+    pub depth_view: wgpu::TextureView,
+    pub normal_view: wgpu::TextureView,
+    pub hdr_view: wgpu::TextureView,
+    /// Reads the multisampled depth and normals for the resolve pass.
+    pub resolve_group: wgpu::BindGroup,
 }
 
 /// Screen-size dependent render targets.
@@ -67,27 +83,33 @@ pub(crate) struct BloomChain {
 pub(crate) struct Targets {
     pub width: u32,
     pub height: u32,
+    pub samples: u32,
+    /// Single-sample (resolved with MSAA) scene depth.
     pub depth_view: wgpu::TextureView,
+    /// Single-sample (resolved with MSAA) view-space normals.
     pub normal_view: wgpu::TextureView,
+    /// Single-sample (resolve target with MSAA) HDR scene color.
     pub hdr_view: wgpu::TextureView,
+    pub msaa: Option<MsaaTargets>,
     pub ao_raw_view: wgpu::TextureView,
+    pub ao_tmp_view: wgpu::TextureView,
     pub ao_view: wgpu::TextureView,
     pub bloom: Option<BloomChain>,
     pub ssao_group: wgpu::BindGroup,
-    pub blur_group: wgpu::BindGroup,
-    pub tonemap_group: wgpu::BindGroup,
+    pub blur_h_group: wgpu::BindGroup,
+    pub blur_v_group: wgpu::BindGroup,
+    pub exposure_group: wgpu::BindGroup,
     /// Tonemapped image (sRGB encoded) consumed by FXAA.
     pub ldr_view: wgpu::TextureView,
     pub fxaa_group: wgpu::BindGroup,
 }
 
-/// Shared uniform buffers referenced by size-dependent bind groups.
+/// Shared buffers and views referenced by size-dependent bind groups.
 pub(crate) struct TargetBuffers<'a> {
     pub ssao: &'a wgpu::Buffer,
     pub bloom: &'a wgpu::Buffer,
-    pub tonemap: &'a wgpu::Buffer,
-    pub noise_view: &'a wgpu::TextureView,
-    pub black_view: &'a wgpu::TextureView,
+    pub exposure_params: &'a wgpu::Buffer,
+    pub exposure_state: &'a wgpu::Buffer,
 }
 
 impl Targets {
@@ -96,22 +118,52 @@ impl Targets {
         pipelines: &Pipelines,
         samplers: &Samplers,
         buffers: &TargetBuffers<'_>,
-        width: u32,
-        height: u32,
+        size: (u32, u32),
+        samples: u32,
     ) -> Self {
+        let (width, height) = size;
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let depth = target(device, "depth target", width, height, DEPTH_FORMAT, 1);
-        let normal = target(device, "normal target", width, height, NORMAL_FORMAT, 1);
-        let hdr = target(device, "hdr target", width, height, HDR_FORMAT, 1);
-        let ao_raw = target(device, "ssao raw target", width, height, AO_FORMAT, 1);
-        let ao = target(device, "ssao target", width, height, AO_FORMAT, 1);
-        let (depth_view, normal_view, hdr_view, ao_raw_view, ao_view) = (
-            view(&depth),
-            view(&normal),
-            view(&hdr),
-            view(&ao_raw),
-            view(&ao),
-        );
+        let depth = view(&target(device, "depth target", size, DEPTH_FORMAT, 1, 1));
+        let normal = view(&target(device, "normal target", size, NORMAL_FORMAT, 1, 1));
+        let hdr = view(&target(device, "hdr target", size, HDR_FORMAT, 1, 1));
+        let ao_raw = view(&target(device, "ssao raw target", size, AO_FORMAT, 1, 1));
+        let ao_tmp = view(&target(device, "ssao blur target", size, AO_FORMAT, 1, 1));
+        let ao = view(&target(device, "ssao target", size, AO_FORMAT, 1, 1));
+
+        let msaa = (samples > 1).then(|| {
+            let depth_view = view(&target(
+                device,
+                "msaa depth",
+                size,
+                DEPTH_FORMAT,
+                1,
+                samples,
+            ));
+            let normal_view = view(&target(
+                device,
+                "msaa normals",
+                size,
+                NORMAL_FORMAT,
+                1,
+                samples,
+            ));
+            let hdr_view = view(&target(device, "msaa hdr", size, HDR_FORMAT, 1, samples));
+            let resolve_group = bind_group(
+                device,
+                "msaa resolve bind group",
+                &pipelines.resolve_layout,
+                &[
+                    wgpu::BindingResource::TextureView(&depth_view),
+                    wgpu::BindingResource::TextureView(&normal_view),
+                ],
+            );
+            MsaaTargets {
+                depth_view,
+                normal_view,
+                hdr_view,
+                resolve_group,
+            }
+        });
 
         let ssao_group = bind_group(
             device,
@@ -119,19 +171,33 @@ impl Targets {
             &pipelines.ssao_layout,
             &[
                 buffers.ssao.as_entire_binding(),
-                wgpu::BindingResource::TextureView(&depth_view),
-                wgpu::BindingResource::TextureView(&normal_view),
-                wgpu::BindingResource::TextureView(buffers.noise_view),
+                wgpu::BindingResource::TextureView(&depth),
+                wgpu::BindingResource::TextureView(&normal),
             ],
         );
-        let blur_group = bind_group(
+        let blur = |source: &wgpu::TextureView| {
+            bind_group(
+                device,
+                "ssao blur bind group",
+                &pipelines.blur_layout,
+                &[
+                    wgpu::BindingResource::TextureView(source),
+                    wgpu::BindingResource::TextureView(&depth),
+                    buffers.ssao.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&normal),
+                ],
+            )
+        };
+        let blur_h_group = blur(&ao_raw);
+        let blur_v_group = blur(&ao_tmp);
+        let exposure_group = bind_group(
             device,
-            "ssao blur bind group",
-            &pipelines.blur_layout,
+            "eye adaptation bind group",
+            &pipelines.exposure_layout,
             &[
-                wgpu::BindingResource::TextureView(&ao_raw_view),
-                wgpu::BindingResource::TextureView(&depth_view),
-                buffers.ssao.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&hdr),
+                buffers.exposure_params.as_entire_binding(),
+                buffers.exposure_state.as_entire_binding(),
             ],
         );
 
@@ -140,10 +206,10 @@ impl Targets {
             let texture = target(
                 device,
                 "bloom chain",
-                width / 2,
-                height / 2,
+                (width / 2, height / 2),
                 HDR_FORMAT,
                 bloom_mips,
+                1,
             );
             let mip_views: Vec<wgpu::TextureView> = (0..bloom_mips)
                 .map(|mip| {
@@ -164,10 +230,11 @@ impl Targets {
                         wgpu::BindingResource::TextureView(view),
                         wgpu::BindingResource::Sampler(&samplers.linear_clamp),
                         buffers.bloom.as_entire_binding(),
+                        buffers.exposure_state.as_entire_binding(),
                     ],
                 )
             };
-            let prefilter_group = source(&hdr_view);
+            let prefilter_group = source(&hdr);
             let mip_groups = mip_views.iter().map(source).collect();
             BloomChain {
                 mip_views,
@@ -176,23 +243,7 @@ impl Targets {
             }
         });
 
-        let bloom_source = bloom
-            .as_ref()
-            .map_or(buffers.black_view, |b| &b.mip_views[0]);
-        let tonemap_group = bind_group(
-            device,
-            "tonemap bind group",
-            &pipelines.tonemap_layout,
-            &[
-                wgpu::BindingResource::TextureView(&hdr_view),
-                wgpu::BindingResource::TextureView(bloom_source),
-                wgpu::BindingResource::Sampler(&samplers.linear_clamp),
-                buffers.tonemap.as_entire_binding(),
-            ],
-        );
-
-        let ldr = target(device, "ldr target", width, height, LDR_FORMAT, 1);
-        let ldr_view = view(&ldr);
+        let ldr_view = view(&target(device, "ldr target", size, LDR_FORMAT, 1, 1));
         let fxaa_group = bind_group(
             device,
             "fxaa bind group",
@@ -206,18 +257,30 @@ impl Targets {
         Self {
             width,
             height,
-            ldr_view,
-            fxaa_group,
-            depth_view,
-            normal_view,
-            hdr_view,
-            ao_raw_view,
-            ao_view,
+            samples,
+            depth_view: depth,
+            normal_view: normal,
+            hdr_view: hdr,
+            msaa,
+            ao_raw_view: ao_raw,
+            ao_tmp_view: ao_tmp,
+            ao_view: ao,
             bloom,
             ssao_group,
-            blur_group,
-            tonemap_group,
+            blur_h_group,
+            blur_v_group,
+            exposure_group,
+            ldr_view,
+            fxaa_group,
         }
+    }
+
+    /// The bloom source of the tonemap pass (black without a bloom chain).
+    pub(crate) fn bloom_source<'a>(
+        &'a self,
+        black: &'a wgpu::TextureView,
+    ) -> &'a wgpu::TextureView {
+        self.bloom.as_ref().map_or(black, |b| &b.mip_views[0])
     }
 }
 
@@ -268,6 +331,37 @@ impl ShadowMap {
             cascades,
             array_view,
             layer_views,
+        }
+    }
+}
+
+/// Depth atlas for point and spot light shadows. A 1×1 placeholder is used until a frame
+/// actually has a shadowed local light, so scenes without them pay no memory.
+#[derive(Debug)]
+pub(crate) struct ShadowAtlas {
+    pub size: u32,
+    pub view: wgpu::TextureView,
+}
+
+impl ShadowAtlas {
+    pub(crate) fn new(device: &wgpu::Device, size: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("local shadow atlas"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            size,
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
         }
     }
 }

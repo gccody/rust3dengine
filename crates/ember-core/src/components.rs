@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::EntityId;
 use crate::audio::AudioRolloff;
+use crate::lookdev::{
+    ColorGradingSettings, DEFAULT_TEMPERATURE, TextureFilter, TextureTransforms, TextureWrap,
+    UvTransform,
+};
 
 /// Human readable entity name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,12 +184,12 @@ impl GlobalTransform {
 #[serde(transparent)]
 pub struct Parent(pub EntityId);
 
-/// Perspective camera. The active camera is the first enabled one with
+/// Perspective or orthographic camera. The active camera is the first enabled one with
 /// `primary = true` (or the first camera if none is primary).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Camera {
-    /// Vertical field of view in degrees.
+    /// Vertical field of view in degrees (perspective).
     pub fov_y_degrees: f32,
     /// Near clip plane distance.
     pub near: f32,
@@ -193,6 +197,16 @@ pub struct Camera {
     pub far: f32,
     /// Preferred camera for rendering the game view.
     pub primary: bool,
+    /// Orthographic (parallel) projection instead of perspective.
+    pub orthographic: bool,
+    /// Orthographic size: half of the visible height in world units.
+    pub ortho_size: f32,
+    /// Exposure offset of this camera in stops, added to the scene's.
+    pub exposure_compensation: f32,
+    /// Replace the scene's color grading with `grading` when viewing through this camera.
+    pub override_grading: bool,
+    /// Per-camera color grading (used with `override_grading`).
+    pub grading: ColorGradingSettings,
 }
 
 impl Default for Camera {
@@ -202,6 +216,11 @@ impl Default for Camera {
             near: 0.1,
             far: 500.0,
             primary: true,
+            orthographic: false,
+            ortho_size: 5.0,
+            exposure_compensation: 0.0,
+            override_grading: false,
+            grading: ColorGradingSettings::default(),
         }
     }
 }
@@ -304,6 +323,10 @@ pub struct Material {
     pub emissive: Vec3,
     /// Emissive multiplier (HDR).
     pub emissive_strength: f32,
+    /// Strength of the normal map's tangent-space X/Y (1 = as authored).
+    pub normal_scale: f32,
+    /// Strength of the occlusion texture (0–1).
+    pub occlusion_strength: f32,
     /// Optional base color texture (sRGB) asset path.
     pub base_color_texture: Option<String>,
     /// Optional metallic (B) / roughness (G) texture asset path.
@@ -321,6 +344,16 @@ pub struct Material {
     /// Opaque, alpha-tested or alpha-blended. For glTF meshes without `override_asset` a
     /// non-opaque mode replaces the asset's mode (so a model can be faded out).
     pub alpha_mode: AlphaMode,
+    /// Material-wide UV tiling, offset and rotation (applied after the per-slot transforms).
+    pub uv_transform: UvTransform,
+    /// Per-texture-slot UV transforms.
+    pub texture_transforms: TextureTransforms,
+    /// Texture filtering.
+    pub filter: TextureFilter,
+    /// Texture wrapping along U.
+    pub wrap_u: TextureWrap,
+    /// Texture wrapping along V.
+    pub wrap_v: TextureWrap,
 }
 
 impl Default for Material {
@@ -331,6 +364,8 @@ impl Default for Material {
             roughness: 0.5,
             emissive: Vec3::ZERO,
             emissive_strength: 1.0,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
             base_color_texture: None,
             metallic_roughness_texture: None,
             normal_texture: None,
@@ -339,6 +374,11 @@ impl Default for Material {
             double_sided: false,
             override_asset: false,
             alpha_mode: AlphaMode::Opaque,
+            uv_transform: UvTransform::default(),
+            texture_transforms: TextureTransforms::default(),
+            filter: TextureFilter::Linear,
+            wrap_u: TextureWrap::Repeat,
+            wrap_v: TextureWrap::Repeat,
         }
     }
 }
@@ -374,10 +414,15 @@ pub struct MeshRenderer {
     pub mesh: MeshSource,
     /// Material parameters.
     pub material: Material,
-    /// Whether the mesh casts shadows from the directional light.
+    /// Whether the mesh casts shadows (sun cascades and shadowed point/spot lights).
     pub cast_shadows: bool,
     /// Whether the mesh is drawn at all.
     pub visible: bool,
+    /// Optional `.material.ron` asset. When set (and loadable) it replaces `material`,
+    /// except that `material.base_color` still tints it, `material.emissive ×
+    /// emissive_strength` is added, and a non-opaque `material.alpha_mode` overrides the
+    /// asset's (for fading). It also replaces a glTF mesh's own materials.
+    pub material_asset: Option<String>,
 }
 
 impl Default for MeshRenderer {
@@ -387,6 +432,7 @@ impl Default for MeshRenderer {
             material: Material::default(),
             cast_shadows: true,
             visible: true,
+            material_asset: None,
         }
     }
 }
@@ -410,8 +456,13 @@ pub struct DirectionalLight {
     pub color: Vec3,
     /// Illuminance multiplier.
     pub intensity: f32,
-    /// Render cascaded shadow maps for this light.
+    /// Render cascaded shadow maps for this light (only the primary directional light, the
+    /// first shadow caster in entity order, casts shadows).
     pub cast_shadows: bool,
+    /// Tint the light by the black-body color of `temperature`.
+    pub use_temperature: bool,
+    /// Color temperature in Kelvin (1000–40000).
+    pub temperature: f32,
 }
 
 impl Default for DirectionalLight {
@@ -420,6 +471,8 @@ impl Default for DirectionalLight {
             color: Vec3::ONE,
             intensity: 3.0,
             cast_shadows: true,
+            use_temperature: false,
+            temperature: DEFAULT_TEMPERATURE,
         }
     }
 }
@@ -434,6 +487,12 @@ pub struct PointLight {
     pub intensity: f32,
     /// Distance at which the light fades to zero.
     pub range: f32,
+    /// Request a shadow map (six atlas tiles, subject to the scene's local shadow budget).
+    pub cast_shadows: bool,
+    /// Tint the light by the black-body color of `temperature`.
+    pub use_temperature: bool,
+    /// Color temperature in Kelvin (1000–40000).
+    pub temperature: f32,
 }
 
 impl Default for PointLight {
@@ -442,6 +501,9 @@ impl Default for PointLight {
             color: Vec3::ONE,
             intensity: 10.0,
             range: 10.0,
+            cast_shadows: false,
+            use_temperature: false,
+            temperature: DEFAULT_TEMPERATURE,
         }
     }
 }

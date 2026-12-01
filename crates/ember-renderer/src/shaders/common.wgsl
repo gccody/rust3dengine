@@ -8,7 +8,7 @@ struct View {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    // xyz: camera world position.
+    // xyz: camera world position, w: 1 perspective, 0 orthographic.
     camera_pos: vec4<f32>,
     // width, height, 1 / width, 1 / height.
     viewport: vec4<f32>,
@@ -36,3 +36,27 @@ struct DrawData {
 @group(0) @binding(2) var<storage, read> instance_indices: array<u32>;
 @group(0) @binding(3) var<storage, read> joint_matrices: array<mat4x4<f32>>;
 @group(0) @binding(4) var<storage, read> morph_weights: array<f32>;
+
+// Direction from a world point towards the viewer. Orthographic cameras (camera_pos.w = 0)
+// have parallel view rays along the camera's forward axis.
+fn view_dir_to_camera(world_pos: vec3<f32>) -> vec3<f32> {
+    if view.camera_pos.w > 0.5 {
+        return normalize(view.camera_pos.xyz - world_pos);
+    }
+    return normalize(vec3<f32>(view.view[0].z, view.view[1].z, view.view[2].z));
+}
+
+// sRGB transfer function (display encoding) and its inverse, for values in [0, 1].
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x * 12.92;
+    let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, x <= vec3<f32>(0.0031308));
+}
+
+fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x / 12.92;
+    let hi = pow((x + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, x <= vec3<f32>(0.04045));
+}

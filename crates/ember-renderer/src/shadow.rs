@@ -51,6 +51,9 @@ pub struct CascadeParams {
     /// Smallest `dot(p, normalize(light_dir))` over all shadow-caster bounds, if any. Used to
     /// extend each cascade towards the light so off-screen casters still cast shadows.
     pub caster_min_depth: Option<f32>,
+    /// `Some(half height)` for orthographic cameras: frustum slices are boxes of constant
+    /// size instead of growing with the distance (`fov_y` is then ignored).
+    pub ortho_half_height: Option<f32>,
 }
 
 /// Practical split scheme: blend of logarithmic and uniform distributions.
@@ -113,7 +116,18 @@ pub fn compute_cascades(p: &CascadeParams) -> Vec<Cascade> {
     let mut cascades = Vec::with_capacity(count as usize);
     let mut slice_near = p.near.max(1e-4);
     for &split_far in &splits {
-        let (c, radius) = slice_bounding_sphere(slice_near, split_far, tx, ty);
+        let (c, radius) = match p.ortho_half_height {
+            Some(h) => {
+                let hy = h.max(1e-4);
+                let hx = hy * p.aspect.max(1e-4);
+                let half_depth = (split_far - slice_near) * 0.5;
+                (
+                    (split_far + slice_near) * 0.5,
+                    (half_depth * half_depth + hx * hx + hy * hy).sqrt(),
+                )
+            }
+            None => slice_bounding_sphere(slice_near, split_far, tx, ty),
+        };
         // Quantize the radius so floating point noise never changes the cascade size.
         let radius = (radius * 16.0).ceil() / 16.0;
         let center_ws = inv_view.transform_point3(Vec3::new(0.0, 0.0, -c));
@@ -167,6 +181,7 @@ mod tests {
             resolution: 2048,
             split_lambda: 0.8,
             caster_min_depth: None,
+            ortho_half_height: None,
         }
     }
 
@@ -357,6 +372,33 @@ mod tests {
         p.caster_min_depth = Some(-1.0e9);
         let bounded = compute_cascades(&p);
         assert!(bounded[0].depth_range < MAX_CASTER_EXTENSION + 200.0);
+    }
+
+    #[test]
+    fn orthographic_cascades_cover_box_slices() {
+        let view =
+            glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 10.0, 10.0), Vec3::ZERO, Vec3::Y);
+        let mut p = params(view);
+        p.ortho_half_height = Some(6.0);
+        let cascades = compute_cascades(&p);
+        let inv_view = view.inverse();
+        let (hy, hx) = (6.0, 6.0 * p.aspect);
+        let mut near = p.near;
+        for c in &cascades {
+            for d in [near, c.split_far] {
+                for sx in [-1.0, 1.0] {
+                    for sy in [-1.0, 1.0] {
+                        let ws = inv_view.transform_point3(Vec3::new(sx * hx, sy * hy, -d));
+                        let clip = c.view_proj.project_point3(ws);
+                        assert!(
+                            clip.x.abs() <= 1.0 + 1e-3 && clip.y.abs() <= 1.0 + 1e-3,
+                            "{clip}"
+                        );
+                    }
+                }
+            }
+            near = c.split_far;
+        }
     }
 
     #[test]

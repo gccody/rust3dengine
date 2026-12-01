@@ -898,6 +898,46 @@ mod tests {
     }
 
     #[test]
+    fn remap_entity_refs_covers_widget_references() {
+        let mut r = crate::world::EntityRecord {
+            ui_slider: Some(UiSlider {
+                fill: EntityId(2),
+                handle: EntityId(3),
+                ..UiSlider::default()
+            }),
+            ui_toggle: Some(UiToggle {
+                graphic: EntityId(2),
+                ..UiToggle::default()
+            }),
+            ui_text_field: Some(UiTextField {
+                text_entity: EntityId(3),
+                ..UiTextField::default()
+            }),
+            ui_scroll_view: Some(UiScrollView {
+                content: EntityId(2),
+                ..UiScrollView::default()
+            }),
+            ui_navigation: Some(UiNavigation {
+                up: EntityId(3),
+                ..UiNavigation::default()
+            }),
+            ..Default::default()
+        };
+        // 2 is renumbered, 3 is dropped (e.g. outside a copied set).
+        r.remap_entity_refs(&mut |e| (e == EntityId(2)).then_some(EntityId(20)));
+        let s = r.ui_slider.as_ref().unwrap();
+        assert_eq!((s.fill, s.handle), (EntityId(20), EntityId::INVALID));
+        assert_eq!(r.ui_toggle.as_ref().unwrap().graphic, EntityId(20));
+        assert_eq!(
+            r.ui_text_field.as_ref().unwrap().text_entity,
+            EntityId::INVALID
+        );
+        assert_eq!(r.ui_scroll_view.as_ref().unwrap().content, EntityId(20));
+        let n = r.ui_navigation.as_ref().unwrap();
+        assert_eq!((n.up, n.down), (EntityId::INVALID, EntityId::INVALID));
+    }
+
+    #[test]
     fn helpers() {
         let s = UiRect::stretch();
         assert_eq!(
