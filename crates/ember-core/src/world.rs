@@ -634,45 +634,130 @@ impl World {
 
     /// Recomputes [`GlobalTransform`] for every entity from the hierarchy.
     /// Entities trapped in a parent cycle (only possible through direct ECS
-    /// edits) are treated as roots.
+    /// edits), and their descendants, are treated as roots.
+    ///
+    /// This runs several times per frame (every fixed step and after the
+    /// scripts), so it is written for throughput: one ECS query gathers the
+    /// hierarchy into flat arrays, each entity's matrix is computed exactly
+    /// once (walking up to the nearest already-computed ancestor), and the
+    /// results are written in place; only entities that have no
+    /// [`GlobalTransform`] yet get one inserted.
     pub fn update_global_transforms(&mut self) {
-        let map = self.children_map();
-        let mut computed: HashMap<EntityId, Affine3A> = HashMap::with_capacity(self.index.len());
-        let mut stack: Vec<(EntityId, Affine3A)> = Vec::new();
-        let local = |world: &World, id: EntityId| -> Affine3A {
-            world
-                .get::<Transform>(id)
-                .map(|t| t.to_affine())
-                .unwrap_or(Affine3A::IDENTITY)
-        };
-        let ids = self.entities();
-        for &id in &ids {
-            if self.parent(id).is_some() {
+        const PENDING: u8 = 0;
+        const VISITING: u8 = 1;
+        const DONE: u8 = 2;
+        // Done, but in or below a cycle: descendants are roots as well.
+        const TRAPPED: u8 = 3;
+        let mut ids: Vec<EntityId> = Vec::with_capacity(self.index.len());
+        let mut parents: Vec<Option<EntityId>> = Vec::with_capacity(self.index.len());
+        let mut locals: Vec<Affine3A> = Vec::with_capacity(self.index.len());
+        for (u, t, p) in self
+            .ecs
+            .query::<(&Uid, Option<&Transform>, Option<&Parent>)>()
+            .iter()
+        {
+            ids.push(u.0);
+            parents.push(p.map(|p| p.0));
+            locals.push(t.map(|t| t.to_affine()).unwrap_or(Affine3A::IDENTITY));
+        }
+        let slot: HashMap<EntityId, usize> =
+            ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        // A parent that does not exist makes the entity a root.
+        let parent_slot: Vec<Option<usize>> = parents
+            .iter()
+            .map(|p| p.and_then(|p| slot.get(&p).copied()))
+            .collect();
+        let mut state = vec![PENDING; ids.len()];
+        let mut world = vec![Affine3A::IDENTITY; ids.len()];
+        let mut chain: Vec<usize> = Vec::new();
+        for start in 0..ids.len() {
+            if state[start] >= DONE {
                 continue;
             }
-            stack.push((id, local(self, id)));
-            while let Some((cur, world_m)) = stack.pop() {
-                if computed.insert(cur, world_m).is_some() {
-                    continue;
+            chain.clear();
+            let mut cur = start;
+            // World matrix of the parent of the last entity in `chain`, or
+            // `None` when the walk ran into a cycle.
+            let base = loop {
+                match state[cur] {
+                    DONE => break Some(world[cur]),
+                    VISITING | TRAPPED => break None,
+                    _ => {}
                 }
-                if let Some(kids) = map.get(&cur) {
-                    for &k in kids {
-                        stack.push((k, world_m * local(self, k)));
+                state[cur] = VISITING;
+                chain.push(cur);
+                match parent_slot[cur] {
+                    Some(p) => cur = p,
+                    None => break Some(Affine3A::IDENTITY),
+                }
+            };
+            match base {
+                Some(mut m) => {
+                    for &i in chain.iter().rev() {
+                        m *= locals[i];
+                        world[i] = m;
+                        state[i] = DONE;
+                    }
+                }
+                None => {
+                    for &i in &chain {
+                        log::warn!(
+                            "entity {} is part of (or below) a parent cycle; treating it as a root",
+                            ids[i]
+                        );
+                        world[i] = locals[i];
+                        state[i] = TRAPPED;
                     }
                 }
             }
         }
-        for &id in &ids {
-            if let std::collections::hash_map::Entry::Vacant(slot) = computed.entry(id) {
-                log::warn!("entity {id} is part of a parent cycle; treating it as a root");
-                slot.insert(local(self, id));
+        for (u, g) in self.ecs.query_mut::<(&Uid, &mut GlobalTransform)>() {
+            if let Some(&i) = slot.get(&u.0) {
+                g.0 = world[i];
             }
         }
-        for (id, m) in computed {
-            if let Some(e) = self.index.get(&id) {
-                let _ = self.ecs.insert_one(*e, GlobalTransform(m));
-            }
+        let missing: Vec<(Entity, Affine3A)> = self
+            .ecs
+            .query::<(Entity, &Uid)>()
+            .without::<&GlobalTransform>()
+            .iter()
+            .filter_map(|(e, u)| slot.get(&u.0).map(|&i| (e, world[i])))
+            .collect();
+        for (e, m) in missing {
+            let _ = self.ecs.insert_one(e, GlobalTransform(m));
         }
+    }
+
+    /// Computes one entity's world transform from its ancestor chain without
+    /// touching any other entity (O(depth) instead of O(entities)). Gives the
+    /// same result [`World::update_global_transforms`] would store, so script
+    /// getters such as `world_position` can stay exact without updating the
+    /// whole world on every call. Returns identity for unknown entities.
+    pub fn compute_global_transform(&self, id: EntityId) -> GlobalTransform {
+        let local = |id: EntityId| -> Affine3A {
+            self.get::<Transform>(id)
+                .map(|t| t.to_affine())
+                .unwrap_or(Affine3A::IDENTITY)
+        };
+        if !self.contains(id) {
+            return GlobalTransform::default();
+        }
+        let mut chain = vec![id];
+        let mut cursor = self.parent(id);
+        while let Some(p) = cursor {
+            if chain.len() > self.index.len() {
+                // A cycle above this entity: treated as a root, matching
+                // `update_global_transforms`.
+                return GlobalTransform(local(id));
+            }
+            chain.push(p);
+            cursor = self.parent(p);
+        }
+        let mut m = Affine3A::IDENTITY;
+        for &c in chain.iter().rev() {
+            m *= local(c);
+        }
+        GlobalTransform(m)
     }
 
     /// Duplicates an entity and its descendants. Returns the new root id.
@@ -833,6 +918,98 @@ mod tests {
         assert_eq!(w.descendants(root), vec![child, grandchild]);
         assert_eq!(w.roots(), vec![root]);
         assert_eq!(w.parent(grandchild), Some(child));
+    }
+
+    #[test]
+    fn global_transforms_match_per_entity_computation() {
+        // A deep and wide hierarchy with rotations and non-uniform scales,
+        // created in an order where children often precede their parents.
+        let mut w = World::new();
+        let mut ids = Vec::new();
+        for k in 0..60 {
+            let id = w.spawn();
+            let f = k as f32;
+            w.insert(
+                id,
+                Transform {
+                    translation: Vec3::new(f * 0.5, (f * 0.3).sin(), -f),
+                    rotation: Quat::from_euler(glam::EulerRot::YXZ, f * 0.2, f * 0.1, f * 0.05),
+                    scale: Vec3::new(1.0 + f * 0.01, 0.9, 1.1),
+                },
+            )
+            .unwrap();
+            ids.push(id);
+        }
+        for k in 0..60usize {
+            if k % 7 != 0 {
+                // parent with a higher id for odd k, a lower one otherwise
+                let p = if k % 2 == 1 { (k * 3 + 5) % 60 } else { k / 2 };
+                if p != k {
+                    let _ = w.set_parent(ids[k], Some(ids[p]));
+                }
+            }
+        }
+        w.update_global_transforms();
+        for &id in &ids {
+            let stored = w.global_transform(id).0;
+            let computed = w.compute_global_transform(id).0;
+            assert!(
+                stored.abs_diff_eq(computed, 1e-4),
+                "{id}: {stored:?} vs {computed:?}"
+            );
+        }
+        // Editing a parent moves its children on the next update.
+        let child = ids[1];
+        let parent = w.parent(child).unwrap();
+        let before = w.global_transform(child).translation();
+        w.get_mut::<Transform>(parent).unwrap().translation += Vec3::new(0.0, 10.0, 0.0);
+        w.update_global_transforms();
+        let after = w.global_transform(child).translation();
+        assert!(after.y > before.y + 1.0, "{before} -> {after}");
+        assert_eq!(
+            w.compute_global_transform(EntityId(9999)),
+            GlobalTransform::default()
+        );
+    }
+
+    #[test]
+    fn global_transforms_of_cycles_dead_parents_and_new_entities() {
+        let mut w = World::new();
+        let a = w.spawn();
+        let b = w.spawn();
+        let below = w.spawn();
+        w.insert(a, Transform::from_translation(Vec3::X)).unwrap();
+        w.insert(b, Transform::from_translation(Vec3::Y)).unwrap();
+        w.insert(below, Transform::from_translation(Vec3::Z))
+            .unwrap();
+        w.insert(a, Parent(b)).unwrap();
+        w.insert(b, Parent(a)).unwrap();
+        w.insert(below, Parent(a)).unwrap();
+        // A parent link to an entity that no longer exists.
+        let orphan = w.spawn();
+        let gone = w.spawn();
+        w.insert(orphan, Transform::from_translation(Vec3::splat(2.0)))
+            .unwrap();
+        w.insert(orphan, Parent(gone)).unwrap();
+        w.despawn_one(gone).unwrap();
+        w.update_global_transforms();
+        // Cycle members and their descendants are treated as roots.
+        for (id, local) in [(a, Vec3::X), (b, Vec3::Y), (below, Vec3::Z)] {
+            assert_eq!(w.global_transform(id).translation(), local);
+            assert_eq!(w.compute_global_transform(id).translation(), local);
+        }
+        assert_eq!(w.global_transform(orphan).translation(), Vec3::splat(2.0));
+        // Entities spawned later get a GlobalTransform on the next update.
+        let fresh = w.spawn();
+        w.insert(fresh, Transform::from_translation(Vec3::new(4.0, 5.0, 6.0)))
+            .unwrap();
+        w.set_parent(fresh, Some(orphan)).unwrap();
+        assert!(!w.has::<GlobalTransform>(fresh));
+        w.update_global_transforms();
+        assert_eq!(
+            w.global_transform(fresh).translation(),
+            Vec3::new(6.0, 7.0, 8.0)
+        );
     }
 
     #[test]

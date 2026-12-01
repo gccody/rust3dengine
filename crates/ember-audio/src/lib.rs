@@ -80,6 +80,11 @@ impl Default for PlayParams {
     }
 }
 
+/// Lowest playback rate accepted by [`Audio::set_voice_pitch`].
+pub const MIN_PITCH: f32 = 0.05;
+/// Highest playback rate accepted by [`Audio::set_voice_pitch`].
+pub const MAX_PITCH: f32 = 8.0;
+
 /// Converts linear amplitude to decibels (silence below -60 dB).
 pub fn linear_to_db(volume: f32) -> f32 {
     if !volume.is_finite() || volume <= 0.001 {
@@ -96,6 +101,8 @@ struct Voice {
     looping: bool,
     remaining: f64,
     path: String,
+    /// Current playback rate (see [`Audio::set_voice_pitch`]).
+    pitch: f32,
 }
 
 trait Driver: Send {
@@ -307,6 +314,7 @@ impl Audio {
                 looping: params.looping,
                 remaining,
                 path: path.to_string(),
+                pitch,
             },
         );
         Ok(id)
@@ -355,6 +363,30 @@ impl Audio {
         if let Some(s) = self.voices.get_mut(&voice).and_then(|v| v.sound.as_mut()) {
             s.set_volume(Decibels(linear_to_db(volume)), Tween::default());
         }
+    }
+
+    /// Changes the playback rate (pitch) of a playing voice, e.g. an engine
+    /// loop following the RPM. Non-finite or non-positive rates are ignored
+    /// and the rate is clamped to [`MIN_PITCH`]..=[`MAX_PITCH`]. The
+    /// remaining time of one-shot voices is rescaled so they still expire
+    /// when the clip ends.
+    pub fn set_voice_pitch(&mut self, voice: VoiceId, pitch: f32) {
+        if !(pitch.is_finite() && pitch > 0.0) {
+            return;
+        }
+        let pitch = pitch.clamp(MIN_PITCH, MAX_PITCH);
+        if let Some(v) = self.voices.get_mut(&voice) {
+            v.remaining *= f64::from(v.pitch) / f64::from(pitch);
+            v.pitch = pitch;
+            if let Some(s) = &mut v.sound {
+                s.set_playback_rate(f64::from(pitch), Tween::default());
+            }
+        }
+    }
+
+    /// Playback rate of a live voice.
+    pub fn voice_pitch(&self, voice: VoiceId) -> Option<f32> {
+        self.voices.get(&voice).map(|v| v.pitch)
     }
 
     /// Moves a spatial voice.
@@ -547,6 +579,41 @@ mod tests {
             .unwrap();
         a.update(0.25);
         assert!(!a.is_playing(v), "double speed finishes in 0.2s");
+    }
+
+    #[test]
+    fn voice_pitch_changes_while_playing() {
+        let mut a = Audio::silent();
+        a.load_clip("beep", wav(0.4, 8000)).unwrap();
+        let v = a.play("beep", PlayParams::default()).unwrap();
+        assert_eq!(a.voice_pitch(v), Some(1.0));
+        a.update(0.1);
+        // 0.3 s of clip left; at double speed that is 0.15 s.
+        a.set_voice_pitch(v, 2.0);
+        assert_eq!(a.voice_pitch(v), Some(2.0));
+        a.update(0.1);
+        assert!(a.is_playing(v));
+        a.update(0.1);
+        assert!(!a.is_playing(v), "rescaled remaining time expired");
+
+        let looped = a
+            .play(
+                "beep",
+                PlayParams {
+                    looping: true,
+                    ..PlayParams::default()
+                },
+            )
+            .unwrap();
+        a.set_voice_pitch(looped, f32::NAN);
+        a.set_voice_pitch(looped, -1.0);
+        assert_eq!(a.voice_pitch(looped), Some(1.0), "invalid rates ignored");
+        a.set_voice_pitch(looped, 100.0);
+        assert_eq!(a.voice_pitch(looped), Some(MAX_PITCH));
+        a.set_voice_pitch(looped, 0.001);
+        assert_eq!(a.voice_pitch(looped), Some(MIN_PITCH));
+        a.set_voice_pitch(VoiceId(999), 2.0); // unknown voices are ignored
+        assert_eq!(a.voice_pitch(VoiceId(999)), None);
     }
 
     #[test]

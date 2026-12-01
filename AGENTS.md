@@ -17,6 +17,7 @@ contributor. Read it before changing code.
 | `crates/ember-editor` | `EditorCore`, undo history, gizmos, egui GUI, JSON-RPC server, headless mode, `ember-ctl` |
 | `projects/sandbox` | The test scene exercising every feature (`scripts/api_test.spk` checks the whole API) |
 | `projects/tetris` | Complete example game written in Spark (played headless by `crates/ember-runtime/tests/tetris.rs`) |
+| `projects/racer` | "Apex Drift" arcade racer in Spark: raycast-suspension cars, drift boost, spline-generated circuit, AI rivals, HUD (played headless by `crates/ember-runtime/tests/racer.rs`; `tools/` regenerates its scene and sounds) |
 | `docs/` | `architecture.md`, `scripting-api.md`, `rpc.md`, `renderer.md`, `spark/spec.md` (grammar), `spark/abi.md` (host ABI) |
 | `.claude/skills/` | Task-specific playbooks (development, Spark scripting, building games through the editor API) |
 

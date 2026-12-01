@@ -1,0 +1,1266 @@
+// Apex Drift race director.
+//
+// on_start builds the whole circuit from a closed Catmull-Rom spline of
+// control points (position + bank angle): banked road segments, curbs,
+// barriers, support pillars, checkpoint sensors, boost pads, a dirt
+// shortcut with its own spline, the start/finish gantry and scenery. The
+// sampled centre line doubles as the AI racing line and the minimap.
+//
+// Every fixed step it advances the race clock, tracks each car's progress
+// along the centre line (positions), drives the AI cars (look-ahead
+// steering, curvature-based braking, rubber banding, simple overtaking),
+// and recovers cars that are upside down, stuck or reset by the player.
+// on_update runs the countdown / results flow and draws the HUD.
+//
+// This entity has the lowest id in the scene, so its hooks run before the
+// cars' every step: the AI inputs it writes are used in the same step.
+
+export var laps: int = 3
+export var countdown_time: float = 3.0
+export var phase: int = 0                // 0 countdown, 1 racing, 2 results
+export var countdown: float = 3.0
+export var race_time: float = 0.0
+export var autopilot: bool = false       // the AI also drives the player car
+export var rivals: int = 3               // number of AI rivals (0-3)
+export var rubber_band: bool = true
+export var show_hud: bool = true
+export var track_samples: int = 0
+export var track_length: float = 0.0
+export var checkpoint_count: int = 0
+export var built_entities: int = 0
+export var player_position: int = 1
+export var wrong_way: bool = false
+export var finished_count: int = 0
+export var results_time: float = 0.0
+export var resets: int = 0
+export var leader: str = ""
+
+let STEP = 4.0              // spline sampling distance (m)
+let HALF_WIDTH = 7.0        // main road half width (m)
+let SHORT_HALF = 3.6        // shortcut half width
+let THICK = 1.0             // road slab thickness
+let LAT_ACCEL = 13.0        // AI cornering acceleration budget (m/s^2)
+let AI_DECEL = 15.0         // AI braking planning deceleration (m/s^2)
+
+// ---- track data (parallel arrays indexed by sample)
+var ctrl: [vec3] = []
+var ctrl_bank: [float] = []
+var ctrl_sample: [int] = []
+var pts: [vec3] = []
+var banks: [float] = []
+var tans: [vec3] = []
+var rights: [vec3] = []
+var ups: [vec3] = []
+var dist: [float] = []
+var curv: [float] = []
+var tspeed: [float] = []
+var cp_idx: [int] = []
+var short_pts: [vec3] = []
+var short_rights: [vec3] = []
+var short_ups: [vec3] = []
+var junctions: [vec3] = []
+var root: entity
+
+// ---- cars
+var cars: [entity] = []
+var player: entity
+var car_idx: [int] = []
+var car_prog: [float] = []
+var car_off: [float] = []
+var off_time: [float] = []
+var lanes: [float] = []
+var skill: [float] = []
+var reverse_time: [float] = []
+var best_prog: [float] = []
+var best_prog_at: [float] = []
+var order: [int] = []           // car indices sorted by race position
+var finish_order: [int] = []
+var car_colors: [vec3] = []
+
+// ---- HUD state
+var wrong_time = 0.0
+var go_flash = 0.0
+var last_count = 4
+var final_lap_flash = 0.0
+var player_last_lap = 0
+var map_min = vec2(0, 0)
+var map_scale = 1.0
+var map_pts: [vec2] = []
+var map_short: [vec2] = []
+var player_finished_at = -1.0
+
+// ================================================================ track
+
+fn define_track() {
+    // x, y, z and bank (degrees, positive banks right-hand turns).
+    // 0 start/finish, 3-4 banked sweeper, 6-10 climb + crest jump,
+    // 12-15 banked hairpin, 17-18 back straight, 19-22 chicane, 24-27 the
+    // final loop (with the dirt shortcut across its infield).
+    ctrl = [vec3(0, 0, 0), vec3(0, 0, -60), vec3(0, 0, -115), vec3(10, 0, -165),
+        vec3(40, 0, -195), vec3(80, 1, -205), vec3(125, 4, -205), vec3(165, 8.5, -205),
+        vec3(190, 10, -205), vec3(215, 7, -205), vec3(245, 3, -205), vec3(280, 1.5, -205),
+        vec3(310, 1.5, -200), vec3(337, 1.5, -178), vec3(342, 1.5, -148), vec3(322, 1.5, -122),
+        vec3(285, 1, -116), vec3(245, 0.5, -116), vec3(205, 0, -116), vec3(165, 0, -108),
+        vec3(140, 0, -88), vec3(112, 0, -90), vec3(92, 0, -72), vec3(86, 0, -30),
+        vec3(92, 0, 12), vec3(84, 0, 52), vec3(55, 0, 78), vec3(16, 0, 74), vec3(0, 0, 40)]
+    ctrl_bank = [0.0, 0.0, 0.0, 6.0, 10.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 14.0, 20.0, 20.0,
+        14.0, 4.0, 0.0, 0.0, -4.0, -6.0, 5.0, 4.0, 0.0, 4.0, 10.0, 12.0, 8.0, 2.0]
+    // Shortcut across the infield of the last hairpin (between the last
+    // checkpoint and the finish line, so it skips no checkpoint).
+    short_pts = [vec3(88, 0, -2), vec3(66, 0, 14), vec3(44, 1.4, 26), vec3(24, 0, 34), vec3(5, 0, 30)]
+}
+
+fn cr(p0: vec3, p1: vec3, p2: vec3, p3: vec3, t: float) -> vec3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let a = p1 * 2.0
+    let b = (p2 - p0) * t
+    let c = (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2
+    let d = (p1 * 3.0 - p0 - p2 * 3.0 + p3) * t3
+    return (a + b + c + d) * 0.5
+}
+
+fn sample_main() {
+    let n = ctrl.len()
+    for i in 0..n {
+        let p0 = ctrl[(i + n - 1) % n]
+        let p1 = ctrl[i]
+        let p2 = ctrl[(i + 1) % n]
+        let p3 = ctrl[(i + 2) % n]
+        let b1 = ctrl_bank[i]
+        let b2 = ctrl_bank[(i + 1) % n]
+        let m = int(math.ceil(p1.distance(p2) / STEP))
+        ctrl_sample.push(pts.len())
+        for j in 0..m {
+            let t = float(j) / float(m)
+            let s = t * t * (3.0 - 2.0 * t)
+            let bank = math.radians(math.lerp(b1, b2, s))
+            // Banks pivot about the inner edge: lift the centre line so the
+            // low side stays at the authored height instead of sinking
+            // into the ground.
+            pts.push(cr(p0, p1, p2, p3, t) + vec3(0, HALF_WIDTH * math.sin(math.abs(bank)), 0))
+            banks.push(bank)
+        }
+    }
+    track_samples = pts.len()
+}
+
+fn frame_at(prev: vec3, next: vec3, bank: float) -> [vec3] {
+    let t = (next - prev).normalized()
+    let flat_right = t.cross(vec3(0, 1, 0)).normalized()
+    let up0 = flat_right.cross(t).normalized()
+    let q = quat.from_axis_angle(t, bank)
+    return [t, q * flat_right, q * up0]
+}
+
+fn compute_frames() {
+    let n = pts.len()
+    var total = 0.0
+    for i in 0..n {
+        let f = frame_at(pts[(i + n - 1) % n], pts[(i + 1) % n], banks[i])
+        tans.push(f[0])
+        rights.push(f[1])
+        ups.push(f[2])
+        dist.push(total)
+        total += pts[i].distance(pts[(i + 1) % n])
+    }
+    track_length = total
+    // Curvature (rad/m) over a 4-sample window, then the AI corner speed.
+    for i in 0..n {
+        let a = tans[(i + n - 2) % n]
+        let b = tans[(i + 2) % n]
+        let fa = vec3(a.x, 0, a.z).normalized()
+        let fb = vec3(b.x, 0, b.z).normalized()
+        let ang = math.acos(math.clamp(fa.dot(fb), -1.0, 1.0))
+        let k = ang / (STEP * 4.0)
+        curv.push(k)
+        var lat = LAT_ACCEL + 12.0 * math.sin(math.abs(banks[i]))
+        var v = 60.0
+        if k > 0.0001 {
+            v = math.min(60.0, math.sqrt(lat / k))
+        }
+        tspeed.push(v)
+    }
+    // Crests: limit the speed so the car does not fly much further than
+    // the landing zone (vertical curvature of the profile).
+    for i in 0..n {
+        let a = pts[(i + n - 2) % n]
+        let m = pts[i]
+        let b = pts[(i + 2) % n]
+        let s1 = (m.y - a.y) / (STEP * 2.0)
+        let s2 = (b.y - m.y) / (STEP * 2.0)
+        let kv = (s1 - s2) / (STEP * 2.0)
+        if kv > 0.002 {
+            tspeed[i] = math.min(tspeed[i], math.max(32.0, math.sqrt(16.0 / kv)))
+        }
+    }
+}
+
+fn sample_shortcut() {
+    // Open spline: clamp the end control points.
+    var out: [vec3] = []
+    let n = short_pts.len()
+    for i in 0..(n - 1) {
+        let p0 = short_pts[math.max(i - 1, 0)]
+        let p1 = short_pts[i]
+        let p2 = short_pts[i + 1]
+        let p3 = short_pts[math.min(i + 2, n - 1)]
+        let m = int(math.ceil(p1.distance(p2) / STEP))
+        for j in 0..m {
+            out.push(cr(p0, p1, p2, p3, float(j) / float(m)))
+        }
+    }
+    out.push(short_pts[n - 1])
+    short_pts = out
+    let m = out.len()
+    for i in 0..m {
+        let f = frame_at(out[math.max(i - 1, 0)], out[math.min(i + 1, m - 1)], 0.0)
+        short_rights.push(f[1])
+        short_ups.push(f[2])
+    }
+    // Barrier gaps where the shortcut meets the main road.
+    let d0 = (out[1] - out[0]).normalized()
+    let d1 = (out[m - 2] - out[m - 1]).normalized()
+    junctions.push(out[0] + vec3(d0.x, 0, d0.z).normalized() * (HALF_WIDTH + 1.5))
+    junctions.push(out[m - 1] + vec3(d1.x, 0, d1.z).normalized() * (HALF_WIDTH + 1.5))
+}
+
+// ---------------------------------------------------------------- spawning
+
+fn block(pos: vec3, rot: quat, size: vec3, col: vec3, rough: float, collide: bool) -> entity {
+    let e = world.spawn_primitive("cube", pos)
+    e.rotation = rot
+    e.scale = size
+    e.color = col
+    e.roughness = rough
+    if collide {
+        e.add_box_collider(vec3(0.5, 0.5, 0.5))
+    }
+    e.parent = root
+    built_entities += 1
+    return e
+}
+
+fn shape(kind: str, pos: vec3, rot: quat, size: vec3, col: vec3, rough: float) -> entity {
+    let e = world.spawn_primitive(kind, pos)
+    e.rotation = rot
+    e.scale = size
+    e.color = col
+    e.roughness = rough
+    e.parent = root
+    built_entities += 1
+    return e
+}
+
+// A slab between two centre-line samples whose length covers both edges,
+// so consecutive slabs leave no wedge gaps on the outside of turns.
+//
+// A box cannot follow a twisting surface: where the bank (or pitch) changes
+// between the two samples, the slab is split into narrower strips, each
+// spanning its own lane of the two banked cross-sections, so neighbouring
+// slabs meet without steps at the raised outer edge.
+fn road_slab(a: vec3, b: vec3, ra: vec3, rb: vec3, ua: vec3, ub: vec3, hw: float, top: float, col: vec3, tag: str) {
+    let twist = math.degrees(math.acos(math.clamp(ua.dot(ub), -1.0, 1.0)))
+    let strips = int(math.clamp(math.ceil(twist / 0.5), 1.0, 5.0))
+    let w = hw * 2.0 / float(strips)
+    let up = (ua + ub).normalized()
+    for k in 0..strips {
+        let lo = -hw + float(k) * w
+        let hi = lo + w
+        let c = (lo + hi) * 0.5
+        let sa = a + ra * c
+        let sb = b + rb * c
+        let f = (sb - sa).normalized()
+        let r = f.cross(up).normalized()
+        let upc = r.cross(f).normalized()
+        let len = math.max((a + ra * lo).distance(b + rb * lo), (a + ra * hi).distance(b + rb * hi)) + 0.3
+        let mid = (sa + sb) * 0.5 - upc * (THICK * 0.5 - top)
+        let e = block(mid, quat.look_rotation(f, upc), vec3(w + 0.04, THICK, len), col, 0.88, true)
+        e.cast_shadows = false
+        if tag != "" {
+            e.add_tag(tag)
+        }
+    }
+}
+
+// A strip along one edge (side -1 left, +1 right) at lateral offset `off`.
+fn edge_piece(i: int, side: float, off: float, width: float, height: float, lift: float, col: vec3, collide: bool) -> entity {
+    let n = pts.len()
+    let j = (i + 1) % n
+    let a = pts[i] + rights[i] * (side * off)
+    let b = pts[j] + rights[j] * (side * off)
+    let f = (b - a).normalized()
+    let up = (ups[i] + ups[j]).normalized()
+    let r = f.cross(up).normalized()
+    let upc = r.cross(f).normalized()
+    let mid = (a + b) * 0.5 + upc * (lift + height * 0.5)
+    return block(mid, quat.look_rotation(f, upc), vec3(width, height, a.distance(b) + 0.35), col, 0.6, collide)
+}
+
+fn near_junction(p: vec3) -> bool {
+    for j in junctions {
+        if vec3(p.x - j.x, 0, p.z - j.z).length() < 8.5 {
+            return true
+        }
+    }
+    return false
+}
+
+fn build_main_road() {
+    let n = pts.len()
+    let asphalt = vec3(0.078, 0.078, 0.088)
+    for i in 0..n {
+        let j = (i + 1) % n
+        let top = 0.06
+        road_slab(pts[i], pts[j], rights[i], rights[j], ups[i], ups[j], HALF_WIDTH, top, asphalt, "road")
+    }
+    let concrete = vec3(0.5, 0.5, 0.52)
+    for i in 0..n {
+        let curvy = curv[i] > 0.012
+        for s in 0..2 {
+            let side = float(s * 2 - 1)
+            // curbs on corners, white lines on straights (visual only)
+            if curvy {
+                var c = vec3(0.85, 0.06, 0.05)
+                if i % 2 == 0 {
+                    c = vec3(0.9, 0.9, 0.9)
+                }
+                let curb = edge_piece(i, side, HALF_WIDTH - 0.5, 1.0, 0.08, 0.04, c, false)
+                curb.cast_shadows = false
+            } else {
+                let line = edge_piece(i, side, HALF_WIDTH - 0.6, 0.3, 0.02, 0.06, vec3(0.85, 0.85, 0.82), false)
+                line.cast_shadows = false
+            }
+            // barriers (solid), with gaps where the shortcut joins
+            let probe = pts[i] + rights[i] * (side * (HALF_WIDTH + 1.2))
+            if not near_junction(probe) {
+                var bc = vec3(0.82, 0.82, 0.85)
+                if (i / 3) % 2 == 0 {
+                    bc = vec3(0.1, 0.35, 0.85)
+                }
+                let b = edge_piece(i, side, HALF_WIDTH + 1.2, 0.6, 1.1, -0.1, bc, true)
+                b.add_tag("barrier")
+            }
+        }
+        // support pillars under the elevated section, topped below the
+        // lowest (inner) edge so banked turns never show them
+        let p = pts[i]
+        let low = p.y - HALF_WIDTH * math.sin(math.abs(banks[i]))
+        if low > 1.5 and i % 3 == 0 {
+            let h = low - THICK
+            block(vec3(p.x, h * 0.5, p.z), quat.look_rotation(tans[i], vec3(0, 1, 0)), vec3(HALF_WIDTH * 1.4, h, 2.2), concrete, 0.9, false)
+        }
+    }
+}
+
+fn build_shortcut() {
+    let n = short_pts.len()
+    let dirt = vec3(0.36, 0.24, 0.13)
+    for i in 0..(n - 1) {
+        road_slab(short_pts[i], short_pts[i + 1], short_rights[i], short_rights[i + 1], short_ups[i], short_ups[i + 1], SHORT_HALF, 0.03, dirt, "dirt")
+    }
+    // tyre-wall barriers, skipping the ends that overlap the main road
+    for i in 0..(n - 1) {
+        let mid = (short_pts[i] + short_pts[i + 1]) * 0.5
+        if mid.distance(short_pts[0]) < 12.0 or mid.distance(short_pts[n - 1]) < 12.0 {
+            continue
+        }
+        for s in 0..2 {
+            let side = float(s * 2 - 1)
+            let a = short_pts[i] + short_rights[i] * (side * (SHORT_HALF + 0.6))
+            let b = short_pts[i + 1] + short_rights[i + 1] * (side * (SHORT_HALF + 0.6))
+            let f = (b - a).normalized()
+            var c = vec3(0.08, 0.08, 0.08)
+            if i % 2 == 0 {
+                c = vec3(0.9, 0.75, 0.1)
+            }
+            let e = block((a + b) * 0.5 + vec3(0, 0.45, 0), quat.look_rotation(f, vec3(0, 1, 0)), vec3(0.7, 0.9, a.distance(b) + 0.3), c, 0.8, true)
+            e.add_tag("barrier")
+        }
+    }
+    // marker arrows at the entrance
+    let e0 = short_pts[2]
+    shape("cone", e0 + short_rights[2] * (SHORT_HALF + 2.0) + vec3(0, 0.6, 0), quat.identity(), vec3(0.6, 1.2, 0.6), vec3(1.0, 0.45, 0.05), 0.6)
+    shape("cone", e0 - short_rights[2] * (SHORT_HALF + 2.0) + vec3(0, 0.6, 0), quat.identity(), vec3(0.6, 1.2, 0.6), vec3(1.0, 0.45, 0.05), 0.6)
+}
+
+fn build_checkpoints() {
+    // One sensor per checkpoint control point; index 0 is the finish line.
+    let at = [0, 3, 7, 11, 14, 18, 21, 23]
+    for c in at {
+        let i = ctrl_sample[c]
+        cp_idx.push(i)
+        let e = world.spawn("Checkpoint")
+        e.position = pts[i] + ups[i] * 2.5
+        e.rotation = quat.look_rotation(tans[i], ups[i])
+        e.scale = vec3(HALF_WIDTH * 2.0 + 4.0, 7.0, 2.0)
+        e.add_box_collider(vec3(0.5, 0.5, 0.5))
+        e.set_sensor(true)
+        e.add_tag("checkpoint")
+        e.parent = root
+        built_entities += 1
+    }
+    checkpoint_count = cp_idx.len()
+}
+
+fn boost_pad(i: int, lane: float) {
+    let p = pts[i] + rights[i] * lane
+    let rot = quat.look_rotation(tans[i], ups[i])
+    let pad = block(p + ups[i] * 0.07, rot, vec3(3.6, 0.03, 6.0), vec3(0.1, 0.9, 1.0), 0.3, false)
+    pad.emissive = vec3(0.2, 2.2, 3.0)
+    pad.cast_shadows = false
+    for k in 0..3 {
+        // chevrons pointing along the track
+        let c = p + ups[i] * 0.1 + tans[i] * (1.6 - float(k) * 1.6)
+        let left = block(c - rights[i] * 0.55, rot * quat.from_axis_angle(vec3(0, 1, 0), -0.7), vec3(0.25, 0.02, 1.5), vec3(1, 1, 1), 0.3, false)
+        left.emissive = vec3(3.0, 3.0, 3.0)
+        left.cast_shadows = false
+        let right = block(c + rights[i] * 0.55, rot * quat.from_axis_angle(vec3(0, 1, 0), 0.7), vec3(0.25, 0.02, 1.5), vec3(1, 1, 1), 0.3, false)
+        right.emissive = vec3(3.0, 3.0, 3.0)
+        right.cast_shadows = false
+    }
+    let s = world.spawn("Boost Pad")
+    s.position = p + ups[i] * 1.0
+    s.rotation = rot
+    s.scale = vec3(3.6, 2.0, 6.0)
+    s.add_box_collider(vec3(0.5, 0.5, 0.5))
+    s.set_sensor(true)
+    s.add_tag("boost_pad")
+    s.parent = root
+    built_entities += 1
+}
+
+fn build_boost_pads() {
+    boost_pad(ctrl_sample[1] + 2, -3.2)
+    boost_pad(ctrl_sample[17], -3.0)
+    boost_pad(ctrl_sample[27] + 3, 2.5)
+}
+
+fn build_gantry() {
+    let i = 0
+    let p = pts[i]
+    let rot = quat.look_rotation(tans[i], ups[i])
+    let r = rights[i]
+    let dark = vec3(0.12, 0.12, 0.14)
+    // checkered start/finish line
+    for row in 0..2 {
+        for k in 0..14 {
+            var c = vec3(0.92, 0.92, 0.92)
+            if (k + row) % 2 == 0 {
+                c = vec3(0.02, 0.02, 0.02)
+            }
+            let pos = p + r * (float(k) - 6.5) + tans[i] * (float(row) - 0.5) + vec3(0, 0.075, 0)
+            let tile = block(pos, rot, vec3(1.0, 0.02, 1.0), c, 0.7, false)
+            tile.cast_shadows = false
+        }
+    }
+    for s in 0..2 {
+        let side = float(s * 2 - 1)
+        block(p + r * (side * (HALF_WIDTH + 2.2)) + vec3(0, 3.6, 0), rot, vec3(0.8, 7.2, 0.8), dark, 0.4, true)
+    }
+    block(p + vec3(0, 7.4, 0), rot, vec3(HALF_WIDTH * 2.0 + 5.5, 1.4, 0.9), dark, 0.4, false)
+    // light bar: lamps that the countdown turns from red to green
+    for k in 0..5 {
+        let lamp = shape("sphere", p + r * (float(k) * 1.6 - 3.2) + vec3(0, 7.4, 0.5), rot, vec3(0.7, 0.7, 0.3), vec3(0.2, 0.02, 0.02), 0.3)
+        lamp.name = "Lamp"
+        lamp.add_tag("start_lamp")
+    }
+    // banner
+    let banner = block(p + vec3(0, 9.0, 0), rot, vec3(12.0, 1.6, 0.25), vec3(0.95, 0.35, 0.05), 0.5, false)
+    banner.emissive = vec3(0.6, 0.15, 0.02)
+}
+
+fn build_grandstand() {
+    // along the left of the start straight
+    let base = vec3(-HALF_WIDTH - 9.0, 0, -40)
+    let crowd = [vec3(0.9, 0.2, 0.2), vec3(0.2, 0.4, 0.9), vec3(0.95, 0.85, 0.2), vec3(0.95, 0.95, 0.95), vec3(0.2, 0.7, 0.3)]
+    for step in 0..4 {
+        let h = 0.8 + float(step) * 1.1
+        let x = base.x - float(step) * 2.2
+        block(vec3(x, h * 0.5, base.z), quat.identity(), vec3(2.2, h, 70.0), vec3(0.55, 0.55, 0.58), 0.9, true)
+        for k in 0..14 {
+            let c = crowd[(k * 3 + step * 2) % 5]
+            shape("capsule", vec3(x + 0.2, h + 0.5, base.z - 32.0 + float(k) * 5.0 + float(step % 2) * 2.0), quat.identity(), vec3(0.6, 0.55, 0.6), c, 0.8)
+        }
+    }
+    block(vec3(base.x - 3.5, 7.8, base.z), quat.from_axis_angle(vec3(0, 0, 1), 0.12), vec3(11.0, 0.3, 72.0), vec3(0.85, 0.85, 0.9), 0.5, false)
+    for k in 0..4 {
+        block(vec3(base.x - 8.0, 3.9, base.z - 33.0 + float(k) * 22.0), quat.identity(), vec3(0.4, 7.8, 0.4), vec3(0.3, 0.3, 0.32), 0.5, false)
+    }
+}
+
+fn clear_of_track(p: vec3, margin: float) -> bool {
+    var i = 0
+    let n = pts.len()
+    while i < n {
+        let q = pts[i]
+        let dx = p.x - q.x
+        let dz = p.z - q.z
+        if dx * dx + dz * dz < margin * margin {
+            return false
+        }
+        i += 2
+    }
+    for q in short_pts {
+        let dx = p.x - q.x
+        let dz = p.z - q.z
+        if dx * dx + dz * dz < margin * margin {
+            return false
+        }
+    }
+    return true
+}
+
+fn build_scenery() {
+    math.seed(7)
+    var placed = 0
+    var tries = 0
+    while placed < 120 and tries < 900 {
+        tries += 1
+        let p = vec3(math.random_range(-90.0, 390.0), 0, math.random_range(-290.0, 150.0))
+        if not clear_of_track(p, HALF_WIDTH + 9.0) {
+            continue
+        }
+        if p.x < -HALF_WIDTH - 2.0 and p.x > -HALF_WIDTH - 22.0 and p.z > -80.0 and p.z < 0.0 {
+            continue   // grandstand
+        }
+        let h = math.random_range(4.5, 9.0)
+        let g = math.random_range(0.0, 1.0)
+        shape("cylinder", p + vec3(0, h * 0.2, 0), quat.identity(), vec3(0.5, h * 0.4, 0.5), vec3(0.3, 0.18, 0.08), 0.9)
+        shape("cone", p + vec3(0, h * 0.62, 0), quat.identity(), vec3(h * 0.5, h * 0.85, h * 0.5), vec3(0.05 + g * 0.08, 0.25 + g * 0.15, 0.06), 0.85)
+        placed += 1
+    }
+    // distant hills
+    for k in 0..10 {
+        let a = float(k) / 10.0 * math.tau()
+        let c = vec3(150.0 + math.cos(a) * 520.0, 0, -70.0 + math.sin(a) * 520.0)
+        let s = 160.0 + float(k % 3) * 60.0
+        shape("cone", c + vec3(0, s * 0.3, 0), quat.identity(), vec3(s * 1.6, s * 0.6, s * 1.6), vec3(0.18, 0.28, 0.16), 0.95)
+    }
+    // flags along the start straight
+    for k in 0..6 {
+        let p = vec3(HALF_WIDTH + 4.0, 0, -20.0 - float(k) * 18.0)
+        shape("cylinder", p + vec3(0, 3.0, 0), quat.identity(), vec3(0.12, 6.0, 0.12), vec3(0.8, 0.8, 0.8), 0.4)
+        var c = vec3(0.95, 0.3, 0.05)
+        if k % 2 == 0 {
+            c = vec3(0.1, 0.5, 0.95)
+        }
+        block(p + vec3(0.0, 5.3, 0.9), quat.identity(), vec3(0.05, 1.2, 1.8), c, 0.6, false)
+    }
+}
+
+fn setup_map() {
+    var lo = vec2(1000000.0, 1000000.0)
+    var hi = vec2(-1000000.0, -1000000.0)
+    for p in pts {
+        lo = vec2(math.min(lo.x, p.x), math.min(lo.y, p.z))
+        hi = vec2(math.max(hi.x, p.x), math.max(hi.y, p.z))
+    }
+    map_min = lo
+    map_scale = 1.0 / math.max(hi.x - lo.x, hi.y - lo.y)
+    var i = 0
+    while i < pts.len() {
+        map_pts.push(vec2((pts[i].x - lo.x) * map_scale, (pts[i].z - lo.y) * map_scale))
+        i += 2
+    }
+    for p in short_pts {
+        map_short.push(vec2((p.x - lo.x) * map_scale, (p.z - lo.y) * map_scale))
+    }
+}
+
+fn place_cars() {
+    player = world.find("Player")
+    // Keep the player and the first `rivals` AI cars; remove the others.
+    var kept = 0
+    for c in world.find_all("car") {
+        if c == player {
+            cars.push(c)
+        } else if kept < rivals {
+            cars.push(c)
+            kept += 1
+        } else {
+            world.destroy(c)
+        }
+    }
+    let n = pts.len()
+    // grid: two columns behind the line; the player starts third
+    let slots = [2, 0, 1, 3]
+    for k in 0..cars.len() {
+        let car = cars[k]
+        var slot = k
+        if k < 4 {
+            slot = slots[k]
+        }
+        let i = (n - 2 - slot * 2) % n
+        var lane = -3.2
+        if slot % 2 == 1 {
+            lane = 3.2
+        }
+        car.position = pts[i] + rights[i] * lane + ups[i] * 0.75
+        car.rotation = quat.look_rotation(tans[i], ups[i])
+        car.velocity = vec3.zero()
+        car.angular_velocity = vec3.zero()
+        car_idx.push(i)
+        car_prog.push(0.0)
+        car_off.push(0.0)
+        off_time.push(0.0)
+        reverse_time.push(0.0)
+        best_prog.push(-1000000.0)
+        best_prog_at.push(0.0)
+        lanes.push(lane * 0.4)
+        car_colors.push(car.get_vec3("color"))
+        order.push(k)
+        var sk = 1.0
+        if k == 1 {
+            sk = 1.0
+        } else if k == 2 {
+            sk = 0.95
+        } else if k == 3 {
+            sk = 0.975
+        }
+        skill.push(sk)
+        car.set_bool("can_drive", false)
+        if car == player {
+            car.set_bool("auto", autopilot)
+        }
+    }
+}
+
+fn on_start() {
+    root = world.spawn("Track")
+    define_track()
+    sample_main()
+    compute_frames()
+    sample_shortcut()
+    build_main_road()
+    build_shortcut()
+    build_checkpoints()
+    build_boost_pads()
+    build_gantry()
+    build_grandstand()
+    build_scenery()
+    setup_map()
+    place_cars()
+    countdown = countdown_time
+    print("track: " + str(track_samples) + " samples, " + str(int(track_length)) + " m, " + str(built_entities) + " entities")
+}
+
+// ================================================================ race
+
+fn nearest_sample(p: vec3, guess: int, window: int) -> int {
+    let n = pts.len()
+    var best = guess
+    var bd = 1000000000.0
+    for s in -4..window {
+        let j = (guess + s + n) % n
+        let d = pts[j].distance(p)
+        if d < bd {
+            bd = d
+            best = j
+        }
+    }
+    if bd > HALF_WIDTH * 3.0 {
+        // teleported, cut through the infield or took the shortcut
+        for j in 0..n {
+            let d = pts[j].distance(p)
+            if d < bd {
+                bd = d
+                best = j
+            }
+        }
+    }
+    return best
+}
+
+fn update_progress(k: int) {
+    let car = cars[k]
+    let n = pts.len()
+    let p = car.position
+    let i = nearest_sample(p, car_idx[k], 14)
+    car_idx[k] = i
+    // project onto the segment for a continuous distance
+    let j = (i + 1) % n
+    let seg = pts[j] - pts[i]
+    let along = math.clamp((p - pts[i]).dot(seg) / math.max(seg.length_squared(), 0.001), -1.0, 1.0)
+    var d = dist[i] + along * seg.length()
+    car_off[k] = (p - pts[i]).dot(rights[i])
+    let L = track_length
+    let lap = car.get_int("lap")
+    let ncp = car.get_int("next_cp")
+    let K = cp_idx.len()
+    var prog = 0.0
+    if lap == 0 {
+        if d > L * 0.5 {
+            prog = d - L
+        } else {
+            prog = d
+        }
+    } else {
+        let last = (ncp + K - 1) % K
+        let cpd = dist[cp_idx[last]]
+        var rel = d - cpd
+        if rel < -L * 0.5 {
+            rel += L
+        }
+        if rel > L * 0.5 {
+            rel -= L
+        }
+        prog = float(lap - 1) * L + cpd + rel
+    }
+    if car.get_bool("finished") {
+        prog = float(laps) * L + 100000.0 - car.get_float("finish_time")
+    }
+    car_prog[k] = prog
+}
+
+fn rank_cars() {
+    // insertion sort by progress (descending), finished cars first
+    var o: [int] = []
+    for k in 0..cars.len() {
+        var pos = o.len()
+        while pos > 0 and car_prog[o[pos - 1]] < car_prog[k] {
+            pos -= 1
+        }
+        o.insert(pos, k)
+    }
+    order = o
+    for r in 0..o.len() {
+        if cars[o[r]] == player {
+            player_position = r + 1
+        }
+    }
+    if o.len() > 0 {
+        leader = cars[o[0]].get_str("driver")
+    }
+}
+
+fn player_index() -> int {
+    for k in 0..cars.len() {
+        if cars[k] == player {
+            return k
+        }
+    }
+    return -1
+}
+
+fn drive_ai(k: int) {
+    let car = cars[k]
+    let n = pts.len()
+    let i = car_idx[k]
+    let pos = car.position
+    let rot = car.rotation
+    let vel = car.velocity
+    let spd = vel.length()
+    let inv = rot.inverse()
+
+    // overtaking: shift the lane away from a car close ahead
+    var lane = lanes[k]
+    for o in 0..cars.len() {
+        if o == k {
+            continue
+        }
+        let rel = inv * (cars[o].position - pos)
+        if rel.z < -1.0 and rel.z > -14.0 and math.abs(rel.x) < 2.6 {
+            if rel.x > 0.0 {
+                lane -= 3.0
+            } else {
+                lane += 3.0
+            }
+        }
+    }
+    lane = math.clamp(lane, -HALF_WIDTH + 2.2, HALF_WIDTH - 2.2)
+
+    let ahead = int((6.0 + spd * 0.38) / STEP) + 1
+    let t = (i + ahead) % n
+    let target = pts[t] + rights[t] * lane
+    let local = inv * (target - pos)
+    let ang = math.atan2(local.x, -local.z)
+    let steer = math.clamp(ang * 2.4, -1.0, 1.0)
+
+    // brake for the slowest upcoming corner we can still slow down for
+    var desired = 60.0
+    for s in 0..20 {
+        let jj = (i + s) % n
+        let v = math.sqrt(tspeed[jj] * tspeed[jj] + 2.0 * AI_DECEL * float(s) * STEP)
+        if v < desired {
+            desired = v
+        }
+    }
+    var band = 1.0
+    var power = 1.0
+    let pk = player_index()
+    if rubber_band and pk >= 0 and pk != k and not cars[pk].get_bool("finished") {
+        let diff = car_prog[k] - car_prog[pk]
+        if diff > 0.0 {
+            band = 1.0 - math.clamp(diff / 300.0, 0.0, 0.1)
+        } else {
+            band = 1.0 + math.clamp(-diff / 300.0, 0.0, 0.07)
+            power = 1.0 + math.clamp(-diff / 200.0, 0.0, 0.25)
+        }
+    }
+    var top = skill[k] * band
+    if car.get_bool("finished") {
+        top = 0.65
+        desired = math.min(desired, 26.0)
+    }
+    desired = desired * top
+    var throttle = 1.0
+    var brake = 0.0
+    if spd > desired + 2.0 {
+        throttle = 0.0
+        brake = math.clamp((spd - desired) / 6.0, 0.3, 1.0)
+    } else if spd > desired {
+        throttle = 0.25
+    }
+    // reverse out (steering the other way) when stuck against something
+    if reverse_time[k] <= 0.0 and car.get_float("stuck_time") > 0.8 {
+        reverse_time[k] = 1.4
+    }
+    var steer_out = steer
+    if reverse_time[k] > 0.0 {
+        throttle = 0.0
+        brake = 1.0
+        steer_out = -steer
+    }
+    car.set_float("steer_in", steer_out)
+    car.set_float("throttle_in", throttle)
+    car.set_float("brake_in", brake)
+    car.set_float("top_scale", top)
+    car.set_float("power_scale", power)
+}
+
+fn respawn(k: int) {
+    let car = cars[k]
+    let n = pts.len()
+    let i = (car_idx[k] + n - 1) % n
+    var lane = math.clamp(car_off[k], -HALF_WIDTH + 2.5, HALF_WIDTH - 2.5)
+    // keep clear of other cars at the respawn point
+    for o in 0..cars.len() {
+        if o != k and cars[o].position.distance(pts[i] + rights[i] * lane) < 4.0 {
+            lane = -lane
+            if math.abs(lane) < 2.0 {
+                lane = 3.5
+            }
+        }
+    }
+    car.position = pts[i] + rights[i] * lane + ups[i] * 1.0
+    car.rotation = quat.look_rotation(tans[i], ups[i])
+    car.velocity = tans[i] * 5.0
+    car.angular_velocity = vec3.zero()
+    car.set_float("upside_time", 0.0)
+    car.set_float("stuck_time", 0.0)
+    car.set_bool("reset_request", false)
+    off_time[k] = 0.0
+    resets += 1
+}
+
+fn check_recovery(k: int, dt: float) {
+    let car = cars[k]
+    if math.abs(car_off[k]) > HALF_WIDTH + 6.0 and car.get_int("surface_now") != 2 {
+        off_time[k] = off_time[k] + dt
+    } else {
+        off_time[k] = 0.0
+    }
+    if reverse_time[k] > 0.0 {
+        reverse_time[k] = reverse_time[k] - dt
+    }
+    // Watchdog for computer-driven cars: no progress for a while means they
+    // are wedged somewhere the reverse manoeuvre cannot fix.
+    let driven = car.get_bool("ai") or car.get_bool("auto")
+    if car_prog[k] > best_prog[k] + 4.0 or car.get_bool("finished") {
+        best_prog[k] = car_prog[k]
+        best_prog_at[k] = race_time
+    }
+    let no_progress = driven and race_time - best_prog_at[k] > 6.0
+    // A human player who just sits still is not "stuck" (they reset with R).
+    var stuck = car.get_float("stuck_time") > 4.0
+    if not driven {
+        stuck = false
+    }
+    if car.get_bool("reset_request") or car.get_float("upside_time") > 1.5 or stuck or no_progress or car.position.y < -8.0 or off_time[k] > 4.0 {
+        respawn(k)
+        best_prog_at[k] = race_time
+    }
+}
+
+fn on_fixed_update(dt: float) {
+    if cars.len() == 0 {
+        return
+    }
+    if phase >= 1 {
+        race_time += dt
+    }
+    for k in 0..cars.len() {
+        update_progress(k)
+    }
+    rank_cars()
+    for k in 0..cars.len() {
+        let car = cars[k]
+        let finished = car.get_bool("finished")
+        if car == player and finished and not car.get_bool("auto") {
+            car.set_bool("auto", true)
+        }
+        if car.get_bool("ai") or car.get_bool("auto") {
+            drive_ai(k)
+        }
+        if phase >= 1 {
+            check_recovery(k, dt)
+        }
+    }
+    // wrong-way detection for the player
+    if player.valid() and phase == 1 {
+        let k = player_index()
+        let i = car_idx[k]
+        let v = player.velocity
+        let f = player.forward
+        if (v.dot(tans[i]) < -3.0) or (f.dot(tans[i]) < -0.5 and v.length() > 2.0) {
+            wrong_time += dt
+        } else {
+            wrong_time = math.max(wrong_time - dt * 2.0, 0.0)
+        }
+        wrong_way = wrong_time > 0.8
+    } else {
+        wrong_way = false
+    }
+}
+
+fn set_drive(enabled: bool) {
+    for c in cars {
+        c.set_bool("can_drive", enabled)
+    }
+}
+
+fn update_lamps() {
+    let lit = int(math.clamp((countdown_time - countdown) / countdown_time * 5.0 + 0.999, 0.0, 5.0))
+    var k = 0
+    for lamp in world.find_all("start_lamp") {
+        if phase >= 1 {
+            lamp.emissive = vec3(0.2, 6.0, 0.4)
+        } else if k < lit {
+            lamp.emissive = vec3(8.0, 0.3, 0.2)
+        } else {
+            lamp.emissive = vec3(0.1, 0.0, 0.0)
+        }
+        k += 1
+    }
+}
+
+fn on_update(dt: float) {
+    if phase == 0 {
+        countdown -= dt
+        let c = int(math.ceil(countdown))
+        if c < last_count and c > 0 {
+            last_count = c
+            audio.play("assets/audio/count_beep.wav")
+        }
+        update_lamps()
+        if countdown <= 0.0 {
+            phase = 1
+            countdown = 0.0
+            go_flash = 1.2
+            set_drive(true)
+            update_lamps()
+            audio.play("assets/audio/count_go.wav")
+        }
+    } else if phase == 1 {
+        var done = 0
+        for k in 0..cars.len() {
+            if cars[k].get_bool("finished") {
+                done += 1
+                if not finish_order.contains(k) {
+                    finish_order.push(k)
+                }
+            }
+        }
+        finished_count = done
+        if player.valid() and player.get_bool("finished") and player_finished_at < 0.0 {
+            player_finished_at = race_time
+        }
+        let all_done = done == cars.len()
+        let waited = player_finished_at >= 0.0 and race_time - player_finished_at > 20.0
+        // DNF safety net: the player gets 90 s after the last rival finished
+        let timeout = done == cars.len() - 1 and player.valid() and not player.get_bool("finished") and race_time > 90.0 and race_time - last_finish_time() > 90.0
+        if all_done or waited or timeout {
+            phase = 2
+            results_time = 0.0
+        }
+    } else {
+        results_time += dt
+        if input.key_pressed("Enter") and results_time > 0.5 {
+            scene.load("scenes/main.scene.ron")
+        }
+    }
+    if go_flash > 0.0 {
+        go_flash -= dt
+    }
+    if final_lap_flash > 0.0 {
+        final_lap_flash -= dt
+    }
+    if player.valid() {
+        let l = player.get_int("lap")
+        if l != player_last_lap {
+            player_last_lap = l
+            if l == laps and laps > 1 {
+                final_lap_flash = 2.5
+            }
+        }
+    }
+    if show_hud {
+        draw_hud()
+    }
+}
+
+fn last_finish_time() -> float {
+    var t = 0.0
+    for c in cars {
+        if c.get_bool("finished") {
+            t = math.max(t, c.get_float("finish_time"))
+        }
+    }
+    return t
+}
+
+// ================================================================ HUD
+
+fn pad2(n: int) -> str {
+    if n < 10 {
+        return "0" + str(n)
+    }
+    return str(n)
+}
+
+fn fmt_time(t: float) -> str {
+    if t <= 0.0 {
+        return "-:--.--"
+    }
+    let cs = int(t * 100.0)
+    let m = cs / 6000
+    let s = (cs / 100) % 60
+    return str(m) + ":" + pad2(s) + "." + pad2(cs % 100)
+}
+
+fn ordinal(n: int) -> str {
+    if n == 1 {
+        return "1st"
+    }
+    if n == 2 {
+        return "2nd"
+    }
+    if n == 3 {
+        return "3rd"
+    }
+    return str(n) + "th"
+}
+
+fn panel(pos: vec2, size: vec2) {
+    ui.rect(pos, size, vec3(0.02, 0.02, 0.05), 0.55)
+}
+
+fn draw_hud() {
+    if not player.valid() {
+        return
+    }
+    let ss = ui.screen_size()
+    let u = ss.y / 900.0
+    let white = vec3(1, 1, 1)
+    let accent = vec3(1.0, 0.62, 0.1)
+    let lap = math.clamp(player.get_int("lap"), 1, laps)
+
+    // ---- position + lap (top left)
+    panel(vec2(20, 20) * u, vec2(230, 150) * u)
+    ui.text(ordinal(player_position), vec2(36, 26) * u, 72.0 * u, accent)
+    ui.text("/" + str(cars.len()), vec2(160, 56) * u, 34.0 * u, white)
+    ui.text("LAP " + str(lap) + "/" + str(laps), vec2(38, 112) * u, 34.0 * u, white)
+
+    // ---- timers (top right)
+    let rx = ss.x - 20.0 * u
+    panel(vec2(rx - 300.0 * u, 20.0 * u), vec2(300, 132) * u)
+    var cur = race_time - player.get_float("lap_start")
+    if player.get_bool("finished") {
+        cur = player.get_float("last_lap")
+    }
+    if phase == 0 {
+        cur = 0.0
+    }
+    var total = race_time
+    if player.get_bool("finished") {
+        total = player.get_float("finish_time")
+    }
+    ui.text("TIME", vec2(rx - 285.0 * u, 30.0 * u), 26.0 * u, vec3(0.7, 0.7, 0.75))
+    ui.text_right(fmt_time(total), vec2(rx - 15.0 * u, 28.0 * u), 32.0 * u, white)
+    ui.text("LAP", vec2(rx - 285.0 * u, 70.0 * u), 26.0 * u, vec3(0.7, 0.7, 0.75))
+    ui.text_right(fmt_time(cur), vec2(rx - 15.0 * u, 68.0 * u), 32.0 * u, white)
+    ui.text("BEST", vec2(rx - 285.0 * u, 110.0 * u), 26.0 * u, vec3(0.7, 0.7, 0.75))
+    ui.text_right(fmt_time(player.get_float("best_lap")), vec2(rx - 15.0 * u, 108.0 * u), 32.0 * u, vec3(0.6, 1.0, 0.6))
+
+    if phase != 2 {
+        draw_speedometer(ss, u)
+        draw_boost_meter(ss, u)
+        draw_minimap(ss, u)
+        draw_standings(ss, u)
+    }
+
+    // ---- centre messages
+    let mid = vec2(ss.x * 0.5, ss.y * 0.3)
+    if phase == 0 {
+        let c = int(math.ceil(countdown))
+        let frac = countdown - math.floor(countdown)
+        ui.text_centered(str(c), mid - vec2(0, 40) * u, (120.0 + 60.0 * frac) * u, vec3(1.0, 0.25, 0.15))
+        ui.text_centered("GET READY", mid + vec2(0, 110) * u, 30.0 * u, white)
+    } else if go_flash > 0.0 {
+        ui.text_centered("GO!", mid - vec2(0, 40) * u, 150.0 * u, vec3(0.3, 1.0, 0.35))
+    }
+    if wrong_way and math.floor(race_time * 3.0) % 2.0 == 0.0 {
+        ui.text_centered("WRONG WAY", mid + vec2(0, 40) * u, 64.0 * u, vec3(1.0, 0.15, 0.1))
+    }
+    if player.get_float("missed_cp_time") > 0.0 {
+        ui.text_centered("MISSED CHECKPOINT - GO BACK", mid + vec2(0, 120) * u, 36.0 * u, vec3(1.0, 0.8, 0.1))
+    }
+    if final_lap_flash > 0.0 and phase == 1 {
+        ui.text_centered("FINAL LAP", mid, 70.0 * u, accent)
+    }
+    if player.get_bool("finished") and phase == 1 {
+        ui.text_centered("FINISHED " + ordinal(player_position), mid, 72.0 * u, accent)
+    }
+    if phase == 2 {
+        draw_results(ss, u)
+    }
+}
+
+fn draw_speedometer(ss: vec2, u: float) {
+    let c = vec2(ss.x - 140.0 * u, ss.y - 140.0 * u)
+    let r = 105.0 * u
+    ui.circle(c, r + 8.0 * u, vec3(0.02, 0.02, 0.05), 0.8)
+    ui.ring(c, r, 4.0 * u, vec3(0.8, 0.8, 0.85))
+    let kmh = math.abs(player.get_float("speed")) * 3.6
+    // ticks every 20 km/h over a 270 degree arc (0..200 km/h)
+    for k in 0..11 {
+        let a = math.radians(135.0 + float(k) * 27.0)
+        let dir = vec2(math.cos(a), math.sin(a))
+        var col = vec3(0.8, 0.8, 0.85)
+        if k >= 8 {
+            col = vec3(1.0, 0.3, 0.2)
+        }
+        ui.line(c + dir * (r - 14.0 * u), c + dir * (r - 2.0 * u), 3.0 * u, col)
+    }
+    let a = math.radians(135.0 + math.clamp(kmh / 200.0, 0.0, 1.05) * 270.0)
+    let dir = vec2(math.cos(a), math.sin(a))
+    ui.line(c, c + dir * (r - 18.0 * u), 5.0 * u, vec3(1.0, 0.45, 0.1))
+    ui.circle(c, 9.0 * u, vec3(0.9, 0.9, 0.9), 1.0)
+    ui.text_centered(str(int(kmh)), c + vec2(0, 22) * u, 44.0 * u, vec3(1, 1, 1))
+    ui.text_centered("km/h", c + vec2(0, 66) * u, 20.0 * u, vec3(0.7, 0.7, 0.75))
+}
+
+fn draw_boost_meter(ss: vec2, u: float) {
+    let w = 360.0 * u
+    let h = 22.0 * u
+    let p = vec2(ss.x * 0.5 - w * 0.5, ss.y - 60.0 * u)
+    panel(p - vec2(8, 34) * u, vec2(w + 16.0 * u, h + 44.0 * u))
+    let boost = player.get_float("boost_time")
+    let charge = player.get_float("drift_charge")
+    let level = player.get_int("drift_level")
+    ui.rect(p, vec2(w, h), vec3(0.12, 0.12, 0.16), 0.9)
+    if boost > 0.0 {
+        let f = math.clamp(boost / 1.7, 0.0, 1.0)
+        ui.rect(p, vec2(w * f, h), vec3(0.3, 0.95, 1.0), 1.0)
+        ui.text_centered("BOOST", p + vec2(w * 0.5, -30.0 * u), 24.0 * u, vec3(0.4, 1.0, 1.0))
+    } else {
+        let f = math.clamp(charge / 2.2, 0.0, 1.0)
+        var col = vec3(0.85, 0.85, 0.9)
+        if level == 1 {
+            col = vec3(0.25, 0.55, 1.0)
+        } else if level == 2 {
+            col = vec3(1.0, 0.45, 0.1)
+        }
+        ui.rect(p, vec2(w * f, h), col, 1.0)
+        var label = "DRIFT (SPACE) TO CHARGE BOOST"
+        if player.get_bool("drifting") {
+            label = "DRIFT  LV " + str(level)
+        }
+        ui.text_centered(label, p + vec2(w * 0.5, -30.0 * u), 20.0 * u, vec3(0.85, 0.85, 0.9))
+    }
+    // level markers
+    ui.line(p + vec2(w * (1.0 / 2.2), 0), p + vec2(w * (1.0 / 2.2), h), 2.0 * u, vec3(1, 1, 1))
+}
+
+fn map_point(p: vec3, origin: vec2, size: float) -> vec2 {
+    return origin + vec2((p.x - map_min.x) * map_scale, (p.z - map_min.y) * map_scale) * size
+}
+
+fn draw_minimap(ss: vec2, u: float) {
+    let size = 230.0 * u
+    let origin = vec2(ss.x - size - 30.0 * u, 175.0 * u)
+    panel(origin - vec2(10, 10) * u, vec2(size + 20.0 * u, size + 20.0 * u))
+    let n = map_pts.len()
+    for i in 0..n {
+        let a = origin + map_pts[i] * size
+        let b = origin + map_pts[(i + 1) % n] * size
+        ui.line(a, b, 6.0 * u, vec3(0.75, 0.75, 0.8))
+    }
+    for i in 0..(map_short.len() - 1) {
+        if i % 2 == 0 {
+            ui.line(origin + map_short[i] * size, origin + map_short[i + 1] * size, 3.0 * u, vec3(0.75, 0.5, 0.25))
+        }
+    }
+    let s0 = map_point(pts[0], origin, size)
+    ui.rect(s0 - vec2(7, 2) * u, vec2(14, 4) * u, vec3(1, 1, 1), 1.0)
+    for k in 0..cars.len() {
+        let m = map_point(cars[k].position, origin, size)
+        if cars[k] == player {
+            ui.circle(m, 7.0 * u, car_colors[k], 1.0)
+            ui.ring(m, 8.0 * u, 2.0 * u, vec3(1, 1, 1))
+        } else {
+            ui.circle(m, 5.5 * u, car_colors[k], 1.0)
+        }
+    }
+}
+
+fn draw_standings(ss: vec2, u: float) {
+    let x = 20.0 * u
+    var y = 190.0 * u
+    panel(vec2(x, y - 8.0 * u), vec2(230.0 * u, (float(order.len()) * 30.0 + 12.0) * u))
+    for r in 0..order.len() {
+        let k = order[r]
+        var col = vec3(0.85, 0.85, 0.9)
+        if cars[k] == player {
+            col = vec3(1.0, 0.75, 0.25)
+        }
+        ui.rect(vec2(x + 10.0 * u, y + 6.0 * u), vec2(10, 14) * u, car_colors[k], 1.0)
+        ui.text(str(r + 1) + "  " + cars[k].get_str("driver"), vec2(x + 30.0 * u, y), 24.0 * u, col)
+        if cars[k].get_bool("finished") {
+            ui.text_right("FIN", vec2(x + 220.0 * u, y), 22.0 * u, vec3(0.5, 1.0, 0.5))
+        } else {
+            ui.text_right("L" + str(math.clamp(cars[k].get_int("lap"), 1, laps)), vec2(x + 220.0 * u, y), 22.0 * u, vec3(0.7, 0.7, 0.75))
+        }
+        y += 30.0 * u
+    }
+}
+
+fn draw_results(ss: vec2, u: float) {
+    let w = 640.0 * u
+    let h = (150.0 + float(order.len()) * 48.0) * u
+    let p = vec2(ss.x * 0.5 - w * 0.5, ss.y * 0.5 - h * 0.5)
+    ui.rect(p, vec2(w, h), vec3(0.02, 0.02, 0.06), 0.85)
+    ui.rect(p, vec2(w, 6.0 * u), vec3(1.0, 0.55, 0.1), 1.0)
+    ui.text_centered("RACE RESULTS", vec2(ss.x * 0.5, p.y + 18.0 * u), 46.0 * u, vec3(1, 1, 1))
+    var y = p.y + 84.0 * u
+    for r in 0..order.len() {
+        let k = order[r]
+        let c = cars[k]
+        var col = vec3(0.9, 0.9, 0.95)
+        if c == player {
+            col = vec3(1.0, 0.75, 0.25)
+        }
+        ui.text(ordinal(r + 1), vec2(p.x + 30.0 * u, y), 34.0 * u, col)
+        ui.rect(vec2(p.x + 120.0 * u, y + 8.0 * u), vec2(14, 22) * u, car_colors[k], 1.0)
+        ui.text(c.get_str("driver"), vec2(p.x + 150.0 * u, y), 34.0 * u, col)
+        var t = "DNF"
+        if c.get_bool("finished") {
+            t = fmt_time(c.get_float("finish_time"))
+        }
+        ui.text_right(t, vec2(p.x + w - 170.0 * u, y), 34.0 * u, col)
+        ui.text_right(fmt_time(c.get_float("best_lap")), vec2(p.x + w - 30.0 * u, y + 6.0 * u), 24.0 * u, vec3(0.6, 1.0, 0.6))
+        y += 48.0 * u
+    }
+    ui.text_centered("PRESS ENTER TO RACE AGAIN", vec2(ss.x * 0.5, p.y + h - 46.0 * u), 26.0 * u, vec3(0.8, 0.8, 0.85))
+}
