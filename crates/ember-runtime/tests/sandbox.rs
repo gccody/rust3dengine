@@ -51,6 +51,7 @@ fn sandbox_scene_passes_api_test() {
         &manifest.simulation,
     )
     .unwrap();
+    sim.configure_audio(&manifest.audio);
     sim.start();
     sim.step_frames(150, 1.0 / 60.0);
 

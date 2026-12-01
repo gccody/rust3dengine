@@ -12,7 +12,7 @@ without a human at the keyboard.
 |---|---|
 | **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from HDRIs, cascaded shadow maps with PCF, SSAO, HDR pipeline with bloom and ACES/AgX tonemapping, glTF/GLB import |
 | **Physics** | rapier3d rigid bodies (dynamic, fixed, kinematic), box/sphere/capsule/cylinder colliders, sensors, collision events, ray casts and overlap queries; deterministic |
-| **Audio** | kira playback with spatial voices that follow entities |
+| **Audio** | kira playback: music streaming, mixer buses with effects, voice priorities and stealing, pause-aware buses, 3D attenuation/cones/doppler ([docs](docs/audio.md)) |
 | **Scripting** | Spark: a statically typed language compiled to a register bytecode VM, with `vec2`/`vec3`/`quat`/`entity` as first-class types, lifecycle hooks, reference counting instead of a GC, and hot reload that keeps scene state |
 | **ECS** | Archetype ECS (hecs) with stable entity ids, RON scenes and prefabs |
 | **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |

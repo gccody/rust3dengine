@@ -68,7 +68,8 @@ pub struct GameState {
     pub(crate) pending_destroy: BTreeSet<EntityId>,
     pub(crate) prefab_cache: HashMap<String, Prefab>,
     pub(crate) last_hit: Option<RayHit>,
-    pub(crate) entity_voices: HashMap<EntityId, VoiceId>,
+    /// Voices started by each entity (several may overlap).
+    pub(crate) entity_voices: BTreeMap<EntityId, Vec<VoiceId>>,
     pub(crate) model_cache: HashMap<String, Vec<crate::render::ModelNode>>,
 }
 
@@ -111,7 +112,7 @@ impl GameState {
             pending_destroy: BTreeSet::new(),
             prefab_cache: HashMap::new(),
             last_hit: None,
-            entity_voices: HashMap::new(),
+            entity_voices: BTreeMap::new(),
             model_cache: HashMap::new(),
         }
     }

@@ -62,7 +62,9 @@ input.key_down("Space") key_pressed key_released axis("A", "D") mouse_down(0) mo
 time.delta() elapsed() frame() set_scale(s)
 physics.raycast(origin, dir, dist) -> bool, then hit_entity() hit_point() hit_normal() hit_distance()
 physics.raycast_from(self, ...)  physics.overlap_sphere(c, r)  physics.set_gravity(g)
-audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()
+audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()  self.play_clip(path)
+audio.play_on(path, "ui")  audio.play_music(path)  audio.crossfade_music(path, 2.0)  audio.stop_fade(v, 0.5)
+audio.set_bus_volume("music", 0.5)  audio.fade_bus("music", 0.1, 0.3)  audio.add_effect("music", "low_pass")
 scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  print(...)
 ```
 

@@ -6,6 +6,7 @@
 //! executable and game [`export`].
 
 pub mod bindings;
+pub mod bindings_audio;
 pub mod display;
 pub mod export;
 pub mod hud;

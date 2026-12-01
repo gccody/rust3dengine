@@ -253,6 +253,16 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "{playing, paused, frame, elapsed, entities}.",
     },
     MethodDoc {
+        name: "audio.state",
+        params: "",
+        doc: "Play mode audio snapshot: {device, game_paused, max_voices, audible_voices, music, listener_volume, listener_position, listener_velocity, stats {stolen, dropped, recycled, clip_cache_bytes, resident_bytes}, buses [{name, parent, builtin, volume, volume_db, muted, pausable, paused, output_gain, delay_time, effects}], voices [{id, clip, bus, state, virtual, priority, volume, output_gain, pitch, rate, position, duration, looping, streamed, persistent, owner, world_position, spatial_gain, doppler_ratio}], clips [{path, streamed, duration, resident_bytes, voices, keep_loaded}]}.",
+    },
+    MethodDoc {
+        name: "audio.set_bus",
+        params: "bus: string, volume?: float (linear), volume_db?: float, muted?: bool, fade?: float (s, 0)",
+        doc: "Change a mixer bus of the running game (volume or volume_db, optionally faded; mute). Returns the bus entry of audio.state.",
+    },
+    MethodDoc {
         name: "input.key",
         params: "key: string, down: bool",
         doc: "Press/release a key in the running game (e.g. \"W\", \"Space\").",
@@ -937,6 +947,37 @@ pub fn dispatch(
             Ok(play_state(core))
         }
         "play.state" => Ok(play_state(core)),
+        "audio.state" => {
+            let state = core.audio_state().map_err(from_editor)?;
+            serde_json::to_value(state).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "audio.set_bus" => {
+            let bus = req_str(p, "bus")?;
+            let num = |name: &str| -> Result<Option<f32>, RpcError> {
+                match param(p, name) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => v.as_f64().map(|f| Some(f as f32)).ok_or_else(|| {
+                        RpcError::invalid_params(format!("`{name}` must be a number"))
+                    }),
+                }
+            };
+            let muted = match param(p, "muted") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_bool()
+                        .ok_or_else(|| RpcError::invalid_params("`muted` must be a bool"))?,
+                ),
+            };
+            core.set_audio_bus(bus, num("volume")?, num("volume_db")?, muted, num("fade")?)
+                .map_err(from_editor)?;
+            let state = core.audio_state().map_err(from_editor)?;
+            let entry = state
+                .buses
+                .into_iter()
+                .find(|b| b.name == bus)
+                .ok_or_else(|| RpcError::app(format!("bus `{bus}` disappeared")))?;
+            serde_json::to_value(entry).map_err(|e| RpcError::app(e.to_string()))
+        }
         "input.key" => {
             let name = req_str(p, "key")?;
             let key = Key::from_name(name)
@@ -1190,6 +1231,143 @@ mod tests {
                 m.name
             );
         }
+    }
+
+    /// A mono 16-bit PCM WAV of `seconds` of silence.
+    fn silent_wav(seconds: f32) -> Vec<u8> {
+        let rate = 8000u32;
+        let samples = (seconds * rate as f32) as u32;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(samples * 2).to_le_bytes());
+        b.resize(b.len() + samples as usize * 2, 0);
+        b
+    }
+
+    #[test]
+    fn audio_state_pause_and_bus_control_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sfx")).unwrap();
+        std::fs::write(dir.path().join("sfx/hum.wav"), silent_wav(2.0)).unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        core.manifest
+            .audio
+            .buses
+            .push(ember_runtime::core::AudioBusSettings {
+                name: "ambience".into(),
+                parent: "sfx".into(),
+                volume: 0.5,
+                ..Default::default()
+            });
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let cube = core.world.find_by_name("Cube").unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "audio_source", "value": {
+                "path": "sfx/hum.wav", "looping": true, "play_on_start": true,
+                "bus": "ambience", "priority": 3}}),
+        )
+        .unwrap();
+        assert!(
+            rpc(&mut core, "audio.state", json!({})).is_err(),
+            "needs play mode"
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "audio.set_bus",
+                json!({"bus": "sfx", "volume": 1.0})
+            )
+            .is_err()
+        );
+
+        rpc(&mut core, "play.start", json!({})).unwrap();
+        rpc(&mut core, "play.step", json!({"frames": 6})).unwrap();
+        let state = rpc(&mut core, "audio.state", json!({})).unwrap();
+        assert_eq!(state["device"], json!(false));
+        let voice = &state["voices"][0];
+        assert_eq!(voice["clip"], json!("sfx/hum.wav"));
+        assert_eq!(voice["bus"], json!("ambience"));
+        assert_eq!(voice["priority"], json!(3));
+        assert_eq!(voice["owner"], json!(cube.0));
+        assert_eq!(voice["state"], json!("playing"));
+        let ambience = state["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == json!("ambience"))
+            .unwrap();
+        assert_eq!(ambience["parent"], json!("sfx"));
+        assert_eq!(ambience["volume"], json!(0.5));
+
+        // The editor's pause freezes game audio in place.
+        let position = voice["position"].as_f64().unwrap();
+        rpc(&mut core, "play.pause", json!({"paused": true})).unwrap();
+        rpc(&mut core, "play.step", json!({"frames": 10})).unwrap();
+        let paused = rpc(&mut core, "audio.state", json!({})).unwrap();
+        assert_eq!(paused["game_paused"], json!(true));
+        assert_eq!(paused["voices"][0]["state"], json!("bus_paused"));
+        assert_eq!(paused["voices"][0]["position"].as_f64().unwrap(), position);
+        rpc(&mut core, "play.pause", json!({"paused": false})).unwrap();
+        rpc(&mut core, "play.step", json!({"frames": 1})).unwrap();
+        let resumed = rpc(&mut core, "audio.state", json!({})).unwrap();
+        assert!(resumed["voices"][0]["position"].as_f64().unwrap() > position);
+
+        // Bus control.
+        let bus = rpc(
+            &mut core,
+            "audio.set_bus",
+            json!({"bus": "sfx", "volume_db": -6.0206, "muted": true}),
+        )
+        .unwrap();
+        assert!((bus["volume"].as_f64().unwrap() - 0.5).abs() < 1e-3);
+        assert_eq!(bus["muted"], json!(true));
+        assert_eq!(bus["output_gain"], json!(0.0));
+        let bus = rpc(
+            &mut core,
+            "audio.set_bus",
+            json!({"bus": "music", "volume": 0.0, "fade": 1.0}),
+        )
+        .unwrap();
+        assert_eq!(
+            bus["volume"],
+            json!(1.0),
+            "fade starts at the current volume"
+        );
+        rpc(&mut core, "play.step", json!({"frames": 70})).unwrap();
+        let state = rpc(&mut core, "audio.state", json!({})).unwrap();
+        assert_eq!(state["buses"][1]["volume"], json!(0.0), "music faded out");
+        for bad in [
+            json!({"bus": "nope", "volume": 1.0}),
+            json!({"bus": "sfx", "volume": -1.0}),
+            json!({"bus": "sfx", "volume": 1.0, "volume_db": 0.0}),
+            json!({"bus": "sfx", "volume": "loud"}),
+            json!({"bus": "sfx", "muted": 3}),
+            json!({"bus": "sfx", "volume": 1.0, "fade": -2.0}),
+            json!({"volume": 1.0}),
+        ] {
+            let err = rpc(&mut core, "audio.set_bus", bad.clone()).unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+        }
+
+        // Stopping play mode silences everything.
+        rpc(&mut core, "play.stop", json!({})).unwrap();
+        assert!(rpc(&mut core, "audio.state", json!({})).is_err());
     }
 
     #[test]

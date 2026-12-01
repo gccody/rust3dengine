@@ -907,6 +907,9 @@ dependencies = [
  "glam 0.34.3",
  "kira",
  "log",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

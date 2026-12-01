@@ -7,6 +7,7 @@ use ron::ser::PrettyConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::World;
+use crate::audio::AudioProjectSettings;
 use crate::components::*;
 use crate::scene::{SceneError, SceneFile, SceneSettings};
 
@@ -110,6 +111,8 @@ pub struct ProjectManifest {
     pub window: WindowSettings,
     /// Simulation configuration.
     pub simulation: SimulationSettings,
+    /// Audio mixer and streaming configuration.
+    pub audio: AudioProjectSettings,
 }
 
 impl Default for ProjectManifest {
@@ -120,6 +123,7 @@ impl Default for ProjectManifest {
             startup_scene: "scenes/main.scene.ron".into(),
             window: WindowSettings::default(),
             simulation: SimulationSettings::default(),
+            audio: AudioProjectSettings::default(),
         }
     }
 }

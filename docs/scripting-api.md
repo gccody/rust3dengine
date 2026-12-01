@@ -95,7 +95,10 @@ nothing matches; check with `e.valid()`.
 | `has_component(name: str)` | `bool` | Component names as in scene files (`rigid_body`, `mesh_renderer`, ...). |
 | `remove_component(name: str)` | | |
 | `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field. Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. |
-| `play_sound()` / `stop_sound()` / `is_playing_sound()` | | Play the entity's `audio_source`. |
+| `play_sound()` / `stop_sound()` / `is_playing_sound()` | | Play the entity's `audio_source` (one-shots overlap; a looping source restarts), stop every sound the entity started, or check whether any still plays. |
+| `play_clip(path: str)` | `int` | Play another clip from the entity with its `audio_source` settings (bus, attenuation, priority; defaults without one); the voice follows the entity. |
+| `stop_sound_fade(seconds: float)` | | Fade out every sound the entity started. |
+| `sound_count()` | `int` | Sounds the entity started that are still playing. When an entity is destroyed its loops fade out and its one-shots finish where they are. |
 | `apply_force_at_point(force: vec3, point: vec3)` | | Force at a world point (adds torque), e.g. wheel suspension. |
 | `apply_impulse_at_point(impulse: vec3, point: vec3)` | | Instant version. |
 | `velocity_at_point(point: vec3)` | `vec3` | Velocity of the body at a world point. |
@@ -161,20 +164,120 @@ time.fixed_delta()` to extrapolate to the rendered moment.
 
 ## `audio`
 
-Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids.
+Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids;
+calls on a voice that already finished are ignored (getters return 0 /
+`false`), a negative id is an error. Non-finite numbers, negative volumes or
+times, unknown buses, effects and parameters, and missing files raise a
+script error. The subsystem (streaming, mixer, voice limits, 3D model) is
+described in [audio.md](audio.md).
 
-`audio.play(path) -> int`, `audio.play_at(path, position: vec3) -> int`
-(spatial), `audio.play_looped(path, volume: float) -> int`,
-`audio.stop(voice)`, `audio.is_playing(voice) -> bool`,
-`audio.set_volume(voice, volume)`, `audio.set_master_volume(volume)`.
+### Playing sounds
 
-Continuous sounds that follow gameplay (engine loops, tire screech):
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.play(path)` | `int` | One-shot on the `sfx` bus. |
+| `audio.play_at(path, position: vec3)` | `int` | Spatial one-shot on `sfx`. |
+| `audio.play_looped(path, volume: float)` | `int` | Looping voice on `sfx`. |
+| `audio.play_looped_at(path, position: vec3, volume: float)` | `int` | Spatial looping voice (engine loops). |
+| `audio.play_on(path, bus: str)` | `int` | One-shot on a bus (`"ui"` for menu clicks). |
+| `audio.play_at_on(path, position: vec3, bus: str)` | `int` | Spatial one-shot on a bus. |
+| `audio.play_looped_on(path, bus: str, volume: float)` | `int` | Looping voice on a bus. |
+| `audio.play_fade(path, bus: str, seconds: float)` | `int` | One-shot on a bus that fades in from silence. |
+| `audio.stop(voice)` | | Stop now (a 10 ms declick fade). |
+| `audio.stop_fade(voice, seconds: float)` | | Fade out, then stop. `is_playing` is `false` immediately. |
+| `audio.is_playing(voice)` | `bool` | |
+| `audio.pause(voice)` / `audio.resume(voice)` / `audio.is_paused(voice)` | / / `bool` | Pause one voice in place. |
+| `audio.set_volume(voice, volume: float)` | | Linear volume (1 = clip level, clamped to 4). |
+| `audio.fade_to(voice, volume: float, seconds: float)` | | Fade the voice's volume. |
+| `audio.volume(voice)` | `float` | Current volume (follows fades). |
+| `audio.set_pitch(voice, pitch: float)` | | Playback rate (1 = original; clamped to 0.05..8, must be > 0), e.g. engine RPM. Doppler multiplies it. |
+| `audio.position(voice)` | `float` | Playback position in seconds. |
+| `audio.set_priority(voice, priority: int)` / `audio.priority(voice)` | / `int` | -1000..1000 (default 0, music 900). Past the voice limit the lowest-priority, oldest voice is stolen. |
+| `audio.set_persistent(voice, on: bool)` / `audio.is_persistent(voice)` | / `bool` | Persistent voices keep playing across `scene.load`. |
+| `audio.voice_count()` | `int` | Live voices (including silent virtual ones and voices fading out). |
+| `audio.set_max_instances(path, n: int)` | | At most `n` voices of a clip (0 = unlimited); one more recycles the oldest (one-shot pooling for rapid fire). |
+
+### Music
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.play_music(path)` | `int` | Streams the clip from disk, looping, on the `music` bus, persistent across scene loads. Replaces the current music. |
+| `audio.crossfade_music(path, seconds: float)` | `int` | Same, fading the old music out while the new one fades in. |
+| `audio.stop_music(seconds: float)` | | Fade the music out. |
+| `audio.music()` | `int` | Current music voice, -1 if none. |
+
+### Mixer buses
+
+Every voice plays on a bus: `master` (everything), `music`, `sfx` (the
+default), `voice`, `ui`, plus buses declared in the project manifest
+(`audio.buses`, see [audio.md](audio.md)). A bus multiplies the volume of
+everything routed through it and its child buses.
+
+Volumes are **linear** (`1` = unchanged, `0.5` ≈ -6 dB, `0` = silent, at
+most `4` ≈ +12 dB) or, in the `_db` variants, **decibels** (`0` = unchanged,
+`-6` = half amplitude, `-60` or lower = silent, at most `+12`).
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.has_bus(name)` | `bool` | |
+| `audio.set_bus_volume(bus, volume: float)` / `audio.bus_volume(bus)` | / `float` | Linear volume. |
+| `audio.set_bus_volume_db(bus, db: float)` / `audio.bus_volume_db(bus)` | / `float` | Volume in decibels. |
+| `audio.fade_bus(bus, volume: float, seconds: float)` | | Fade to a linear volume (real time: also while paused), e.g. ducking music under dialogue. |
+| `audio.set_bus_muted(bus, muted: bool)` / `audio.bus_muted(bus)` | / `bool` | Mute keeps the volume setting. |
+| `audio.set_bus_pausable(bus, on: bool)` / `audio.bus_pausable(bus)` | / `bool` | Pausable buses freeze while the game is paused (default: all but `master` and `ui`). |
+| `audio.bus_paused(bus)` | `bool` | Paused now (itself or through its parent). |
+| `audio.set_master_volume(volume: float)` / `audio.master_volume()` | / `float` | The `master` bus volume. |
+| `audio.game_paused()` | `bool` | `true` while the time scale is 0 or the editor pauses play mode. Paused voices resume where they stopped. |
+
+### Bus effects
+
+Each bus has a fixed chain `high_pass → low_pass → compressor → delay →
+reverb`; adding an effect blends it in, removing it fades it out (no
+clicks, sounds keep playing). Out-of-range values are clamped.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.add_effect(bus, kind: str)` / `audio.remove_effect(bus, kind)` | | `kind`: `low_pass`, `high_pass`, `compressor`, `delay`, `reverb`. |
+| `audio.has_effect(bus, kind)` | `bool` | |
+| `audio.set_effect_param(bus, kind, param: str, value: float)` / `audio.effect_param(bus, kind, param)` | / `float` | Parameters below. Kept while the effect is removed. |
+
+| Effect | Parameters (range, default) |
+|--------|-----------------------------|
+| `low_pass` / `high_pass` | `cutoff` Hz (20–20000; 1500 / 200), `resonance` (0–1, 0), `mix` (0–1, 1) |
+| `compressor` | `threshold` dB (-60–0, -18), `ratio` (1–20, 4), `attack` s (0.0001–1, 0.01), `release` s (0.001–5, 0.15), `makeup_gain` dB (-24–24, 0), `mix` (0–1, 1) |
+| `delay` | `feedback` dB (-60–0, -6), `mix` (0–1, 0.35); the echo time is the bus's `delay_time` from the manifest |
+| `reverb` | `feedback` (0–0.99, 0.85), `damping` (0–1, 0.3), `stereo_width` (0–1, 1), `mix` (0–1, 0.3) |
+
+### Memory
+
+Short clips are decoded into memory the first time they play; clips at
+least `audio.stream_min_seconds` long (manifest, default 10) are streamed.
+Loading a scene unloads every clip that is not playing or pinned.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.preload(path)` | | Load now (avoids a hitch on first play). |
+| `audio.unload(path)` | `bool` | Unload; `false` if not loaded or still playing. |
+| `audio.is_loaded(path)` / `audio.is_streamed(path)` | `bool` | |
+| `audio.keep_loaded(path, on: bool)` | | Pin (loading it if needed) so scene changes keep it. |
+
+### 3D
+
+Spatial voices are attenuated by distance, panned by direction and,
+optionally, pitch-shifted by doppler (from the motion of the voice and of
+the listener entity, i.e. the first `audio_listener` or the active camera).
 
 | Function | Description |
 |----------|-------------|
-| `audio.play_looped_at(path, position: vec3, volume: float) -> int` | Spatial looping voice. |
-| `audio.set_pitch(voice, pitch: float)` | Playback rate while playing (1 = original; clamped to 0.05..8, must be > 0), e.g. engine RPM. |
-| `audio.set_position(voice, position: vec3)` | Move a spatial voice (call every frame to follow a vehicle). |
+| `audio.set_position(voice, position: vec3)` | Move a spatial voice (voices started by an entity follow it automatically). |
+| `audio.set_direction(voice, dir: vec3)` | Facing of a directional voice. |
+| `audio.set_attenuation(voice, model: str, min: float, max: float)` | `linear`, `inverse` (default) or `exponential`; full volume within `min`, silent beyond `max`. |
+| `audio.set_cone(voice, inner_deg: float, outer_deg: float, outer_volume: float)` | Directional emitter: full volume inside the inner cone, `outer_volume` outside the outer one. |
+| `audio.set_doppler(voice, factor: float)` | 0 = off (default), 1 = physical. |
+| `audio.spatial_gain(voice) -> float` | Distance × cone gain applied last frame. |
+
+Non-spatial voices reject the direction, cone, attenuation and doppler calls
+with an error.
 
 ```spark
 var engine = -1
@@ -184,9 +287,25 @@ fn on_update(dt: float) {
     audio.set_position(engine, self.position)
 }
 ```
-At most 256 voices are audible at once. Sounds started beyond that play
-silently (they still get a voice id and report `is_playing` for their
-duration), so a busy scene never turns a sound into a script error.
+
+```spark
+fn on_start() {
+    audio.crossfade_music("assets/audio/theme.ogg", 2.0)
+}
+fn on_update(dt: float) {
+    if input.key_pressed("Escape") {
+        time.set_scale(0.0)                       // game audio pauses in place
+        audio.play_on("assets/audio/click.wav", "ui")  // ui keeps playing
+        audio.add_effect("music", "low_pass")     // muffle the music in the menu
+    }
+}
+```
+
+At most `audio.max_voices` (manifest, default 256) voices are audible. A new
+sound steals the lowest-priority, oldest voice if that voice does not
+outrank it; otherwise it plays silently (it still gets a voice id and
+reports `is_playing` for its duration), so a busy scene never turns a sound
+into a script error.
 
 ## `ui` (HUD)
 

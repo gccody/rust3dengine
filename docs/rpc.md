@@ -87,6 +87,11 @@ mouse-look use `input.mouse_motion` (relative motion, like a locked cursor);
 changes a live exported field to stage a situation (give the player 1 HP,
 disable a spawner) without editing the scene.
 
+`play.pause` also pauses game audio (sounds on unpausable buses such as `ui`
+keep playing) and `play.stop` silences everything. `audio.state` shows every
+voice, bus and cached clip of the running game, so tests can check what is
+audible without a sound card; `audio.set_bus` drives the mixer.
+
 ## Methods
 
 | Method | Params | Description |
@@ -130,6 +135,8 @@ disable a spawner) without editing the scene.
 | `play.pause` | `paused: bool` | Pause or resume real-time play. |
 | `play.step` | `frames?: int (1), dt?: float (1/60)` | Advance play mode deterministically (works while paused). |
 | `play.state` | — | {playing, paused, frame, elapsed, entities}. |
+| `audio.state` | — | Play mode audio snapshot: device, `game_paused`, voice limit, music voice, listener, `stats` (stolen/dropped/recycled voices, clip cache and resident bytes), `buses` (volume, dB, mute, pausable, paused, output gain, enabled effects), `voices` (clip, bus, state `playing`/`paused`/`bus_paused`/`stopping`, virtual, priority, volume, output gain, pitch, rate, position, owner entity, spatial gain, doppler ratio) and `clips` (streamed, duration, bytes, voices, pinned). |
+| `audio.set_bus` | `bus: string, volume?: float (linear), volume_db?: float, muted?: bool, fade?: float (s, 0)` | Change a mixer bus of the running game; returns its `audio.state` entry. |
 | `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |
 | `input.mouse_button` | `button: int, down: bool` | Press/release a mouse button (0 left, 1 right, 2 middle). |
 | `input.mouse_move` | `x: float, y: float` | Move the cursor (pixels from the top-left). |

@@ -29,7 +29,7 @@ dependencies. Lower layers never know about higher ones.
 | `ember-core` | glam, hecs, serde, ron | Data model. No GPU/audio/physics. |
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders with rapier, events, queries. |
-| `ember-audio` | kira | Clips, voices, spatial tracks; silent fallback without a device. |
+| `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
 | `ember-renderer` | wgpu, gltf, image | PBR/IBL/CSM/SSAO/bloom/tonemap renderer. Knows nothing about the ECS. |
 | `ember-runtime` | all of the above, winit | `Simulation` (the game loop), Spark bindings, `SceneRenderer`, `ember-player`, export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
@@ -45,8 +45,9 @@ dependencies. Lower layers never know about higher ones.
 4. Lifecycle: instances are created (and `on_start` runs) for new `Script`
    components; entities destroyed via `world.destroy` run `on_destroy` and are
    despawned; a requested scene change is applied.
-5. Global transforms recomputed; audio listener and spatial voices follow
-   their entities.
+5. Global transforms recomputed; audio listener and entity voices follow
+   their entities, pausable buses pause when the time scale is 0 (or the
+   host pauses), and the audio system advances by real time.
 6. Input edge state is cleared.
 
 The renderer is driven separately by whoever owns the window (player or
