@@ -2,10 +2,12 @@
 //!
 //! Runs Ember games: the [`Simulation`] game loop (physics, Spark scripts,
 //! lifecycle, audio), the engine's Spark scripting API ([`bindings`]), the
-//! [`render`] bridge from the ECS to the wgpu renderer, the `ember-player`
-//! executable and game [`export`].
+//! [`animation`] system, the [`render`] bridge from the ECS to the wgpu
+//! renderer, the `ember-player` executable and game [`export`].
 
+pub mod animation;
 pub mod bindings;
+pub mod bindings_animation;
 pub mod display;
 pub mod export;
 pub mod hud;
@@ -23,6 +25,7 @@ pub use simulation::{Simulation, active_camera};
 pub use state::{DebugLine, GameState};
 
 /// Re-exports used by the editor and tools.
+pub use ember_animation;
 pub use ember_audio as audio;
 pub use ember_core as core;
 pub use ember_physics as physics;

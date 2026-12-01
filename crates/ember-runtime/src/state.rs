@@ -69,7 +69,9 @@ pub struct GameState {
     pub(crate) prefab_cache: HashMap<String, Prefab>,
     pub(crate) last_hit: Option<RayHit>,
     pub(crate) entity_voices: HashMap<EntityId, VoiceId>,
-    pub(crate) model_cache: HashMap<String, Vec<crate::render::ModelNode>>,
+    pub(crate) model_cache: HashMap<String, crate::render::ModelLayout>,
+    /// Animation clip libraries and the playback state of every animator.
+    pub animation: crate::animation::Animations,
 }
 
 impl std::fmt::Debug for GameState {
@@ -113,6 +115,7 @@ impl GameState {
             last_hit: None,
             entity_voices: HashMap::new(),
             model_cache: HashMap::new(),
+            animation: crate::animation::Animations::default(),
         }
     }
 

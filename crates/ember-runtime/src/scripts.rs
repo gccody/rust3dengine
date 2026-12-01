@@ -57,6 +57,8 @@ pub enum Hook {
     CollisionEnd,
     /// `on_destroy()`
     Destroy,
+    /// `on_animation_event(name)`
+    AnimationEvent,
 }
 
 /// Accumulated cost of one script's hooks, for profiling by measurement
@@ -81,6 +83,7 @@ struct CompiledScript {
 pub struct ScriptRuntime {
     registry: HostRegistry<GameState>,
     hooks: StandardHooks,
+    on_animation_event: HookId,
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     last_errors: HashMap<EntityId, String>,
@@ -113,6 +116,9 @@ impl ScriptRuntime {
     /// instruction budget per hook invocation.
     pub fn new(budget: u64) -> Result<Self, String> {
         let (registry, hooks) = build_registry()?;
+        let on_animation_event = registry
+            .hook_id(crate::bindings_animation::ANIMATION_EVENT_HOOK)
+            .ok_or_else(|| "the on_animation_event hook is not registered".to_string())?;
         let vm = Vm::with_config(VmConfig {
             instruction_budget: Some(budget),
             ..VmConfig::default()
@@ -120,6 +126,7 @@ impl ScriptRuntime {
         Ok(Self {
             registry,
             hooks,
+            on_animation_event,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -221,6 +228,7 @@ impl ScriptRuntime {
             Hook::Collision => self.hooks.on_collision,
             Hook::CollisionEnd => self.hooks.on_collision_end,
             Hook::Destroy => self.hooks.on_destroy,
+            Hook::AnimationEvent => self.on_animation_event,
         }
     }
 

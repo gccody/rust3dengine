@@ -7,6 +7,7 @@ use hecs::Entity;
 use serde::{Deserialize, Serialize};
 
 use crate::EntityId;
+use crate::animation::{Animator, MorphWeights, Skin};
 use crate::components::*;
 
 /// Errors produced by [`World`] operations.
@@ -245,6 +246,9 @@ define_components! {
     Script => script: Script,
     AudioSource => audio_source: AudioSource,
     AudioListener => audio_listener: AudioListener,
+    Animator => animator: Animator,
+    Skin => skin: Skin,
+    MorphWeights => morph_weights: MorphWeights,
 }
 
 /// Returns `false` if any number in `v` overflows an `f32`.
@@ -797,9 +801,9 @@ impl World {
         Ok(ids[0])
     }
 
-    /// Spawns copies of `records` with fresh ids, remapping `parent` links and
-    /// entity-typed script fields that point inside the set. Returns the new
-    /// ids in the same order as `records`.
+    /// Spawns copies of `records` with fresh ids, remapping `parent` links,
+    /// entity-typed script fields, skin joints and animator nodes that point
+    /// inside the set. Returns the new ids in the same order as `records`.
     pub fn instantiate_records(
         &mut self,
         records: &[EntityRecord],
@@ -830,6 +834,19 @@ impl World {
                         *e = *ne;
                     }
                 }
+            }
+            let remap_ids = |ids: &mut Vec<EntityId>| {
+                for e in ids {
+                    if let Some(ne) = remap.get(e) {
+                        *e = *ne;
+                    }
+                }
+            };
+            if let Some(skin) = &mut r.skin {
+                remap_ids(&mut skin.joints);
+            }
+            if let Some(animator) = &mut r.animator {
+                remap_ids(&mut animator.nodes);
             }
             let e = self.ecs.spawn((Uid(id),));
             self.index.insert(id, e);
@@ -1339,6 +1356,55 @@ mod tests {
         assert_eq!(s.fields["target"], FieldValue::Entity(copy_children[0]));
         // Original untouched.
         assert_eq!(w.children(root), vec![child]);
+    }
+
+    #[test]
+    fn duplicate_remaps_skins_and_animators() {
+        let mut w = World::new();
+        let root = w.spawn_named("Model");
+        let bone = w.spawn_named("Bone");
+        let mesh = w.spawn_named("Mesh");
+        let outside = w.spawn_named("Elsewhere");
+        w.set_parent(bone, Some(root)).unwrap();
+        w.set_parent(mesh, Some(root)).unwrap();
+        w.insert(
+            mesh,
+            Skin {
+                joints: vec![bone, outside],
+            },
+        )
+        .unwrap();
+        w.insert(
+            root,
+            Animator::new("m.glb", vec![root, bone, EntityId::INVALID]),
+        )
+        .unwrap();
+        w.insert(mesh, MorphWeights(vec![0.25])).unwrap();
+        let copy = w.duplicate(root).unwrap();
+        let kids = w.children(copy);
+        let (new_bone, new_mesh) = (kids[0], kids[1]);
+        assert_eq!(w.name(new_bone), "Bone");
+        // Joints inside the copy follow it; joints outside keep pointing at the original.
+        assert_eq!(
+            w.get::<Skin>(new_mesh).unwrap().joints,
+            vec![new_bone, outside]
+        );
+        assert_eq!(
+            w.get::<Animator>(copy).unwrap().nodes,
+            vec![copy, new_bone, EntityId::INVALID]
+        );
+        assert_eq!(w.get::<MorphWeights>(new_mesh).unwrap().0, vec![0.25]);
+        // The components are reflected like every other one.
+        let json = w.get_component_json(new_mesh, ComponentKind::Skin).unwrap();
+        assert_eq!(json["joints"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            ComponentKind::from_name("animator"),
+            Some(ComponentKind::Animator)
+        );
+        assert_eq!(
+            ComponentKind::from_name("morph_weights"),
+            Some(ComponentKind::MorphWeights)
+        );
     }
 
     #[test]

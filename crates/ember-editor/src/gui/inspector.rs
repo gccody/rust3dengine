@@ -646,6 +646,9 @@ fn add_default(rec: &mut EntityRecord, kind: ComponentKind) {
         ComponentKind::Script => rec.script = Some(Script::default()),
         ComponentKind::AudioSource => rec.audio_source = Some(AudioSource::default()),
         ComponentKind::AudioListener => rec.audio_listener = Some(AudioListener::default()),
+        ComponentKind::Animator => rec.animator = Some(Default::default()),
+        ComponentKind::Skin => rec.skin = Some(Default::default()),
+        ComponentKind::MorphWeights => rec.morph_weights = Some(Default::default()),
         ComponentKind::Name | ComponentKind::Tags | ComponentKind::Parent => {}
     }
 }
