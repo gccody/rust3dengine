@@ -25,8 +25,13 @@ struct DrawData {
     params: vec4<f32>,
     // x: alpha cutoff (mask mode), y: alpha mode (0 opaque, 1 mask, 2 blend).
     alpha: vec4<f32>,
+    // Deformed draws: x first joint matrix, y joint count (0: not skinned), z first morph
+    // weight, w morph target count (0: not morphed).
+    deform: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<storage, read> draws: array<DrawData>;
 @group(0) @binding(2) var<storage, read> instance_indices: array<u32>;
+@group(0) @binding(3) var<storage, read> joint_matrices: array<mat4x4<f32>>;
+@group(0) @binding(4) var<storage, read> morph_weights: array<f32>;

@@ -1,4 +1,11 @@
 //! Bind group layouts and render pipelines.
+//!
+//! Every mesh pipeline exists in a rigid and a *deformed* flavour. Deformed pipelines read a
+//! second vertex stream (joint indices and weights) and the morph-target deltas of the mesh
+//! (bind group 3), and skin/morph the vertex in `vs_main_deformed` / `vs_shadow_deformed`
+//! before the shared shading code runs, so skinned meshes get the same prepass, shadows,
+//! transparency and culling variants as rigid ones. The deformed set is only created the first
+//! time a frame contains a deformed draw.
 
 use std::collections::HashMap;
 
@@ -7,7 +14,7 @@ use crate::gpu_util::{
     fullscreen_pipeline, layout, sampler_entry, shader, src, storage_entry, texture_entry,
     uniform_entry,
 };
-use crate::mesh::Vertex;
+use crate::mesh::{SkinVertex, Vertex};
 use crate::uniforms::LineVertex;
 
 /// Fragment stage of a mesh pipeline: entry point, color target format (none for
@@ -44,18 +51,9 @@ pub(crate) struct OutputPipelines {
     pub fxaa: wgpu::RenderPipeline,
 }
 
+/// The mesh pipelines of one vertex flavour (rigid or deformed).
 #[derive(Debug)]
-pub(crate) struct Pipelines {
-    pub view_layout: wgpu::BindGroupLayout,
-    pub material_layout: wgpu::BindGroupLayout,
-    pub lighting_layout: wgpu::BindGroupLayout,
-    pub sky_layout: wgpu::BindGroupLayout,
-    pub ssao_layout: wgpu::BindGroupLayout,
-    pub blur_layout: wgpu::BindGroupLayout,
-    pub bloom_layout: wgpu::BindGroupLayout,
-    pub tonemap_layout: wgpu::BindGroupLayout,
-    pub fxaa_layout: wgpu::BindGroupLayout,
-
+pub(crate) struct MeshPipelines {
     /// Indexed by [`crate::uniforms::Batch::variant`] (double sided, mirrored).
     pub prepass: [wgpu::RenderPipeline; 4],
     /// Prepass for alpha-masked materials (alpha test, needs the material group).
@@ -66,6 +64,27 @@ pub(crate) struct Pipelines {
     pub shadow: wgpu::RenderPipeline,
     /// Shadow casters with alpha-masked materials.
     pub shadow_mask: wgpu::RenderPipeline,
+}
+
+#[derive(Debug)]
+pub(crate) struct Pipelines {
+    pub view_layout: wgpu::BindGroupLayout,
+    pub material_layout: wgpu::BindGroupLayout,
+    pub lighting_layout: wgpu::BindGroupLayout,
+    /// Group 3 of deformed pipelines: the mesh's morph-target deltas.
+    pub deform_layout: wgpu::BindGroupLayout,
+    pub sky_layout: wgpu::BindGroupLayout,
+    pub ssao_layout: wgpu::BindGroupLayout,
+    pub blur_layout: wgpu::BindGroupLayout,
+    pub bloom_layout: wgpu::BindGroupLayout,
+    pub tonemap_layout: wgpu::BindGroupLayout,
+    pub fxaa_layout: wgpu::BindGroupLayout,
+
+    /// Pipelines for rigid meshes.
+    pub rigid: MeshPipelines,
+    /// Pipelines for skinned / morphed meshes, created on first use.
+    pub deformed: Option<MeshPipelines>,
+    mesh_module: wgpu::ShaderModule,
     pub sky: wgpu::RenderPipeline,
     pub ssao: wgpu::RenderPipeline,
     pub ssao_blur: wgpu::RenderPipeline,
@@ -82,12 +101,228 @@ pub(crate) struct Pipelines {
     outputs: HashMap<wgpu::TextureFormat, OutputPipelines>,
 }
 
-const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x3,
     1 => Float32x3,
     2 => Float32x2,
-    3 => Float32x4
+    3 => Float32x4,
+    4 => Float32x4
 ];
+
+const SKIN_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+    5 => Uint16x4,
+    6 => Float32x4
+];
+
+/// Culling and front-face winding of a mesh pipeline.
+fn mesh_primitive((cull, front_face): MeshRaster) -> wgpu::PrimitiveState {
+    wgpu::PrimitiveState {
+        topology: wgpu::PrimitiveTopology::TriangleList,
+        front_face,
+        cull_mode: cull,
+        ..Default::default()
+    }
+}
+
+/// Bind group layouts the mesh pipelines are built from.
+struct MeshLayouts<'a> {
+    view: &'a wgpu::BindGroupLayout,
+    material: &'a wgpu::BindGroupLayout,
+    lighting: &'a wgpu::BindGroupLayout,
+    deform: &'a wgpu::BindGroupLayout,
+}
+
+/// Builds every mesh pipeline of one vertex flavour.
+fn mesh_pipelines(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layouts: &MeshLayouts<'_>,
+    deformed: bool,
+) -> MeshPipelines {
+    let rigid_buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: Vertex::STRIDE,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &VERTEX_ATTRIBUTES,
+    })];
+    let deformed_buffers = [
+        rigid_buffers[0].clone(),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: SkinVertex::STRIDE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &SKIN_ATTRIBUTES,
+        }),
+    ];
+    let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = if deformed {
+        &deformed_buffers
+    } else {
+        &rigid_buffers
+    };
+    let (vs_main, vs_shadow) = if deformed {
+        ("vs_main_deformed", "vs_shadow_deformed")
+    } else {
+        ("vs_main", "vs_shadow")
+    };
+    // Deformed pipelines add the morph-delta group at index 3 (unused groups stay empty).
+    let pipeline_layout = |label: &str, groups: [Option<&wgpu::BindGroupLayout>; 3]| {
+        let mut list: Vec<Option<&wgpu::BindGroupLayout>> = groups.to_vec();
+        if deformed {
+            list.push(Some(layouts.deform));
+        }
+        while list.last().is_some_and(Option::is_none) {
+            list.pop();
+        }
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &list,
+            immediate_size: 0,
+        })
+    };
+    let depth_only_pl = pipeline_layout("depth-only pl", [Some(layouts.view), None, None]);
+    let masked_pl = pipeline_layout(
+        "masked depth pl",
+        [Some(layouts.view), Some(layouts.material), None],
+    );
+    let main_pl = pipeline_layout(
+        "main pl",
+        [
+            Some(layouts.view),
+            Some(layouts.material),
+            Some(layouts.lighting),
+        ],
+    );
+    let mesh_pipeline = |label: &str,
+                         pl: &wgpu::PipelineLayout,
+                         fragment: Option<MeshFragment<'_>>,
+                         depth: wgpu::DepthStencilState,
+                         raster: MeshRaster,
+                         vs: &str| {
+        let targets: Vec<Option<wgpu::ColorTargetState>> = fragment
+            .and_then(|f| f.format)
+            .map(|format| {
+                vec![Some(wgpu::ColorTargetState {
+                    format,
+                    blend: fragment.and_then(|f| f.blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })]
+            })
+            .unwrap_or_default();
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(pl),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some(vs),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers,
+            },
+            primitive: mesh_primitive(raster),
+            depth_stencil: Some(depth),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: fragment.map(|f| wgpu::FragmentState {
+                module,
+                entry_point: Some(f.entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let fragment = |entry, format, blend| {
+        Some(MeshFragment {
+            entry,
+            format,
+            blend,
+        })
+    };
+    let reversed_write = depth_state(true, wgpu::CompareFunction::Greater);
+    let reversed_test = depth_state(false, wgpu::CompareFunction::GreaterEqual);
+    let prepass = MESH_VARIANTS.map(|raster| {
+        mesh_pipeline(
+            "prepass pipeline",
+            &depth_only_pl,
+            fragment("fs_prepass", Some(NORMAL_FORMAT), None),
+            reversed_write.clone(),
+            raster,
+            vs_main,
+        )
+    });
+    let prepass_mask = MESH_VARIANTS.map(|raster| {
+        mesh_pipeline(
+            "masked prepass pipeline",
+            &masked_pl,
+            fragment("fs_prepass_mask", Some(NORMAL_FORMAT), None),
+            reversed_write.clone(),
+            raster,
+            vs_main,
+        )
+    });
+    let main = MESH_VARIANTS.map(|raster| {
+        mesh_pipeline(
+            "pbr pipeline",
+            &main_pl,
+            fragment("fs_main", Some(HDR_FORMAT), None),
+            reversed_test.clone(),
+            raster,
+            vs_main,
+        )
+    });
+    // Premultiplied alpha; depth tested against the opaque scene, never written.
+    let premultiplied = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+    };
+    let blend = MESH_VARIANTS.map(|raster| {
+        mesh_pipeline(
+            "transparent pbr pipeline",
+            &main_pl,
+            fragment("fs_blend", Some(HDR_FORMAT), Some(premultiplied)),
+            reversed_test.clone(),
+            raster,
+            vs_main,
+        )
+    });
+    let mut shadow_depth = depth_state(true, wgpu::CompareFunction::LessEqual);
+    shadow_depth.bias = wgpu::DepthBiasState {
+        constant: 0,
+        slope_scale: 1.5,
+        clamp: 0.0,
+    };
+    // Shadow casters are rendered without culling, so the winding of mirrored transforms
+    // is irrelevant here.
+    let shadow = mesh_pipeline(
+        "shadow pipeline",
+        &depth_only_pl,
+        None,
+        shadow_depth.clone(),
+        (None, wgpu::FrontFace::Ccw),
+        vs_shadow,
+    );
+    let shadow_mask = mesh_pipeline(
+        "masked shadow pipeline",
+        &masked_pl,
+        fragment("fs_shadow_mask", None, None),
+        shadow_depth,
+        (None, wgpu::FrontFace::Ccw),
+        vs_main,
+    );
+    MeshPipelines {
+        prepass,
+        prepass_mask,
+        main,
+        blend,
+        shadow,
+        shadow_mask,
+    }
+}
 
 const LINE_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
     0 => Float32x3,
@@ -112,7 +347,14 @@ impl Pipelines {
                 uniform_entry(0, VS_FS, true),
                 storage_entry(1, VS_FS),
                 storage_entry(2, wgpu::ShaderStages::VERTEX),
+                // Joint palettes and morph weights of deformed draws.
+                storage_entry(3, wgpu::ShaderStages::VERTEX),
+                storage_entry(4, wgpu::ShaderStages::VERTEX),
             ],
+        });
+        let deform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("deform layout"),
+            entries: &[storage_entry(0, wgpu::ShaderStages::VERTEX)],
         });
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material layout"),
@@ -123,6 +365,8 @@ impl Pipelines {
                 float_texture(3, FS, true),
                 float_texture(4, FS, true),
                 sampler_entry(5, FS, wgpu::SamplerBindingType::Filtering),
+                // Texture-coordinate transforms of the five textures.
+                uniform_entry(6, FS, false),
             ],
         });
         let cube = |binding| {
@@ -210,147 +454,16 @@ impl Pipelines {
         });
 
         let mesh_module = shader(device, "mesh", &[src::COMMON, src::MESH]);
-        let vertex_layout = [Some(wgpu::VertexBufferLayout {
-            array_stride: Vertex::STRIDE,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &VERTEX_ATTRIBUTES,
-        })];
-        let depth_only_pl = layout(device, "depth-only pl", &[&view_layout]);
-        let main_pl = layout(
+        let rigid = mesh_pipelines(
             device,
-            "main pl",
-            &[&view_layout, &material_layout, &lighting_layout],
-        );
-        let primitive = |(cull, front_face): MeshRaster| wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face,
-            cull_mode: cull,
-            ..Default::default()
-        };
-        let mesh_pipeline = |label: &str,
-                             pl: &wgpu::PipelineLayout,
-                             fragment: Option<MeshFragment<'_>>,
-                             depth: wgpu::DepthStencilState,
-                             raster: MeshRaster,
-                             vs: &str| {
-            let targets: Vec<Option<wgpu::ColorTargetState>> = fragment
-                .and_then(|f| f.format)
-                .map(|format| {
-                    vec![Some(wgpu::ColorTargetState {
-                        format,
-                        blend: fragment.and_then(|f| f.blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })]
-                })
-                .unwrap_or_default();
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(pl),
-                vertex: wgpu::VertexState {
-                    module: &mesh_module,
-                    entry_point: Some(vs),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &vertex_layout,
-                },
-                primitive: primitive(raster),
-                depth_stencil: Some(depth),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: fragment.map(|f| wgpu::FragmentState {
-                    module: &mesh_module,
-                    entry_point: Some(f.entry),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let fragment = |entry, format, blend| {
-            Some(MeshFragment {
-                entry,
-                format,
-                blend,
-            })
-        };
-        let reversed_write = depth_state(true, wgpu::CompareFunction::Greater);
-        let reversed_test = depth_state(false, wgpu::CompareFunction::GreaterEqual);
-        let masked_pl = layout(device, "masked depth pl", &[&view_layout, &material_layout]);
-        let prepass = MESH_VARIANTS.map(|raster| {
-            mesh_pipeline(
-                "prepass pipeline",
-                &depth_only_pl,
-                fragment("fs_prepass", Some(NORMAL_FORMAT), None),
-                reversed_write.clone(),
-                raster,
-                "vs_main",
-            )
-        });
-        let prepass_mask = MESH_VARIANTS.map(|raster| {
-            mesh_pipeline(
-                "masked prepass pipeline",
-                &masked_pl,
-                fragment("fs_prepass_mask", Some(NORMAL_FORMAT), None),
-                reversed_write.clone(),
-                raster,
-                "vs_main",
-            )
-        });
-        let main = MESH_VARIANTS.map(|raster| {
-            mesh_pipeline(
-                "pbr pipeline",
-                &main_pl,
-                fragment("fs_main", Some(HDR_FORMAT), None),
-                reversed_test.clone(),
-                raster,
-                "vs_main",
-            )
-        });
-        // Premultiplied alpha; depth tested against the opaque scene, never written.
-        let premultiplied = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
+            &mesh_module,
+            &MeshLayouts {
+                view: &view_layout,
+                material: &material_layout,
+                lighting: &lighting_layout,
+                deform: &deform_layout,
             },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let blend = MESH_VARIANTS.map(|raster| {
-            mesh_pipeline(
-                "transparent pbr pipeline",
-                &main_pl,
-                fragment("fs_blend", Some(HDR_FORMAT), Some(premultiplied)),
-                reversed_test.clone(),
-                raster,
-                "vs_main",
-            )
-        });
-        let mut shadow_depth = depth_state(true, wgpu::CompareFunction::LessEqual);
-        shadow_depth.bias = wgpu::DepthBiasState {
-            constant: 0,
-            slope_scale: 1.5,
-            clamp: 0.0,
-        };
-        // Shadow casters are rendered without culling, so the winding of mirrored transforms
-        // is irrelevant here.
-        let shadow = mesh_pipeline(
-            "shadow pipeline",
-            &depth_only_pl,
-            None,
-            shadow_depth.clone(),
-            (None, wgpu::FrontFace::Ccw),
-            "vs_shadow",
-        );
-        let shadow_mask = mesh_pipeline(
-            "masked shadow pipeline",
-            &masked_pl,
-            fragment("fs_shadow_mask", None, None),
-            shadow_depth,
-            (None, wgpu::FrontFace::Ccw),
-            "vs_main",
+            false,
         );
 
         let sky_module = shader(device, "sky", &[src::COMMON, src::FULLSCREEN, src::SKY]);
@@ -437,18 +550,16 @@ impl Pipelines {
             view_layout,
             material_layout,
             lighting_layout,
+            deform_layout,
             sky_layout,
             ssao_layout,
             blur_layout,
             bloom_layout,
             tonemap_layout,
             fxaa_layout,
-            prepass,
-            prepass_mask,
-            main,
-            blend,
-            shadow,
-            shadow_mask,
+            rigid,
+            deformed: None,
+            mesh_module,
             sky,
             ssao,
             ssao_blur,
@@ -462,6 +573,32 @@ impl Pipelines {
             lines_module,
             lines_pl,
             outputs: HashMap::new(),
+        }
+    }
+
+    /// Creates the deformed mesh pipelines if they do not exist yet.
+    pub(crate) fn ensure_deformed(&mut self, device: &wgpu::Device) {
+        if self.deformed.is_none() {
+            self.deformed = Some(mesh_pipelines(
+                device,
+                &self.mesh_module,
+                &MeshLayouts {
+                    view: &self.view_layout,
+                    material: &self.material_layout,
+                    lighting: &self.lighting_layout,
+                    deform: &self.deform_layout,
+                },
+                true,
+            ));
+        }
+    }
+
+    /// The mesh pipelines for rigid or deformed batches. Deformed pipelines must have been
+    /// created with [`Self::ensure_deformed`]; until then rigid ones are returned.
+    pub(crate) fn mesh(&self, deformed: bool) -> &MeshPipelines {
+        match (&self.deformed, deformed) {
+            (Some(d), true) => d,
+            _ => &self.rigid,
         }
     }
 

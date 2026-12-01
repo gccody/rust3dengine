@@ -4,7 +4,7 @@
 //! The renderer is decoupled from the ECS: each frame the runtime extracts cameras, lights and
 //! draw items into a [`FrameDesc`]. Nothing here is retained between frames.
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 
 use crate::settings::RenderSettings;
 
@@ -63,6 +63,68 @@ impl AlphaMode {
     }
 }
 
+/// A texture-coordinate transform (glTF `KHR_texture_transform`): `uv' = T · R · S · uv`
+/// with the offset `T`, a counter-clockwise rotation `R` (radians) and the scale `S`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UvTransform {
+    /// UV offset.
+    pub offset: Vec2,
+    /// Rotation in radians (counter-clockwise in UV space).
+    pub rotation: f32,
+    /// UV scale.
+    pub scale: Vec2,
+}
+
+impl Default for UvTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl UvTransform {
+    /// The identity transform.
+    pub const IDENTITY: Self = Self {
+        offset: Vec2::ZERO,
+        rotation: 0.0,
+        scale: Vec2::ONE,
+    };
+
+    /// Returns `true` for the identity transform.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        *self == Self::IDENTITY
+    }
+
+    /// The two rows of the 2×3 affine matrix (non-finite components fall back to the
+    /// identity's).
+    #[must_use]
+    pub fn rows(&self) -> [[f32; 3]; 2] {
+        let finite2 = |v: Vec2, fallback: Vec2| if v.is_finite() { v } else { fallback };
+        let offset = finite2(self.offset, Vec2::ZERO);
+        let scale = finite2(self.scale, Vec2::ONE);
+        let rotation = if self.rotation.is_finite() {
+            self.rotation
+        } else {
+            0.0
+        };
+        let (sin, cos) = rotation.sin_cos();
+        [
+            [cos * scale.x, sin * scale.y, offset.x],
+            [-sin * scale.x, cos * scale.y, offset.y],
+        ]
+    }
+
+    /// Applies the transform to a texture coordinate.
+    #[must_use]
+    pub fn apply(&self, uv: Vec2) -> Vec2 {
+        let [r0, r1] = self.rows();
+        Vec2::new(
+            r0[0] * uv.x + r0[1] * uv.y + r0[2],
+            r1[0] * uv.x + r1[1] * uv.y + r1[2],
+        )
+    }
+}
+
 /// PBR metallic-roughness material parameters, passed inline with every draw.
 ///
 /// Factors multiply the corresponding texture values exactly as in glTF 2.0.
@@ -97,6 +159,9 @@ pub struct MaterialParams {
     pub double_sided: bool,
     /// Opaque, alpha-tested or alpha-blended.
     pub alpha_mode: AlphaMode,
+    /// Texture-coordinate transform of each texture, in the order base color,
+    /// metallic-roughness, normal, occlusion, emissive (`KHR_texture_transform`).
+    pub uv_transforms: [UvTransform; 5],
 }
 
 impl Default for MaterialParams {
@@ -117,6 +182,7 @@ impl Default for MaterialParams {
             emissive_texture: None,
             double_sided: false,
             alpha_mode: AlphaMode::Opaque,
+            uv_transforms: [UvTransform::IDENTITY; 5],
         }
     }
 }
@@ -142,6 +208,25 @@ impl MaterialParams {
             self.emissive_texture,
         ]
     }
+
+    /// Key of the material bind group: the texture set plus the bit patterns of the UV
+    /// transform rows (identical transforms share a bind group).
+    pub(crate) fn material_key(&self) -> MaterialKey {
+        MaterialKey {
+            textures: self.texture_key(),
+            uv: self.uv_transforms.map(|t| {
+                let [a, b] = t.rows();
+                [a[0], a[1], a[2], b[0], b[1], b[2]].map(f32::to_bits)
+            }),
+        }
+    }
+}
+
+/// Identifies one material bind group (textures and UV transforms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MaterialKey {
+    pub textures: [Option<TextureHandle>; 5],
+    pub uv: [[u32; 6]; 5],
 }
 
 /// Perspective camera.
@@ -265,6 +350,25 @@ pub struct PointLightDesc {
     pub range: f32,
 }
 
+/// Deformation inputs of a skinned and/or morphed draw: ranges of
+/// [`FrameDesc::joint_matrices`] and [`FrameDesc::morph_weights`].
+///
+/// The joint matrices of a skinned mesh are its palette *relative to the mesh*:
+/// `inverse(mesh_world) · joint_world · inverse_bind`, so the bind pose is the identity and the
+/// draw's `transform` still places the mesh in the world. Ranges outside the slices, or
+/// non-finite matrices, make the draw render undeformed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Deform {
+    /// First joint matrix of this draw.
+    pub joint_offset: u32,
+    /// Number of joint matrices (0 for meshes that are only morphed).
+    pub joint_count: u32,
+    /// First morph-target weight of this draw.
+    pub weight_offset: u32,
+    /// Number of morph-target weights (missing ones count as zero).
+    pub weight_count: u32,
+}
+
 /// One mesh instance to draw this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawItem {
@@ -276,6 +380,8 @@ pub struct DrawItem {
     pub transform: Mat4,
     /// Whether this draw is rendered into the sun's shadow map.
     pub cast_shadows: bool,
+    /// Skinning / morph-target inputs (`None` renders the mesh in its bind pose).
+    pub deform: Option<Deform>,
 }
 
 /// A world-space debug line segment, drawn after tonemapping.
@@ -306,6 +412,10 @@ pub struct FrameDesc<'a> {
     pub debug_lines: &'a [DebugLine],
     /// Render settings.
     pub settings: &'a RenderSettings,
+    /// Joint palettes of skinned draws (see [`Deform`]).
+    pub joint_matrices: &'a [Mat4],
+    /// Morph-target weights of morphed draws (see [`Deform`]).
+    pub morph_weights: &'a [f32],
 }
 
 impl<'a> FrameDesc<'a> {
@@ -319,6 +429,8 @@ impl<'a> FrameDesc<'a> {
             draws: &[],
             debug_lines: &[],
             settings,
+            joint_matrices: &[],
+            morph_weights: &[],
         }
     }
 }
@@ -335,6 +447,34 @@ mod tests {
         assert_eq!(m.roughness, 0.5);
         assert_eq!(m.texture_key(), [None; 5]);
         assert!(!m.double_sided);
+    }
+
+    #[test]
+    fn uv_transforms_follow_khr_texture_transform() {
+        let id = UvTransform::default();
+        assert!(id.is_identity());
+        assert_eq!(id.apply(Vec2::new(0.3, 0.7)), Vec2::new(0.3, 0.7));
+        // Scale, then rotate 90° counter-clockwise, then offset (the extension's order).
+        let t = UvTransform {
+            offset: Vec2::new(0.5, 0.0),
+            rotation: std::f32::consts::FRAC_PI_2,
+            scale: Vec2::new(2.0, 1.0),
+        };
+        let uv = t.apply(Vec2::new(1.0, 0.0));
+        assert!(uv.abs_diff_eq(Vec2::new(0.5, -2.0), 1e-6), "{uv}");
+        // Garbage components fall back to the identity's.
+        let bad = UvTransform {
+            offset: Vec2::NAN,
+            rotation: f32::INFINITY,
+            scale: Vec2::new(f32::NAN, 1.0),
+        };
+        assert_eq!(bad.rows(), id.rows());
+        // Equal transforms share a material key; different ones do not.
+        let mut a = MaterialParams::default();
+        let b = MaterialParams::default();
+        assert_eq!(a.material_key(), b.material_key());
+        a.uv_transforms[0] = t;
+        assert_ne!(a.material_key(), b.material_key());
     }
 
     #[test]

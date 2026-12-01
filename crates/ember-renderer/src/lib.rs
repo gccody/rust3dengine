@@ -43,8 +43,8 @@ pub use wgpu;
 
 pub use error::RenderError;
 pub use frame::{
-    AlphaMode, CameraDesc, DebugLine, DirectionalLightDesc, DrawItem, FrameDesc, MaterialParams,
-    MeshHandle, PointLightDesc, TextureHandle,
+    AlphaMode, CameraDesc, DebugLine, Deform, DirectionalLightDesc, DrawItem, FrameDesc,
+    MaterialParams, MeshHandle, PointLightDesc, TextureHandle, UvTransform,
 };
-pub use mesh::{Aabb, MeshData, Vertex};
+pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
 pub use settings::{BloomSettings, RenderSettings, ShadowSettings, SsaoSettings, Tonemapper};

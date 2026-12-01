@@ -186,6 +186,7 @@ pub fn draw(
         material,
         transform,
         cast_shadows,
+        deform: None,
     }
 }
 

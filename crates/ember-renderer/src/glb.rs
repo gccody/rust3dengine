@@ -1,8 +1,10 @@
-//! Minimal glTF 2.0 writer for meshes, PBR materials, PNG textures and node hierarchies.
+//! Minimal glTF 2.0 writer for meshes, PBR materials, PNG textures, node hierarchies, skins,
+//! morph targets and animations.
 //!
-//! Used to generate test assets and the sandbox sample model, and usable by tools that need to
+//! Used to generate test assets and the sandbox sample models, and usable by tools that need to
 //! export generated geometry. Output is valid glTF 2.0 that the importer (and other viewers)
-//! accept.
+//! accept. Vertex colors are written only when a mesh has non-white colors, skin attributes
+//! when [`MeshData::skin`] is set and morph targets when present.
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -10,6 +12,8 @@ use std::io::Cursor;
 use gltf::json::Value;
 
 use crate::error::RenderError;
+use crate::frame::UvTransform;
+use crate::gltf_import::{GltfAnimationPath, GltfInterpolation};
 use crate::mesh::MeshData;
 
 /// Which vertex attributes to write for a primitive.
@@ -70,6 +74,8 @@ pub struct GlbMaterial {
     pub double_sided: bool,
     /// `alphaMode` written to the material (`OPAQUE`, `MASK` with cutoff, `BLEND`).
     pub alpha_mode: crate::frame::AlphaMode,
+    /// `KHR_texture_transform` written on every texture reference of the material.
+    pub texture_transform: Option<UvTransform>,
 }
 
 impl Default for GlbMaterial {
@@ -90,6 +96,7 @@ impl Default for GlbMaterial {
             emissive_texture: None,
             double_sided: false,
             alpha_mode: crate::frame::AlphaMode::Opaque,
+            texture_transform: None,
         }
     }
 }
@@ -109,6 +116,10 @@ pub struct GlbNode {
     pub scale: [f32; 3],
     /// Child node indices.
     pub children: Vec<usize>,
+    /// Skin index from [`GlbBuilder::add_skin`].
+    pub skin: Option<usize>,
+    /// Default morph-target weights (written when non-empty).
+    pub weights: Vec<f32>,
 }
 
 impl Default for GlbNode {
@@ -120,8 +131,26 @@ impl Default for GlbNode {
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: [1.0; 3],
             children: Vec::new(),
+            skin: None,
+            weights: Vec::new(),
         }
     }
+}
+
+/// One animation channel for [`GlbBuilder::add_animation`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbChannel {
+    /// Target node index.
+    pub node: usize,
+    /// Animated property.
+    pub path: GltfAnimationPath,
+    /// Interpolation mode.
+    pub interpolation: GltfInterpolation,
+    /// Keyframe times.
+    pub times: Vec<f32>,
+    /// Flat output values (3 or 4 floats per element, or one per morph target; three
+    /// elements per keyframe for cubic splines).
+    pub values: Vec<f32>,
 }
 
 /// Incremental glTF document builder.
@@ -134,8 +163,11 @@ pub struct GlbBuilder {
     materials: Vec<Value>,
     meshes: Vec<Value>,
     nodes: Vec<Value>,
+    skins: Vec<Value>,
+    animations: Vec<Value>,
     roots: Option<Vec<usize>>,
     uses_emissive_strength: bool,
+    uses_texture_transform: bool,
 }
 
 fn obj<const N: usize>(entries: [(&str, Value); N]) -> Value {
@@ -195,7 +227,19 @@ impl GlbBuilder {
         target: u32,
         min_max: Option<([f32; 3], [f32; 3])>,
     ) -> usize {
-        let view = self.push_view(bytes, Some(target));
+        self.push_accessor_in(bytes, component_type, count, ty, Some(target), min_max)
+    }
+
+    fn push_accessor_in(
+        &mut self,
+        bytes: &[u8],
+        component_type: u32,
+        count: usize,
+        ty: &str,
+        target: Option<u32>,
+        min_max: Option<([f32; 3], [f32; 3])>,
+    ) -> usize {
+        let view = self.push_view(bytes, target);
         let mut acc = obj([
             ("bufferView", Value::from(view as u64)),
             ("componentType", Value::from(component_type)),
@@ -223,7 +267,26 @@ impl GlbBuilder {
 
     /// Adds a material and returns its index.
     pub fn add_material(&mut self, m: GlbMaterial) -> usize {
-        let tex = |index: usize| obj([("index", Value::from(index as u64))]);
+        if m.texture_transform.is_some() {
+            self.uses_texture_transform = true;
+        }
+        let with_transform = |mut info: Value| {
+            if let (Some(t), Value::Object(map)) = (m.texture_transform, &mut info) {
+                map.insert(
+                    "extensions".into(),
+                    obj([(
+                        "KHR_texture_transform",
+                        obj([
+                            ("offset", floats(&t.offset.to_array())),
+                            ("rotation", Value::from(t.rotation)),
+                            ("scale", floats(&t.scale.to_array())),
+                        ]),
+                    )]),
+                );
+            }
+            info
+        };
+        let tex = |index: usize| with_transform(obj([("index", Value::from(index as u64))]));
         let mut pbr = obj([
             ("baseColorFactor", floats(&m.base_color)),
             ("metallicFactor", Value::from(m.metallic)),
@@ -257,19 +320,19 @@ impl GlbBuilder {
             if let Some(t) = m.normal_texture {
                 map.insert(
                     "normalTexture".into(),
-                    obj([
+                    with_transform(obj([
                         ("index", Value::from(t as u64)),
                         ("scale", Value::from(m.normal_scale)),
-                    ]),
+                    ])),
                 );
             }
             if let Some(t) = m.occlusion_texture {
                 map.insert(
                     "occlusionTexture".into(),
-                    obj([
+                    with_transform(obj([
                         ("index", Value::from(t as u64)),
                         ("strength", Value::from(m.occlusion_strength)),
-                    ]),
+                    ])),
                 );
             }
             if let Some(t) = m.emissive_texture {
@@ -358,8 +421,70 @@ impl GlbBuilder {
                     self.push_accessor(bytemuck::cast_slice(&uv), 5126, count, "VEC2", 34962, None);
                 attributes.insert("TEXCOORD_0".into(), Value::from(a as u64));
             }
+            if mesh.vertices.iter().any(|v| v.color != [1.0; 4]) {
+                let c: Vec<f32> = mesh.vertices.iter().flat_map(|v| v.color).collect();
+                let a =
+                    self.push_accessor(bytemuck::cast_slice(&c), 5126, count, "VEC4", 34962, None);
+                attributes.insert("COLOR_0".into(), Value::from(a as u64));
+            }
+            if let Some(skin) = &mesh.skin {
+                let joints: Vec<u16> = skin.iter().flat_map(|s| s.joints).collect();
+                let weights: Vec<f32> = skin.iter().flat_map(|s| s.weights).collect();
+                let j = self.push_accessor(
+                    bytemuck::cast_slice(&joints),
+                    5123,
+                    skin.len(),
+                    "VEC4",
+                    34962,
+                    None,
+                );
+                let w = self.push_accessor(
+                    bytemuck::cast_slice(&weights),
+                    5126,
+                    skin.len(),
+                    "VEC4",
+                    34962,
+                    None,
+                );
+                attributes.insert("JOINTS_0".into(), Value::from(j as u64));
+                attributes.insert("WEIGHTS_0".into(), Value::from(w as u64));
+            }
+            let mut targets = Vec::new();
+            for t in &mesh.morph_targets {
+                let mut target = serde_map();
+                let positions: Vec<f32> = t.positions.iter().flatten().copied().collect();
+                let bounds = crate::mesh::Aabb::from_points(
+                    t.positions.iter().map(|p| glam::Vec3::from(*p)),
+                )
+                .map(|b| (b.min.to_array(), b.max.to_array()));
+                let a = self.push_accessor(
+                    bytemuck::cast_slice(&positions),
+                    5126,
+                    t.positions.len(),
+                    "VEC3",
+                    34962,
+                    bounds,
+                );
+                target.insert("POSITION".into(), Value::from(a as u64));
+                if !t.normals.is_empty() {
+                    let normals: Vec<f32> = t.normals.iter().flatten().copied().collect();
+                    let a = self.push_accessor(
+                        bytemuck::cast_slice(&normals),
+                        5126,
+                        t.normals.len(),
+                        "VEC3",
+                        34962,
+                        None,
+                    );
+                    target.insert("NORMAL".into(), Value::from(a as u64));
+                }
+                targets.push(target.build());
+            }
             let mut prim = serde_map();
             prim.insert("attributes".into(), attributes.build());
+            if !targets.is_empty() {
+                prim.insert("targets".into(), Value::Array(targets));
+            }
             if attrs.indices {
                 let a = self.push_accessor(
                     bytemuck::cast_slice(&mesh.indices),
@@ -392,6 +517,12 @@ impl GlbBuilder {
         if let Some(m) = node.mesh {
             map.insert("mesh".into(), Value::from(m as u64));
         }
+        if let Some(skin) = node.skin {
+            map.insert("skin".into(), Value::from(skin as u64));
+        }
+        if !node.weights.is_empty() {
+            map.insert("weights".into(), floats(&node.weights));
+        }
         map.insert("translation".into(), floats(&node.translation));
         map.insert("rotation".into(), floats(&node.rotation));
         map.insert("scale".into(), floats(&node.scale));
@@ -408,6 +539,101 @@ impl GlbBuilder {
         }
         self.nodes.push(map.build());
         self.nodes.len() - 1
+    }
+
+    /// Adds a skin (joint node indices and their column-major inverse bind matrices) and
+    /// returns its index.
+    pub fn add_skin(&mut self, joints: &[usize], inverse_bind_matrices: &[glam::Mat4]) -> usize {
+        let data: Vec<f32> = inverse_bind_matrices
+            .iter()
+            .flat_map(glam::Mat4::to_cols_array)
+            .collect();
+        let accessor = self.push_accessor_in(
+            bytemuck::cast_slice(&data),
+            5126,
+            inverse_bind_matrices.len(),
+            "MAT4",
+            None,
+            None,
+        );
+        self.skins.push(obj([
+            (
+                "joints",
+                Value::Array(joints.iter().map(|&j| Value::from(j as u64)).collect()),
+            ),
+            ("inverseBindMatrices", Value::from(accessor as u64)),
+        ]));
+        self.skins.len() - 1
+    }
+
+    /// Adds an animation (one sampler per channel) and returns its index.
+    pub fn add_animation(&mut self, name: &str, channels: &[GlbChannel]) -> usize {
+        let mut samplers = Vec::new();
+        let mut out_channels = Vec::new();
+        for (i, c) in channels.iter().enumerate() {
+            let (min, max) = c
+                .times
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(lo, hi), &t| (lo.min(t), hi.max(t)));
+            let view = self.push_view(bytemuck::cast_slice(&c.times), None);
+            let mut input = obj([
+                ("bufferView", Value::from(view as u64)),
+                ("componentType", Value::from(5126u32)),
+                ("count", Value::from(c.times.len() as u64)),
+                ("type", Value::from("SCALAR")),
+            ]);
+            if let (false, Value::Object(map)) = (c.times.is_empty(), &mut input) {
+                map.insert("min".into(), floats(&[min]));
+                map.insert("max".into(), floats(&[max]));
+            }
+            self.accessors.push(input);
+            let input = self.accessors.len() - 1;
+            let (ty, width) = match c.path {
+                GltfAnimationPath::Translation | GltfAnimationPath::Scale => ("VEC3", 3),
+                GltfAnimationPath::Rotation => ("VEC4", 4),
+                GltfAnimationPath::Weights => ("SCALAR", 1),
+            };
+            let output = self.push_accessor_in(
+                bytemuck::cast_slice(&c.values),
+                5126,
+                c.values.len() / width,
+                ty,
+                None,
+                None,
+            );
+            let interpolation = match c.interpolation {
+                GltfInterpolation::Step => "STEP",
+                GltfInterpolation::Linear => "LINEAR",
+                GltfInterpolation::CubicSpline => "CUBICSPLINE",
+            };
+            samplers.push(obj([
+                ("input", Value::from(input as u64)),
+                ("output", Value::from(output as u64)),
+                ("interpolation", Value::from(interpolation)),
+            ]));
+            let path = match c.path {
+                GltfAnimationPath::Translation => "translation",
+                GltfAnimationPath::Rotation => "rotation",
+                GltfAnimationPath::Scale => "scale",
+                GltfAnimationPath::Weights => "weights",
+            };
+            out_channels.push(obj([
+                ("sampler", Value::from(i as u64)),
+                (
+                    "target",
+                    obj([
+                        ("node", Value::from(c.node as u64)),
+                        ("path", Value::from(path)),
+                    ]),
+                ),
+            ]));
+        }
+        self.animations.push(obj([
+            ("name", Value::from(name)),
+            ("channels", Value::Array(out_channels)),
+            ("samplers", Value::Array(samplers)),
+        ]));
+        self.animations.len() - 1
     }
 
     /// Sets the root nodes of the default scene (defaults to every node without a parent).
@@ -442,11 +668,15 @@ impl GlbBuilder {
                 ("generator", Value::from("ember-renderer GlbBuilder")),
             ]),
         );
+        let mut extensions = Vec::new();
         if self.uses_emissive_strength {
-            root.insert(
-                "extensionsUsed".into(),
-                Value::Array(vec![Value::from("KHR_materials_emissive_strength")]),
-            );
+            extensions.push(Value::from("KHR_materials_emissive_strength"));
+        }
+        if self.uses_texture_transform {
+            extensions.push(Value::from("KHR_texture_transform"));
+        }
+        if !extensions.is_empty() {
+            root.insert("extensionsUsed".into(), Value::Array(extensions));
         }
         root.insert("scene".into(), Value::from(0u32));
         root.insert(
@@ -467,6 +697,8 @@ impl GlbBuilder {
         let sections = [
             ("nodes", self.nodes.clone()),
             ("meshes", self.meshes.clone()),
+            ("skins", self.skins.clone()),
+            ("animations", self.animations.clone()),
             ("materials", self.materials.clone()),
             ("images", self.images.clone()),
             ("textures", textures),

@@ -1,0 +1,16 @@
+[package]
+name = "ember-animation"
+description = "Ember engine animation: clips, sampling, blending, crossfades, events, root motion, skinning palettes and easing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true
