@@ -986,11 +986,12 @@ fn on_start() {
 
 | Function | Returns | Description |
 |----------|---------|-------------|
-| `scene.load_async(path: str)` | | Start loading a scene in the background (reading, parsing, prefab expansion, and decoding its textures, models and sounds on a worker thread). The running scene continues; it is replaced at the end of the frame in which loading completes (a host with a renderer first uploads the decoded assets, a few megabytes per frame). Errors: the file does not exist, or a load is already in flight. A load that fails later is logged and the current scene keeps running. A `scene.load` cancels it. |
+| `scene.load_async(path: str)` | | Start loading a scene in the background (reading, parsing, prefab expansion, and decoding its textures, models and sounds on a worker thread). The running scene continues; it is replaced at the end of the frame in which loading completes (a host with a renderer first uploads the decoded assets, a few megabytes per frame). The scene's environment HDRI is decoded on the worker too. Errors: the file does not exist. A load already in flight for another scene is cancelled and replaced (the latest request wins); requesting the scene that is already loading keeps that load. A load that fails later is logged and the current scene keeps running. A `scene.load` cancels it. |
+| `scene.cancel_load()` | `bool` | Cancel the asynchronous load in flight: the current scene keeps running and the worker stops at its next checkpoint. Returns `true` if a load was cancelled, `false` if none was in flight. |
 | `scene.is_loading()` | `bool` | An asynchronous load is in flight. |
 | `scene.progress()` | `float` | Progress of the asynchronous load in 0..1. It never decreases and reaches 1 when no load is in flight; use it for loading bars. |
 | `scene.current()` | `str` | Path of the running main scene (empty for scenes built in memory). |
-| `scene.load_additive(path: str)` | `int` | Load a scene into the running world next to the current one (its settings are ignored) and return a handle. Its entities get fresh ids; references inside it are remapped. At most 256 additive scenes at a time. |
+| `scene.load_additive(path: str)` | `int` | Load a scene into the running world next to the current one (its settings are ignored) and return a handle. Its entities get fresh ids; references inside it are remapped, including references into its linked prefab instances, children added under instance members, and entity references held by instance overrides. At most 256 additive scenes at a time. |
 | `scene.unload(handle: int)` | | Destroy the entities of an additive scene at the end of the frame (`on_destroy` runs). Unknown handles are an error. |
 | `scene.is_loaded(handle: int)` | `bool` | The additive scene is loaded. A main scene change unloads every additive scene. |
 
@@ -1000,7 +1001,29 @@ scene then get fresh ids above every id used so far (their references are
 remapped), so an entity id a persistent script remembered from the old
 scene reads as destroyed (`valid()` is false) instead of naming something in
 the new scene. A persistent entity whose parent is not persistent becomes a
-root at its current world position.
+root at its current world position. `on_destroy` of the scripts that go away
+runs *before* the persistent entities are carried over, so a level script
+can save its results on a persistent game manager in `on_destroy` and the
+manager keeps them.
+
+**A persistent player placed in every level.** Persistence does not merge
+entities: if every level file contains the player prefab and the player is
+persistent, the second level has two players (the one carried over and the
+level's own). Place the player in the first scene only, or let the level's
+copy remove itself when a persistent one already exists:
+
+```spark
+// On the player prefab's root script (the root is tagged "player").
+fn on_start() {
+    for other in world.find_all("player") {
+        if other.id() != self.id() and other.persistent {
+            world.destroy(self)   // a player came with us from the last level
+            return
+        }
+    }
+    self.persistent = true
+}
+```
 
 ```spark
 // A music manager that plays across levels.

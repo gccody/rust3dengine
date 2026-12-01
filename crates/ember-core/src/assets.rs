@@ -114,6 +114,15 @@ pub trait AssetSource: Send + Sync + fmt::Debug {
         None
     }
 
+    /// The asset's size in bytes, if known without reading it (lets callers
+    /// refuse oversized files up front). By default: the size of the local
+    /// file behind [`AssetSource::file_path`].
+    fn size(&self, path: &str) -> Option<u64> {
+        self.file_path(path)
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+    }
+
     /// Reads an asset as UTF-8 text.
     fn read_string(&self, path: &str) -> Result<String, AssetError> {
         let bytes = self.read(path)?;

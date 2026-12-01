@@ -315,6 +315,9 @@ pub struct SceneRenderer {
     textures: HashMap<(String, bool), CachedTexture>,
     environment: Option<(Option<String>, bool)>,
     environment_files: FileTimes,
+    /// An environment HDRI decoded ahead of time by an asynchronous scene
+    /// load, used (once) when that scene's environment is set up.
+    predecoded_environment: Option<(String, Box<ember_renderer::image_data::RgbaF32Image>)>,
     world_generation: Option<u64>,
     last_poll: Option<Instant>,
     reloaded: Vec<String>,
@@ -369,6 +372,7 @@ impl SceneRenderer {
             textures: HashMap::new(),
             environment: None,
             environment_files: Vec::new(),
+            predecoded_environment: None,
             world_generation: None,
             last_poll: None,
             reloaded: Vec::new(),
@@ -647,6 +651,9 @@ impl SceneRenderer {
                     let files = file_times(assets, [path]);
                     self.textures.insert(key, CachedTexture { texture, files });
                 }
+                DecodedAsset::Environment { path, image } => {
+                    self.predecoded_environment = Some((path, image));
+                }
                 DecodedAsset::Model { path, scene } => {
                     if self.models.contains_key(&path) {
                         continue;
@@ -794,20 +801,28 @@ impl SceneRenderer {
             return;
         }
         self.environment_files = file_times(assets, env.hdri.clone());
-        let bytes = env.hdri.as_ref().and_then(|p| match assets.read(p) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                self.errors.push(format!("{p}: {e}"));
-                None
-            }
-        });
         let options = EnvironmentOptions {
             max_radiance: if has_sun { 20.0 } else { f32::INFINITY },
         };
-        if let Err(e) =
-            self.renderer
-                .set_environment_hdr_with_options(ctx, bytes.as_deref(), &options)
-        {
+        let predecoded = self
+            .predecoded_environment
+            .take()
+            .filter(|(p, _)| env.hdri.as_deref() == Some(p.as_str()));
+        let result = match predecoded {
+            Some((_, image)) => self.renderer.set_environment_image(ctx, &image, &options),
+            None => {
+                let bytes = env.hdri.as_ref().and_then(|p| match assets.read(p) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        self.errors.push(format!("{p}: {e}"));
+                        None
+                    }
+                });
+                self.renderer
+                    .set_environment_hdr_with_options(ctx, bytes.as_deref(), &options)
+            }
+        };
+        if let Err(e) = result {
             self.errors.push(format!("environment: {e}"));
             let _ = self.renderer.set_environment_hdr(ctx, None);
         }

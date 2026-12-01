@@ -223,38 +223,64 @@ each prefab entity *key* (the prefab-local id, `"7/2"` for entities of a
 prefab nested at entity 7), the overrides (per entity and component, a map
 from a field path such as `material/base_color` to the value; objects are
 only descended into when both sides have the same keys, so applying a patch
-is exact), and the prefab entities the instance deleted. While editing, the
-entities are the truth: `PrefabCache::sync_instance` recomputes the
-overrides after every edit, `rebuild_instance` rebuilds the entities from
-the prefab plus the overrides when a prefab changes (added and removed
-prefab entities propagate, children the instance added are kept). Files
-store an instance as its root record only; loading expands it
-(`materialize_instances`). Prefabs nest the same way and are expanded
-recursively with cycle detection and depth/size limits. References from a
-prefab to entities outside it are cleared when a prefab is created,
-migrated or instantiated (`OutsideRefs::Clear`); `World::duplicate` keeps
-them (`OutsideRefs::Keep`).
+is exact, except script fields, which are merged per field so an instance
+adding one never hides later prefab changes to the others; arrays of objects
+of equal length are compared per element, vectors and colors whole), and the
+prefab entities the instance deleted. While editing, the entities are the
+truth: `PrefabCache::sync_instance` recomputes the overrides after an edit
+(the editor syncs only the instances the edit touched), `rebuild_instance`
+rebuilds the entities from the prefab plus the overrides when a prefab
+changes (added and removed prefab entities propagate, children the instance
+added are kept). Overrides are always computed against the expansion the
+instance was built from (`PrefabInstance::built`, not saved), so a prefab
+file that is briefly missing, half-written or broken never turns into
+overrides. The root's translation and rotation are the instance's
+*placement*: never overrides, never applied to the prefab, kept by revert
+(its scale is an ordinary override). Members keep the parent the prefab
+gives them: the editor refuses to move them, and a member moved by a raw
+world edit is detached (counted as removed, kept as a plain entity). Files
+store an instance as its root record (placement and `PrefabInstance`) only;
+loading expands it (`materialize_instances`, linear in the number of
+instances, at most `MAX_DOCUMENT_EXPANSION` entities per document; scene
+files are limited to `MAX_SCENE_BYTES`). An instance whose prefab cannot be
+loaded when the document is saved is written in full as a placeholder
+(`PrefabCache::document_records`) and relinks when the prefab returns (or
+via `PrefabCache::relink` / `prefab.relink` after a move). Prefabs nest the
+same way and are expanded recursively with cycle detection and depth/size
+limits. References from a prefab to entities outside it are cleared when a
+prefab is created, migrated or instantiated (`OutsideRefs::Clear`);
+`World::duplicate` keeps them (`OutsideRefs::Keep`). Entity references held
+by override values are remapped together with the entities whenever a world
+is renumbered, instantiated or duplicated.
 
 **Editor.** `EditorCore` wraps every prefab operation (create, instantiate,
 apply, revert, unpack, prefab edit mode) in one undo step; steps carry the
 prefab files they wrote (`history::FileChange`), so undo restores the scene
-and its prefabs together. Prefab files changed outside the editor update
+and its prefabs together; an asset rename records the moved files and the
+rewritten references the same way, so undoing it moves the file back.
+`prefab.create` never replaces an existing file unless asked to
+(`overwrite`). Prefab files changed outside the editor update
 their instances when assets are polled (and clear the undo history, whose
 steps no longer match).
 
 **Runtime scene switches** (`ember_runtime::scene_manager`) are two-phase.
 *Prepare* (fallible, no side effects) parses the file, builds the world and
 expands prefabs — on a worker thread for `scene.load_async`, which also
-decodes the scene's textures, glTF models and sounds there. *Apply* runs
-`on_destroy` once for every script that goes away, stops their sounds,
-carries `Persistent` entities over with their ids, script instances and
-voices (the incoming scene is renumbered above every id used so far, so
-stale ids held by persistent scripts read as destroyed), swaps the world and
-starts it. A failed prepare leaves the running scene untouched. Decoded
+decodes the scene's textures, glTF models, sounds and environment HDRI there
+(a newer `load_async` replaces it; `scene.cancel_load` cancels it and the
+worker stops at its next checkpoint). *Apply* runs `on_destroy` once for
+every script that goes away, then carries `Persistent` entities over with
+their ids, script instances and voices (so changes `on_destroy` made to them
+survive; the incoming scene is renumbered above every id used so far, so
+stale ids held by persistent scripts read as destroyed), stops the other
+sounds, swaps the world and starts it. A failed prepare leaves the running
+scene untouched. Decoded
 assets wait in `GameState::asset_uploads`; a host with a renderer drains
 them within a per-frame byte budget (`SceneRenderer::upload_pending`)
-before the switch. Additive scenes are instantiated into the running world
-with fresh ids and tracked by handle.
+before the switch. Additive scenes are expanded in their own id space first,
+exactly like a main scene, then copied into the running world with fresh
+ids (instance maps, children added under members and references into
+instances are remapped with them) and tracked by handle.
 
 **Asset caches and hot reload.** `SceneRenderer` remembers the modification
 times of the files behind every cached model, texture and HDRI; about twice

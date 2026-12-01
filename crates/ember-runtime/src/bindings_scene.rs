@@ -41,6 +41,13 @@ pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     ));
     reg!(r.function(
         "scene",
+        "cancel_load",
+        &[],
+        Type::Bool,
+        |s: &mut GameState, _a: &[Value]| -> R { Ok(Value::Bool(s.cancel_scene_load_request())) }
+    ));
+    reg!(r.function(
+        "scene",
         "is_loading",
         &[],
         Type::Bool,

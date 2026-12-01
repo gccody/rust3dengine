@@ -116,7 +116,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.rename",
         params: "from: string, to: string",
-        doc: "Rename/move an asset file or folder and update references to it in the open scene. Returns {path}.",
+        doc: "Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. One undo step moves the file back and restores the rewritten files (folders above 64 MB are not moved back). Returns {path}.",
     },
     MethodDoc {
         name: "asset.delete",
@@ -201,7 +201,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "entity.set_parent",
         params: "id: int, parent: int|null",
-        doc: "Re-parent keeping the world transform.",
+        doc: "Re-parent keeping the world transform. Members of a linked prefab instance cannot move to another parent (unpack the instance or edit the prefab).",
     },
     MethodDoc {
         name: "entity.find",
@@ -235,8 +235,13 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "prefab.create",
+        params: "id: int, path: string, overwrite?: bool",
+        doc: "Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. An existing file is an error unless `overwrite: true`. Undoable (the file too). Returns {path}.",
+    },
+    MethodDoc {
+        name: "prefab.relink",
         params: "id: int, path: string",
-        doc: "Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. Undoable (the file too). Returns {path}.",
+        doc: "Point the instance the entity belongs to at another prefab file (a prefab renamed or moved outside the editor) and rebuild it; overrides carry over by prefab entity key. Undoable. Returns {root, path}.",
     },
     MethodDoc {
         name: "prefab.instantiate",
@@ -461,7 +466,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "entity.move",
         params: "ids: [int], parent?: int|null, index?: int",
-        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step.",
+        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. Same prefab rule as entity.set_parent.",
     },
     MethodDoc {
         name: "entity.children",
@@ -551,6 +556,19 @@ fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcErro
             .as_str()
             .map(Some)
             .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a string"))),
+    }
+}
+
+/// An optional bool parameter: absent (or null) is `None`; any other
+/// non-bool value (such as the string `"true"`) is an error instead of
+/// silently meaning `false`.
+fn opt_bool(params: &Value, name: &str) -> Result<Option<bool>, RpcError> {
+    match param(params, name) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a bool"))),
     }
 }
 
@@ -785,7 +803,7 @@ pub fn dispatch(
             "prefab_mode": core.prefab_mode(),
         })),
         "editor.quit" => {
-            if param(p, "save").and_then(Value::as_bool).unwrap_or(false) {
+            if opt_bool(p, "save")?.unwrap_or(false) {
                 core.stop_play();
                 core.save_all().map_err(from_editor)?;
             }
@@ -1072,10 +1090,18 @@ pub fn dispatch(
         "prefab.create" => {
             let id = req_id(p, "id")?;
             require_entity(core.active_world(), id)?;
+            let overwrite = opt_bool(p, "overwrite")?.unwrap_or(false);
             let path = core
-                .create_prefab(id, req_str(p, "path")?)
+                .create_prefab_with(id, req_str(p, "path")?, overwrite)
                 .map_err(from_editor)?;
             Ok(json!({"path": path}))
+        }
+        "prefab.relink" => {
+            let id = req_id(p, "id")?;
+            let root = core
+                .relink_prefab(id, req_str(p, "path")?)
+                .map_err(from_editor)?;
+            Ok(json!({"root": root.0, "path": core.prefab_info(root).map(|m| m.path)}))
         }
         "prefab.instantiate" => {
             let path = req_str(p, "path")?;
@@ -1134,13 +1160,7 @@ pub fn dispatch(
         }
         "prefab.unpack" => {
             let id = req_id(p, "id")?;
-            let completely = param(p, "completely")
-                .map(|v| {
-                    v.as_bool()
-                        .ok_or_else(|| RpcError::invalid_params("`completely` must be a bool"))
-                })
-                .transpose()?
-                .unwrap_or(false);
+            let completely = opt_bool(p, "completely")?.unwrap_or(false);
             let nested = core.unpack_prefab(id, completely).map_err(from_editor)?;
             Ok(json!({"nested": nested.iter().map(|e| e.0).collect::<Vec<_>>()}))
         }
@@ -1163,7 +1183,7 @@ pub fn dispatch(
             Ok(json!({"path": path}))
         }
         "prefab.close" => {
-            let save = param(p, "save").and_then(Value::as_bool).unwrap_or(false);
+            let save = opt_bool(p, "save")?.unwrap_or(false);
             core.close_prefab(save).map_err(from_editor)?;
             Ok(json!({"scene_path": core.scene_path}))
         }
@@ -1180,7 +1200,7 @@ pub fn dispatch(
         "script.write" => {
             let path = req_str(p, "path")?;
             let source = req_str(p, "source")?;
-            let force = param(p, "force").and_then(Value::as_bool).unwrap_or(false);
+            let force = opt_bool(p, "force")?.unwrap_or(false);
             let diags = core
                 .write_script(path, source, force)
                 .map_err(from_editor)?;
@@ -1202,7 +1222,7 @@ pub fn dispatch(
             Ok(json!({"ok": diags.is_empty(), "diagnostics": diags}))
         }
         "script.stats" => {
-            let reset = param(p, "reset").and_then(Value::as_bool).unwrap_or(false);
+            let reset = opt_bool(p, "reset")?.unwrap_or(false);
             let play = core
                 .play
                 .as_mut()
@@ -1331,13 +1351,7 @@ pub fn dispatch(
                     }),
                 }
             };
-            let muted = match param(p, "muted") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    v.as_bool()
-                        .ok_or_else(|| RpcError::invalid_params("`muted` must be a bool"))?,
-                ),
-            };
+            let muted = opt_bool(p, "muted")?;
             core.set_audio_bus(bus, num("volume")?, num("volume_db")?, muted, num("fade")?)
                 .map_err(from_editor)?;
             let state = core.audio_state().map_err(from_editor)?;

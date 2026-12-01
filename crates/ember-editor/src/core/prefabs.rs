@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, normalize_path};
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::prefab::{
-    OverrideFilter, OverrideInfo, PrefabCache, PrefabMembership, membership_of,
+    OverrideFilter, OverrideInfo, PrefabCache, PrefabMembership, instances_touching, membership_of,
 };
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{ComponentKind, EntityId, World};
@@ -106,10 +106,83 @@ fn prefab_error(e: ember_runtime::core::prefab::PrefabError) -> EditorError {
     invalid(e.to_string())
 }
 
+/// Syncs the linked instances an edit touched (the entities that differ
+/// between `before` and `after`) instead of every instance, and patches
+/// `after` with the instance roots whose overrides changed, so the undo
+/// step records them.
+pub(crate) fn sync_touched(
+    prefabs: &mut PrefabCache,
+    world: &mut World,
+    before: &Snapshot,
+    after: &mut Snapshot,
+) {
+    let mut changed: BTreeSet<EntityId> = before
+        .records
+        .iter()
+        .filter(|(id, rec)| after.records.get(id) != Some(rec))
+        .map(|(id, _)| *id)
+        .collect();
+    changed.extend(
+        after
+            .records
+            .keys()
+            .filter(|id| !before.records.contains_key(id)),
+    );
+    if changed.is_empty() {
+        return;
+    }
+    let roots = instances_touching(world, &changed);
+    for r in prefabs.sync_roots(world, &roots) {
+        if let Ok(rec) = world.record(r) {
+            after.records.insert(r, rec);
+        }
+    }
+}
+
 impl EditorCore {
     /// The prefab cache (documents, expansions) used by the editor.
     pub fn prefab_cache(&mut self) -> &mut PrefabCache {
         &mut self.prefabs
+    }
+
+    /// Moves warnings collected by the prefab cache (stale overrides,
+    /// detached members, nested prefab problems) to the editor log.
+    pub(crate) fn log_prefab_warnings(&mut self) {
+        for w in self.prefabs.take_warnings() {
+            self.log.warn("editor", w);
+        }
+    }
+
+    /// Refuses to move members of linked prefab instances to another
+    /// parent (edit mode only): prefab entities keep the place the prefab
+    /// gives them, as in Unity. Moving an instance root, or entities an
+    /// instance added, is fine, and so is reordering members among their
+    /// siblings. A member moved anyway by a raw world edit is detached from
+    /// its instance (see [`ember_runtime::core::prefab`]).
+    pub(crate) fn check_prefab_structure(
+        &self,
+        ids: &[EntityId],
+        parent: Option<EntityId>,
+    ) -> EditorResult<()> {
+        if self.play.is_some() {
+            return Ok(());
+        }
+        for &id in ids {
+            if !self.world.contains(id) || self.world.parent(id) == parent {
+                continue;
+            }
+            if let Some(m) = membership_of(&self.world, id)
+                && !m.is_root
+            {
+                return Err(invalid(format!(
+                    "`{}` (entity {id}) is part of the prefab instance {} of `{}` and keeps the place the prefab gives it; unpack the instance (prefab.unpack) or edit the prefab (prefab.edit) to restructure it",
+                    self.world.name(id),
+                    m.root,
+                    m.path
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Runs an edit that may write prefab files as one undo step. Only in
@@ -133,6 +206,7 @@ impl EditorCore {
                 let changes = files.changes;
                 self.note_prefabs_written(changes.iter().map(|c| c.path.as_str()));
                 self.prefabs.sync_all(&mut self.world);
+                self.log_prefab_warnings();
                 let after = Snapshot::capture(&self.world, &self.settings);
                 if let Some(change) = Change::diff_with_files(label, &before, &after, changes) {
                     if change.entity_count() > 0 {
@@ -195,14 +269,34 @@ impl EditorCore {
             })
     }
 
-    /// Saves an entity subtree as a prefab asset. In edit mode the subtree
-    /// becomes a linked instance of the new prefab (one undo step that also
-    /// restores the file); prefab instances inside it become nested
-    /// prefabs. In play mode the file is written without linking.
+    /// Saves an entity subtree as a new prefab asset. In edit mode the
+    /// subtree becomes a linked instance of the new prefab (one undo step
+    /// that also restores the file); prefab instances inside it become
+    /// nested prefabs. In play mode the file is written without linking.
+    /// Refuses to replace an existing file (see
+    /// [`EditorCore::create_prefab_with`]).
     pub fn create_prefab(&mut self, id: EntityId, path: &str) -> EditorResult<String> {
+        self.create_prefab_with(id, path, false)
+    }
+
+    /// [`EditorCore::create_prefab`]; with `overwrite` an existing file at
+    /// `path` is replaced (instances of the old prefab in this scene follow
+    /// the new one; other scenes keep their stored keys and overrides,
+    /// which may no longer match).
+    pub fn create_prefab_with(
+        &mut self,
+        id: EntityId,
+        path: &str,
+        overwrite: bool,
+    ) -> EditorResult<String> {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
         if !path.ends_with(".prefab.ron") {
             return Err(invalid("prefab paths must end with .prefab.ron"));
+        }
+        if !overwrite && self.assets.exists(&path) {
+            return Err(invalid(format!(
+                "`{path}` already exists; choose another path or overwrite it explicitly (prefab.create with `overwrite: true`)"
+            )));
         }
         if !self.active_world().contains(id) {
             return Err(invalid(format!("entity {id} does not exist")));
@@ -359,6 +453,27 @@ impl EditorCore {
         self.edit_assets("Revert prefab overrides", |w, prefabs, _| {
             prefabs.revert(w, root, &filter).map_err(prefab_error)
         })
+    }
+
+    /// Points the instance `id` belongs to at another prefab file (e.g. a
+    /// prefab that was renamed or moved outside the editor while the scene
+    /// referenced the old path) and rebuilds it; overrides carry over by
+    /// key. Undoable. Returns the instance root.
+    pub fn relink_prefab(&mut self, id: EntityId, path: &str) -> EditorResult<EntityId> {
+        let root = self.instance_root(id)?;
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        if !path.ends_with(".prefab.ron") {
+            return Err(invalid("prefab paths must end with .prefab.ron"));
+        }
+        let warnings = self.edit_assets("Relink prefab", |w, prefabs, _| {
+            prefabs.relink(w, root, &path).map_err(prefab_error)
+        })?;
+        for w in warnings {
+            self.log.warn("editor", format!("{path}: {w}"));
+        }
+        self.log
+            .info("editor", format!("instance {root} now links to {path}"));
+        Ok(root)
     }
 
     /// Breaks the link of the instance rooted at `id`. Unless `completely`,
@@ -518,6 +633,9 @@ impl EditorCore {
         let _ = self.prefabs.rebuild_dependents(&mut stash.world, &path);
         self.prefabs.sync_all(&mut stash.world);
         let after = Snapshot::capture(&stash.world, &stash.settings);
+        for w in self.prefabs.take_warnings() {
+            self.log.warn("editor", w);
+        }
         let file = FileChange {
             path: path.clone(),
             before: old,
@@ -631,6 +749,7 @@ impl EditorCore {
         for p in &changed {
             self.log.info("editor", format!("reloaded {p}"));
         }
+        self.log_prefab_warnings();
         self.prune_selection();
         changed
     }

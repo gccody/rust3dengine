@@ -349,7 +349,8 @@ pub enum OutsideRefs {
 impl EntityRecord {
     /// Rewrites every entity reference the record holds: the parent link,
     /// a joint target, entity-typed script fields, skin joints, animator
-    /// nodes and the entity map of a prefab instance. `f` maps an id to its replacement, or to `None` to
+    /// nodes, the entity map of a prefab instance and the references held by
+    /// its override values. `f` maps an id to its replacement, or to `None` to
     /// drop the reference (the parent is removed, a joint target or script
     /// field becomes [`EntityId::INVALID`], a prefab map entry is removed).
     /// Invalid ids are left untouched.
@@ -396,6 +397,7 @@ impl EntityRecord {
                 }
                 None => false,
             });
+            instance.remap_override_refs(f);
         }
     }
 }
@@ -1017,6 +1019,11 @@ impl World {
                 r.parent = None;
             }
             if let Some(mut instance) = instance {
+                instance.remap_override_refs(&mut |old| match remap.get(&old) {
+                    Some(n) => Some(*n),
+                    None if outside == OutsideRefs::Keep => Some(old),
+                    None => None,
+                });
                 instance.entities.retain(|_, e| match remap.get(e) {
                     Some(n) => {
                         *e = *n;

@@ -129,7 +129,8 @@ impl Simulation {
         audio: Audio,
         settings: &SimulationSettings,
     ) -> Result<Self, String> {
-        let text = assets.read_string(path).map_err(|e| e.to_string())?;
+        let text = ember_core::scene::read_scene_text(assets.as_ref(), path)
+            .map_err(|e| format!("{path}: {e}"))?;
         let (scene, warnings) =
             SceneFile::from_ron_with_warnings(&text).map_err(|e| format!("{path}: {e}"))?;
         let mut sim = Self::new(&scene, assets, audio, settings)?;
@@ -655,7 +656,52 @@ impl Simulation {
             decoded: _,
             clips,
         } = prepared;
-        let persistent = persistent_entities(&self.state.world);
+        let survivors = persistent_entities(&self.state.world);
+        // Persistent entities need fresh ids for the incoming scene above
+        // everything used so far; refuse before anything runs if they would
+        // not fit, so the running scene stays untouched.
+        if !survivors.is_empty()
+            && self
+                .state
+                .world
+                .next_id()
+                .0
+                .checked_add(incoming.len() as u64 + survivors.len() as u64)
+                .is_none_or(|end| end > EntityId::MAX.0)
+        {
+            self.state.log.error(
+                "engine",
+                format!("cannot load scene {path}: entity ids exhausted"),
+            );
+            return;
+        }
+        // on_destroy, once, for every instance that goes away (id order).
+        // It runs before persistent entities are copied, so whatever it
+        // changes on them (results saved to a game manager on level exit)
+        // is carried over.
+        let had_job = self.state.is_loading_scene();
+        let doomed: Vec<EntityId> = self
+            .state
+            .instances
+            .keys()
+            .copied()
+            .filter(|id| !survivors.contains(id))
+            .collect();
+        for &id in &doomed {
+            self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
+        }
+        let doomed_set: std::collections::HashSet<EntityId> = doomed.iter().copied().collect();
+        for id in doomed {
+            self.state.instances.remove(&id);
+            self.scripts.forget(id);
+        }
+        // What survives is decided now (on_destroy may have marked or
+        // spawned entities), except that entities whose scripts were just
+        // destroyed never survive.
+        let mut persistent: BTreeSet<EntityId> = persistent_entities(&self.state.world)
+            .into_iter()
+            .filter(|id| !doomed_set.contains(id))
+            .collect();
         if !persistent.is_empty() {
             // Fresh ids above everything used so far, so ids held by
             // surviving scripts never name an entity of the new scene.
@@ -665,28 +711,29 @@ impl Simulation {
             {
                 Ok(w) => incoming = w,
                 Err(e) => {
-                    self.state
-                        .log
-                        .error("engine", format!("cannot load scene {path}: {e}"));
-                    return;
+                    // Only id exhaustion caused by on_destroy itself gets
+                    // here: the switch goes on without persistent entities.
+                    self.state.log.error(
+                        "engine",
+                        format!("scene {path}: persistent entities dropped: {e}"),
+                    );
+                    let kept: Vec<EntityId> = self
+                        .state
+                        .instances
+                        .keys()
+                        .copied()
+                        .filter(|id| persistent.contains(id))
+                        .collect();
+                    for &id in &kept {
+                        self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
+                    }
+                    for id in kept {
+                        self.state.instances.remove(&id);
+                        self.scripts.forget(id);
+                    }
+                    persistent.clear();
                 }
             }
-        }
-        // on_destroy, once, for every instance that goes away (id order).
-        let had_job = self.state.is_loading_scene();
-        let doomed: Vec<EntityId> = self
-            .state
-            .instances
-            .keys()
-            .copied()
-            .filter(|id| !persistent.contains(id))
-            .collect();
-        for &id in &doomed {
-            self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
-        }
-        for id in doomed {
-            self.state.instances.remove(&id);
-            self.scripts.forget(id);
         }
         // Scene loads requested from `on_destroy` during a switch are
         // ignored.

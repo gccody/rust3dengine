@@ -148,7 +148,7 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 | `project.files` | `prefix?: string` | List project asset paths. |
 | `asset.read` | `path: string` | Read a text asset. Returns {text}. |
 | `asset.write` | `path: string, text?: string, base64?: string` | Write a text or binary asset inside the project. |
-| `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene. Returns {path}. |
+| `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. One undo step moves the file back and restores the rewritten files (folders above 64 MB are not moved back). Returns {path}. |
 | `asset.delete` | `path: string` | Delete an asset file or folder (recursively). |
 | `asset.mkdir` | `path: string` | Create a folder in the project. Returns {path}. |
 | `asset.dirs` | — | All project folders (including empty ones). Returns {dirs}. |
@@ -165,11 +165,11 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 | `entity.create` | `name?: string, parent?: int, components?: object` | Create an entity; components maps component name -> value (partial objects allowed). Returns {id}. |
 | `entity.delete` | `id: int` | Delete an entity and its children. Returns {removed}. |
 | `entity.duplicate` | `id: int` | Duplicate an entity subtree. Returns {id}. |
-| `entity.set_parent` | `id: int, parent: int\|null` | Re-parent keeping the world transform. |
+| `entity.set_parent` | `id: int, parent: int\|null` | Re-parent keeping the world transform. Members of a linked prefab instance cannot move to another parent (unpack the instance or edit the prefab); the instance root and entities added to an instance can. |
 | `entity.rename` | `id: int, name: string` | Rename an entity (undoable). |
 | `entity.delete_many` | `ids: [int]` | Delete several entities and their children as one undo step. Returns {removed}. |
 | `entity.duplicate_many` | `ids: [int]` | Duplicate several entity subtrees as one undo step. Returns {ids}. |
-| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. |
+| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. Same prefab rule as `entity.set_parent`. |
 | `entity.children` | `id?: int` | Children of an entity (roots when omitted) in hierarchy display order. Returns {ids}. |
 | `entity.copy` | `ids: [int]` | Serialize entity subtrees for the clipboard. Returns {text}. |
 | `entity.paste` | `text: string, parent?: int` | Paste entities from `entity.copy` text as one undo step. Returns {ids}. |
@@ -179,12 +179,13 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 | `component.set` | `id: int, component: string, value: object` | Replace a component (missing fields use defaults). |
 | `component.patch` | `id: int, component: string, value: object` | Merge fields into a component (adds it if absent). |
 | `component.remove` | `id: int, component: string` | Remove a component. |
-| `prefab.create` | `id: int, path: string` | Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. Undoable (the file too). Returns {path}. |
+| `prefab.create` | `id: int, path: string, overwrite?: bool` | Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. An existing file is an error unless `overwrite: true`. Undoable (the file too). Returns {path}. |
+| `prefab.relink` | `id: int, path: string` | Point the instance the entity belongs to at another prefab file (a prefab renamed or moved outside the editor) and rebuild it; overrides carry over by prefab entity key. Undoable. Returns {root, path}. |
 | `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}. |
 | `prefab.info` | `id: int` | Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities). |
-| `prefab.overrides` | `id: int` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. |
-| `prefab.apply` | `id: int, key?: string, component?: string` | Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. Undoable (the prefab file too). Returns {applied}. |
-| `prefab.revert` | `id: int, key?: string, component?: string` | Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. Undoable. Returns {reverted}. |
+| `prefab.overrides` | `id: int` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. The root's translation and rotation are its placement and never listed; a non-unit root scale is a normal override. |
+| `prefab.apply` | `id: int, key?: string, component?: string` | Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. The root's placement (translation, rotation) is never written into the prefab. Undoable (the prefab file too). Returns {applied}. |
+| `prefab.revert` | `id: int, key?: string, component?: string` | Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. The root keeps its placement. Undoable. Returns {reverted}. |
 | `prefab.unpack` | `id: int, completely?: bool` | Break the link of an instance root. Nested prefabs stay linked unless `completely`. Undoable. Returns {nested}. |
 | `prefab.instances` | `path: string` | Instance roots in the edited world using the prefab: [{id, direct}] (`direct: false` = through a nested prefab). |
 | `prefab.edit` | `path: string` | Open a prefab for editing (the scene waits with its undo history); scene.save saves the prefab and updates the scene's instances. Returns {root}. |
