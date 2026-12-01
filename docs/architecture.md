@@ -28,7 +28,7 @@ dependencies. Lower layers never know about higher ones.
 |-------|-----------|----------------|
 | `ember-core` | glam, hecs, serde, ron | Data model. No GPU/audio/physics. |
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
-| `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders with rapier, events, queries. |
+| `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clips, voices, spatial tracks; silent fallback without a device. |
 | `ember-renderer` | wgpu, gltf, image | PBR/IBL/CSM/SSAO/bloom/tonemap renderer. Knows nothing about the ECS. |
 | `ember-runtime` | all of the above, winit | `Simulation` (the game loop), Spark bindings, `SceneRenderer`, `ember-player`, export. |
@@ -39,9 +39,12 @@ dependencies. Lower layers never know about higher ones.
 1. `Time::advance(real_dt)` (clamped, scaled).
 2. Fixed steps (`FixedStepper`, default 60 Hz): global transforms →
    `Physics::sync_from_world` → `Physics::step` → `Physics::write_back` →
-   collision events dispatched to `on_collision` / `on_collision_end` →
-   `on_fixed_update(dt)`.
-3. `on_update(dt)` for every script instance (stable entity-id order).
+   physics diagnostics logged → collision events dispatched to
+   `on_collision` / `on_collision_end`, impacts to `on_contact`, broken
+   joints to `on_joint_break` → `on_fixed_update(dt)`.
+3. Global transforms → `Physics::update_interpolation(fixed_alpha)` stores
+   each body's render pose (`InterpolatedPose`) → `on_update(dt)` for every
+   script instance (stable entity-id order).
 4. Lifecycle: instances are created (and `on_start` runs) for new `Script`
    components; entities destroyed via `world.destroy` run `on_destroy` and are
    despawned; a requested scene change is applied.
@@ -51,7 +54,36 @@ dependencies. Lower layers never know about higher ones.
 
 The renderer is driven separately by whoever owns the window (player or
 editor): `SceneRenderer` extracts draws, lights and debug lines from the
-world and submits a `FrameDesc`.
+world and submits a `FrameDesc`. Transforms are taken from
+`ember_core::physics::render_transform`, which applies a body's
+interpolated pose to it and its descendants as long as the body's global
+transform still equals the simulated one — so teleports and script edits
+show immediately and are never interpolated, and scripts keep reading the
+real simulated `Transform`.
+
+## Physics details
+
+* **Edit detection.** After each write-back the physics snapshots the exact
+  local pose (and parent frame) it stored; any difference at the next sync
+  is an edit by a script or the editor (kinematic bodies move there, others
+  teleport). There is no tolerance, so arbitrarily slow scripted motion is
+  exact, and untouched bodies are never re-teleported.
+* **Collision layers.** `Collider::layers`/`mask` become rapier interaction
+  groups (contacts and sensors); names live in the project manifest
+  (`simulation.collision_layers`). Queries take a mask that selects
+  colliders by layer.
+* **Mesh colliders.** `ember-physics` cannot depend on the renderer, so it
+  asks a `MeshProvider` for triangle data; the runtime implements it with the
+  CPU glTF importer (`physics_meshes.rs`). Built shapes are cached by (mesh,
+  kind, exact scale) and shared by every collider using them. Invalid data
+  never panics: the collider is left out and a diagnostic is logged once.
+* **Joints** are rapier impulse joints whose frames are computed from the
+  bodies' poses when the joint is (re)built; a missing body leaves the joint
+  dormant, a broken one is removed from the entity.
+* **Character controller.** `move_and_slide` resolves the motion
+  immediately against the current collision world (walk, then fall, then
+  slide down steep slopes) and writes the entity's `Transform`; its
+  kinematic body follows at the next sync and pushes dynamic bodies.
 
 ## Ownership & borrowing model
 
@@ -66,8 +98,9 @@ its own instance is temporarily taken out of its slot.
 
 * Entities are iterated in ascending `EntityId` order everywhere
   (scripts, physics insertion, rendering extraction).
-* Physics uses ordered maps for all body/collider bookkeeping; identical
-  inputs produce bit-identical simulations (tested).
+* Physics uses ordered maps for all body/collider/joint bookkeeping;
+  identical inputs produce bit-identical simulations, including joints,
+  characters, mesh colliders and layers (tested).
 * Spark's `math.random` is a seeded xorshift owned by the VM.
 
 ## Editor ↔ AI control

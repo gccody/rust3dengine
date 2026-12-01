@@ -6,11 +6,13 @@
 //! executable and game [`export`].
 
 pub mod bindings;
+mod bindings_physics;
 pub mod display;
 pub mod export;
 pub mod hud;
 pub mod input_map;
 pub mod log;
+pub mod physics_meshes;
 pub mod render;
 pub mod scripts;
 pub mod simulation;

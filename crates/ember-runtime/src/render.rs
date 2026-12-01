@@ -4,16 +4,23 @@
 //! created from assets (primitive meshes, glTF models, textures, the
 //! environment HDRI). Each frame it extracts draws, lights and debug lines
 //! from a [`World`] and submits one [`FrameDesc`].
+//!
+//! Entities are drawn with [`render_transform`]: physics bodies (and
+//! everything attached to them) at the pose interpolated between the last
+//! two fixed steps, so motion stays smooth when the display runs faster
+//! than the physics. Without interpolated poses (edit mode) this is simply
+//! the global transform.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ember_core::assets::{AssetSource, resolve_relative};
 use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
+use ember_core::physics::render_transform;
 use ember_core::scene::{EnvironmentSettings, SceneSettings, Tonemapping};
 use ember_core::{
-    Camera, DirectionalLight, EntityId, GlobalTransform, Material, MeshRenderer, MeshSource, Name,
-    Parent, PointLight, Primitive, Transform, World, world::Uid,
+    Camera, DirectionalLight, EntityId, GlobalTransform, InterpolatedPose, Material, MeshRenderer,
+    MeshSource, Name, Parent, PointLight, Primitive, Transform, World, world::Uid,
 };
 use ember_renderer::{
     Aabb, CameraDesc, DebugLine as RDebugLine, DirectionalLightDesc, DrawItem, EnvironmentOptions,
@@ -53,9 +60,22 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s
 }
 
-/// The camera description of a camera entity (using its world transform).
+/// The camera description of a camera entity, at its drawn transform (see
+/// [`render_transform`]: a camera attached to a physics body follows the
+/// body's interpolated pose).
 pub fn camera_desc(world: &World, id: EntityId) -> Option<CameraDesc> {
-    camera_desc_at(world, id, world.global_transform(id))
+    camera_desc_at(world, id, render_transform(world, id))
+}
+
+/// `true` if any entity carries an [`InterpolatedPose`], i.e. drawn
+/// transforms may differ from global transforms.
+fn has_interpolation(world: &World) -> bool {
+    world
+        .ecs()
+        .query::<&InterpolatedPose>()
+        .iter()
+        .next()
+        .is_some()
 }
 
 fn camera_desc_at(world: &World, id: EntityId, global: GlobalTransform) -> Option<CameraDesc> {
@@ -374,6 +394,12 @@ impl SceneRenderer {
             })
             .collect();
         renderables.sort_by_key(|(id, _, _)| *id);
+        let interpolated = has_interpolation(world);
+        if interpolated {
+            for (id, _, transform) in &mut renderables {
+                *transform = render_transform(world, *id).matrix();
+            }
+        }
         for (_, mr, transform) in renderables {
             match &mr.mesh {
                 MeshSource::Primitive(p) => {
@@ -429,8 +455,15 @@ impl SceneRenderer {
             .map(|(u, l)| (u.0, *l))
             .collect();
         suns.sort_by_key(|(id, _)| *id);
+        let drawn = |id: EntityId| {
+            if interpolated {
+                render_transform(world, id)
+            } else {
+                world.global_transform(id)
+            }
+        };
         let sun = suns.first().map(|(id, l)| {
-            let rot = world.global_transform(*id).to_transform().rotation;
+            let rot = drawn(*id).to_transform().rotation;
             DirectionalLightDesc {
                 direction: rot * Vec3::NEG_Z,
                 color: l.color,
@@ -448,7 +481,7 @@ impl SceneRenderer {
         lights.sort_by_key(|(id, _)| *id);
         for (id, l) in lights {
             self.point_lights.push(PointLightDesc {
-                position: world.global_transform(id).translation(),
+                position: drawn(id).translation(),
                 color: l.color,
                 intensity: l.intensity,
                 range: l.range,

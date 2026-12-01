@@ -8,7 +8,9 @@ use ember_core::assets::AssetSource;
 use ember_core::project::SimulationSettings;
 use ember_core::scene::SceneFile;
 use ember_core::time::FixedStepper;
-use ember_core::{AudioListener, AudioSource, Camera, EntityId, Script, World, world::Uid};
+use ember_core::{
+    AudioListener, AudioSource, Camera, CollisionLayers, EntityId, Script, World, world::Uid,
+};
 use spark::Value;
 
 use crate::bindings::ensure_clip;
@@ -54,6 +56,15 @@ impl Simulation {
         let fixed = 1.0 / settings.fixed_hz.clamp(1.0, 1000.0);
         state.time.fixed_delta = fixed;
         state.physics.set_solver_substeps(settings.physics_substeps);
+        match CollisionLayers::new(&settings.collision_layers) {
+            Ok(layers) => state.set_collision_layers(layers),
+            Err(e) => {
+                state.log.error(
+                    "engine",
+                    format!("simulation.collision_layers: {e}; using the default layers"),
+                );
+            }
+        }
         let scripts = ScriptRuntime::new(settings.script_instruction_budget.max(1000))?;
         Ok(Self {
             state,
@@ -124,6 +135,12 @@ impl Simulation {
             self.fixed_step();
         }
         self.state.time.fixed_alpha = self.stepper.alpha().clamp(0.0, 1.0);
+        // Render poses between the last two steps; scripts can read them
+        // (`render_position`) in `on_update`, e.g. for follow cameras.
+        self.state.world.update_global_transforms();
+        self.state
+            .physics
+            .update_interpolation(&mut self.state.world, self.state.time.fixed_alpha as f32);
         let dt = self.state.time.delta;
         self.scripts
             .call_all(&mut self.state, Hook::Update, &[Value::Float(dt)]);
@@ -152,6 +169,11 @@ impl Simulation {
         state.physics.step(fixed as f32);
         state.physics.write_back(&mut state.world);
         let events = state.physics.drain_events();
+        let impacts = state.physics.drain_impacts();
+        let breaks = state.physics.drain_joint_breaks();
+        for message in state.physics.drain_diagnostics() {
+            state.log.error("physics", message);
+        }
         for ev in events {
             let hook = if ev.started {
                 Hook::Collision
@@ -170,6 +192,57 @@ impl Simulation {
                 if self.state.is_alive(target) {
                     self.scripts
                         .call(&mut self.state, target, hook, &[Value::Entity(other.0)]);
+                }
+            }
+        }
+        for impact in impacts {
+            // The normal points from a to b: b is pushed along it, a against.
+            let sides = [
+                (
+                    impact.collider_a,
+                    impact.body_a,
+                    impact.body_b,
+                    -impact.normal,
+                ),
+                (
+                    impact.collider_b,
+                    impact.body_b,
+                    impact.body_a,
+                    impact.normal,
+                ),
+            ];
+            for (collider, body, other, normal) in sides {
+                let mut targets = vec![collider];
+                if body != collider {
+                    targets.push(body);
+                }
+                for target in targets {
+                    if self.state.is_alive(target) {
+                        let args = [
+                            Value::Entity(other.0),
+                            Value::Vec3(impact.point),
+                            Value::Vec3(normal),
+                            Value::Float(f64::from(impact.impulse)),
+                        ];
+                        self.scripts
+                            .call(&mut self.state, target, Hook::Contact, &args);
+                    }
+                }
+            }
+        }
+        for b in breaks {
+            let mut targets = vec![b.joint];
+            if b.body != b.joint {
+                targets.push(b.body);
+            }
+            for target in targets {
+                if self.state.is_alive(target) {
+                    self.scripts.call(
+                        &mut self.state,
+                        target,
+                        Hook::JointBreak,
+                        &[Value::Entity(b.other.0)],
+                    );
                 }
             }
         }

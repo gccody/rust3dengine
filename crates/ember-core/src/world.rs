@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::EntityId;
 use crate::components::*;
+use crate::physics::{CharacterController, Joint, MeshCollider};
 
 /// Errors produced by [`World`] operations.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -245,6 +246,9 @@ define_components! {
     Script => script: Script,
     AudioSource => audio_source: AudioSource,
     AudioListener => audio_listener: AudioListener,
+    Joint => joint: Joint,
+    CharacterController => character_controller: CharacterController,
+    MeshCollider => mesh_collider: MeshCollider,
 }
 
 /// Returns `false` if any number in `v` overflows an `f32`.
@@ -797,8 +801,9 @@ impl World {
         Ok(ids[0])
     }
 
-    /// Spawns copies of `records` with fresh ids, remapping `parent` links and
-    /// entity-typed script fields that point inside the set. Returns the new
+    /// Spawns copies of `records` with fresh ids, remapping `parent` links,
+    /// joint targets and entity-typed script fields that point inside the
+    /// set. Returns the new
     /// ids in the same order as `records`.
     pub fn instantiate_records(
         &mut self,
@@ -821,6 +826,11 @@ impl World {
                 } else if !self.contains(p.0) {
                     r.parent = None;
                 }
+            }
+            if let Some(joint) = &mut r.joint
+                && let Some(nt) = remap.get(&joint.target)
+            {
+                joint.target = *nt;
             }
             if let Some(script) = &mut r.script {
                 for v in script.fields.values_mut() {

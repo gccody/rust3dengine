@@ -275,10 +275,13 @@ fn on_start() {
     check(input.cursor_locked(), "input.lock_cursor")
     input.lock_cursor(false)
     check(not input.cursor_locked(), "input.unlock_cursor")
+
+    physics_lab_setup()
 }
 
 fn on_fixed_update(dt: float) {
     check(near(dt, time.fixed_delta()), "fixed dt")
+    drive_hero(dt)
 }
 
 fn on_update(dt: float) {
@@ -287,6 +290,12 @@ fn on_update(dt: float) {
     if frames == 1 {
         check(dt > 0.0, "dt positive")
         check(time.frame() >= 1, "time.frame")
+    }
+    if frames == 3 {
+        physics_lab_queries()
+    }
+    if frames == 100 {
+        physics_lab_results()
     }
     if frames == 120 {
         check(spawned.position.y < 5.0, "spawned body falls")
@@ -304,4 +313,202 @@ fn on_update(dt: float) {
         completed = true
         print("API TEST: " + str(checks) + " checks, " + str(failures) + " failures")
     }
+}
+
+// ======================================================================
+// ---- physics: layers, queries, contacts, joints, characters, mesh
+// colliders, mass and axis locks, render interpolation. Everything is built
+// in a "lab" around x = 50, away from the rest of the sandbox. The project
+// manifest names the layers default, player, enemy and debris.
+// ======================================================================
+
+var lab_floor: entity
+var lab_target: entity
+var lab_door: entity
+var lab_bob: entity
+var lab_slider: entity
+var lab_weak: entity
+var lab_rope: entity
+var lab_spring: entity
+var lab_rider: entity
+var lab_hero: entity
+var lab_rock: entity
+var lab_probe: entity
+var lab_heavy: entity
+var lab_locked: entity
+var lab_mesh_node: entity
+var lab_terrain: entity
+var hero_moved = vec3(0, 0, 0)
+var hero_start = vec3(0, 0, 0)
+let lab_pivot = vec3(58, 6, 0)
+
+fn lab_box(at: vec3, size: vec3, kind: str) -> entity {
+    let e = world.spawn_primitive("cube", at)
+    e.scale = size
+    e.add_rigid_body(kind)
+    e.add_box_collider(vec3(0.5, 0.5, 0.5))
+    return e
+}
+
+fn physics_lab_setup() {
+    check(physics.layer("default") == 1, "physics.layer default")
+    check(physics.layer("player") == 2 and physics.layer("enemy") == 4, "physics.layer names")
+    check(physics.mask("player|enemy") == 6, "physics.mask")
+    check(physics.mask("all") == 4294967295 and physics.mask("none") == 0, "physics.mask all/none")
+
+    lab_floor = lab_box(vec3(50, -0.5, 0), vec3(30, 1, 30), "fixed")
+    lab_target = lab_box(vec3(50, 3, 0), vec3(1, 1, 1), "fixed")
+    lab_target.collision_layers = physics.layer("enemy")
+    check(lab_target.collision_layers == 4, "collision_layers")
+    lab_target.collision_mask = physics.mask("player|default")
+    check(lab_target.collision_mask == 3, "collision_mask")
+    lab_target.set_collider_rotation(quat.identity())
+    lab_target.set_contact_threshold(0.0)
+
+    // Contacts: a probe ball dropped on the floor.
+    lab_probe = world.spawn_primitive("sphere", vec3(44, 2, 0))
+    lab_probe.add_rigid_body("dynamic")
+    lab_probe.add_sphere_collider(0.5)
+    lab_probe.add_script("scripts/contact_probe.spk")
+
+    // Joints.
+    lab_door = lab_box(vec3(54.5, 1.2, 0), vec3(1, 2, 0.1), "dynamic")
+    lab_door.add_hinge_joint(world.find("No Such Entity"), vec3(54, 1.2, 0), vec3(0, 1, 0))
+    lab_door.set_joint_limits(-0.5, 0.5)
+    lab_door.set_joint_motor_position(0.3, 50.0, 5.0, 0.0)
+    lab_door.disable_joint_motor()
+    lab_door.clear_joint_limits()
+    lab_door.set_joint_limits(-0.5, 0.5)
+    check(lab_door.has_component("joint"), "add_hinge_joint")
+    check(not lab_door.has_joint(), "joint becomes active at the next step")
+
+    lab_bob = world.spawn_primitive("sphere", lab_pivot + vec3(1, 0, 0))
+    lab_bob.add_rigid_body("dynamic")
+    lab_bob.add_sphere_collider(0.2)
+    lab_bob.add_ball_joint(world.find("No Such Entity"), lab_pivot)
+
+    lab_slider = lab_box(vec3(46, 4, 6), vec3(0.5, 0.5, 0.5), "dynamic")
+    lab_slider.add_slider_joint(world.find("No Such Entity"), vec3(46, 4, 6), vec3(1, 0, 0))
+    lab_slider.set_joint_motor(1.0, 100.0, 0.0)
+
+    lab_weak = lab_box(vec3(62, 4, 0), vec3(1, 1, 1), "dynamic")
+    lab_weak.add_fixed_joint(world.find("No Such Entity"), vec3(62, 4, 0))
+    lab_weak.set_joint_break_force(0.5, 0.0)
+    lab_weak.add_script("scripts/contact_probe.spk")
+
+    let anchor = lab_box(vec3(66, 6, 0), vec3(0.5, 0.5, 0.5), "fixed")
+    lab_rope = world.spawn_primitive("sphere", vec3(67.5, 6, 0))
+    lab_rope.add_rigid_body("dynamic")
+    lab_rope.add_sphere_collider(0.2)
+    lab_rope.add_distance_joint(anchor, vec3(67.5, 6, 0), vec3(66, 6, 0), 0.0, 2.0)
+    lab_spring = world.spawn_primitive("sphere", vec3(70, 5, 0))
+    lab_spring.add_rigid_body("dynamic")
+    lab_spring.add_sphere_collider(0.2)
+    lab_spring.add_spring_joint(world.find("No Such Entity"), vec3(70, 5, 0), vec3(70, 6, 0), 1.0, 40.0, 2.0)
+    lab_rider = lab_box(vec3(67, 6, 0), vec3(0.4, 0.4, 0.4), "dynamic")
+    lab_rider.add_fixed_joint(anchor, vec3(66.5, 6, 0))
+
+    // A character walking along +X.
+    lab_hero = world.spawn("Lab Hero")
+    lab_hero.position = vec3(40, 0.82, 8)
+    lab_hero.add_capsule_collider(0.5, 0.3)
+    lab_hero.add_character_controller()
+    check(lab_hero.has_component("character_controller") and lab_hero.has_component("rigid_body"), "add_character_controller")
+    lab_hero.set_step_height(0.3)
+    lab_hero.set_max_slope(45.0)
+    lab_hero.set_snap_to_ground(0.2)
+    hero_start = lab_hero.position
+
+    // Mesh colliders: a convex hull that falls, a static triangle mesh from
+    // a glTF model, and a heightfield.
+    lab_rock = world.spawn_primitive("cube", vec3(48, 4, -4))
+    lab_rock.add_rigid_body("dynamic")
+    lab_rock.add_mesh_collider("convex")
+    check(lab_rock.has_component("mesh_collider"), "add_mesh_collider convex")
+    let model = world.spawn_model("assets/models/textured_crate.glb", vec3(56, 0, -6))
+    lab_mesh_node = model.children()[0].children()[0]
+    lab_mesh_node.add_mesh_collider("trimesh")
+    lab_terrain = world.spawn("Lab Terrain")
+    lab_terrain.position = vec3(80, 0, 0)
+    lab_terrain.add_heightfield_collider(3, 3, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0], vec3(10, 1, 10))
+    check(lab_terrain.has_component("mesh_collider"), "add_heightfield_collider")
+
+    // Mass, centre of mass and axis locks.
+    lab_heavy = lab_box(vec3(52, 0.5, 6), vec3(1, 1, 1), "dynamic")
+    lab_heavy.set_mass(5.0)
+    lab_heavy.set_center_of_mass(vec3(0.1, 0, 0))
+    lab_locked = world.spawn_primitive("sphere", vec3(44, 5, -8))
+    lab_locked.add_rigid_body("dynamic")
+    lab_locked.add_sphere_collider(0.5)
+    lab_locked.lock_translation(false, true, false)
+    lab_locked.lock_rotation(true, false, true)
+    lab_locked.velocity = vec3(1, 2, 0)
+}
+
+fn physics_lab_queries() {
+    let all = physics.mask("all")
+    let top = vec3(50, 10, 0)
+    let down = vec3(0, -1, 0)
+    check(physics.raycast_masked(top, down, 20.0, physics.layer("enemy")), "raycast_masked hits the enemy layer")
+    check(physics.hit_entity() == lab_target and physics.hit_count() == 1, "raycast_masked hit")
+    check(physics.raycast_masked(top, down, 20.0, physics.layer("default")), "raycast_masked default layer")
+    check(physics.hit_entity() == lab_floor and near(physics.hit_point().y, 0.0), "raycast_masked skips other layers")
+    check(not physics.raycast_masked(top, down, 20.0, physics.layer("debris")), "raycast_masked misses empty layers")
+    let n = physics.raycast_all(top, down, 20.0, all)
+    check(n == 2 and physics.hit_count() == 2, "raycast_all count")
+    check(physics.hit_entity_at(0) == lab_target and physics.hit_entity_at(1) == lab_floor, "raycast_all order")
+    check(physics.hit_collider_at(0) == lab_target, "hit_collider_at")
+    check(physics.hit_distance_at(0) < physics.hit_distance_at(1), "hit_distance_at")
+    check(near(physics.hit_point_at(0).y, 3.5) and physics.hit_normal_at(0).y > 0.99, "hit_point_at / hit_normal_at")
+    check(physics.sphere_cast(top, 0.5, down, 20.0, all), "sphere_cast")
+    check(physics.hit_entity() == lab_target and near(physics.hit_distance(), 6.0), "sphere_cast distance")
+    check(physics.box_cast(top, vec3(0.5, 0.5, 0.5), quat.identity(), down, 20.0, all), "box_cast")
+    check(near(physics.hit_distance(), 6.0), "box_cast distance")
+    check(physics.capsule_cast(top, 0.5, 0.25, quat.identity(), down, 20.0, all), "capsule_cast")
+    check(near(physics.hit_distance(), 5.75), "capsule_cast distance")
+    check(not physics.sphere_cast(top, 0.5, down, 20.0, physics.layer("debris")), "shape casts respect masks")
+    let boxed = physics.overlap_box(vec3(50, 3, 0), vec3(1, 1, 1), quat.identity(), all)
+    check(boxed.len() == 1 and boxed[0] == lab_target, "overlap_box")
+    let capsuled = physics.overlap_capsule(vec3(50, 2, 0), 1.0, 0.3, quat.identity(), physics.layer("enemy"))
+    check(capsuled.len() == 1 and capsuled[0] == lab_target, "overlap_capsule")
+    check(physics.overlap_sphere_masked(vec3(50, 3, 0), 1.0, physics.layer("debris")).len() == 0, "overlap_sphere_masked")
+    check(physics.raycast_masked(vec3(80, 10, 0), down, 20.0, all), "heightfield is hit")
+    check(physics.hit_entity() == lab_terrain and near(physics.hit_point().y, 1.0), "heightfield height")
+    let crate_top = lab_mesh_node.world_position + vec3(0, 5, 0)
+    check(physics.raycast(crate_top, down, 10.0) and physics.hit_entity() == lab_mesh_node, "trimesh collider is hit")
+    check(lab_door.has_joint(), "joint is active")
+    lab_door.apply_impulse_at_point(vec3(0, 0, 60), lab_door.world_position + vec3(0.5, 0, 0))
+}
+
+fn drive_hero(dt: float) {
+    if frames >= 1 and frames < 90 and lab_hero.valid() {
+        hero_moved += lab_hero.move_and_slide(vec3(2, -5, 0), dt)
+    }
+}
+
+fn physics_lab_results() {
+    let door_angle = lab_door.joint_position()
+    check(math.abs(door_angle) < 0.55 and math.abs(door_angle) > 0.1, "hinge swings within its limits")
+    check(math.abs(lab_bob.world_position.distance(lab_pivot) - 1.0) < 0.02, "ball joint keeps its radius")
+    check(lab_slider.world_position.x > 46.5 and math.abs(lab_slider.world_position.y - 4.0) < 0.05, "slider motor drives along its axis")
+    check(lab_weak.get_int("breaks") == 1 and not lab_weak.has_component("joint"), "break force and on_joint_break")
+    check(lab_weak.world_position.y < 3.0, "broken joint lets go")
+    check(lab_rope.world_position.distance(vec3(66, 6, 0)) < 2.05, "distance joint")
+    check(lab_spring.world_position.y < 6.0 and lab_spring.world_position.y > 4.0, "spring joint")
+    check(lab_rider.world_position.distance(vec3(67, 6, 0)) < 0.05, "fixed joint holds")
+    check(lab_hero.is_grounded, "character is grounded")
+    check(lab_hero.position.x > hero_start.x + 2.5 and near(lab_hero.position.y, hero_start.y), "move_and_slide walks")
+    check(hero_moved.distance(lab_hero.position - hero_start) < 0.01, "move_and_slide returns the motion")
+    check(math.abs(lab_rock.world_position.y - 0.5) < 0.05, "convex hull rests on the floor")
+    check(math.abs(lab_heavy.mass - 5.0) < 0.01, "set_mass")
+    check(math.abs(lab_heavy.center_of_mass.distance(lab_heavy.world_position) - 0.1) < 0.01, "set_center_of_mass")
+    lab_heavy.reset_center_of_mass()
+    check(near(lab_locked.world_position.y, 5.0) and lab_locked.world_position.x > 44.5, "lock_translation")
+    check(lab_probe.get_int("contacts") >= 1, "on_contact fires")
+    check(lab_probe.get_float("last_impulse") > 0.0, "on_contact impulse")
+    check(lab_probe.get_vec3("last_normal").y > 0.9, "on_contact normal points towards self")
+    check(lab_probe.get_entity("last_other") == lab_floor, "on_contact other")
+    check(near(lab_probe.get_vec3("last_point").y, 0.0) or lab_probe.get_vec3("last_point").y < 0.1, "on_contact point")
+    check(lab_probe.render_position.distance(lab_probe.world_position) < 0.5, "render_position")
+    check(near(lab_probe.render_rotation.normalized().to_euler().length(), lab_probe.render_rotation.to_euler().length()), "render_rotation")
 }

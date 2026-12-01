@@ -21,6 +21,8 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_fixed_update(dt: float)` | Every fixed physics step (default 60 Hz). Apply forces here. |
 | `fn on_collision(other: entity)` | A collider of this entity started touching `other` (also sensors). |
 | `fn on_collision_end(other: entity)` | Contact with `other` ended. |
+| `fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float)` | An impact: the contact force between a collider of this entity and `other` rose above the pair's `contact_force_threshold` (default 0: every new impact). `point` is the world-space contact point, `normal` the unit contact normal pointing from `other` towards this entity (the direction this entity is pushed), `impulse` the total impulse of the contact during that step (N·s, ≥ 0) — use it to scale impact sounds or damage. Resting contacts do not repeat it. Sensors never produce it. |
+| `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
 | `fn on_destroy()` | Before the entity is destroyed (or the script is removed). |
 
 Script globals are per entity: each entity running the script has its own
@@ -70,6 +72,11 @@ nothing matches; check with `e.valid()`.
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
 | `light_range` | `float` | Point light range (distance at which it fades to zero). |
+| `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
+| `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
+| `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
+| `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `move_and_slide`. |
+| `render_position` / `render_rotation` | `vec3` / `quat` | Read-only pose the entity is *drawn* at this frame: physics bodies (and their children) are drawn interpolated between the last two physics steps. Follow cameras that track a body should aim at `render_position` to stay perfectly smooth. Equals the world transform for everything else. |
 
 ### Methods
 
@@ -99,6 +106,30 @@ nothing matches; check with `e.valid()`.
 | `apply_force_at_point(force: vec3, point: vec3)` | | Force at a world point (adds torque), e.g. wheel suspension. |
 | `apply_impulse_at_point(impulse: vec3, point: vec3)` | | Instant version. |
 | `velocity_at_point(point: vec3)` | `vec3` | Velocity of the body at a world point. |
+| `lock_translation(x: bool, y: bool, z: bool)` | | Prevent the body from moving along world axes (e.g. a 2.5D game locks Z). |
+| `lock_rotation(x: bool, y: bool, z: bool)` | | Prevent rotation about individual axes (replaces `lock_rotations`). |
+| `set_mass(kg: float)` | | Explicit total mass (0 = from collider densities); the inertia keeps the colliders' shape. |
+| `set_center_of_mass(local: vec3)` / `reset_center_of_mass()` | | Override the centre of mass (body-local), e.g. low for a stable car. |
+| `set_collider_rotation(q: quat)` | | Rotate the collider shape relative to the entity (a capsule lying on its side). |
+| `set_contact_threshold(force: float)` | | Minimum contact force (N) for `on_contact` (0 = every impact). |
+| `add_mesh_collider(kind: str)` | | Collider from the entity's own mesh: `"convex"` (convex hull, any body) or `"trimesh"` (exact triangles; fixed, kinematic or static only). Problems with the mesh are logged and leave the entity without a collider. |
+| `add_heightfield_collider(rows: int, cols: int, heights: [float], size: vec3)` | | Terrain: `rows` × `cols` heights (row-major, rows along Z), `size` = (X extent, height scale, Z extent), centred on the entity. Fixed/static only. 2..4096 samples per side. |
+| `add_fixed_joint(target: entity, anchor: vec3)` | | Weld this entity's body to `target`'s at the world point `anchor` (pass an invalid entity, e.g. `world.find("")`, to pin it to the world). |
+| `add_hinge_joint(target: entity, anchor: vec3, axis: vec3)` | | Hinge about a world-space `axis` through `anchor` (doors, wheels, pendulums). |
+| `add_slider_joint(target: entity, anchor: vec3, axis: vec3)` | | Slide along a world-space `axis` only (pistons, elevators). |
+| `add_ball_joint(target: entity, anchor: vec3)` | | Ball-and-socket at `anchor` (ragdoll shoulders, chains). |
+| `add_distance_joint(target: entity, anchor: vec3, target_anchor: vec3, min: float, max: float)` | | Keep the two world anchor points `min`..`max` apart (a rope when `min` is 0). |
+| `add_spring_joint(target: entity, anchor: vec3, target_anchor: vec3, rest_length: float, stiffness: float, damping: float)` | | Damped spring between two world anchor points. |
+| `set_joint_limits(min: float, max: float)` / `clear_joint_limits()` | | Hinge angle (radians) or slider travel (m) limits relative to the pose at creation; distance joints change their range. |
+| `set_joint_motor(target_velocity: float, damping: float, max_force: float)` | | Velocity motor on a hinge or slider (`max_force` 0 = unlimited). |
+| `set_joint_motor_position(target: float, stiffness: float, damping: float, max_force: float)` | | Spring motor towards a hinge angle or slider position (servo). |
+| `disable_joint_motor()` | | |
+| `set_joint_break_force(force: float, torque: float)` | | Break the joint above this force (N) or torque (N·m); 0 = unbreakable. |
+| `joint_position()` | `float` | Hinge angle (rad), slider offset (m) or anchor distance; errors until the joint is active (the next physics step). |
+| `has_joint()` | `bool` | The joint is active in the simulation (both bodies exist, not broken). |
+| `add_character_controller()` | | Make the entity a kinematic character (adds a `KinematicPosition` body if it has none). Give it a collider (a capsule works best). |
+| `move_and_slide(velocity: vec3, dt: float)` | `vec3` | Move the character by `velocity * dt`, sliding along walls, climbing steps and slopes, snapping to the ground and riding the platform it stands on. Returns the motion actually made; the transform is updated immediately. Add gravity to `velocity` yourself. NaN or a `dt` outside (0, 1] is an error. |
+| `set_step_height(h: float)` / `set_max_slope(degrees: float)` / `set_snap_to_ground(distance: float)` | | Character tuning (defaults 0.3 m, 45°, 0.2 m). |
 
 ## `world`
 
@@ -141,10 +172,12 @@ Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`
 gameplay time).
 
 `time.fixed_alpha() -> float` is the fraction (0..1) of a fixed step that
-has passed since the last physics step. Rendered frames usually fall between
-steps, so a camera attached to a physics body judders on displays faster
-than the physics rate; offset it by `velocity * time.fixed_alpha() *
-time.fixed_delta()` to extrapolate to the rendered moment.
+has passed since the last physics step. Physics bodies are drawn
+interpolated by this fraction between the last two steps (opt out per body
+with `rigid_body.interpolate: false`), so entities attached to them as
+children move smoothly; a script-driven follow camera should track the
+target's `render_position` (not `world_position`, which is the latest
+simulated pose) to move in step with what is drawn.
 
 ## `physics`
 
@@ -152,12 +185,107 @@ time.fixed_delta()` to extrapolate to the rendered moment.
 |----------|---------|-------------|
 | `physics.raycast(origin: vec3, dir: vec3, max_dist: float)` | `bool` | Closest hit (sensors ignored). Details via `hit_*`. |
 | `physics.raycast_from(ignore: entity, origin, dir, max_dist)` | `bool` | Same, ignoring one entity's body/collider. |
+| `physics.raycast_masked(origin, dir, max_dist, mask: int)` | `bool` | Closest hit among colliders whose layers intersect `mask`. |
+| `physics.raycast_all(origin, dir, max_dist, mask: int)` | `int` | Every hit along the ray, sorted by distance; returns the count. Read them with `hit_*_at(i)`. |
+| `physics.sphere_cast(origin: vec3, radius: float, dir: vec3, max_dist: float, mask: int)` | `bool` | Sweep a sphere; `hit_distance()` is how far it travelled before touching (0 if it starts overlapping). |
+| `physics.box_cast(origin: vec3, half_extents: vec3, rotation: quat, dir: vec3, max_dist: float, mask: int)` | `bool` | Sweep a box. |
+| `physics.capsule_cast(origin: vec3, half_height: float, radius: float, rotation: quat, dir: vec3, max_dist: float, mask: int)` | `bool` | Sweep a capsule (Y-aligned before `rotation`). |
 | `physics.hit_entity()` | `entity` | Body entity of the last hit. |
-| `physics.hit_point()` / `hit_normal()` | `vec3` | |
-| `physics.hit_distance()` | `float` | -1 when the last ray missed. |
+| `physics.hit_point()` / `hit_normal()` | `vec3` | Point on the hit surface and its normal. |
+| `physics.hit_distance()` | `float` | -1 when the last query missed. |
+| `physics.hit_count()` | `int` | Hits of the last query (0 or 1 for single-hit queries). |
+| `physics.hit_entity_at(i: int)` / `hit_collider_at(i)` | `entity` | Body (or collider) entity of hit `i`. |
+| `physics.hit_point_at(i)` / `hit_normal_at(i)` | `vec3` | |
+| `physics.hit_distance_at(i)` | `float` | An index outside `0..hit_count()` is an error. |
 | `physics.overlap_sphere(center: vec3, radius: float)` | `[entity]` | Colliders overlapping a sphere. |
+| `physics.overlap_sphere_masked(center, radius, mask: int)` | `[entity]` | Same, filtered by layers. |
+| `physics.overlap_box(center: vec3, half_extents: vec3, rotation: quat, mask: int)` | `[entity]` | Colliders overlapping a box (sensors included). |
+| `physics.overlap_capsule(center: vec3, half_height: float, radius: float, rotation: quat, mask: int)` | `[entity]` | Colliders overlapping a capsule. |
+| `physics.layer(name: str)` | `int` | Bit of a named collision layer (project setting `simulation.collision_layers`; default `["default"]`). Unknown names are an error. |
+| `physics.mask(names: str)` | `int` | Mask of several layers: `"player\|enemy"` (also `,`), `"all"`, `"none"`. Masks are plain ints: `physics.layer("a") + physics.layer("b")` works too. |
 | `physics.gravity()` / `physics.set_gravity(g: vec3)` | | |
 | `physics.substeps()` | `int` | Solver substeps per physics step (project setting `simulation.physics_substeps`, default 4). A constant force `f` on mass `m` moves a body by `v*dt + (f/m)*dt*dt*(n+1)/(2n)` per step, so trajectory previews can integrate exactly like the engine. With 1 substep the step is symplectic Euler, which keeps orbits under script gravity from gaining energy. |
+
+Query masks select colliders by their *layers* only; a collider's own mask
+only decides what it touches. Casts and rays ignore sensors, overlaps
+include them. Sizes must be positive and finite, directions non-zero and
+masks between 0 and 4294967295 — anything else is a script error.
+
+### Collision layers
+
+Name up to 32 layers in the project manifest:
+
+```ron
+simulation: (collision_layers: ["default", "player", "enemy", "debris"]),
+```
+
+Every collider starts on `default` (bit 0) and interacts with everything.
+Give enemies their own layer and let their bullets ignore each other:
+
+```spark
+fn on_start() {
+    self.collision_layers = physics.layer("enemy")
+    self.collision_mask = physics.mask("default|player")
+}
+
+fn on_update(dt: float) {
+    if physics.raycast_masked(self.world_position, self.forward, 50.0, physics.mask("player")) {
+        debug.line(self.world_position, physics.hit_point(), vec3(1, 0, 0))
+    }
+}
+```
+
+### Joints
+
+Joints connect the entity's body to another entity's body (or to the world
+when the target is invalid). Anchors and axes are given in world space when
+the joint is added; limits and positions are measured from that pose. If
+either body is destroyed the joint simply stops acting.
+
+```spark
+fn on_start() {
+    let frame = world.find("Door Frame")
+    self.add_hinge_joint(frame, self.world_position - self.right * 0.5, vec3(0, 1, 0))
+    self.set_joint_limits(-1.5, 1.5)
+    self.set_joint_break_force(5000.0, 0.0)
+}
+
+fn on_joint_break(other: entity) {
+    audio.play_at("assets/audio/crack.wav", self.world_position)
+}
+```
+
+### Character controller
+
+```spark
+var fall = 0.0
+
+fn on_start() {
+    self.add_character_controller()
+}
+
+fn on_fixed_update(dt: float) {
+    let input_dir = vec3(input.axis("A", "D"), 0, input.axis("W", "S"))
+    if self.is_grounded {
+        fall = 0.0
+        if input.key_down("Space") {
+            fall = 6.0
+        }
+    }
+    fall -= 9.81 * dt
+    self.move_and_slide(input_dir * 5.0 + vec3(0, fall, 0), dt)
+}
+```
+
+### Contacts
+
+```spark
+fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float) {
+    if impulse > 2.0 {
+        audio.play_at("assets/audio/thud.wav", point)
+    }
+}
+```
 
 ## `audio`
 

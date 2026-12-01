@@ -83,6 +83,9 @@ pub struct SimulationSettings {
     /// gravity forces from gaining energy. A constant force over `n`
     /// substeps moves a body by `v*dt + a*dt*dt*(n+1)/(2n)` per step.
     pub physics_substeps: u32,
+    /// Named collision layers: the name at index `i` is layer bit `i`
+    /// (see [`CollisionLayers`](crate::CollisionLayers)). At most 32.
+    pub collision_layers: Vec<String>,
 }
 
 impl Default for SimulationSettings {
@@ -92,6 +95,7 @@ impl Default for SimulationSettings {
             max_steps_per_frame: 8,
             script_instruction_budget: 10_000_000,
             physics_substeps: 4,
+            collision_layers: crate::physics::default_layer_names(),
         }
     }
 }

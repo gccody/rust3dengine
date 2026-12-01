@@ -960,6 +960,7 @@ dependencies = [
  "glam 0.34.3",
  "log",
  "rapier3d",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -12,6 +12,8 @@
 //!   control server).
 //! * [`components`] — the closed set of built-in components (transform,
 //!   camera, mesh renderer, lights, rigid bodies, colliders, scripts, audio).
+//! * [`physics`] — joints, character controllers, mesh colliders, named
+//!   collision layers and the render interpolation pose.
 //! * [`scene`] — RON scene and prefab documents with versioning.
 //! * [`input`] and [`time`] — per-frame input snapshots and timing.
 //! * [`project`] — the `ember.project.ron` project manifest.
@@ -23,6 +25,7 @@ pub mod components;
 pub mod id;
 pub mod input;
 pub mod pak;
+pub mod physics;
 pub mod project;
 pub mod scene;
 pub mod time;
@@ -30,6 +33,10 @@ pub mod world;
 
 pub use components::*;
 pub use id::EntityId;
+pub use physics::{
+    CharacterController, CollisionLayers, InterpolatedPose, Joint, JointKind, JointMotor,
+    MeshCollider, MeshColliderShape,
+};
 pub use world::{ComponentKind, World, WorldError};
 
 /// Re-export of the math library used throughout the engine.

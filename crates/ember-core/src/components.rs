@@ -466,7 +466,8 @@ pub enum BodyType {
 pub struct RigidBody {
     /// Simulation mode.
     pub body_type: BodyType,
-    /// Additional mass in kilograms on top of collider density mass.
+    /// Additional mass in kilograms on top of collider density mass
+    /// (ignored when [`RigidBody::mass`] is set).
     pub additional_mass: f32,
     /// Linear velocity damping.
     pub linear_damping: f32,
@@ -474,12 +475,27 @@ pub struct RigidBody {
     pub angular_damping: f32,
     /// Gravity multiplier.
     pub gravity_scale: f32,
-    /// Prevent rotation (useful for character controllers).
+    /// Prevent rotation (useful for character controllers). Shorthand for
+    /// locking all three [`RigidBody::lock_rotation`] axes.
     pub lock_rotations: bool,
     /// Continuous collision detection for fast bodies.
     pub ccd: bool,
     /// Allow the body to fall asleep when at rest.
     pub can_sleep: bool,
+    /// Prevent translation along the world X, Y and Z axes.
+    pub lock_translation: [bool; 3],
+    /// Prevent rotation about the X, Y and Z axes.
+    pub lock_rotation: [bool; 3],
+    /// Explicit total mass in kilograms; `0` derives the mass from the
+    /// colliders' densities. The inertia keeps the shape the colliders give.
+    pub mass: f32,
+    /// Explicit centre of mass in the body's local space; `None` uses the
+    /// colliders' centre.
+    pub center_of_mass: Option<Vec3>,
+    /// Draw the body interpolated between fixed physics steps (smooth motion
+    /// on displays faster than the physics rate). Scripts always read the
+    /// simulated pose.
+    pub interpolate: bool,
 }
 
 impl Default for RigidBody {
@@ -493,6 +509,11 @@ impl Default for RigidBody {
             lock_rotations: false,
             ccd: false,
             can_sleep: true,
+            lock_translation: [false; 3],
+            lock_rotation: [false; 3],
+            mass: 0.0,
+            center_of_mass: None,
+            interpolate: true,
         }
     }
 }
@@ -579,10 +600,14 @@ impl CombineRule {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Collider {
-    /// Shape.
+    /// Shape (replaced by a [`MeshCollider`](crate::MeshCollider) on the
+    /// same entity).
     pub shape: ColliderShape,
     /// Offset of the shape from the entity origin (local space).
     pub offset: Vec3,
+    /// Rotation of the shape relative to the entity (applied after
+    /// `offset`), e.g. to lay a capsule on its side.
+    pub rotation: Quat,
     /// Coulomb friction coefficient.
     pub friction: f32,
     /// How this collider's friction combines with the other collider's.
@@ -593,6 +618,17 @@ pub struct Collider {
     pub density: f32,
     /// Sensors detect overlaps but produce no contact forces.
     pub is_sensor: bool,
+    /// Collision layers this collider belongs to (bit `i` is the project's
+    /// layer `i`; bit 0 is `default`).
+    pub layers: u32,
+    /// Layers this collider interacts with. Two colliders touch (or a
+    /// sensor reports an overlap) only if each one's `layers` intersect the
+    /// other's `mask`.
+    pub mask: u32,
+    /// `on_contact` fires when the contact force between this collider and
+    /// another rises above this value (N, the smaller threshold of the pair
+    /// wins); `0` reports every new impact.
+    pub contact_force_threshold: f32,
 }
 
 impl Default for Collider {
@@ -600,11 +636,15 @@ impl Default for Collider {
         Self {
             shape: ColliderShape::default(),
             offset: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
             friction: 0.5,
             friction_combine: CombineRule::Average,
             restitution: 0.0,
             density: 1.0,
             is_sensor: false,
+            layers: crate::physics::DEFAULT_LAYER,
+            mask: crate::physics::ALL_LAYERS,
+            contact_force_threshold: 0.0,
         }
     }
 }
