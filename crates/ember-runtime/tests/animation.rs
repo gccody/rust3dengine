@@ -332,6 +332,12 @@ fn on_start() {
     s.step_frames(1, DT);
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));
     assert_eq!(export(&s, root, "read_back"), Value::Float(0.75));
+    // Setting one weight keeps the asset's defaults for the others.
+    let cube = s.state.world.children(root)[0];
+    assert_eq!(
+        s.state.world.get::<MorphWeights>(cube).unwrap().0,
+        vec![0.0, 0.75]
+    );
     // The "pulse" clip animates both weights: at 0.25 s they are halfway to (1, 0.5).
     ember_runtime::animation::seek(&mut s.state, root, "pulse", 0.25).unwrap();
     let cube = s.state.world.children(root)[0];
@@ -339,6 +345,56 @@ fn on_start() {
     assert!(
         (weights[0] - 0.5).abs() < 1e-5 && (weights[1] - 0.25).abs() < 1e-5,
         "{weights:?}"
+    );
+}
+
+#[test]
+fn set_morph_weight_keeps_the_asset_defaults() {
+    use ember_runtime::renderer::glb::{GlbBuilder, GlbNode, PrimitiveAttributes};
+    let mut b = GlbBuilder::new();
+    let mesh = b.add_mesh(
+        "M",
+        &[(
+            &samples::morph_cube_mesh(),
+            None,
+            PrimitiveAttributes::default(),
+        )],
+    );
+    b.add_node(GlbNode {
+        name: "Shape".into(),
+        mesh: Some(mesh),
+        weights: vec![0.3, 0.7],
+        ..GlbNode::default()
+    });
+    let src = r#"
+export var before: float = 0.0
+export var other: float = 0.0
+fn on_start() {
+    let shape = world.find("Shape")
+    before = shape.morph_weight(0)
+    shape.set_morph_weight(1, 0.5)
+    other = shape.morph_weight(0)
+}
+"#;
+    let mut w = PakWriter::new();
+    w.add("models/w.glb", b.to_glb().unwrap()).unwrap();
+    w.add("scripts/w.spk", src.as_bytes().to_vec()).unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap());
+    let mut world = World::new();
+    let layout = load_model_nodes(assets.as_ref(), "models/w.glb").unwrap();
+    let root = instantiate_model(&mut world, &layout, "models/w.glb", "W");
+    world.insert(root, Script::new("scripts/w.spk")).unwrap();
+    let scene = SceneFile::from_world(&world, "W", SceneSettings::default());
+    let mut s = sim(&scene, assets);
+    s.step_frames(1, DT);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    let near = |v: Value, x: f64| (v.as_float().unwrap() - x).abs() < 1e-6;
+    assert!(near(export(&s, root, "before"), 0.3));
+    assert!(near(export(&s, root, "other"), 0.3));
+    let shape = s.state.world.find_by_name("Shape").unwrap();
+    assert_eq!(
+        s.state.world.get::<MorphWeights>(shape).unwrap().0,
+        vec![0.3, 0.5]
     );
 }
 

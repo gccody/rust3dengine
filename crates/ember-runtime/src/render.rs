@@ -522,9 +522,8 @@ impl SceneRenderer {
             let custom = world.get::<MorphWeights>(id);
             let custom = custom.as_ref().map_or(&[][..], |w| w.0.as_slice());
             let start = self.morph_weights.len();
-            self.morph_weights.extend(
-                (0..targets).map(|i| custom.get(i).copied().unwrap_or(n.weights[i])),
-            );
+            self.morph_weights
+                .extend((0..targets).map(|i| custom.get(i).copied().unwrap_or(n.weights[i])));
             deform.weight_count = (self.morph_weights.len() - start) as u32;
         }
         (deform.joint_count > 0 || deform.weight_count > 0).then_some(deform)

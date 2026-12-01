@@ -1424,6 +1424,14 @@ impl Renderer {
         scratch.any_deformed = false;
         let mut uv_uniforms: Vec<UvTransformUniform> = Vec::new();
         let mut bad_deform = false;
+        // The per-frame palette and weight buffers are bound whole: keep them within the
+        // device's storage binding limit; half of it, because they grow to the next power of
+        // two (draws beyond it render undeformed).
+        let binding_limit = device.limits().max_storage_buffer_binding_size as usize;
+        let capacity = DeformCapacity {
+            joints: binding_limit / size_of::<[[f32; 4]; 4]>() / 2,
+            weights: binding_limit / size_of::<f32>() / 2,
+        };
         for item in frame.draws {
             let Some(mesh) = self.meshes.get(item.mesh.index, item.mesh.generation) else {
                 continue;
@@ -1435,7 +1443,7 @@ impl Renderer {
             let mut gpu_draw = GpuDraw::new(item);
             let (local, deformed) = match (&mesh.deform, item.deform) {
                 (Some(deform), Some(_)) => {
-                    match Self::prepare_deform(frame, item, deform, aabb, scratch) {
+                    match Self::prepare_deform(frame, item, deform, aabb, scratch, capacity) {
                         // Nothing to skin or morph (e.g. an empty palette): rigid.
                         Some((_, [_, 0, _, 0])) => (aabb, false),
                         Some((bounds, words)) => {
@@ -1494,7 +1502,7 @@ impl Renderer {
         if bad_deform && !self.warned_bad_deform {
             self.warned_bad_deform = true;
             log::warn!(
-                "draws with out-of-range or non-finite joint matrices were rendered undeformed"
+                "draws with out-of-range or non-finite joint matrices (or beyond the per-frame deformation capacity) were rendered undeformed"
             );
         }
         for (key, uv) in scratch.material_keys.iter().zip(&uv_uniforms) {
@@ -1515,15 +1523,26 @@ impl Renderer {
 
     /// Copies a draw's joint palette and morph weights into the frame buffers. Returns the
     /// deformed mesh-space bounds and the draw's deform words, or `None` when the joint range
-    /// is invalid (the draw then renders undeformed).
+    /// is invalid or the frame's buffers are full (the draw then renders undeformed).
     fn prepare_deform(
         frame: &FrameDesc<'_>,
         item: &DrawItem,
         deform: &GpuDeform,
         aabb: Aabb,
         scratch: &mut Scratch,
+        capacity: DeformCapacity,
     ) -> Option<(Aabb, [u32; 4])> {
         let request = item.deform?;
+        let joints_needed = if deform.skinned {
+            request.joint_count as usize
+        } else {
+            0
+        };
+        if scratch.joints.len() + joints_needed > capacity.joints
+            || scratch.morph_weights.len() + deform.morph_targets as usize > capacity.weights
+        {
+            return None;
+        }
         let joint_offset = scratch.joints.len();
         let mut joint_count = 0;
         if deform.skinned && request.joint_count > 0 {
@@ -2138,6 +2157,13 @@ impl Renderer {
             batch.first..batch.first + batch.count,
         );
     }
+}
+
+/// How many joint matrices and morph weights one frame may upload.
+#[derive(Clone, Copy, Debug)]
+struct DeformCapacity {
+    joints: usize,
+    weights: usize,
 }
 
 /// The buffers bound in the view bind group (group 0).

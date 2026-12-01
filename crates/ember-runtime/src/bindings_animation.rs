@@ -12,7 +12,7 @@
 
 use ember_animation::{Easing, MAX_LAYERS, slerp_shortest, wrap_time};
 use ember_core::glam::{Quat, Vec3};
-use ember_core::{AnimationEvent, Animator, EntityId, MorphWeights};
+use ember_core::{AnimationEvent, Animator, EntityId, MeshRenderer, MeshSource, MorphWeights};
 use ember_renderer::MAX_MORPH_TARGETS;
 use spark::{HostRegistry, Type, Value};
 
@@ -100,6 +100,33 @@ fn easing(name: &str) -> Result<Easing, String> {
             names.join(", ")
         )
     })
+}
+
+/// The current morph weights of a mesh entity: its `MorphWeights` component, completed with
+/// the glTF defaults of its mesh (zeros beyond them).
+fn morph_weights(state: &mut GameState, id: EntityId) -> Vec<f32> {
+    let source = state
+        .world
+        .get::<MeshRenderer>(id)
+        .and_then(|m| match &m.mesh {
+            MeshSource::Gltf { path, node } => Some((path.clone(), *node)),
+            MeshSource::Primitive(_) => None,
+        });
+    let mut weights = source
+        .and_then(|(path, node)| {
+            let library = state
+                .animation
+                .library(state.assets.as_ref(), &path, &mut state.log)?;
+            library.rest().get(node).map(|r| r.weights.clone())
+        })
+        .unwrap_or_default();
+    if let Some(custom) = state.world.get::<MorphWeights>(id) {
+        if weights.len() < custom.0.len() {
+            weights.resize(custom.0.len(), 0.0);
+        }
+        weights[..custom.0.len()].copy_from_slice(&custom.0);
+    }
+    weights
 }
 
 /// Edits the entity's `Animator` component in place.
@@ -459,11 +486,7 @@ fn register_settings(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     format!("morph target index must be in 0..{MAX_MORPH_TARGETS}, got {raw}")
                 })?;
             alive(s, id)?;
-            let mut weights = s
-                .world
-                .get::<MorphWeights>(id)
-                .map(|w| w.0.clone())
-                .unwrap_or_default();
+            let mut weights = morph_weights(s, id);
             if weights.len() <= index {
                 weights.resize(index + 1, 0.0);
             }
@@ -485,11 +508,7 @@ fn register_settings(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let index = usize::try_from(raw)
                 .map_err(|_| format!("morph target index must be >= 0, got {raw}"))?;
             alive(s, id)?;
-            let weight = s
-                .world
-                .get::<MorphWeights>(id)
-                .and_then(|w| w.0.get(index).copied())
-                .unwrap_or(0.0);
+            let weight = morph_weights(s, id).get(index).copied().unwrap_or(0.0);
             Ok(Value::Float(f64::from(weight)))
         }
     ));

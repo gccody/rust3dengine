@@ -70,6 +70,10 @@ pub struct Playback {
     /// The clip runs backwards (its speed times the player's time step is negative), so a
     /// non-looping clip finishes at its start.
     pub reversed: bool,
+    /// Not advanced yet: a non-looping clip whose first step runs backwards starts at its end.
+    fresh: bool,
+    /// A non-looping clip reached its end during an advance (and has not moved since).
+    ended: bool,
 }
 
 impl Playback {
@@ -83,6 +87,8 @@ impl Playback {
             prev_time: 0.0,
             last_delta: 0.0,
             reversed: speed < 0.0,
+            fresh: true,
+            ended: false,
         }
     }
 
@@ -102,12 +108,19 @@ impl Playback {
             return;
         }
         self.reversed = delta < 0.0;
+        if std::mem::take(&mut self.fresh) && self.reversed && !self.looping && self.time <= 0.0 {
+            // Played backwards from the start: begin at the end, as a reversed clip should.
+            self.time = duration;
+            self.prev_time = duration;
+        }
         if self.finished(duration) {
             self.last_delta = 0.0;
+            self.ended = true;
             return;
         }
         self.last_delta = delta;
         self.time = wrap_time(self.time + delta, duration, self.looping);
+        self.ended = self.finished(duration);
     }
 }
 
@@ -228,7 +241,8 @@ impl Layer {
 
     /// Fades from whatever the layer plays into `clip` over `duration` seconds. A duration
     /// of zero (or less) is a hard cut ([`Self::play`]). Crossfading into the clip that is
-    /// already playing (and not fading) only updates its looping and speed.
+    /// already playing (not fading, not finished) only updates its looping and speed; a
+    /// finished clip is faded in again from its start.
     pub fn crossfade(&mut self, clip: usize, duration: f32, looping: bool, speed: f32) {
         if !(duration.is_finite() && duration > 0.0) {
             self.play(clip, looping, speed);
@@ -236,6 +250,7 @@ impl Layer {
         }
         if let (Some(current), None) = (&mut self.current, self.fade)
             && current.clip == clip
+            && !current.ended
         {
             current.looping = looping;
             current.speed = sanitize_speed(speed);
@@ -450,6 +465,36 @@ mod tests {
         assert!(cur.finished(1.0));
         p.advance(-1.0, &clips);
         assert_eq!(p.layer(0).unwrap().current().unwrap().last_delta, 0.0);
+    }
+
+    #[test]
+    fn reversed_non_looping_clips_start_at_their_end() {
+        let clips = lib();
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(1, false, 1.0);
+        p.advance(-0.5, &clips);
+        let cur = p.layer(0).unwrap().current().unwrap();
+        assert_eq!(cur.prev_time, 2.0);
+        assert_eq!(cur.time, 1.5);
+        assert!(p.is_playing(&clips));
+        // A clip with negative speed advanced forwards behaves the same.
+        p.layer_mut(0).unwrap().play(1, false, -1.0);
+        p.advance(0.25, &clips);
+        assert_eq!(p.layer(0).unwrap().current().unwrap().time, 1.75);
+    }
+
+    #[test]
+    fn crossfading_into_a_finished_clip_restarts_it() {
+        let clips = lib();
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, false, 1.0);
+        p.advance(2.0, &clips);
+        assert!(!p.is_playing(&clips));
+        p.layer_mut(0).unwrap().crossfade(0, 0.2, false, 1.0);
+        assert!(p.layer(0).unwrap().is_fading());
+        assert_eq!(p.layer(0).unwrap().current().unwrap().time, 0.0);
+        p.advance(0.1, &clips);
+        assert!(p.is_playing(&clips));
     }
 
     #[test]
