@@ -324,7 +324,7 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   every 0.5 s as part of `SceneRenderer::reload_changed_assets`, alongside textures, models and
   the color LUT, or forced with `reload_changed_materials`);
   broken files are reported once through `take_errors` and the inline material is used.
-- The color LUT asset is re-uploaded only when `environment.color_lut` changes.
+- The color LUT asset is re-uploaded only when `environment.color_lut` or the file changes.
 - `SceneRenderer::set_debug_view` selects the debug view of the following frames (the editor
   RPC `render.screenshot {view}` uses it). `render` passes the real time between frames as
   `delta_time`; `render_to_rgba` adapts instantly.
