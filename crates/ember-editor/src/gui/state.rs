@@ -169,6 +169,8 @@ pub struct ScriptDoc {
     pub find: Option<String>,
     /// Move keyboard focus to the find field on the next frame.
     pub focus_find: bool,
+    /// Open completion list: candidates and the highlighted index.
+    pub completion: Option<(Vec<super::completion::Item>, usize)>,
 }
 
 impl ScriptDoc {

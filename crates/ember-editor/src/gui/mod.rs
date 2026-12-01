@@ -5,6 +5,7 @@
 
 pub mod assets;
 pub mod commands;
+pub mod completion;
 pub mod console;
 pub mod dialogs;
 pub mod hierarchy;

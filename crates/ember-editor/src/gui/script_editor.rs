@@ -569,6 +569,57 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         }
     }
 
+    // Completion list navigation (before the text widget sees the keys).
+    let mut force_complete = false;
+    let mut accept: Option<super::completion::Item> = None;
+    if has_focus {
+        if u.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::Space,
+            ))
+        }) {
+            force_complete = true;
+        }
+        if let Some((items, index)) = &mut doc.completion {
+            let n = items.len();
+            let (down, up, enter, tab, esc) = u.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            });
+            if down && n > 0 {
+                *index = (*index + 1) % n;
+            }
+            if up && n > 0 {
+                *index = (*index + n - 1) % n;
+            }
+            if (enter || tab) && n > 0 {
+                accept = items.get(*index).cloned();
+            }
+            if esc || enter || tab {
+                doc.completion = None;
+            }
+        }
+    }
+    if let Some(item) = accept
+        && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
+        && let Some(r) = state.cursor.char_range()
+    {
+        let cur = byte_index(&doc.text, r.primary.index.0);
+        let (start, _, _) = super::completion::word_at(&doc.text, cur);
+        doc.text.replace_range(start..cur, &item.insert);
+        let nc = char_index(&doc.text, start) + item.insert.chars().count();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(nc))));
+        state.store(u.ctx(), editor_id);
+        doc.last_checked.clear();
+    }
     // Ctrl+/ toggles `//` comments on the selected lines.
     if has_focus
         && u.input_mut(|i| {
@@ -731,6 +782,81 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     {
                         new_cursor = Some(c);
                     }
+                }
+                // Completion: refresh the list after typing (or Ctrl+Space)
+                // and show it under the cursor.
+                if let Some(r) = out.cursor_range
+                    && out.response.has_focus()
+                {
+                    let typed = doc.text != before;
+                    if typed || force_complete {
+                        let cur = byte_index(&doc.text, r.primary.index.0);
+                        let last = doc.text[..cur].chars().last();
+                        let word_char =
+                            last.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+                        let items = if word_char || force_complete {
+                            super::completion::complete(&doc.text, cur, force_complete)
+                        } else {
+                            Vec::new()
+                        };
+                        doc.completion = (!items.is_empty()).then_some((items, 0));
+                    }
+                    if let Some((items, index)) = &doc.completion {
+                        let cursor_rect = out.galley.pos_from_cursor(r.primary);
+                        let pos = out.galley_pos
+                            + cursor_rect.left_bottom().to_vec2()
+                            + egui::vec2(0.0, 2.0);
+                        let mut clicked: Option<usize> = None;
+                        egui::Area::new(egui::Id::unique(("completion", path)))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(pos)
+                            .show(u.ctx(), |a| {
+                                egui::Frame::popup(a.style()).inner_margin(4).show(a, |a| {
+                                    a.set_min_width(260.0);
+                                    for (i, it) in items.iter().take(12).enumerate() {
+                                        let sel = i == *index;
+                                        let resp = a
+                                            .horizontal(|a| {
+                                                let r = a.selectable_label(
+                                                    sel,
+                                                    RichText::new(&it.label).monospace(),
+                                                );
+                                                a.label(
+                                                    RichText::new(&it.detail)
+                                                        .small()
+                                                        .color(PALETTE.text_faint)
+                                                        .monospace(),
+                                                );
+                                                r
+                                            })
+                                            .inner;
+                                        if resp.clicked() {
+                                            clicked = Some(i);
+                                        }
+                                    }
+                                    if let Some(it) = items.get(*index)
+                                        && !it.doc.is_empty()
+                                    {
+                                        a.separator();
+                                        a.set_max_width(360.0);
+                                        a.label(
+                                            RichText::new(&it.doc).small().color(PALETTE.text_dim),
+                                        );
+                                    }
+                                });
+                            });
+                        if let Some(i) = clicked {
+                            let item = items[i].clone();
+                            let cur = byte_index(&doc.text, r.primary.index.0);
+                            let (start, _, _) = super::completion::word_at(&doc.text, cur);
+                            doc.text.replace_range(start..cur, &item.insert);
+                            new_cursor =
+                                Some(char_index(&doc.text, start) + item.insert.chars().count());
+                            doc.completion = None;
+                        }
+                    }
+                } else if !out.response.has_focus() {
+                    doc.completion = None;
                 }
                 if let Some((line, col)) = goto {
                     let b = offset_of(&doc.text, line, col);
