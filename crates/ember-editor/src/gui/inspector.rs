@@ -524,6 +524,28 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     let _ = world.remove_component(o, *k);
                 }
             }
+            // Header edits: tags added or removed, and the active flag.
+            let tags_of = |r: &EntityRecord| {
+                r.tags.clone().map(|t| t.0).unwrap_or_default()
+            };
+            let (old_tags, new_tags) = (tags_of(&original), tags_of(&rec));
+            for &o in &others {
+                let current: Vec<String> = world
+                    .get::<Tags>(o)
+                    .map(|t| t.0.clone())
+                    .unwrap_or_default();
+                let next = merge_tag_edit(&current, &old_tags, &new_tags);
+                if next != current {
+                    if next.is_empty() {
+                        let _ = world.remove::<Tags>(o);
+                    } else {
+                        let _ = world.insert(o, Tags(next));
+                    }
+                }
+                if rec.inactive != original.inactive {
+                    let _ = world.set_active(o, rec.inactive.is_none());
+                }
+            }
         }
         for a in &actions {
             match a {
@@ -586,6 +608,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     end_if_idle(u, core, ui);
+}
+
+/// Applies a tag edit made on the primary entity (`before` → `after`) to
+/// another selected entity's tags: tags the user added are added, tags the
+/// user removed are removed, the entity's other tags are kept.
+pub fn merge_tag_edit(current: &[String], before: &[String], after: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = current
+        .iter()
+        .filter(|t| !(before.contains(t) && !after.contains(t)))
+        .cloned()
+        .collect();
+    for t in after {
+        if !before.contains(t) && !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
 }
 
 /// For the transform rows (position, rotation, scale): do the other
@@ -2083,6 +2122,26 @@ fn rolloff_label(model: ember_runtime::core::AudioRolloff) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_edits_apply_to_the_whole_selection() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Adding "coin" on the primary adds it to another entity, keeping its own tags.
+        assert_eq!(
+            merge_tag_edit(&v(&["gold"]), &v(&[]), &v(&["coin"])),
+            v(&["gold", "coin"])
+        );
+        // No duplicates.
+        assert_eq!(
+            merge_tag_edit(&v(&["coin"]), &v(&[]), &v(&["coin"])),
+            v(&["coin"])
+        );
+        // Removing a tag removes it everywhere, other tags stay.
+        assert_eq!(
+            merge_tag_edit(&v(&["coin", "gold"]), &v(&["coin"]), &v(&[])),
+            v(&["gold"])
+        );
+    }
 
     #[test]
     fn header_owned_components_are_not_listed_as_cards() {

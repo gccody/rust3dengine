@@ -401,7 +401,8 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             })
         }
         Command::Export => ui.dialog = Some(Dialog::Export(default_export_dir(core))),
-        Command::Quit => ui.actions.push(Action::Quit),
+        // Every way out asks about unsaved work (menu, Ctrl+Q, window close).
+        Command::Quit => request(core, ui, PendingAction::Quit),
         Command::Undo => {
             let r = core.undo();
             ui.report(r, |l| {
@@ -611,6 +612,13 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
     if let Some((_, Tab::Script(path))) = ui.dock.find_active_focused().map(|(r, t)| (r, t.clone()))
     {
         super::script_editor::save(core, ui, &path);
+        // Saving from a script tab also saves a modified scene: users
+        // expect Ctrl+S to leave nothing behind (and `scene.load` in a game
+        // reads the file on disk).
+        if core.has_unsaved_changes() && !core.is_playing() {
+            let r = core.save_scene(None);
+            ui.report(r, |p| format!("Saved {path} and {p}"));
+        }
         return;
     }
     if core.is_playing() {
@@ -1511,6 +1519,25 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quit_command_asks_about_unsaved_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        core.dirty = true;
+        run(Command::Quit, &egui::Context::default(), &mut core, &mut ui);
+        assert!(matches!(
+            ui.dialog,
+            Some(Dialog::UnsavedChanges(PendingAction::Quit))
+        ));
+        assert!(!ui.actions.contains(&Action::Quit));
+        // Nothing to save: quits right away.
+        let mut ui = UiState::default();
+        core.dirty = false;
+        run(Command::Quit, &egui::Context::default(), &mut core, &mut ui);
+        assert!(ui.actions.contains(&Action::Quit));
+    }
 
     #[test]
     fn every_command_has_label_and_icon() {

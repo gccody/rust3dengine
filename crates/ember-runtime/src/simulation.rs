@@ -115,6 +115,13 @@ impl Simulation {
         })
     }
 
+    /// Records which scene file the running scene came from (what
+    /// `scene.current()` returns), for hosts that build the simulation from
+    /// an in-memory copy of a file, like the editor's play mode.
+    pub fn set_scene_path(&mut self, path: &str) {
+        self.state.scenes.current = path.to_string();
+    }
+
     /// Loads a scene asset and builds a simulation for it.
     pub fn from_scene_path(
         path: &str,

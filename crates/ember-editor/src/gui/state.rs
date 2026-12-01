@@ -173,6 +173,9 @@ pub struct ScriptDoc {
     pub focus_find: bool,
     /// Open completion list: candidates and the highlighted index.
     pub completion: Option<(Vec<super::completion::Item>, usize)>,
+    /// The user moved through the completion list with the arrow keys, so
+    /// Enter accepts the highlighted item (otherwise Enter is a newline).
+    pub completion_nav: bool,
 }
 
 impl ScriptDoc {

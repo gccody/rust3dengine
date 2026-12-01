@@ -1017,6 +1017,8 @@ impl EditorCore {
         let assets: Arc<dyn AssetSource> = self.assets.clone();
         let mut sim = Simulation::new(&self.scene_file(), assets, audio, &self.manifest.simulation)
             .map_err(EditorError::State)?;
+        // `scene.current()` names the edited scene's file, as in the player.
+        sim.set_scene_path(&self.scene_path);
         self.log.info("editor", "play mode started");
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);

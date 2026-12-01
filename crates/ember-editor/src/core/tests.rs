@@ -732,3 +732,16 @@ fn gltf_materials_extract_to_assets_and_textures() {
             .is_err()
     );
 }
+
+#[test]
+fn play_mode_reports_the_edited_scene_file() {
+    // Games restart with `scene.load(scene.current())`; in the editor that
+    // must name the edited scene, as it does in the player.
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.start_play().unwrap();
+    let path = core.scene_path.clone();
+    assert!(!path.is_empty());
+    assert_eq!(core.play.as_ref().unwrap().sim.state.scene_path(), path);
+    core.stop_play();
+}
