@@ -1,0 +1,12 @@
+// Material asset (every field of a mesh renderer's `material` is optional here). Edited
+// through the editor (material.* RPC methods) or by hand; changes hot-reload while the
+// editor or game runs.
+(
+  base_color: (0.95, 0.64, 0.54, 1.0),
+  metallic: 1.0,
+  roughness: 0.32,
+  uv_transform: (scale: (4.0, 4.0), offset: (0.0, 0.0), rotation: 15.0),
+  filter: Linear,
+  wrap_u: Repeat,
+  wrap_v: Mirror,
+)

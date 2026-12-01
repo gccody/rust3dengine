@@ -282,6 +282,16 @@ fn agent_builds_and_plays_a_game() {
         let screenshot_ok = shot.is_ok();
         if let Ok(v) = &shot {
             assert!(std::path::Path::new(v["path"].as_str().unwrap()).is_file());
+            // Every debug view renders through the headless host.
+            let views = call(&mut c, "render.debug_views", json!({}));
+            for view in views["views"].as_array().unwrap() {
+                let shot = call(
+                    &mut c,
+                    "render.screenshot",
+                    json!({"path": format!("shots/{}.png", view.as_str().unwrap()), "width": 96, "height": 64, "camera": "editor", "view": view}),
+                );
+                assert!(std::path::Path::new(shot["path"].as_str().unwrap()).is_file());
+            }
         }
 
         call(&mut c, "play.stop", json!({}));

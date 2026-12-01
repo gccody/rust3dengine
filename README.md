@@ -10,7 +10,7 @@ without a human at the keyboard.
 
 | | |
 |---|---|
-| **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from HDRIs, cascaded shadow maps with PCF, SSAO, HDR pipeline with bloom and ACES/AgX tonemapping, glTF/GLB import with vertex colors and texture transforms |
+| **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from rotatable HDRIs, directional, point and spot lights with color temperatures, cascaded sun shadows and a budgeted shadow atlas for point/spot lights, distance and height fog, SSAO, MSAA or FXAA, HDR pipeline with bloom, eye adaptation, ACES/AgX tonemapping and color grading (white balance, lift/gamma/gain, LUTs, vignette), orthographic cameras, debug views, `.material.ron` material assets with hot reload, glTF/GLB import with vertex colors and texture transforms |
 | **Animation** | glTF clips (translation/rotation/scale and morph weights; step, linear, cubic spline), GPU skinning and morph targets in every pass, layered animators with crossfades and additive blending, exactly-once animation events, root motion, easing curves for tweening |
 | **Physics** | rapier3d rigid bodies (dynamic, fixed, kinematic) with per-axis locks and explicit mass/centre of mass; box/sphere/capsule/cylinder, convex-hull, triangle-mesh and heightfield colliders; named collision layers and masks; sensors; collision and contact-impact events (point, normal, impulse); ray, ray-all, shape-cast and overlap queries; fixed/hinge/slider/ball/distance/spring joints with limits, motors and break force; kinematic character controller; render interpolation; deterministic |
 | **Audio** | kira playback with spatial voices that follow entities |

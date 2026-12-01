@@ -4,11 +4,15 @@
 struct BloomParams {
     // x: threshold, y: knee, z: upsample radius (texels), w: exposure.
     params: vec4<f32>,
+    // x: eye adaptation enabled.
+    auto_exposure: vec4<f32>,
 };
 
 @group(0) @binding(0) var t_src: texture_2d<f32>;
 @group(0) @binding(1) var s_src: sampler;
 @group(0) @binding(2) var<uniform> bloom: BloomParams;
+// x: adapted EV (eye adaptation).
+@group(0) @binding(3) var<storage, read> bloom_exposure: array<f32, 4>;
 
 const MAX_BLOOM: f32 = 8192.0;
 
@@ -56,7 +60,11 @@ fn sample13(uv: vec2<f32>, karis: bool) -> vec3<f32> {
 
 @fragment
 fn fs_prefilter(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let c = sample13(in.uv, true) * bloom.params.w;
+    var exposure = bloom.params.w;
+    if bloom.auto_exposure.x > 0.5 {
+        exposure *= exp2(-bloom_exposure[0]);
+    }
+    let c = sample13(in.uv, true) * exposure;
     // Quadratic soft threshold.
     let threshold = bloom.params.x;
     let knee = max(threshold * bloom.params.y, 1e-5);

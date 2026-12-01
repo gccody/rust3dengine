@@ -1,24 +1,35 @@
-// Screen-space ambient occlusion (normal-oriented hemisphere kernel) and depth-aware blur.
-
-const KERNEL_SIZE: u32 = 32u;
+// Screen-space ambient occlusion.
+//
+// For each pixel the view-space position and normal are reconstructed, and N samples are
+// taken on a golden-angle spiral inside the projection of a view-space sphere of `radius`
+// (so the effect keeps its world size at every distance). Each sample is the visible surface
+// point at that pixel; it occludes by how far it rises above the receiver's tangent plane
+// (Alchemy / McGuire 2011: max(0, n·v − bias) / (v·v + ε), with a smooth range falloff).
+// The spiral is rotated per pixel with interleaved gradient noise, and the bilateral blur
+// that follows removes the noise without bleeding across depth or normal edges.
 
 struct SsaoParams {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
-    kernel: array<vec4<f32>, 32>,
-    // x: radius, y: bias, z: intensity, w: sample count.
+    // x: radius, y: bias, z: intensity (power), w: sample count.
     params: vec4<f32>,
+    // x, y: target size, z, w: reciprocal size.
+    screen: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> ssao: SsaoParams;
 @group(0) @binding(1) var t_depth: texture_depth_2d;
 @group(0) @binding(2) var t_normal: texture_2d<f32>;
-@group(0) @binding(3) var t_noise: texture_2d<f32>;
 
 fn view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     let p = ssao.inv_proj * ndc;
     return p.xyz / p.w;
+}
+
+// Jimenez's interleaved gradient noise in [0, 1).
+fn ign(px: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
 }
 
 @fragment
@@ -30,53 +41,51 @@ fn fs_ssao(in: FullscreenOut) -> @location(0) vec4<f32> {
         // Sky (reversed Z far plane): no occlusion.
         return vec4<f32>(1.0);
     }
-    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(size);
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * ssao.screen.zw;
     let p = view_pos(uv, depth);
     let n = normalize(textureLoad(t_normal, px, 0).xyz);
-    let noise = textureLoad(t_noise, px % vec2<i32>(4), 0).xyz;
-    var t = noise - n * dot(noise, n);
-    if length(t) < 1e-4 {
-        t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
-        t = t - n * dot(t, n);
-    }
-    t = normalize(t);
-    let b = cross(n, t);
-    let tbn = mat3x3<f32>(t, b, n);
-
     let radius = ssao.params.x;
     let bias = ssao.params.y;
-    let count = min(u32(ssao.params.w), KERNEL_SIZE);
+    let count = u32(ssao.params.w);
+
+    // Screen-space radius of the view-space sphere (works for perspective and orthographic
+    // projections: clip.w is the view depth or 1).
+    let clip = ssao.proj * vec4<f32>(p, 1.0);
+    let radius_px = radius * ssao.proj[1][1] * 0.5 * ssao.screen.y / max(clip.w, 1e-4);
+    if radius_px < 1.0 {
+        return vec4<f32>(1.0);
+    }
+    let max_px = min(radius_px, ssao.screen.y * 0.25);
+
+    let rotation = ign(vec2<f32>(px)) * 6.2831853;
     var occlusion = 0.0;
+    let r2 = radius * radius;
+    // Depth precision drops with distance: grow the bias with it.
+    let bias_eff = bias * max(1.0, length(p) * 0.1);
     for (var i = 0u; i < count; i++) {
-        // Project a hemisphere sample to find which surface is visible in that direction.
-        let s = p + (tbn * ssao.kernel[i].xyz) * radius;
-        let clip = ssao.proj * vec4<f32>(s, 1.0);
-        if clip.w <= 1e-5 {
-            continue;
-        }
-        let ndc = clip.xy / clip.w;
-        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if any(suv < vec2<f32>(0.0)) || any(suv >= vec2<f32>(1.0)) {
-            continue;
-        }
-        let spx = vec2<i32>(suv * vec2<f32>(size));
+        let fi = f32(i);
+        // Golden-angle spiral with linear radial spacing: samples concentrate near the
+        // center, where contact occlusion lives, while still reaching the full radius.
+        let t = (fi + 0.5) / f32(count);
+        let angle = fi * 2.39996323 + rotation;
+        let offset = vec2<f32>(cos(angle), sin(angle)) * (t * max_px);
+        let spx = clamp(vec2<i32>(vec2<f32>(px) + offset), vec2<i32>(0), size - vec2<i32>(1));
         let sd = textureLoad(t_depth, spx, 0);
         if sd <= 0.0 {
             continue;
         }
-        // Occlusion is measured from the visible surface point itself (normal-oriented,
-        // Alchemy-style): points lying on the receiver's tangent plane never occlude, which
-        // keeps flat surfaces free of self-occlusion banding at grazing angles.
-        let q = view_pos((vec2<f32>(spx) + vec2<f32>(0.5)) / vec2<f32>(size), sd);
+        let q = view_pos((vec2<f32>(spx) + vec2<f32>(0.5)) * ssao.screen.zw, sd);
         let v = q - p;
-        let d = length(v);
-        if d > 1e-4 {
-            let height = (dot(n, v) - bias) / d;
-            let falloff = clamp(1.0 - (d * d) / (4.0 * radius * radius), 0.0, 1.0);
-            occlusion += max(height, 0.0) * falloff;
-        }
+        let vv = dot(v, v);
+        // Full weight inside the radius, fading out to sqrt(2) · radius (far surfaces that
+        // merely project into the disk, e.g. a background wall, do not occlude).
+        let falloff = clamp(2.0 - vv / r2, 0.0, 1.0);
+        // Sine of the sample's elevation above the tangent plane: 1 straight above, 0 on
+        // the plane. Weighted by a smooth range falloff.
+        occlusion += max(dot(n, v) - bias_eff, 0.0) * inverseSqrt(vv + 1e-6 * r2) * falloff;
     }
-    let ao = 1.0 - 2.0 * occlusion / f32(max(count, 1u));
-    return vec4<f32>(pow(clamp(ao, 0.0, 1.0), ssao.params.z));
+    // Calibrated so the floor next to a 90° crease reads ~0.5 after the blur (half of the
+    // cosine-weighted hemisphere is blocked there); flat surfaces stay at exactly 1.
+    let ao = clamp(1.0 - 2.8 * occlusion / f32(max(count, 1u)), 0.0, 1.0);
+    return vec4<f32>(pow(ao, ssao.params.z));
 }
-

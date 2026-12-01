@@ -44,6 +44,15 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return finish_vertex(instance_indices[in.instance], in.position, in.normal, in.uv, in.tangent, in.color);
 }
 
+// Wireframe lines: the regular vertex output pulled 0.2 % towards the camera in depth
+// (reversed Z: larger is nearer) so edges win the depth test against their own faces.
+@vertex
+fn vs_wire(in: VertexIn) -> VertexOut {
+    var out = finish_vertex(instance_indices[in.instance], in.position, in.normal, in.uv, in.tangent, in.color);
+    out.clip.z = min(out.clip.z * 1.002, out.clip.w);
+    return out;
+}
+
 // Shadow casters: position only, depth-only pipeline.
 @vertex
 fn vs_shadow(in: VertexIn) -> @builtin(position) vec4<f32> {
@@ -120,6 +129,15 @@ fn vs_main_deformed(in: DeformedIn) -> VertexOut {
 }
 
 @vertex
+fn vs_wire_deformed(in: DeformedIn) -> VertexOut {
+    let draw_index = instance_indices[in.instance];
+    let v = deform_vertex(in, draws[draw_index]);
+    var out = finish_vertex(draw_index, v.position, v.normal, in.uv, vec4<f32>(v.tangent, in.tangent.w), in.color);
+    out.clip.z = min(out.clip.z * 1.002, out.clip.w);
+    return out;
+}
+
+@vertex
 fn vs_shadow_deformed(in: DeformedIn) -> @builtin(position) vec4<f32> {
     let d = draws[instance_indices[in.instance]];
     let v = deform_vertex(in, d);
@@ -159,16 +177,46 @@ fn material_uv(slot: u32, uv: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(dot(uv_transforms[slot * 2u].xyz, h), dot(uv_transforms[slot * 2u + 1u].xyz, h));
 }
 
-const MAX_POINT_LIGHTS: u32 = 64u;
+const MAX_LOCAL_LIGHTS: u32 = 128u;
+const MAX_DIR_LIGHTS: u32 = 4u;
 // Slightly below the largest half float (65504).
 const MAX_HDR: f32 = 65000.0;
 const MAX_CASCADES: u32 = 4u;
 
-struct PointLight {
+// Debug view ids (`DebugView::shader_id`).
+const VIEW_LIT: u32 = 0u;
+const VIEW_UNLIT: u32 = 1u;
+const VIEW_LIGHTING_ONLY: u32 = 2u;
+const VIEW_NORMALS: u32 = 3u;
+const VIEW_ROUGHNESS: u32 = 4u;
+const VIEW_METALLIC: u32 = 5u;
+const VIEW_AO: u32 = 6u;
+const VIEW_LIGHT_COMPLEXITY: u32 = 9u;
+
+struct LocalLight {
     // xyz: position, w: range.
     position_range: vec4<f32>,
+    // rgb: color * intensity, w: first shadow tile (-1: unshadowed).
+    color_shadow: vec4<f32>,
+    // xyz: spot axis, w: 0 point, 1 spot.
+    direction_kind: vec4<f32>,
+    // x: cone scale, y: cone offset (point lights: 0, 1).
+    cone: vec4<f32>,
+};
+
+struct DirLight {
+    // xyz: unit vector towards the light.
+    direction: vec4<f32>,
     // rgb: color * intensity.
     color: vec4<f32>,
+};
+
+struct ShadowTile {
+    view_proj: mat4x4<f32>,
+    // xy: atlas UV of the top-left corner, z: size in UV.
+    rect: vec4<f32>,
+    // x: texel world size at distance 1, y: depth bias (texels), z: normal bias (texels).
+    params: vec4<f32>,
 };
 
 struct Lights {
@@ -187,11 +235,34 @@ struct Lights {
     shadow_params: vec4<f32>,
     // x: fade start distance, y: max shadow distance.
     shadow_fade: vec4<f32>,
-    // x: IBL intensity, y: max prefiltered mip, z: SSAO enabled.
+    // x: IBL intensity, y: max prefiltered mip, z: SSAO enabled, w: SSAO direct strength.
     env_params: vec4<f32>,
-    // x: number of point lights.
+    // x, y: cos/sin of the environment rotation, z: debug view id.
+    env_rotation: vec4<f32>,
+    // rgb: environment tint.
+    env_tint: vec4<f32>,
+    // x: local light count, y: additional directional light count.
     counts: vec4<u32>,
-    points: array<PointLight, 64>,
+    // x: local PCF radius (atlas texels), y: 1 / atlas size.
+    local_shadow: vec4<f32>,
+    dir_lights: array<DirLight, 4>,
+    local_lights: array<LocalLight, 128>,
+    shadow_tiles: array<ShadowTile, 64>,
+};
+
+struct Fog {
+    // rgb: color, w: mode (0 linear, 1 exp, 2 exp2).
+    color_mode: vec4<f32>,
+    // x: density, y: start, z: end, w: max opacity.
+    params: vec4<f32>,
+    // x: height fog enabled, y: reference height, z: density, w: falloff.
+    height: vec4<f32>,
+    // x: enabled, y: sky tint, z: sun scattering, w: sky amount.
+    extra: vec4<f32>,
+    // xyz: towards the sun, w: sun present.
+    sun_direction: vec4<f32>,
+    // rgb: sun color * intensity.
+    sun_color: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> lights: Lights;
@@ -202,6 +273,8 @@ struct Lights {
 @group(2) @binding(5) var t_brdf_lut: texture_2d<f32>;
 @group(2) @binding(6) var s_ibl: sampler;
 @group(2) @binding(7) var t_ssao: texture_2d<f32>;
+@group(2) @binding(8) var<uniform> fog: Fog;
+@group(2) @binding(9) var t_local_shadow: texture_depth_2d;
 
 var<private> POISSON: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
     vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),
@@ -246,6 +319,13 @@ fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: vec3<f32>, f0: 
     let specular = d * vis * f;
     let diffuse = (vec3<f32>(1.0) - f) * diffuse_color / PI;
     return (diffuse + specular) * n_dot_l;
+}
+
+// World direction -> environment direction (the environment is rotated around +Y).
+fn env_dir(d: vec3<f32>) -> vec3<f32> {
+    let c = lights.env_rotation.x;
+    let s = lights.env_rotation.y;
+    return vec3<f32>(c * d.x - s * d.z, d.y, s * d.x + c * d.z);
 }
 
 fn shadow_cascade(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, cascade: u32) -> f32 {
@@ -296,12 +376,144 @@ fn sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, view_de
     return mix(s, 1.0, fade);
 }
 
+// Shadow of a point or spot light from its atlas tile(s). Point lights pick the cube face by
+// the major axis of the light-to-fragment vector.
+fn local_shadow(light: LocalLight, world_pos: vec3<f32>, geo_n: vec3<f32>, l: vec3<f32>) -> f32 {
+    let first = light.color_shadow.w;
+    if first < 0.0 {
+        return 1.0;
+    }
+    var tile_index = u32(first);
+    let to_frag = world_pos - light.position_range.xyz;
+    var axis_dist = 0.0;
+    if light.direction_kind.w > 0.5 {
+        axis_dist = dot(to_frag, light.direction_kind.xyz);
+    } else {
+        let a = abs(to_frag);
+        if a.x >= a.y && a.x >= a.z {
+            tile_index += select(1u, 0u, to_frag.x > 0.0);
+            axis_dist = a.x;
+        } else if a.y >= a.z {
+            tile_index += select(3u, 2u, to_frag.y > 0.0);
+            axis_dist = a.y;
+        } else {
+            tile_index += select(5u, 4u, to_frag.z > 0.0);
+            axis_dist = a.z;
+        }
+    }
+    let tile = lights.shadow_tiles[min(tile_index, 63u)];
+    let texel = tile.params.x * max(axis_dist, 1e-3);
+    let n_dot_l = clamp(dot(geo_n, l), 0.0, 1.0);
+    let p = world_pos
+        + geo_n * (tile.params.z * texel * (1.0 + 2.0 * (1.0 - n_dot_l)))
+        + l * (tile.params.y * texel);
+    let clip = tile.view_proj * vec4<f32>(p, 1.0);
+    if clip.w <= 1e-6 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    if any(abs(ndc.xy) > vec2<f32>(1.0)) || ndc.z > 1.0 || ndc.z < 0.0 {
+        return 1.0;
+    }
+    let uv = tile.rect.xy + (ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * tile.rect.z;
+    let half_texel = vec2<f32>(lights.local_shadow.y * 0.5);
+    let lo = tile.rect.xy + half_texel;
+    let hi = tile.rect.xy + vec2<f32>(tile.rect.z) - half_texel;
+    let radius = lights.local_shadow.x * lights.local_shadow.y;
+    var sum = 0.0;
+    for (var i = 0u; i < 16u; i++) {
+        let suv = clamp(uv + POISSON[i] * radius, lo, hi);
+        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, suv, ndc.z);
+    }
+    return sum / 16.0;
+}
+
 fn range_attenuation(distance: f32, range: f32) -> f32 {
     let r = distance / max(range, 1e-4);
     let r4 = r * r * r * r;
     let w = clamp(1.0 - r4, 0.0, 1.0);
     return w * w / max(distance * distance, 1e-4);
 }
+
+// Spot cone factor (1 for point lights).
+fn cone_attenuation(light: LocalLight, l: vec3<f32>) -> f32 {
+    let cd = dot(light.direction_kind.xyz, -l);
+    let t = clamp(cd * light.cone.x + light.cone.y, 0.0, 1.0);
+    return select(1.0, t * t, light.direction_kind.w > 0.5);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fog.
+
+fn distance_fog(d: f32) -> f32 {
+    let mode = u32(fog.color_mode.w);
+    let x = max(d - fog.params.y, 0.0);
+    if mode == 0u {
+        return clamp(x / max(fog.params.z - fog.params.y, 1e-4), 0.0, 1.0);
+    }
+    let k = fog.params.x * x;
+    if mode == 1u {
+        return 1.0 - exp(-k);
+    }
+    return 1.0 - exp(-k * k);
+}
+
+// Optical depth of exponential height fog along a segment of length `d` from height `y0`
+// to height `y1` (closed-form integral of density * exp(-falloff * (y - base))).
+fn height_optical_depth(y0: f32, y1: f32, d: f32) -> f32 {
+    let k = max(fog.height.w, 1e-4);
+    let base = fog.height.z * exp(clamp(-k * (y0 - fog.height.y), -80.0, 80.0));
+    let x = clamp(k * (y1 - y0), -80.0, 80.0);
+    var f = 1.0;
+    if abs(x) > 1e-4 {
+        f = (1.0 - exp(-x)) / x;
+    }
+    return base * d * f;
+}
+
+fn fog_color(view_dir: vec3<f32>) -> vec3<f32> {
+    let env = textureSampleLevel(t_prefiltered, s_ibl, env_dir(view_dir), lights.env_params.y).rgb
+        * lights.env_params.x * lights.env_tint.rgb;
+    var c = mix(fog.color_mode.rgb, env, clamp(fog.extra.y, 0.0, 1.0));
+    if fog.sun_direction.w > 0.5 && fog.extra.z > 0.0 {
+        // Henyey-Greenstein forward scattering (g = 0.7), normalized to 1 at the sun.
+        let g = 0.7;
+        let cos_t = dot(view_dir, fog.sun_direction.xyz);
+        let phase = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cos_t, 1e-4), 1.5);
+        c += fog.sun_color.rgb * fog.extra.z * phase * (1.0 - g) * (1.0 - g) * (1.0 - g) / (1.0 - g * g);
+    }
+    return c;
+}
+
+// Fog opacity between the camera and a world point.
+fn fog_opacity(world_pos: vec3<f32>) -> f32 {
+    let offset = world_pos - view.camera_pos.xyz;
+    var d = length(offset);
+    if view.camera_pos.w < 0.5 {
+        // Orthographic: distance along the view axis.
+        d = max(-(view.view * vec4<f32>(world_pos, 1.0)).z, 0.0);
+    }
+    var transmittance = 1.0 - distance_fog(d);
+    if fog.height.x > 0.5 {
+        transmittance *= exp(-height_optical_depth(view.camera_pos.y, world_pos.y, d));
+    }
+    return clamp(1.0 - transmittance, 0.0, clamp(fog.params.w, 0.0, 1.0));
+}
+
+fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    if fog.extra.x < 0.5 {
+        return color;
+    }
+    let f = fog_opacity(world_pos);
+    if f <= 0.0 {
+        return color;
+    }
+    let dir = normalize(world_pos - view.camera_pos.xyz + vec3<f32>(0.0, 0.0, 1e-6));
+    return mix(color, fog_color(dir), f);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fragment entry points.
 
 // Alpha of a masked (alpha-tested) material at this fragment.
 fn coverage(in: VertexOut) -> f32 {
@@ -345,19 +557,69 @@ fn fs_blend(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 
-// Full PBR shading. Returns linear HDR radiance and the material alpha.
+// Overdraw debug view: every fragment adds one (additive blending, no depth test). Masked
+// materials still discard their cut-out texels.
+@fragment
+fn fs_overdraw(in: VertexOut) -> @location(0) vec4<f32> {
+    let d = draws[in.draw];
+    if d.alpha.y > 0.5 && d.alpha.y < 1.5 && coverage(in) < d.alpha.x {
+        discard;
+    }
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+}
+
+// Wireframe debug overlay (triangle edges drawn as lines after tonemapping).
+override WIRE_ENCODE_SRGB: bool = false;
+
+@fragment
+fn fs_wire(in: VertexOut) -> @location(0) vec4<f32> {
+    var c = vec3<f32>(1.0, 0.62, 0.15);
+    if WIRE_ENCODE_SRGB {
+        c = srgb_encode(c);
+    }
+    return vec4<f32>(c, 0.85);
+}
+
+// Heat map for the counting debug views: blue (1) -> green (4) -> red (8+).
+fn heat(count: f32) -> vec3<f32> {
+    if count < 0.5 {
+        return vec3<f32>(0.0);
+    }
+    let t = clamp((count - 1.0) / 7.0, 0.0, 1.0);
+    let cold = vec3<f32>(0.1, 0.25, 1.0);
+    let mid = vec3<f32>(0.1, 1.0, 0.2);
+    let hot = vec3<f32>(1.0, 0.1, 0.05);
+    return select(mix(mid, hot, (t - 0.43) / 0.57), mix(cold, mid, t / 0.43), t < 0.43);
+}
+
+// Full PBR shading, fog and debug views. Returns linear HDR radiance and the material alpha.
 fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
+    let debug_view = u32(lights.env_rotation.z);
     let d = draws[in.draw];
     let base_tex = textureSample(t_base_color, s_material, material_uv(0u, in.uv));
     let mr_tex = textureSample(t_metallic_roughness, s_material, material_uv(1u, in.uv));
     let normal_tex = textureSample(t_normal, s_material, material_uv(2u, in.uv)).xyz;
     let occlusion_tex = textureSample(t_occlusion, s_material, material_uv(3u, in.uv)).r;
     let emissive_tex = textureSample(t_emissive, s_material, material_uv(4u, in.uv)).rgb;
+    let alpha = clamp(d.base_color.a * in.color.a * base_tex.a, 0.0, 1.0);
 
-    let base_color = d.base_color.rgb * in.color.rgb * base_tex.rgb;
-    let metallic = clamp(d.params.x * mr_tex.b, 0.0, 1.0);
+    var base_color = d.base_color.rgb * in.color.rgb * base_tex.rgb;
+    var metallic = clamp(d.params.x * mr_tex.b, 0.0, 1.0);
     let perceptual_roughness = clamp(d.params.y * mr_tex.g, 0.045, 1.0);
     let a = perceptual_roughness * perceptual_roughness;
+    if debug_view == VIEW_UNLIT {
+        return vec4<f32>(base_color, alpha);
+    }
+    if debug_view == VIEW_ROUGHNESS {
+        return vec4<f32>(srgb_decode(vec3<f32>(perceptual_roughness)), alpha);
+    }
+    if debug_view == VIEW_METALLIC {
+        return vec4<f32>(srgb_decode(vec3<f32>(metallic)), alpha);
+    }
+    if debug_view == VIEW_LIGHTING_ONLY {
+        base_color = vec3<f32>(0.6);
+        metallic = 0.0;
+    }
 
     // Normal mapping.
     var geo_n = normalize(in.normal);
@@ -376,46 +638,81 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
         tn = vec3<f32>(tn.xy * d.params.z, tn.z);
         n = normalize(t * tn.x + b * tn.y + geo_n * max(tn.z, 1e-3));
     }
+    if debug_view == VIEW_NORMALS {
+        return vec4<f32>(srgb_decode(n * 0.5 + vec3<f32>(0.5)), alpha);
+    }
 
-    let v = normalize(view.camera_pos.xyz - in.world_pos);
+    var ao = 1.0 + d.params.w * (occlusion_tex - 1.0);
+    var ssao = 1.0;
+    if use_ssao && lights.env_params.z > 0.5 {
+        ssao = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0).r;
+        ao = min(ao, ssao);
+    }
+    if debug_view == VIEW_AO {
+        return vec4<f32>(srgb_decode(vec3<f32>(ao)), alpha);
+    }
+
+    let v = view_dir_to_camera(in.world_pos);
     let n_dot_v = max(dot(n, v), 1e-4);
     let diffuse_color = base_color * (1.0 - metallic);
     let f0 = mix(vec3<f32>(0.04), base_color, metallic);
     let view_depth = -(view.view * vec4<f32>(in.world_pos, 1.0)).z;
 
-    var color = vec3<f32>(0.0);
+    var direct = vec3<f32>(0.0);
 
-    // Sun.
+    // Primary sun (cascaded shadows).
     if lights.sun_direction.w > 0.5 {
         let l = lights.sun_direction.xyz;
         let n_dot_l = dot(n, l);
         let geo_n_dot_l = dot(geo_n, l);
         if n_dot_l > 0.0 && geo_n_dot_l > -0.2 {
             let shadow = sun_shadow(in.world_pos, geo_n, clamp(geo_n_dot_l, 0.0, 1.0), view_depth);
-            color += brdf(n, v, l, diffuse_color, f0, a) * lights.sun_color.rgb * shadow;
+            direct += brdf(n, v, l, diffuse_color, f0, a) * lights.sun_color.rgb * shadow;
         }
     }
 
-    // Point lights.
-    let point_count = min(lights.counts.x, MAX_POINT_LIGHTS);
-    for (var i = 0u; i < point_count; i++) {
-        let pl = lights.points[i];
-        let to_light = pl.position_range.xyz - in.world_pos;
+    // Additional directional lights (unshadowed).
+    let dir_count = min(lights.counts.y, MAX_DIR_LIGHTS);
+    for (var i = 0u; i < dir_count; i++) {
+        let dl = lights.dir_lights[i];
+        if dot(n, dl.direction.xyz) > 0.0 {
+            direct += brdf(n, v, dl.direction.xyz, diffuse_color, f0, a) * dl.color.rgb;
+        }
+    }
+
+    // Point and spot lights.
+    let local_count = min(lights.counts.x, MAX_LOCAL_LIGHTS);
+    var reaching = 0.0;
+    for (var i = 0u; i < local_count; i++) {
+        let ll = lights.local_lights[i];
+        let to_light = ll.position_range.xyz - in.world_pos;
         let dist = length(to_light);
-        if dist < pl.position_range.w && dist > 1e-5 {
+        if dist < ll.position_range.w && dist > 1e-5 {
             let l = to_light / dist;
-            if dot(n, l) > 0.0 {
-                color += brdf(n, v, l, diffuse_color, f0, a) * pl.color.rgb * range_attenuation(dist, pl.position_range.w);
+            let cone = cone_attenuation(ll, l);
+            if cone > 0.0 {
+                reaching += 1.0;
+                if dot(n, l) > 0.0 {
+                    let shadow = local_shadow(ll, in.world_pos, geo_n, l);
+                    direct += brdf(n, v, l, diffuse_color, f0, a) * ll.color_shadow.rgb
+                        * (range_attenuation(dist, ll.position_range.w) * cone * shadow);
+                }
             }
         }
     }
+    if debug_view == VIEW_LIGHT_COMPLEXITY {
+        return vec4<f32>(srgb_decode(heat(reaching)), alpha);
+    }
+    // A fraction of the screen-space occlusion also darkens direct light (artistic control).
+    direct *= mix(1.0, ssao, clamp(lights.env_params.w, 0.0, 1.0));
 
     // Image based lighting (split sum with multiple-scattering compensation).
     let ibl_intensity = lights.env_params.x;
     let r = reflect(-v, n);
     let lod = perceptual_roughness * lights.env_params.y;
-    let radiance = textureSampleLevel(t_prefiltered, s_ibl, r, lod).rgb * ibl_intensity;
-    let irradiance = textureSampleLevel(t_irradiance, s_ibl, n, 0.0).rgb * ibl_intensity;
+    let tint = lights.env_tint.rgb * ibl_intensity;
+    let radiance = textureSampleLevel(t_prefiltered, s_ibl, env_dir(r), lod).rgb * tint;
+    let irradiance = textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
     let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0.0).rg;
     let fr = max(vec3<f32>(1.0 - perceptual_roughness), f0) - f0;
     let k_s = f0 + fr * pow(1.0 - n_dot_v, 5.0);
@@ -427,16 +724,13 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let fms_ems = fms * ems;
     let k_d = diffuse_color * (vec3<f32>(1.0) - fss_ess - fms_ems);
 
-    var ao = 1.0 + d.params.w * (occlusion_tex - 1.0);
-    if use_ssao && lights.env_params.z > 0.5 {
-        let ssao = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0).r;
-        ao = min(ao, ssao);
-    }
     let specular_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    color += (fss_ess * radiance) * specular_ao + (fms_ems + k_d) * irradiance * ao;
+    var color = direct + (fss_ess * radiance) * specular_ao + (fms_ems + k_d) * irradiance * ao;
 
-    color += d.emissive.rgb * emissive_tex;
+    if debug_view != VIEW_LIGHTING_ONLY {
+        color += d.emissive.rgb * emissive_tex;
+    }
+    color = apply_fog(color, in.world_pos);
     // Keep the HDR target (half float) finite: inf would poison bloom and tonemapping.
-    let alpha = clamp(d.base_color.a * in.color.a * base_tex.a, 0.0, 1.0);
     return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
 }

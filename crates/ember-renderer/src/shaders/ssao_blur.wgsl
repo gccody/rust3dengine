@@ -1,4 +1,6 @@
-// Depth-aware 4x4 blur of the raw SSAO term.
+// Separable bilateral blur of the raw SSAO term: a 9-tap Gaussian per direction whose
+// weights fall off with the difference in linear depth and in normal, so the noise of the
+// rotated sample spiral disappears without occlusion bleeding across silhouettes or creases.
 
 // Prefix of the SSAO parameter block (the same buffer is bound).
 struct BlurParams {
@@ -6,35 +8,50 @@ struct BlurParams {
     inv_proj: mat4x4<f32>,
 };
 
-// 4x4 depth-aware blur matching the 4x4 rotation noise tile.
 @group(0) @binding(0) var t_ao: texture_2d<f32>;
 @group(0) @binding(1) var t_blur_depth: texture_depth_2d;
 @group(0) @binding(2) var<uniform> blur_proj: BlurParams;
+@group(0) @binding(3) var t_blur_normal: texture_2d<f32>;
 
 fn linear_depth(depth: f32) -> f32 {
     let p = blur_proj.inv_proj * vec4<f32>(0.0, 0.0, depth, 1.0);
     return -p.z / p.w;
 }
 
-@fragment
-fn fs_blur(in: FullscreenOut) -> @location(0) vec4<f32> {
+fn blur(px: vec2<i32>, step: vec2<i32>) -> f32 {
     let size = vec2<i32>(textureDimensions(t_ao));
-    let px = vec2<i32>(in.position.xy);
     let center_depth = textureLoad(t_blur_depth, px, 0);
     if center_depth <= 0.0 {
-        return vec4<f32>(1.0);
+        return 1.0;
     }
     let center_z = linear_depth(center_depth);
+    let center_n = textureLoad(t_blur_normal, px, 0).xyz;
     var sum = 0.0;
     var weight = 0.0;
-    for (var y = -2; y < 2; y++) {
-        for (var x = -2; x < 2; x++) {
-            let q = clamp(px + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
-            let z = linear_depth(textureLoad(t_blur_depth, q, 0));
-            let w = select(0.0, 1.0, abs(z - center_z) <= 0.05 * center_z + 0.02);
-            sum += textureLoad(t_ao, q, 0).r * w;
-            weight += w;
+    for (var i = -3; i <= 3; i++) {
+        let q = clamp(px + step * i, vec2<i32>(0), size - vec2<i32>(1));
+        let d = textureLoad(t_blur_depth, q, 0);
+        if d <= 0.0 {
+            continue;
         }
+        let z = linear_depth(d);
+        let fi = f32(i);
+        let spatial = exp(-fi * fi / 8.0);
+        let depth_w = exp(-abs(z - center_z) / (0.02 * center_z + 0.01) * 0.5);
+        let normal_w = pow(clamp(dot(textureLoad(t_blur_normal, q, 0).xyz, center_n), 0.0, 1.0), 8.0);
+        let w = spatial * depth_w * normal_w;
+        sum += textureLoad(t_ao, q, 0).r * w;
+        weight += w;
     }
-    return vec4<f32>(select(1.0, sum / weight, weight > 0.0));
+    return select(textureLoad(t_ao, px, 0).r, sum / weight, weight > 1e-4);
+}
+
+@fragment
+fn fs_blur_h(in: FullscreenOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(blur(vec2<i32>(in.position.xy), vec2<i32>(1, 0)));
+}
+
+@fragment
+fn fs_blur_v(in: FullscreenOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(blur(vec2<i32>(in.position.xy), vec2<i32>(0, 1)));
 }

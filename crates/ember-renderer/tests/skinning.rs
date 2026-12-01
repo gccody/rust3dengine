@@ -333,6 +333,10 @@ fn invalid_deformation_input_renders_the_bind_pose() {
             draws: &draws,
             joint_matrices: &palette,
             morph_weights: &[f32::NAN, 1e30],
+            directional_lights: &[],
+            spot_lights: &[],
+            debug_view: ember_renderer::DebugView::Lit,
+            delta_time: 0.0,
             ..FrameDesc::new(camera, &settings)
         };
         let img = render(&mut renderer, &ctx, &frame, W, H);
@@ -378,6 +382,10 @@ fn morph_targets_displace_vertices() {
             sun: Some(sun()),
             draws: &draws,
             morph_weights: weights,
+            directional_lights: &[],
+            spot_lights: &[],
+            debug_view: ember_renderer::DebugView::Lit,
+            delta_time: 0.0,
             ..FrameDesc::new(camera, &settings)
         };
         render(renderer, &ctx, &frame, W, H)

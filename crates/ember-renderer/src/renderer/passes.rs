@@ -1,0 +1,1587 @@
+//! The per-frame render graph: CPU preparation (culling, batching, light selection, shadow
+//! budget, uniform uploads) and the encoding of every pass.
+//!
+//! Pass order: sun cascades and the local-light shadow atlas, depth/normal prepass (MSAA
+//! resolve), SSAO with a separable bilateral blur, forward PBR + sky + transparents (or the
+//! overdraw view), eye adaptation, bloom, tonemap/grading (+ FXAA), wireframe overlay and
+//! debug lines.
+
+use std::sync::mpsc;
+
+use glam::{Mat3, Mat4, Vec3};
+
+use super::{
+    DeformCapacity, GpuDeform, MAX_DRAW_JOINTS, MAX_MORPH_WEIGHT, Renderer, Scratch,
+    TILE_VIEW_SLOT, ViewBuffers,
+};
+use crate::color::white_balance_matrix;
+use crate::context::GpuContext;
+use crate::frame::{AlphaMode, DebugView, DrawItem, FrameDesc};
+use crate::gpu_util::LDR_FORMAT;
+use crate::lights::{LocalLightPlan, LocalShadowConfig, directional_lights, plan_local_lights};
+use crate::math::Frustum;
+use crate::mesh::Aabb;
+use crate::pipelines::OutputPipelines;
+use crate::shadow::{Cascade, CascadeParams, compute_cascades};
+use crate::targets::Targets;
+use crate::uniforms::{
+    Batch, BloomUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex, MAX_HALF,
+    MAX_SSAO_SAMPLES, SkyUniform, SortItem, SsaoUniform, TonemapUniform, UvTransformUniform,
+    ViewUniform, build_batches, clamp_radiance, merge_batches,
+};
+
+/// Largest number of indices read back at once to build a wireframe edge list.
+const MAX_WIRE_INDICES: u32 = 1 << 26;
+
+impl Renderer {
+    /// Prepares and records one frame into `encoder`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_frame(
+        &mut self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &FrameDesc<'_>,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let device = &ctx.device;
+        let shadow_settings = &frame.settings.shadows;
+        let samples = self.supported_samples(ctx, frame.settings.msaa_sample_count());
+        self.ensure_targets(device, width, height, samples);
+        self.ensure_shadow_map(
+            device,
+            shadow_settings.clamped_resolution(),
+            shadow_settings.cascade_count(),
+        );
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let plan = self.prepare_frame(ctx, frame, format, (width, height), samples, &mut scratch);
+        self.ensure_lighting_groups(device);
+        self.encode_passes(encoder, &plan, &scratch, target);
+        self.scratch = scratch;
+        self.frame_index = self.frame_index.wrapping_add(1);
+    }
+
+    /// CPU side of a frame: culling, batching, light selection, cascade and atlas fitting
+    /// and all buffer uploads.
+    fn prepare_frame(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        samples: u32,
+        scratch: &mut Scratch,
+    ) -> FramePlan {
+        let device = &ctx.device;
+        let settings = frame.settings;
+        let shadow_settings = &settings.shadows;
+        let debug = frame.debug_view;
+        let output = self.pipelines.output(device, format);
+        // FXAA reads an sRGB-encoded intermediate written by the LDR tonemap variant.
+        let ldr_output = (settings.fxaa && !debug.is_data_view())
+            .then(|| self.pipelines.output(device, LDR_FORMAT));
+
+        let view = FrameCamera::new(&frame.camera, size.0, size.1);
+        let sun = frame
+            .sun
+            .filter(|s| s.direction.is_finite() && s.direction.length_squared() > 1e-12);
+        let sun_dir = sun.map(|s| s.direction.normalize());
+        let sun_shadows = sun.is_some_and(|s| s.cast_shadows) && shadow_settings.enabled;
+
+        let max_dimension = device.limits().max_texture_dimension_2d;
+        let local_config = (shadow_settings.local_shadows
+            && shadow_settings.local_shadow_budget() > 0)
+            .then(|| {
+                let (atlas, tile, per_row) = shadow_settings.local_atlas_layout(max_dimension);
+                LocalShadowConfig {
+                    budget: shadow_settings.local_shadow_budget(),
+                    atlas,
+                    tile,
+                    per_row,
+                    pcf_radius: finite_or(shadow_settings.pcf_radius, 1.5).clamp(0.0, 16.0),
+                    depth_bias: finite_or(shadow_settings.depth_bias, 1.0).clamp(0.0, 64.0),
+                    normal_bias: finite_or(shadow_settings.normal_bias, 1.5).clamp(0.0, 64.0),
+                }
+            });
+        let local = plan_local_lights(
+            frame.point_lights,
+            frame.spot_lights,
+            &view.frustum,
+            view.position,
+            local_config.as_ref(),
+        );
+        let collect_casters = sun_shadows || !local.views.is_empty();
+
+        let (main_batches, transparent_batches) =
+            self.collect_draws(device, frame, &view, collect_casters, scratch);
+        self.pipelines.ensure_mesh(device, false, samples);
+        if scratch.any_deformed {
+            self.pipelines.ensure_mesh(device, true, samples);
+        }
+        match debug {
+            DebugView::Overdraw => {
+                self.pipelines.ensure_overdraw(device, false, samples);
+                if scratch.any_deformed {
+                    self.pipelines.ensure_overdraw(device, true, samples);
+                }
+            }
+            DebugView::Wireframe => {
+                self.pipelines.ensure_wire(device, format, false);
+                if scratch.any_deformed {
+                    self.pipelines.ensure_wire(device, format, true);
+                }
+                self.prepare_wireframes(ctx, &scratch.drawn_meshes);
+            }
+            _ => {}
+        }
+
+        let mut cascades = Vec::new();
+        let mut cascade_batches = Vec::new();
+        if let (true, Some(dir)) = (sun_shadows, sun_dir) {
+            let caster_min_depth = scratch
+                .casters
+                .iter()
+                .flat_map(|(_, aabb)| aabb.corners())
+                .map(|c| c.dot(dir))
+                .reduce(f32::min);
+            cascades = compute_cascades(&CascadeParams {
+                view: view.view,
+                fov_y: view.fov,
+                aspect: view.aspect,
+                near: view.near,
+                shadow_far: view
+                    .far
+                    .min(finite_or(shadow_settings.max_distance, 100.0).max(view.near * 2.0)),
+                light_dir: dir,
+                count: shadow_settings.cascade_count(),
+                resolution: self.shadow_map.resolution,
+                split_lambda: shadow_settings.split_lambda,
+                caster_min_depth,
+                ortho_half_height: view.ortho_half_height,
+            });
+            for cascade in &cascades {
+                let cf = Frustum::from_view_proj(&cascade.view_proj);
+                scratch.cascade_items.clear();
+                scratch.cascade_items.extend(
+                    scratch
+                        .casters
+                        .iter()
+                        .filter(|(_, aabb)| cf.intersects_aabb(aabb))
+                        .map(|(item, _)| *item),
+                );
+                cascade_batches.push(build_batches(
+                    &mut scratch.cascade_items,
+                    &mut scratch.instances,
+                ));
+            }
+        }
+        let mut tile_batches = Vec::with_capacity(local.views.len());
+        for tile in &local.views {
+            scratch.cascade_items.clear();
+            scratch.cascade_items.extend(
+                scratch
+                    .casters
+                    .iter()
+                    .filter(|(_, aabb)| {
+                        aabb_sphere_overlap(aabb, tile.light_position, tile.light_range)
+                            && tile.frustum.intersects_aabb(aabb)
+                    })
+                    .map(|(item, _)| *item),
+            );
+            tile_batches.push(build_batches(
+                &mut scratch.cascade_items,
+                &mut scratch.instances,
+            ));
+        }
+        // The atlas is allocated the first time a tile is needed and then kept (lights that
+        // flicker in and out of view must not reallocate it every frame); it is resized when
+        // the atlas setting changes, and released when local shadows are switched off.
+        let atlas_size = match (&local_config, local.views.is_empty()) {
+            (Some(cfg), false) => cfg.atlas,
+            (Some(_), true) => self.shadow_atlas.size,
+            (None, _) => 1,
+        };
+        self.ensure_shadow_atlas(device, atlas_size);
+
+        self.upload_draws(ctx, scratch);
+        self.upload_views(ctx, &view, &cascades, &local);
+        self.upload_lights(
+            ctx,
+            frame,
+            &LightInputs {
+                sun: sun.zip(sun_dir),
+                cascades: &cascades,
+                local: &local,
+                atlas_size,
+            },
+        );
+        let post = self.upload_post_params(ctx, frame, &view);
+        let (depth_line_vertices, line_vertices) = self.upload_lines(ctx, frame, scratch);
+
+        FramePlan {
+            output,
+            ldr_output,
+            samples,
+            debug,
+            main_batches,
+            transparent_batches,
+            cascade_batches,
+            tile_batches,
+            tile_viewports: local.views.iter().map(|v| v.viewport).collect(),
+            ssao_enabled: settings.ssao.enabled,
+            bloom_active: post.bloom_active,
+            auto_exposure: post.auto_exposure,
+            show_skybox: settings.show_skybox,
+            clear_color: if debug.is_data_view() {
+                Vec3::ZERO
+            } else if settings.clear_color.is_finite() {
+                clamp_radiance(settings.clear_color)
+            } else {
+                Vec3::ZERO
+            },
+            format,
+            depth_line_vertices,
+            line_vertices,
+        }
+    }
+
+    /// Builds the wireframe edge lists of the given meshes that do not have one yet: their
+    /// index buffers are read back once (a stall acceptable for a debug view).
+    fn prepare_wireframes(&mut self, ctx: &GpuContext, meshes: &[usize]) {
+        let device = &ctx.device;
+        let mut pending: Vec<(usize, wgpu::Buffer, u32)> = Vec::new();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wireframe index readback"),
+        });
+        for &index in meshes {
+            if pending.iter().any(|(i, _, _)| *i == index) {
+                continue;
+            }
+            let Some(mesh) = self.meshes.get_index(index as u32) else {
+                continue;
+            };
+            if mesh.wire_tried {
+                continue;
+            }
+            let Some(source) = &mesh.index else {
+                continue;
+            };
+            if mesh.index_count == 0 || mesh.index_count > MAX_WIRE_INDICES {
+                continue;
+            }
+            let bytes = u64::from(mesh.index_count) * 4;
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wireframe index staging"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(source, 0, &staging, 0, bytes);
+            pending.push((index, staging, mesh.index_count));
+        }
+        if pending.is_empty() {
+            return;
+        }
+        // One attempt per mesh: a failed or degenerate mesh never stalls later frames.
+        for (index, _, _) in &pending {
+            if let Some(mesh) = self.meshes.get_index_mut(*index as u32) {
+                mesh.wire_tried = true;
+            }
+        }
+        ctx.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        for (i, (_, staging, _)) in pending.iter().enumerate() {
+            let tx = tx.clone();
+            staging.map_async(wgpu::MapMode::Read, .., move |result| {
+                // The receiver only disappears if this function already returned.
+                let _ = tx.send((i, result.is_ok()));
+            });
+        }
+        drop(tx);
+        if let Err(e) = device.poll(wgpu::PollType::wait_indefinitely()) {
+            log::warn!("wireframe readback failed: {e}");
+            return;
+        }
+        let mapped: Vec<(usize, bool)> = rx.iter().collect();
+        for (i, ok) in mapped {
+            let (mesh_index, staging, count) = &pending[i];
+            if !ok {
+                continue;
+            }
+            let edges = match staging.get_mapped_range(..) {
+                Ok(range) => {
+                    let indices: Vec<u32> = range
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .take(*count as usize)
+                        .map(|b| u32::from_le_bytes(*b))
+                        .collect();
+                    super::wire::edge_list(&indices)
+                }
+                Err(_) => continue,
+            };
+            staging.unmap();
+            if edges.is_empty() {
+                continue;
+            }
+            let buffer = wgpu::util::DeviceExt::create_buffer_init(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("wireframe edges"),
+                    contents: bytemuck::cast_slice(&edges),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            );
+            if let Some(mesh) = self.meshes.get_index_mut(*mesh_index as u32) {
+                mesh.wire = Some((buffer, edges.len() as u32));
+            }
+        }
+    }
+
+    /// Fills the draw data, culls against the camera and collects shadow casters
+    /// (for the sun cascades and the local shadow atlas).
+    /// Returns the opaque/masked batches and the back-to-front sorted transparent batches.
+    fn collect_draws(
+        &mut self,
+        device: &wgpu::Device,
+        frame: &FrameDesc<'_>,
+        view: &FrameCamera,
+        collect_casters: bool,
+        scratch: &mut Scratch,
+    ) -> (Vec<Batch>, Vec<Batch>) {
+        scratch.draws.clear();
+        scratch.instances.clear();
+        scratch.visible.clear();
+        scratch.transparent.clear();
+        scratch.casters.clear();
+        scratch.drawn_meshes.clear();
+        scratch.material_keys.clear();
+        scratch.material_lookup.clear();
+        scratch.joints.clear();
+        scratch.morph_weights.clear();
+        scratch.any_deformed = false;
+        let mut uv_uniforms: Vec<UvTransformUniform> = Vec::new();
+        let mut bad_deform = false;
+        // The per-frame palette and weight buffers are bound whole: keep them within the
+        // device's storage binding limit; half of it, because they grow to the next power of
+        // two (draws beyond it render undeformed).
+        let binding_limit = device.limits().max_storage_buffer_binding_size as usize;
+        let capacity = DeformCapacity {
+            joints: binding_limit / size_of::<[[f32; 4]; 4]>() / 2,
+            weights: binding_limit / size_of::<f32>() / 2,
+        };
+        for item in frame.draws {
+            let Some(mesh) = self.meshes.get(item.mesh.index, item.mesh.generation) else {
+                continue;
+            };
+            let Some(aabb) = mesh.aabb else { continue };
+            if mesh.index_count == 0 || !item.transform.is_finite() {
+                continue;
+            }
+            let mut gpu_draw = GpuDraw::new(item);
+            let (local, deformed) = match (&mesh.deform, item.deform) {
+                (Some(deform), Some(_)) => {
+                    match Self::prepare_deform(frame, item, deform, aabb, scratch, capacity) {
+                        // Nothing to skin or morph (e.g. an empty palette): rigid.
+                        Some((_, [_, 0, _, 0])) => (aabb, false),
+                        Some((bounds, words)) => {
+                            gpu_draw.deform = words;
+                            (bounds, true)
+                        }
+                        None => {
+                            bad_deform = true;
+                            (aabb, false)
+                        }
+                    }
+                }
+                _ => (aabb, false),
+            };
+            scratch.any_deformed |= deformed;
+            let world = local.transformed(&item.transform);
+            let draw_index = scratch.draws.len() as u32;
+            scratch.draws.push(gpu_draw);
+            let key = item.material.material_key();
+            let material = *scratch.material_lookup.entry(key).or_insert_with(|| {
+                scratch.material_keys.push(key);
+                uv_uniforms.push(UvTransformUniform::new(&item.material));
+                scratch.material_keys.len() - 1
+            });
+            let blend = item.material.alpha_mode == AlphaMode::Blend;
+            let masked = matches!(item.material.alpha_mode, AlphaMode::Mask(_));
+            let sort = SortItem {
+                double_sided: item.material.double_sided,
+                mirrored: Mat3::from_mat4(item.transform).determinant() < 0.0,
+                masked,
+                deformed,
+                material,
+                mesh: item.mesh.index as usize,
+                draw: draw_index,
+            };
+            if view.frustum.intersects_aabb(&world) {
+                if frame.debug_view == DebugView::Wireframe {
+                    scratch.drawn_meshes.push(item.mesh.index as usize);
+                }
+                if blend {
+                    let distance = (world.center() - view.position).length_squared();
+                    scratch.transparent.push((distance, sort));
+                } else {
+                    scratch.visible.push(sort);
+                }
+            }
+            // Blended surfaces cast no shadow; masked ones cast cut-out shadows.
+            if collect_casters && item.cast_shadows && !blend {
+                // Shadow batches ignore culling mode; only masked casters need the material.
+                let caster = SortItem {
+                    double_sided: false,
+                    mirrored: false,
+                    material: if masked { material } else { 0 },
+                    ..sort
+                };
+                scratch.casters.push((caster, world));
+            }
+        }
+        if bad_deform && !self.warned_bad_deform {
+            self.warned_bad_deform = true;
+            log::warn!(
+                "draws with out-of-range or non-finite joint matrices (or beyond the per-frame deformation capacity) were rendered undeformed"
+            );
+        }
+        for (key, uv) in scratch.material_keys.iter().zip(&uv_uniforms) {
+            self.ensure_material_group(device, *key, uv);
+        }
+        let main = build_batches(&mut scratch.visible, &mut scratch.instances);
+        // Back to front; ties keep submission order so the result is deterministic.
+        scratch
+            .transparent
+            .sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.draw.cmp(&b.1.draw)));
+        scratch.sorted_transparent.clear();
+        scratch
+            .sorted_transparent
+            .extend(scratch.transparent.iter().map(|(_, item)| *item));
+        let transparent = merge_batches(&scratch.sorted_transparent, &mut scratch.instances);
+        (main, transparent)
+    }
+
+    /// Copies a draw's joint palette and morph weights into the frame buffers. Returns the
+    /// deformed mesh-space bounds and the draw's deform words, or `None` when the joint range
+    /// is invalid or the frame's buffers are full (the draw then renders undeformed).
+    fn prepare_deform(
+        frame: &FrameDesc<'_>,
+        item: &DrawItem,
+        deform: &GpuDeform,
+        aabb: Aabb,
+        scratch: &mut Scratch,
+        capacity: DeformCapacity,
+    ) -> Option<(Aabb, [u32; 4])> {
+        let request = item.deform?;
+        let joints_needed = if deform.skinned {
+            request.joint_count as usize
+        } else {
+            0
+        };
+        if scratch.joints.len() + joints_needed > capacity.joints
+            || scratch.morph_weights.len() + deform.morph_targets as usize > capacity.weights
+        {
+            return None;
+        }
+        let joint_offset = scratch.joints.len();
+        let mut joint_count = 0;
+        if deform.skinned && request.joint_count > 0 {
+            if request.joint_count > MAX_DRAW_JOINTS {
+                return None;
+            }
+            let start = request.joint_offset as usize;
+            let end = start.checked_add(request.joint_count as usize)?;
+            let palette = frame.joint_matrices.get(start..end)?;
+            if !palette.iter().all(Mat4::is_finite) {
+                return None;
+            }
+            scratch
+                .joints
+                .extend(palette.iter().map(Mat4::to_cols_array_2d));
+            joint_count = request.joint_count;
+        }
+        let weight_offset = scratch.morph_weights.len();
+        let targets = deform.morph_targets as usize;
+        if targets > 0 {
+            let start = request.weight_offset as usize;
+            let given = start
+                .checked_add(request.weight_count as usize)
+                .and_then(|end| frame.morph_weights.get(start..end))
+                .unwrap_or(&[]);
+            scratch.morph_weights.extend((0..targets).map(|i| {
+                let w = given.get(i).copied().unwrap_or(0.0);
+                if w.is_finite() {
+                    w.clamp(-MAX_MORPH_WEIGHT, MAX_MORPH_WEIGHT)
+                } else {
+                    0.0
+                }
+            }));
+        }
+        let bounds = deform.bounds(
+            aabb,
+            &scratch.joints[joint_offset..],
+            &scratch.morph_weights[weight_offset..],
+        );
+        Some((
+            bounds,
+            [
+                joint_offset as u32,
+                joint_count,
+                weight_offset as u32,
+                deform.morph_targets,
+            ],
+        ))
+    }
+
+    fn material_group(&self, scratch: &Scratch, material: usize) -> &wgpu::BindGroup {
+        self.material_groups
+            .get(&scratch.material_keys[material])
+            .expect("material bind groups are created before encoding")
+    }
+
+    fn upload_draws(&mut self, ctx: &GpuContext, scratch: &Scratch) {
+        let (device, queue) = (&ctx.device, &ctx.queue);
+        let draw_bytes: &[u8] = bytemuck::cast_slice(&scratch.draws);
+        let instance_bytes: &[u8] = bytemuck::cast_slice(&scratch.instances);
+        let joint_bytes: &[u8] = bytemuck::cast_slice(&scratch.joints);
+        let weight_bytes: &[u8] = bytemuck::cast_slice(&scratch.morph_weights);
+        let grew_draws = self.draw_buffer.ensure(device, draw_bytes.len() as u64);
+        let grew_instances = self
+            .instance_buffer
+            .ensure(device, instance_bytes.len() as u64);
+        let grew_joints = self.joint_buffer.ensure(device, joint_bytes.len() as u64);
+        let grew_weights = self
+            .morph_weight_buffer
+            .ensure(device, weight_bytes.len() as u64);
+        if grew_draws || grew_instances || grew_joints || grew_weights {
+            self.view_group = Self::create_view_group(
+                device,
+                &self.pipelines,
+                &ViewBuffers {
+                    view: &self.view_buffer,
+                    draws: &self.draw_buffer.buffer,
+                    instances: &self.instance_buffer.buffer,
+                    joints: &self.joint_buffer.buffer,
+                    morph_weights: &self.morph_weight_buffer.buffer,
+                },
+            );
+        }
+        for (buffer, bytes) in [
+            (&self.draw_buffer.buffer, draw_bytes),
+            (&self.instance_buffer.buffer, instance_bytes),
+            (&self.joint_buffer.buffer, joint_bytes),
+            (&self.morph_weight_buffer.buffer, weight_bytes),
+        ] {
+            if !bytes.is_empty() {
+                queue.write_buffer(buffer, 0, bytes);
+            }
+        }
+    }
+
+    /// Uploads debug lines (depth-tested first, then overlay lines). Returns
+    /// `(depth-tested vertex count, total vertex count)`.
+    fn upload_lines(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        scratch: &mut Scratch,
+    ) -> (u32, u32) {
+        scratch.lines.clear();
+        let mut depth_tested_vertices = 0;
+        for depth_tested in [true, false] {
+            for line in frame
+                .debug_lines
+                .iter()
+                .filter(|l| l.depth_test == depth_tested)
+            {
+                if !(line.a.is_finite() && line.b.is_finite() && line.color.is_finite()) {
+                    continue;
+                }
+                let color = line.color.to_array();
+                scratch.lines.push(LineVertex {
+                    position: line.a.to_array(),
+                    color,
+                });
+                scratch.lines.push(LineVertex {
+                    position: line.b.to_array(),
+                    color,
+                });
+            }
+            if depth_tested {
+                depth_tested_vertices = scratch.lines.len() as u32;
+            }
+        }
+        let total = scratch.lines.len() as u32;
+        if total > 0 {
+            let bytes: &[u8] = bytemuck::cast_slice(&scratch.lines);
+            self.line_buffer.ensure(&ctx.device, bytes.len() as u64);
+            ctx.queue.write_buffer(&self.line_buffer.buffer, 0, bytes);
+        }
+        (depth_tested_vertices, total)
+    }
+
+    fn upload_views(
+        &self,
+        ctx: &GpuContext,
+        view: &FrameCamera,
+        cascades: &[Cascade],
+        local: &LocalLightPlan,
+    ) {
+        let main_view = ViewUniform::new(
+            view.view,
+            view.proj,
+            view.position,
+            view.ortho_half_height.is_some(),
+            view.width,
+            view.height,
+        );
+        ctx.queue
+            .write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&main_view));
+        let slots = cascades
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i as u64 + 1, c.view_proj))
+            .chain(
+                local
+                    .views
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (TILE_VIEW_SLOT + i as u64, t.view_proj)),
+            );
+        for (slot, view_proj) in slots {
+            ctx.queue.write_buffer(
+                &self.view_buffer,
+                self.view_stride * slot,
+                bytemuck::bytes_of(&ViewUniform::from_view_proj(view_proj)),
+            );
+        }
+    }
+
+    fn upload_lights(&self, ctx: &GpuContext, frame: &FrameDesc<'_>, input: &LightInputs<'_>) {
+        let settings = frame.settings;
+        let shadow_settings = &settings.shadows;
+        let mut lights: LightsUniform = bytemuck::Zeroable::zeroed();
+        let mut fog: FogUniform = bytemuck::Zeroable::zeroed();
+        if let Some((sun, dir)) = input.sun {
+            let color = if sun.color.is_finite() && sun.intensity.is_finite() {
+                clamp_radiance(sun.color.max(Vec3::ZERO) * sun.intensity.max(0.0))
+            } else {
+                Vec3::ZERO
+            };
+            lights.sun_direction = (-dir).extend(1.0).to_array();
+            lights.sun_color = color
+                .extend(if input.cascades.is_empty() { 0.0 } else { 1.0 })
+                .to_array();
+            fog.sun_direction = (-dir).extend(1.0).to_array();
+            fog.sun_color = color.extend(0.0).to_array();
+        }
+        let mut splits = [f32::MAX; 4];
+        let mut texels = [0.0; 4];
+        let mut biases = [0.0; 4];
+        for (i, c) in input.cascades.iter().enumerate() {
+            lights.cascade_view_proj[i] = c.view_proj.to_cols_array_2d();
+            splits[i] = c.split_far;
+            texels[i] = c.texel_world_size;
+            biases[i] = finite_or(shadow_settings.depth_bias, 1.0).max(0.0) * c.texel_world_size
+                / c.depth_range.max(1e-6);
+        }
+        lights.cascade_splits = splits;
+        lights.cascade_texel = texels;
+        lights.cascade_bias = biases;
+        let shadow_end = input.cascades.last().map_or(0.0, |c| c.split_far);
+        lights.shadow_params = [
+            finite_or(shadow_settings.normal_bias, 1.5).max(0.0),
+            finite_or(shadow_settings.pcf_radius, 1.5).clamp(0.0, 16.0),
+            input.cascades.len() as f32,
+            1.0 / self.shadow_map.resolution as f32,
+        ];
+        lights.shadow_fade = [shadow_end * 0.9, shadow_end, 0.0, 0.0];
+        let debug = frame.debug_view;
+        let ibl = finite_or(settings.ibl_intensity, 1.0).clamp(0.0, MAX_HALF);
+        lights.env_params = [
+            ibl,
+            (self.environment.prefiltered_mips - 1) as f32,
+            if settings.ssao.enabled { 1.0 } else { 0.0 },
+            finite_or(settings.ssao.direct_lighting_strength, 0.0).clamp(0.0, 1.0),
+        ];
+        let rotation = finite_or(settings.environment_rotation, 0.0);
+        let tint = sanitized_color(settings.sky_tint, Vec3::ONE, 64.0);
+        lights.env_rotation = [
+            rotation.cos(),
+            rotation.sin(),
+            debug.shader_id() as f32,
+            0.0,
+        ];
+        lights.env_tint = tint.extend(0.0).to_array();
+        let dirs = directional_lights(frame.directional_lights);
+        lights.counts = [input.local.lights.len() as u32, dirs.len() as u32, 0, 0];
+        lights.local_shadow = [
+            finite_or(shadow_settings.pcf_radius, 1.5).clamp(0.0, 16.0),
+            1.0 / input.atlas_size.max(1) as f32,
+            0.0,
+            0.0,
+        ];
+        lights.dir_lights[..dirs.len()].copy_from_slice(&dirs);
+        lights.local_lights[..input.local.lights.len()].copy_from_slice(&input.local.lights);
+        lights.shadow_tiles[..input.local.tiles.len()].copy_from_slice(&input.local.tiles);
+        ctx.queue
+            .write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&lights));
+
+        let f = &settings.fog;
+        let start = finite_or(f.start, 0.0).clamp(0.0, 1e7);
+        let fog_on = f.enabled && !debug.is_data_view();
+        fog.color_mode = sanitized_color(f.color, Vec3::splat(0.5), MAX_HALF)
+            .extend(f.mode.shader_id())
+            .to_array();
+        fog.params = [
+            finite_or(f.density, 0.0).clamp(0.0, 100.0),
+            start,
+            finite_or(f.end, start + 100.0).clamp(start + 1e-3, 1e8),
+            finite_or(f.max_opacity, 1.0).clamp(0.0, 1.0),
+        ];
+        fog.height = [
+            if f.height_fog { 1.0 } else { 0.0 },
+            finite_or(f.height, 0.0).clamp(-1e7, 1e7),
+            finite_or(f.height_density, 0.0).clamp(0.0, 100.0),
+            finite_or(f.height_falloff, 0.2).clamp(1e-4, 100.0),
+        ];
+        fog.extra = [
+            if fog_on { 1.0 } else { 0.0 },
+            finite_or(f.sky_tint, 0.0).clamp(0.0, 1.0),
+            finite_or(f.sun_scattering, 0.0).clamp(0.0, 100.0),
+            finite_or(f.sky_amount, 1.0).clamp(0.0, 1.0),
+        ];
+        ctx.queue
+            .write_buffer(&self.fog_buffer, 0, bytemuck::bytes_of(&fog));
+        let sky_intensity = finite_or(settings.sky_intensity, 1.0).clamp(0.0, MAX_HALF);
+        ctx.queue.write_buffer(
+            &self.sky_buffer,
+            0,
+            bytemuck::bytes_of(&SkyUniform {
+                params: [
+                    (ibl * sky_intensity).min(MAX_HALF),
+                    rotation.cos(),
+                    rotation.sin(),
+                    if debug.is_data_view() { 1.0 } else { 0.0 },
+                ],
+                tint: tint.extend(ibl).to_array(),
+            }),
+        );
+    }
+
+    /// Uploads SSAO, bloom, eye adaptation and tonemap parameters.
+    fn upload_post_params(
+        &self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        view: &FrameCamera,
+    ) -> PostState {
+        let settings = frame.settings;
+        let queue = &ctx.queue;
+        let debug = frame.debug_view;
+        let data_view = debug.is_data_view();
+        if settings.ssao.enabled {
+            let ssao = SsaoUniform {
+                proj: view.proj.to_cols_array_2d(),
+                inv_proj: view.proj.inverse().to_cols_array_2d(),
+                params: [
+                    finite_or(settings.ssao.radius, 0.5).clamp(1e-3, 100.0),
+                    finite_or(settings.ssao.bias, 0.025).clamp(0.0, 10.0),
+                    finite_or(settings.ssao.intensity, 1.0).clamp(0.0, 16.0),
+                    settings.ssao.samples.clamp(4, MAX_SSAO_SAMPLES) as f32,
+                ],
+                screen: [
+                    view.width as f32,
+                    view.height as f32,
+                    1.0 / view.width as f32,
+                    1.0 / view.height as f32,
+                ],
+            };
+            queue.write_buffer(&self.ssao_buffer, 0, bytemuck::bytes_of(&ssao));
+        }
+        let grading = frame.camera.grading.unwrap_or(settings.grading);
+        let compensation = finite_or(grading.exposure_compensation, 0.0)
+            + finite_or(frame.camera.exposure_compensation, 0.0);
+        let exposure = (finite_or(settings.exposure, 1.0).max(0.0)
+            * 2f32.powf(compensation.clamp(-24.0, 24.0)))
+        .min(MAX_HALF);
+        let auto = &settings.auto_exposure;
+        let auto_exposure = auto.enabled && !data_view;
+        let bloom = &settings.bloom;
+        let bloom_levels = self
+            .targets
+            .as_ref()
+            .and_then(|t| t.bloom.as_ref())
+            .map_or(0, |b| b.mip_views.len());
+        let bloom_active = bloom.enabled && bloom_levels > 0 && !data_view;
+        queue.write_buffer(
+            &self.bloom_buffer,
+            0,
+            bytemuck::bytes_of(&BloomUniform {
+                params: [
+                    finite_or(bloom.threshold, 1.0).max(0.0),
+                    finite_or(bloom.knee, 0.5).clamp(0.0, 1.0),
+                    finite_or(bloom.radius, 1.0).clamp(0.0, 8.0),
+                    exposure,
+                ],
+                auto: [if auto_exposure { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            }),
+        );
+        if auto_exposure {
+            let min_ev = finite_or(auto.min_ev, -5.0).clamp(-20.0, 20.0);
+            let max_ev = finite_or(auto.max_ev, 5.0).clamp(min_ev, 20.0);
+            let low = finite_or(auto.low_percent, 0.1).clamp(0.0, 0.99);
+            let high = finite_or(auto.high_percent, 0.9).clamp(low + 0.01, 1.0);
+            let dt = frame.delta_time;
+            let instant = !(dt.is_finite() && dt > 0.0);
+            queue.write_buffer(
+                &self.exposure_params_buffer,
+                0,
+                bytemuck::bytes_of(&ExposureUniform {
+                    range: [min_ev, max_ev, low, high],
+                    adapt: [
+                        finite_or(auto.speed_up, 3.0).clamp(0.0, 100.0),
+                        finite_or(auto.speed_down, 1.0).clamp(0.0, 100.0),
+                        if instant { 0.0 } else { dt.min(10.0) },
+                        if instant { 1.0 } else { 0.0 },
+                    ],
+                }),
+            );
+        }
+        let wb = white_balance_matrix(grading.temperature, grading.tint);
+        let col = |i: usize| wb.col(i).extend(0.0).to_array();
+        let (lut_strength, lut_size, lut_min, lut_scale) = match self.lut {
+            Some(info) => (
+                finite_or(grading.lut_strength, 1.0).clamp(0.0, 1.0),
+                info.size as f32,
+                info.domain_min,
+                Vec3::ONE / (info.domain_max - info.domain_min).max(Vec3::splat(1e-6)),
+            ),
+            None => (0.0, 2.0, Vec3::ZERO, Vec3::ONE),
+        };
+        let clamp3 = |v: Vec3, lo: f32, hi: f32, fallback: f32| {
+            Vec3::from_array(v.to_array().map(|c| finite_or(c, fallback).clamp(lo, hi)))
+        };
+        let gamma = clamp3(grading.gamma, 0.01, 10.0, 1.0);
+        let tonemap = TonemapUniform {
+            params: [
+                exposure,
+                settings.tonemapper.shader_id() as f32,
+                finite_or(bloom.intensity, 0.0).max(0.0) / bloom_levels.max(1) as f32,
+                if bloom_active { 1.0 } else { 0.0 },
+            ],
+            white_balance: [col(0), col(1), col(2)],
+            grade: [
+                finite_or(grading.contrast, 1.0).clamp(0.0, 4.0),
+                finite_or(grading.saturation, 1.0).clamp(0.0, 4.0),
+                lut_strength,
+                lut_size,
+            ],
+            lift: clamp3(grading.lift, -1.0, 1.0, 0.0)
+                .extend(finite_or(grading.vignette_intensity, 0.0).clamp(0.0, 1.0))
+                .to_array(),
+            inv_gamma: (Vec3::ONE / gamma)
+                .extend(finite_or(grading.vignette_smoothness, 0.5).clamp(0.01, 1.0))
+                .to_array(),
+            gain: clamp3(grading.gain, 0.0, 16.0, 1.0)
+                .extend(finite_or(grading.chromatic_aberration, 0.0).clamp(0.0, 1.0))
+                .to_array(),
+            misc: [
+                finite_or(grading.grain_intensity, 0.0).clamp(0.0, 1.0),
+                (self.frame_index % 4096) as f32,
+                if auto_exposure { 1.0 } else { 0.0 },
+                debug.shader_id() as f32,
+            ],
+            lut_min: lut_min.extend(0.0).to_array(),
+            lut_scale: lut_scale.extend(0.0).to_array(),
+        };
+        queue.write_buffer(&self.tonemap_buffer, 0, bytemuck::bytes_of(&tonemap));
+        PostState {
+            bloom_active,
+            auto_exposure,
+        }
+    }
+
+    /// Records every pass of the frame.
+    fn encode_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        scratch: &Scratch,
+        target: &wgpu::TextureView,
+    ) {
+        let targets = self.targets.as_ref().expect("targets created");
+        self.encode_shadows(encoder, plan, scratch);
+        self.encode_prepass(encoder, plan, scratch, targets);
+        self.encode_ssao(encoder, plan, targets);
+        self.encode_forward(encoder, plan, scratch, targets);
+        if plan.auto_exposure {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("eye adaptation"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.exposure);
+            pass.set_bind_group(0, &targets.exposure_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        self.encode_bloom(encoder, plan, targets);
+        self.encode_output(encoder, plan, targets, target);
+    }
+
+    /// Draws depth-only shadow batches with the shadow pipelines.
+    fn draw_shadow_batches(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batches: &[Batch],
+        scratch: &Scratch,
+    ) {
+        let mut current: Option<(bool, bool)> = None;
+        for batch in batches {
+            let Some(set) = self.pipelines.shadow(batch.deformed) else {
+                continue;
+            };
+            let state = (batch.masked, batch.deformed);
+            if current != Some(state) {
+                pass.set_pipeline(if batch.masked {
+                    &set.shadow_mask
+                } else {
+                    &set.shadow
+                });
+                current = Some(state);
+            }
+            if batch.masked {
+                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+            }
+            self.draw_batch(pass, batch);
+        }
+    }
+
+    fn encode_shadows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        scratch: &Scratch,
+    ) {
+        for (i, batches) in plan.cascade_batches.iter().enumerate() {
+            let mut pass = depth_pass(
+                encoder,
+                "shadow cascade pass",
+                &self.shadow_map.layer_views[i],
+                1.0,
+            );
+            let offset = (self.view_stride * (i as u64 + 1)) as u32;
+            pass.set_bind_group(0, &self.view_group, &[offset]);
+            self.draw_shadow_batches(&mut pass, batches, scratch);
+        }
+        if plan.tile_batches.is_empty() {
+            return;
+        }
+        // One pass over the whole atlas: each tile is a viewport.
+        let mut pass = depth_pass(
+            encoder,
+            "local shadow atlas pass",
+            &self.shadow_atlas.view,
+            1.0,
+        );
+        for (i, (batches, viewport)) in plan
+            .tile_batches
+            .iter()
+            .zip(&plan.tile_viewports)
+            .enumerate()
+        {
+            let (x, y, size) = *viewport;
+            pass.set_viewport(x as f32, y as f32, size as f32, size as f32, 0.0, 1.0);
+            pass.set_scissor_rect(x, y, size, size);
+            let offset = (self.view_stride * (TILE_VIEW_SLOT + i as u64)) as u32;
+            pass.set_bind_group(0, &self.view_group, &[offset]);
+            self.draw_shadow_batches(&mut pass, batches, scratch);
+        }
+    }
+
+    fn encode_prepass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        scratch: &Scratch,
+        targets: &Targets,
+    ) {
+        let (normal_view, depth_view) = match &targets.msaa {
+            Some(ms) => (&ms.normal_view, &ms.depth_view),
+            None => (&targets.normal_view, &targets.depth_view),
+        };
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("prepass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: normal_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.view_group, &[0]);
+            let mut current: Option<(bool, bool, usize)> = None;
+            for batch in &plan.main_batches {
+                let Some(set) = self.pipelines.forward(batch.deformed, plan.samples) else {
+                    continue;
+                };
+                let state = (batch.masked, batch.deformed, batch.variant());
+                if current != Some(state) {
+                    pass.set_pipeline(if batch.masked {
+                        &set.prepass_mask[batch.variant()]
+                    } else {
+                        &set.prepass[batch.variant()]
+                    });
+                    current = Some(state);
+                }
+                if batch.masked {
+                    pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                }
+                self.draw_batch(&mut pass, batch);
+            }
+        }
+        if let Some(ms) = &targets.msaa {
+            // Nearest-sample resolve of depth and normals for SSAO, lines and wireframe.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("msaa depth/normal resolve"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.normal_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipelines.resolve);
+            pass.set_bind_group(0, &ms.resolve_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    fn encode_ssao(&self, encoder: &mut wgpu::CommandEncoder, plan: &FramePlan, targets: &Targets) {
+        let clear_white = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
+        if plan.ssao_enabled {
+            fullscreen_pass(
+                encoder,
+                "ssao pass",
+                &targets.ao_raw_view,
+                Some((&self.pipelines.ssao, &targets.ssao_group)),
+                clear_white,
+            );
+            fullscreen_pass(
+                encoder,
+                "ssao blur (horizontal)",
+                &targets.ao_tmp_view,
+                Some((&self.pipelines.ssao_blur_h, &targets.blur_h_group)),
+                clear_white,
+            );
+            fullscreen_pass(
+                encoder,
+                "ssao blur (vertical)",
+                &targets.ao_view,
+                Some((&self.pipelines.ssao_blur_v, &targets.blur_v_group)),
+                clear_white,
+            );
+        } else {
+            fullscreen_pass(encoder, "ssao clear", &targets.ao_view, None, clear_white);
+        }
+    }
+
+    fn encode_forward(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        scratch: &Scratch,
+        targets: &Targets,
+    ) {
+        let lighting_group = self
+            .lighting_group
+            .as_ref()
+            .expect("lighting group created");
+        let sky_group = self.sky_group.as_ref().expect("sky group created");
+        let overdraw = plan.debug == DebugView::Overdraw;
+        let clear = if overdraw {
+            Vec3::ZERO
+        } else {
+            plan.clear_color
+        };
+        let (color_view, resolve_target, depth_view, store) = match &targets.msaa {
+            Some(ms) => (
+                &ms.hdr_view,
+                Some(&targets.hdr_view),
+                &ms.depth_view,
+                wgpu::StoreOp::Discard,
+            ),
+            None => (
+                &targets.hdr_view,
+                None,
+                &targets.depth_view,
+                wgpu::StoreOp::Store,
+            ),
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("forward pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(clear.x),
+                        g: f64::from(clear.y),
+                        b: f64::from(clear.z),
+                        a: 1.0,
+                    }),
+                    store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.view_group, &[0]);
+        pass.set_bind_group(2, lighting_group, &[]);
+        if overdraw {
+            // Every surface adds one, opaque or not, with no depth test.
+            let mut current_material: Option<usize> = None;
+            for batch in plan.main_batches.iter().chain(&plan.transparent_batches) {
+                let Some(set) = self.pipelines.overdraw(batch.deformed, plan.samples) else {
+                    continue;
+                };
+                pass.set_pipeline(&set[batch.variant()]);
+                if current_material != Some(batch.material) {
+                    pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                    current_material = Some(batch.material);
+                }
+                self.draw_batch(&mut pass, batch);
+            }
+            return;
+        }
+        let mut current_pipeline: Option<(bool, usize)> = None;
+        let mut current_material: Option<usize> = None;
+        for batch in &plan.main_batches {
+            let Some(set) = self.pipelines.forward(batch.deformed, plan.samples) else {
+                continue;
+            };
+            if current_pipeline != Some((batch.deformed, batch.variant())) {
+                pass.set_pipeline(&set.main[batch.variant()]);
+                current_pipeline = Some((batch.deformed, batch.variant()));
+            }
+            if current_material != Some(batch.material) {
+                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                current_material = Some(batch.material);
+            }
+            self.draw_batch(&mut pass, batch);
+        }
+        if plan.show_skybox
+            && let Some(sky) = self.pipelines.sky(plan.samples)
+        {
+            pass.set_pipeline(sky);
+            pass.set_bind_group(0, &self.view_group, &[0]);
+            pass.set_bind_group(1, sky_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        // Alpha-blended surfaces last, back to front over the opaque scene and the sky.
+        let mut current_pipeline: Option<(bool, usize)> = None;
+        let mut current_material: Option<usize> = None;
+        for batch in &plan.transparent_batches {
+            let Some(set) = self.pipelines.forward(batch.deformed, plan.samples) else {
+                continue;
+            };
+            if current_pipeline != Some((batch.deformed, batch.variant())) {
+                pass.set_pipeline(&set.blend[batch.variant()]);
+                current_pipeline = Some((batch.deformed, batch.variant()));
+            }
+            if current_material != Some(batch.material) {
+                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                current_material = Some(batch.material);
+            }
+            self.draw_batch(&mut pass, batch);
+        }
+    }
+
+    fn encode_bloom(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        targets: &Targets,
+    ) {
+        if let (true, Some(chain)) = (plan.bloom_active, targets.bloom.as_ref()) {
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            fullscreen_pass(
+                encoder,
+                "bloom prefilter",
+                &chain.mip_views[0],
+                Some((&self.pipelines.bloom_prefilter, &chain.prefilter_group)),
+                clear,
+            );
+            for mip in 1..chain.mip_views.len() {
+                fullscreen_pass(
+                    encoder,
+                    "bloom downsample",
+                    &chain.mip_views[mip],
+                    Some((&self.pipelines.bloom_downsample, &chain.mip_groups[mip - 1])),
+                    clear,
+                );
+            }
+            for mip in (0..chain.mip_views.len().saturating_sub(1)).rev() {
+                fullscreen_pass(
+                    encoder,
+                    "bloom upsample",
+                    &chain.mip_views[mip],
+                    Some((&self.pipelines.bloom_upsample, &chain.mip_groups[mip + 1])),
+                    wgpu::LoadOp::Load,
+                );
+            }
+        }
+    }
+
+    /// Tonemapping (+ FXAA) into the output target, then the wireframe overlay and debug
+    /// lines on top.
+    fn encode_output(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        targets: &Targets,
+        target: &wgpu::TextureView,
+    ) {
+        let output = &plan.output;
+        let tonemap_group = self.tonemap_group.as_ref().expect("tonemap group created");
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        if let Some(ldr) = &plan.ldr_output {
+            fullscreen_pass(
+                encoder,
+                "tonemap pass",
+                &targets.ldr_view,
+                Some((&ldr.tonemap, tonemap_group)),
+                clear,
+            );
+            fullscreen_pass(
+                encoder,
+                "fxaa pass",
+                target,
+                Some((&output.fxaa, &targets.fxaa_group)),
+                clear,
+            );
+        } else {
+            fullscreen_pass(
+                encoder,
+                "tonemap pass",
+                target,
+                Some((&output.tonemap, tonemap_group)),
+                clear,
+            );
+        }
+
+        let wireframe = plan.debug == DebugView::Wireframe;
+        if plan.line_vertices == 0 && !wireframe {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("overlay (wireframe, debug lines)"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.view_group, &[0]);
+        if wireframe {
+            for batch in plan.main_batches.iter().chain(&plan.transparent_batches) {
+                let Some(pipeline) = self.pipelines.wire(plan.format, batch.deformed) else {
+                    continue;
+                };
+                pass.set_pipeline(pipeline);
+                self.draw_wire_batch(&mut pass, batch);
+            }
+        }
+        if plan.line_vertices == 0 {
+            return;
+        }
+        pass.set_vertex_buffer(0, self.line_buffer.buffer.slice(..));
+        if plan.depth_line_vertices > 0 {
+            pass.set_pipeline(&output.lines_depth);
+            pass.draw(0..plan.depth_line_vertices, 0..1);
+        }
+        if plan.line_vertices > plan.depth_line_vertices {
+            pass.set_pipeline(&output.lines_overlay);
+            pass.draw(plan.depth_line_vertices..plan.line_vertices, 0..1);
+        }
+    }
+
+    /// Binds a batch's mesh (and deformation inputs) and draws its instances.
+    fn draw_batch(&self, pass: &mut wgpu::RenderPass<'_>, batch: &Batch) {
+        let Some(mesh) = self.meshes.get_index(batch.mesh as u32) else {
+            return;
+        };
+        let (Some(vertex), Some(index)) = (&mesh.vertex, &mesh.index) else {
+            return;
+        };
+        if batch.deformed {
+            let Some(deform) = &mesh.deform else {
+                return;
+            };
+            pass.set_vertex_buffer(1, deform.skin_stream.slice(..));
+            pass.set_bind_group(3, &deform.group, &[]);
+        }
+        pass.set_vertex_buffer(0, vertex.slice(..));
+        pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(
+            0..mesh.index_count,
+            0,
+            batch.first..batch.first + batch.count,
+        );
+    }
+
+    /// Draws a batch's wireframe edge list (skipped until the edge list exists).
+    fn draw_wire_batch(&self, pass: &mut wgpu::RenderPass<'_>, batch: &Batch) {
+        let Some(mesh) = self.meshes.get_index(batch.mesh as u32) else {
+            return;
+        };
+        let (Some(vertex), Some((wire, count))) = (&mesh.vertex, &mesh.wire) else {
+            return;
+        };
+        if batch.deformed {
+            let Some(deform) = &mesh.deform else {
+                return;
+            };
+            pass.set_vertex_buffer(1, deform.skin_stream.slice(..));
+            pass.set_bind_group(3, &deform.group, &[]);
+        }
+        pass.set_vertex_buffer(0, vertex.slice(..));
+        pass.set_index_buffer(wire.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..*count, 0, batch.first..batch.first + batch.count);
+    }
+}
+
+/// Inputs of [`Renderer::upload_lights`].
+struct LightInputs<'a> {
+    sun: Option<(crate::frame::DirectionalLightDesc, Vec3)>,
+    cascades: &'a [Cascade],
+    local: &'a LocalLightPlan,
+    atlas_size: u32,
+}
+
+/// Post-processing decisions of a frame.
+struct PostState {
+    bloom_active: bool,
+    auto_exposure: bool,
+}
+
+/// Everything the pass encoders need, produced by [`Renderer::prepare_frame`].
+struct FramePlan {
+    output: OutputPipelines,
+    ldr_output: Option<OutputPipelines>,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    debug: DebugView,
+    main_batches: Vec<Batch>,
+    /// Alpha-blended draws, back to front.
+    transparent_batches: Vec<Batch>,
+    cascade_batches: Vec<Vec<Batch>>,
+    /// Caster batches of each local shadow atlas tile.
+    tile_batches: Vec<Vec<Batch>>,
+    /// Pixel viewport `(x, y, size)` of each tile.
+    tile_viewports: Vec<(u32, u32, u32)>,
+    ssao_enabled: bool,
+    bloom_active: bool,
+    auto_exposure: bool,
+    show_skybox: bool,
+    clear_color: Vec3,
+    depth_line_vertices: u32,
+    line_vertices: u32,
+}
+
+/// Sanitized camera matrices for one frame.
+struct FrameCamera {
+    view: Mat4,
+    proj: Mat4,
+    position: Vec3,
+    frustum: Frustum,
+    near: f32,
+    far: f32,
+    fov: f32,
+    aspect: f32,
+    ortho_half_height: Option<f32>,
+    width: u32,
+    height: u32,
+}
+
+impl FrameCamera {
+    fn new(camera: &crate::frame::CameraDesc, width: u32, height: u32) -> Self {
+        let aspect = width as f32 / height as f32;
+        let proj = camera.projection(aspect);
+        let view = if camera.view.is_finite() {
+            camera.view
+        } else {
+            Mat4::IDENTITY
+        };
+        let position = if camera.position.is_finite() {
+            camera.position
+        } else {
+            view.inverse().w_axis.truncate()
+        };
+        let (near, far, fov) = camera.sanitized();
+        Self {
+            view,
+            proj,
+            position,
+            frustum: Frustum::from_view_proj(&(proj * view)),
+            near,
+            far,
+            fov,
+            aspect,
+            ortho_half_height: camera.ortho_half_extent(),
+            width,
+            height,
+        }
+    }
+}
+
+/// Begins a depth-only pass that clears `view` to `clear`.
+fn depth_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    clear: f32,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(clear),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// Records a render pass with one color attachment, optionally drawing a fullscreen triangle.
+fn fullscreen_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    draw: Option<(&wgpu::RenderPipeline, &wgpu::BindGroup)>,
+    load: wgpu::LoadOp<wgpu::Color>,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    if let Some((pipeline, group)) = draw {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+pub(super) fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+/// A color with non-finite components replaced by the fallback's and clamped to
+/// `0..=max`.
+fn sanitized_color(c: Vec3, fallback: Vec3, max: f32) -> Vec3 {
+    Vec3::new(
+        finite_or(c.x, fallback.x),
+        finite_or(c.y, fallback.y),
+        finite_or(c.z, fallback.z),
+    )
+    .clamp(Vec3::ZERO, Vec3::splat(max))
+}
+
+/// Whether a box and a sphere overlap.
+fn aabb_sphere_overlap(aabb: &Aabb, center: Vec3, radius: f32) -> bool {
+    let closest = center.clamp(aabb.min, aabb.max);
+    (closest - center).length_squared() <= radius * radius
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizers() {
+        assert_eq!(finite_or(f32::NAN, 2.0), 2.0);
+        assert_eq!(
+            sanitized_color(Vec3::new(f32::NAN, -1.0, 1e9), Vec3::ONE, 64.0),
+            Vec3::new(1.0, 0.0, 64.0)
+        );
+        let b = Aabb::new(Vec3::ZERO, Vec3::ONE);
+        assert!(aabb_sphere_overlap(&b, Vec3::new(2.0, 0.5, 0.5), 1.0));
+        assert!(!aabb_sphere_overlap(&b, Vec3::new(2.5, 0.5, 0.5), 1.0));
+        assert!(aabb_sphere_overlap(&b, Vec3::splat(0.5), 0.01), "inside");
+    }
+}

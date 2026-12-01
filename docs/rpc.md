@@ -98,6 +98,24 @@ other component (e.g. `{"autoplay": "walk"}` or an event marker
 clip time (undoable in edit mode, a seek in play mode) and `animation.state`
 reports layers, times and crossfade weights while playing.
 
+## Look development
+
+Material assets (`.material.ron`, every field of a mesh renderer's `material`) are
+created with `material.create`, read with `material.read` and patched with
+`material.write` (only the given fields change; unknown fields are rejected). A
+mesh renderer references one through its `material_asset` field (set it with
+`component.patch`); running editors and games hot-reload edited files.
+`material.extract_gltf` turns a glTF model's materials into material assets and
+its textures into PNG files next to it (or in `out_dir`).
+
+`render.screenshot` accepts `view` to capture a debug view (`unlit`, `normals`,
+`roughness`, `metallic`, `ambient_occlusion`, `lighting_only`, `wireframe`,
+`overdraw`, `light_complexity`; `render.debug_views` lists them), e.g.
+`ember-ctl -p my_game render.screenshot '{"camera": "editor", "view": "normals"}'`.
+Fog, color grading, eye adaptation and MSAA are scene settings
+(`scene.get` / `scene.set_settings`, `environment.fog`, `environment.grading`,
+...); spot lights are the `spot_light` component.
+
 ## Methods
 
 | Method | Params | Description |
@@ -170,5 +188,10 @@ reports layers, times and crossfade weights while playing.
 | `history.redo` | — | Redo. |
 | `selection.get` | — | The selection: {id: primary id or null, ids: [all selected ids]}. |
 | `selection.set` | `id?: int\|null, ids?: [int]` | Select one entity (`id`, null clears) or several (`ids`, the last is primary). |
-| `render.screenshot` | `path?: string, width?: int, height?: int, camera?: "game"\|"editor"` | Render the active world to a PNG (absolute or project-relative path). Returns {path}. |
+| `render.screenshot` | `path?: string, width?: int, height?: int, camera?: "game"\|"editor", view?: string` | Render the active world to a PNG (absolute or project-relative path), optionally in a debug view (see render.debug_views). Returns {path}. |
+| `render.debug_views` | — | Names of the debug views accepted by render.screenshot `view` (lit, unlit, normals, ...). |
+| `material.create` | `path: string, material?: object, overwrite?: bool` | Create a .material.ron asset (fields of a mesh renderer's material; missing ones use defaults). Returns {path}. |
+| `material.read` | `path: string` | Read a material asset. Returns {path, material}. |
+| `material.write` | `path: string, material: object` | Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}. |
+| `material.extract_gltf` | `path: string, out_dir?: string, overwrite?: bool` | Extract a glTF model's materials to .material.ron files and its textures to PNGs. Returns {materials, textures}. |
 | `export.game` | `out_dir: string, player?: string` | Export a standalone game (player executable + .pak bundle). |

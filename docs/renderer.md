@@ -6,15 +6,17 @@ plain [`FrameDesc`] and calls `Renderer::render`. The renderer keeps no scene st
 frames apart from GPU resources (meshes, textures, environment).
 
 ```
-runtime / editor ──► FrameDesc { camera, sun, point_lights, draws, debug_lines, settings,
-                                joint_matrices, morph_weights }
+runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_lights, spot_lights,
+                                draws, debug_lines, settings, joint_matrices, morph_weights,
+                                debug_view, delta_time }
                           │
                           ▼
                 Renderer::render(ctx, &frame, &target_view, w, h)
                           │  (one CommandEncoder, one queue.submit per call)
                           ▼
-     shadow cascades → depth/normal prepass → SSAO + blur → forward PBR + sky
-                → bloom chain → tonemap (→ FXAA) → debug lines → target view
+   sun cascades + local shadow atlas → depth/normal prepass (→ MSAA resolve) → SSAO + bilateral
+   blur → forward PBR + fog + sky + transparents (MSAA) → eye adaptation → bloom chain
+   → tonemap + grading + LUT (→ FXAA) → wireframe overlay + debug lines → target view
 ```
 
 ## Public API
@@ -32,13 +34,21 @@ runtime / editor ──► FrameDesc { camera, sun, point_lights, draws, debug_l
 | `DrawItem::deform`, `FrameDesc::{joint_matrices, morph_weights}` | Skinning palettes and morph-target weights of deformed draws (see *Skinning and morph targets*) |
 | `render_with_format(..)` | The same, for a target with another color format (pipelines are created on first use) |
 | `render_to_rgba(ctx, frame, w, h)` | Offscreen render and readback: tightly packed sRGB RGBA8 |
+| `set_color_lut(ctx, Option<&ColorLut>)` | The 3D LUT of the color grading (`ColorLut::from_cube`, `from_strip_image`, `from_file_bytes`, `identity`) |
+| `FrameDesc::{sun, directional_lights, point_lights, spot_lights}` | Lights (see *Lights and shadows*) |
+| `FrameDesc::debug_view` | `DebugView` of this call (see *Debug views*); `DebugView::{ALL, name, from_name}` |
+| `FrameDesc::delta_time` | Seconds since the last frame of the view (eye adaptation; 0 adapts instantly) |
+| `CameraDesc::{ortho_half_height, exposure_compensation, grading}` | Orthographic projection and per-camera post overrides; `CameraDesc::orthographic(..)` |
+| `MaterialParams::{uv_transform, sampler}` | Material-wide UV tiling/offset/rotation and `SamplerOptions { filter, wrap_u, wrap_v }` |
 
 The CPU building blocks are public and usable without a GPU: `mesh` (generators, tangent and
 normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf` /
 `parse_gltf_with_options` (skip texture decoding for CPU-only consumers), `image_data`
 (PNG/JPEG/HDR decoding, `ProceduralSky`), `shadow` (cascade math), `math::Frustum`,
-`glb::GlbBuilder` (a small glTF writer with skins, morph targets and animations) and `samples`
-(procedural sample assets, including the rigged arm and the morph cube).
+`glb::GlbBuilder` (a small glTF writer with skins, morph targets and animations), `samples`
+(procedural sample assets, including the rigged arm and the morph cube), `color`
+(black-body temperature, white balance, photometric conversions) and `lut` (`.cube` and PNG
+strip parsing).
 
 ### Conventions
 
@@ -50,9 +60,17 @@ normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf
   image-up (OpenGL/glTF normal maps).
 - All colors in `MaterialParams`, lights and settings are linear. `srgb_to_linear` converts UI
   colors.
-- Light units: `DirectionalLightDesc::intensity` is an illuminance multiplier. A white Lambertian
-  surface facing the sun reflects `intensity / π`. Point lights use inverse-square falloff with a
-  smooth window that reaches zero at `range`.
+- Light units (scene-referred, "physical-ish"): `DirectionalLightDesc::intensity` is an
+  illuminance `E`; a white Lambertian surface facing the light reflects radiance `E / π`.
+  Point and spot `intensity` is a luminous intensity `I` (candela-like): the illuminance at
+  distance `d` is `I / d²` times a smooth window reaching zero at `range`
+  (`(1 − (d/range)⁴)²`). A spot light's `I` is its on-axis intensity, so narrowing the cone does
+  not brighten it (use `color::spot_intensity_from_lumens` for a constant flux). With exposure 1
+  the defaults are tuned for "daylight ≈ 3"; for real lux/candela values set the exposure with
+  `color::exposure_from_ev100` (sunny day ≈ EV 15) and convert lamp lumens with
+  `color::point_intensity_from_lumens`.
+- Color temperature: `color::kelvin_to_linear_rgb(k)` is the black-body color (Planckian
+  locus, normalized to luminance 1), multiplied into a light's color by the runtime.
 
 ## Per-frame data flow
 
@@ -69,27 +87,140 @@ normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf
    including readback). Draws whose transform has a negative determinant (mirrored scale)
    use pipeline variants with clockwise front faces, so culling and `front_facing` stay
    correct. The shadow pass renders without culling and needs no variant.
-3. **Uniforms.** A dynamic-offset uniform buffer holds 5 view slots: the camera, plus one slot per
-   cascade. Other uniform blocks are lights (sun, cascades, up to 64 point lights), SSAO, bloom,
-   tonemap and sky.
-4. **Material bind groups.** Each distinct combination of the 5 material textures and their
-   texture transforms gets one cached bind group (textures, sampler and a 160-byte uniform with
-   the five `KHR_texture_transform` matrices). Missing textures use 1×1 defaults (white, or flat
-   normal for the normal map), so the shader has no branches for them.
+3. **Uniforms.** A dynamic-offset uniform buffer holds 69 view slots: the camera, one slot per
+   cascade and one per local shadow atlas tile. Other uniform blocks are lights (sun, cascades,
+   4 extra directional lights, 128 local lights, 64 shadow tiles; ~15 KiB), fog, SSAO, bloom,
+   eye adaptation, tonemap/grading and sky.
+4. **Material bind groups.** Each distinct combination of the 5 material textures, the sampler
+   options and the texture transforms gets one cached bind group (textures, sampler and a
+   160-byte uniform with the five final UV matrices: each slot's `KHR_texture_transform`
+   followed by the material-wide transform). Missing textures use 1×1 defaults (white, or flat
+   normal for the normal map), so the shader has no branches for them. Samplers are cached per
+   `SamplerOptions` (linear trilinear 8× anisotropic or nearest; repeat, clamp or mirror per
+   axis).
 
 ## Passes
 
 | # | Pass | Target(s) | Notes |
 |---|------|-----------|-------|
-| 1 | Shadow cascades (1–4) | `Depth32Float` 2D array, `resolution²` per layer | Depth-only, no culling (single-sided planes still cast shadows), slope-scaled bias. Cascades are fitted with bounding spheres of practical-split frustum slices, so their size does not change when the camera rotates. Centers are snapped to whole texels in light space, which stops shimmering. Depth range extends toward the light to include off-screen casters |
-| 2 | Depth + normal prepass | Reversed-Z depth, `Rgba16Float` view-space normals | Same vertex shader as the main pass (`@invariant` position) |
-| 3 | SSAO | `R8Unorm` raw | 16 samples of a 32-vector normal-oriented hemisphere kernel, rotated by a 4×4 noise tile. Occlusion is measured from the reconstructed visible surface point (Alchemy-style `max(0, n·v − bias)/‖v‖` with range falloff), so flat surfaces never self-occlude at grazing angles |
-| 3b | SSAO blur | `R8Unorm` | 4×4 depth-aware box blur matching the noise tile. With SSAO disabled the target is cleared to 1 |
-| 4 | Forward PBR + sky + transparents | `Rgba16Float` HDR, depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. 16-tap Poisson PCF with blended cascade transitions and normal-offset bias. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera). SSAO and occlusion textures affect only ambient and IBL light, plus specular occlusion. The sky is a fullscreen triangle at depth 0. Alpha-blended draws follow in the same pass (see *Transparency*) |
-| 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
-| 6 | Tonemap | Output format, or `Rgba8Unorm` when FXAA is on | `hdr * exposure + bloom * intensity / levels`, then ACES (Hill fit), AgX (Wrensch polynomial) or clamp. sRGB is encoded in the shader for non-sRGB targets (`override ENCODE_SRGB`) |
+| 1 | Shadow cascades (1–4) | `Depth32Float` 2D array, `resolution²` per layer | Primary sun only. Depth-only, no culling (single-sided planes still cast shadows), slope-scaled bias. Cascades are fitted with bounding spheres of practical-split frustum slices (boxes for orthographic cameras), so their size does not change when the camera rotates. Centers are snapped to whole texels in light space, which stops shimmering. Depth range extends toward the light to include off-screen casters |
+| 1b | Local shadow atlas | `Depth32Float`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces). Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
+| 2 | Depth + normal prepass | Reversed-Z depth, `Rgba16Float` view-space normals (multisampled with MSAA) | Same vertex shader as the main pass (`@invariant` position) |
+| 2b | MSAA resolve | Single-sample depth + normals | Only with MSAA: a fullscreen pass keeps each pixel's nearest sample (and its normal) for SSAO, the blur, debug lines and the wireframe overlay (hardware depth resolve is not portable) |
+| 3 | SSAO | `R8Unorm` raw | 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
+| 3b | SSAO blur | `R8Unorm` ×2 | Separable 7-tap bilateral Gaussian (horizontal then vertical) weighted by linear-depth and normal similarity, so noise disappears without bleeding across silhouettes or creases. With SSAO disabled the target is cleared to 1 |
+| 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted. SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*) |
+| 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
+| 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
+| 6 | Tonemap + grading | Output format, or `Rgba8Unorm` when FXAA is on | See *Color grading*. sRGB is encoded in the shader for non-sRGB targets (`override ENCODE_SRGB`) |
 | 6b | FXAA | Output format | Runs on the sRGB-encoded image. It decodes to linear when the target is an sRGB format |
-| 7 | Debug lines | Output format + scene depth | `LineList`, alpha-blended. Lines with `depth_test` are drawn first with `GreaterEqual` against the scene depth. Overlay lines follow |
+| 7 | Wireframe overlay + debug lines | Output format + scene depth | Wireframe view only: every drawn mesh's unique edges as a `LineList` (orange, alpha-blended, depth-tested against the scene, pulled 0.2 % towards the camera). Then debug lines: lines with `depth_test` are drawn first with `GreaterEqual` against the scene depth, overlay lines follow |
+
+### Lights and shadows
+
+- **Directional lights.** `FrameDesc::sun` is the primary light and the only one with cascaded
+  shadows; `FrameDesc::directional_lights` adds up to `MAX_DIRECTIONAL_LIGHTS` (4) unshadowed
+  ones (e.g. a cool fill or a rim light). The runtime makes the first shadow-casting
+  directional light (entity order) the primary.
+- **Point and spot lights.** Lights whose influence sphere (a tight cone sphere for spots)
+  misses the view frustum are culled; at most 64 of each kind are shaded, nearest first.
+  Spot cones fall off smoothly between `inner_angle` and `outer_angle` (radians from the axis,
+  outer ≤ 89°).
+- **Local shadow budget.** Lights with `cast_shadows` compete for the shadow atlas each frame.
+  They are ranked by importance = `luminance(color × intensity) / (1 + d²)`, `d` being the
+  distance from the camera to the light's influence sphere (0 inside it), ties in submission
+  order. In that order a spot light takes one tile and a point light six, until
+  `ShadowSettings::max_local_shadows` lights (default 8, at most 32) are shadowed or the atlas
+  (`local_atlas_resolution / local_tile_resolution` squared tiles, at most 64) is full; a spot
+  light may still take a tile a point light could not. The rest are shaded unshadowed. The atlas
+  is allocated the first time a shadowed light is visible (4096² `Depth32Float` = 64 MiB by
+  default) and released when local shadows are disabled.
+- **Shadow filtering.** Tiles are widened by the PCF kernel so filtering never leaves a tile
+  (point faces use a slightly wider than 90° field of view). Receivers are offset along the
+  normal (`normal_bias` texels, growing at grazing angles) and towards the light (`depth_bias`
+  texels), with the texel size computed from the distance along the tile's axis, so the bias
+  scales correctly with the perspective projection.
+
+### Fog
+
+`RenderSettings::fog` (`FogSettings`) applies analytically per fragment and to the sky:
+
+- distance term (`mode`): linear `saturate((d − start) / (end − start))`, exponential
+  `1 − exp(−density · max(d − start, 0))` or exponential squared
+  `1 − exp(−(density · max(d − start, 0))²)`, with `d` the distance to the camera (the view
+  depth for orthographic cameras);
+- height term (`height_fog`): the optical depth of `height_density · exp(−height_falloff ·
+  (y − height))` integrated along the view ray in closed form; transmittance multiplies;
+- opacity = `min(1 − transmittance, max_opacity)`; the fog color is `color` blended by
+  `sky_tint` towards the (rotated, tinted) environment radiance in the view direction, plus a
+  Henyey-Greenstein glow (g = 0.7) around the primary sun scaled by `sun_scattering`;
+- the sky receives the height fog integrated to infinity (so the horizon fogs and the zenith
+  clears) plus `sky_amount` times the distance fog at infinity. Blended surfaces are fogged
+  before premultiplication. A GPU test checks the analytic values at a known distance.
+
+### Color grading
+
+The tonemap pass, in order: chromatic aberration (red/blue HDR samples offset radially) →
+exposure (`exposure × 2^(grading.exposure_compensation + camera.exposure_compensation)`, times
+`2^−EV` with eye adaptation) + bloom → white balance (von Kries in LMS from a white point
+shifted by `temperature`/`tint`, matrix built on the CPU, exact identity when neutral) →
+contrast (log space around 0.18) → saturation → ACES/AgX/clamp → lift/gamma/gain
+(`gain · (c + lift · (1 − c))`, then `c^(1/gamma)`, display-linear) → 3D LUT on sRGB-encoded
+values (`lut_strength` blend; an identity LUT is a no-op within 1/255, tested) → vignette
+(corners darkened by `vignette_intensity`, falloff width `vignette_smoothness`) → film grain
+(interleaved gradient noise animated per frame, strongest in mid-tones). LUTs come from `.cube`
+files (sizes 2–65, `DOMAIN_MIN/MAX` honoured, values clamped to 0–1) or PNG/JPEG strips of
+`size² × size` pixels (red along x, green along y, blue selecting the slice) and are stored as a
+`Rgb10a2Unorm` 3D texture. `CameraDesc::grading` replaces the settings' grading for that view.
+
+### Eye adaptation
+
+With `auto_exposure.enabled`, a compute pass meters the resolved HDR image on a 64×64 grid
+(center weighted 4:1) into a 64-bin histogram of `log2(luminance / 0.18)` (−16..16 EV, with
+per-bin EV sums so the mean is exact), averages the bins between `low_percent` and
+`high_percent`, clamps to `min_ev..=max_ev` and moves the stored EV towards it with
+`1 − exp(−dt · speed)` (`speed_up` when the scene got brighter, `speed_down` otherwise). The EV
+lives in a storage buffer that bloom and tonemap read, so there is no CPU readback;
+`delta_time = 0` (screenshots) adapts instantly.
+
+### Anti-aliasing
+
+`msaa_samples` (1, 2, 4, 8) renders the prepass and forward pass multisampled; the HDR color
+resolves in hardware at the end of the forward pass. 4× is always available; 2× and 8× need the
+adapter-specific format features the context requests when present, otherwise the largest
+supported count below the request is used (logged once). FXAA can be combined or used alone.
+MSAA was chosen over TAA for this forward renderer: geometry edges are resolved exactly without
+motion vectors (skinned and morphed meshes would need their own), there is no history
+ghosting or reprojection blur on fast-moving games, and transparent and emissive surfaces need
+no special casing. Its cost is bandwidth (+0.2 ms at 1080p, see below) and it does not
+anti-alias shading or alpha-tested edges (alpha-to-coverage is not used).
+
+### Debug views
+
+`FrameDesc::debug_view` selects, per render call: `Lit`, `Unlit` (albedo), `LightingOnly`
+(neutral 0.6 grey material, all lights), `Normals` (world normal × 0.5 + 0.5), `Roughness`,
+`Metallic`, `AmbientOcclusion` (SSAO combined with occlusion textures), `Wireframe` (lit image
+plus edges; edge lists are built from the index buffer the first time a mesh is shown, read back
+once), `Overdraw` (every opaque and transparent surface adds one, no depth test; heat map blue 1
+→ green 4 → red 8+) and `LightComplexity` (point/spot lights reaching each pixel, same heat map).
+Data views write display values directly and skip fog, bloom, eye adaptation, grading and
+FXAA; the sky is black in them.
+
+### Cameras
+
+`CameraDesc::ortho_half_height = Some(h)` makes the camera orthographic (reversed-Z
+`orthographic(−h·aspect, h·aspect, −h, h, far, near)`): view vectors are parallel to the
+camera's forward axis for specular lighting, cascades fit box slices, the SSAO radius and fog
+distance use the view depth, and the sky direction is derived from two points on each pixel's
+ray. `exposure_compensation` and `grading` are per-camera post overrides.
+
+### Performance
+
+Frame time of the sandbox scene at 1920×1080 on an RTX 3080 (headless, including readback,
+best of 10 interleaved rounds; `cargo test --release -p ember-runtime --test lookdev_render --
+--ignored --nocapture`): 3.17 ms with the new passes off and FXAA; fog +0.02 ms; grading with a
+LUT +0.10 ms; local shadows for one spot and one point light (7 tiles of 512²) +0.04 ms; eye
+adaptation +0.01 ms; MSAA 4× instead of FXAA +0.18 ms (3.52 ms in total).
 
 ### Transparency
 
@@ -166,13 +297,36 @@ IBL always works. `EnvironmentOptions::max_radiance` clamps radiance in steps 3�
 the skybox. Use it to remove an HDRI's sun when a `DirectionalLightDesc` already represents that
 sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 
+## Scene integration (runtime `SceneRenderer`)
+
+- Components: `directional_light`, `point_light` and `spot_light` (angles in degrees) all have
+  `use_temperature` + `temperature` (Kelvin) and `cast_shadows`; the `camera` component has
+  `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
+  `grading`. Scene `environment` settings mirror the renderer's (`fog`, `grading`,
+  `color_lut`, `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
+  `hdri_rotation` in degrees, `ssao.direct_lighting`, `shadows.local_*`).
+- Material assets: a mesh renderer's `material_asset` (`.material.ron`, every `material`
+  field optional) replaces its inline material and, for glTF meshes, the model's own
+  materials. Precedence: material asset, then the inline material with `override_asset`,
+  then the glTF's materials. With an asset the inline `base_color` still multiplies (tint),
+  inline `emissive × emissive_strength` adds and a non-opaque inline `alpha_mode` overrides
+  (fading). Assets are cached and re-read when their modification time changes (polled at most
+  every 0.5 s while rendering, or forced with `SceneRenderer::reload_changed_materials`);
+  broken files are reported once through `take_errors` and the inline material is used.
+- The color LUT asset is re-uploaded only when `environment.color_lut` changes.
+- `SceneRenderer::set_debug_view` selects the debug view of the following frames (the editor
+  RPC `render.screenshot {view}` uses it). `render` passes the real time between frames as
+  `delta_time`; `render_to_rgba` adapts instantly.
+
 ## Resource lifetime and resizing
 
 - Size-dependent targets (depth, normals, HDR, AO ×2, bloom chain, LDR) are recreated lazily
   when `render` sees a new `width × height`. Render several views of different sizes (an editor
   viewport and a game view) through separate `Renderer` instances to avoid recreating targets
   every frame.
-- The shadow map is recreated when `cascades` or `resolution` changes.
+- The shadow map is recreated when `cascades` or `resolution` changes. The local shadow atlas
+  is created when a frame first needs a tile, kept while local shadows stay enabled (resized
+  when the atlas setting changes) and released when they are disabled. MSAA targets exist only while `msaa_samples > 1`.
 - The draw, instance-index and line buffers grow to the next power of two and never shrink.
 - Handles are generational. A stale `MeshHandle` makes its draw skip. A stale `TextureHandle`
   falls back to the default texture.
@@ -220,6 +374,14 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 
 ## Testing
 
+- Look-dev GPU tests (`tests/lookdev.rs`) check the spot cone falloff against the analytic
+  value, spot and point shadows on vs off, the shadow budget, extra directional lights, fog at a
+  known distance (all modes, height fog, opacity cap) and on the sky, identity and inverting
+  LUTs, every grading control and per-camera overrides, eye adaptation (metering, gradual
+  adaptation, EV limits), environment rotation/intensity/tint, every debug view's channels,
+  overdraw counting and wireframe edges, MSAA edge smoothing (1/2/4/8×, with lines and the
+  wireframe overlay), orthographic projection, material samplers, SSAO strength at creases
+  versus flat surfaces, and garbage settings in every debug view.
 - Unit tests (`cargo test -p ember-renderer --lib`) cover mesh generators (counts, unit normals,
   orthogonal tangents, winding, UV handedness, AABBs), cascade math (splits, coverage, rotation
   invariance, texel snapping, caster extension), frustum culling, draw batching, point-light
@@ -259,5 +421,11 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   and approximate under non-uniform joint scale. Morph-target tangent deltas are ignored
   (tangents are re-orthogonalized against the morphed normal in the fragment shader). Only
   `COLOR_0` is used.
-- One texture sampler (repeat, trilinear, 8× anisotropic) is used for every material texture.
-- Point lights are unshadowed. When more than 64 are visible, the 64 nearest are kept.
+- One sampler per material (shared by its five textures); glTF sampler settings are not
+  imported.
+- When more than 64 point (or spot) lights are visible, the 64 nearest are kept. Local shadow
+  tiles all have the same size (no per-light resolution by distance), and shadow budget changes
+  between frames can pop a light's shadow on or off when importances cross.
+- MSAA: depth and normals for SSAO/lines are resolved from the nearest sample; alpha-tested
+  edges are not anti-aliased (no alpha-to-coverage).
+- LUT values are clamped to 0–1 (display LUTs); HDR `.cube` LUTs are not supported.

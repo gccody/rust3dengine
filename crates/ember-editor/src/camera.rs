@@ -79,6 +79,9 @@ impl EditorCamera {
             fov_y_radians: self.fov_y_degrees.to_radians(),
             near: self.near(),
             far: self.far(),
+            ortho_half_height: None,
+            exposure_compensation: 0.0,
+            grading: None,
         }
     }
 

@@ -6,7 +6,7 @@
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
-use crate::settings::RenderSettings;
+use crate::settings::{ColorGradingSettings, RenderSettings};
 
 /// Handle to a GPU mesh created with [`crate::Renderer::create_mesh`].
 ///
@@ -125,6 +125,39 @@ impl UvTransform {
     }
 }
 
+/// Texture filtering of a material's textures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureFilter {
+    /// Trilinear filtering with 8× anisotropy (smooth; the default).
+    #[default]
+    Linear,
+    /// Nearest-neighbour texels with nearest mip selection (crisp pixel art).
+    Nearest,
+}
+
+/// Texture-coordinate wrapping outside `0..1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureWrap {
+    /// Tile the texture (the default).
+    #[default]
+    Repeat,
+    /// Clamp to the edge texels.
+    Clamp,
+    /// Tile with every other repetition mirrored.
+    Mirror,
+}
+
+/// Sampler state of a material (shared by its five textures).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SamplerOptions {
+    /// Minification/magnification filter.
+    pub filter: TextureFilter,
+    /// Wrapping along U.
+    pub wrap_u: TextureWrap,
+    /// Wrapping along V.
+    pub wrap_v: TextureWrap,
+}
+
 /// PBR metallic-roughness material parameters, passed inline with every draw.
 ///
 /// Factors multiply the corresponding texture values exactly as in glTF 2.0.
@@ -162,6 +195,11 @@ pub struct MaterialParams {
     /// Texture-coordinate transform of each texture, in the order base color,
     /// metallic-roughness, normal, occlusion, emissive (`KHR_texture_transform`).
     pub uv_transforms: [UvTransform; 5],
+    /// Material-wide tiling/offset/rotation, applied after each slot's transform (so a
+    /// material can tile a glTF texture that has its own `KHR_texture_transform`).
+    pub uv_transform: UvTransform,
+    /// Filtering and wrapping of the material's textures.
+    pub sampler: SamplerOptions,
 }
 
 impl Default for MaterialParams {
@@ -183,6 +221,8 @@ impl Default for MaterialParams {
             double_sided: false,
             alpha_mode: AlphaMode::Opaque,
             uv_transforms: [UvTransform::IDENTITY; 5],
+            uv_transform: UvTransform::IDENTITY,
+            sampler: SamplerOptions::default(),
         }
     }
 }
@@ -209,16 +249,34 @@ impl MaterialParams {
         ]
     }
 
-    /// Key of the material bind group: the texture set plus the bit patterns of the UV
-    /// transform rows (identical transforms share a bind group).
+    /// Key of the material bind group: the texture set, the sampler and the bit patterns of
+    /// the UV transform rows (identical transforms share a bind group).
     pub(crate) fn material_key(&self) -> MaterialKey {
         MaterialKey {
             textures: self.texture_key(),
-            uv: self.uv_transforms.map(|t| {
-                let [a, b] = t.rows();
-                [a[0], a[1], a[2], b[0], b[1], b[2]].map(f32::to_bits)
-            }),
+            sampler: self.sampler,
+            uv: self
+                .slot_uv_rows()
+                .map(|[a, b]| [a[0], a[1], a[2], b[0], b[1], b[2]].map(f32::to_bits)),
         }
+    }
+
+    /// The final affine UV transform of each texture slot: the slot's transform followed by
+    /// the material-wide one.
+    #[must_use]
+    pub fn slot_uv_rows(&self) -> [[[f32; 3]; 2]; 5] {
+        let m = self.uv_transform.rows();
+        self.uv_transforms.map(|t| {
+            let s = t.rows();
+            let row = |r: [f32; 3]| {
+                [
+                    r[0] * s[0][0] + r[1] * s[1][0],
+                    r[0] * s[0][1] + r[1] * s[1][1],
+                    r[0] * s[0][2] + r[1] * s[1][2] + r[2],
+                ]
+            };
+            [row(m[0]), row(m[1])]
+        })
     }
 }
 
@@ -226,26 +284,56 @@ impl MaterialParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MaterialKey {
     pub textures: [Option<TextureHandle>; 5],
+    pub sampler: SamplerOptions,
     pub uv: [[u32; 6]; 5],
 }
 
-/// Perspective camera.
+/// A perspective or orthographic camera.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraDesc {
     /// World-to-view matrix (right-handed, camera looks down -Z).
     pub view: Mat4,
     /// Camera position in world space (used for specular lighting).
     pub position: Vec3,
-    /// Vertical field of view in radians.
+    /// Vertical field of view in radians (perspective cameras).
     pub fov_y_radians: f32,
     /// Near clip distance (> 0).
     pub near: f32,
     /// Far clip distance (> near).
     pub far: f32,
+    /// `Some(half height)` makes the camera orthographic: the view shows
+    /// `2 × half height` world units vertically (the width follows the aspect ratio).
+    pub ortho_half_height: Option<f32>,
+    /// Per-camera exposure offset in stops (EV), added to the settings' compensation.
+    pub exposure_compensation: f32,
+    /// Per-camera color grading that replaces [`RenderSettings::grading`] for this view.
+    pub grading: Option<ColorGradingSettings>,
 }
 
 impl CameraDesc {
-    /// Camera at `eye` looking at `target` with +Y up.
+    /// Orthographic camera at `eye` looking at `target`, showing `2 × half_height` world
+    /// units vertically.
+    #[must_use]
+    pub fn orthographic(eye: Vec3, target: Vec3, half_height: f32, near: f32, far: f32) -> Self {
+        Self {
+            ortho_half_height: Some(half_height),
+            ..Self::look_at(eye, target, std::f32::consts::FRAC_PI_3, near, far)
+        }
+    }
+
+    /// Sanitized orthographic half height (`None` for perspective cameras).
+    #[must_use]
+    pub fn ortho_half_extent(&self) -> Option<f32> {
+        self.ortho_half_height.map(|h| {
+            if h.is_finite() && h > 1e-4 {
+                h.min(1e6)
+            } else {
+                1.0
+            }
+        })
+    }
+
+    /// Perspective camera at `eye` looking at `target` with +Y up.
     #[must_use]
     pub fn look_at(eye: Vec3, target: Vec3, fov_y_radians: f32, near: f32, far: f32) -> Self {
         let up = if (target - eye)
@@ -264,6 +352,9 @@ impl CameraDesc {
             fov_y_radians,
             near,
             far,
+            ortho_half_height: None,
+            exposure_compensation: 0.0,
+            grading: None,
         }
     }
 
@@ -297,7 +388,13 @@ impl CameraDesc {
         } else {
             1.0
         };
-        glam::camera::rh::proj::directx::perspective(fov, aspect, far, near)
+        match self.ortho_half_extent() {
+            Some(h) => {
+                let w = h * aspect;
+                glam::camera::rh::proj::directx::orthographic(-w, w, -h, h, far, near)
+            }
+            None => glam::camera::rh::proj::directx::perspective(fov, aspect, far, near),
+        }
     }
 }
 
@@ -313,16 +410,21 @@ impl Default for CameraDesc {
     }
 }
 
-/// The single directional light ("sun").
+/// A directional light ("sun"). The primary one ([`FrameDesc::sun`]) can cast cascaded
+/// shadows; additional ones ([`FrameDesc::directional_lights`]) are unshadowed.
+///
+/// `intensity` is an illuminance: a white Lambertian surface facing the light reflects
+/// `intensity / π` (with exposure 1.0, values around 2-5 look like daylight).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionalLightDesc {
     /// Direction the light travels (from the light towards the scene). Need not be normalized.
     pub direction: Vec3,
     /// Linear RGB color.
     pub color: Vec3,
-    /// Illuminance multiplier (with exposure 1.0, values around 2-5 look like daylight).
+    /// Illuminance multiplier.
     pub intensity: f32,
-    /// Renders cascaded shadow maps for this light (if enabled in the settings).
+    /// Renders cascaded shadow maps for this light (primary sun only, if enabled in the
+    /// settings).
     pub cast_shadows: bool,
 }
 
@@ -337,7 +439,10 @@ impl Default for DirectionalLightDesc {
     }
 }
 
-/// Unshadowed point light with smooth range attenuation.
+/// Point light with inverse-square falloff and a smooth window reaching zero at `range`.
+///
+/// `intensity` is a luminous intensity: the illuminance at distance `d` (well inside the
+/// range) is `intensity / d²`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointLightDesc {
     /// World-space position.
@@ -348,6 +453,167 @@ pub struct PointLightDesc {
     pub intensity: f32,
     /// Distance at which the light's contribution reaches zero.
     pub range: f32,
+    /// Requests a shadow map (six atlas tiles) within the frame's local shadow budget.
+    pub cast_shadows: bool,
+}
+
+impl Default for PointLightDesc {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            color: Vec3::ONE,
+            intensity: 10.0,
+            range: 10.0,
+            cast_shadows: false,
+        }
+    }
+}
+
+/// Spot light: a point light restricted to a cone, with a smooth falloff between the inner
+/// and outer cone angles. `intensity` is the luminous intensity along the axis, so
+/// narrowing the cone does not concentrate the light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpotLightDesc {
+    /// World-space position (apex of the cone).
+    pub position: Vec3,
+    /// Direction the light shines (cone axis). Need not be normalized.
+    pub direction: Vec3,
+    /// Linear RGB color.
+    pub color: Vec3,
+    /// Luminous intensity multiplier (inverse-square falloff).
+    pub intensity: f32,
+    /// Distance at which the light's contribution reaches zero.
+    pub range: f32,
+    /// Angle between the axis and the edge of the fully lit core, in radians.
+    pub inner_angle: f32,
+    /// Angle between the axis and the cone's edge (the light reaches zero), in radians,
+    /// clamped to `0.001..=89°`.
+    pub outer_angle: f32,
+    /// Requests a shadow map (one atlas tile) within the frame's local shadow budget.
+    pub cast_shadows: bool,
+}
+
+impl Default for SpotLightDesc {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            direction: Vec3::NEG_Y,
+            color: Vec3::ONE,
+            intensity: 20.0,
+            range: 15.0,
+            inner_angle: 20f32.to_radians(),
+            outer_angle: 30f32.to_radians(),
+            cast_shadows: true,
+        }
+    }
+}
+
+impl SpotLightDesc {
+    /// Largest supported outer cone angle (radians).
+    pub const MAX_ANGLE: f32 = 89.0 * std::f32::consts::PI / 180.0;
+
+    /// Sanitized `(inner, outer)` cone angles in radians with `0 <= inner <= outer`.
+    #[must_use]
+    pub fn cone_angles(&self) -> (f32, f32) {
+        let outer = if self.outer_angle.is_finite() {
+            self.outer_angle.clamp(0.001, Self::MAX_ANGLE)
+        } else {
+            30f32.to_radians()
+        };
+        let inner = if self.inner_angle.is_finite() {
+            self.inner_angle.clamp(0.0, outer)
+        } else {
+            outer * 0.75
+        };
+        (inner, outer)
+    }
+}
+
+/// What the renderer outputs: the lit image or one of the debug visualisations used by the
+/// editor viewport and screenshot automation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DebugView {
+    /// The final lit, post-processed image.
+    #[default]
+    Lit,
+    /// Base color (albedo) only: no lighting, fog or post-processing.
+    Unlit,
+    /// Full lighting on a neutral grey material (textures and colors ignored).
+    LightingOnly,
+    /// World-space shading normals mapped to colors (`n × 0.5 + 0.5`).
+    Normals,
+    /// Perceptual roughness as greyscale.
+    Roughness,
+    /// Metalness as greyscale.
+    Metallic,
+    /// Combined ambient occlusion (SSAO and occlusion textures) as greyscale.
+    AmbientOcclusion,
+    /// The lit image with every triangle edge drawn on top.
+    Wireframe,
+    /// How many surfaces were drawn into each pixel (heat map: blue 1, green 4, red 8+).
+    Overdraw,
+    /// How many point and spot lights reach each pixel (heat map: blue 1, green 4, red 8+).
+    LightComplexity,
+}
+
+impl DebugView {
+    /// Every view, in menu order.
+    pub const ALL: [Self; 10] = [
+        Self::Lit,
+        Self::Unlit,
+        Self::LightingOnly,
+        Self::Normals,
+        Self::Roughness,
+        Self::Metallic,
+        Self::AmbientOcclusion,
+        Self::Wireframe,
+        Self::Overdraw,
+        Self::LightComplexity,
+    ];
+
+    /// Snake-case name used by RPC and the editor (`"lit"`, `"normals"`, ...).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lit => "lit",
+            Self::Unlit => "unlit",
+            Self::LightingOnly => "lighting_only",
+            Self::Normals => "normals",
+            Self::Roughness => "roughness",
+            Self::Metallic => "metallic",
+            Self::AmbientOcclusion => "ambient_occlusion",
+            Self::Wireframe => "wireframe",
+            Self::Overdraw => "overdraw",
+            Self::LightComplexity => "light_complexity",
+        }
+    }
+
+    /// Parses a name produced by [`Self::name`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.name() == name)
+    }
+
+    /// Shader-side identifier (the index in [`Self::ALL`]).
+    pub(crate) fn shader_id(self) -> u32 {
+        Self::ALL.iter().position(|v| *v == self).unwrap_or(0) as u32
+    }
+
+    /// Views that show raw data: no lighting, fog or post-processing (values are written
+    /// so they display unchanged).
+    #[must_use]
+    pub fn is_data_view(self) -> bool {
+        matches!(
+            self,
+            Self::Unlit
+                | Self::Normals
+                | Self::Roughness
+                | Self::Metallic
+                | Self::AmbientOcclusion
+                | Self::Overdraw
+                | Self::LightComplexity
+        )
+    }
 }
 
 /// Deformation inputs of a skinned and/or morphed draw: ranges of
@@ -402,10 +668,15 @@ pub struct DebugLine {
 pub struct FrameDesc<'a> {
     /// The camera.
     pub camera: CameraDesc,
-    /// Optional directional light.
+    /// The primary directional light (the only one that can cast cascaded shadows).
     pub sun: Option<DirectionalLightDesc>,
+    /// Additional unshadowed directional lights (the first
+    /// [`crate::MAX_DIRECTIONAL_LIGHTS`] are used).
+    pub directional_lights: &'a [DirectionalLightDesc],
     /// Point lights (the most relevant [`crate::MAX_POINT_LIGHTS`] are used).
     pub point_lights: &'a [PointLightDesc],
+    /// Spot lights (the most relevant [`crate::MAX_SPOT_LIGHTS`] are used).
+    pub spot_lights: &'a [SpotLightDesc],
     /// Mesh draws.
     pub draws: &'a [DrawItem],
     /// Debug lines.
@@ -416,6 +687,11 @@ pub struct FrameDesc<'a> {
     pub joint_matrices: &'a [Mat4],
     /// Morph-target weights of morphed draws (see [`Deform`]).
     pub morph_weights: &'a [f32],
+    /// Lit image or debug visualisation.
+    pub debug_view: DebugView,
+    /// Seconds since the previous frame of this view, used by eye adaptation. Zero (or
+    /// anything not finite and positive) adapts instantly, as screenshots need.
+    pub delta_time: f32,
 }
 
 impl<'a> FrameDesc<'a> {
@@ -425,12 +701,16 @@ impl<'a> FrameDesc<'a> {
         Self {
             camera,
             sun: None,
+            directional_lights: &[],
             point_lights: &[],
+            spot_lights: &[],
             draws: &[],
             debug_lines: &[],
             settings,
             joint_matrices: &[],
             morph_weights: &[],
+            debug_view: DebugView::Lit,
+            delta_time: 0.0,
         }
     }
 }
@@ -475,6 +755,24 @@ mod tests {
         assert_eq!(a.material_key(), b.material_key());
         a.uv_transforms[0] = t;
         assert_ne!(a.material_key(), b.material_key());
+        // The material-wide transform applies after the slot's: 2 · (uv + (0.5, 0)).
+        let mut m = MaterialParams::default();
+        m.uv_transforms[0] = UvTransform {
+            offset: Vec2::new(0.5, 0.0),
+            ..UvTransform::IDENTITY
+        };
+        m.uv_transform = UvTransform {
+            scale: Vec2::splat(2.0),
+            ..UvTransform::IDENTITY
+        };
+        let rows = m.slot_uv_rows();
+        assert_eq!(rows[0], [[2.0, 0.0, 1.0], [0.0, 2.0, 0.0]]);
+        assert_eq!(rows[1], [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]);
+        assert_ne!(m.material_key(), b.material_key());
+        // Sampler options are part of the key too.
+        let mut s = MaterialParams::default();
+        s.sampler.filter = TextureFilter::Nearest;
+        assert_ne!(s.material_key(), b.material_key());
     }
 
     #[test]
@@ -499,11 +797,65 @@ mod tests {
             fov_y_radians: f32::NAN,
             near: -1.0,
             far: -5.0,
+            ortho_half_height: None,
+            exposure_compensation: 0.0,
+            grading: None,
         };
         let p = cam.projection(0.0);
         assert!(p.to_cols_array().iter().all(|v| v.is_finite()));
         let (near, far, _) = cam.sanitized();
         assert!(near > 0.0 && far > near);
+        // Garbage orthographic sizes fall back to a unit half height.
+        let ortho = CameraDesc {
+            ortho_half_height: Some(f32::NAN),
+            ..cam
+        };
+        assert_eq!(ortho.ortho_half_extent(), Some(1.0));
+        assert!(ortho.projection(f32::NAN).is_finite());
+    }
+
+    #[test]
+    fn orthographic_projection_is_reversed_z_and_sized() {
+        let cam = CameraDesc::orthographic(Vec3::ZERO, Vec3::NEG_Z, 5.0, 1.0, 101.0);
+        let p = cam.projection(2.0);
+        let near = p.project_point3(Vec3::new(0.0, 0.0, -1.0));
+        let far = p.project_point3(Vec3::new(0.0, 0.0, -101.0));
+        assert!((near.z - 1.0).abs() < 1e-5 && far.z.abs() < 1e-5);
+        // Half height 5 → y = 5 maps to the top edge; the width follows the aspect.
+        let top_right = p.project_point3(Vec3::new(10.0, 5.0, -50.0));
+        assert!(top_right.truncate().abs_diff_eq(Vec2::ONE, 1e-5));
+        // Parallel projection: the same point at another depth lands on the same pixel.
+        let deep = p.project_point3(Vec3::new(10.0, 5.0, -90.0));
+        assert!(deep.truncate().abs_diff_eq(top_right.truncate(), 1e-5));
+    }
+
+    #[test]
+    fn spot_cone_angles_are_sanitized() {
+        let spot = SpotLightDesc {
+            inner_angle: 1.0,
+            outer_angle: 0.5,
+            ..SpotLightDesc::default()
+        };
+        assert_eq!(spot.cone_angles(), (0.5, 0.5), "inner never exceeds outer");
+        let wide = SpotLightDesc {
+            inner_angle: f32::NAN,
+            outer_angle: 3.0,
+            ..SpotLightDesc::default()
+        };
+        let (inner, outer) = wide.cone_angles();
+        assert_eq!(outer, SpotLightDesc::MAX_ANGLE);
+        assert!((inner - outer * 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn debug_view_names_round_trip() {
+        for (i, v) in DebugView::ALL.into_iter().enumerate() {
+            assert_eq!(DebugView::from_name(v.name()), Some(v));
+            assert_eq!(v.shader_id() as usize, i);
+        }
+        assert_eq!(DebugView::from_name("bogus"), None);
+        assert!(!DebugView::Lit.is_data_view() && !DebugView::Wireframe.is_data_view());
+        assert!(DebugView::Normals.is_data_view());
     }
 
     #[test]

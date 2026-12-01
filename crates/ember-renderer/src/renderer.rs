@@ -4,36 +4,43 @@
 //! per-frame storage buffers; their culling bounds are derived from per-joint bounds of the
 //! mesh transformed by the palette and grown by the weighted morph displacements, so animated
 //! meshes are never culled while visible.
+//!
+//! This file owns the GPU resources (meshes, textures, environment, color LUT, targets and
+//! bind groups); the per-frame CPU preparation and pass encoding live in [`passes`].
+
+mod passes;
+mod wire;
 
 use std::collections::HashMap;
 use std::sync::mpsc;
 
-use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::context::GpuContext;
 use crate::error::RenderError;
-use crate::frame::{
-    AlphaMode, DrawItem, FrameDesc, MaterialKey, MaterialParams, MeshHandle, TextureHandle,
-};
+use crate::frame::{FrameDesc, MaterialKey, MaterialParams, MeshHandle, TextureHandle};
 use crate::gltf_import::{GltfAnimation, GltfMaterial, GltfSkin, parse_gltf};
-use crate::gpu_util::{self, GpuTexture, LDR_FORMAT, MipGenerator};
+use crate::gpu_util::{self, GpuTexture, MipGenerator};
 use crate::ibl::{Environment, EnvironmentOptions, IblGenerator};
 use crate::image_data::{ProceduralSky, RgbaF32Image, decode_hdr, decode_rgba8};
-use crate::math::Frustum;
+use crate::lut::ColorLut;
 use crate::mesh::{Aabb, MeshData, SkinVertex};
-use crate::pipelines::{OutputPipelines, Pipelines, Samplers};
+use crate::pipelines::{Pipelines, Samplers};
 use crate::pool::Pool;
-use crate::shadow::{Cascade, CascadeParams, MAX_CASCADES, compute_cascades};
-use crate::targets::{Readback, ShadowMap, TargetBuffers, Targets};
+use crate::shadow::MAX_CASCADES;
+use crate::targets::{Readback, ShadowAtlas, ShadowMap, TargetBuffers, Targets, bind_group};
 use crate::uniforms::{
-    Batch, GpuDraw, LightsUniform, LineVertex, Params4, SSAO_SAMPLES, SortItem, SsaoUniform,
-    UvTransformUniform, ViewUniform, build_batches, clamp_radiance, merge_batches,
-    select_point_lights, ssao_kernel, ssao_noise,
+    BloomUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex,
+    MAX_SHADOW_TILES, SkyUniform, SortItem, SsaoUniform, TonemapUniform, UvTransformUniform,
+    ViewUniform,
 };
 
-/// Number of view uniform slots: main camera + one per shadow cascade.
-const VIEW_SLOTS: u64 = 1 + MAX_CASCADES as u64;
+/// Number of view uniform slots: main camera, one per shadow cascade and one per local
+/// shadow atlas tile.
+const VIEW_SLOTS: u64 = 1 + MAX_CASCADES as u64 + MAX_SHADOW_TILES as u64;
+/// First view slot of the local shadow atlas tiles.
+const TILE_VIEW_SLOT: u64 = 1 + MAX_CASCADES as u64;
 /// Resolution of the procedural sky panorama.
 const PROCEDURAL_SKY_SIZE: (u32, u32) = (256, 128);
 /// Largest joint palette accepted for one draw.
@@ -163,6 +170,11 @@ struct GpuMesh {
     aabb: Option<Aabb>,
     /// Deformation resources (`None` for rigid meshes).
     deform: Option<GpuDeform>,
+    /// Unique triangle edges as a line list, built the first time the wireframe debug view
+    /// draws the mesh (`Some((buffer, index count))`).
+    wire: Option<(wgpu::Buffer, u32)>,
+    /// Building the edge list was attempted (it is never retried, even if it failed).
+    wire_tried: bool,
 }
 
 /// GPU resources and culling data of a skinned and/or morphed mesh.
@@ -296,6 +308,8 @@ struct Scratch {
     sorted_transparent: Vec<SortItem>,
     casters: Vec<(SortItem, Aabb)>,
     cascade_items: Vec<SortItem>,
+    /// Meshes drawn this frame (wireframe edge lists are built for them on demand).
+    drawn_meshes: Vec<usize>,
     lines: Vec<LineVertex>,
     material_keys: Vec<MaterialKey>,
     material_lookup: HashMap<MaterialKey, usize>,
@@ -322,7 +336,6 @@ pub struct Renderer {
     white: GpuTexture,
     flat_normal: GpuTexture,
     black_view: wgpu::TextureView,
-    noise_view: wgpu::TextureView,
     material_groups: HashMap<MaterialKey, wgpu::BindGroup>,
     /// Group 3 for meshes that are skinned but not morphed.
     empty_deform_group: wgpu::BindGroup,
@@ -336,18 +349,40 @@ pub struct Renderer {
     morph_weight_buffer: GrowBuffer,
     line_buffer: GrowBuffer,
     lights_buffer: wgpu::Buffer,
+    fog_buffer: wgpu::Buffer,
     ssao_buffer: wgpu::Buffer,
     bloom_buffer: wgpu::Buffer,
     tonemap_buffer: wgpu::Buffer,
     sky_buffer: wgpu::Buffer,
+    exposure_params_buffer: wgpu::Buffer,
+    /// Adapted EV of eye adaptation (persists across frames).
+    exposure_state_buffer: wgpu::Buffer,
     view_group: wgpu::BindGroup,
+
+    /// The 3D color LUT (`None`: no LUT, an identity placeholder is bound).
+    lut: Option<LutInfo>,
+    lut_view: wgpu::TextureView,
+    /// Frame counter (animates film grain).
+    frame_index: u32,
+    /// Sample count requested but unsupported, already reported.
+    warned_msaa: Option<u32>,
 
     targets: Option<Targets>,
     shadow_map: ShadowMap,
+    shadow_atlas: ShadowAtlas,
     lighting_group: Option<wgpu::BindGroup>,
     sky_group: Option<wgpu::BindGroup>,
+    tonemap_group: Option<wgpu::BindGroup>,
     readback: Option<Readback>,
     scratch: Scratch,
+}
+
+/// The loaded color LUT.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LutInfo {
+    size: u32,
+    domain_min: Vec3,
+    domain_max: Vec3,
 }
 
 fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -412,26 +447,6 @@ impl Renderer {
         let flat_normal = solid_texture(device, queue, "flat normal texture", [128, 128, 255, 255]);
         let black = solid_texture(device, queue, "black texture", [0, 0, 0, 255]);
         let black_view = black.view.clone();
-        let noise = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("ssao noise"),
-                size: wgpu::Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::cast_slice(&ssao_noise()),
-        );
-        let noise_view = noise.create_view(&wgpu::TextureViewDescriptor::default());
 
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let view_stride = (size_of::<ViewUniform>() as u64).div_ceil(alignment) * alignment;
@@ -474,7 +489,12 @@ impl Renderer {
         });
 
         let ssao_buffer = uniform_buffer(device, "ssao params", size_of::<SsaoUniform>() as u64);
-        let params4 = size_of::<Params4>() as u64;
+        let exposure_state_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("eye adaptation state"),
+            contents: bytemuck::cast_slice(&[0.0f32; 4]),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let lut_view = Self::upload_lut(ctx, &ColorLut::identity(2));
         let renderer = Self {
             output_format,
             samplers,
@@ -486,7 +506,6 @@ impl Renderer {
             white,
             flat_normal,
             black_view,
-            noise_view,
             material_groups: HashMap::new(),
             empty_deform_group,
             warned_bad_deform: false,
@@ -498,15 +517,32 @@ impl Renderer {
             morph_weight_buffer,
             line_buffer,
             lights_buffer: uniform_buffer(device, "lights", size_of::<LightsUniform>() as u64),
+            fog_buffer: uniform_buffer(device, "fog params", size_of::<FogUniform>() as u64),
             ssao_buffer,
-            bloom_buffer: uniform_buffer(device, "bloom params", params4),
-            tonemap_buffer: uniform_buffer(device, "tonemap params", params4),
-            sky_buffer: uniform_buffer(device, "sky params", params4),
+            bloom_buffer: uniform_buffer(device, "bloom params", size_of::<BloomUniform>() as u64),
+            tonemap_buffer: uniform_buffer(
+                device,
+                "tonemap params",
+                size_of::<TonemapUniform>() as u64,
+            ),
+            sky_buffer: uniform_buffer(device, "sky params", size_of::<SkyUniform>() as u64),
+            exposure_params_buffer: uniform_buffer(
+                device,
+                "eye adaptation params",
+                size_of::<ExposureUniform>() as u64,
+            ),
+            exposure_state_buffer,
             view_group,
+            lut: None,
+            lut_view,
+            frame_index: 0,
+            warned_msaa: None,
             targets: None,
             shadow_map: ShadowMap::new(device, 1024, 1),
+            shadow_atlas: ShadowAtlas::new(device, 1),
             lighting_group: None,
             sky_group: None,
+            tonemap_group: None,
             readback: None,
             scratch: Scratch::default(),
             pipelines: {
@@ -579,6 +615,8 @@ impl Renderer {
                     index_count: 0,
                     aabb: None,
                     deform: None,
+                    wire: None,
+                    wire_tried: false,
                 })
             }
         }
@@ -623,7 +661,8 @@ impl Renderer {
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("mesh indices"),
                             contents: bytemuck::cast_slice(&data.indices),
-                            usage: wgpu::BufferUsages::INDEX,
+                            // COPY_SRC: read back once to build the wireframe edge list.
+                            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC,
                         }),
                 ),
             )
@@ -638,6 +677,8 @@ impl Renderer {
             },
             aabb: data.aabb(),
             deform,
+            wire: None,
+            wire_tried: false,
         }))
     }
 
@@ -858,6 +899,8 @@ impl Renderer {
             double_sided: m.double_sided,
             alpha_mode: m.alpha_mode,
             uv_transforms: m.uv_transforms,
+            uv_transform: crate::frame::UvTransform::IDENTITY,
+            sampler: crate::frame::SamplerOptions::default(),
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);
         let materials: Vec<MaterialParams> = scene
@@ -1119,11 +1162,103 @@ impl Renderer {
         Ok(pixels)
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+    // ------------------------------------------------------------------------------------
+    // Color grading LUT
+
+    /// Sets the 3D color LUT applied by the tonemap pass (blended by
+    /// [`crate::ColorGradingSettings::lut_strength`]), or removes it with `None`.
+    pub fn set_color_lut(&mut self, ctx: &GpuContext, lut: Option<&ColorLut>) {
+        let info = lut.map(|l| {
+            let (domain_min, domain_max) = l.domain();
+            LutInfo {
+                size: l.size(),
+                domain_min,
+                domain_max,
+            }
+        });
+        self.lut_view = Self::upload_lut(ctx, lut.unwrap_or(&ColorLut::identity(2)));
+        self.lut = info;
+        self.tonemap_group = None;
+    }
+
+    /// Whether a color LUT is set.
+    #[must_use]
+    pub fn has_color_lut(&self) -> bool {
+        self.lut.is_some()
+    }
+
+    fn upload_lut(ctx: &GpuContext, lut: &ColorLut) -> wgpu::TextureView {
+        let size = lut.size();
+        let texture = ctx.device.create_texture_with_data(
+            &ctx.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("color grading lut"),
+                size: wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: size,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgb10a2Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&lut.packed_rgb10a2()),
+        );
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Frame resources
+
+    /// Largest MSAA sample count `<= requested` that the device supports for every
+    /// multisampled target format (1 when none is).
+    fn supported_samples(&mut self, ctx: &GpuContext, requested: u32) -> u32 {
+        if requested <= 1 {
+            return 1;
+        }
+        let adapter_specific = ctx
+            .device
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let supported = |count: u32| {
+            if !adapter_specific {
+                // Without adapter-specific features WebGPU guarantees 4x for these formats.
+                return count == 4;
+            }
+            [
+                gpu_util::HDR_FORMAT,
+                gpu_util::NORMAL_FORMAT,
+                gpu_util::DEPTH_FORMAT,
+            ]
+            .iter()
+            .all(|f| {
+                ctx.adapter
+                    .get_texture_format_features(*f)
+                    .flags
+                    .sample_count_supported(count)
+            })
+        };
+        let chosen = [8, 4, 2]
+            .into_iter()
+            .filter(|&c| c <= requested)
+            .find(|&c| supported(c))
+            .unwrap_or(1);
+        if chosen != requested && self.warned_msaa != Some(requested) {
+            self.warned_msaa = Some(requested);
+            log::warn!("{requested}x MSAA is not supported by this device; using {chosen}x");
+        }
+        chosen
+    }
+
+    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32, samples: u32) {
         if self
             .targets
             .as_ref()
-            .is_some_and(|t| t.width == width && t.height == height)
+            .is_some_and(|t| t.width == width && t.height == height && t.samples == samples)
         {
             return;
         }
@@ -1134,14 +1269,14 @@ impl Renderer {
             &TargetBuffers {
                 ssao: &self.ssao_buffer,
                 bloom: &self.bloom_buffer,
-                tonemap: &self.tonemap_buffer,
-                noise_view: &self.noise_view,
-                black_view: &self.black_view,
+                exposure_params: &self.exposure_params_buffer,
+                exposure_state: &self.exposure_state_buffer,
             },
-            width,
-            height,
+            (width, height),
+            samples,
         ));
         self.lighting_group = None;
+        self.tonemap_group = None;
     }
 
     fn ensure_shadow_map(&mut self, device: &wgpu::Device, resolution: u32, cascades: u32) {
@@ -1153,74 +1288,68 @@ impl Renderer {
         self.lighting_group = None;
     }
 
+    /// Makes the local shadow atlas `size` texels wide (1 when no tile is rendered).
+    fn ensure_shadow_atlas(&mut self, device: &wgpu::Device, size: u32) {
+        if self.shadow_atlas.size == size {
+            return;
+        }
+        self.shadow_atlas = ShadowAtlas::new(device, size);
+        self.lighting_group = None;
+    }
+
     fn ensure_lighting_groups(&mut self, device: &wgpu::Device) {
         if self.lighting_group.is_none() {
             let targets = self
                 .targets
                 .as_ref()
                 .expect("targets exist before lighting");
-            self.lighting_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("lighting bind group"),
-                layout: &self.pipelines.lighting_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.lights_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.shadow_map.array_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.samplers.shadow),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.environment.irradiance_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.environment.prefiltered_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&self.ibl.brdf_lut_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::Sampler(&self.samplers.ibl),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&targets.ao_view),
-                    },
+            self.lighting_group = Some(bind_group(
+                device,
+                "lighting bind group",
+                &self.pipelines.lighting_layout,
+                &[
+                    self.lights_buffer.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&self.shadow_map.array_view),
+                    wgpu::BindingResource::Sampler(&self.samplers.shadow),
+                    wgpu::BindingResource::TextureView(&self.environment.irradiance_view),
+                    wgpu::BindingResource::TextureView(&self.environment.prefiltered_view),
+                    wgpu::BindingResource::TextureView(&self.ibl.brdf_lut_view),
+                    wgpu::BindingResource::Sampler(&self.samplers.ibl),
+                    wgpu::BindingResource::TextureView(&targets.ao_view),
+                    self.fog_buffer.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&self.shadow_atlas.view),
                 ],
-            }));
+            ));
         }
         if self.sky_group.is_none() {
-            self.sky_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sky bind group"),
-                layout: &self.pipelines.sky_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&self.environment.env_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.samplers.ibl),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.sky_buffer.as_entire_binding(),
-                    },
+            self.sky_group = Some(bind_group(
+                device,
+                "sky bind group",
+                &self.pipelines.sky_layout,
+                &[
+                    wgpu::BindingResource::TextureView(&self.environment.env_view),
+                    wgpu::BindingResource::Sampler(&self.samplers.ibl),
+                    self.sky_buffer.as_entire_binding(),
+                    self.fog_buffer.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&self.environment.prefiltered_view),
                 ],
-            }));
+            ));
+        }
+        if self.tonemap_group.is_none() {
+            let targets = self.targets.as_ref().expect("targets exist before tonemap");
+            self.tonemap_group = Some(bind_group(
+                device,
+                "tonemap bind group",
+                &self.pipelines.tonemap_layout,
+                &[
+                    wgpu::BindingResource::TextureView(&targets.hdr_view),
+                    wgpu::BindingResource::TextureView(targets.bloom_source(&self.black_view)),
+                    wgpu::BindingResource::Sampler(&self.samplers.linear_clamp),
+                    self.tonemap_buffer.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&self.lut_view),
+                    self.exposure_state_buffer.as_entire_binding(),
+                ],
+            ));
         }
     }
 
@@ -1251,911 +1380,27 @@ impl Renderer {
             self.texture_view(t[3], &self.white),
             self.texture_view(t[4], &self.white),
         ];
+        let sampler = self.samplers.material(device, key.sampler);
         let uv_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("material uv transforms"),
             contents: bytemuck::bytes_of(uv),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views
-            .iter()
-            .enumerate()
-            .map(|(i, v)| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: wgpu::BindingResource::TextureView(v),
-            })
-            .collect();
-        entries.push(wgpu::BindGroupEntry {
-            binding: 5,
-            resource: wgpu::BindingResource::Sampler(&self.samplers.material),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 6,
-            resource: uv_buffer.as_entire_binding(),
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("material bind group"),
-            layout: &self.pipelines.material_layout,
-            entries: &entries,
-        });
-        self.material_groups.insert(key, group);
-    }
-
-    fn encode_frame(
-        &mut self,
-        ctx: &GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
-        frame: &FrameDesc<'_>,
-        target: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
-    ) {
-        let device = &ctx.device;
-        let shadow_settings = &frame.settings.shadows;
-        self.ensure_targets(device, width, height);
-        self.ensure_shadow_map(
+        let group = bind_group(
             device,
-            shadow_settings.clamped_resolution(),
-            shadow_settings.cascade_count(),
-        );
-        self.ensure_lighting_groups(device);
-
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let plan = self.prepare_frame(ctx, frame, format, width, height, &mut scratch);
-        self.encode_passes(encoder, &plan, &scratch, target);
-        self.scratch = scratch;
-    }
-
-    /// CPU side of a frame: culling, batching, cascade fitting and all buffer uploads.
-    fn prepare_frame(
-        &mut self,
-        ctx: &GpuContext,
-        frame: &FrameDesc<'_>,
-        format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
-        scratch: &mut Scratch,
-    ) -> FramePlan {
-        let device = &ctx.device;
-        let settings = frame.settings;
-        let shadow_settings = &settings.shadows;
-        let output = self.pipelines.output(device, format);
-        // FXAA reads an sRGB-encoded intermediate written by the LDR tonemap variant.
-        let ldr_output = settings
-            .fxaa
-            .then(|| self.pipelines.output(device, LDR_FORMAT));
-
-        let view = FrameCamera::new(&frame.camera, width, height);
-        let sun = frame
-            .sun
-            .filter(|s| s.direction.is_finite() && s.direction.length_squared() > 1e-12);
-        let sun_dir = sun.map(|s| s.direction.normalize());
-        let shadows_active = sun.is_some_and(|s| s.cast_shadows) && shadow_settings.enabled;
-
-        let (main_batches, transparent_batches) =
-            self.collect_draws(device, frame, &view, shadows_active, scratch);
-        if scratch.any_deformed {
-            self.pipelines.ensure_deformed(device);
-        }
-        let mut cascades = Vec::new();
-        let mut cascade_batches = Vec::new();
-        if let (true, Some(dir)) = (shadows_active, sun_dir) {
-            let caster_min_depth = scratch
-                .casters
-                .iter()
-                .flat_map(|(_, aabb)| aabb.corners())
-                .map(|c| c.dot(dir))
-                .reduce(f32::min);
-            cascades = compute_cascades(&CascadeParams {
-                view: view.view,
-                fov_y: view.fov,
-                aspect: view.aspect,
-                near: view.near,
-                shadow_far: view
-                    .far
-                    .min(shadow_settings.max_distance.max(view.near * 2.0)),
-                light_dir: dir,
-                count: shadow_settings.cascade_count(),
-                resolution: self.shadow_map.resolution,
-                split_lambda: shadow_settings.split_lambda,
-                caster_min_depth,
-            });
-            for cascade in &cascades {
-                let cf = Frustum::from_view_proj(&cascade.view_proj);
-                scratch.cascade_items.clear();
-                scratch.cascade_items.extend(
-                    scratch
-                        .casters
-                        .iter()
-                        .filter(|(_, aabb)| cf.intersects_aabb(aabb))
-                        .map(|(item, _)| *item),
-                );
-                cascade_batches.push(build_batches(
-                    &mut scratch.cascade_items,
-                    &mut scratch.instances,
-                ));
-            }
-        }
-
-        self.upload_draws(ctx, scratch);
-        self.upload_views(ctx, &view, &cascades);
-        self.upload_lights(ctx, frame, &view, sun.zip(sun_dir), &cascades);
-        let bloom_active = self.upload_post_params(ctx, settings, &view);
-        let (depth_line_vertices, line_vertices) = self.upload_lines(ctx, frame, scratch);
-
-        FramePlan {
-            output,
-            ldr_output,
-            main_batches,
-            transparent_batches,
-            cascade_batches,
-            ssao_enabled: settings.ssao.enabled,
-            bloom_active,
-            show_skybox: settings.show_skybox,
-            clear_color: if settings.clear_color.is_finite() {
-                settings.clear_color
-            } else {
-                Vec3::ZERO
-            },
-            depth_line_vertices,
-            line_vertices,
-        }
-    }
-
-    /// Fills the draw data, culls against the camera and collects shadow casters.
-    /// Returns the opaque/masked batches and the back-to-front sorted transparent batches.
-    fn collect_draws(
-        &mut self,
-        device: &wgpu::Device,
-        frame: &FrameDesc<'_>,
-        view: &FrameCamera,
-        shadows_active: bool,
-        scratch: &mut Scratch,
-    ) -> (Vec<Batch>, Vec<Batch>) {
-        scratch.draws.clear();
-        scratch.instances.clear();
-        scratch.visible.clear();
-        scratch.transparent.clear();
-        scratch.casters.clear();
-        scratch.material_keys.clear();
-        scratch.material_lookup.clear();
-        scratch.joints.clear();
-        scratch.morph_weights.clear();
-        scratch.any_deformed = false;
-        let mut uv_uniforms: Vec<UvTransformUniform> = Vec::new();
-        let mut bad_deform = false;
-        // The per-frame palette and weight buffers are bound whole: keep them within the
-        // device's storage binding limit; half of it, because they grow to the next power of
-        // two (draws beyond it render undeformed).
-        let binding_limit = device.limits().max_storage_buffer_binding_size as usize;
-        let capacity = DeformCapacity {
-            joints: binding_limit / size_of::<[[f32; 4]; 4]>() / 2,
-            weights: binding_limit / size_of::<f32>() / 2,
-        };
-        for item in frame.draws {
-            let Some(mesh) = self.meshes.get(item.mesh.index, item.mesh.generation) else {
-                continue;
-            };
-            let Some(aabb) = mesh.aabb else { continue };
-            if mesh.index_count == 0 || !item.transform.is_finite() {
-                continue;
-            }
-            let mut gpu_draw = GpuDraw::new(item);
-            let (local, deformed) = match (&mesh.deform, item.deform) {
-                (Some(deform), Some(_)) => {
-                    match Self::prepare_deform(frame, item, deform, aabb, scratch, capacity) {
-                        // Nothing to skin or morph (e.g. an empty palette): rigid.
-                        Some((_, [_, 0, _, 0])) => (aabb, false),
-                        Some((bounds, words)) => {
-                            gpu_draw.deform = words;
-                            (bounds, true)
-                        }
-                        None => {
-                            bad_deform = true;
-                            (aabb, false)
-                        }
-                    }
-                }
-                _ => (aabb, false),
-            };
-            scratch.any_deformed |= deformed;
-            let world = local.transformed(&item.transform);
-            let draw_index = scratch.draws.len() as u32;
-            scratch.draws.push(gpu_draw);
-            let key = item.material.material_key();
-            let material = *scratch.material_lookup.entry(key).or_insert_with(|| {
-                scratch.material_keys.push(key);
-                uv_uniforms.push(UvTransformUniform::new(&item.material.uv_transforms));
-                scratch.material_keys.len() - 1
-            });
-            let blend = item.material.alpha_mode == AlphaMode::Blend;
-            let masked = matches!(item.material.alpha_mode, AlphaMode::Mask(_));
-            let sort = SortItem {
-                double_sided: item.material.double_sided,
-                mirrored: Mat3::from_mat4(item.transform).determinant() < 0.0,
-                masked,
-                deformed,
-                material,
-                mesh: item.mesh.index as usize,
-                draw: draw_index,
-            };
-            if view.frustum.intersects_aabb(&world) {
-                if blend {
-                    let distance = (world.center() - view.position).length_squared();
-                    scratch.transparent.push((distance, sort));
-                } else {
-                    scratch.visible.push(sort);
-                }
-            }
-            // Blended surfaces cast no shadow; masked ones cast cut-out shadows.
-            if shadows_active && item.cast_shadows && !blend {
-                // Shadow batches ignore culling mode; only masked casters need the material.
-                let caster = SortItem {
-                    double_sided: false,
-                    mirrored: false,
-                    material: if masked { material } else { 0 },
-                    ..sort
-                };
-                scratch.casters.push((caster, world));
-            }
-        }
-        if bad_deform && !self.warned_bad_deform {
-            self.warned_bad_deform = true;
-            log::warn!(
-                "draws with out-of-range or non-finite joint matrices (or beyond the per-frame deformation capacity) were rendered undeformed"
-            );
-        }
-        for (key, uv) in scratch.material_keys.iter().zip(&uv_uniforms) {
-            self.ensure_material_group(device, *key, uv);
-        }
-        let main = build_batches(&mut scratch.visible, &mut scratch.instances);
-        // Back to front; ties keep submission order so the result is deterministic.
-        scratch
-            .transparent
-            .sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.draw.cmp(&b.1.draw)));
-        scratch.sorted_transparent.clear();
-        scratch
-            .sorted_transparent
-            .extend(scratch.transparent.iter().map(|(_, item)| *item));
-        let transparent = merge_batches(&scratch.sorted_transparent, &mut scratch.instances);
-        (main, transparent)
-    }
-
-    /// Copies a draw's joint palette and morph weights into the frame buffers. Returns the
-    /// deformed mesh-space bounds and the draw's deform words, or `None` when the joint range
-    /// is invalid or the frame's buffers are full (the draw then renders undeformed).
-    fn prepare_deform(
-        frame: &FrameDesc<'_>,
-        item: &DrawItem,
-        deform: &GpuDeform,
-        aabb: Aabb,
-        scratch: &mut Scratch,
-        capacity: DeformCapacity,
-    ) -> Option<(Aabb, [u32; 4])> {
-        let request = item.deform?;
-        let joints_needed = if deform.skinned {
-            request.joint_count as usize
-        } else {
-            0
-        };
-        if scratch.joints.len() + joints_needed > capacity.joints
-            || scratch.morph_weights.len() + deform.morph_targets as usize > capacity.weights
-        {
-            return None;
-        }
-        let joint_offset = scratch.joints.len();
-        let mut joint_count = 0;
-        if deform.skinned && request.joint_count > 0 {
-            if request.joint_count > MAX_DRAW_JOINTS {
-                return None;
-            }
-            let start = request.joint_offset as usize;
-            let end = start.checked_add(request.joint_count as usize)?;
-            let palette = frame.joint_matrices.get(start..end)?;
-            if !palette.iter().all(Mat4::is_finite) {
-                return None;
-            }
-            scratch
-                .joints
-                .extend(palette.iter().map(Mat4::to_cols_array_2d));
-            joint_count = request.joint_count;
-        }
-        let weight_offset = scratch.morph_weights.len();
-        let targets = deform.morph_targets as usize;
-        if targets > 0 {
-            let start = request.weight_offset as usize;
-            let given = start
-                .checked_add(request.weight_count as usize)
-                .and_then(|end| frame.morph_weights.get(start..end))
-                .unwrap_or(&[]);
-            scratch.morph_weights.extend((0..targets).map(|i| {
-                let w = given.get(i).copied().unwrap_or(0.0);
-                if w.is_finite() {
-                    w.clamp(-MAX_MORPH_WEIGHT, MAX_MORPH_WEIGHT)
-                } else {
-                    0.0
-                }
-            }));
-        }
-        let bounds = deform.bounds(
-            aabb,
-            &scratch.joints[joint_offset..],
-            &scratch.morph_weights[weight_offset..],
-        );
-        Some((
-            bounds,
-            [
-                joint_offset as u32,
-                joint_count,
-                weight_offset as u32,
-                deform.morph_targets,
+            "material bind group",
+            &self.pipelines.material_layout,
+            &[
+                wgpu::BindingResource::TextureView(&views[0]),
+                wgpu::BindingResource::TextureView(&views[1]),
+                wgpu::BindingResource::TextureView(&views[2]),
+                wgpu::BindingResource::TextureView(&views[3]),
+                wgpu::BindingResource::TextureView(&views[4]),
+                wgpu::BindingResource::Sampler(&sampler),
+                uv_buffer.as_entire_binding(),
             ],
-        ))
-    }
-
-    fn material_group(&self, scratch: &Scratch, material: usize) -> &wgpu::BindGroup {
-        self.material_groups
-            .get(&scratch.material_keys[material])
-            .expect("material bind groups are created before encoding")
-    }
-
-    fn upload_draws(&mut self, ctx: &GpuContext, scratch: &Scratch) {
-        let (device, queue) = (&ctx.device, &ctx.queue);
-        let draw_bytes: &[u8] = bytemuck::cast_slice(&scratch.draws);
-        let instance_bytes: &[u8] = bytemuck::cast_slice(&scratch.instances);
-        let joint_bytes: &[u8] = bytemuck::cast_slice(&scratch.joints);
-        let weight_bytes: &[u8] = bytemuck::cast_slice(&scratch.morph_weights);
-        let grew_draws = self.draw_buffer.ensure(device, draw_bytes.len() as u64);
-        let grew_instances = self
-            .instance_buffer
-            .ensure(device, instance_bytes.len() as u64);
-        let grew_joints = self.joint_buffer.ensure(device, joint_bytes.len() as u64);
-        let grew_weights = self
-            .morph_weight_buffer
-            .ensure(device, weight_bytes.len() as u64);
-        if grew_draws || grew_instances || grew_joints || grew_weights {
-            self.view_group = Self::create_view_group(
-                device,
-                &self.pipelines,
-                &ViewBuffers {
-                    view: &self.view_buffer,
-                    draws: &self.draw_buffer.buffer,
-                    instances: &self.instance_buffer.buffer,
-                    joints: &self.joint_buffer.buffer,
-                    morph_weights: &self.morph_weight_buffer.buffer,
-                },
-            );
-        }
-        for (buffer, bytes) in [
-            (&self.draw_buffer.buffer, draw_bytes),
-            (&self.instance_buffer.buffer, instance_bytes),
-            (&self.joint_buffer.buffer, joint_bytes),
-            (&self.morph_weight_buffer.buffer, weight_bytes),
-        ] {
-            if !bytes.is_empty() {
-                queue.write_buffer(buffer, 0, bytes);
-            }
-        }
-    }
-
-    fn upload_views(&self, ctx: &GpuContext, view: &FrameCamera, cascades: &[Cascade]) {
-        let main_view =
-            ViewUniform::new(view.view, view.proj, view.position, view.width, view.height);
-        ctx.queue
-            .write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&main_view));
-        for (i, cascade) in cascades.iter().enumerate() {
-            let slot = ViewUniform::from_view_proj(cascade.view_proj);
-            ctx.queue.write_buffer(
-                &self.view_buffer,
-                self.view_stride * (i as u64 + 1),
-                bytemuck::bytes_of(&slot),
-            );
-        }
-    }
-
-    fn upload_lights(
-        &self,
-        ctx: &GpuContext,
-        frame: &FrameDesc<'_>,
-        view: &FrameCamera,
-        sun: Option<(crate::frame::DirectionalLightDesc, Vec3)>,
-        cascades: &[Cascade],
-    ) {
-        let settings = frame.settings;
-        let shadow_settings = &settings.shadows;
-        let mut lights: LightsUniform = bytemuck::Zeroable::zeroed();
-        if let Some((sun, dir)) = sun {
-            let color = if sun.color.is_finite() && sun.intensity.is_finite() {
-                clamp_radiance(sun.color.max(Vec3::ZERO) * sun.intensity.max(0.0))
-            } else {
-                Vec3::ZERO
-            };
-            lights.sun_direction = (-dir).extend(1.0).to_array();
-            lights.sun_color = color
-                .extend(if cascades.is_empty() { 0.0 } else { 1.0 })
-                .to_array();
-        }
-        let mut splits = [f32::MAX; 4];
-        let mut texels = [0.0; 4];
-        let mut biases = [0.0; 4];
-        for (i, c) in cascades.iter().enumerate() {
-            lights.cascade_view_proj[i] = c.view_proj.to_cols_array_2d();
-            splits[i] = c.split_far;
-            texels[i] = c.texel_world_size;
-            biases[i] = finite_or(shadow_settings.depth_bias, 1.0).max(0.0) * c.texel_world_size
-                / c.depth_range.max(1e-6);
-        }
-        lights.cascade_splits = splits;
-        lights.cascade_texel = texels;
-        lights.cascade_bias = biases;
-        let shadow_end = cascades.last().map_or(0.0, |c| c.split_far);
-        lights.shadow_params = [
-            finite_or(shadow_settings.normal_bias, 1.5).max(0.0),
-            finite_or(shadow_settings.pcf_radius, 1.5).clamp(0.0, 16.0),
-            cascades.len() as f32,
-            1.0 / self.shadow_map.resolution as f32,
-        ];
-        lights.shadow_fade = [shadow_end * 0.9, shadow_end, 0.0, 0.0];
-        lights.env_params = [
-            finite_or(settings.ibl_intensity, 1.0).max(0.0),
-            (self.environment.prefiltered_mips - 1) as f32,
-            if settings.ssao.enabled { 1.0 } else { 0.0 },
-            0.0,
-        ];
-        let points = select_point_lights(frame.point_lights, &view.frustum, view.position);
-        lights.counts = [points.len() as u32, 0, 0, 0];
-        lights.points[..points.len()].copy_from_slice(&points);
-        ctx.queue
-            .write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&lights));
-        ctx.queue.write_buffer(
-            &self.sky_buffer,
-            0,
-            bytemuck::bytes_of(&Params4 {
-                params: [lights.env_params[0], 0.0, 0.0, 0.0],
-            }),
         );
-    }
-
-    /// Uploads SSAO, bloom and tonemap parameters. Returns whether bloom runs this frame.
-    fn upload_post_params(
-        &self,
-        ctx: &GpuContext,
-        settings: &crate::settings::RenderSettings,
-        view: &FrameCamera,
-    ) -> bool {
-        let queue = &ctx.queue;
-        if settings.ssao.enabled {
-            let ssao = SsaoUniform {
-                proj: view.proj.to_cols_array_2d(),
-                inv_proj: view.proj.inverse().to_cols_array_2d(),
-                kernel: ssao_kernel(),
-                params: [
-                    finite_or(settings.ssao.radius, 0.5).max(1e-3),
-                    finite_or(settings.ssao.bias, 0.025).max(0.0),
-                    finite_or(settings.ssao.intensity, 1.0).max(0.0),
-                    SSAO_SAMPLES as f32,
-                ],
-            };
-            queue.write_buffer(&self.ssao_buffer, 0, bytemuck::bytes_of(&ssao));
-        }
-        let exposure = finite_or(settings.exposure, 1.0).max(0.0);
-        let bloom = &settings.bloom;
-        let bloom_levels = self
-            .targets
-            .as_ref()
-            .and_then(|t| t.bloom.as_ref())
-            .map_or(0, |b| b.mip_views.len());
-        let bloom_active = bloom.enabled && bloom_levels > 0;
-        queue.write_buffer(
-            &self.bloom_buffer,
-            0,
-            bytemuck::bytes_of(&Params4 {
-                params: [
-                    finite_or(bloom.threshold, 1.0).max(0.0),
-                    finite_or(bloom.knee, 0.5).clamp(0.0, 1.0),
-                    finite_or(bloom.radius, 1.0).clamp(0.0, 8.0),
-                    exposure,
-                ],
-            }),
-        );
-        queue.write_buffer(
-            &self.tonemap_buffer,
-            0,
-            bytemuck::bytes_of(&Params4 {
-                params: [
-                    exposure,
-                    settings.tonemapper.shader_id() as f32,
-                    finite_or(bloom.intensity, 0.0).max(0.0) / bloom_levels.max(1) as f32,
-                    if bloom_active { 1.0 } else { 0.0 },
-                ],
-            }),
-        );
-        bloom_active
-    }
-
-    /// Uploads debug lines (depth-tested first, then overlay lines). Returns
-    /// `(depth-tested vertex count, total vertex count)`.
-    fn upload_lines(
-        &mut self,
-        ctx: &GpuContext,
-        frame: &FrameDesc<'_>,
-        scratch: &mut Scratch,
-    ) -> (u32, u32) {
-        scratch.lines.clear();
-        let mut depth_tested_vertices = 0;
-        for depth_tested in [true, false] {
-            for line in frame
-                .debug_lines
-                .iter()
-                .filter(|l| l.depth_test == depth_tested)
-            {
-                if !(line.a.is_finite() && line.b.is_finite() && line.color.is_finite()) {
-                    continue;
-                }
-                let color = line.color.to_array();
-                scratch.lines.push(LineVertex {
-                    position: line.a.to_array(),
-                    color,
-                });
-                scratch.lines.push(LineVertex {
-                    position: line.b.to_array(),
-                    color,
-                });
-            }
-            if depth_tested {
-                depth_tested_vertices = scratch.lines.len() as u32;
-            }
-        }
-        let total = scratch.lines.len() as u32;
-        if total > 0 {
-            let bytes: &[u8] = bytemuck::cast_slice(&scratch.lines);
-            self.line_buffer.ensure(&ctx.device, bytes.len() as u64);
-            ctx.queue.write_buffer(&self.line_buffer.buffer, 0, bytes);
-        }
-        (depth_tested_vertices, total)
-    }
-
-    /// Records every render pass of the frame.
-    fn encode_passes(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        plan: &FramePlan,
-        scratch: &Scratch,
-        target: &wgpu::TextureView,
-    ) {
-        let targets = self.targets.as_ref().expect("targets created");
-        self.encode_shadows(encoder, plan, scratch);
-        self.encode_prepass(encoder, plan, scratch, targets);
-        self.encode_ssao(encoder, plan, targets);
-        self.encode_forward(encoder, plan, scratch, targets);
-        self.encode_bloom(encoder, plan, targets);
-        self.encode_output(encoder, plan, targets, target);
-    }
-
-    fn encode_shadows(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        plan: &FramePlan,
-        scratch: &Scratch,
-    ) {
-        for (i, batches) in plan.cascade_batches.iter().enumerate() {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shadow cascade pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_map.layer_views[i],
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let offset = (self.view_stride * (i as u64 + 1)) as u32;
-            pass.set_bind_group(0, &self.view_group, &[offset]);
-            let mut current: Option<(bool, bool)> = None;
-            for batch in batches {
-                let state = (batch.masked, batch.deformed);
-                if current != Some(state) {
-                    let set = self.pipelines.mesh(batch.deformed);
-                    pass.set_pipeline(if batch.masked {
-                        &set.shadow_mask
-                    } else {
-                        &set.shadow
-                    });
-                    current = Some(state);
-                }
-                if batch.masked {
-                    pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
-                }
-                self.draw_batch(&mut pass, batch);
-            }
-        }
-    }
-
-    fn encode_prepass(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        plan: &FramePlan,
-        scratch: &Scratch,
-        targets: &Targets,
-    ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("prepass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.normal_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_bind_group(0, &self.view_group, &[0]);
-        let mut current: Option<(bool, bool, usize)> = None;
-        for batch in &plan.main_batches {
-            let state = (batch.masked, batch.deformed, batch.variant());
-            if current != Some(state) {
-                let set = self.pipelines.mesh(batch.deformed);
-                pass.set_pipeline(if batch.masked {
-                    &set.prepass_mask[batch.variant()]
-                } else {
-                    &set.prepass[batch.variant()]
-                });
-                current = Some(state);
-            }
-            if batch.masked {
-                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
-            }
-            self.draw_batch(&mut pass, batch);
-        }
-    }
-
-    fn encode_ssao(&self, encoder: &mut wgpu::CommandEncoder, plan: &FramePlan, targets: &Targets) {
-        let clear_white = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
-        if plan.ssao_enabled {
-            fullscreen_pass(
-                encoder,
-                "ssao pass",
-                &targets.ao_raw_view,
-                Some((&self.pipelines.ssao, &targets.ssao_group)),
-                clear_white,
-            );
-            fullscreen_pass(
-                encoder,
-                "ssao blur pass",
-                &targets.ao_view,
-                Some((&self.pipelines.ssao_blur, &targets.blur_group)),
-                clear_white,
-            );
-        } else {
-            fullscreen_pass(encoder, "ssao clear", &targets.ao_view, None, clear_white);
-        }
-    }
-
-    fn encode_forward(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        plan: &FramePlan,
-        scratch: &Scratch,
-        targets: &Targets,
-    ) {
-        let lighting_group = self
-            .lighting_group
-            .as_ref()
-            .expect("lighting group created");
-        let sky_group = self.sky_group.as_ref().expect("sky group created");
-        let clear = plan.clear_color;
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("forward pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.hdr_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(clear.x),
-                        g: f64::from(clear.y),
-                        b: f64::from(clear.z),
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_bind_group(0, &self.view_group, &[0]);
-        pass.set_bind_group(2, lighting_group, &[]);
-        let mut current_pipeline: Option<(bool, usize)> = None;
-        let mut current_material: Option<usize> = None;
-        for batch in &plan.main_batches {
-            if current_pipeline != Some((batch.deformed, batch.variant())) {
-                pass.set_pipeline(&self.pipelines.mesh(batch.deformed).main[batch.variant()]);
-                current_pipeline = Some((batch.deformed, batch.variant()));
-            }
-            if current_material != Some(batch.material) {
-                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
-                current_material = Some(batch.material);
-            }
-            self.draw_batch(&mut pass, batch);
-        }
-        if plan.show_skybox {
-            pass.set_pipeline(&self.pipelines.sky);
-            pass.set_bind_group(0, &self.view_group, &[0]);
-            pass.set_bind_group(1, sky_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        // Alpha-blended surfaces last, back to front over the opaque scene and the sky.
-        let mut current_pipeline: Option<(bool, usize)> = None;
-        let mut current_material: Option<usize> = None;
-        for batch in &plan.transparent_batches {
-            if current_pipeline != Some((batch.deformed, batch.variant())) {
-                pass.set_pipeline(&self.pipelines.mesh(batch.deformed).blend[batch.variant()]);
-                current_pipeline = Some((batch.deformed, batch.variant()));
-            }
-            if current_material != Some(batch.material) {
-                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
-                current_material = Some(batch.material);
-            }
-            self.draw_batch(&mut pass, batch);
-        }
-    }
-
-    fn encode_bloom(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        plan: &FramePlan,
-        targets: &Targets,
-    ) {
-        if let (true, Some(chain)) = (plan.bloom_active, targets.bloom.as_ref()) {
-            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
-            fullscreen_pass(
-                encoder,
-                "bloom prefilter",
-                &chain.mip_views[0],
-                Some((&self.pipelines.bloom_prefilter, &chain.prefilter_group)),
-                clear,
-            );
-            for mip in 1..chain.mip_views.len() {
-                fullscreen_pass(
-                    encoder,
-                    "bloom downsample",
-                    &chain.mip_views[mip],
-                    Some((&self.pipelines.bloom_downsample, &chain.mip_groups[mip - 1])),
-                    clear,
-                );
-            }
-            for mip in (0..chain.mip_views.len().saturating_sub(1)).rev() {
-                fullscreen_pass(
-                    encoder,
-                    "bloom upsample",
-                    &chain.mip_views[mip],
-                    Some((&self.pipelines.bloom_upsample, &chain.mip_groups[mip + 1])),
-                    wgpu::LoadOp::Load,
-                );
-            }
-        }
-    }
-
-    /// Tonemapping (+ FXAA) into the output target, then debug lines on top.
-    fn encode_output(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        plan: &FramePlan,
-        targets: &Targets,
-        target: &wgpu::TextureView,
-    ) {
-        let output = &plan.output;
-        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
-        if let Some(ldr) = &plan.ldr_output {
-            fullscreen_pass(
-                encoder,
-                "tonemap pass",
-                &targets.ldr_view,
-                Some((&ldr.tonemap, &targets.tonemap_group)),
-                clear,
-            );
-            fullscreen_pass(
-                encoder,
-                "fxaa pass",
-                target,
-                Some((&output.fxaa, &targets.fxaa_group)),
-                clear,
-            );
-        } else {
-            fullscreen_pass(
-                encoder,
-                "tonemap pass",
-                target,
-                Some((&output.tonemap, &targets.tonemap_group)),
-                clear,
-            );
-        }
-
-        if plan.line_vertices == 0 {
-            return;
-        }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("debug lines"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_bind_group(0, &self.view_group, &[0]);
-        pass.set_vertex_buffer(0, self.line_buffer.buffer.slice(..));
-        if plan.depth_line_vertices > 0 {
-            pass.set_pipeline(&output.lines_depth);
-            pass.draw(0..plan.depth_line_vertices, 0..1);
-        }
-        if plan.line_vertices > plan.depth_line_vertices {
-            pass.set_pipeline(&output.lines_overlay);
-            pass.draw(plan.depth_line_vertices..plan.line_vertices, 0..1);
-        }
-    }
-
-    fn draw_batch(&self, pass: &mut wgpu::RenderPass<'_>, batch: &Batch) {
-        let Some(mesh) = self.meshes.get_index(batch.mesh as u32) else {
-            return;
-        };
-        let (Some(vertex), Some(index)) = (&mesh.vertex, &mesh.index) else {
-            return;
-        };
-        if batch.deformed {
-            let (Some(deform), Some(_)) = (&mesh.deform, &self.pipelines.deformed) else {
-                return;
-            };
-            pass.set_vertex_buffer(1, deform.skin_stream.slice(..));
-            pass.set_bind_group(3, &deform.group, &[]);
-        }
-        pass.set_vertex_buffer(0, vertex.slice(..));
-        pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(
-            0..mesh.index_count,
-            0,
-            batch.first..batch.first + batch.count,
-        );
+        self.material_groups.insert(key, group);
     }
 }
 
@@ -2173,101 +1418,6 @@ struct ViewBuffers<'a> {
     instances: &'a wgpu::Buffer,
     joints: &'a wgpu::Buffer,
     morph_weights: &'a wgpu::Buffer,
-}
-
-/// Everything the pass encoders need, produced by [`Renderer::prepare_frame`].
-struct FramePlan {
-    output: OutputPipelines,
-    ldr_output: Option<OutputPipelines>,
-    main_batches: Vec<Batch>,
-    /// Alpha-blended draws, back to front.
-    transparent_batches: Vec<Batch>,
-    cascade_batches: Vec<Vec<Batch>>,
-    ssao_enabled: bool,
-    bloom_active: bool,
-    show_skybox: bool,
-    clear_color: Vec3,
-    depth_line_vertices: u32,
-    line_vertices: u32,
-}
-
-/// Sanitized camera matrices for one frame.
-struct FrameCamera {
-    view: Mat4,
-    proj: Mat4,
-    position: Vec3,
-    frustum: Frustum,
-    near: f32,
-    far: f32,
-    fov: f32,
-    aspect: f32,
-    width: u32,
-    height: u32,
-}
-
-impl FrameCamera {
-    fn new(camera: &crate::frame::CameraDesc, width: u32, height: u32) -> Self {
-        let aspect = width as f32 / height as f32;
-        let proj = camera.projection(aspect);
-        let view = if camera.view.is_finite() {
-            camera.view
-        } else {
-            Mat4::IDENTITY
-        };
-        let position = if camera.position.is_finite() {
-            camera.position
-        } else {
-            view.inverse().w_axis.truncate()
-        };
-        let (near, far, fov) = camera.sanitized();
-        Self {
-            view,
-            proj,
-            position,
-            frustum: Frustum::from_view_proj(&(proj * view)),
-            near,
-            far,
-            fov,
-            aspect,
-            width,
-            height,
-        }
-    }
-}
-
-/// Records a render pass with one color attachment, optionally drawing a fullscreen triangle.
-fn fullscreen_pass(
-    encoder: &mut wgpu::CommandEncoder,
-    label: &str,
-    view: &wgpu::TextureView,
-    draw: Option<(&wgpu::RenderPipeline, &wgpu::BindGroup)>,
-    load: wgpu::LoadOp<wgpu::Color>,
-) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load,
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    if let Some((pipeline, group)) = draw {
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, group, &[]);
-        pass.draw(0..3, 0..1);
-    }
-}
-
-fn finite_or(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() { v } else { fallback }
 }
 
 /// Converts a linear color to the `Vec4` expected by [`MaterialParams::base_color`] from an

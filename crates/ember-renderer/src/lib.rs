@@ -1,7 +1,9 @@
 //! # ember-renderer
 //!
 //! The wgpu renderer of the Ember engine: physically based forward shading with image based
-//! lighting, cascaded shadow maps, SSAO, bloom, ACES/AgX tonemapping and debug lines.
+//! lighting, directional, point and spot lights (cascaded sun shadows and a budgeted shadow
+//! atlas for local lights), fog, SSAO, MSAA/FXAA, bloom, eye adaptation, ACES/AgX
+//! tonemapping with color grading and LUTs, debug views and debug lines.
 //!
 //! The renderer is decoupled from the ECS. Every frame the runtime describes the scene with a
 //! [`FrameDesc`] (camera, lights, draw items with inline materials, debug lines, joint
@@ -14,6 +16,7 @@
 
 #![warn(missing_docs)]
 
+pub mod color;
 mod context;
 pub mod error;
 pub mod frame;
@@ -22,6 +25,8 @@ pub mod gltf_import;
 mod gpu_util;
 mod ibl;
 pub mod image_data;
+mod lights;
+pub mod lut;
 pub mod math;
 pub mod mesh;
 mod pipelines;
@@ -38,15 +43,20 @@ pub use context::{GpuContext, SurfaceFrame, WindowSurface};
 pub use glam;
 pub use ibl::EnvironmentOptions;
 pub use image_data::ProceduralSky;
+pub use lut::ColorLut;
 pub use renderer::{ImportedModel, ImportedNode, Renderer, srgb_to_linear};
-pub use uniforms::MAX_POINT_LIGHTS;
+pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
 /// Re-export of the wgpu version the renderer is built against.
 pub use wgpu;
 
 pub use error::RenderError;
 pub use frame::{
-    AlphaMode, CameraDesc, DebugLine, Deform, DirectionalLightDesc, DrawItem, FrameDesc,
-    MaterialParams, MeshHandle, PointLightDesc, TextureHandle, UvTransform,
+    AlphaMode, CameraDesc, DebugLine, DebugView, Deform, DirectionalLightDesc, DrawItem, FrameDesc,
+    MaterialParams, MeshHandle, PointLightDesc, SamplerOptions, SpotLightDesc, TextureFilter,
+    TextureHandle, TextureWrap, UvTransform,
 };
 pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
-pub use settings::{BloomSettings, RenderSettings, ShadowSettings, SsaoSettings, Tonemapper};
+pub use settings::{
+    AutoExposureSettings, BloomSettings, ColorGradingSettings, FogMode, FogSettings,
+    RenderSettings, ShadowSettings, SsaoSettings, Tonemapper,
+};

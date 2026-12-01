@@ -1060,6 +1060,8 @@ impl EditorCore {
 }
 
 mod animation;
+mod materials;
+pub use materials::ExtractedMaterials;
 #[cfg(test)]
 mod tests;
 

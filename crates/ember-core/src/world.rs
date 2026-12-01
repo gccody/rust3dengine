@@ -10,6 +10,7 @@ use crate::EntityId;
 use crate::animation::{Animator, MorphWeights, Skin};
 use crate::components::*;
 use crate::hierarchy::SiblingOrder;
+use crate::lookdev::SpotLight;
 use crate::physics::{CharacterController, Joint, MeshCollider};
 
 /// Errors produced by [`World`] operations.
@@ -255,6 +256,7 @@ define_components! {
     Animator => animator: Animator,
     Skin => skin: Skin,
     MorphWeights => morph_weights: MorphWeights,
+    SpotLight => spot_light: SpotLight,
 }
 
 /// Returns `false` if any number in `v` overflows an `f32`.

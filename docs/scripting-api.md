@@ -68,11 +68,18 @@ nothing matches; check with `e.valid()`.
 | `metallic`, `roughness` | `float` | PBR parameters in [0, 1]. |
 | `emissive` | `vec3` | Emissive color (HDR, values > 1 bloom). |
 | `visible` | `bool` | Mesh visibility. |
-| `light_color` | `vec3` | Point or directional light color. |
-| `light_intensity` | `float` | Point or directional light intensity. |
+| `light_color` | `vec3` | Point, spot or directional light color. |
+| `light_intensity` | `float` | Point, spot or directional light intensity (point/spot: candela-like, illuminance `I / d²`; directional: illuminance). |
+| `light_temperature` | `float` | Black-body color temperature in Kelvin multiplied into the light color (clamped to 1000–40000); `0` turns it off (reads `0` when off). Any light type. |
+| `light_shadows` | `bool` | Whether the light casts shadows. Point and spot shadows are budgeted per frame (`shadows.max_local_shadows`, the most important lights win); only the first shadow-casting directional light casts shadows. |
+| `spot_inner_angle` / `spot_outer_angle` | `float` | Spot cone angles in degrees from the axis (outer clamped to 0.1–89). Widening the inner angle past the outer widens the cone; narrowing the outer below the inner narrows the core. Errors without a `spot_light`. |
+| `material_asset` | `str` | `.material.ron` asset the mesh renders with (`""` = none, use the inline material). Must be an existing material asset path. The inline material's color tints it and its emissive adds. |
+| `camera_orthographic` | `bool` | Orthographic projection of the entity's camera. |
+| `camera_ortho_size` | `float` | Half of the visible height in world units for orthographic cameras (clamped to 0.001–100000). |
+| `camera_exposure` | `float` | Per-camera exposure offset in stops (−16..16). |
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
-| `light_range` | `float` | Point light range (distance at which it fades to zero). |
+| `light_range` | `float` | Point or spot light range (distance at which it fades to zero). |
 | `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
 | `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
 | `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
@@ -359,8 +366,41 @@ any reload cost.
 | `env.ibl_intensity()` / `env.set_ibl_intensity(v: float)` | `float` | Scale of image-based (ambient) lighting. |
 | `env.exposure()` / `env.set_exposure(v: float)` | `float` | Exposure before tonemapping. |
 | `env.bloom_intensity()` / `env.set_bloom_intensity(v: float)` | `float` | Bloom strength. |
+| `env.sky_intensity()` / `env.set_sky_intensity(v: float)` | `float` | Brightness of the visible sky relative to `ibl_intensity`. |
+| `env.sky_tint()` / `env.set_sky_tint(c: vec3)` | `vec3` | Tint of the sky and of the ambient light it casts. |
+| `env.hdri_rotation()` / `env.set_hdri_rotation(deg: float)` | `float` | Rotation of the environment around the vertical axis in degrees. |
+| `env.fog_enabled()` / `env.set_fog_enabled(on: bool)` | `bool` | Distance (and height) fog. |
+| `env.fog_mode()` / `env.set_fog_mode(m: str)` | `str` | `"linear"`, `"exponential"` or `"exponential_squared"`. |
+| `env.fog_density()` / `env.set_fog_density(v: float)` | `float` | Density per world unit (exponential modes, 0–100). |
+| `env.fog_color()` / `env.set_fog_color(c: vec3)` | `vec3` | Fog color (linear RGB). |
+| `env.fog_start()`, `env.fog_end()` / `env.set_fog_distance(start: float, end: float)` | `float` | Where fog starts (all modes) and where linear fog is opaque; `end` must exceed `start`. |
+| `env.set_height_fog(on: bool, height: float, density: float, falloff: float)` | — | Exponential height fog: `density` at `height`, thinning upwards by `falloff` per unit. |
+| `env.height_fog_density()` / `env.set_height_fog_density(v: float)` | `float` | Height fog density. |
+| `env.exposure_compensation()` / `env.set_exposure_compensation(ev: float)` | `float` | Exposure offset in stops (−16..16). |
+| `env.saturation()` / `env.set_saturation(v: float)` | `float` | 0 = greyscale, 1 = neutral (0–4). |
+| `env.contrast()` / `env.set_contrast(v: float)` | `float` | Contrast around middle grey, 1 = neutral (0–4). |
+| `env.white_balance()` / `env.set_white_balance(v: float)` | `float` | White balance temperature shift, −100 (cool) … 100 (warm). |
+| `env.tint()` / `env.set_tint(v: float)` | `float` | White balance tint, −100 (green) … 100 (magenta). |
+| `env.lift()`, `env.gamma()`, `env.gain()` / `env.set_lift(c)`, `env.set_gamma(c)`, `env.set_gain(c)` | `vec3` | Lift (shadows, neutral 0), gamma (mid-tones, neutral 1) and gain (highlights, neutral 1) per channel. |
+| `env.vignette()` / `env.set_vignette(v: float)` | `float` | Corner darkening (0–1). |
+| `env.chromatic_aberration()` / `env.set_chromatic_aberration(v: float)` | `float` | Lens color fringing (0–1). |
+| `env.film_grain()` / `env.set_film_grain(v: float)` | `float` | Animated grain (0–1). |
+| `env.color_lut()` / `env.set_color_lut(path: str)` | `str` | 3D color LUT asset (`.cube` file or PNG/JPEG strip of `size² × size` pixels); `""` removes it. The file must exist. |
+| `env.lut_strength()` / `env.set_lut_strength(v: float)` | `float` | LUT blend (0–1). |
+| `env.auto_exposure()` / `env.set_auto_exposure(on: bool)` | `bool` | Eye adaptation (range and speeds are scene settings). |
+| `env.msaa_samples()` / `env.set_msaa_samples(n: int)` | `int` | Multisample anti-aliasing: 1, 2, 4 or 8 (other values are an error; counts the GPU lacks fall back). |
 
-Values must be finite; negative values are clamped to 0.
+Values must be finite and are clamped to the documented ranges (negative
+values to 0 unless a range says otherwise).
+
+```spark
+// Dusk: warm white balance, thicker fog, a dimmer sky and a vignette.
+env.set_white_balance(35.0)
+env.set_fog_enabled(true)
+env.set_fog_density(0.03)
+env.set_sky_intensity(0.4)
+env.set_vignette(0.3)
+```
 
 ## Animation
 

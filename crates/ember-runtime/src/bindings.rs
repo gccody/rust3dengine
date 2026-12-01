@@ -12,8 +12,8 @@ use ember_core::glam::{Quat, Vec2, Vec3, Vec4};
 use ember_core::input::{Key, MouseButton};
 use ember_core::{
     AlphaMode, BodyType, Collider, ColliderShape, ComponentKind, DirectionalLight, EntityId,
-    FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script, Tags,
-    Transform, Velocity,
+    FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script,
+    SpotLight, Tags, Transform, Velocity,
 };
 use spark::{HostRegistry, StandardHooks, Type, Value};
 
@@ -368,6 +368,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_environment(&mut r)?;
     crate::bindings_physics::register(&mut r)?;
     crate::bindings_animation::register(&mut r)?;
+    crate::bindings_lookdev::register(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -885,6 +886,9 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if let Some(l) = s.world.get::<PointLight>(id) {
                 return Ok(Value::Vec3(l.color));
             }
+            if let Some(l) = s.world.get::<SpotLight>(id) {
+                return Ok(Value::Vec3(l.color));
+            }
             if let Some(l) = s.world.get::<DirectionalLight>(id) {
                 return Ok(Value::Vec3(l.color));
             }
@@ -896,6 +900,10 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let c = finite3(vec3(a, 1)?, "light_color")?.max(Vec3::ZERO);
             let mut found = false;
             if let Some(mut l) = s.world.get_mut::<PointLight>(id) {
+                l.color = c;
+                found = true;
+            }
+            if let Some(mut l) = s.world.get_mut::<SpotLight>(id) {
                 l.color = c;
                 found = true;
             }
@@ -920,6 +928,9 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if let Some(l) = s.world.get::<PointLight>(id) {
                 return Ok(Value::Float(f64::from(l.intensity)));
             }
+            if let Some(l) = s.world.get::<SpotLight>(id) {
+                return Ok(Value::Float(f64::from(l.intensity)));
+            }
             if let Some(l) = s.world.get::<DirectionalLight>(id) {
                 return Ok(Value::Float(f64::from(l.intensity)));
             }
@@ -931,6 +942,10 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let v = finite_f32(float(a, 1)?, "intensity")?.max(0.0);
             let mut found = false;
             if let Some(mut l) = s.world.get_mut::<PointLight>(id) {
+                l.intensity = v;
+                found = true;
+            }
+            if let Some(mut l) = s.world.get_mut::<SpotLight>(id) {
                 l.intensity = v;
                 found = true;
             }
@@ -2096,17 +2111,23 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             alive(s, id)?;
             s.world
                 .get::<PointLight>(id)
-                .map(|l| Value::Float(f64::from(l.range)))
-                .ok_or_else(|| format!("entity {id} has no point_light"))
+                .map(|l| l.range)
+                .or_else(|| s.world.get::<SpotLight>(id).map(|l| l.range))
+                .map(|r| Value::Float(f64::from(r)))
+                .ok_or_else(|| format!("entity {id} has no point_light or spot_light"))
         },
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
             let v = finite_f32(float(a, 1)?, "light_range")?.max(0.0);
+            if let Some(mut light) = s.world.get_mut::<PointLight>(id) {
+                light.range = v;
+                return unit();
+            }
             let mut light = s
                 .world
-                .get_mut::<PointLight>(id)
-                .ok_or_else(|| format!("entity {id} has no point_light"))?;
+                .get_mut::<SpotLight>(id)
+                .ok_or_else(|| format!("entity {id} has no point_light or spot_light"))?;
             light.range = v;
             unit()
         }
