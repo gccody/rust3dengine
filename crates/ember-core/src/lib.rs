@@ -20,6 +20,7 @@
 
 pub mod assets;
 pub mod components;
+pub mod hierarchy;
 pub mod id;
 pub mod input;
 pub mod pak;
@@ -29,6 +30,7 @@ pub mod time;
 pub mod world;
 
 pub use components::*;
+pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
 pub use world::{ComponentKind, World, WorldError};
 

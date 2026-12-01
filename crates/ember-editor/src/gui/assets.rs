@@ -1,0 +1,785 @@
+//! The asset browser: a folder tree and a grid (or list) of project files
+//! with thumbnails, search, drag-and-drop into the scene and onto inspector
+//! fields, and file operations (new folder/script/scene, rename, delete).
+//!
+//! The file list is cached and refreshed on a timer instead of walking the
+//! project directory every frame.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui};
+
+use super::commands;
+use super::icons;
+use super::state::{Dialog, PendingAction, UiState};
+use super::theme::PALETTE;
+use super::widgets;
+use crate::core::EditorCore;
+
+const REFRESH: Duration = Duration::from_secs(2);
+
+/// Thumbnail cache for image assets.
+#[derive(Default)]
+pub struct Thumbnails {
+    map: HashMap<String, Option<egui::TextureHandle>>,
+}
+
+impl std::fmt::Debug for Thumbnails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Thumbnails")
+            .field("count", &self.map.len())
+            .finish()
+    }
+}
+
+/// What kind of asset a path is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetKind {
+    /// Spark script.
+    Script,
+    /// Scene.
+    Scene,
+    /// Prefab.
+    Prefab,
+    /// glTF model.
+    Model,
+    /// PNG/JPEG image.
+    Image,
+    /// HDR environment.
+    Hdri,
+    /// Sound.
+    Audio,
+    /// Anything else.
+    Other,
+}
+
+/// Classifies an asset by extension.
+pub fn kind_of(path: &str) -> AssetKind {
+    let p = path.to_lowercase();
+    if p.ends_with(".spk") {
+        AssetKind::Script
+    } else if p.ends_with(".scene.ron") {
+        AssetKind::Scene
+    } else if p.ends_with(".prefab.ron") {
+        AssetKind::Prefab
+    } else if p.ends_with(".glb") || p.ends_with(".gltf") {
+        AssetKind::Model
+    } else if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") {
+        AssetKind::Image
+    } else if p.ends_with(".hdr") {
+        AssetKind::Hdri
+    } else if [".wav", ".ogg", ".mp3", ".flac"]
+        .iter()
+        .any(|e| p.ends_with(e))
+    {
+        AssetKind::Audio
+    } else {
+        AssetKind::Other
+    }
+}
+
+/// Icon and accent colour for an asset kind.
+pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
+    match k {
+        AssetKind::Script => (
+            icons::FILE_CODE,
+            Color32::from_rgb(0x82, 0xaa, 0xf0),
+            "Script",
+        ),
+        AssetKind::Scene => (
+            icons::GLOBE_HEMISPHERE_WEST,
+            Color32::from_rgb(0xf2, 0x8c, 0x28),
+            "Scene",
+        ),
+        AssetKind::Prefab => (
+            icons::PACKAGE,
+            Color32::from_rgb(0x5f, 0xc4, 0xc0),
+            "Prefab",
+        ),
+        AssetKind::Model => (
+            icons::CUBE_TRANSPARENT,
+            Color32::from_rgb(0x9c, 0xc8, 0xb4),
+            "Model",
+        ),
+        AssetKind::Image => (icons::IMAGE, Color32::from_rgb(0xe8, 0xb4, 0x6a), "Texture"),
+        AssetKind::Hdri => (
+            icons::SUN_HORIZON,
+            Color32::from_rgb(0xf0, 0xcf, 0x6a),
+            "Sky (HDRI)",
+        ),
+        AssetKind::Audio => (
+            icons::MUSIC_NOTES,
+            Color32::from_rgb(0xc9, 0x9c, 0xe8),
+            "Audio",
+        ),
+        AssetKind::Other => (icons::FILE, PALETTE.text_dim, "File"),
+    }
+}
+
+/// What double-clicking an asset does, for tooltips.
+fn open_hint(k: AssetKind) -> &'static str {
+    match k {
+        AssetKind::Script => "Double-click to edit · drag onto an entity to attach",
+        AssetKind::Scene => "Double-click to open",
+        AssetKind::Prefab => "Double-click or drag into the scene to place it",
+        AssetKind::Model => "Double-click or drag into the scene to place it",
+        AssetKind::Hdri => "Double-click or drag into the scene to use as the sky",
+        AssetKind::Audio => "Drag into the scene or onto an entity to add a sound",
+        AssetKind::Image => "Drag onto a texture slot in the inspector",
+        AssetKind::Other => "",
+    }
+}
+
+/// Refreshes the cached file list when stale.
+pub fn refresh(core: &EditorCore, ui: &mut UiState, force: bool) {
+    use ember_runtime::core::assets::AssetSource;
+    let stale = ui.assets.refreshed.is_none_or(|t| t.elapsed() > REFRESH);
+    if force || stale {
+        ui.assets.files = core
+            .assets
+            .list()
+            .into_iter()
+            .filter(|f| !f.split('/').any(|s| s.starts_with('.')))
+            .collect();
+        ui.assets.dirs = core.asset_dirs();
+        ui.assets.refreshed = Some(Instant::now());
+    }
+}
+
+/// Opens an asset the way double-clicking it does.
+pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    match kind_of(path) {
+        AssetKind::Script => super::script_editor::open(core, ui, path),
+        AssetKind::Scene => commands::request(core, ui, PendingAction::OpenScene(path.to_string())),
+        AssetKind::Prefab | AssetKind::Model | AssetKind::Hdri | AssetKind::Audio => {
+            commands::drop_asset(core, ui, path, None, None)
+        }
+        AssetKind::Image | AssetKind::Other => {
+            ui.status(format!("{path}: drag it onto a field that uses it"))
+        }
+    }
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.rfind('/').map_or("", |i| &path[..i])
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Draws the asset browser.
+pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Thumbnails) {
+    refresh(core, ui, false);
+    // Folder set (from the filesystem plus parents of files).
+    let mut dirs: BTreeSet<String> = ui.assets.dirs.iter().cloned().collect();
+    for f in &ui.assets.files {
+        let mut d = parent_dir(f);
+        while !d.is_empty() {
+            dirs.insert(d.to_string());
+            d = parent_dir(d);
+        }
+    }
+    if !ui.assets.dir.is_empty() && !dirs.contains(&ui.assets.dir) {
+        ui.assets.dir.clear();
+    }
+
+    // Toolbar.
+    u.horizontal(|u| {
+        u.menu_button(RichText::new(format!("{}  New", icons::PLUS)), |m| {
+            let base = ui.assets.dir.clone();
+            if m.button(format!("{}  Folder…", icons::FOLDER_PLUS))
+                .clicked()
+            {
+                ui.dialog = Some(Dialog::NewFolder {
+                    parent: base.clone(),
+                    name: "New Folder".into(),
+                });
+                m.close();
+            }
+            if m.button(format!("{}  Script…", icons::FILE_CODE)).clicked() {
+                ui.dialog = Some(Dialog::NewScript {
+                    name: "new_script".into(),
+                    template: 0,
+                    attach_to: None,
+                });
+                m.close();
+            }
+            if m.button(format!("{}  Scene…", icons::GLOBE_HEMISPHERE_WEST))
+                .clicked()
+            {
+                commands::request(core, ui, PendingAction::NewScene);
+                m.close();
+            }
+        });
+        if widgets::icon_button(u, icons::ARROWS_CLOCKWISE, "Refresh").clicked() {
+            refresh(core, ui, true);
+        }
+        u.separator();
+        // Breadcrumb.
+        if u.add(
+            egui::Button::new(RichText::new(format!("{}  Project", icons::HOUSE))).frame(false),
+        )
+        .clicked()
+        {
+            ui.assets.dir.clear();
+        }
+        let dir = ui.assets.dir.clone();
+        let mut acc = String::new();
+        for seg in dir.split('/').filter(|s| !s.is_empty()) {
+            u.label(
+                RichText::new(icons::CARET_RIGHT)
+                    .color(PALETTE.text_faint)
+                    .small(),
+            );
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            if u.add(egui::Button::new(seg).frame(false)).clicked() {
+                ui.assets.dir = acc.clone();
+            }
+        }
+        u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            if widgets::icon_toggle(u, ui.assets.list_view, icons::LIST, "List view").clicked() {
+                ui.assets.list_view = true;
+            }
+            if widgets::icon_toggle(u, !ui.assets.list_view, icons::SQUARES_FOUR, "Grid view")
+                .clicked()
+            {
+                ui.assets.list_view = false;
+            }
+            u.set_max_width(220.0);
+            widgets::search_field(u, &mut ui.assets.filter, "Search project");
+        });
+    });
+    u.separator();
+
+    let avail = u.available_size();
+    let tree_w = (avail.x * 0.22).clamp(130.0, 240.0);
+    u.horizontal_top(|u| {
+        // Folder tree.
+        u.allocate_ui_with_layout(
+            egui::vec2(tree_w, avail.y - 4.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |u| {
+                egui::ScrollArea::vertical()
+                    .id_salt("asset_tree")
+                    .auto_shrink([false, false])
+                    .show(u, |u| {
+                        folder_row(u, ui, core, "", "Project", 0, &dirs);
+                        for d in dirs.iter().filter(|d| !d.contains('/')) {
+                            folder_tree(u, ui, core, d, 1, &dirs);
+                        }
+                    });
+            },
+        );
+        u.separator();
+        // Files.
+        u.vertical(|u| files_view(u, core, ui, thumbs, &dirs));
+    });
+}
+
+fn folder_tree(
+    u: &mut Ui,
+    ui: &mut UiState,
+    core: &mut EditorCore,
+    dir: &str,
+    depth: usize,
+    dirs: &BTreeSet<String>,
+) {
+    let name = file_name(dir).to_string();
+    folder_row(u, ui, core, dir, &name, depth, dirs);
+    let open = ui.assets.dir == dir || ui.assets.dir.starts_with(&format!("{dir}/"));
+    if open {
+        let prefix = format!("{dir}/");
+        let kids: Vec<String> = dirs
+            .iter()
+            .filter(|d| d.starts_with(&prefix) && !d[prefix.len()..].contains('/'))
+            .cloned()
+            .collect();
+        for k in kids {
+            folder_tree(u, ui, core, &k, depth + 1, dirs);
+        }
+    }
+}
+
+fn folder_row(
+    u: &mut Ui,
+    ui: &mut UiState,
+    core: &mut EditorCore,
+    dir: &str,
+    label: &str,
+    depth: usize,
+    _dirs: &BTreeSet<String>,
+) {
+    let selected = ui.assets.dir == dir && ui.assets.filter.is_empty();
+    let (rect, resp) = u.allocate_exact_size(egui::vec2(u.available_width(), 21.0), Sense::click());
+    let dropping = ui.dragging_asset.is_some() && resp.contains_pointer();
+    if selected {
+        u.painter()
+            .rect_filled(rect, CornerRadius::same(3), PALETTE.accent_bg);
+    } else if resp.hovered() || dropping {
+        u.painter()
+            .rect_filled(rect, CornerRadius::same(3), PALETTE.bg_hover);
+    }
+    let icon = if dir.is_empty() {
+        icons::HOUSE
+    } else if selected {
+        icons::FOLDER_OPEN
+    } else {
+        icons::FOLDER
+    };
+    u.painter().text(
+        rect.left_center() + egui::vec2(6.0 + depth as f32 * 12.0, 0.0),
+        Align2::LEFT_CENTER,
+        format!("{icon}  {label}"),
+        FontId::proportional(12.5),
+        if selected {
+            Color32::WHITE
+        } else {
+            PALETTE.text
+        },
+    );
+    if resp.clicked() {
+        ui.assets.dir = dir.to_string();
+        ui.assets.filter.clear();
+    }
+    // Drop a file onto a folder to move it there.
+    if dropping
+        && u.input(|i| i.pointer.any_released())
+        && let Some(src) = ui.dragging_asset.take()
+        && parent_dir(&src) != dir
+    {
+        let to = if dir.is_empty() {
+            file_name(&src).to_string()
+        } else {
+            format!("{dir}/{}", file_name(&src))
+        };
+        let r = core.rename_asset(&src, &to);
+        ui.report(r, |p| format!("Moved to {p}"));
+        ui.assets.refreshed = None;
+    }
+}
+
+fn files_view(
+    u: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    thumbs: &mut Thumbnails,
+    dirs: &BTreeSet<String>,
+) {
+    let filter = ui.assets.filter.trim().to_lowercase();
+    // Entries: folders (only when browsing) then files.
+    let mut folders: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    if filter.is_empty() {
+        let prefix = if ui.assets.dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", ui.assets.dir)
+        };
+        for d in dirs {
+            if d.starts_with(&prefix)
+                && !d[prefix.len()..].contains('/')
+                && !d[prefix.len()..].is_empty()
+            {
+                folders.push(d.clone());
+            }
+        }
+        for f in &ui.assets.files {
+            if parent_dir(f) == ui.assets.dir {
+                files.push(f.clone());
+            }
+        }
+    } else {
+        files = ui
+            .assets
+            .files
+            .iter()
+            .filter(|f| f.to_lowercase().contains(&filter))
+            .cloned()
+            .collect();
+    }
+    if folders.is_empty() && files.is_empty() {
+        widgets::empty_state(
+            u,
+            icons::FOLDER_OPEN,
+            if filter.is_empty() {
+                "This folder is empty"
+            } else {
+                "No files match"
+            },
+            "Drop files into the project folder or use New to create scripts and scenes.",
+        );
+        return;
+    }
+    let mut open: Option<String> = None;
+    let mut enter: Option<String> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("asset_files")
+        .auto_shrink([false, false])
+        .show(u, |u| {
+            if ui.assets.list_view {
+                for d in &folders {
+                    if list_row(u, ui, core, d, true, thumbs).double_clicked() {
+                        enter = Some(d.clone());
+                    }
+                }
+                for f in &files {
+                    if list_row(u, ui, core, f, false, thumbs).double_clicked() {
+                        open = Some(f.clone());
+                    }
+                }
+            } else {
+                let tile = ui.assets.tile.clamp(56.0, 160.0);
+                u.horizontal_wrapped(|u| {
+                    u.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for d in &folders {
+                        if tile_widget(u, ui, core, d, true, tile, thumbs).double_clicked() {
+                            enter = Some(d.clone());
+                        }
+                    }
+                    for f in &files {
+                        if tile_widget(u, ui, core, f, false, tile, thumbs).double_clicked() {
+                            open = Some(f.clone());
+                        }
+                    }
+                });
+            }
+        });
+    if let Some(d) = enter {
+        ui.assets.dir = d;
+        ui.assets.filter.clear();
+    }
+    if let Some(f) = open {
+        open_asset(core, ui, &f);
+    }
+}
+
+fn thumbnail(
+    u: &Ui,
+    core: &EditorCore,
+    thumbs: &mut Thumbnails,
+    path: &str,
+) -> Option<egui::TextureId> {
+    use ember_runtime::core::assets::AssetSource;
+    if kind_of(path) != AssetKind::Image {
+        return None;
+    }
+    if let Some(t) = thumbs.map.get(path) {
+        return t.as_ref().map(|t| t.id());
+    }
+    // Decode at most a couple of thumbnails per frame.
+    let budget_id = egui::Id::unique("thumb_budget");
+    let frame = u.ctx().cumulative_frame_nr();
+    let (f, n) = u
+        .data(|d| d.get_temp::<(u64, u32)>(budget_id))
+        .unwrap_or((0, 0));
+    let n = if f == frame { n } else { 0 };
+    if n >= 2 {
+        u.ctx().request_repaint();
+        return None;
+    }
+    u.data_mut(|d| d.insert_temp(budget_id, (frame, n + 1)));
+    let tex = core.assets.read(path).ok().and_then(|bytes| {
+        if bytes.len() > 64 * 1024 * 1024 {
+            return None;
+        }
+        let img = image::load_from_memory(&bytes).ok()?;
+        let small = img.thumbnail(128, 128).to_rgba8();
+        let size = [small.width() as usize, small.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, small.as_raw());
+        Some(
+            u.ctx()
+                .load_texture(format!("thumb:{path}"), color, egui::TextureOptions::LINEAR),
+        )
+    });
+    let id = tex.as_ref().map(|t| t.id());
+    thumbs.map.insert(path.to_string(), tex);
+    id
+}
+
+fn begin_drag(resp: &egui::Response, ui: &mut UiState, path: &str, is_dir: bool) {
+    if resp.drag_started() && !is_dir {
+        ui.dragging_asset = Some(path.to_string());
+        ui.assets.selected = Some(path.to_string());
+    }
+}
+
+fn asset_context_menu(
+    m: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    path: &str,
+    is_dir: bool,
+) {
+    if !is_dir {
+        let k = kind_of(path);
+        let open_label = match k {
+            AssetKind::Script => Some("Edit"),
+            AssetKind::Scene => Some("Open scene"),
+            AssetKind::Prefab | AssetKind::Model => Some("Place in scene"),
+            AssetKind::Hdri => Some("Use as sky"),
+            AssetKind::Audio => Some("Add to scene"),
+            _ => None,
+        };
+        if let Some(l) = open_label
+            && m.button(format!("{}  {l}", icons::ARROW_SQUARE_IN))
+                .clicked()
+        {
+            open_asset(core, ui, path);
+            m.close();
+        }
+        if k == AssetKind::Script
+            && let Some(id) = core.selection.primary()
+            && m.button(format!(
+                "{}  Attach to {}",
+                icons::LINK,
+                core.active_world().name(id)
+            ))
+            .clicked()
+        {
+            commands::attach_script(core, ui, id, path);
+            m.close();
+        }
+    }
+    if m.button(format!("{}  Rename…", icons::PENCIL_SIMPLE))
+        .clicked()
+    {
+        ui.dialog = Some(Dialog::RenameAsset {
+            from: path.to_string(),
+            to: file_name(path).to_string(),
+        });
+        m.close();
+    }
+    if m.button(format!("{}  Copy path", icons::COPY)).clicked() {
+        m.ctx().copy_text(path.to_string());
+        m.close();
+    }
+    m.separator();
+    if m.button(RichText::new(format!("{}  Delete…", icons::TRASH)).color(PALETTE.error))
+        .clicked()
+    {
+        ui.dialog = Some(Dialog::DeleteAsset(path.to_string()));
+        m.close();
+    }
+}
+
+fn tile_widget(
+    u: &mut Ui,
+    ui: &mut UiState,
+    core: &mut EditorCore,
+    path: &str,
+    is_dir: bool,
+    tile: f32,
+    thumbs: &mut Thumbnails,
+) -> egui::Response {
+    let size = egui::vec2(tile, tile + 30.0);
+    let (rect, resp) = u.allocate_exact_size(size, Sense::click_and_drag());
+    let selected = ui.assets.selected.as_deref() == Some(path);
+    let p = u.painter_at(rect);
+    if selected {
+        p.rect(
+            rect,
+            CornerRadius::same(6),
+            PALETTE.accent_bg,
+            Stroke::new(1.0, PALETTE.accent),
+            egui::StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(6), PALETTE.bg_hover);
+    }
+    let img_rect = egui::Rect::from_min_size(
+        rect.min + egui::vec2(6.0, 6.0),
+        egui::vec2(tile - 12.0, tile - 12.0),
+    );
+    let kind = if is_dir {
+        AssetKind::Other
+    } else {
+        kind_of(path)
+    };
+    let (icon, color, label) = if is_dir {
+        (icons::FOLDER, Color32::from_rgb(0xd8, 0xb4, 0x6a), "Folder")
+    } else {
+        kind_style(kind)
+    };
+    if let Some(tex) = (!is_dir)
+        .then(|| thumbnail(u, core, thumbs, path))
+        .flatten()
+    {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        p.rect_filled(img_rect, CornerRadius::same(4), PALETTE.bg_deep);
+        p.image(tex, img_rect.shrink(2.0), uv, Color32::WHITE);
+    } else {
+        p.rect_filled(img_rect, CornerRadius::same(6), color.gamma_multiply(0.14));
+        p.text(
+            img_rect.center(),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional((tile * 0.38).clamp(18.0, 54.0)),
+            color,
+        );
+    }
+    let name = file_name(path);
+    let galley = p.layout(
+        name.to_string(),
+        FontId::proportional(11.5),
+        PALETTE.text,
+        tile - 4.0,
+    );
+    let text_pos = egui::pos2(
+        rect.center().x - galley.size().x.min(tile - 4.0) / 2.0,
+        img_rect.max.y + 4.0,
+    );
+    p.with_clip_rect(egui::Rect::from_min_max(
+        egui::pos2(rect.min.x, img_rect.max.y),
+        rect.max,
+    ))
+    .galley(text_pos, galley, PALETTE.text);
+    let resp = resp.on_hover_text(format!(
+        "{path}\n{label}\n{}",
+        if is_dir {
+            "Double-click to open"
+        } else {
+            open_hint(kind)
+        }
+    ));
+    if resp.clicked() {
+        ui.assets.selected = Some(path.to_string());
+    }
+    begin_drag(&resp, ui, path, is_dir);
+    resp.context_menu(|m| asset_context_menu(m, core, ui, path, is_dir));
+    resp
+}
+
+fn list_row(
+    u: &mut Ui,
+    ui: &mut UiState,
+    core: &mut EditorCore,
+    path: &str,
+    is_dir: bool,
+    _thumbs: &mut Thumbnails,
+) -> egui::Response {
+    let (rect, resp) = u.allocate_exact_size(
+        egui::vec2(u.available_width(), 22.0),
+        Sense::click_and_drag(),
+    );
+    let selected = ui.assets.selected.as_deref() == Some(path);
+    if selected {
+        u.painter()
+            .rect_filled(rect, CornerRadius::same(3), PALETTE.accent_bg);
+    } else if resp.hovered() {
+        u.painter()
+            .rect_filled(rect, CornerRadius::same(3), PALETTE.bg_hover);
+    }
+    let kind = kind_of(path);
+    let (icon, color, label) = if is_dir {
+        (icons::FOLDER, Color32::from_rgb(0xd8, 0xb4, 0x6a), "Folder")
+    } else {
+        kind_style(kind)
+    };
+    let shown = if ui.assets.filter.is_empty() {
+        file_name(path).to_string()
+    } else {
+        path.to_string()
+    };
+    u.painter().text(
+        rect.left_center() + egui::vec2(6.0, 0.0),
+        Align2::LEFT_CENTER,
+        icon,
+        FontId::proportional(14.0),
+        color,
+    );
+    u.painter().text(
+        rect.left_center() + egui::vec2(28.0, 0.0),
+        Align2::LEFT_CENTER,
+        shown,
+        FontId::proportional(12.5),
+        PALETTE.text,
+    );
+    u.painter().text(
+        rect.right_center() - egui::vec2(8.0, 0.0),
+        Align2::RIGHT_CENTER,
+        label,
+        FontId::proportional(11.0),
+        PALETTE.text_faint,
+    );
+    let resp = resp.on_hover_text(if is_dir {
+        "Double-click to open"
+    } else {
+        open_hint(kind)
+    });
+    if resp.clicked() {
+        ui.assets.selected = Some(path.to_string());
+    }
+    begin_drag(&resp, ui, path, is_dir);
+    resp.context_menu(|m| asset_context_menu(m, core, ui, path, is_dir));
+    resp
+}
+
+/// Draws the floating preview of an asset being dragged.
+pub fn drag_preview(ctx: &egui::Context, ui: &UiState) {
+    let Some(path) = &ui.dragging_asset else {
+        return;
+    };
+    let Some(p) = ctx.pointer_latest_pos() else {
+        return;
+    };
+    let (icon, color, _) = kind_style(kind_of(path));
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("asset_drag"),
+    ));
+    let text = format!("{icon}  {}", file_name(path));
+    let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), Color32::WHITE);
+    let rect = egui::Rect::from_min_size(
+        p + egui::vec2(14.0, 8.0),
+        galley.size() + egui::vec2(14.0, 8.0),
+    );
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        PALETTE.bg_raised,
+        Stroke::new(1.0, color),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + egui::vec2(7.0, 4.0), galley, Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_by_extension() {
+        assert_eq!(kind_of("scripts/a.spk"), AssetKind::Script);
+        assert_eq!(kind_of("s/m.scene.ron"), AssetKind::Scene);
+        assert_eq!(kind_of("p/c.prefab.ron"), AssetKind::Prefab);
+        assert_eq!(kind_of("m/x.GLB"), AssetKind::Model);
+        assert_eq!(kind_of("t/a.jpeg"), AssetKind::Image);
+        assert_eq!(kind_of("sky.hdr"), AssetKind::Hdri);
+        assert_eq!(kind_of("a/b.ogg"), AssetKind::Audio);
+        assert_eq!(kind_of("readme.txt"), AssetKind::Other);
+    }
+
+    #[test]
+    fn path_helpers() {
+        assert_eq!(parent_dir("a/b/c.png"), "a/b");
+        assert_eq!(parent_dir("c.png"), "");
+        assert_eq!(file_name("a/b/c.png"), "c.png");
+    }
+
+    #[test]
+    fn refresh_lists_files_and_empty_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.create_folder("art/empty").unwrap();
+        let mut ui = UiState::default();
+        refresh(&core, &mut ui, true);
+        assert!(ui.assets.files.iter().any(|f| f.ends_with(".scene.ron")));
+        assert!(ui.assets.dirs.contains(&"art/empty".to_string()));
+        assert!(!ui.assets.files.iter().any(|f| f.starts_with(".ember")));
+    }
+}

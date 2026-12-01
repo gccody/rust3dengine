@@ -1,133 +1,164 @@
-//! The inspector panel: editors for every built-in component.
+//! The inspector panel: edits the components of the selection.
 //!
-//! The inspector edits a copy of the selected entity's [`EntityRecord`].
-//! When the copy changes, it is written back through [`EditorCore`]; a
-//! continuous interaction (dragging a value, typing in a field) becomes a
-//! single undo step via `begin_edit` / `end_edit`.
+//! The core components have hand-made editors (tooltips, sensible ranges,
+//! pickers, helper actions such as "fit collider to mesh"); every other
+//! component — including ones added to the engine later — is edited through
+//! its JSON form ([`super::reflect`]). Edits go through [`EditorCore`]: a
+//! continuous interaction (dragging a value, typing in a field) becomes one
+//! undo step via `begin_edit` / `end_edit`. With several entities selected,
+//! a change made on the primary entity is applied as a minimal patch to
+//! every other selected entity that has the same component.
 
-use egui::{Color32, DragValue, Ui};
+use std::collections::BTreeMap;
+
+use egui::{RichText, Ui};
 use ember_runtime::bindings::{field_value, value_to_field};
-use ember_runtime::core::glam::{Vec3, Vec4};
+use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::scene::EntityRecord;
 use ember_runtime::core::{
-    AlphaMode, AudioListener, AudioSource, BodyType, Camera, Collider, ColliderShape, CombineRule,
-    ComponentKind, DirectionalLight, EntityId, Material, MeshRenderer, MeshSource, Name,
-    PointLight, Primitive, RigidBody, Script, Tags, Transform, Velocity, World,
+    AlphaMode, BodyType, Camera, Collider, ColliderShape, CombineRule, ComponentKind, EntityId,
+    Material, MeshSource, Name, Primitive, Tags, Transform, World,
 };
+use serde_json::Value as Json;
 use spark::{Type, Value};
 
+use super::commands;
+use super::icons;
+use super::reflect::{self, FieldCtx};
+use super::state::{Dialog, UiState};
+use super::theme::PALETTE;
+use super::widgets::{self, component_card, row, row_with_tip};
 use crate::core::EditorCore;
 
 /// Persistent inspector state.
 #[derive(Debug, Default)]
 pub struct InspectorState {
     editing: bool,
-    tags_text: Option<(EntityId, String)>,
+    new_tag: String,
+    add_filter: String,
 }
 
-fn vec3_edit(ui: &mut Ui, label: &str, v: &mut Vec3, speed: f64) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label(label);
-        for (c, color) in [
-            (&mut v.x, Color32::from_rgb(200, 70, 70)),
-            (&mut v.y, Color32::from_rgb(80, 170, 70)),
-            (&mut v.z, Color32::from_rgb(70, 110, 210)),
-        ] {
-            let r = ui.add(DragValue::new(c).speed(speed).max_decimals(4));
-            ui.painter()
-                .line_segment([r.rect.left_bottom(), r.rect.right_bottom()], (2.0, color));
-            changed |= r.changed();
-        }
-    });
-    changed
+/// Display metadata of a component kind.
+#[derive(Debug)]
+pub struct ComponentInfo {
+    /// Title ("Rigid Body").
+    pub title: String,
+    /// Icon glyph.
+    pub icon: &'static str,
+    /// Add-menu category.
+    pub category: &'static str,
+    /// One-line description.
+    pub description: &'static str,
 }
 
-fn f32_edit(
-    ui: &mut Ui,
-    label: &str,
-    v: &mut f32,
-    speed: f64,
-    range: std::ops::RangeInclusive<f32>,
-) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(DragValue::new(v).speed(speed).range(range).max_decimals(4))
-            .changed()
-    })
-    .inner
-}
-
-fn color3_edit(ui: &mut Ui, label: &str, c: &mut Vec3) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        let mut rgb = [c.x, c.y, c.z];
-        let changed = ui.color_edit_button_rgb(&mut rgb).changed();
-        if changed {
-            *c = Vec3::from_array(rgb);
-        }
-        changed
-    })
-    .inner
-}
-
-fn color4_edit(ui: &mut Ui, label: &str, c: &mut Vec4) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        let mut rgba = egui::Rgba::from_rgba_unmultiplied(c.x, c.y, c.z, c.w);
-        let changed = egui::color_picker::color_edit_button_rgba(
-            ui,
-            &mut rgba,
-            egui::color_picker::Alpha::OnlyBlend,
-        )
-        .changed();
-        if changed {
-            *c = Vec4::new(rgba.r(), rgba.g(), rgba.b(), rgba.a());
-        }
-        changed
-    })
-    .inner
-}
-
-fn text_edit(ui: &mut Ui, label: &str, s: &mut String) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.text_edit_singleline(s).changed()
-    })
-    .inner
-}
-
-fn opt_path_edit(ui: &mut Ui, label: &str, p: &mut Option<String>) -> bool {
-    let mut text = p.clone().unwrap_or_default();
-    let changed = text_edit(ui, label, &mut text);
-    if changed {
-        *p = (!text.trim().is_empty()).then(|| text.trim().to_string());
+/// Metadata for a component (falls back to a prettified name).
+pub fn component_info(kind: ComponentKind) -> ComponentInfo {
+    let (title, icon, category, description): (&str, &str, &str, &str) = match kind.name() {
+        "transform" => (
+            "Transform",
+            icons::ARROWS_OUT_CARDINAL,
+            "Core",
+            "Position, rotation and scale relative to the parent.",
+        ),
+        "camera" => (
+            "Camera",
+            icons::VIDEO_CAMERA,
+            "Rendering",
+            "Renders the game view. The primary camera is used when playing.",
+        ),
+        "mesh_renderer" => (
+            "Mesh Renderer",
+            icons::CUBE,
+            "Rendering",
+            "Draws a primitive or model mesh with a PBR material.",
+        ),
+        "directional_light" => (
+            "Directional Light",
+            icons::SUN,
+            "Rendering",
+            "Sun-like light from one direction; can cast shadows.",
+        ),
+        "point_light" => (
+            "Point Light",
+            icons::LIGHTBULB,
+            "Rendering",
+            "Light radiating from a point up to a range.",
+        ),
+        "rigid_body" => (
+            "Rigid Body",
+            icons::ATOM,
+            "Physics",
+            "Makes the entity take part in the physics simulation.",
+        ),
+        "velocity" => (
+            "Velocity",
+            icons::WIND,
+            "Physics",
+            "Initial linear and angular velocity of a rigid body.",
+        ),
+        "collider" => (
+            "Collider",
+            icons::BOUNDING_BOX,
+            "Physics",
+            "Collision shape. Sensors detect overlaps without blocking.",
+        ),
+        "script" => (
+            "Script",
+            icons::CODE,
+            "Scripting",
+            "Runs a Spark script on this entity.",
+        ),
+        "audio_source" => (
+            "Audio Source",
+            icons::SPEAKER_HIGH,
+            "Audio",
+            "Plays a sound clip, optionally positioned in 3D.",
+        ),
+        "audio_listener" => (
+            "Audio Listener",
+            icons::EAR,
+            "Audio",
+            "The ears of the scene (usually on the camera).",
+        ),
+        _ => ("", icons::PUZZLE_PIECE, "Other", ""),
+    };
+    ComponentInfo {
+        title: if title.is_empty() {
+            reflect::pretty(kind.name())
+        } else {
+            title.to_string()
+        },
+        icon,
+        category,
+        description,
     }
-    changed
 }
 
-/// Draws a component header with a remove button. Returns
-/// `(open, remove_clicked)`.
-fn header(ui: &mut Ui, title: &str, removable: bool, add_body: impl FnOnce(&mut Ui)) -> bool {
-    let mut remove = false;
-    let id = ui.make_persistent_id(title);
-    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
-        .show_header(ui, |ui| {
-            ui.strong(title);
-            if removable {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("x")
-                        .on_hover_text("Remove component")
-                        .clicked()
-                    {
-                        remove = true;
-                    }
-                });
-            }
-        })
-        .body(add_body);
-    remove
+/// Components the user never edits directly.
+fn hidden_kind(kind: ComponentKind) -> bool {
+    matches!(kind.name(), "name" | "tags" | "parent" | "sibling_order")
+}
+
+/// Entity display label for the hierarchy and pickers.
+pub fn entity_label(world: &World, id: EntityId) -> String {
+    let name = world.name(id);
+    if name.is_empty() {
+        format!("Entity #{}", id.0)
+    } else {
+        name
+    }
+}
+
+fn clean_zero(v: &mut f32) {
+    if *v == 0.0 {
+        *v = 0.0;
+    }
+}
+
+fn clean_vec(v: &mut Vec3) {
+    clean_zero(&mut v.x);
+    clean_zero(&mut v.y);
+    clean_zero(&mut v.z);
 }
 
 fn primitive_name(p: Primitive) -> &'static str {
@@ -141,88 +172,846 @@ fn primitive_name(p: Primitive) -> &'static str {
     }
 }
 
-fn material_ui(ui: &mut Ui, m: &mut Material) -> bool {
+/// Draws the inspector for the selection.
+pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(id) = core.selection.primary() else {
+        widgets::empty_state(
+            u,
+            icons::CURSOR_CLICK,
+            "Nothing selected",
+            "Select an entity in the Hierarchy or click one in the Scene view. Scene-wide settings (sky, lighting, post-processing, gravity) are in the Scene Settings tab.",
+        );
+        end_if_idle(u, core, ui);
+        return;
+    };
+    let Ok(original) = core.active_world().record(id) else {
+        core.selection.remove(id);
+        return;
+    };
+    let mut rec = original.clone();
+    let selected = core.selection.ids().to_vec();
+    let others: Vec<EntityId> = selected.iter().copied().filter(|&x| x != id).collect();
+
+    // Unknown components are edited as JSON.
+    let kinds = rec.kinds();
+    let mut json_before: BTreeMap<ComponentKind, Json> = BTreeMap::new();
+    for &k in &kinds {
+        if !hidden_kind(k)
+            && let Ok(j) = core.active_world().get_component_json(id, k)
+        {
+            json_before.insert(k, j);
+        }
+    }
+    let mut json_after = json_before.clone();
+
+    let entities: Vec<(EntityId, String)> = {
+        let w = core.active_world();
+        let mut v: Vec<(EntityId, String)> = w
+            .entities()
+            .into_iter()
+            .map(|e| (e, entity_label(w, e)))
+            .collect();
+        v.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then(a.0.cmp(&b.0))
+        });
+        v
+    };
+
+    let mut remove: Vec<ComponentKind> = Vec::new();
+    let mut reset: Vec<ComponentKind> = Vec::new();
+    let mut add: Option<ComponentKind> = None;
+    let mut live_fields: Vec<(String, Value)> = Vec::new();
+    let mut paste: Option<(ComponentKind, Json)> = None;
+    let mut copy: Option<(ComponentKind, Json)> = None;
+    let mut actions: Vec<InspectorAction> = Vec::new();
+
+    // ---- Header: icon, name, id, tags.
+    egui::Frame::new()
+        .fill(PALETTE.bg_raised)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::same(8))
+        .show(u, |u| {
+            u.horizontal(|u| {
+                let world = core.active_world();
+                u.label(RichText::new(super::hierarchy::entity_icon(world, id)).size(20.0).color(PALETTE.text_dim));
+                let mut name = rec.name.clone().unwrap_or_default().0;
+                let r = u.add(
+                    egui::TextEdit::singleline(&mut name)
+                        .font(egui::TextStyle::Heading)
+                        .hint_text("Unnamed entity")
+                        .desired_width(u.available_width() - 64.0),
+                );
+                if r.changed() {
+                    rec.name = Some(Name(name));
+                }
+                u.label(RichText::new(format!("#{}", id.0)).color(PALETTE.text_faint).monospace())
+                    .on_hover_text("Entity id (stable; scripts and the API refer to entities by id)");
+            });
+            if !others.is_empty() {
+                u.label(
+                    RichText::new(format!(
+                        "{}  {} entities selected — edits apply to all of them that have the component.",
+                        icons::STACK,
+                        selected.len()
+                    ))
+                    .color(PALETTE.accent)
+                    .small(),
+                );
+            }
+            // Tags as chips.
+            u.horizontal_wrapped(|u| {
+                u.label(RichText::new(format!("{} Tags", icons::TAG)).color(PALETTE.text_dim).small());
+                let mut tags = rec.tags.clone().map(|t| t.0).unwrap_or_default();
+                let mut remove_tag = None;
+                for (i, t) in tags.iter().enumerate() {
+                    if widgets::chip(u, &format!("{t}  {}", icons::X), PALETTE.accent)
+                        .on_hover_text("Click to remove this tag")
+                        .clicked()
+                    {
+                        remove_tag = Some(i);
+                    }
+                }
+                if let Some(i) = remove_tag {
+                    tags.remove(i);
+                    rec.tags = (!tags.is_empty()).then(|| Tags(tags.clone()));
+                }
+                let r = u.add(
+                    egui::TextEdit::singleline(&mut ui.inspector.new_tag)
+                        .hint_text("+ add tag")
+                        .desired_width(90.0),
+                );
+                if r.lost_focus() && u.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let t = ui.inspector.new_tag.trim().to_string();
+                    if !t.is_empty() && !tags.contains(&t) {
+                        tags.push(t);
+                        rec.tags = Some(Tags(tags));
+                    }
+                    ui.inspector.new_tag.clear();
+                    r.request_focus();
+                }
+            });
+        });
+    u.add_space(4.0);
+
+    let mut ctx = FieldCtx {
+        files: &ui.assets.files,
+        dragging_asset: &mut ui.dragging_asset,
+        dragging_entities: &mut ui.hierarchy.dragging,
+        entities: &entities,
+    };
+    let can_paste_kind = ui.component_clipboard.as_ref().map(|(k, _)| k.clone());
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .id_salt("inspector_scroll")
+        .show(u, |u| {
+            let mut order: Vec<ComponentKind> =
+                kinds.iter().copied().filter(|k| !hidden_kind(*k)).collect();
+            order.sort_by_key(|k| if k.name() == "transform" { 0 } else { 1 });
+            for kind in order {
+                let info = component_info(kind);
+                let can_paste = can_paste_kind.as_deref() == Some(kind.name());
+                let card = component_card(
+                    u,
+                    ("component", id.0, kind.name()),
+                    info.icon,
+                    &info.title,
+                    kind.name() != "transform",
+                    can_paste,
+                    |u| {
+                        if !info.description.is_empty() {
+                            // Shown on hover of the card body's first line.
+                            u.set_min_width(0.0);
+                        }
+                        component_body(
+                            u,
+                            core,
+                            id,
+                            kind,
+                            &mut rec,
+                            &mut json_after,
+                            &mut ctx,
+                            &mut live_fields,
+                            &mut actions,
+                        )
+                    },
+                );
+                if card.remove {
+                    remove.push(kind);
+                }
+                if card.reset {
+                    reset.push(kind);
+                }
+                if card.copy
+                    && let Some(j) = json_before.get(&kind)
+                {
+                    copy = Some((kind, j.clone()));
+                }
+                if card.paste
+                    && let Some((_, j)) = &ui.component_clipboard
+                {
+                    paste = Some((kind, j.clone()));
+                }
+                u.add_space(4.0);
+            }
+            u.add_space(6.0);
+            add = add_component_button(u, &rec, &mut ui.inspector.add_filter);
+            u.add_space(40.0);
+        });
+
+    // ---- Apply.
+    if let Some((k, j)) = copy {
+        ui.component_clipboard = Some((k.name().to_string(), j));
+        ui.status(format!("Copied {} values", component_info(k).title));
+    }
+    let world_ro = core.active_world();
+    if let Some(kind) = add {
+        let _ = world_ro;
+        add_component(core, ui, id, &others, kind, &original);
+        end_if_idle(u, core, ui);
+        return;
+    }
+    let mut changed = rec != original || json_after != json_before;
+    if !remove.is_empty() || !reset.is_empty() || paste.is_some() {
+        changed = true;
+    }
+    for a in &actions {
+        if matches!(
+            a,
+            InspectorAction::OpenScript(_)
+                | InspectorAction::NewScript
+                | InspectorAction::LookThrough
+        ) {
+            continue;
+        }
+        changed = true;
+    }
+    if changed {
+        if !ui.inspector.editing && core.play.is_none() {
+            core.begin_edit("Inspector edit");
+            ui.inspector.editing = true;
+        }
+        let world = core.active_world_mut();
+        if let Err(e) = world.set_record(&rec) {
+            log::warn!("inspector: {e}");
+        }
+        for (k, after) in &json_after {
+            if json_before.get(k) != Some(after)
+                && !rec_kind_known(*k)
+                && let Err(e) = world.set_component_json(id, *k, after.clone())
+            {
+                ui.error(format!("{}: {e}", component_info(*k).title));
+            }
+        }
+        for k in &reset {
+            let _ = world.set_component_json(id, *k, World::default_component_json(*k));
+        }
+        if let Some((k, j)) = &paste
+            && let Err(e) = world.set_component_json(id, *k, j.clone())
+        {
+            ui.error(e.to_string());
+        }
+        for k in &remove {
+            let _ = world.remove_component(id, *k);
+        }
+        // Propagate the primary's changes to the rest of the selection.
+        if !others.is_empty() {
+            for k in json_before.keys() {
+                let Ok(now) = world.get_component_json(id, *k) else {
+                    continue;
+                };
+                let Some(patch) = reflect::diff_patch(&json_before[k], &now) else {
+                    continue;
+                };
+                for &o in &others {
+                    if world.has_component(o, *k) {
+                        let _ = world.patch_component_json(o, *k, patch.clone());
+                    }
+                }
+            }
+            for k in &remove {
+                for &o in &others {
+                    let _ = world.remove_component(o, *k);
+                }
+            }
+        }
+        for a in &actions {
+            match a {
+                InspectorAction::FitCollider => {
+                    if let Some(shape) = fitted_shape(world, id)
+                        && let Some(mut c) = world.get_mut::<Collider>(id)
+                    {
+                        c.shape = shape;
+                        c.offset = Vec3::ZERO;
+                    }
+                }
+                InspectorAction::AddFittedCollider => {
+                    let shape = fitted_shape(world, id).unwrap_or(ColliderShape::Box {
+                        half_extents: Vec3::splat(0.5),
+                    });
+                    let _ = world.insert(
+                        id,
+                        Collider {
+                            shape,
+                            ..Collider::default()
+                        },
+                    );
+                }
+                InspectorAction::AlignWithView(t) => {
+                    let _ = world.insert(id, *t);
+                }
+                _ => {}
+            }
+        }
+        world.update_global_transforms();
+        if core.play.is_none() {
+            core.dirty = true;
+        }
+        core.prune_selection();
+    }
+    for a in actions {
+        match a {
+            InspectorAction::OpenScript(p) => super::script_editor::open(core, ui, &p),
+            InspectorAction::NewScript => {
+                ui.dialog = Some(Dialog::NewScript {
+                    name: commands::script_name_for(&core.active_world().name(id)),
+                    template: 1,
+                    attach_to: Some(id),
+                })
+            }
+            InspectorAction::LookThrough => {
+                let g = core.active_world().global_transform(id).to_transform();
+                core.editor_camera.look_from(g.translation, g.rotation);
+            }
+            _ => {}
+        }
+    }
+    if let Some(play) = &mut core.play {
+        for (name, v) in live_fields {
+            let _ = play.sim.state.set_script_export(id, &name, v);
+        }
+    }
+    end_if_idle(u, core, ui);
+}
+
+fn rec_kind_known(k: ComponentKind) -> bool {
+    matches!(
+        k.name(),
+        "transform"
+            | "camera"
+            | "mesh_renderer"
+            | "directional_light"
+            | "point_light"
+            | "rigid_body"
+            | "velocity"
+            | "collider"
+            | "script"
+            | "audio_source"
+            | "audio_listener"
+    )
+}
+
+enum InspectorAction {
+    FitCollider,
+    AddFittedCollider,
+    OpenScript(String),
+    NewScript,
+    AlignWithView(Transform),
+    LookThrough,
+}
+
+/// The collider shape that matches an entity's primitive mesh.
+fn fitted_shape(world: &World, id: EntityId) -> Option<ColliderShape> {
+    let mr = world.get::<ember_runtime::core::MeshRenderer>(id)?;
+    match &mr.mesh {
+        MeshSource::Primitive(p) => Some(commands::fitted_collider(*p)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn component_body(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    kind: ComponentKind,
+    rec: &mut EntityRecord,
+    json: &mut BTreeMap<ComponentKind, Json>,
+    ctx: &mut FieldCtx<'_>,
+    live_fields: &mut Vec<(String, Value)>,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
     let mut c = false;
-    c |= color4_edit(ui, "Base color", &mut m.base_color);
-    c |= ui
-        .add(egui::Slider::new(&mut m.metallic, 0.0..=1.0).text("Metallic"))
-        .changed();
-    c |= ui
-        .add(egui::Slider::new(&mut m.roughness, 0.0..=1.0).text("Roughness"))
-        .changed();
-    c |= color3_edit(ui, "Emissive", &mut m.emissive);
-    c |= f32_edit(
-        ui,
-        "Emissive strength",
-        &mut m.emissive_strength,
-        0.05,
-        0.0..=1000.0,
-    );
-    ui.collapsing("Textures", |ui| {
-        c |= opt_path_edit(ui, "Base color", &mut m.base_color_texture);
-        c |= opt_path_edit(ui, "Metal/rough", &mut m.metallic_roughness_texture);
-        c |= opt_path_edit(ui, "Normal", &mut m.normal_texture);
-        c |= opt_path_edit(ui, "Occlusion", &mut m.occlusion_texture);
-        c |= opt_path_edit(ui, "Emissive", &mut m.emissive_texture);
-    });
-    c |= ui.checkbox(&mut m.double_sided, "Double sided").changed();
-    c |= alpha_mode_ui(ui, &mut m.alpha_mode);
-    c |= ui
-        .checkbox(&mut m.override_asset, "Override asset material")
-        .changed();
+    match kind.name() {
+        "transform" => {
+            if let Some(t) = &mut rec.transform {
+                clean_vec(&mut t.translation);
+                c |= widgets::vec3_row(u, "Position", &mut t.translation, 0.02);
+                let mut euler = t.euler_degrees();
+                clean_vec(&mut euler);
+                let before = euler;
+                if widgets::vec3_row(u, "Rotation", &mut euler, 0.5) && euler != before {
+                    t.set_euler_degrees(euler);
+                    c = true;
+                }
+                let mut s = t.scale;
+                clean_vec(&mut s);
+                if widgets::vec3_row(u, "Scale", &mut s, 0.01) {
+                    t.scale = s;
+                    c = true;
+                }
+            }
+        }
+        "camera" => {
+            if let Some(cam) = &mut rec.camera {
+                c |= row_with_tip(
+                    u,
+                    "Field of view",
+                    Some("Vertical field of view in degrees."),
+                    |u| {
+                        u.add(
+                            egui::Slider::new(&mut cam.fov_y_degrees, 10.0..=150.0)
+                                .suffix("°")
+                                .max_decimals(1),
+                        )
+                        .changed()
+                    },
+                );
+                c |= widgets::f32_row(u, "Near clip", &mut cam.near, 0.01, 0.001..=1e4);
+                c |= widgets::f32_row(u, "Far clip", &mut cam.far, 1.0, 0.01..=1e6);
+                c |= row_with_tip(
+                    u,
+                    "Primary",
+                    Some("The primary camera renders the game when playing."),
+                    |u| u.checkbox(&mut cam.primary, "").changed(),
+                );
+                camera_buttons(u, core, actions);
+            }
+        }
+        "mesh_renderer" => {
+            if let Some(mr) = &mut rec.mesh_renderer {
+                let mut is_model = false;
+                match &mut mr.mesh {
+                    MeshSource::Primitive(p) => {
+                        let mut idx = Primitive::ALL.iter().position(|x| x == p).unwrap_or(0);
+                        let names: Vec<&str> =
+                            Primitive::ALL.iter().map(|p| primitive_name(*p)).collect();
+                        if widgets::combo_row(u, "Mesh", ("mesh", id.0), &mut idx, &names) {
+                            *p = Primitive::ALL[idx];
+                            c = true;
+                        }
+                    }
+                    MeshSource::Gltf { path, node } => {
+                        is_model = true;
+                        row(u, "Model", |u| {
+                            u.label(
+                                RichText::new(format!("{}  {}", icons::CUBE_TRANSPARENT, path))
+                                    .color(PALETTE.text),
+                            )
+                            .on_hover_text(format!("{path}, node {node}"));
+                        });
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => {}
+                }
+                c |= row_with_tip(
+                    u,
+                    "Visible",
+                    Some("Hidden meshes are not drawn (H in the hierarchy)."),
+                    |u| u.checkbox(&mut mr.visible, "").changed(),
+                );
+                let blended = matches!(mr.material.alpha_mode, AlphaMode::Blend);
+                c |= row_with_tip(
+                    u,
+                    "Cast shadows",
+                    Some("Transparent (blended) surfaces never cast shadows."),
+                    |u| {
+                        u.add_enabled(
+                            !blended,
+                            egui::Checkbox::new(
+                                &mut mr.cast_shadows,
+                                if blended { "not for transparent" } else { "" },
+                            ),
+                        )
+                        .changed()
+                    },
+                );
+                u.add_space(4.0);
+                u.label(
+                    RichText::new(format!("{}  Material", icons::PALETTE)).color(PALETTE.text_dim),
+                );
+                if is_model {
+                    c |= row_with_tip(
+                        u,
+                        "Override",
+                        Some(
+                            "Off: the model's own material (textures, colours) is used. On: the values below replace it.",
+                        ),
+                        |u| u.checkbox(&mut mr.material.override_asset, "").changed(),
+                    );
+                    if !mr.material.override_asset {
+                        widgets::hint(
+                            u,
+                            "Using the material stored in the model file. Turn on Override to replace it.",
+                        );
+                        return c;
+                    }
+                }
+                c |= material_ui(u, id, &mut mr.material, ctx);
+            }
+        }
+        "directional_light" => {
+            if let Some(l) = &mut rec.directional_light {
+                c |= widgets::color3_row(u, "Color", &mut l.color);
+                c |= row_with_tip(
+                    u,
+                    "Intensity",
+                    Some(
+                        "Illuminance multiplier (1 = bright daylight sun in this renderer's scale).",
+                    ),
+                    |u| widgets::drag_f32(u, &mut l.intensity, 0.05, 0.0..=1e5).changed(),
+                );
+                c |= widgets::bool_row(u, "Cast shadows", &mut l.cast_shadows);
+                widgets::hint(
+                    u,
+                    "The light shines along the entity's forward (-Z) axis; rotate it to aim.",
+                );
+            }
+        }
+        "point_light" => {
+            if let Some(l) = &mut rec.point_light {
+                c |= widgets::color3_row(u, "Color", &mut l.color);
+                c |= widgets::f32_row(u, "Intensity", &mut l.intensity, 0.1, 0.0..=1e6);
+                c |= row_with_tip(
+                    u,
+                    "Range",
+                    Some("Distance in metres at which the light fades to zero."),
+                    |u| widgets::drag_f32(u, &mut l.range, 0.1, 0.01..=1e4).changed(),
+                );
+            }
+        }
+        "rigid_body" => {
+            if let Some(rb) = &mut rec.rigid_body {
+                let types = [
+                    BodyType::Dynamic,
+                    BodyType::Fixed,
+                    BodyType::KinematicPosition,
+                    BodyType::KinematicVelocity,
+                ];
+                let names = [
+                    "Dynamic",
+                    "Static (fixed)",
+                    "Kinematic (position)",
+                    "Kinematic (velocity)",
+                ];
+                let mut idx = types.iter().position(|t| *t == rb.body_type).unwrap_or(0);
+                if widgets::combo_row(u, "Type", ("bodytype", id.0), &mut idx, &names) {
+                    rb.body_type = types[idx];
+                    c = true;
+                }
+                c |= row_with_tip(
+                    u,
+                    "Extra mass",
+                    Some("Added to the mass computed from the colliders' density (kg)."),
+                    |u| widgets::drag_f32(u, &mut rb.additional_mass, 0.05, 0.0..=1e6).changed(),
+                );
+                c |= row_with_tip(
+                    u,
+                    "Linear damping",
+                    Some("Slows movement over time (air resistance). 0 = none."),
+                    |u| widgets::drag_f32(u, &mut rb.linear_damping, 0.01, 0.0..=100.0).changed(),
+                );
+                c |= row_with_tip(
+                    u,
+                    "Angular damping",
+                    Some("Slows rotation over time."),
+                    |u| widgets::drag_f32(u, &mut rb.angular_damping, 0.01, 0.0..=100.0).changed(),
+                );
+                c |= row_with_tip(
+                    u,
+                    "Gravity scale",
+                    Some("1 = normal gravity, 0 = floats, negative = falls up."),
+                    |u| widgets::drag_f32(u, &mut rb.gravity_scale, 0.05, -100.0..=100.0).changed(),
+                );
+                c |= row_with_tip(
+                    u,
+                    "Lock rotation",
+                    Some("Keeps the body upright (typical for characters)."),
+                    |u| u.checkbox(&mut rb.lock_rotations, "").changed(),
+                );
+                c |= row_with_tip(
+                    u,
+                    "Continuous collision",
+                    Some("Prevents fast objects from tunnelling through thin walls (costs more)."),
+                    |u| u.checkbox(&mut rb.ccd, "").changed(),
+                );
+                c |= row_with_tip(
+                    u,
+                    "Can sleep",
+                    Some("Resting bodies stop simulating until something touches them."),
+                    |u| u.checkbox(&mut rb.can_sleep, "").changed(),
+                );
+                if rec.collider.is_none() && !has_child_collider(core.active_world(), id) {
+                    u.add_space(2.0);
+                    egui::Frame::new()
+                        .fill(PALETTE.accent_bg)
+                        .corner_radius(4)
+                        .inner_margin(6)
+                        .show(u, |u| {
+                            u.horizontal_wrapped(|u| {
+                                u.label(
+                                    RichText::new(format!(
+                                        "{}  No collider: this body will fall through everything.",
+                                        icons::WARNING
+                                    ))
+                                    .small(),
+                                );
+                                if u.small_button("Add fitted collider").clicked() {
+                                    actions.push(InspectorAction::AddFittedCollider);
+                                }
+                            });
+                        });
+                }
+            }
+        }
+        "velocity" => {
+            if let Some(v) = &mut rec.velocity {
+                c |= widgets::vec3_row(u, "Linear", &mut v.linear, 0.05);
+                c |= widgets::vec3_row(u, "Angular", &mut v.angular, 0.05);
+            }
+        }
+        "collider" => {
+            if let Some(col) = &mut rec.collider {
+                c |= collider_ui(u, id, col);
+                if rec
+                    .mesh_renderer
+                    .as_ref()
+                    .is_some_and(|m| matches!(m.mesh, MeshSource::Primitive(_)))
+                    && u.small_button(format!("{}  Fit to mesh", icons::BOUNDING_BOX))
+                        .on_hover_text("Match the collider to the mesh shape")
+                        .clicked()
+                {
+                    actions.push(InspectorAction::FitCollider);
+                }
+            }
+        }
+        "script" => {
+            if let Some(s) = &mut rec.script {
+                c |= script_ui(u, core, id, s, ctx, live_fields, actions);
+            }
+        }
+        "audio_source" => {
+            if let Some(a) = &mut rec.audio_source {
+                let mut p = (!a.path.is_empty()).then(|| a.path.clone());
+                if row(u, "Clip", |u| {
+                    reflect::asset_field(
+                        u,
+                        ("clip", id.0),
+                        &mut p,
+                        &[".wav", ".ogg", ".mp3", ".flac"],
+                        ctx,
+                    )
+                }) {
+                    a.path = p.unwrap_or_default();
+                    c = true;
+                }
+                c |= widgets::slider_row(u, "Volume", &mut a.volume, 0.0..=2.0);
+                c |= widgets::f32_row(u, "Pitch", &mut a.pitch, 0.01, 0.01..=10.0);
+                c |= widgets::bool_row(u, "Loop", &mut a.looping);
+                c |= row_with_tip(
+                    u,
+                    "Spatial (3D)",
+                    Some("Volume and panning follow the listener's position."),
+                    |u| u.checkbox(&mut a.spatial, "").changed(),
+                );
+                if a.spatial {
+                    c |= widgets::f32_row(u, "Max distance", &mut a.max_distance, 0.1, 0.1..=1e4);
+                }
+                c |= widgets::bool_row(u, "Play on start", &mut a.play_on_start);
+            }
+        }
+        "audio_listener" => {
+            if let Some(l) = &mut rec.audio_listener {
+                c |= widgets::slider_row(u, "Volume", &mut l.volume, 0.0..=2.0);
+            }
+        }
+        _ => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= reflect::edit_object(u, kind.name(), j, ctx);
+            }
+        }
+    }
     c
 }
 
-/// Alpha mode combo (opaque / mask with cutoff / blend).
-fn alpha_mode_ui(ui: &mut Ui, mode: &mut AlphaMode) -> bool {
-    const NAMES: [&str; 3] = ["Opaque", "Mask (alpha test)", "Blend (transparent)"];
-    let current = match mode {
+fn has_child_collider(world: &World, id: EntityId) -> bool {
+    world
+        .descendants(id)
+        .into_iter()
+        .any(|d| world.has::<Collider>(d))
+}
+
+fn camera_buttons(u: &mut Ui, core: &EditorCore, actions: &mut Vec<InspectorAction>) {
+    u.horizontal(|u| {
+        if u.small_button(format!("{}  Align with view", icons::VIDEO_CAMERA))
+            .on_hover_text("Move this camera to the editor viewpoint")
+            .clicked()
+        {
+            let cam = &core.editor_camera;
+            let t = Transform {
+                translation: cam.position(),
+                rotation: cam.rotation(),
+                scale: Vec3::ONE,
+            };
+            actions.push(InspectorAction::AlignWithView(t));
+        }
+        if u.small_button(format!("{}  Look through", icons::EYE))
+            .on_hover_text("Move the editor view to this camera")
+            .clicked()
+        {
+            actions.push(InspectorAction::LookThrough);
+        }
+    });
+}
+
+fn material_ui(u: &mut Ui, id: EntityId, m: &mut Material, ctx: &mut FieldCtx<'_>) -> bool {
+    let mut c = false;
+    c |= widgets::color4_row(u, "Base color", &mut m.base_color);
+    c |= row_with_tip(
+        u,
+        "Metallic",
+        Some("0 = plastic, wood, stone… 1 = bare metal."),
+        |u| {
+            u.spacing_mut().slider_width = (u.available_width() - 64.0).max(60.0);
+            u.add(egui::Slider::new(&mut m.metallic, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
+    );
+    c |= row_with_tip(
+        u,
+        "Roughness",
+        Some("0 = mirror-smooth, 1 = fully matte."),
+        |u| {
+            u.spacing_mut().slider_width = (u.available_width() - 64.0).max(60.0);
+            u.add(egui::Slider::new(&mut m.roughness, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
+    );
+    c |= widgets::color3_row(u, "Emissive", &mut m.emissive);
+    c |= row_with_tip(
+        u,
+        "Emission strength",
+        Some("Values above 1 glow and bloom."),
+        |u| widgets::drag_f32(u, &mut m.emissive_strength, 0.05, 0.0..=1000.0).changed(),
+    );
+    let tex = |u: &mut Ui,
+               label: &str,
+               tip: &str,
+               slot: &mut Option<String>,
+               key: &str,
+               ctx: &mut FieldCtx<'_>| {
+        row_with_tip(u, label, Some(tip), |u| {
+            reflect::asset_field(u, (key, id.0), slot, &[".png", ".jpg", ".jpeg"], ctx)
+        })
+    };
+    egui::CollapsingHeader::new(
+        RichText::new(format!("{}  Textures", icons::IMAGE)).color(PALETTE.text_dim),
+    )
+    .id_salt(("textures", id.0))
+    .default_open(m.base_color_texture.is_some() || m.normal_texture.is_some())
+    .show(u, |u| {
+        c |= tex(
+            u,
+            "Base color",
+            "Albedo (sRGB). Multiplied by Base color.",
+            &mut m.base_color_texture,
+            "t_base",
+            ctx,
+        );
+        c |= tex(
+            u,
+            "Metal / rough",
+            "glTF layout: roughness in G, metallic in B (linear).",
+            &mut m.metallic_roughness_texture,
+            "t_mr",
+            ctx,
+        );
+        c |= tex(
+            u,
+            "Normal",
+            "Tangent-space normal map (OpenGL convention, linear).",
+            &mut m.normal_texture,
+            "t_n",
+            ctx,
+        );
+        c |= tex(
+            u,
+            "Occlusion",
+            "Ambient occlusion in R (linear).",
+            &mut m.occlusion_texture,
+            "t_ao",
+            ctx,
+        );
+        c |= tex(
+            u,
+            "Emissive",
+            "Emission colour (sRGB). Multiplied by Emissive.",
+            &mut m.emissive_texture,
+            "t_e",
+            ctx,
+        );
+    });
+    c |= widgets::bool_row(u, "Double sided", &mut m.double_sided);
+    // Alpha mode.
+    let names = ["Opaque", "Cutout (alpha test)", "Transparent (blend)"];
+    let current = match m.alpha_mode {
         AlphaMode::Opaque => 0,
         AlphaMode::Mask(_) => 1,
         AlphaMode::Blend => 2,
     };
-    let mut selected = current;
-    egui::ComboBox::from_label("Alpha mode")
-        .selected_text(NAMES[current])
-        .show_ui(ui, |ui| {
-            for (i, name) in NAMES.iter().enumerate() {
-                ui.selectable_value(&mut selected, i, *name);
-            }
-        });
-    let mut changed = false;
-    if selected != current {
-        *mode = match selected {
+    let mut sel = current;
+    if widgets::combo_row(u, "Transparency", ("alpha", id.0), &mut sel, &names) && sel != current {
+        m.alpha_mode = match sel {
             0 => AlphaMode::Opaque,
             1 => AlphaMode::Mask(AlphaMode::DEFAULT_CUTOFF),
             _ => AlphaMode::Blend,
         };
-        changed = true;
+        c = true;
     }
-    if let AlphaMode::Mask(cutoff) = mode {
-        changed |= ui
-            .add(egui::Slider::new(cutoff, 0.0..=1.0).text("Alpha cutoff"))
-            .changed();
+    if let AlphaMode::Mask(cutoff) = &mut m.alpha_mode {
+        c |= widgets::slider_row(u, "Alpha cutoff", cutoff, 0.0..=1.0);
     }
-    changed
+    if !matches!(m.alpha_mode, AlphaMode::Opaque)
+        && m.base_color.w >= 0.999
+        && m.base_color_texture.is_none()
+    {
+        widgets::hint(
+            u,
+            "Lower the alpha of Base color to make the surface see-through.",
+        );
+    }
+    c
 }
 
-fn collider_ui(ui: &mut Ui, col: &mut Collider) -> bool {
+fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider) -> bool {
     let mut c = false;
+    let names = ["Box", "Sphere", "Capsule", "Cylinder"];
     let kind = match col.shape {
         ColliderShape::Box { .. } => 0,
         ColliderShape::Sphere { .. } => 1,
         ColliderShape::Capsule { .. } => 2,
         ColliderShape::Cylinder { .. } => 3,
+        #[allow(unreachable_patterns)]
+        _ => usize::MAX,
     };
+    if kind == usize::MAX {
+        widgets::hint(u, "This collider shape is edited in its JSON form below.");
+        return false;
+    }
     let mut new_kind = kind;
-    egui::ComboBox::from_label("Shape")
-        .selected_text(["Box", "Sphere", "Capsule", "Cylinder"][kind])
-        .show_ui(ui, |ui| {
-            for (i, n) in ["Box", "Sphere", "Capsule", "Cylinder"].iter().enumerate() {
-                ui.selectable_value(&mut new_kind, i, *n);
-            }
-        });
-    if new_kind != kind {
+    if widgets::combo_row(u, "Shape", ("shape", id.0), &mut new_kind, &names) && new_kind != kind {
         col.shape = match new_kind {
             0 => ColliderShape::Box {
                 half_extents: Vec3::splat(0.5),
@@ -241,9 +1030,15 @@ fn collider_ui(ui: &mut Ui, col: &mut Collider) -> bool {
     }
     match &mut col.shape {
         ColliderShape::Box { half_extents } => {
-            c |= vec3_edit(ui, "Half extents", half_extents, 0.01)
+            let mut size = *half_extents * 2.0;
+            if widgets::vec3_row(u, "Size", &mut size, 0.01) {
+                *half_extents = size.max(Vec3::splat(1e-4)) * 0.5;
+                c = true;
+            }
         }
-        ColliderShape::Sphere { radius } => c |= f32_edit(ui, "Radius", radius, 0.01, 0.0..=1e4),
+        ColliderShape::Sphere { radius } => {
+            c |= widgets::f32_row(u, "Radius", radius, 0.01, 1e-4..=1e4)
+        }
         ColliderShape::Capsule {
             half_height,
             radius,
@@ -252,93 +1047,180 @@ fn collider_ui(ui: &mut Ui, col: &mut Collider) -> bool {
             half_height,
             radius,
         } => {
-            c |= f32_edit(ui, "Half height", half_height, 0.01, 0.0..=1e4);
-            c |= f32_edit(ui, "Radius", radius, 0.01, 0.0..=1e4);
-        }
-    }
-    c |= vec3_edit(ui, "Offset", &mut col.offset, 0.01);
-    c |= f32_edit(ui, "Friction", &mut col.friction, 0.01, 0.0..=10.0);
-    egui::ComboBox::from_label("Friction combine")
-        .selected_text(format!("{:?}", col.friction_combine))
-        .show_ui(ui, |ui| {
-            for rule in CombineRule::ALL {
-                c |= ui
-                    .selectable_value(&mut col.friction_combine, rule, format!("{rule:?}"))
-                    .changed();
+            let mut h = *half_height * 2.0;
+            if widgets::f32_row(u, "Height", &mut h, 0.01, 0.0..=2e4) {
+                *half_height = h * 0.5;
+                c = true;
             }
+            c |= widgets::f32_row(u, "Radius", radius, 0.01, 1e-4..=1e4);
+        }
+        #[allow(unreachable_patterns)]
+        _ => {}
+    }
+    c |= widgets::vec3_row(u, "Center offset", &mut col.offset, 0.01);
+    c |= row_with_tip(
+        u,
+        "Is trigger",
+        Some("Triggers (sensors) report overlaps (on_collision) but don't block movement."),
+        |u| u.checkbox(&mut col.is_sensor, "").changed(),
+    );
+    egui::CollapsingHeader::new(
+        RichText::new(format!("{}  Surface", icons::SLIDERS)).color(PALETTE.text_dim),
+    )
+    .id_salt(("surface", id.0))
+    .show(u, |u| {
+        c |= row_with_tip(u, "Friction", Some("0 = ice, 1 = rubber."), |u| {
+            widgets::drag_f32(u, &mut col.friction, 0.01, 0.0..=10.0).changed()
         });
-    c |= f32_edit(ui, "Restitution", &mut col.restitution, 0.01, 0.0..=1.0);
-    c |= f32_edit(ui, "Density", &mut col.density, 0.01, 0.0..=1e5);
-    c |= ui.checkbox(&mut col.is_sensor, "Sensor").changed();
+        let rules = CombineRule::ALL;
+        let rnames: Vec<String> = rules.iter().map(|r| format!("{r:?}")).collect();
+        let rrefs: Vec<&str> = rnames.iter().map(String::as_str).collect();
+        let mut idx = rules
+            .iter()
+            .position(|r| *r == col.friction_combine)
+            .unwrap_or(0);
+        if widgets::combo_row(u, "Friction combine", ("fc", id.0), &mut idx, &rrefs) {
+            col.friction_combine = rules[idx];
+            c = true;
+        }
+        c |= row_with_tip(
+            u,
+            "Bounciness",
+            Some("Restitution: 0 = no bounce, 1 = perfectly elastic."),
+            |u| widgets::drag_f32(u, &mut col.restitution, 0.01, 0.0..=1.0).changed(),
+        );
+        c |= row_with_tip(
+            u,
+            "Density",
+            Some("Mass per cubic metre; with the size, determines the body's mass."),
+            |u| widgets::drag_f32(u, &mut col.density, 0.01, 0.0..=1e5).changed(),
+        );
+    });
     c
 }
 
-fn value_edit(ui: &mut Ui, name: &str, ty: &Type, value: &mut Value) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(name);
-        match (ty, value) {
-            (Type::Bool, Value::Bool(b)) => ui.checkbox(b, "").changed(),
-            (Type::Int, Value::Int(i)) => ui.add(DragValue::new(i)).changed(),
-            (Type::Float, Value::Float(f)) => ui
-                .add(DragValue::new(f).speed(0.05).max_decimals(4))
-                .changed(),
-            (Type::Str, Value::Str(s)) => {
-                let mut text = s.to_string();
-                let changed = ui.text_edit_singleline(&mut text).changed();
-                if changed {
-                    *s = text.as_str().into();
-                }
-                changed
+fn value_edit(
+    u: &mut Ui,
+    id: EntityId,
+    name: &str,
+    ty: &Type,
+    value: &mut Value,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let label = reflect::pretty(name);
+    match (ty, value) {
+        (Type::Bool, Value::Bool(b)) => widgets::bool_row(u, &label, b),
+        (Type::Int, Value::Int(i)) => row(u, &label, |u| u.add(egui::DragValue::new(i)).changed()),
+        (Type::Float, Value::Float(f)) => {
+            let mut x = *f as f32;
+            let ch = row(u, &label, |u| {
+                widgets::drag_f32(u, &mut x, 0.05, f32::MIN..=f32::MAX).changed()
+            });
+            if ch {
+                *f = x as f64;
             }
-            (Type::Vec2, Value::Vec2(v)) => {
-                ui.add(DragValue::new(&mut v.x).speed(0.05)).changed()
-                    | ui.add(DragValue::new(&mut v.y).speed(0.05)).changed()
-            }
-            (Type::Vec3, Value::Vec3(v)) => {
-                ui.add(DragValue::new(&mut v.x).speed(0.05)).changed()
-                    | ui.add(DragValue::new(&mut v.y).speed(0.05)).changed()
-                    | ui.add(DragValue::new(&mut v.z).speed(0.05)).changed()
-            }
-            (Type::Entity, Value::Entity(e)) => {
-                ui.label("#");
-                ui.add(DragValue::new(e)).changed()
-            }
-            (_, v) => {
-                ui.label(v.to_string());
-                false
-            }
+            ch
         }
-    })
-    .inner
+        (Type::Str, Value::Str(s)) => {
+            let mut text = s.to_string();
+            let changed = row(u, &label, |u| {
+                reflect::commit_text(u, &format!("field.{}.{name}", id.0), &mut text)
+            });
+            if changed {
+                *s = text.as_str().into();
+            }
+            changed
+        }
+        (Type::Vec2, Value::Vec2(v)) => row(u, &label, |u| {
+            widgets::drag_f32(u, &mut v.x, 0.05, f32::MIN..=f32::MAX).changed()
+                | widgets::drag_f32(u, &mut v.y, 0.05, f32::MIN..=f32::MAX).changed()
+        }),
+        (Type::Vec3, Value::Vec3(v)) => widgets::vec3_row(u, &label, v, 0.05),
+        (Type::Entity, Value::Entity(e)) => {
+            let mut sel = (*e != spark::INVALID_ENTITY).then_some(EntityId(*e));
+            let ch = row(u, &label, |u| {
+                reflect::entity_field(u, ("efield", id.0, name), &mut sel, ctx)
+            });
+            if ch {
+                *e = sel.map_or(spark::INVALID_ENTITY, |s| s.0);
+            }
+            ch
+        }
+        (_, v) => {
+            row(u, &label, |u| {
+                u.label(RichText::new(v.to_string()).color(PALETTE.text_faint));
+            });
+            false
+        }
+    }
 }
 
 fn script_ui(
-    ui: &mut Ui,
+    u: &mut Ui,
     core: &EditorCore,
     id: EntityId,
-    script: &mut Script,
-    playing_changes: &mut Vec<(String, Value)>,
+    script: &mut ember_runtime::core::Script,
+    ctx: &mut FieldCtx<'_>,
+    live: &mut Vec<(String, Value)>,
+    actions: &mut Vec<InspectorAction>,
 ) -> bool {
     let mut c = false;
-    c |= text_edit(ui, "Path", &mut script.path);
-    c |= ui.checkbox(&mut script.disabled, "Disabled").changed();
-    let exports = core.script_exports(&script.path);
-    if exports.is_empty() {
+    let mut p = (!script.path.is_empty()).then(|| script.path.clone());
+    if row(u, "Script", |u| {
+        reflect::asset_field(u, ("script", id.0), &mut p, &[".spk"], ctx)
+    }) {
+        script.path = p.unwrap_or_default();
+        script.fields.clear();
+        c = true;
+    }
+    u.horizontal(|u| {
+        u.add_space(super::theme::LABEL_WIDTH + 6.0);
+        if !script.path.is_empty() {
+            if u.small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
+                .clicked()
+            {
+                actions.push(InspectorAction::OpenScript(script.path.clone()));
+            }
+        } else if u
+            .small_button(format!("{}  New script…", icons::FILE_PLUS))
+            .clicked()
+        {
+            actions.push(InspectorAction::NewScript);
+        }
+    });
+    c |= row_with_tip(u, "Enabled", Some("Disabled scripts don't run."), |u| {
+        let mut en = !script.disabled;
+        let ch = u.checkbox(&mut en, "").changed();
+        script.disabled = !en;
+        ch
+    });
+    if script.path.is_empty() {
         return c;
     }
-    ui.separator();
-    ui.label(if core.is_playing() {
-        "Fields (live)"
-    } else {
-        "Fields"
-    });
+    let exports = core.script_exports(&script.path);
+    if exports.is_empty() {
+        widgets::hint(
+            u,
+            "Declare `export var name: type = value` in the script to edit values here.",
+        );
+        return c;
+    }
+    u.add_space(2.0);
+    u.label(
+        RichText::new(if core.is_playing() {
+            format!("{}  Fields (live)", icons::PLAY)
+        } else {
+            format!("{}  Fields", icons::SLIDERS_HORIZONTAL)
+        })
+        .color(PALETTE.text_dim),
+    );
     for e in &exports {
         if let Some(play) = &core.play {
             let Some(mut v) = play.sim.state.script_export(id, &e.name) else {
                 continue;
             };
-            if value_edit(ui, &e.name, &e.ty, &mut v) {
-                playing_changes.push((e.name.clone(), v));
+            if value_edit(u, id, &e.name, &e.ty, &mut v, ctx) {
+                live.push((e.name.clone(), v));
             }
             continue;
         }
@@ -349,25 +1231,30 @@ fn script_ui(
             .and_then(|v| v.coerce_to(&e.ty))
             .unwrap_or_else(|| e.default.clone());
         let overridden = script.fields.contains_key(&e.name);
-        ui.horizontal(|ui| {
-            if value_edit(ui, &e.name, &e.ty, &mut v)
-                && let Some(f) = value_to_field(&v)
-            {
-                script.fields.insert(e.name.clone(), f);
-                c = true;
-            }
+        u.horizontal(|u| {
+            let w = u.available_width();
+            u.vertical(|u| {
+                u.set_width(w - if overridden { 26.0 } else { 0.0 });
+                if value_edit(u, id, &e.name, &e.ty, &mut v, ctx)
+                    && let Some(f) = value_to_field(&v)
+                {
+                    script.fields.insert(e.name.clone(), f);
+                    c = true;
+                }
+            });
             if overridden
-                && ui
-                    .small_button("reset")
-                    .on_hover_text("Reset to script default")
-                    .clicked()
+                && widgets::icon_button(
+                    u,
+                    icons::ARROW_COUNTER_CLOCKWISE,
+                    "Reset to the script's default",
+                )
+                .clicked()
             {
                 script.fields.remove(&e.name);
                 c = true;
             }
         });
     }
-    // Drop overrides for fields that no longer exist.
     let before = script.fields.len();
     script
         .fields
@@ -376,302 +1263,190 @@ fn script_ui(
     c
 }
 
-/// Draws the inspector for the selected entity.
-pub fn show(ui: &mut Ui, core: &mut EditorCore, state: &mut InspectorState) {
-    let Some(id) = core.selection else {
-        ui.weak("Select an entity to inspect it.");
-        end_if_idle(ui, core, state);
-        return;
-    };
-    let Ok(original) = core.active_world().record(id) else {
-        core.selection = None;
-        return;
-    };
-    let mut rec = original.clone();
-    let mut remove: Option<ComponentKind> = None;
-    let mut live_fields = Vec::new();
-
-    ui.horizontal(|ui| {
-        ui.label(format!("#{}", id.0));
-        let mut name = rec.name.clone().unwrap_or_default().0;
-        if ui.text_edit_singleline(&mut name).changed() {
-            rec.name = Some(Name(name));
+fn add_component_button(
+    u: &mut Ui,
+    rec: &EntityRecord,
+    filter: &mut String,
+) -> Option<ComponentKind> {
+    let mut picked = None;
+    u.vertical_centered(|u| {
+        let b = egui::Button::new(RichText::new(format!("{}  Add Component", icons::PLUS)))
+            .min_size(egui::vec2(u.available_width().min(260.0), 28.0));
+        let resp = u.add(b);
+        let popup_id = u.make_persistent_id("add_component_popup");
+        if resp.clicked() {
+            filter.clear();
+            egui::Popup::open_id(u.ctx(), popup_id);
         }
-    });
-    let tags_text = match &state.tags_text {
-        Some((tid, t)) if *tid == id => t.clone(),
-        _ => rec
-            .tags
-            .as_ref()
-            .map(|t| t.0.join(", "))
-            .unwrap_or_default(),
-    };
-    let mut tags = tags_text.clone();
-    ui.horizontal(|ui| {
-        ui.label("Tags");
-        if ui.text_edit_singleline(&mut tags).changed() {
-            let list: Vec<String> = tags
-                .split(',')
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-                .collect();
-            rec.tags = (!list.is_empty()).then_some(Tags(list));
-        }
-    });
-    state.tags_text = Some((id, tags));
-    ui.separator();
-
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if let Some(t) = &mut rec.transform {
-                header(ui, "Transform", false, |ui| {
-                    vec3_edit(ui, "Position", &mut t.translation, 0.02);
-                    let mut euler = t.euler_degrees();
-                    if vec3_edit(ui, "Rotation", &mut euler, 0.5) {
-                        t.set_euler_degrees(euler);
-                    }
-                    vec3_edit(ui, "Scale", &mut t.scale, 0.01);
-                });
-            }
-            if let Some(cam) = &mut rec.camera
-                && header(ui, "Camera", true, |ui| {
-                    f32_edit(ui, "FOV (deg)", &mut cam.fov_y_degrees, 0.2, 1.0..=179.0);
-                    f32_edit(ui, "Near", &mut cam.near, 0.01, 0.001..=1e4);
-                    f32_edit(ui, "Far", &mut cam.far, 1.0, 0.01..=1e6);
-                    ui.checkbox(&mut cam.primary, "Primary");
-                })
-            {
-                remove = Some(ComponentKind::Camera);
-            }
-            if let Some(mr) = &mut rec.mesh_renderer
-                && header(ui, "Mesh Renderer", true, |ui| {
-                    match &mut mr.mesh {
-                        MeshSource::Primitive(p) => {
-                            egui::ComboBox::from_label("Mesh")
-                                .selected_text(primitive_name(*p))
-                                .show_ui(ui, |ui| {
-                                    for q in Primitive::ALL {
-                                        ui.selectable_value(p, q, primitive_name(q));
-                                    }
-                                });
-                        }
-                        MeshSource::Gltf { path, node } => {
-                            ui.label(format!("glTF: {path} (node {node})"));
-                        }
-                    }
-                    ui.checkbox(&mut mr.visible, "Visible");
-                    ui.checkbox(&mut mr.cast_shadows, "Cast shadows");
-                    ui.separator();
-                    material_ui(ui, &mut mr.material);
-                })
-            {
-                remove = Some(ComponentKind::MeshRenderer);
-            }
-            if let Some(l) = &mut rec.directional_light
-                && header(ui, "Directional Light", true, |ui| {
-                    color3_edit(ui, "Color", &mut l.color);
-                    f32_edit(ui, "Intensity", &mut l.intensity, 0.05, 0.0..=1e5);
-                    ui.checkbox(&mut l.cast_shadows, "Cast shadows");
-                })
-            {
-                remove = Some(ComponentKind::DirectionalLight);
-            }
-            if let Some(l) = &mut rec.point_light
-                && header(ui, "Point Light", true, |ui| {
-                    color3_edit(ui, "Color", &mut l.color);
-                    f32_edit(ui, "Intensity", &mut l.intensity, 0.1, 0.0..=1e6);
-                    f32_edit(ui, "Range", &mut l.range, 0.1, 0.01..=1e4);
-                })
-            {
-                remove = Some(ComponentKind::PointLight);
-            }
-            if let Some(rb) = &mut rec.rigid_body
-                && header(ui, "Rigid Body", true, |ui| {
-                    egui::ComboBox::from_label("Type")
-                        .selected_text(format!("{:?}", rb.body_type))
-                        .show_ui(ui, |ui| {
-                            for t in [
-                                BodyType::Dynamic,
-                                BodyType::Fixed,
-                                BodyType::KinematicPosition,
-                                BodyType::KinematicVelocity,
-                            ] {
-                                ui.selectable_value(&mut rb.body_type, t, format!("{t:?}"));
-                            }
-                        });
-                    f32_edit(
-                        ui,
-                        "Additional mass",
-                        &mut rb.additional_mass,
-                        0.05,
-                        0.0..=1e6,
-                    );
-                    f32_edit(
-                        ui,
-                        "Linear damping",
-                        &mut rb.linear_damping,
-                        0.01,
-                        0.0..=100.0,
-                    );
-                    f32_edit(
-                        ui,
-                        "Angular damping",
-                        &mut rb.angular_damping,
-                        0.01,
-                        0.0..=100.0,
-                    );
-                    f32_edit(
-                        ui,
-                        "Gravity scale",
-                        &mut rb.gravity_scale,
-                        0.05,
-                        -100.0..=100.0,
-                    );
-                    ui.checkbox(&mut rb.lock_rotations, "Lock rotations");
-                    ui.checkbox(&mut rb.ccd, "Continuous collision");
-                    ui.checkbox(&mut rb.can_sleep, "Can sleep");
-                })
-            {
-                remove = Some(ComponentKind::RigidBody);
-            }
-            if let Some(v) = &mut rec.velocity
-                && header(ui, "Velocity", true, |ui| {
-                    vec3_edit(ui, "Linear", &mut v.linear, 0.05);
-                    vec3_edit(ui, "Angular", &mut v.angular, 0.05);
-                })
-            {
-                remove = Some(ComponentKind::Velocity);
-            }
-            if let Some(col) = &mut rec.collider
-                && header(ui, "Collider", true, |ui| {
-                    collider_ui(ui, col);
-                })
-            {
-                remove = Some(ComponentKind::Collider);
-            }
-            if let Some(s) = &mut rec.script {
-                let mut s2 = s.clone();
-                if header(ui, "Script", true, |ui| {
-                    script_ui(ui, core, id, &mut s2, &mut live_fields);
-                }) {
-                    remove = Some(ComponentKind::Script);
-                }
-                *s = s2;
-            }
-            if let Some(a) = &mut rec.audio_source
-                && header(ui, "Audio Source", true, |ui| {
-                    text_edit(ui, "Clip", &mut a.path);
-                    f32_edit(ui, "Volume", &mut a.volume, 0.01, 0.0..=10.0);
-                    f32_edit(ui, "Pitch", &mut a.pitch, 0.01, 0.01..=10.0);
-                    f32_edit(ui, "Max distance", &mut a.max_distance, 0.1, 0.1..=1e4);
-                    ui.checkbox(&mut a.looping, "Loop");
-                    ui.checkbox(&mut a.spatial, "Spatial");
-                    ui.checkbox(&mut a.play_on_start, "Play on start");
-                })
-            {
-                remove = Some(ComponentKind::AudioSource);
-            }
-            if let Some(l) = &mut rec.audio_listener
-                && header(ui, "Audio Listener", true, |ui| {
-                    f32_edit(ui, "Volume", &mut l.volume, 0.01, 0.0..=10.0);
-                })
-            {
-                remove = Some(ComponentKind::AudioListener);
-            }
-            ui.separator();
-            ui.menu_button("+ Add Component", |ui| {
-                for kind in ComponentKind::ALL {
-                    if matches!(
-                        kind,
-                        ComponentKind::Name | ComponentKind::Tags | ComponentKind::Parent
-                    ) {
+        egui::Popup::from_response(&resp)
+            .open_memory(None)
+            .id(popup_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(280.0)
+            .show(|u| {
+                widgets::search_field(u, filter, "Search components").request_focus();
+                u.separator();
+                let present = rec.kinds();
+                let f = filter.to_lowercase();
+                let mut by_cat: BTreeMap<&str, Vec<(ComponentKind, ComponentInfo)>> =
+                    BTreeMap::new();
+                for &k in ComponentKind::ALL {
+                    if hidden_kind(k) {
                         continue;
                     }
-                    if !rec.kinds().contains(kind) && ui.button(kind.name()).clicked() {
-                        add_default(&mut rec, *kind);
-                        ui.close();
+                    let info = component_info(k);
+                    if !f.is_empty()
+                        && !info.title.to_lowercase().contains(&f)
+                        && !info.description.to_lowercase().contains(&f)
+                    {
+                        continue;
                     }
+                    by_cat.entry(info.category).or_default().push((k, info));
+                }
+                let mut first: Option<ComponentKind> = None;
+                egui::ScrollArea::vertical().max_height(320.0).show(u, |u| {
+                    for (cat, items) in by_cat {
+                        u.label(RichText::new(cat).small().color(PALETTE.text_faint));
+                        for (k, info) in items {
+                            let has = present.contains(&k);
+                            if !has && first.is_none() {
+                                first = Some(k);
+                            }
+                            let r = u
+                                .add_enabled(
+                                    !has,
+                                    egui::Button::new(format!("{}  {}", info.icon, info.title))
+                                        .frame(false),
+                                )
+                                .on_hover_text(if has {
+                                    "Already added".to_string()
+                                } else {
+                                    info.description.to_string()
+                                });
+                            if r.clicked() {
+                                picked = Some(k);
+                                egui::Popup::close_id(u.ctx(), popup_id);
+                            }
+                        }
+                    }
+                });
+                if u.input(|i| i.key_pressed(egui::Key::Enter))
+                    && let Some(k) = first
+                {
+                    picked = Some(k);
+                    egui::Popup::close_id(u.ctx(), popup_id);
                 }
             });
-        });
-
-    if let Some(kind) = remove {
-        clear_component(&mut rec, kind);
-    }
-    if rec != original {
-        if !state.editing && core.play.is_none() {
-            core.begin_edit("Inspector edit");
-            state.editing = true;
-        }
-        let world = core.active_world_mut();
-        if let Err(e) = world.set_record(&rec) {
-            log::warn!("inspector: {e}");
-        }
-        world.update_global_transforms();
-        if core.play.is_none() {
-            core.dirty = true;
-        }
-    }
-    if let Some(play) = &mut core.play {
-        for (name, v) in live_fields {
-            let _ = play.sim.state.set_script_export(id, &name, v);
-        }
-    }
-    end_if_idle(ui, core, state);
+    });
+    picked
 }
 
-fn end_if_idle(ui: &Ui, core: &mut EditorCore, state: &mut InspectorState) {
+fn add_component(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    id: EntityId,
+    others: &[EntityId],
+    kind: ComponentKind,
+    original: &EntityRecord,
+) {
+    let title = component_info(kind).title;
+    let targets: Vec<EntityId> = std::iter::once(id).chain(others.iter().copied()).collect();
+    let r = core.edit(&format!("Add {title}"), |w, _| {
+        for &t in &targets {
+            if w.has_component(t, kind) {
+                continue;
+            }
+            w.add_default_component(t, kind)
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))?;
+            // Smart defaults.
+            if kind.name() == "collider"
+                && let Some(shape) = fitted_shape(w, t)
+                && let Some(mut c) = w.get_mut::<Collider>(t)
+            {
+                c.shape = shape;
+            }
+            if kind.name() == "camera"
+                && !w.ecs().query::<&Camera>().iter().any(|c| c.primary)
+                && let Some(mut c) = w.get_mut::<Camera>(t)
+            {
+                c.primary = true;
+            }
+        }
+        Ok(())
+    });
+    let _ = original;
+    ui.report(r, |_| format!("Added {title}"));
+}
+
+fn end_if_idle(u: &Ui, core: &mut EditorCore, ui: &mut UiState) {
     let idle =
-        ui.ctx().input(|i| !i.pointer.any_down()) && ui.ctx().memory(|m| m.focused().is_none());
-    if state.editing && idle {
+        u.ctx().input(|i| !i.pointer.any_down()) && u.ctx().memory(|m| m.focused().is_none());
+    if ui.inspector.editing && idle {
         core.end_edit();
-        state.editing = false;
-        state.tags_text = None;
+        ui.inspector.editing = false;
     }
 }
 
-fn add_default(rec: &mut EntityRecord, kind: ComponentKind) {
-    match kind {
-        ComponentKind::Transform => rec.transform = Some(Transform::default()),
-        ComponentKind::Camera => rec.camera = Some(Camera::default()),
-        ComponentKind::MeshRenderer => rec.mesh_renderer = Some(MeshRenderer::default()),
-        ComponentKind::DirectionalLight => {
-            rec.directional_light = Some(DirectionalLight::default())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_has_a_title_and_category() {
+        for &k in ComponentKind::ALL {
+            let i = component_info(k);
+            assert!(!i.title.is_empty());
+            assert!(!i.category.is_empty());
+            assert!(!i.title.contains('_'), "{} should be prettified", i.title);
         }
-        ComponentKind::PointLight => rec.point_light = Some(PointLight::default()),
-        ComponentKind::RigidBody => rec.rigid_body = Some(RigidBody::default()),
-        ComponentKind::Velocity => rec.velocity = Some(Velocity::default()),
-        ComponentKind::Collider => rec.collider = Some(Collider::default()),
-        ComponentKind::Script => rec.script = Some(Script::default()),
-        ComponentKind::AudioSource => rec.audio_source = Some(AudioSource::default()),
-        ComponentKind::AudioListener => rec.audio_listener = Some(AudioListener::default()),
-        ComponentKind::Name | ComponentKind::Tags | ComponentKind::Parent => {}
     }
-}
 
-fn clear_component(rec: &mut EntityRecord, kind: ComponentKind) {
-    match kind {
-        ComponentKind::Camera => rec.camera = None,
-        ComponentKind::MeshRenderer => rec.mesh_renderer = None,
-        ComponentKind::DirectionalLight => rec.directional_light = None,
-        ComponentKind::PointLight => rec.point_light = None,
-        ComponentKind::RigidBody => rec.rigid_body = None,
-        ComponentKind::Velocity => rec.velocity = None,
-        ComponentKind::Collider => rec.collider = None,
-        ComponentKind::Script => rec.script = None,
-        ComponentKind::AudioSource => rec.audio_source = None,
-        ComponentKind::AudioListener => rec.audio_listener = None,
-        _ => {}
+    #[test]
+    fn negative_zero_is_cleaned() {
+        let mut v = Vec3::new(-0.0, 1.0, -0.0);
+        clean_vec(&mut v);
+        assert!(v.x.is_sign_positive() && v.z.is_sign_positive());
     }
-}
 
-/// Entity display label for the hierarchy.
-pub fn entity_label(world: &World, id: EntityId) -> String {
-    let name = world.name(id);
-    if name.is_empty() {
-        format!("Entity #{}", id.0)
-    } else {
-        name
+    #[test]
+    fn fitted_shape_matches_primitive() {
+        let mut w = World::new();
+        let id = w.spawn_named("s");
+        w.insert(
+            id,
+            ember_runtime::core::MeshRenderer::primitive(Primitive::Sphere, Material::default()),
+        )
+        .unwrap();
+        assert!(matches!(
+            fitted_shape(&w, id),
+            Some(ColliderShape::Sphere { .. })
+        ));
+        let e = w.spawn_named("e");
+        assert!(fitted_shape(&w, e).is_none());
+    }
+
+    #[test]
+    fn adding_collider_fits_mesh_and_applies_to_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        commands::create_preset(&mut core, &mut ui, "Sphere", None);
+        let a = core.selection.primary().unwrap();
+        commands::create_preset(&mut core, &mut ui, "Cube", None);
+        let b = core.selection.primary().unwrap();
+        let rec = core.world.record(a).unwrap();
+        let kind = ComponentKind::from_name("collider").unwrap();
+        add_component(&mut core, &mut ui, a, &[b], kind, &rec);
+        assert!(matches!(
+            core.world.get::<Collider>(a).unwrap().shape,
+            ColliderShape::Sphere { .. }
+        ));
+        assert!(matches!(
+            core.world.get::<Collider>(b).unwrap().shape,
+            ColliderShape::Box { .. }
+        ));
+        // One undo step removes both.
+        core.undo().unwrap();
+        assert!(!core.world.has::<Collider>(a) && !core.world.has::<Collider>(b));
     }
 }

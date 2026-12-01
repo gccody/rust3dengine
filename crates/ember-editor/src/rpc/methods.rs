@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use ember_runtime::bindings::field_value;
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::scene::SceneSettings;
-use ember_runtime::core::{ComponentKind, EntityId, Transform, World};
+use ember_runtime::core::{ComponentKind, EntityId, World};
 use serde_json::{Map, Value, json};
 
 use super::server::{RpcError, codes};
@@ -91,6 +91,26 @@ pub const METHODS: &[MethodDoc] = &[
         name: "asset.write",
         params: "path: string, text?: string, base64?: string",
         doc: "Write a text or binary asset inside the project.",
+    },
+    MethodDoc {
+        name: "asset.rename",
+        params: "from: string, to: string",
+        doc: "Rename/move an asset file or folder and update references to it in the open scene. Returns {path}.",
+    },
+    MethodDoc {
+        name: "asset.delete",
+        params: "path: string",
+        doc: "Delete an asset file or folder (recursively).",
+    },
+    MethodDoc {
+        name: "asset.mkdir",
+        params: "path: string",
+        doc: "Create a folder in the project. Returns {path}.",
+    },
+    MethodDoc {
+        name: "asset.dirs",
+        params: "",
+        doc: "All project folders (including empty ones). Returns {dirs}.",
     },
     MethodDoc {
         name: "scene.info",
@@ -305,12 +325,47 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "selection.get",
         params: "",
-        doc: "Selected entity id or null.",
+        doc: "The selection: {id: primary id or null, ids: [all selected ids]}.",
     },
     MethodDoc {
         name: "selection.set",
-        params: "id: int|null",
-        doc: "Select an entity.",
+        params: "id?: int|null, ids?: [int]",
+        doc: "Select one entity (`id`, null clears) or several (`ids`, the last is primary).",
+    },
+    MethodDoc {
+        name: "entity.rename",
+        params: "id: int, name: string",
+        doc: "Rename an entity (undoable).",
+    },
+    MethodDoc {
+        name: "entity.delete_many",
+        params: "ids: [int]",
+        doc: "Delete several entities and their children as one undo step. Returns {removed}.",
+    },
+    MethodDoc {
+        name: "entity.duplicate_many",
+        params: "ids: [int]",
+        doc: "Duplicate several entity subtrees as one undo step. Returns {ids}.",
+    },
+    MethodDoc {
+        name: "entity.move",
+        params: "ids: [int], parent?: int|null, index?: int",
+        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step.",
+    },
+    MethodDoc {
+        name: "entity.children",
+        params: "id?: int",
+        doc: "Children of an entity (roots when omitted) in hierarchy display order. Returns {ids}.",
+    },
+    MethodDoc {
+        name: "entity.copy",
+        params: "ids: [int]",
+        doc: "Serialize entity subtrees for the clipboard. Returns {text}.",
+    },
+    MethodDoc {
+        name: "entity.paste",
+        params: "text: string, parent?: int",
+        doc: "Paste entities from `entity.copy` text as one undo step. Returns {ids}.",
     },
     MethodDoc {
         name: "render.screenshot",
@@ -374,6 +429,34 @@ fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
             .map(|i| Some(EntityId(i)))
             .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be an entity id"))),
     }
+}
+
+/// A required array of entity ids (at most 100k, no duplicates).
+fn id_list(params: &Value, name: &str) -> Result<Vec<EntityId>, RpcError> {
+    let arr = param(params, name)
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be an array of ids")))?;
+    if arr.len() > 100_000 {
+        return Err(RpcError::invalid_params(format!("`{name}` is too long")));
+    }
+    let mut out: Vec<EntityId> = Vec::with_capacity(arr.len());
+    for v in arr {
+        let id = v
+            .as_u64()
+            .map(EntityId)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must contain entity ids")))?;
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+fn selection_json(core: &EditorCore) -> Value {
+    json!({
+        "id": core.selection.primary().map(|s| s.0),
+        "ids": core.selection.ids().iter().map(|s| s.0).collect::<Vec<_>>(),
+    })
 }
 
 fn component_kind(params: &Value) -> Result<ComponentKind, RpcError> {
@@ -523,7 +606,8 @@ pub fn dispatch(
             "playing": core.is_playing(),
             "paused": core.play.as_ref().is_some_and(|p| p.paused),
             "dirty": core.dirty,
-            "selection": core.selection.map(|s| s.0),
+            "selection": core.selection.primary().map(|s| s.0),
+            "selected": core.selection.ids().iter().map(|s| s.0).collect::<Vec<_>>(),
             "entities": core.active_world().len(),
             "undo": core.history.undo_label(),
             "redo": core.history.redo_label(),
@@ -808,9 +892,9 @@ pub fn dispatch(
         "prefab.instantiate" => {
             let path = req_str(p, "path")?;
             let parent = opt_id(p, "parent")?;
-            let transform = vec3_param(p, "position")?.map(Transform::from_translation);
+            let position = vec3_param(p, "position")?;
             let id = core
-                .instantiate_prefab(path, parent, transform)
+                .instantiate_prefab(path, parent, position)
                 .map_err(from_editor)?;
             Ok(json!({"id": id.0}))
         }
@@ -1048,14 +1132,111 @@ pub fn dispatch(
         }
         "history.undo" => Ok(json!({"undone": core.undo().map_err(from_editor)?})),
         "history.redo" => Ok(json!({"redone": core.redo().map_err(from_editor)?})),
-        "selection.get" => Ok(json!({"id": core.selection.map(|s| s.0)})),
+        "selection.get" => Ok(selection_json(core)),
         "selection.set" => {
-            let id = opt_id(p, "id")?;
-            if let Some(id) = id {
+            if param(p, "ids").is_some() {
+                let ids = id_list(p, "ids")?;
+                for &id in &ids {
+                    require_entity(core.active_world(), id)?;
+                }
+                core.selection.set_many(ids);
+            } else {
+                let id = opt_id(p, "id")?;
+                if let Some(id) = id {
+                    require_entity(core.active_world(), id)?;
+                }
+                core.selection.set(id);
+            }
+            Ok(selection_json(core))
+        }
+        "entity.rename" => {
+            let id = req_id(p, "id")?;
+            let name = req_str(p, "name")?;
+            require_entity(core.active_world(), id)?;
+            core.rename_entity(id, name).map_err(from_editor)?;
+            Ok(json!({"id": id.0, "name": core.active_world().name(id)}))
+        }
+        "entity.delete_many" => {
+            let ids = id_list(p, "ids")?;
+            for &id in &ids {
                 require_entity(core.active_world(), id)?;
             }
-            core.selection = id;
-            Ok(json!({"id": id.map(|i| i.0)}))
+            let removed = core.delete_entities(&ids).map_err(from_editor)?;
+            Ok(json!({"removed": removed.iter().map(|r| r.0).collect::<Vec<_>>()}))
+        }
+        "entity.duplicate_many" => {
+            let ids = id_list(p, "ids")?;
+            for &id in &ids {
+                require_entity(core.active_world(), id)?;
+            }
+            let copies = core.duplicate_entities(&ids).map_err(from_editor)?;
+            Ok(json!({"ids": copies.iter().map(|r| r.0).collect::<Vec<_>>()}))
+        }
+        "asset.rename" => {
+            let from = req_str(p, "from")?;
+            let to = req_str(p, "to")?;
+            let path = core.rename_asset(from, to).map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "asset.delete" => {
+            let path = req_str(p, "path")?;
+            core.delete_asset(path).map_err(from_editor)?;
+            Ok(json!({"deleted": path}))
+        }
+        "asset.mkdir" => {
+            let path = req_str(p, "path")?;
+            Ok(json!({"path": core.create_folder(path).map_err(from_editor)?}))
+        }
+        "asset.dirs" => Ok(json!({"dirs": core.asset_dirs()})),
+        "entity.move" => {
+            let ids = id_list(p, "ids")?;
+            for &id in &ids {
+                require_entity(core.active_world(), id)?;
+            }
+            let parent = opt_id(p, "parent")?;
+            if let Some(pid) = parent {
+                require_entity(core.active_world(), pid)?;
+            }
+            let index = match param(p, "index") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or_else(|| {
+                            RpcError::invalid_params("`index` must be a non-negative integer")
+                        })?,
+                ),
+            };
+            core.move_entities(&ids, parent, index)
+                .map_err(from_editor)?;
+            Ok(json!({"moved": ids.len()}))
+        }
+        "entity.children" => {
+            let world = core.active_world();
+            let ids = match opt_id(p, "id")? {
+                Some(id) => {
+                    require_entity(world, id)?;
+                    world.children_ordered(id)
+                }
+                None => world.roots_ordered(),
+            };
+            Ok(json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
+        }
+        "entity.copy" => {
+            let ids = id_list(p, "ids")?;
+            for &id in &ids {
+                require_entity(core.active_world(), id)?;
+            }
+            Ok(json!({"text": core.copy_entities(&ids).map_err(from_editor)?}))
+        }
+        "entity.paste" => {
+            let text = req_str(p, "text")?;
+            let parent = opt_id(p, "parent")?;
+            if let Some(pid) = parent {
+                require_entity(core.active_world(), pid)?;
+            }
+            let ids = core.paste_entities(text, parent).map_err(from_editor)?;
+            Ok(json!({"ids": ids.iter().map(|r| r.0).collect::<Vec<_>>()}))
         }
         "render.screenshot" => {
             let capture = capture

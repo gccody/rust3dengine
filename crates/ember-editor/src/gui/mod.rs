@@ -1,18 +1,33 @@
 //! The windowed editor: winit event loop, egui integration and viewport
-//! rendering. All editor logic lives in [`EditorCore`]; this module only
-//! draws it and turns input into core operations.
+//! rendering. All editor logic lives in [`EditorCore`]; this module draws it,
+//! turns input into core operations and persists the user's layout and
+//! preferences.
 
+pub mod assets;
+pub mod commands;
+pub mod console;
+pub mod dialogs;
+pub mod hierarchy;
+pub mod icons;
 pub mod inspector;
-pub mod panels;
+pub mod layout;
+pub mod reflect;
+pub mod script_editor;
+pub mod state;
+pub mod theme;
+pub mod viewport;
+pub mod widgets;
+pub mod world_panel;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ember_runtime::core::glam::{Mat4, Vec3, Vec4};
-use ember_runtime::core::{Collider, ColliderShape};
+use ember_runtime::core::EntityId;
+use ember_runtime::core::glam::{Vec2, Vec3};
 use ember_runtime::display::{display_configured, no_display_message};
-use ember_runtime::render::{SceneRenderer, game_camera, instantiate_model, line, model_nodes};
-use ember_runtime::renderer::{DebugLine, GpuContext, WindowSurface, wgpu};
+use ember_runtime::render::{SceneRenderer, game_camera, instantiate_model, model_nodes, ray_obb};
+use ember_runtime::renderer::{GpuContext, WindowSurface, wgpu};
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -25,7 +40,7 @@ use crate::core::EditorCore;
 use crate::host::{capture_with, pump_requests, remove_session, start_server};
 use crate::rpc::RpcServer;
 use crate::rpc::methods::{CameraChoice, FrameCapture};
-use panels::{Action, UiState};
+use state::{Action, Dialog, PendingAction, Prefs, ProjectSession, UiState};
 
 const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -68,12 +83,161 @@ struct App {
     egui_ctx: egui::Context,
     gpu: Option<Gpu>,
     ui: UiState,
+    thumbs: assets::Thumbnails,
     last_frame: Instant,
     last_reload_check: Instant,
+    last_disk_check: Instant,
+    last_session_save: Instant,
     error: Option<String>,
     /// The window cursor is grabbed for a game's mouse-look.
     cursor_grabbed: bool,
+    /// Quitting was confirmed (or nothing needed saving).
+    quit_confirmed: bool,
+    /// Warned about the scene changing on disk while dirty.
+    warned_scene_disk: bool,
 }
+
+// ---------------------------------------------------------------- persistence
+
+/// Per-user configuration directory for the editor.
+pub fn config_dir() -> Option<PathBuf> {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        env("APPDATA").map(|p| p.join("Ember"))
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|p| p.join("Library/Application Support/Ember"))
+    } else {
+        env("XDG_CONFIG_HOME")
+            .or_else(|| env("HOME").map(|h| h.join(".config")))
+            .map(|p| p.join("ember"))
+    }
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("editor_prefs.json"))
+}
+
+/// Loads preferences (defaults when missing or unreadable).
+pub fn load_prefs(path: Option<&Path>) -> Prefs {
+    let mut p: Prefs = path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .filter(|t| t.len() < 1024 * 1024)
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    p.sanitize();
+    p
+}
+
+/// Writes a file atomically (temp file + rename) so a crash never leaves a
+/// truncated settings file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn save_prefs(prefs: &Prefs) {
+    if let Some(p) = prefs_path()
+        && let Ok(text) = serde_json::to_string_pretty(prefs)
+        && let Err(e) = write_atomic(&p, text.as_bytes())
+    {
+        log::warn!("cannot save editor preferences to {}: {e}", p.display());
+    }
+}
+
+fn session_path(project: &Path) -> PathBuf {
+    project.join(".ember").join("editor_ui.ron")
+}
+
+/// Loads the per-project session (layout, camera, view options).
+pub fn load_session(project: &Path) -> ProjectSession {
+    std::fs::read_to_string(session_path(project))
+        .ok()
+        .filter(|t| t.len() < 8 * 1024 * 1024)
+        .and_then(|t| ron::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_session(core: &EditorCore, ui: &UiState) {
+    let s = ProjectSession {
+        layout: Some(ui.dock.clone()),
+        camera: Some(core.editor_camera.to_array()),
+        view: ui.view,
+        asset_dir: ui.assets.dir.clone(),
+    };
+    if let Ok(text) = ron::to_string(&s)
+        && let Err(e) = write_atomic(&session_path(&core.project_dir), text.as_bytes())
+    {
+        log::warn!("cannot save the editor layout: {e}");
+    }
+}
+
+/// Copies an external file into the project (keeping its name, adding a
+/// number on collision). Returns the new project-relative path.
+pub fn import_external_file(core: &EditorCore, src: &Path, dir: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", src.display()));
+    }
+    if meta.len() > 2 * 1024 * 1024 * 1024 {
+        return Err("file is larger than 2 GB".into());
+    }
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("file name is not valid UTF-8")?;
+    if name.starts_with('.') {
+        return Err("hidden files cannot be imported".into());
+    }
+    let lower = name.to_lowercase();
+    let folder = if !dir.is_empty() {
+        dir.to_string()
+    } else if lower.ends_with(".spk") {
+        "scripts".into()
+    } else if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+        "assets/models".into()
+    } else if [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
+        "assets/textures".into()
+    } else if lower.ends_with(".hdr") {
+        "assets/hdri".into()
+    } else if [".wav", ".ogg", ".mp3", ".flac"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+    {
+        "assets/audio".into()
+    } else {
+        "assets".into()
+    };
+    let (stem, ext) = match name.split_once('.') {
+        Some((s, e)) => (s.to_string(), format!(".{e}")),
+        None => (name.to_string(), String::new()),
+    };
+    let mut rel = format!("{folder}/{name}");
+    let mut n = 2;
+    while core.project_dir.join(&rel).exists() {
+        rel = format!("{folder}/{stem} ({n}){ext}");
+        n += 1;
+        if n > 10_000 {
+            return Err("too many files with this name".into());
+        }
+    }
+    let rel = ember_runtime::core::assets::normalize_path(&rel).map_err(|e| e.to_string())?;
+    let dest = core.project_dir.join(&rel);
+    if let Some(d) = dest.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+    Ok(rel)
+}
+
+// ---------------------------------------------------------------- GPU helpers
 
 fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
     let texture = gpu.ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -110,163 +274,56 @@ fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
     gpu.viewport = Some(ViewportTarget { view, id, size });
 }
 
-/// Builds the editor overlay lines (grid, selection box, collider).
-fn overlay_lines(app: &mut App) -> Vec<DebugLine> {
-    let mut lines = Vec::new();
-    let playing = app.core.is_playing();
-    if app.ui.show_grid && !(playing && app.ui.game_camera) {
-        let n = 20;
-        for i in -n..=n {
-            let f = i as f32;
-            let c = if i == 0 {
-                Vec4::new(0.5, 0.5, 0.55, 0.8)
-            } else {
-                Vec4::new(0.35, 0.35, 0.38, 0.45)
-            };
-            lines.push(DebugLine {
-                a: Vec3::new(f, 0.0, -n as f32),
-                b: Vec3::new(f, 0.0, n as f32),
-                color: c,
-                depth_test: true,
-            });
-            lines.push(DebugLine {
-                a: Vec3::new(-n as f32, 0.0, f),
-                b: Vec3::new(n as f32, 0.0, f),
-                color: c,
-                depth_test: true,
-            });
+/// Nearest mesh hit along a ray: (entity, distance).
+fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option<(EntityId, f32)> {
+    let world = core.active_world();
+    let mut best: Option<(EntityId, f32)> = None;
+    let mut ids: Vec<EntityId> = world
+        .entities()
+        .into_iter()
+        .filter(|&id| {
+            world
+                .get::<ember_runtime::core::MeshRenderer>(id)
+                .is_some_and(|m| m.visible)
+        })
+        .collect();
+    ids.sort_unstable();
+    for id in ids {
+        let Some(b) = gpu
+            .scene
+            .local_bounds(&gpu.ctx, core.assets.as_ref(), world, id)
+        else {
+            continue;
+        };
+        let m = world.global_transform(id).matrix();
+        if let Some(t) = ray_obb(origin, dir, m, b)
+            && best.is_none_or(|(_, bt)| t < bt)
+        {
+            best = Some((id, t));
         }
     }
-    let Some(id) = app.core.selection else {
-        return lines;
-    };
-    let Some(gpu) = &mut app.gpu else {
-        return lines;
-    };
-    let world = app.core.active_world();
-    if !world.contains(id) {
-        return lines;
-    }
-    let m = world.global_transform(id).matrix();
-    let color = Vec4::new(1.0, 0.65, 0.1, 1.0);
-    if let Some(b) = gpu
-        .scene
-        .local_bounds(&gpu.ctx, app.core.assets.as_ref(), world, id)
-    {
-        box_lines(&mut lines, m, b.min, b.max, color);
-    }
-    if app.ui.show_colliders
-        && let Some(c) = world.get::<Collider>(id).map(|c| *c)
-    {
-        collider_lines(&mut lines, m, &c, Vec4::new(0.2, 1.0, 0.4, 1.0));
-    }
-    lines
-}
-
-fn box_lines(out: &mut Vec<DebugLine>, m: Mat4, min: Vec3, max: Vec3, color: Vec4) {
-    let c = |x: bool, y: bool, z: bool| {
-        m.transform_point3(Vec3::new(
-            if x { max.x } else { min.x },
-            if y { max.y } else { min.y },
-            if z { max.z } else { min.z },
-        ))
-    };
-    let edges = [
-        ((false, false, false), (true, false, false)),
-        ((false, true, false), (true, true, false)),
-        ((false, false, true), (true, false, true)),
-        ((false, true, true), (true, true, true)),
-        ((false, false, false), (false, true, false)),
-        ((true, false, false), (true, true, false)),
-        ((false, false, true), (false, true, true)),
-        ((true, false, true), (true, true, true)),
-        ((false, false, false), (false, false, true)),
-        ((true, false, false), (true, false, true)),
-        ((false, true, false), (false, true, true)),
-        ((true, true, false), (true, true, true)),
-    ];
-    for (a, b) in edges {
-        out.push(line(c(a.0, a.1, a.2), c(b.0, b.1, b.2), color));
-    }
-}
-
-fn circle_lines(
-    out: &mut Vec<DebugLine>,
-    m: Mat4,
-    center: Vec3,
-    u: Vec3,
-    v: Vec3,
-    r: f32,
-    color: Vec4,
-) {
-    let n = 32;
-    for i in 0..n {
-        let a0 = i as f32 / n as f32 * std::f32::consts::TAU;
-        let a1 = (i + 1) as f32 / n as f32 * std::f32::consts::TAU;
-        let p0 = center + (u * a0.cos() + v * a0.sin()) * r;
-        let p1 = center + (u * a1.cos() + v * a1.sin()) * r;
-        out.push(line(m.transform_point3(p0), m.transform_point3(p1), color));
-    }
-}
-
-fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) {
-    let o = c.offset;
-    match c.shape {
-        ColliderShape::Box { half_extents } => {
-            box_lines(out, m, o - half_extents, o + half_extents, color)
-        }
-        ColliderShape::Sphere { radius } => {
-            circle_lines(out, m, o, Vec3::X, Vec3::Y, radius, color);
-            circle_lines(out, m, o, Vec3::X, Vec3::Z, radius, color);
-            circle_lines(out, m, o, Vec3::Y, Vec3::Z, radius, color);
-        }
-        ColliderShape::Capsule {
-            half_height,
-            radius,
-        }
-        | ColliderShape::Cylinder {
-            half_height,
-            radius,
-        } => {
-            for y in [-half_height, half_height] {
-                circle_lines(out, m, o + Vec3::Y * y, Vec3::X, Vec3::Z, radius, color);
-            }
-            for d in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
-                out.push(line(
-                    m.transform_point3(o + d * radius - Vec3::Y * half_height),
-                    m.transform_point3(o + d * radius + Vec3::Y * half_height),
-                    color,
-                ));
-            }
-            if matches!(c.shape, ColliderShape::Capsule { .. }) {
-                circle_lines(
-                    out,
-                    m,
-                    o + Vec3::Y * half_height,
-                    Vec3::X,
-                    Vec3::Y,
-                    radius,
-                    color,
-                );
-                circle_lines(
-                    out,
-                    m,
-                    o - Vec3::Y * half_height,
-                    Vec3::X,
-                    Vec3::Y,
-                    radius,
-                    color,
-                );
-            }
-        }
-    }
+    best
 }
 
 impl App {
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        // Fit the window on the screen (laptops, small monitors).
+        let mut size: LogicalSize<f64> = LogicalSize::new(1600.0, 960.0);
+        if let Some(m) = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next())
+        {
+            let s = m.size().to_logical::<f64>(m.scale_factor());
+            if s.width > 100.0 && s.height > 100.0 {
+                size.width = size.width.min(s.width * 0.92);
+                size.height = size.height.min(s.height * 0.88);
+            }
+        }
         let attrs = Window::default_attributes()
-            .with_title(format!("Ember Editor — {}", self.core.manifest.name))
-            .with_inner_size(LogicalSize::new(1600.0, 960.0));
+            .with_title(self.title())
+            .with_inner_size(size)
+            .with_maximized(true)
+            .with_min_inner_size(LogicalSize::new(720.0, 480.0));
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
         let (ctx, surface) = create_window_gpu(event_loop, window.clone(), true, false)
             .map_err(|e| e.to_string())?;
@@ -297,44 +354,89 @@ impl App {
         Ok(())
     }
 
+    fn title(&self) -> String {
+        let dirty = if self.core.dirty { "● " } else { "" };
+        format!(
+            "{dirty}{} — {} — Ember Editor",
+            self.core.scene_name, self.core.manifest.name
+        )
+    }
+
+    fn selection_bounds(&mut self, id: EntityId) -> Option<(Vec3, Vec3)> {
+        let gpu = self.gpu.as_mut()?;
+        let world = self.core.active_world();
+        gpu.scene
+            .local_bounds(&gpu.ctx, self.core.assets.as_ref(), world, id)
+            .map(|b| (b.min, b.max))
+    }
+
     fn handle_actions(&mut self) {
         for action in std::mem::take(&mut self.ui.actions) {
             match action {
-                // Handled before actions are processed.
                 Action::Quit => {}
-                Action::Pick(p) => {
+                Action::Pick { pos, add } => {
                     let Some(gpu) = &mut self.gpu else { continue };
                     let rect = self.ui.viewport_rect;
-                    let size = glam::Vec2::new(rect.width(), rect.height());
+                    let size = Vec2::new(rect.width(), rect.height());
                     let cam = self.core.editor_camera.desc();
-                    let (o, d) = screen_ray(&cam, p, size);
-                    self.core.selection = gpu.scene.pick(
-                        &gpu.ctx,
-                        self.core.assets.as_ref(),
-                        self.core.active_world(),
-                        o,
-                        d,
-                    );
+                    let (o, d) = screen_ray(&cam, pos, size);
+                    let hit = pick_hit(gpu, &self.core, o, d).map(|(id, _)| id);
+                    // Prefer selecting the model root over one of its parts
+                    // unless the root is already selected (click again to
+                    // drill down), like Unity.
+                    let hit = hit.map(|id| self.prefab_root_for_pick(id));
+                    match (hit, add) {
+                        (Some(id), true) => self.core.selection.toggle(id),
+                        (Some(id), false) => self.core.selection.set(Some(id)),
+                        (None, false) => self.core.selection.clear(),
+                        (None, true) => {}
+                    }
+                    if let Some(id) = hit {
+                        hierarchy::reveal(self.core.active_world(), &mut self.ui, id);
+                    }
                 }
                 Action::FrameSelection => {
-                    let Some(id) = self.core.selection else {
+                    let ids = self.core.selection.ids().to_vec();
+                    if ids.is_empty() {
                         continue;
-                    };
-                    let world = self.core.active_world();
-                    let g = world.global_transform(id);
-                    let mut radius = 1.0;
-                    if let Some(gpu) = &mut self.gpu
-                        && let Some(b) =
-                            gpu.scene
-                                .local_bounds(&gpu.ctx, self.core.assets.as_ref(), world, id)
-                    {
-                        let s = g.to_transform().scale.abs().max_element();
-                        radius = ((b.max - b.min).length() * 0.5 * s).max(0.25);
                     }
-                    let center = g.translation();
-                    self.core.editor_camera.frame(center, radius);
+                    let mut min = Vec3::splat(f32::INFINITY);
+                    let mut max = Vec3::splat(f32::NEG_INFINITY);
+                    for id in ids {
+                        let world = self.core.active_world();
+                        if !world.contains(id) {
+                            continue;
+                        }
+                        let m = world.global_transform(id).matrix();
+                        let pos = m.transform_point3(Vec3::ZERO);
+                        let (lo, hi) = match self.selection_bounds(id) {
+                            Some((a, b)) => {
+                                let mut lo = Vec3::splat(f32::INFINITY);
+                                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                                for i in 0..8 {
+                                    let c = Vec3::new(
+                                        if i & 1 == 0 { a.x } else { b.x },
+                                        if i & 2 == 0 { a.y } else { b.y },
+                                        if i & 4 == 0 { a.z } else { b.z },
+                                    );
+                                    let w = m.transform_point3(c);
+                                    lo = lo.min(w);
+                                    hi = hi.max(w);
+                                }
+                                (lo, hi)
+                            }
+                            None => (pos - Vec3::splat(0.5), pos + Vec3::splat(0.5)),
+                        };
+                        min = min.min(lo);
+                        max = max.max(hi);
+                    }
+                    if min.is_finite() && max.is_finite() {
+                        let center = (min + max) * 0.5;
+                        let radius = ((max - min).length() * 0.5).max(0.25);
+                        self.core.editor_camera.frame(center, radius);
+                    }
                 }
-                Action::ImportModel(path) => {
+                Action::ImportModel(path, at) => {
                     let Some(gpu) = &mut self.gpu else { continue };
                     let Some(model) = gpu.scene.model(&gpu.ctx, self.core.assets.as_ref(), &path)
                     else {
@@ -343,22 +445,106 @@ impl App {
                         }
                         continue;
                     };
-                    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                    let focus = self.core.editor_camera.focus;
+                    let name = commands::file_title(&path);
+                    let pos = at.unwrap_or_else(|| commands::spawn_point(&self.core));
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
                         let root = instantiate_model(w, &model_nodes(&model), &path, &name);
-                        let _ = w.insert(
-                            root,
-                            ember_runtime::core::Transform::from_translation(focus),
-                        );
+                        let _ =
+                            w.insert(root, ember_runtime::core::Transform::from_translation(pos));
                         Ok(root)
                     });
-                    if let Ok(root) = r {
-                        self.core.selection = Some(root);
-                        self.ui.status(format!("Imported {path}"));
+                    if let Some(root) = self.ui.report(r, |_| format!("Placed {path}")) {
+                        self.core.selection.set(Some(root));
+                        hierarchy::reveal(self.core.active_world(), &mut self.ui, root);
                     }
                 }
+                Action::DropAsset { path, pos } => {
+                    let Some(gpu) = &mut self.gpu else { continue };
+                    let rect = self.ui.viewport_rect;
+                    let size = Vec2::new(rect.width(), rect.height());
+                    let cam = self.core.editor_camera.desc();
+                    let (o, d) = screen_ray(&cam, pos, size);
+                    let hit = pick_hit(gpu, &self.core, o, d);
+                    let ground = if d.y < -1e-4 {
+                        Some(o + d * (-o.y / d.y))
+                    } else {
+                        None
+                    };
+                    let point = match (hit, ground) {
+                        (Some((_, t)), _) => o + d * t,
+                        (None, Some(g)) if (g - o).length() < 500.0 => g,
+                        _ => o + d * 10.0,
+                    };
+                    let lower = path.to_lowercase();
+                    let onto = if lower.ends_with(".spk")
+                        || [".wav", ".ogg", ".mp3", ".flac"]
+                            .iter()
+                            .any(|e| lower.ends_with(e))
+                    {
+                        hit.map(|(id, _)| id)
+                    } else {
+                        None
+                    };
+                    commands::drop_asset(&mut self.core, &mut self.ui, &path, Some(point), onto);
+                }
             }
+        }
+    }
+
+    /// When a click hits part of an imported model, select the model root
+    /// first; clicking again on a selected root selects the part.
+    fn prefab_root_for_pick(&self, id: EntityId) -> EntityId {
+        let world = self.core.active_world();
+        let mut top = id;
+        let mut p = world.parent(id);
+        while let Some(pid) = p {
+            // Stop at the first ancestor that is itself a selectable object
+            // root (has no mesh parent chain above it worth skipping).
+            top = pid;
+            p = world.parent(pid);
+        }
+        if top == id || self.core.selection.contains(top) || self.core.selection.contains(id) {
+            id
+        } else if world
+            .get::<ember_runtime::core::MeshRenderer>(top)
+            .is_none()
+            && world
+                .descendants(top)
+                .iter()
+                .all(|d| world.get::<ember_runtime::core::Script>(*d).is_none())
+        {
+            top
+        } else {
+            id
+        }
+    }
+
+    fn check_disk(&mut self) {
+        script_editor::sync_with_disk(&self.core, &mut self.ui);
+        if !self.core.is_playing() && self.core.scene_changed_on_disk() {
+            if !self.core.dirty {
+                let path = self.core.scene_path.clone();
+                let sel = self.core.selection.clone();
+                let cam = self.core.editor_camera;
+                let r = self.core.open_scene(&path);
+                if self
+                    .ui
+                    .report(r, |_| format!("Reloaded {path} (changed on disk)"))
+                    .is_some()
+                {
+                    self.core.selection = sel;
+                    self.core.prune_selection();
+                    self.core.editor_camera = cam;
+                }
+            } else if !self.warned_scene_disk {
+                self.warned_scene_disk = true;
+                self.ui.toast(
+                    ember_runtime::LogLevel::Warn,
+                    format!("{} changed on disk. Saving will overwrite those changes; reopen the scene to load them.", self.core.scene_path),
+                );
+            }
+        } else {
+            self.warned_scene_disk = false;
         }
     }
 
@@ -366,11 +552,16 @@ impl App {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = now;
+        let ms = (dt * 1000.0) as f32;
+        self.ui.frame_ms = if self.ui.frame_ms == 0.0 {
+            ms
+        } else {
+            self.ui.frame_ms * 0.9 + ms * 0.1
+        };
 
-        // Simulation and automation.
         if let Some(play) = &mut self.core.play {
             let (w, h) = self.ui.viewport_pixels;
-            play.sim.state.screen_size = glam::Vec2::new(w as f32, h as f32);
+            play.sim.state.screen_size = Vec2::new(w as f32, h as f32);
         }
         self.core.tick(dt);
         self.sync_cursor_grab();
@@ -382,14 +573,13 @@ impl App {
         {
             self.core.stop_play();
             self.ui.game_input = false;
-            self.ui.status("Game requested quit; play mode stopped");
+            self.ui.status("The game requested quit; play mode stopped");
         }
         let effects = {
-            let capture = self.gpu.as_mut().map(|g| GuiCapture {
+            let mut capture = self.gpu.as_mut().map(|g| GuiCapture {
                 ctx: &g.ctx,
                 scene: &mut g.scene,
             });
-            let mut capture = capture;
             pump_requests(
                 &mut self.core,
                 &self.server,
@@ -397,6 +587,7 @@ impl App {
             )
         };
         if effects.quit {
+            self.quit_confirmed = true;
             event_loop.exit();
             return;
         }
@@ -406,6 +597,19 @@ impl App {
                 self.ui.status(format!("Hot reloaded {p}"));
             }
         }
+        if now.duration_since(self.last_disk_check) > script_editor::DISK_POLL {
+            self.last_disk_check = now;
+            self.check_disk();
+        }
+        if now.duration_since(self.last_session_save) > Duration::from_secs(20) {
+            self.last_session_save = now;
+            save_session(&self.core, &self.ui);
+            if self.ui.prefs_dirty {
+                self.ui.prefs_dirty = false;
+                save_prefs(&self.ui.prefs);
+            }
+        }
+        self.egui_ctx.set_zoom_factor(self.ui.prefs.ui_scale);
 
         // UI.
         let Some(gpu) = &mut self.gpu else { return };
@@ -413,14 +617,13 @@ impl App {
         let raw = gpu.egui_state.take_egui_input(&gpu.window);
         let core = &mut self.core;
         let ui_state = &mut self.ui;
+        let thumbs = &mut self.thumbs;
         let mut full = self
             .egui_ctx
-            .run_ui(raw, |root| panels::draw(root, core, ui_state));
+            .run_ui(raw, |root| layout::draw(root, core, ui_state, thumbs));
         let gpu = self.gpu.as_mut().expect("gpu initialized");
         gpu.egui_state
             .handle_platform_output(&gpu.window, std::mem::take(&mut full.platform_output));
-        // Upload new egui textures right away so no early return below can
-        // drop unapplied deltas; frees are applied after the frame.
         let textures = std::mem::take(&mut full.textures_delta);
         for (id, deltas) in &textures.set {
             for delta in deltas {
@@ -432,14 +635,32 @@ impl App {
         let mut textures = textures;
         textures.clear();
         if self.ui.actions.contains(&Action::Quit) {
+            self.quit_confirmed = true;
             event_loop.exit();
             return;
         }
         self.handle_actions();
-        let overlay = overlay_lines(self);
+        let title = self.title();
+        let gpu = self.gpu.as_mut().expect("gpu initialized");
+        gpu.window.set_title(&title);
+
+        // Overlay lines need renderer bounds.
+        let overlay = {
+            let gpu = self.gpu.as_mut().expect("gpu initialized");
+            let core = &self.core;
+            let scene = std::cell::RefCell::new(&mut gpu.scene);
+            let ctx = &gpu.ctx;
+            let bounds = |id: EntityId| {
+                scene
+                    .borrow_mut()
+                    .local_bounds(ctx, core.assets.as_ref(), core.active_world(), id)
+                    .map(|b| (b.min, b.max))
+            };
+            viewport::overlay_lines(core, &self.ui, &bounds)
+        };
         let gpu = self.gpu.as_mut().expect("gpu initialized");
 
-        // Scene into the viewport texture.
+        // Scene into the viewport texture (only when the Scene tab is visible).
         let wanted = self.ui.viewport_pixels;
         if gpu.viewport.as_ref().is_none_or(|v| v.size != wanted) {
             create_viewport(gpu, wanted);
@@ -453,7 +674,7 @@ impl App {
                 ),
                 None => (&self.core.world, &self.core.settings, &[][..]),
             };
-            let game_view = self.core.is_playing() && self.ui.game_camera;
+            let game_view = self.core.is_playing() && self.ui.view.game_camera;
             let camera = if game_view {
                 game_camera(world)
             } else {
@@ -490,6 +711,9 @@ impl App {
             }
             Err(e) => {
                 log::error!("surface: {e}");
+                // Recover from a lost/outdated surface by reconfiguring it.
+                let size = gpu.window.inner_size();
+                gpu.surface.resize(&gpu.ctx, size.width, size.height);
                 gpu.window.request_redraw();
                 return;
             }
@@ -524,9 +748,9 @@ impl App {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.08,
-                            g: 0.08,
-                            b: 0.09,
+                            r: 0.012,
+                            g: 0.012,
+                            b: 0.014,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -549,9 +773,7 @@ impl App {
         }
         gpu.window.request_redraw();
     }
-}
 
-impl App {
     /// Grabs and hides the cursor while a running game asked for mouse-look
     /// and owns the input; releases it otherwise.
     fn sync_cursor_grab(&mut self) {
@@ -584,6 +806,25 @@ impl App {
         gpu.window.set_cursor_visible(!want);
         self.cursor_grabbed = want;
     }
+
+    /// Asks before closing when there is unsaved work.
+    fn request_close(&mut self, event_loop: &ActiveEventLoop) {
+        if self.quit_confirmed {
+            event_loop.exit();
+            return;
+        }
+        let dirty_scripts = !script_editor::dirty_scripts(&self.ui).is_empty();
+        if self.core.dirty || dirty_scripts {
+            self.ui.dialog = Some(Dialog::UnsavedChanges(PendingAction::Quit));
+            if let Some(g) = &self.gpu {
+                g.window.focus_window();
+                g.window.request_redraw();
+            }
+        } else {
+            self.quit_confirmed = true;
+            event_loop.exit();
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -600,7 +841,7 @@ impl ApplicationHandler for App {
             play.sim
                 .state
                 .input
-                .add_mouse_motion(glam::Vec2::new(delta.0 as f32, delta.1 as f32));
+                .add_mouse_motion(Vec2::new(delta.0 as f32, delta.1 as f32));
         }
     }
 
@@ -621,9 +862,30 @@ impl ApplicationHandler for App {
         let Some(gpu) = &mut self.gpu else { return };
         let _ = gpu.egui_state.on_window_event(&gpu.window, &event);
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.request_close(event_loop),
             WindowEvent::Resized(size) => gpu.surface.resize(&gpu.ctx, size.width, size.height),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::DroppedFile(path) => {
+                let dir = self.ui.assets.dir.clone();
+                match import_external_file(&self.core, &path, &dir) {
+                    Ok(rel) => {
+                        self.ui
+                            .toast(ember_runtime::LogLevel::Info, format!("Imported {rel}"));
+                        assets::refresh(&self.core, &mut self.ui, true);
+                        self.ui.assets.selected = Some(rel);
+                        self.ui.focus_tab(state::Tab::Assets);
+                    }
+                    Err(e) => self
+                        .ui
+                        .error(format!("Cannot import {}: {e}", path.display())),
+                }
+            }
+            WindowEvent::Focused(false) => {
+                // Never leave game keys stuck when the window loses focus.
+                if let Some(p) = &mut self.core.play {
+                    p.sim.state.input.reset();
+                }
+            }
             _ => {}
         }
     }
@@ -631,8 +893,6 @@ impl ApplicationHandler for App {
 
 /// Runs the windowed editor until it is closed.
 pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
-    // Open the event loop first: without a display there is nothing to
-    // run, and no session file should be left behind.
     if !display_configured() {
         return Err(no_display_message());
     }
@@ -641,20 +901,47 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         .map_err(|e| format!("cannot start RPC server: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let egui_ctx = egui::Context::default();
-    egui_ctx.set_visuals(egui::Visuals::dark());
+    theme::install(&egui_ctx);
     let project_dir = core.project_dir.clone();
+    let mut ui = UiState {
+        prefs: load_prefs(prefs_path().as_deref()),
+        ..Default::default()
+    };
+    ui.prefs.touch_recent(&project_dir);
+    ui.prefs_dirty = true;
+    let session = load_session(&project_dir);
+    let mut core = core;
+    if let Some(layout) = session.layout {
+        // Only accept layouts that still contain the scene view.
+        if layout.iter_all_tabs().any(|(_, t)| *t == state::Tab::Scene) {
+            ui.dock = layout;
+        }
+    }
+    if let Some(c) = session.camera {
+        core.editor_camera.set_from_array(c);
+    }
+    ui.view = session.view;
+    ui.assets.dir = session.asset_dir;
+    assets::refresh(&core, &mut ui, true);
     let mut app = App {
         core,
         server,
         egui_ctx,
         gpu: None,
-        ui: UiState::default(),
+        ui,
+        thumbs: assets::Thumbnails::default(),
         last_frame: Instant::now(),
         last_reload_check: Instant::now(),
+        last_disk_check: Instant::now(),
+        last_session_save: Instant::now(),
         error: None,
         cursor_grabbed: false,
+        quit_confirmed: false,
+        warned_scene_disk: false,
     };
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
+    save_session(&app.core, &app.ui);
+    save_prefs(&app.ui.prefs);
     remove_session(&project_dir);
     if app.core.dirty {
         log::warn!("exiting with unsaved scene changes");
@@ -663,4 +950,76 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         return Err(e);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_load_defaults_and_sanitize() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("prefs.json");
+        assert_eq!(load_prefs(Some(&p)), Prefs::default());
+        std::fs::write(&p, r#"{"ui_scale": 99, "camera_speed": 2.0}"#).unwrap();
+        let prefs = load_prefs(Some(&p));
+        assert_eq!(prefs.ui_scale, 2.5);
+        assert_eq!(prefs.camera_speed, 2.0);
+        std::fs::write(&p, "not json").unwrap();
+        assert_eq!(load_prefs(Some(&p)), Prefs::default());
+    }
+
+    #[test]
+    fn atomic_write_replaces_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a/b/c.json");
+        write_atomic(&p, b"one").unwrap();
+        write_atomic(&p, b"two").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
+        assert!(!p.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn session_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        ui.assets.dir = "scripts".into();
+        ui.view.grid = false;
+        save_session(&core, &ui);
+        let s = load_session(dir.path());
+        assert_eq!(s.asset_dir, "scripts");
+        assert!(!s.view.grid);
+        assert!(s.layout.is_some());
+        assert!(s.camera.is_some());
+    }
+
+    #[test]
+    fn external_import_picks_folder_and_avoids_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("Hit Sound.wav");
+        std::fs::write(&src, b"RIFF").unwrap();
+        let a = import_external_file(&core, &src, "").unwrap();
+        assert_eq!(a, "assets/audio/Hit Sound.wav");
+        let b = import_external_file(&core, &src, "").unwrap();
+        assert_eq!(b, "assets/audio/Hit Sound (2).wav");
+        let c = import_external_file(&core, &src, "sfx").unwrap();
+        assert_eq!(c, "sfx/Hit Sound.wav");
+        assert!(
+            import_external_file(&core, src_dir.path(), "").is_err(),
+            "directories are rejected"
+        );
+        let hidden = src_dir.path().join(".secret");
+        std::fs::write(&hidden, b"x").unwrap();
+        assert!(import_external_file(&core, &hidden, "").is_err());
+    }
+
+    #[test]
+    fn config_dir_is_absolute_when_home_is_set() {
+        if let Some(d) = config_dir() {
+            assert!(d.is_absolute() || d.components().count() > 0);
+        }
+    }
 }

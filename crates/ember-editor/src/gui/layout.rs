@@ -1,0 +1,521 @@
+//! Top-level layout: the title/menu bar with play controls, the dockable
+//! panel area and the status bar.
+
+use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke, Ui, WidgetText};
+use egui_dock::tab_viewer::OnCloseResponse;
+use egui_dock::{DockArea, DockState, Style, TabViewer};
+
+use super::assets::{self, Thumbnails};
+use super::commands::{self, Command};
+use super::icons;
+use super::state::{Action, Dialog, PendingAction, Tab, UiState};
+use super::theme::PALETTE;
+use super::{
+    console, dialogs, hierarchy, inspector, script_editor, viewport, widgets, world_panel,
+};
+use crate::core::EditorCore;
+
+struct Tabs<'a> {
+    core: &'a mut EditorCore,
+    ui: &'a mut UiState,
+    thumbs: &'a mut Thumbnails,
+}
+
+impl TabViewer for Tabs<'_> {
+    type Tab = Tab;
+
+    fn id(&mut self, tab: &mut Tab) -> egui::Id {
+        egui::Id::unique(("dock_tab", &*tab))
+    }
+
+    fn title(&mut self, tab: &mut Tab) -> WidgetText {
+        match tab {
+            Tab::Scene => {
+                let t = format!("{}  Scene", icons::CUBE);
+                if self.core.is_playing() {
+                    RichText::new(format!("{t}  ▶"))
+                        .color(PALETTE.accent)
+                        .into()
+                } else {
+                    t.into()
+                }
+            }
+            Tab::Hierarchy => format!("{}  Hierarchy", icons::TREE_STRUCTURE).into(),
+            Tab::Inspector => format!("{}  Inspector", icons::SLIDERS_HORIZONTAL).into(),
+            Tab::World => format!("{}  Scene Settings", icons::GLOBE_HEMISPHERE_WEST).into(),
+            Tab::Assets => format!("{}  Assets", icons::FOLDER_OPEN).into(),
+            Tab::Console => {
+                let errors = self.core.log.error_count();
+                if errors > 0 {
+                    RichText::new(format!("{}  Console  {}", icons::TERMINAL_WINDOW, errors))
+                        .color(PALETTE.error)
+                        .into()
+                } else {
+                    format!("{}  Console", icons::TERMINAL_WINDOW).into()
+                }
+            }
+            Tab::Script(p) => script_editor::title(self.ui, p).into(),
+        }
+    }
+
+    fn ui(&mut self, u: &mut Ui, tab: &mut Tab) {
+        match tab {
+            Tab::Scene => viewport::show(u, self.core, self.ui),
+            Tab::Hierarchy => hierarchy::show(u, self.core, self.ui),
+            Tab::Inspector => inspector::show(u, self.core, self.ui),
+            Tab::World => world_panel::show(u, self.core, self.ui),
+            Tab::Assets => assets::show(u, self.core, self.ui, self.thumbs),
+            Tab::Console => console::show(u, self.core, self.ui),
+            Tab::Script(p) => {
+                let p = p.clone();
+                script_editor::show(u, self.core, self.ui, &p);
+            }
+        }
+    }
+
+    fn is_closeable(&self, tab: &Tab) -> bool {
+        !tab.is_permanent()
+    }
+
+    fn on_close(&mut self, tab: &mut Tab) -> OnCloseResponse {
+        if let Tab::Script(p) = tab
+            && self.ui.scripts.get(p.as_str()).is_some_and(|d| d.dirty())
+        {
+            self.ui.dialog = Some(Dialog::CloseScript(p.clone()));
+            return OnCloseResponse::Ignore;
+        }
+        if let Tab::Script(p) = tab {
+            self.ui.scripts.remove(p.as_str());
+        }
+        OnCloseResponse::Close
+    }
+
+    fn scroll_bars(&self, _tab: &Tab) -> [bool; 2] {
+        [false, false]
+    }
+
+    fn clear_background(&self, tab: &Tab) -> bool {
+        !matches!(tab, Tab::Scene)
+    }
+
+    fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
+        if let Tab::Script(p) = tab {
+            if u.button(format!("{}  Save", icons::FLOPPY_DISK)).clicked() {
+                let p = p.clone();
+                script_editor::save(self.core, self.ui, &p);
+                u.close();
+            }
+            if u.button(format!("{}  Copy path", icons::COPY)).clicked() {
+                u.ctx().copy_text(p.clone());
+                u.close();
+            }
+        }
+    }
+}
+
+fn dock_style(ctx: &egui::Context) -> Style {
+    let mut s = Style::from_egui(&ctx.global_style());
+    let p = PALETTE;
+    s.main_surface_border_stroke = Stroke::NONE;
+    s.separator.width = 2.0;
+    s.separator.extra_interact_width = 6.0;
+    s.separator.color_idle = p.bg_deep;
+    s.separator.color_hovered = p.accent.gamma_multiply(0.7);
+    s.separator.color_dragged = p.accent;
+    s.tab_bar.bg_fill = p.bg_deep;
+    s.tab_bar.height = 30.0;
+    s.tab_bar.hline_color = p.bg_raised;
+    s.tab_bar.corner_radius = CornerRadius::ZERO;
+    for st in [&mut s.tab.inactive, &mut s.tab.inactive_with_kb_focus] {
+        st.bg_fill = p.bg_deep;
+        st.text_color = p.text_faint;
+        st.outline_color = Color32::TRANSPARENT;
+        st.corner_radius = CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        };
+    }
+    for st in [&mut s.tab.active, &mut s.tab.active_with_kb_focus] {
+        st.bg_fill = p.bg_panel;
+        st.text_color = p.text;
+        st.outline_color = Color32::TRANSPARENT;
+        st.corner_radius = CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        };
+    }
+    for st in [&mut s.tab.focused, &mut s.tab.focused_with_kb_focus] {
+        st.bg_fill = p.bg_panel;
+        st.text_color = Color32::WHITE;
+        st.outline_color = Color32::TRANSPARENT;
+        st.corner_radius = CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        };
+    }
+    s.tab.hovered.bg_fill = p.bg_raised;
+    s.tab.hovered.text_color = p.text;
+    s.tab.hovered.outline_color = Color32::TRANSPARENT;
+    s.tab.tab_body.bg_fill = p.bg_panel;
+    s.tab.tab_body.stroke = Stroke::NONE;
+    s.tab.tab_body.inner_margin = egui::Margin::same(6);
+    s.tab.hline_below_active_tab_name = true;
+    s.tab.minimum_width = Some(70.0);
+    s.buttons.close_tab_color = p.text_faint;
+    s.buttons.close_tab_active_color = p.text;
+    s.buttons.close_tab_bg_fill = p.bg_hover;
+    s.overlay.selection_color = p.accent.gamma_multiply(0.35);
+    s
+}
+
+fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    egui::MenuBar::new().ui(u, |m| {
+        m.label(RichText::new(icons::FIRE).color(PALETTE.accent).size(16.0));
+        m.menu_button("File", |m| {
+            commands::menu_item(m, Command::NewScene, core, ui);
+            m.menu_button(format!("{}  Open Scene", icons::FOLDER_OPEN), |m| {
+                let scenes: Vec<String> = ui
+                    .assets
+                    .files
+                    .iter()
+                    .filter(|p| p.ends_with(".scene.ron"))
+                    .cloned()
+                    .collect();
+                if scenes.is_empty() {
+                    m.label(RichText::new("No scenes in the project").color(PALETTE.text_faint));
+                }
+                for s in scenes {
+                    let current = s == core.scene_path;
+                    if m.add_enabled(!current, egui::Button::new(&s)).clicked() {
+                        commands::request(core, ui, PendingAction::OpenScene(s));
+                        m.close();
+                    }
+                }
+            });
+            m.separator();
+            commands::menu_item(m, Command::Save, core, ui);
+            commands::menu_item(m, Command::SaveAs, core, ui);
+            m.separator();
+            commands::menu_item(m, Command::NewScript, core, ui);
+            m.separator();
+            commands::menu_item(m, Command::Export, core, ui);
+            m.separator();
+            commands::menu_item(m, Command::Preferences, core, ui);
+            m.separator();
+            if m.button(format!("{}  Quit", icons::X)).clicked() {
+                commands::request(core, ui, PendingAction::Quit);
+                m.close();
+            }
+        });
+        m.menu_button("Edit", |m| {
+            let undo = core
+                .history
+                .undo_label()
+                .map(|l| format!("{}  Undo {l}", icons::ARROW_U_UP_LEFT))
+                .unwrap_or_else(|| format!("{}  Undo", icons::ARROW_U_UP_LEFT));
+            if m.add_enabled(
+                Command::Undo.enabled(core),
+                egui::Button::new(undo).shortcut_text(Command::Undo.shortcut_text(m.ctx())),
+            )
+            .clicked()
+            {
+                let ctx = m.ctx().clone();
+                commands::run(Command::Undo, &ctx, core, ui);
+                m.close();
+            }
+            let redo = core
+                .history
+                .redo_label()
+                .map(|l| format!("{}  Redo {l}", icons::ARROW_U_UP_RIGHT))
+                .unwrap_or_else(|| format!("{}  Redo", icons::ARROW_U_UP_RIGHT));
+            if m.add_enabled(
+                Command::Redo.enabled(core),
+                egui::Button::new(redo).shortcut_text(Command::Redo.shortcut_text(m.ctx())),
+            )
+            .clicked()
+            {
+                let ctx = m.ctx().clone();
+                commands::run(Command::Redo, &ctx, core, ui);
+                m.close();
+            }
+            m.separator();
+            for c in [
+                Command::Cut,
+                Command::Copy,
+                Command::Paste,
+                Command::PasteAsChild,
+                Command::Duplicate,
+                Command::Delete,
+            ] {
+                commands::menu_item(m, c, core, ui);
+            }
+            m.separator();
+            for c in [
+                Command::SelectAll,
+                Command::Deselect,
+                Command::Rename,
+                Command::Group,
+                Command::Frame,
+            ] {
+                commands::menu_item(m, c, core, ui);
+            }
+        });
+        m.menu_button("Create", |m| {
+            let parent = None;
+            commands::create_menu(m, core, ui, parent);
+        });
+        m.menu_button("View", |m| {
+            for c in [
+                Command::ShowScene,
+                Command::ShowHierarchy,
+                Command::ShowInspector,
+                Command::ShowWorld,
+                Command::ShowAssets,
+                Command::ShowConsole,
+            ] {
+                commands::menu_item(m, c, core, ui);
+            }
+            m.separator();
+            m.checkbox(&mut ui.view.grid, "Grid");
+            m.checkbox(&mut ui.view.icons, "Scene icons");
+            m.checkbox(&mut ui.view.colliders, "Colliders");
+            m.checkbox(&mut ui.view.stats, "Statistics");
+            m.separator();
+            commands::menu_item(m, Command::ResetLayout, core, ui);
+            commands::menu_item(m, Command::Palette, core, ui);
+        });
+        m.menu_button("Play", |m| {
+            for c in [Command::PlayToggle, Command::Pause, Command::Step] {
+                commands::menu_item(m, c, core, ui);
+            }
+        });
+        m.menu_button("Help", |m| {
+            commands::menu_item(m, Command::Shortcuts, core, ui);
+            if m.button(format!("{}  About Ember", icons::INFO)).clicked() {
+                ui.dialog = Some(Dialog::About);
+                m.close();
+            }
+        });
+
+        // Play controls in the middle.
+        let avail = m.available_rect_before_wrap();
+        let center_w = 160.0;
+        let x = avail.center().x - center_w / 2.0 - m.cursor().min.x;
+        if x > 8.0 {
+            m.add_space(x);
+        }
+        play_controls(m, core, ui);
+
+        m.with_layout(Layout::right_to_left(Align::Center), |m| {
+            let dirty = if core.dirty { " ●" } else { "" };
+            m.label(
+                RichText::new(format!(
+                    "{}  ·  {}{dirty}",
+                    core.manifest.name, core.scene_name
+                ))
+                .color(PALETTE.text_dim),
+            )
+            .on_hover_text(format!(
+                "Project: {}\nScene: {}",
+                core.project_dir.display(),
+                core.scene_path
+            ));
+            if widgets::icon_button(m, icons::MAGNIFYING_GLASS, "Command palette (Ctrl+K)")
+                .clicked()
+            {
+                ui.palette = Some(Default::default());
+            }
+        });
+    });
+}
+
+fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let ctx = m.ctx().clone();
+    let playing = core.is_playing();
+    let paused = core.play.as_ref().is_some_and(|p| p.paused);
+    egui::Frame::new()
+        .fill(PALETTE.bg_deep)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(4, 1))
+        .show(m, |m| {
+            m.horizontal(|m| {
+                let (icon, color, tip) = if playing {
+                    (icons::STOP, PALETTE.error, "Stop (Ctrl+P / F5)")
+                } else {
+                    (icons::PLAY, PALETTE.success, "Play (Ctrl+P / F5)")
+                };
+                let b = egui::Button::new(RichText::new(icon).size(16.0).color(color))
+                    .min_size(egui::vec2(32.0, 24.0))
+                    .selected(playing);
+                if m.add(b).on_hover_text(tip).clicked() {
+                    commands::run(Command::PlayToggle, &ctx, core, ui);
+                }
+                let b =
+                    egui::Button::new(RichText::new(icons::PAUSE).size(16.0).color(if paused {
+                        PALETTE.accent
+                    } else {
+                        PALETTE.text
+                    }))
+                    .min_size(egui::vec2(32.0, 24.0))
+                    .selected(paused);
+                if m.add_enabled(playing, b)
+                    .on_hover_text("Pause / resume (Ctrl+Shift+P)")
+                    .clicked()
+                {
+                    commands::run(Command::Pause, &ctx, core, ui);
+                }
+                let b = egui::Button::new(RichText::new(icons::SKIP_FORWARD).size(16.0))
+                    .min_size(egui::vec2(32.0, 24.0));
+                if m.add_enabled(playing, b)
+                    .on_hover_text("Step one frame (Ctrl+Alt+P / F10)")
+                    .clicked()
+                {
+                    commands::run(Command::Step, &ctx, core, ui);
+                }
+            });
+        });
+}
+
+fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
+    u.horizontal(|u| {
+        match &ui.status {
+            Some((msg, err, at)) if at.elapsed().as_secs() < 6 => {
+                let (icon, color) = if *err { (icons::WARNING_CIRCLE, PALETTE.error) } else { (icons::CHECK, PALETTE.text) };
+                u.label(RichText::new(format!("{icon}  {msg}")).color(color).small());
+            }
+            _ => {
+                let hint = if core.is_playing() {
+                    if ui.game_input {
+                        "Game has the keyboard and mouse · Shift+Esc to release"
+                    } else {
+                        "Playing · click the Scene view to control the game · Ctrl+P to stop"
+                    }
+                } else {
+                    "Right-drag: look + WASD fly · Middle-drag: pan · Wheel: zoom · F: frame · W/E/R: move/rotate/scale · Ctrl+K: commands"
+                };
+                u.label(RichText::new(hint).small().color(PALETTE.text_faint));
+            }
+        }
+        u.with_layout(Layout::right_to_left(Align::Center), |u| {
+            if let Some(p) = &core.play {
+                u.label(
+                    RichText::new(format!("frame {}  ·  {:.1}s{}", p.sim.state.time.frame, p.sim.state.time.elapsed, if p.paused { "  ·  paused" } else { "" }))
+                        .small()
+                        .monospace()
+                        .color(PALETTE.accent),
+                );
+                u.separator();
+            }
+            let n = core.selection.len();
+            if n > 0 {
+                u.label(RichText::new(format!("{n} selected")).small().color(PALETTE.text_dim));
+                u.separator();
+            }
+            u.label(RichText::new(format!("{} entities", core.active_world().len())).small().color(PALETTE.text_faint));
+        });
+    });
+}
+
+fn toasts(ctx: &egui::Context, ui: &mut UiState) {
+    ui.toasts.retain(|t| t.at.elapsed().as_secs_f32() < 5.0);
+    if ui.toasts.is_empty() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("toasts"))
+        .order(egui::Order::Tooltip)
+        .pivot(egui::Align2::RIGHT_BOTTOM)
+        .fixed_pos(egui::pos2(screen.max.x - 16.0, screen.max.y - 40.0))
+        .interactable(false)
+        .show(ctx, |a| {
+            for t in &ui.toasts {
+                let (icon, color) = match t.level {
+                    ember_runtime::LogLevel::Error => (icons::WARNING_CIRCLE, PALETTE.error),
+                    ember_runtime::LogLevel::Warn => (icons::WARNING, PALETTE.warning),
+                    ember_runtime::LogLevel::Info => (icons::CHECK_CIRCLE, PALETTE.success),
+                };
+                let fade = (5.0 - t.at.elapsed().as_secs_f32()).clamp(0.0, 1.0);
+                egui::Frame::popup(&ctx.global_style())
+                    .fill(PALETTE.bg_raised.gamma_multiply(fade.max(0.2)))
+                    .stroke(Stroke::new(1.0, color.gamma_multiply(fade)))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(a, |a| {
+                        a.set_max_width(380.0);
+                        a.label(
+                            RichText::new(format!("{icon}  {}", t.text))
+                                .color(PALETTE.text.gamma_multiply(fade)),
+                        );
+                    });
+                a.add_space(6.0);
+            }
+        });
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+}
+
+/// Draws the whole editor UI for one frame.
+pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Thumbnails) {
+    let ctx = root.ctx().clone();
+    ui.screen = ctx.content_rect().size();
+    egui::Panel::top("menu")
+        .frame(
+            egui::Frame::new()
+                .fill(PALETTE.bg_deep)
+                .inner_margin(egui::Margin::symmetric(8, 4)),
+        )
+        .show(root, |u| menu_bar(u, core, ui));
+    egui::Panel::bottom("status")
+        .frame(
+            egui::Frame::new()
+                .fill(PALETTE.bg_deep)
+                .inner_margin(egui::Margin::symmetric(10, 3)),
+        )
+        .show(root, |u| status_bar(u, core, ui));
+
+    let mut dock = std::mem::replace(&mut ui.dock, DockState::new(Vec::new()));
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(PALETTE.bg_deep))
+        .show(root, |u| {
+            let mut tabs = Tabs { core, ui, thumbs };
+            DockArea::new(&mut dock)
+                .style(dock_style(&ctx))
+                .show_leaf_collapse_buttons(false)
+                .show_leaf_close_all_buttons(false)
+                .show_inside(u, &mut tabs);
+        });
+    ui.dock = dock;
+    ui.apply_tab_requests();
+
+    assets::drag_preview(&ctx, ui);
+    // Releasing a dragged asset anywhere ends the drag.
+    if ui.dragging_asset.is_some()
+        && ctx.input(|i| i.pointer.any_released())
+        && !ctx.input(|i| i.pointer.any_down())
+    {
+        // Consumers (viewport, fields, hierarchy) take it on the same frame;
+        // whatever is left was dropped on nothing.
+        ui.dragging_asset = None;
+    }
+    if ui.hierarchy.dragging.is_some()
+        && !ctx.input(|i| i.pointer.any_down())
+        && !ctx.input(|i| i.pointer.any_released())
+    {
+        ui.hierarchy.dragging = None;
+    }
+    dialogs::show(&ctx, core, ui);
+    dialogs::palette(&ctx, core, ui);
+    toasts(&ctx, ui);
+    let flying = ctx.input(|i| i.pointer.secondary_down()) && ui.viewport_hover.is_some();
+    commands::handle_shortcuts(&ctx, core, ui, flying);
+    // Escape also cancels a box selection or drag.
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui.marquee = None;
+        ui.dragging_asset = None;
+    }
+    let _ = Action::Quit;
+}

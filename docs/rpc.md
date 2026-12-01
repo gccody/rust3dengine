@@ -98,6 +98,10 @@ disable a spawner) without editing the scene.
 | `project.files` | `prefix?: string` | List project asset paths. |
 | `asset.read` | `path: string` | Read a text asset. Returns {text}. |
 | `asset.write` | `path: string, text?: string, base64?: string` | Write a text or binary asset inside the project. |
+| `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene. Returns {path}. |
+| `asset.delete` | `path: string` | Delete an asset file or folder (recursively). |
+| `asset.mkdir` | `path: string` | Create a folder in the project. Returns {path}. |
+| `asset.dirs` | — | All project folders (including empty ones). Returns {dirs}. |
 | `scene.info` | — | Scene path, name, settings and entity count. |
 | `scene.open` | `path: string` | Open a scene (stops play mode). |
 | `scene.new` | `path: string, name?: string` | Start a new empty scene at path (unsaved). |
@@ -110,6 +114,13 @@ disable a spawner) without editing the scene.
 | `entity.delete` | `id: int` | Delete an entity and its children. Returns {removed}. |
 | `entity.duplicate` | `id: int` | Duplicate an entity subtree. Returns {id}. |
 | `entity.set_parent` | `id: int, parent: int\|null` | Re-parent keeping the world transform. |
+| `entity.rename` | `id: int, name: string` | Rename an entity (undoable). |
+| `entity.delete_many` | `ids: [int]` | Delete several entities and their children as one undo step. Returns {removed}. |
+| `entity.duplicate_many` | `ids: [int]` | Duplicate several entity subtrees as one undo step. Returns {ids}. |
+| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. |
+| `entity.children` | `id?: int` | Children of an entity (roots when omitted) in hierarchy display order. Returns {ids}. |
+| `entity.copy` | `ids: [int]` | Serialize entity subtrees for the clipboard. Returns {text}. |
+| `entity.paste` | `text: string, parent?: int` | Paste entities from `entity.copy` text as one undo step. Returns {ids}. |
 | `entity.find` | `name?: string, tag?: string` | Ids of entities by exact name or tag. |
 | `component.list` | — | All component kinds with their default values. |
 | `component.get` | `id: int, component: string` | Read one component. |
@@ -140,7 +151,7 @@ disable a spawner) without editing the scene.
 | `log.clear` | — | Clear the log. |
 | `history.undo` | — | Undo the last edit. |
 | `history.redo` | — | Redo. |
-| `selection.get` | — | Selected entity id or null. |
-| `selection.set` | `id: int\|null` | Select an entity. |
+| `selection.get` | — | The selection: {id: primary id or null, ids: [all selected ids]}. |
+| `selection.set` | `id?: int\|null, ids?: [int]` | Select one entity (`id`, null clears) or several (`ids`, the last is primary). |
 | `render.screenshot` | `path?: string, width?: int, height?: int, camera?: "game"\|"editor"` | Render the active world to a PNG (absolute or project-relative path). Returns {path}. |
 | `export.game` | `out_dir: string, player?: string` | Export a standalone game (player executable + .pak bundle). |

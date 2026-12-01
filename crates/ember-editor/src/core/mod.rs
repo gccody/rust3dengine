@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, normalize_path};
+use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::project::{ProjectManifest, create_project};
 use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
 use ember_runtime::core::{EntityId, Name, Transform, World};
@@ -15,6 +16,7 @@ use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
 use crate::history::{Change, History, Snapshot};
+use crate::selection::Selection;
 
 /// Errors from editor operations (reported to users and RPC clients).
 #[derive(Debug, thiserror::Error)]
@@ -65,8 +67,8 @@ pub struct EditorCore {
     pub world: World,
     /// The edited scene settings.
     pub settings: SceneSettings,
-    /// Selected entity.
-    pub selection: Option<EntityId>,
+    /// Selected entities (the last one is the primary/active entity).
+    pub selection: Selection,
     /// Undo/redo history.
     pub history: History,
     /// Unsaved changes?
@@ -77,6 +79,9 @@ pub struct EditorCore {
     pub log: EngineLog,
     /// Viewport camera (also used for `camera: "editor"` screenshots).
     pub editor_camera: EditorCamera,
+    /// Modification time of the scene file when it was last opened or saved
+    /// by the editor (external-change detection).
+    pub scene_mtime: Option<std::time::SystemTime>,
     checker: ScriptRuntime,
     /// Exports per script path, keyed by a hash of the source text.
     export_cache:
@@ -123,7 +128,7 @@ impl EditorCore {
             scene_name: String::new(),
             world: World::new(),
             settings: SceneSettings::default(),
-            selection: None,
+            selection: Selection::new(),
             history: History::new(256),
             dirty: false,
             play: None,
@@ -134,6 +139,7 @@ impl EditorCore {
             pending: None,
             play_log_seq: 0,
             audio_enabled: true,
+            scene_mtime: None,
             manifest,
         };
         let startup = core.manifest.startup_scene.clone();
@@ -169,9 +175,10 @@ impl EditorCore {
         self.settings = scene.settings.clone();
         self.scene_name = scene.name.clone();
         self.scene_path = path.clone();
-        self.selection = None;
+        self.selection.clear();
         self.history.clear();
         self.dirty = false;
+        self.scene_mtime = self.assets.modified(&path);
         self.log.info("editor", format!("opened scene {path}"));
         Ok(())
     }
@@ -184,9 +191,10 @@ impl EditorCore {
         self.settings = SceneSettings::default();
         self.scene_name = name.to_string();
         self.scene_path = path;
-        self.selection = None;
+        self.selection.clear();
         self.history.clear();
         self.dirty = true;
+        self.scene_mtime = None;
         Ok(())
     }
 
@@ -208,6 +216,7 @@ impl EditorCore {
         self.write_asset_text(&path, &text)?;
         self.scene_path = path.clone();
         self.dirty = false;
+        self.scene_mtime = self.assets.modified(&path);
         self.log.info("editor", format!("saved scene {path}"));
         Ok(path)
     }
@@ -258,11 +267,7 @@ impl EditorCore {
             _ => {}
         }
         world.update_global_transforms();
-        if let Some(sel) = self.selection
-            && !self.active_world().contains(sel)
-        {
-            self.selection = None;
-        }
+        self.prune_selection();
         result
     }
 
@@ -357,23 +362,18 @@ impl EditorCore {
                 })?
             }
         };
-        if self.selection.is_some_and(|s| removed.contains(&s)) {
-            self.selection = None;
+        for r in &removed {
+            self.selection.remove(*r);
         }
         Ok(removed)
     }
 
-    /// Duplicates an entity subtree; returns the copy's id.
+    /// Duplicates an entity subtree; returns the copy's id. The copy gets
+    /// the next free numbered name (`Crate (2)`, `Crate (3)`, ...).
     pub fn duplicate_entity(&mut self, id: EntityId) -> EditorResult<EntityId> {
-        let name = self.active_world().name(id);
-        self.edit(&format!("Duplicate {name}"), |w, _| {
-            let copy = w.duplicate(id).map_err(|e| invalid(e.to_string()))?;
-            if !name.is_empty() {
-                w.insert(copy, Name(format!("{name} (copy)")))
-                    .map_err(|e| invalid(e.to_string()))?;
-            }
-            Ok(copy)
-        })
+        self.duplicate_entities(&[id])?
+            .pop()
+            .ok_or_else(|| invalid("duplicate produced no entity"))
     }
 
     /// Re-parents an entity keeping its world transform.
@@ -394,18 +394,36 @@ impl EditorCore {
         Ok(path)
     }
 
-    /// Instantiates a prefab asset into the active world.
+    /// Instantiates a prefab asset into the active world. `position`
+    /// replaces only the root's translation: the prefab's saved rotation and
+    /// scale are kept.
     pub fn instantiate_prefab(
         &mut self,
         path: &str,
         parent: Option<EntityId>,
-        transform: Option<Transform>,
+        position: Option<Vec3>,
     ) -> EditorResult<EntityId> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        if let Some(p) = position
+            && !p.is_finite()
+        {
+            return Err(invalid("position must be finite"));
+        }
         let text = self
             .assets
-            .read_string(path)
+            .read_string(&path)
             .map_err(|e| EditorError::Io(e.to_string()))?;
         let prefab = Prefab::from_ron(&text).map_err(|e| invalid(format!("{path}: {e}")))?;
+        let transform = position.map(|p| {
+            let mut t = prefab
+                .entities
+                .iter()
+                .find(|r| r.id == prefab.root)
+                .and_then(|r| r.transform)
+                .unwrap_or_default();
+            t.translation = p;
+            t
+        });
         self.edit(&format!("Instantiate {path}"), |w, _| {
             prefab
                 .instantiate(w, parent, transform)
@@ -413,7 +431,316 @@ impl EditorCore {
         })
     }
 
+    /// Has the scene file been changed on disk by something other than this
+    /// editor since it was opened or saved?
+    pub fn scene_changed_on_disk(&self) -> bool {
+        match (self.scene_mtime, self.assets.modified(&self.scene_path)) {
+            (Some(known), Some(now)) => now != known,
+            _ => false,
+        }
+    }
+
+    /// Drops selected entities that no longer exist in the active world.
+    pub fn prune_selection(&mut self) {
+        let world = match &self.play {
+            Some(p) => &p.sim.state.world,
+            None => &self.world,
+        };
+        self.selection.prune(world);
+    }
+
+    /// Renames an entity (undoable).
+    pub fn rename_entity(&mut self, id: EntityId, name: &str) -> EditorResult<()> {
+        if !self.active_world().contains(id) {
+            return Err(invalid(format!("entity {id} does not exist")));
+        }
+        let name = name.trim().to_string();
+        self.edit(&format!("Rename to {name}"), |w, _| {
+            w.insert(id, Name(name.clone()))
+                .map_err(|e| invalid(e.to_string()))
+        })
+    }
+
+    /// Deletes several entities (and their descendants) as one undo step.
+    pub fn delete_entities(&mut self, ids: &[EntityId]) -> EditorResult<Vec<EntityId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ids.len() == 1 {
+            return self.delete_entity(ids[0]);
+        }
+        for &id in ids {
+            if !self.active_world().contains(id) {
+                return Err(invalid(format!("entity {id} does not exist")));
+            }
+        }
+        let removed = match &mut self.play {
+            Some(play) => {
+                let mut all = Vec::new();
+                for &id in ids {
+                    if play.sim.state.world.contains(id) {
+                        all.extend(play.sim.destroy_now(id));
+                    }
+                }
+                all
+            }
+            None => self.edit(&format!("Delete {} entities", ids.len()), |w, _| {
+                let mut all = Vec::new();
+                for &id in ids {
+                    if w.contains(id) {
+                        all.extend(w.despawn(id).map_err(|e| invalid(e.to_string()))?);
+                    }
+                }
+                Ok(all)
+            })?,
+        };
+        for r in &removed {
+            self.selection.remove(*r);
+        }
+        Ok(removed)
+    }
+
+    /// Duplicates several entity subtrees as one undo step; returns the
+    /// copies in the same order.
+    pub fn duplicate_entities(&mut self, ids: &[EntityId]) -> EditorResult<Vec<EntityId>> {
+        let label = match ids {
+            [one] => format!("Duplicate {}", self.active_world().name(*one)),
+            _ => format!("Duplicate {} entities", ids.len()),
+        };
+        self.edit(&label, |w, _| {
+            let mut out = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let copy = w.duplicate(id).map_err(|e| invalid(e.to_string()))?;
+                let name = w.name(id);
+                if !name.is_empty() {
+                    let new_name = unique_copy_name(w, &name);
+                    w.insert(copy, Name(new_name))
+                        .map_err(|e| invalid(e.to_string()))?;
+                }
+                out.push(copy);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Re-parents several entities (keeping world transforms) as one undo
+    /// step. Entities that would become their own ancestor are rejected.
+    pub fn set_parent_many(
+        &mut self,
+        ids: &[EntityId],
+        parent: Option<EntityId>,
+    ) -> EditorResult<()> {
+        self.edit("Reparent", |w, _| {
+            for &id in ids {
+                w.set_parent_keep_world(id, parent)
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Moves entities under `parent` (keeping world transforms) and places
+    /// them, in the given order, at sibling position `index` (end when
+    /// `None`), as one undo step.
+    pub fn move_entities(
+        &mut self,
+        ids: &[EntityId],
+        parent: Option<EntityId>,
+        index: Option<usize>,
+    ) -> EditorResult<()> {
+        if let Some(p) = parent
+            && ids.contains(&p)
+        {
+            return Err(invalid("cannot move an entity into itself"));
+        }
+        self.edit("Move in hierarchy", |w, _| {
+            for &id in ids {
+                if w.parent(id) != parent {
+                    w.set_parent_keep_world(id, parent)
+                        .map_err(|e| invalid(e.to_string()))?;
+                }
+            }
+            let mut at = index.unwrap_or(usize::MAX);
+            for &id in ids {
+                w.move_sibling(id, parent, at)
+                    .map_err(|e| invalid(e.to_string()))?;
+                if at != usize::MAX {
+                    at += 1;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Serializes entity subtrees for the clipboard (RON prefabs, one per
+    /// root, in a list).
+    pub fn copy_entities(&self, ids: &[EntityId]) -> EditorResult<String> {
+        let world = self.active_world();
+        let mut prefabs = Vec::new();
+        for &id in ids {
+            prefabs.push(Prefab::from_world(world, id).map_err(|e| invalid(e.to_string()))?);
+        }
+        if prefabs.is_empty() {
+            return Err(invalid("nothing to copy"));
+        }
+        ron::to_string(&ClipboardEntities { prefabs }).map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Pastes entities produced by [`EditorCore::copy_entities`] under
+    /// `parent` as one undo step; returns the new roots.
+    pub fn paste_entities(
+        &mut self,
+        text: &str,
+        parent: Option<EntityId>,
+    ) -> EditorResult<Vec<EntityId>> {
+        if text.len() > 16 * 1024 * 1024 {
+            return Err(invalid("clipboard content is too large"));
+        }
+        let clip: ClipboardEntities = ron::from_str(text)
+            .map_err(|_| invalid("the clipboard does not contain Ember entities"))?;
+        self.edit("Paste", |w, _| {
+            let mut out = Vec::new();
+            for prefab in &clip.prefabs {
+                out.push(
+                    prefab
+                        .instantiate(w, parent, None)
+                        .map_err(|e| invalid(e.to_string()))?,
+                );
+            }
+            Ok(out)
+        })
+    }
+
     // ------------------------------------------------------------ assets & scripts
+
+    fn checked_asset_path(&self, path: &str) -> EditorResult<(String, PathBuf)> {
+        let normalized = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        if normalized.split('/').any(|seg| seg.starts_with('.')) {
+            return Err(invalid(format!(
+                "refusing to touch hidden path `{normalized}`"
+            )));
+        }
+        let full = self
+            .assets
+            .full_path(&normalized)
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok((normalized, full))
+    }
+
+    /// Project folders (project-relative, sorted; hidden folders skipped),
+    /// including empty ones.
+    pub fn asset_dirs(&self) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
+            if depth > 32 {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name == "target" {
+                    continue;
+                }
+                let p = e.path();
+                // Do not follow symlinks out of the project.
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if is_dir {
+                    if let Ok(rel) = p.strip_prefix(root) {
+                        out.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                    walk(root, &p, out, depth + 1);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.project_dir, &self.project_dir, &mut out, 0);
+        out.sort();
+        out
+    }
+
+    /// Creates a folder inside the project.
+    pub fn create_folder(&mut self, path: &str) -> EditorResult<String> {
+        let (normalized, full) = self.checked_asset_path(path)?;
+        if full.exists() {
+            return Err(invalid(format!("`{normalized}` already exists")));
+        }
+        std::fs::create_dir_all(&full)
+            .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))?;
+        Ok(normalized)
+    }
+
+    /// Renames or moves an asset file or folder inside the project and
+    /// updates every reference to it in the open scene (scripts, models,
+    /// textures, sounds, sky) as one undo step. Returns the new path.
+    pub fn rename_asset(&mut self, from: &str, to: &str) -> EditorResult<String> {
+        let (from_n, from_full) = self.checked_asset_path(from)?;
+        let (to_n, to_full) = self.checked_asset_path(to)?;
+        if !from_full.exists() {
+            return Err(invalid(format!("`{from_n}` does not exist")));
+        }
+        if to_full.exists() {
+            return Err(invalid(format!("`{to_n}` already exists")));
+        }
+        if to_n.starts_with(&format!("{from_n}/")) {
+            return Err(invalid("cannot move a folder into itself"));
+        }
+        if let Some(dir) = to_full.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| EditorError::Io(format!("{}: {e}", dir.display())))?;
+        }
+        std::fs::rename(&from_full, &to_full)
+            .map_err(|e| EditorError::Io(format!("{}: {e}", from_full.display())))?;
+        let remap = |s: &str| -> Option<String> {
+            if s == from_n {
+                Some(to_n.clone())
+            } else {
+                s.strip_prefix(&format!("{from_n}/"))
+                    .map(|rest| format!("{to_n}/{rest}"))
+            }
+        };
+        if let Some(n) = remap(&self.scene_path) {
+            self.scene_path = n;
+        }
+        if self.play.is_none() {
+            let _ = self.edit(&format!("Rename {from_n}"), |w, settings| {
+                for id in w.entities() {
+                    for kind in w.component_kinds(id).unwrap_or_default() {
+                        let Ok(mut j) = w.get_component_json(id, kind) else {
+                            continue;
+                        };
+                        if remap_strings(&mut j, &remap) {
+                            let _ = w.set_component_json(id, kind, j);
+                        }
+                    }
+                }
+                if let Some(h) = &settings.environment.hdri
+                    && let Some(n) = remap(h)
+                {
+                    settings.environment.hdri = Some(n);
+                }
+                Ok(())
+            });
+        }
+        self.log
+            .info("editor", format!("renamed {from_n} to {to_n}"));
+        Ok(to_n)
+    }
+
+    /// Deletes an asset file (or a folder and everything in it).
+    pub fn delete_asset(&mut self, path: &str) -> EditorResult<()> {
+        let (normalized, full) = self.checked_asset_path(path)?;
+        let meta = std::fs::symlink_metadata(&full)
+            .map_err(|_| invalid(format!("`{normalized}` does not exist")))?;
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&full)
+        } else {
+            std::fs::remove_file(&full)
+        }
+        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))?;
+        self.log.info("editor", format!("deleted {normalized}"));
+        Ok(())
+    }
 
     /// Writes a text asset inside the project (creating directories).
     pub fn write_asset_text(&mut self, path: &str, text: &str) -> EditorResult<()> {
@@ -517,11 +844,11 @@ impl EditorCore {
         let assets: Arc<dyn AssetSource> = self.assets.clone();
         let mut sim = Simulation::new(&self.scene_file(), assets, audio, &self.manifest.simulation)
             .map_err(EditorError::State)?;
+        self.log.info("editor", "play mode started");
         sim.start();
         self.play_log_seq = 0;
         self.play = Some(PlayState { sim, paused: false });
         self.pump_play_log();
-        self.log.info("editor", "play mode started");
         Ok(())
     }
 
@@ -607,7 +934,7 @@ impl EditorCore {
         if let Some(play) = &self.play {
             for e in play.sim.state.log.since(self.play_log_seq) {
                 self.play_log_seq = e.seq;
-                self.log.push(e.level, e.source, e.message);
+                self.log.push_quiet(e.level, e.source, e.message);
             }
         }
     }
@@ -659,3 +986,48 @@ impl EditorCore {
 
 #[cfg(test)]
 mod tests;
+
+/// Clipboard payload for copied entities.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ClipboardEntities {
+    prefabs: Vec<Prefab>,
+}
+
+/// `"Crate"` -> `"Crate (2)"`, `"Crate (2)"` -> `"Crate (3)"`, skipping names
+/// already used by another entity.
+pub fn unique_copy_name(world: &World, name: &str) -> String {
+    let base = match name.rfind(" (") {
+        Some(i) if name.ends_with(')') && name[i + 2..name.len() - 1].parse::<u32>().is_ok() => {
+            &name[..i]
+        }
+        _ => name,
+    };
+    let taken: std::collections::HashSet<String> = world
+        .entities()
+        .into_iter()
+        .map(|e| world.name(e))
+        .collect();
+    (2..)
+        .map(|n| format!("{base} ({n})"))
+        .find(|candidate| !taken.contains(candidate))
+        .unwrap_or_else(|| base.to_string())
+}
+
+/// Rewrites every string in `v` for which `f` returns a replacement.
+/// Returns true if anything changed.
+fn remap_strings(v: &mut serde_json::Value, f: &dyn Fn(&str) -> Option<String>) -> bool {
+    match v {
+        serde_json::Value::String(s) => match f(s) {
+            Some(n) => {
+                *s = n;
+                true
+            }
+            None => false,
+        },
+        serde_json::Value::Array(a) => a.iter_mut().fold(false, |acc, x| remap_strings(x, f) | acc),
+        serde_json::Value::Object(o) => o
+            .values_mut()
+            .fold(false, |acc, x| remap_strings(x, f) | acc),
+        _ => false,
+    }
+}

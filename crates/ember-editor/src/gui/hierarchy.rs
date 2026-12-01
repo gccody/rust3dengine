@@ -1,0 +1,956 @@
+//! The hierarchy panel: the scene's entity tree.
+//!
+//! Rows are flattened every frame (respecting collapsed nodes and the search
+//! filter) and drawn with a virtualised scroll area, so scenes with tens of
+//! thousands of entities stay responsive. Interaction follows the
+//! conventions of mainstream editors: click / Ctrl-click / Shift-click
+//! selection, F2 to rename, arrow keys to navigate, drag to reparent or
+//! reorder (the top and bottom quarter of a row insert before / after it,
+//! the middle drops inside it), and a context menu with every operation.
+
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui};
+use ember_runtime::core::{
+    AudioListener, AudioSource, Camera, Collider, DirectionalLight, EntityId, MeshRenderer,
+    MeshSource, PointLight, Primitive, RigidBody, Script, World,
+};
+
+use super::commands::{self, create_menu};
+use super::icons;
+use super::inspector::entity_label;
+use super::state::{Dialog, UiState};
+use super::theme::PALETTE;
+use super::widgets;
+use crate::core::EditorCore;
+
+const ROW_H: f32 = 22.0;
+const INDENT: f32 = 14.0;
+
+/// One visible row.
+#[derive(Clone, Debug)]
+struct Row {
+    id: EntityId,
+    depth: usize,
+    has_children: bool,
+    expanded: bool,
+    /// Parent path shown for search results.
+    context: Option<String>,
+}
+
+/// Where a dragged entity would land.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drop {
+    Before(EntityId),
+    After(EntityId),
+    Inside(EntityId),
+    Root,
+}
+
+/// The icon representing an entity's most important component.
+pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
+    if world.has::<Camera>(id) {
+        icons::VIDEO_CAMERA
+    } else if world.has::<DirectionalLight>(id) {
+        icons::SUN
+    } else if world.has::<PointLight>(id) {
+        icons::LIGHTBULB
+    } else if let Some(m) = world.get::<MeshRenderer>(id) {
+        match &m.mesh {
+            MeshSource::Primitive(Primitive::Sphere) => icons::SPHERE,
+            MeshSource::Primitive(Primitive::Cylinder | Primitive::Capsule) => icons::CYLINDER,
+            MeshSource::Primitive(Primitive::Plane) => icons::SQUARE,
+            MeshSource::Primitive(Primitive::Cone) => icons::TRIANGLE,
+            MeshSource::Primitive(_) => icons::CUBE,
+            _ => icons::CUBE_TRANSPARENT,
+        }
+    } else if world.has::<AudioSource>(id) {
+        icons::SPEAKER_HIGH
+    } else if world.has::<AudioListener>(id) {
+        icons::EAR
+    } else if world.has::<Collider>(id) || world.has::<RigidBody>(id) {
+        icons::ATOM
+    } else if world.has::<Script>(id) {
+        icons::CODE
+    } else {
+        icons::CROSSHAIR
+    }
+}
+
+fn icon_color(world: &World, id: EntityId) -> Color32 {
+    if world.has::<Camera>(id) {
+        Color32::from_rgb(0x8f, 0xb8, 0xf0)
+    } else if world.has::<DirectionalLight>(id) || world.has::<PointLight>(id) {
+        Color32::from_rgb(0xf0, 0xcf, 0x6a)
+    } else if world.has::<MeshRenderer>(id) {
+        Color32::from_rgb(0x9c, 0xc8, 0xb4)
+    } else if world.has::<AudioSource>(id) || world.has::<AudioListener>(id) {
+        Color32::from_rgb(0xc9, 0x9c, 0xe8)
+    } else {
+        PALETTE.text_dim
+    }
+}
+
+/// Does an entity match the search filter (name, tag or component name)?
+fn matches(world: &World, id: EntityId, filter: &str) -> bool {
+    let f = filter.to_lowercase();
+    if world.name(id).to_lowercase().contains(&f) {
+        return true;
+    }
+    if let Some(t) = world.get::<ember_runtime::core::Tags>(id)
+        && t.0.iter().any(|t| t.to_lowercase().contains(&f))
+    {
+        return true;
+    }
+    if let Some(stripped) = f.strip_prefix("t:") {
+        return world
+            .component_kinds(id)
+            .map(|k| k.iter().any(|k| k.name().contains(stripped.trim())))
+            .unwrap_or(false);
+    }
+    if f.starts_with('#') {
+        return format!("#{}", id.0) == f;
+    }
+    false
+}
+
+fn flatten(world: &World, ui: &UiState) -> Vec<Row> {
+    let filter = ui.hierarchy.filter.trim();
+    let mut rows = Vec::new();
+    if !filter.is_empty() {
+        let mut ids = world.entities();
+        ids.sort();
+        for id in ids {
+            if matches(world, id, filter) {
+                let mut path = Vec::new();
+                let mut p = world.parent(id);
+                while let Some(pid) = p {
+                    path.push(entity_label(world, pid));
+                    p = world.parent(pid);
+                    if path.len() > 6 {
+                        break;
+                    }
+                }
+                path.reverse();
+                rows.push(Row {
+                    id,
+                    depth: 0,
+                    has_children: false,
+                    expanded: false,
+                    context: (!path.is_empty()).then(|| path.join(" › ")),
+                });
+            }
+        }
+        return rows;
+    }
+    fn walk(world: &World, ui: &UiState, id: EntityId, depth: usize, out: &mut Vec<Row>) {
+        let kids = world.children_ordered(id);
+        let expanded = !ui.hierarchy.collapsed.contains(&id);
+        out.push(Row {
+            id,
+            depth,
+            has_children: !kids.is_empty(),
+            expanded,
+            context: None,
+        });
+        if expanded && depth < 64 {
+            for k in kids {
+                walk(world, ui, k, depth + 1, out);
+            }
+        }
+    }
+    for r in world.roots_ordered() {
+        walk(world, ui, r, 0, &mut rows);
+    }
+    rows
+}
+
+/// Expands every ancestor of `id` so it becomes visible.
+pub fn reveal(world: &World, ui: &mut UiState, id: EntityId) {
+    let mut p = world.parent(id);
+    while let Some(pid) = p {
+        ui.hierarchy.collapsed.remove(&pid);
+        p = world.parent(pid);
+    }
+    ui.hierarchy.reveal = true;
+}
+
+/// Draws the hierarchy panel.
+pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    // Header: search + create.
+    u.horizontal(|u| {
+        u.menu_button(RichText::new(icons::PLUS).size(15.0), |m| {
+            create_menu(m, core, ui, None);
+        })
+        .response
+        .on_hover_text("Create an entity");
+        widgets::search_field(
+            u,
+            &mut ui.hierarchy.filter,
+            "Search  (name, tag, t:component)",
+        );
+    });
+    if core.is_playing() {
+        egui::Frame::new()
+            .fill(PALETTE.accent_bg)
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(u, |u| {
+                u.label(
+                    RichText::new(format!(
+                        "{}  Playing — live game objects. Changes are discarded on Stop.",
+                        icons::PLAY
+                    ))
+                    .color(PALETTE.text)
+                    .size(12.0),
+                );
+            });
+    }
+    u.add_space(2.0);
+
+    let rows = flatten(core.active_world(), ui);
+    let edit_ids: std::collections::HashSet<EntityId> = if core.is_playing() {
+        core.world.entities().into_iter().collect()
+    } else {
+        Default::default()
+    };
+    if rows.is_empty() {
+        if ui.hierarchy.filter.trim().is_empty() {
+            widgets::empty_state(
+                u,
+                icons::TREE_STRUCTURE,
+                "The scene is empty",
+                "Use + above or the Entity menu to add objects.",
+            );
+        } else {
+            widgets::empty_state(
+                u,
+                icons::MAGNIFYING_GLASS,
+                "No matches",
+                "Try another name or tag.",
+            );
+        }
+    }
+
+    let mut drop_target: Option<Drop> = None;
+    let mut clicked_row = false;
+    let dragging = ui.hierarchy.dragging.clone();
+    let reveal_id = if ui.hierarchy.reveal {
+        ui.hierarchy.reveal = false;
+        core.selection.primary()
+    } else {
+        None
+    };
+    let scroll = egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .id_salt("hierarchy_scroll");
+    let total = rows.len();
+    scroll.show_rows(u, ROW_H, total.max(1), |u, range| {
+        if let Some(rid) = reveal_id
+            && let Some(i) = rows.iter().position(|r| r.id == rid)
+            && !range.contains(&i)
+        {
+            // Scroll so the revealed row is visible next frame.
+            let y = i as f32 * (ROW_H + u.spacing().item_spacing.y);
+            u.scroll_to_rect(
+                Rect::from_min_size(
+                    Pos2::new(u.min_rect().left(), u.min_rect().top() + y),
+                    egui::vec2(1.0, ROW_H),
+                ),
+                Some(egui::Align::Center),
+            );
+        }
+        for i in range {
+            let Some(row) = rows.get(i) else { break };
+            let r = draw_row(u, core, ui, row, &rows, &edit_ids, dragging.as_deref());
+            clicked_row |= r.clicked;
+            if r.drop.is_some() {
+                drop_target = r.drop;
+            }
+        }
+    });
+    // The empty area below the rows: drop to root, click to deselect.
+    let rest = u.allocate_response(
+        egui::vec2(u.available_width(), u.available_height().max(8.0)),
+        Sense::click(),
+    );
+    if dragging.is_some() && rest.contains_pointer() {
+        drop_target = Some(Drop::Root);
+        u.painter().rect_stroke(
+            rest.rect.shrink(2.0),
+            CornerRadius::same(4),
+            Stroke::new(1.0, PALETTE.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if rest.clicked() {
+        core.selection.clear();
+        ui.hierarchy.focused = true;
+    }
+    rest.context_menu(|m| create_menu(m, core, ui, None));
+
+    // Finish drags.
+    let released = u.input(|i| i.pointer.any_released());
+    if let Some(ids) = &ui.hierarchy.dragging {
+        if released {
+            let ids = ids.clone();
+            ui.hierarchy.dragging = None;
+            if let Some(target) = drop_target {
+                apply_drop(core, ui, &ids, target);
+            }
+        } else if let Some(p) = u.ctx().pointer_latest_pos() {
+            // Drag preview next to the cursor.
+            let label = match ids.as_slice() {
+                [one] => entity_label(core.active_world(), *one),
+                many => format!("{} entities", many.len()),
+            };
+            let painter = u.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::unique("hier_drag"),
+            ));
+            let galley = painter.layout_no_wrap(label, FontId::proportional(12.5), Color32::WHITE);
+            let rect = Rect::from_min_size(
+                p + egui::vec2(14.0, 6.0),
+                galley.size() + egui::vec2(12.0, 6.0),
+            );
+            painter.rect_filled(rect, CornerRadius::same(4), PALETTE.accent_bg);
+            painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, Color32::WHITE);
+        }
+    }
+    // Asset drops (prefabs, models) onto the hierarchy.
+    if let Some(path) = ui.dragging_asset.clone()
+        && released
+        && u.rect_contains_pointer(u.max_rect())
+    {
+        let parent = match drop_target {
+            Some(Drop::Inside(p)) => Some(p),
+            _ => None,
+        };
+        commands::drop_asset(core, ui, &path, None, parent);
+        ui.dragging_asset = None;
+    }
+
+    if clicked_row {
+        ui.hierarchy.focused = true;
+    }
+    if ui.hierarchy.focused && u.ctx().memory(|m| m.focused().is_none()) && ui.renaming.is_none() {
+        keyboard(u, core, ui, &rows);
+    }
+}
+
+struct RowResult {
+    clicked: bool,
+    drop: Option<Drop>,
+}
+
+fn draw_row(
+    u: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    row: &Row,
+    rows: &[Row],
+    edit_ids: &std::collections::HashSet<EntityId>,
+    dragging: Option<&[EntityId]>,
+) -> RowResult {
+    let mut out = RowResult {
+        clicked: false,
+        drop: None,
+    };
+    let id = row.id;
+    let (rect, resp) = u.allocate_exact_size(
+        egui::vec2(u.available_width(), ROW_H),
+        Sense::click_and_drag(),
+    );
+    let world = core.active_world();
+    let selected = core.selection.contains(id);
+    let primary = core.selection.primary() == Some(id);
+    let hovered = resp.hovered();
+    let painter = u.painter_at(rect.expand(1.0));
+
+    // Background.
+    if selected {
+        let fill = if primary {
+            PALETTE.accent_bg
+        } else {
+            PALETTE.accent_bg.gamma_multiply(0.6)
+        };
+        painter.rect_filled(rect, CornerRadius::same(3), fill);
+        if primary {
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
+                CornerRadius::ZERO,
+                PALETTE.accent,
+            );
+        }
+    } else if hovered && dragging.is_none() {
+        painter.rect_filled(rect, CornerRadius::same(3), PALETTE.bg_hover);
+    }
+
+    let x0 = rect.min.x + 4.0 + row.depth as f32 * INDENT;
+    // Expand caret.
+    let caret_rect = Rect::from_center_size(
+        Pos2::new(x0 + 6.0, rect.center().y),
+        egui::vec2(14.0, ROW_H),
+    );
+    let mut caret_clicked = false;
+    if row.has_children {
+        let caret = if row.expanded {
+            icons::CARET_DOWN
+        } else {
+            icons::CARET_RIGHT
+        };
+        let c_resp = u.interact(
+            caret_rect,
+            u.scope_id().with(("caret", id.0)),
+            Sense::click(),
+        );
+        painter.text(
+            caret_rect.center(),
+            Align2::CENTER_CENTER,
+            caret,
+            FontId::proportional(11.0),
+            if c_resp.hovered() {
+                PALETTE.text
+            } else {
+                PALETTE.text_faint
+            },
+        );
+        if c_resp.clicked() {
+            caret_clicked = true;
+            let alt = u.input(|i| i.modifiers.alt);
+            let collapse = row.expanded;
+            let mut targets = vec![id];
+            if alt {
+                targets.extend(world.descendants(id));
+            }
+            for t in targets {
+                if collapse {
+                    ui.hierarchy.collapsed.insert(t);
+                } else {
+                    ui.hierarchy.collapsed.remove(&t);
+                }
+            }
+        }
+    }
+    // Icon.
+    let icon_x = x0 + 18.0;
+    painter.text(
+        Pos2::new(icon_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        entity_icon(world, id),
+        FontId::proportional(14.0),
+        icon_color(world, id),
+    );
+    // Name (or inline rename field).
+    let name_x = icon_x + 22.0;
+    let runtime_only = core.is_playing() && !edit_ids.contains(&id);
+    let visible = world.get::<MeshRenderer>(id).map(|m| m.visible);
+    let hidden = visible == Some(false);
+    let mut text_color = if selected {
+        Color32::WHITE
+    } else {
+        PALETTE.text
+    };
+    if hidden {
+        text_color = PALETTE.text_faint;
+    }
+    let renaming_this = matches!(&ui.renaming, Some((rid, _)) if *rid == id);
+    if renaming_this {
+        let edit_rect = Rect::from_min_max(
+            Pos2::new(name_x - 3.0, rect.min.y + 1.0),
+            Pos2::new(rect.max.x - 28.0, rect.max.y - 1.0),
+        );
+        let mut commit = None;
+        let mut cancel = false;
+        if let Some((_, text)) = &mut ui.renaming {
+            let te = u.put(
+                edit_rect,
+                egui::TextEdit::singleline(text)
+                    .id(egui::Id::unique(("rename", id.0)))
+                    .desired_width(edit_rect.width()),
+            );
+            if !te.has_focus() && !te.lost_focus() {
+                te.request_focus();
+            }
+            if te.lost_focus() {
+                if u.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                } else {
+                    commit = Some(text.clone());
+                }
+            }
+        }
+        if cancel {
+            ui.renaming = None;
+        } else if let Some(name) = commit {
+            ui.renaming = None;
+            if !name.trim().is_empty() && name.trim() != core.active_world().name(id) {
+                let r = core.rename_entity(id, &name);
+                ui.report(r, |_| String::new());
+            }
+        }
+    } else {
+        let label = entity_label(world, id);
+        let font = FontId::proportional(13.0);
+        let galley = painter.layout_no_wrap(label, font, text_color);
+        let name_w = galley.size().x;
+        painter.galley(
+            Pos2::new(name_x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            text_color,
+        );
+        let mut extra_x = name_x + name_w + 8.0;
+        if let Some(ctx) = &row.context {
+            let g =
+                painter.layout_no_wrap(ctx.clone(), FontId::proportional(11.5), PALETTE.text_faint);
+            painter.galley(
+                Pos2::new(extra_x, rect.center().y - g.size().y / 2.0),
+                g,
+                PALETTE.text_faint,
+            );
+            extra_x += 4.0;
+        }
+        if runtime_only {
+            painter.text(
+                Pos2::new(extra_x, rect.center().y),
+                Align2::LEFT_CENTER,
+                "runtime",
+                FontId::proportional(10.5),
+                PALETTE.accent,
+            );
+        }
+    }
+    // Visibility toggle (meshes): shown on hover or when hidden.
+    let mut eye_clicked = false;
+    if let Some(vis) = visible
+        && (hovered || hidden || selected)
+    {
+        let eye_rect = Rect::from_center_size(
+            Pos2::new(rect.max.x - 14.0, rect.center().y),
+            egui::vec2(20.0, ROW_H),
+        );
+        let e_resp = u
+            .interact(eye_rect, u.scope_id().with(("eye", id.0)), Sense::click())
+            .on_hover_text(if vis { "Hide (H)" } else { "Show (H)" });
+        painter.text(
+            eye_rect.center(),
+            Align2::CENTER_CENTER,
+            if vis { icons::EYE } else { icons::EYE_SLASH },
+            FontId::proportional(13.0),
+            if e_resp.hovered() {
+                PALETTE.text
+            } else {
+                PALETTE.text_faint
+            },
+        );
+        if e_resp.clicked() {
+            eye_clicked = true;
+            let targets = if selected {
+                core.selection.ids().to_vec()
+            } else {
+                vec![id]
+            };
+            commands::set_visible(core, ui, &targets, !vis);
+        }
+    }
+
+    // Selection.
+    if resp.clicked() && !caret_clicked && !eye_clicked && !renaming_this {
+        out.clicked = true;
+        let (ctrl, shift) = u.input(|i| (i.modifiers.command, i.modifiers.shift));
+        if shift {
+            let anchor = ui
+                .hierarchy
+                .anchor
+                .or(core.selection.primary())
+                .unwrap_or(id);
+            let a = rows.iter().position(|r| r.id == anchor);
+            let b = rows.iter().position(|r| r.id == id);
+            if let (Some(a), Some(b)) = (a, b) {
+                let (lo, hi) = (a.min(b), a.max(b));
+                let mut ids: Vec<EntityId> = rows[lo..=hi].iter().map(|r| r.id).collect();
+                // Keep the clicked row primary.
+                ids.retain(|&x| x != id);
+                ids.push(id);
+                if ctrl {
+                    for x in ids {
+                        core.selection.add(x);
+                    }
+                } else {
+                    core.selection.set_many(ids);
+                }
+            }
+        } else if ctrl {
+            core.selection.toggle(id);
+            ui.hierarchy.anchor = Some(id);
+        } else {
+            core.selection.set(Some(id));
+            ui.hierarchy.anchor = Some(id);
+        }
+    }
+    if resp.double_clicked() && !caret_clicked && !eye_clicked {
+        core.selection.set(Some(id));
+        ui.actions.push(super::state::Action::FrameSelection);
+    }
+    let resp = resp.on_hover_text_at_pointer(format!(
+        "#{}  ·  double-click to frame, F2 to rename, drag to move",
+        id.0
+    ));
+
+    // Drag start.
+    if resp.drag_started() && !renaming_this {
+        let ids = if core.selection.contains(id) {
+            core.selection.roots(core.active_world())
+        } else {
+            vec![id]
+        };
+        ui.hierarchy.dragging = Some(ids);
+    }
+    // Drop target under the pointer.
+    if let Some(dragged) = dragging
+        && let Some(p) = u.ctx().pointer_latest_pos()
+        && rect.contains(p)
+        && !dragged.contains(&id)
+    {
+        let t = (p.y - rect.min.y) / rect.height();
+        let drop = if row.context.is_some() {
+            Drop::Inside(id)
+        } else if t < 0.25 {
+            Drop::Before(id)
+        } else if t > 0.75 && !(row.has_children && row.expanded) {
+            Drop::After(id)
+        } else {
+            Drop::Inside(id)
+        };
+        let valid = dragged
+            .iter()
+            .all(|&d| !is_ancestor(core.active_world(), d, id));
+        if valid {
+            out.drop = Some(drop);
+            let line_x = name_x - 20.0;
+            match drop {
+                Drop::Before(_) => {
+                    painter.hline(
+                        line_x..=rect.max.x,
+                        rect.min.y,
+                        Stroke::new(2.0, PALETTE.accent),
+                    );
+                }
+                Drop::After(_) => {
+                    painter.hline(
+                        line_x..=rect.max.x,
+                        rect.max.y,
+                        Stroke::new(2.0, PALETTE.accent),
+                    );
+                }
+                _ => {
+                    painter.rect_stroke(
+                        rect.shrink(1.0),
+                        CornerRadius::same(3),
+                        Stroke::new(1.5, PALETTE.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+    }
+    if ui.dragging_asset.is_some()
+        && let Some(p) = u.ctx().pointer_latest_pos()
+        && rect.contains(p)
+    {
+        out.drop = Some(Drop::Inside(id));
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(3),
+            Stroke::new(1.5, PALETTE.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    resp.context_menu(|m| {
+        if !core.selection.contains(id) {
+            core.selection.set(Some(id));
+        }
+        context_menu(m, core, ui, id);
+    });
+    out
+}
+
+fn is_ancestor(world: &World, maybe_ancestor: EntityId, id: EntityId) -> bool {
+    let mut p = Some(id);
+    while let Some(x) = p {
+        if x == maybe_ancestor {
+            return true;
+        }
+        p = world.parent(x);
+    }
+    false
+}
+
+fn apply_drop(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], target: Drop) {
+    let world = core.active_world();
+    let (parent, index) = match target {
+        Drop::Root => (None, None),
+        Drop::Inside(p) => (Some(p), None),
+        Drop::Before(t) | Drop::After(t) => {
+            let parent = world.parent(t);
+            let siblings: Vec<EntityId> = match parent {
+                Some(p) => world.children_ordered(p),
+                None => world.roots_ordered(),
+            }
+            .into_iter()
+            .filter(|s| !ids.contains(s))
+            .collect();
+            let pos = siblings
+                .iter()
+                .position(|&s| s == t)
+                .unwrap_or(siblings.len());
+            let pos = if matches!(target, Drop::After(_)) {
+                pos + 1
+            } else {
+                pos
+            };
+            (parent, Some(pos))
+        }
+    };
+    if let Some(p) = parent {
+        ui.hierarchy.collapsed.remove(&p);
+    }
+    let r = core.move_entities(ids, parent, index);
+    ui.report(r, |_| String::new());
+}
+
+/// The entity context menu (also used by the viewport).
+pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: EntityId) {
+    let many = core.selection.len() > 1;
+    let sel_roots = core.selection.roots(core.active_world());
+    if !many
+        && m.button(format!("{}  Rename        F2", icons::PENCIL_SIMPLE))
+            .clicked()
+    {
+        ui.renaming = Some((id, core.active_world().name(id)));
+        m.close();
+    }
+    if m.button(format!("{}  Frame        F", icons::FRAME_CORNERS))
+        .clicked()
+    {
+        ui.actions.push(super::state::Action::FrameSelection);
+        m.close();
+    }
+    m.separator();
+    if m.button(format!("{}  Copy        Ctrl+C", icons::COPY))
+        .clicked()
+    {
+        commands::copy_selection(core, ui, m.ctx());
+        m.close();
+    }
+    if m.button(format!(
+        "{}  Paste as child        Ctrl+Shift+V",
+        icons::CLIPBOARD
+    ))
+    .clicked()
+    {
+        commands::paste(core, ui, m.ctx(), Some(id));
+        m.close();
+    }
+    if m.button(format!("{}  Duplicate        Ctrl+D", icons::COPY))
+        .clicked()
+    {
+        commands::duplicate_selection(core, ui);
+        m.close();
+    }
+    m.separator();
+    m.menu_button(format!("{}  Create child", icons::PLUS), |m| {
+        create_menu(m, core, ui, Some(id));
+    });
+    if !many
+        && m.button(format!("{}  Attach new script…", icons::FILE_CODE))
+            .clicked()
+    {
+        ui.dialog = Some(Dialog::NewScript {
+            name: commands::script_name_for(&core.active_world().name(id)),
+            template: 1,
+            attach_to: Some(id),
+        });
+        m.close();
+    }
+    if core.active_world().parent(id).is_some()
+        && m.button(format!("{}  Unparent", icons::ARROW_SQUARE_OUT))
+            .clicked()
+    {
+        let r = core.move_entities(&sel_roots, None, None);
+        ui.report(r, |_| String::new());
+        m.close();
+    }
+    if !many
+        && m.button(format!("{}  Save as prefab…", icons::PACKAGE))
+            .clicked()
+    {
+        let name = core.active_world().name(id);
+        ui.dialog = Some(Dialog::CreatePrefab(
+            id,
+            format!("prefabs/{}.prefab.ron", commands::file_stem(&name)),
+        ));
+        m.close();
+    }
+    m.separator();
+    let label = if many {
+        format!(
+            "{}  Delete {} entities        Del",
+            icons::TRASH,
+            sel_roots.len()
+        )
+    } else {
+        format!("{}  Delete        Del", icons::TRASH)
+    };
+    if m.button(RichText::new(label).color(PALETTE.error))
+        .clicked()
+    {
+        commands::delete_selection(core, ui);
+        m.close();
+    }
+}
+
+fn keyboard(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rows: &[Row]) {
+    let (up, down, left, right, f2, h) = u.input(|i| {
+        (
+            i.key_pressed(egui::Key::ArrowUp),
+            i.key_pressed(egui::Key::ArrowDown),
+            i.key_pressed(egui::Key::ArrowLeft),
+            i.key_pressed(egui::Key::ArrowRight),
+            i.key_pressed(egui::Key::F2),
+            i.key_pressed(egui::Key::H) && !i.modifiers.any(),
+        )
+    });
+    let current = core
+        .selection
+        .primary()
+        .and_then(|p| rows.iter().position(|r| r.id == p));
+    let shift = u.input(|i| i.modifiers.shift);
+    let go = |idx: usize, core: &mut EditorCore, ui: &mut UiState| {
+        if let Some(r) = rows.get(idx) {
+            if shift {
+                core.selection.add(r.id);
+            } else {
+                core.selection.set(Some(r.id));
+                ui.hierarchy.anchor = Some(r.id);
+            }
+            ui.hierarchy.reveal = true;
+        }
+    };
+    if up {
+        match current {
+            Some(i) if i > 0 => go(i - 1, core, ui),
+            None if !rows.is_empty() => go(rows.len() - 1, core, ui),
+            _ => {}
+        }
+    }
+    if down {
+        match current {
+            Some(i) if i + 1 < rows.len() => go(i + 1, core, ui),
+            None if !rows.is_empty() => go(0, core, ui),
+            _ => {}
+        }
+    }
+    if let Some(i) = current {
+        let row = &rows[i];
+        if left {
+            if row.has_children && row.expanded {
+                ui.hierarchy.collapsed.insert(row.id);
+            } else if let Some(p) = core.active_world().parent(row.id) {
+                core.selection.set(Some(p));
+                ui.hierarchy.reveal = true;
+            }
+        }
+        if right && row.has_children && !row.expanded {
+            ui.hierarchy.collapsed.remove(&row.id);
+        }
+        if f2 {
+            ui.renaming = Some((row.id, core.active_world().name(row.id)));
+        }
+        if h {
+            let vis = core
+                .active_world()
+                .get::<MeshRenderer>(row.id)
+                .map(|m| m.visible);
+            if let Some(v) = vis {
+                let ids = core.selection.ids().to_vec();
+                commands::set_visible(core, ui, &ids, !v);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_runtime::core::{Name, Tags};
+
+    fn world() -> (World, EntityId, EntityId, EntityId) {
+        let mut w = World::new();
+        let a = w.spawn_named("Player");
+        let b = w.spawn_named("Gun");
+        let c = w.spawn_named("Enemy");
+        w.set_parent(b, Some(a)).unwrap();
+        w.insert(c, Tags(vec!["hostile".into()])).unwrap();
+        (w, a, b, c)
+    }
+
+    #[test]
+    fn flatten_respects_collapse_and_order() {
+        let (w, a, b, c) = world();
+        let mut ui = UiState::default();
+        let rows = flatten(&w, &ui);
+        let ids: Vec<EntityId> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![a, b, c]);
+        assert_eq!(rows[1].depth, 1);
+        assert!(rows[0].has_children);
+        ui.hierarchy.collapsed.insert(a);
+        let rows = flatten(&w, &ui);
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a, c]);
+    }
+
+    #[test]
+    fn search_matches_name_tag_component_and_id() {
+        let (mut w, _a, b, c) = world();
+        w.insert(b, Name("Laser Gun".into())).unwrap();
+        let mut ui = UiState::default();
+        ui.hierarchy.filter = "laser".into();
+        let rows = flatten(&w, &ui);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, b);
+        assert_eq!(rows[0].context.as_deref(), Some("Player"));
+        ui.hierarchy.filter = "HOSTILE".into();
+        assert_eq!(flatten(&w, &ui)[0].id, c);
+        ui.hierarchy.filter = "t:tags".into();
+        assert_eq!(flatten(&w, &ui).len(), 1);
+        ui.hierarchy.filter = format!("#{}", c.0);
+        assert_eq!(flatten(&w, &ui)[0].id, c);
+    }
+
+    #[test]
+    fn reveal_expands_ancestors() {
+        let (w, a, b, _) = world();
+        let mut ui = UiState::default();
+        ui.hierarchy.collapsed.insert(a);
+        reveal(&w, &mut ui, b);
+        assert!(!ui.hierarchy.collapsed.contains(&a));
+        assert!(ui.hierarchy.reveal);
+    }
+
+    #[test]
+    fn ancestry_check_prevents_cycles() {
+        let (w, a, b, c) = world();
+        assert!(is_ancestor(&w, a, b));
+        assert!(!is_ancestor(&w, b, a));
+        assert!(!is_ancestor(&w, c, a));
+    }
+
+    #[test]
+    fn icons_reflect_components() {
+        let mut w = World::new();
+        let cam = w.spawn_named("c");
+        w.insert(cam, Camera::default()).unwrap();
+        let empty = w.spawn_named("e");
+        assert_eq!(entity_icon(&w, cam), icons::VIDEO_CAMERA);
+        assert_eq!(entity_icon(&w, empty), icons::CROSSHAIR);
+    }
+}

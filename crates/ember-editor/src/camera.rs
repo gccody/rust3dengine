@@ -106,12 +106,65 @@ impl EditorCamera {
         self.focus += world * amount;
     }
 
-    /// Frames a sphere so it fills the view.
+    /// Frames a sphere so it fills about half the view, leaving context
+    /// around it.
     pub fn frame(&mut self, center: Vec3, radius: f32) {
         self.focus = center;
         let r = radius.max(0.1);
-        self.distance = (r / (self.fov_y_degrees.to_radians() * 0.5).sin() * 1.1)
+        self.distance = (r / (self.fov_y_degrees.to_radians() * 0.5).sin() * 1.9)
             .clamp(MIN_DISTANCE, MAX_DISTANCE);
+    }
+
+    /// Free-look: turns the camera in place (the eye stays put and the focus
+    /// moves), like holding the right mouse button in Unity or Godot.
+    pub fn look(&mut self, delta: Vec2, sensitivity: f32, invert_y: bool) {
+        let eye = self.position();
+        let dy = if invert_y { -delta.y } else { delta.y };
+        self.yaw -= delta.x * 0.004 * sensitivity;
+        self.pitch = (self.pitch + dy * 0.004 * sensitivity).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        self.focus = eye + self.forward() * self.distance;
+    }
+
+    /// Places the camera at `eye` looking along `rotation`'s forward axis.
+    pub fn look_from(&mut self, eye: Vec3, rotation: Quat) {
+        let fwd = (rotation * Vec3::NEG_Z).normalize_or_zero();
+        if fwd == Vec3::ZERO || !eye.is_finite() {
+            return;
+        }
+        self.yaw = (-fwd.x).atan2(-fwd.z);
+        self.pitch = (-fwd.y)
+            .clamp(-1.0, 1.0)
+            .asin()
+            .clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        self.focus = eye + self.forward() * self.distance;
+    }
+
+    /// Snaps to an axis-aligned view (keeping focus and distance).
+    pub fn set_view(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = yaw;
+        self.pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+    }
+
+    /// Serializable state: focus, yaw, pitch, distance.
+    pub fn to_array(&self) -> [f32; 6] {
+        [
+            self.focus.x,
+            self.focus.y,
+            self.focus.z,
+            self.yaw,
+            self.pitch,
+            self.distance,
+        ]
+    }
+
+    /// Restores [`EditorCamera::to_array`] (ignores non-finite values).
+    pub fn set_from_array(&mut self, a: [f32; 6]) {
+        if a.iter().all(|v| v.is_finite()) {
+            self.focus = Vec3::new(a[0], a[1], a[2]);
+            self.yaw = a[3];
+            self.pitch = a[4].clamp(-PITCH_LIMIT, PITCH_LIMIT);
+            self.distance = a[5].clamp(MIN_DISTANCE, MAX_DISTANCE);
+        }
     }
 }
 
@@ -120,6 +173,43 @@ pub use ember_runtime::render::{screen_ray, world_to_screen};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn look_keeps_the_eye_in_place() {
+        let mut c = EditorCamera::default();
+        let eye = c.position();
+        c.look(Vec2::new(40.0, -25.0), 1.0, false);
+        assert!(c.position().abs_diff_eq(eye, 1e-3));
+        let yaw = c.yaw;
+        c.look(Vec2::new(10.0, 0.0), 1.0, false);
+        assert!(c.yaw < yaw);
+    }
+
+    #[test]
+    fn look_from_matches_rotation() {
+        let mut c = EditorCamera::default();
+        let rot = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.3);
+        let eye = Vec3::new(3.0, 2.0, 1.0);
+        c.look_from(eye, rot);
+        assert!(c.position().abs_diff_eq(eye, 1e-3));
+        assert!(c.forward().abs_diff_eq(rot * Vec3::NEG_Z, 1e-4));
+        c.look_from(Vec3::splat(f32::NAN), rot);
+        assert!(c.position().is_finite());
+    }
+
+    #[test]
+    fn array_round_trip() {
+        let c = EditorCamera {
+            focus: Vec3::new(1.0, 2.0, 3.0),
+            ..EditorCamera::default()
+        };
+        let a = c.to_array();
+        let mut d = EditorCamera::default();
+        d.set_from_array(a);
+        assert_eq!(c, d);
+        d.set_from_array([f32::NAN; 6]);
+        assert_eq!(c, d);
+    }
 
     #[test]
     fn default_camera_looks_at_focus() {

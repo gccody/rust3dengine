@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::EntityId;
 use crate::components::*;
+use crate::hierarchy::SiblingOrder;
 
 /// Errors produced by [`World`] operations.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -245,6 +246,7 @@ define_components! {
     Script => script: Script,
     AudioSource => audio_source: AudioSource,
     AudioListener => audio_listener: AudioListener,
+    SiblingOrder => sibling_order: SiblingOrder,
 }
 
 /// Returns `false` if any number in `v` overflows an `f32`.

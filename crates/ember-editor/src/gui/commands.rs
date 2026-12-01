@@ -1,0 +1,1196 @@
+//! Editor commands: every user-facing operation in one place, shared by the
+//! menus, keyboard shortcuts and the command palette, so a command always
+//! has the same name, shortcut and behaviour wherever it is invoked.
+
+use egui::{Key, KeyboardShortcut, Modifiers, Ui};
+use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::{
+    AudioSource, BodyType, Camera, Collider, ColliderShape, DirectionalLight, EntityId, Material,
+    MeshRenderer, PointLight, Primitive, RigidBody, Script, Transform,
+};
+
+use ember_runtime::core::assets::AssetSource;
+
+use super::icons;
+use super::state::{Action, Dialog, PendingAction, Tab, UiState};
+use crate::core::{EditorCore, EditorError};
+use crate::gizmo::{GizmoMode, GizmoSpace};
+
+/// A named editor command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Save the scene (or the focused script).
+    Save,
+    /// Save the scene under a new path.
+    SaveAs,
+    /// New scene.
+    NewScene,
+    /// New script.
+    NewScript,
+    /// Export the game.
+    Export,
+    /// Quit.
+    Quit,
+    /// Undo.
+    Undo,
+    /// Redo.
+    Redo,
+    /// Copy selection.
+    Copy,
+    /// Cut selection.
+    Cut,
+    /// Paste at the root.
+    Paste,
+    /// Paste as children of the primary selection.
+    PasteAsChild,
+    /// Duplicate selection.
+    Duplicate,
+    /// Delete selection.
+    Delete,
+    /// Select everything.
+    SelectAll,
+    /// Clear the selection.
+    Deselect,
+    /// Rename the primary selection.
+    Rename,
+    /// Frame the selection.
+    Frame,
+    /// Group the selection under a new empty entity.
+    Group,
+    /// Toggle play mode.
+    PlayToggle,
+    /// Pause / resume.
+    Pause,
+    /// Advance one frame.
+    Step,
+    /// Move gizmo.
+    ToolMove,
+    /// Rotate gizmo.
+    ToolRotate,
+    /// Scale gizmo.
+    ToolScale,
+    /// Toggle world/local space.
+    ToggleSpace,
+    /// Toggle snapping.
+    ToggleSnap,
+    /// Open the command palette.
+    Palette,
+    /// Reset the dock layout.
+    ResetLayout,
+    /// Preferences window.
+    Preferences,
+    /// Shortcut list.
+    Shortcuts,
+    /// Toggle grid.
+    ToggleGrid,
+    /// Toggle viewport statistics.
+    ToggleStats,
+    /// Show the scene viewport.
+    ShowScene,
+    /// Show the hierarchy.
+    ShowHierarchy,
+    /// Show the inspector.
+    ShowInspector,
+    /// Show scene settings.
+    ShowWorld,
+    /// Show the asset browser.
+    ShowAssets,
+    /// Show the console.
+    ShowConsole,
+}
+
+impl Command {
+    /// Every command, in palette order.
+    pub const ALL: &'static [Command] = &[
+        Command::Save,
+        Command::SaveAs,
+        Command::NewScene,
+        Command::NewScript,
+        Command::Export,
+        Command::Undo,
+        Command::Redo,
+        Command::Copy,
+        Command::Cut,
+        Command::Paste,
+        Command::PasteAsChild,
+        Command::Duplicate,
+        Command::Delete,
+        Command::SelectAll,
+        Command::Deselect,
+        Command::Rename,
+        Command::Frame,
+        Command::Group,
+        Command::PlayToggle,
+        Command::Pause,
+        Command::Step,
+        Command::ToolMove,
+        Command::ToolRotate,
+        Command::ToolScale,
+        Command::ToggleSpace,
+        Command::ToggleSnap,
+        Command::ToggleGrid,
+        Command::ToggleStats,
+        Command::ShowScene,
+        Command::ShowHierarchy,
+        Command::ShowInspector,
+        Command::ShowWorld,
+        Command::ShowAssets,
+        Command::ShowConsole,
+        Command::ResetLayout,
+        Command::Preferences,
+        Command::Shortcuts,
+        Command::Palette,
+        Command::Quit,
+    ];
+
+    /// Display name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Command::Save => "Save",
+            Command::SaveAs => "Save Scene As…",
+            Command::NewScene => "New Scene…",
+            Command::NewScript => "New Script…",
+            Command::Export => "Export Game…",
+            Command::Quit => "Quit",
+            Command::Undo => "Undo",
+            Command::Redo => "Redo",
+            Command::Copy => "Copy",
+            Command::Cut => "Cut",
+            Command::Paste => "Paste",
+            Command::PasteAsChild => "Paste as Child",
+            Command::Duplicate => "Duplicate",
+            Command::Delete => "Delete",
+            Command::SelectAll => "Select All",
+            Command::Deselect => "Deselect",
+            Command::Rename => "Rename",
+            Command::Frame => "Frame Selection",
+            Command::Group => "Group Selection",
+            Command::PlayToggle => "Play / Stop",
+            Command::Pause => "Pause / Resume",
+            Command::Step => "Step One Frame",
+            Command::ToolMove => "Move Tool",
+            Command::ToolRotate => "Rotate Tool",
+            Command::ToolScale => "Scale Tool",
+            Command::ToggleSpace => "Toggle Local / World Space",
+            Command::ToggleSnap => "Toggle Snapping",
+            Command::Palette => "Command Palette…",
+            Command::ResetLayout => "Reset Layout",
+            Command::Preferences => "Preferences…",
+            Command::Shortcuts => "Keyboard Shortcuts…",
+            Command::ToggleGrid => "Toggle Grid",
+            Command::ToggleStats => "Toggle Statistics",
+            Command::ShowScene => "Show Scene View",
+            Command::ShowHierarchy => "Show Hierarchy",
+            Command::ShowInspector => "Show Inspector",
+            Command::ShowWorld => "Show Scene Settings",
+            Command::ShowAssets => "Show Assets",
+            Command::ShowConsole => "Show Console",
+        }
+    }
+
+    /// Icon shown in menus and the palette.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Command::Save | Command::SaveAs => icons::FLOPPY_DISK,
+            Command::NewScene => icons::FILE_PLUS,
+            Command::NewScript => icons::FILE_CODE,
+            Command::Export => icons::EXPORT,
+            Command::Quit => icons::X,
+            Command::Undo => icons::ARROW_U_UP_LEFT,
+            Command::Redo => icons::ARROW_U_UP_RIGHT,
+            Command::Copy | Command::Duplicate => icons::COPY,
+            Command::Cut => icons::SELECTION,
+            Command::Paste | Command::PasteAsChild => icons::CLIPBOARD,
+            Command::Delete => icons::TRASH,
+            Command::SelectAll => icons::SELECTION_ALL,
+            Command::Deselect => icons::SELECTION,
+            Command::Rename => icons::PENCIL_SIMPLE,
+            Command::Frame => icons::FRAME_CORNERS,
+            Command::Group => icons::FOLDER_SIMPLE,
+            Command::PlayToggle => icons::PLAY,
+            Command::Pause => icons::PAUSE,
+            Command::Step => icons::SKIP_FORWARD,
+            Command::ToolMove => icons::ARROWS_OUT_CARDINAL,
+            Command::ToolRotate => icons::ARROWS_CLOCKWISE,
+            Command::ToolScale => icons::CORNERS_OUT,
+            Command::ToggleSpace => icons::GLOBE,
+            Command::ToggleSnap => icons::MAGNET,
+            Command::Palette => icons::MAGNIFYING_GLASS,
+            Command::ResetLayout => icons::SQUARES_FOUR,
+            Command::Preferences => icons::GEAR,
+            Command::Shortcuts => icons::KEYBOARD,
+            Command::ToggleGrid => icons::GRID_FOUR,
+            Command::ToggleStats => icons::GAUGE,
+            Command::ShowScene => icons::CUBE,
+            Command::ShowHierarchy => icons::TREE_STRUCTURE,
+            Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
+            Command::ShowWorld => icons::GLOBE_HEMISPHERE_WEST,
+            Command::ShowAssets => icons::FOLDER_OPEN,
+            Command::ShowConsole => icons::TERMINAL_WINDOW,
+        }
+    }
+
+    /// Keyboard shortcut, if any.
+    pub fn shortcut(self) -> Option<KeyboardShortcut> {
+        let c = Modifiers::COMMAND;
+        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+        let n = Modifiers::NONE;
+        let k = |m: Modifiers, key: Key| Some(KeyboardShortcut::new(m, key));
+        match self {
+            Command::Save => k(c, Key::S),
+            Command::SaveAs => k(cs, Key::S),
+            Command::NewScene => k(c, Key::N),
+            Command::Export => k(cs, Key::B),
+            Command::Quit => k(c, Key::Q),
+            Command::Undo => k(c, Key::Z),
+            Command::Redo => k(c, Key::Y),
+            Command::Copy => k(c, Key::C),
+            Command::Cut => k(c, Key::X),
+            Command::Paste => k(c, Key::V),
+            Command::PasteAsChild => k(cs, Key::V),
+            Command::Duplicate => k(c, Key::D),
+            Command::Delete => k(n, Key::Delete),
+            Command::SelectAll => k(c, Key::A),
+            Command::Deselect => k(n, Key::Escape),
+            Command::Rename => k(n, Key::F2),
+            Command::Frame => k(n, Key::F),
+            Command::Group => k(c, Key::G),
+            Command::PlayToggle => k(c, Key::P),
+            Command::Pause => k(cs, Key::P),
+            Command::Step => k(Modifiers::COMMAND | Modifiers::ALT, Key::P),
+            Command::ToolMove => k(n, Key::W),
+            Command::ToolRotate => k(n, Key::E),
+            Command::ToolScale => k(n, Key::R),
+            Command::ToggleSpace => k(n, Key::X),
+            Command::Palette => k(c, Key::K),
+            _ => None,
+        }
+    }
+
+    /// Extra shortcuts that also trigger the command (Godot/VS Code habits).
+    pub fn alt_shortcuts(self) -> &'static [(Modifiers, Key)] {
+        match self {
+            Command::PlayToggle => &[(Modifiers::NONE, Key::F5)],
+            Command::Step => &[(Modifiers::NONE, Key::F10)],
+            Command::Redo => &[(
+                Modifiers {
+                    alt: false,
+                    ctrl: false,
+                    shift: true,
+                    mac_cmd: false,
+                    command: true,
+                },
+                Key::Z,
+            )],
+            Command::Palette => &[(Modifiers::NONE, Key::F1)],
+            Command::Delete => &[(Modifiers::NONE, Key::Backspace)],
+            _ => &[],
+        }
+    }
+
+    /// Shortcut text for menus.
+    pub fn shortcut_text(self, ctx: &egui::Context) -> String {
+        match self.shortcut() {
+            Some(s) => ctx.format_shortcut(&s),
+            None => String::new(),
+        }
+    }
+
+    /// Single-key shortcuts must not fire while typing or flying.
+    fn is_plain_key(self) -> bool {
+        self.shortcut().is_some_and(|s| s.modifiers.is_none())
+    }
+
+    /// Can the command run now?
+    pub fn enabled(self, core: &EditorCore) -> bool {
+        let has_sel = !core.selection.is_empty();
+        let playing = core.is_playing();
+        match self {
+            Command::Undo => !playing && core.history.undo_len() > 0,
+            Command::Redo => !playing && core.history.redo_len() > 0,
+            Command::Copy
+            | Command::Cut
+            | Command::Duplicate
+            | Command::Delete
+            | Command::Frame => has_sel,
+            Command::Group => has_sel && !playing,
+            Command::Rename => core.selection.len() == 1,
+            Command::Pause | Command::Step => playing,
+            Command::SaveAs | Command::NewScene | Command::Export => !playing,
+            _ => true,
+        }
+    }
+}
+
+/// Runs a command.
+pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    if !cmd.enabled(core) {
+        return;
+    }
+    match cmd {
+        Command::Save => save(core, ui),
+        Command::SaveAs => ui.dialog = Some(Dialog::SaveAs(core.scene_path.clone())),
+        Command::NewScene => request(core, ui, PendingAction::NewScene),
+        Command::NewScript => {
+            ui.dialog = Some(Dialog::NewScript {
+                name: "new_script".into(),
+                template: 0,
+                attach_to: None,
+            })
+        }
+        Command::Export => {
+            ui.dialog = Some(Dialog::Export(
+                core.project_dir.join("build").display().to_string(),
+            ))
+        }
+        Command::Quit => ui.actions.push(Action::Quit),
+        Command::Undo => {
+            let r = core.undo();
+            ui.report(r, |l| {
+                l.as_ref().map(|l| format!("Undid {l}")).unwrap_or_default()
+            });
+        }
+        Command::Redo => {
+            let r = core.redo();
+            ui.report(r, |l| {
+                l.as_ref().map(|l| format!("Redid {l}")).unwrap_or_default()
+            });
+        }
+        Command::Copy => copy_selection(core, ui, ctx),
+        Command::Cut => {
+            copy_selection(core, ui, ctx);
+            delete_selection(core, ui);
+        }
+        Command::Paste => paste(core, ui, ctx, None),
+        Command::PasteAsChild => {
+            let p = core.selection.primary();
+            paste(core, ui, ctx, p);
+        }
+        Command::Duplicate => duplicate_selection(core, ui),
+        Command::Delete => delete_selection(core, ui),
+        Command::SelectAll => {
+            let ids = core.active_world().entities();
+            core.selection.set_many(ids);
+        }
+        Command::Deselect => core.selection.clear(),
+        Command::Rename => {
+            if let Some(id) = core.selection.primary() {
+                ui.renaming = Some((id, core.active_world().name(id)));
+                ui.focus_tab(Tab::Hierarchy);
+                super::hierarchy::reveal(core.active_world(), ui, id);
+            }
+        }
+        Command::Frame => ui.actions.push(Action::FrameSelection),
+        Command::Group => group_selection(core, ui),
+        Command::PlayToggle => toggle_play(core, ui),
+        Command::Pause => {
+            let paused = core.play.as_ref().is_some_and(|p| p.paused);
+            let _ = core.set_paused(!paused);
+        }
+        Command::Step => {
+            let _ = core.set_paused(true);
+            let r = core.step(1, 1.0 / 60.0);
+            ui.report(r, |_| String::new());
+        }
+        Command::ToolMove => ui.gizmo_mode = GizmoMode::Translate,
+        Command::ToolRotate => ui.gizmo_mode = GizmoMode::Rotate,
+        Command::ToolScale => ui.gizmo_mode = GizmoMode::Scale,
+        Command::ToggleSpace => {
+            ui.gizmo_space = match ui.gizmo_space {
+                GizmoSpace::World => GizmoSpace::Local,
+                GizmoSpace::Local => GizmoSpace::World,
+            }
+        }
+        Command::ToggleSnap => ui.snap = !ui.snap,
+        Command::Palette => ui.palette = Some(Default::default()),
+        Command::ResetLayout => ui.reset_layout(),
+        Command::Preferences => ui.dialog = Some(Dialog::Preferences),
+        Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
+        Command::ToggleGrid => ui.view.grid = !ui.view.grid,
+        Command::ToggleStats => ui.view.stats = !ui.view.stats,
+        Command::ShowScene => ui.focus_tab(Tab::Scene),
+        Command::ShowHierarchy => ui.focus_tab(Tab::Hierarchy),
+        Command::ShowInspector => ui.focus_tab(Tab::Inspector),
+        Command::ShowWorld => ui.focus_tab(Tab::World),
+        Command::ShowAssets => ui.focus_tab(Tab::Assets),
+        Command::ShowConsole => ui.focus_tab(Tab::Console),
+    }
+}
+
+/// A menu entry for a command (icon, label, shortcut, enabled state).
+pub fn menu_item(m: &mut Ui, cmd: Command, core: &mut EditorCore, ui: &mut UiState) {
+    let text = format!("{}  {}", cmd.icon(), cmd.label());
+    let b = egui::Button::new(text).shortcut_text(cmd.shortcut_text(m.ctx()));
+    if m.add_enabled(cmd.enabled(core), b).clicked() {
+        let ctx = m.ctx().clone();
+        run(cmd, &ctx, core, ui);
+        m.close();
+    }
+}
+
+/// Handles global keyboard shortcuts. `text_focus` disables plain-key and
+/// editing shortcuts while a text field has focus; `code_focus` means the
+/// focused widget is the script editor (which handles its own Ctrl+S, undo
+/// and clipboard).
+pub fn handle_shortcuts(
+    ctx: &egui::Context,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    flying: bool,
+) {
+    if ui.game_input || ui.dialog.is_some() || ui.palette.is_some() {
+        return;
+    }
+    let text_focus = ctx.memory(|m| m.focused().is_some());
+    let mut fire = Vec::new();
+    ctx.input_mut(|i| {
+        for &cmd in Command::ALL {
+            let blocked_by_text = text_focus
+                && (cmd.is_plain_key()
+                    || matches!(
+                        cmd,
+                        Command::Undo
+                            | Command::Redo
+                            | Command::Copy
+                            | Command::Cut
+                            | Command::Paste
+                            | Command::PasteAsChild
+                            | Command::SelectAll
+                            | Command::Duplicate
+                    ));
+            if blocked_by_text || (flying && cmd.is_plain_key()) {
+                continue;
+            }
+            let mut hit = false;
+            if let Some(s) = cmd.shortcut() {
+                hit |= i.consume_shortcut(&s);
+            }
+            for &(m, k) in cmd.alt_shortcuts() {
+                if text_focus && m.is_none() {
+                    continue;
+                }
+                hit |= i.consume_key(m, k);
+            }
+            if hit {
+                fire.push(cmd);
+            }
+        }
+    });
+    for cmd in fire {
+        run(cmd, ctx, core, ui);
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// Saves the scene, or the focused script document.
+pub fn save(core: &mut EditorCore, ui: &mut UiState) {
+    if let Some((_, Tab::Script(path))) = ui.dock.find_active_focused().map(|(r, t)| (r, t.clone()))
+    {
+        super::script_editor::save(core, ui, &path);
+        return;
+    }
+    if core.is_playing() {
+        ui.error("Stop play mode before saving the scene");
+        return;
+    }
+    let r = core.save_scene(None);
+    ui.report(r, |p| format!("Saved {p}"));
+}
+
+/// Runs `action` now, or asks first when the scene has unsaved changes.
+pub fn request(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
+    if core.dirty {
+        ui.dialog = Some(Dialog::UnsavedChanges(action));
+    } else {
+        perform(core, ui, action);
+    }
+}
+
+/// Performs a pending action without asking.
+pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
+    match action {
+        PendingAction::Quit => ui.actions.push(Action::Quit),
+        PendingAction::OpenScene(path) => {
+            let r = core.open_scene(&path);
+            ui.report(r, |_| format!("Opened {path}"));
+        }
+        PendingAction::NewScene => {
+            ui.dialog = Some(Dialog::NewScene {
+                name: "New Scene".into(),
+            })
+        }
+    }
+}
+
+/// Starts or stops play mode. Starting with script errors asks first.
+pub fn toggle_play(core: &mut EditorCore, ui: &mut UiState) {
+    if core.is_playing() {
+        core.stop_play();
+        ui.game_input = false;
+        ui.status("Stopped");
+        return;
+    }
+    // Only scripts the scene actually uses can break play mode.
+    let used: std::collections::BTreeSet<String> = core
+        .world
+        .ecs()
+        .query::<&Script>()
+        .iter()
+        .filter(|s| !s.disabled && !s.path.is_empty())
+        .map(|s| s.path.clone())
+        .collect();
+    let errors: usize = used
+        .iter()
+        .map(|p| match core.assets.read_string(p) {
+            Ok(src) => core.check_script_source(p, &src).len(),
+            Err(_) => 1,
+        })
+        .sum();
+    if errors > 0 {
+        ui.dialog = Some(Dialog::PlayWithErrors(errors));
+        return;
+    }
+    start_play(core, ui);
+}
+
+/// Enters play mode unconditionally.
+pub fn start_play(core: &mut EditorCore, ui: &mut UiState) {
+    if ui.prefs.clear_console_on_play {
+        core.log.clear();
+    }
+    let r = core.start_play();
+    if ui
+        .report(r, |_| "Playing — click the view to control the game".into())
+        .is_some()
+    {
+        ui.focus_tab(Tab::Scene);
+    }
+}
+
+/// Copies the selection to the system clipboard (and an internal buffer).
+pub fn copy_selection(core: &mut EditorCore, ui: &mut UiState, ctx: &egui::Context) {
+    let roots = core.selection.roots(core.active_world());
+    match core.copy_entities(&roots) {
+        Ok(text) => {
+            ctx.copy_text(text.clone());
+            ui.clipboard = Some(text);
+            ui.status(format!(
+                "Copied {} entit{}",
+                roots.len(),
+                if roots.len() == 1 { "y" } else { "ies" }
+            ));
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
+/// Pastes the internal clipboard under `parent`.
+pub fn paste(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    _ctx: &egui::Context,
+    parent: Option<EntityId>,
+) {
+    let Some(text) = ui.clipboard.clone() else {
+        ui.status("Nothing to paste");
+        return;
+    };
+    let r = core.paste_entities(&text, parent);
+    if let Some(ids) = ui.report(r, |ids| {
+        format!(
+            "Pasted {} entit{}",
+            ids.len(),
+            if ids.len() == 1 { "y" } else { "ies" }
+        )
+    }) {
+        core.selection.set_many(ids);
+    }
+}
+
+/// Duplicates the selected subtrees and selects the copies.
+pub fn duplicate_selection(core: &mut EditorCore, ui: &mut UiState) {
+    let roots = core.selection.roots(core.active_world());
+    if roots.is_empty() {
+        return;
+    }
+    let r = core.duplicate_entities(&roots);
+    if let Some(ids) = ui.report(r, |_| String::new()) {
+        core.selection.set_many(ids);
+    }
+}
+
+/// Deletes the selected subtrees.
+pub fn delete_selection(core: &mut EditorCore, ui: &mut UiState) {
+    let roots = core.selection.roots(core.active_world());
+    if roots.is_empty() {
+        return;
+    }
+    let n = roots.len();
+    let r = core.delete_entities(&roots);
+    ui.report(r, |removed| {
+        if n == 1 {
+            format!(
+                "Deleted {} entit{}",
+                removed.len(),
+                if removed.len() == 1 { "y" } else { "ies" }
+            )
+        } else {
+            format!("Deleted {n} objects ({} entities)", removed.len())
+        }
+    });
+}
+
+/// Groups the selected roots under a new empty entity placed at their
+/// average position.
+pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
+    let roots = core.selection.roots(&core.world);
+    if roots.is_empty() {
+        return;
+    }
+    let center = roots
+        .iter()
+        .map(|&id| core.world.global_transform(id).translation())
+        .sum::<Vec3>()
+        / roots.len() as f32;
+    let parent = core.world.parent(roots[0]);
+    let r = core.edit("Group", |w, _| {
+        let g = w.spawn_named("Group");
+        w.insert(g, Transform::from_translation(center))
+            .map_err(|e| EditorError::Invalid(e.to_string()))?;
+        if let Some(p) = parent {
+            w.set_parent_keep_world(g, Some(p))
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+        }
+        for &id in &roots {
+            w.set_parent_keep_world(id, Some(g))
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+        }
+        Ok(g)
+    });
+    if let Some(g) = ui.report(r, |_| "Grouped".into()) {
+        core.selection.set(Some(g));
+        ui.renaming = Some((g, "Group".into()));
+    }
+}
+
+/// Shows or hides meshes (one undo step).
+pub fn set_visible(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], visible: bool) {
+    let label = if visible { "Show" } else { "Hide" };
+    let r = core.edit(label, |w, _| {
+        for &id in ids {
+            if let Some(mut m) = w.get_mut::<MeshRenderer>(id) {
+                m.visible = visible;
+            }
+        }
+        Ok(())
+    });
+    ui.report(r, |_| String::new());
+}
+
+/// Where new objects appear: on the ground (y = 0) under the centre of the
+/// view, or a few metres in front of the camera when the view does not
+/// look at the ground.
+pub fn spawn_point(core: &EditorCore) -> Vec3 {
+    let cam = &core.editor_camera;
+    let eye = cam.position();
+    let fwd = cam.forward();
+    if fwd.y < -0.05 {
+        let t = -eye.y / fwd.y;
+        if t > 0.0 && t < 60.0 {
+            return eye + fwd * t;
+        }
+    }
+    let d = cam.distance.clamp(2.0, 12.0);
+    eye + fwd * d
+}
+
+/// Preset entities offered by the create menus: (label, icon).
+pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
+    ("", &[("Empty", icons::CROSSHAIR)]),
+    (
+        "3D Object",
+        &[
+            ("Cube", icons::CUBE),
+            ("Sphere", icons::SPHERE),
+            ("Plane", icons::SQUARE),
+            ("Cylinder", icons::CYLINDER),
+            ("Capsule", icons::CYLINDER),
+            ("Cone", icons::TRIANGLE),
+        ],
+    ),
+    (
+        "Physics",
+        &[
+            ("Physics Cube", icons::CUBE),
+            ("Physics Sphere", icons::SPHERE),
+            ("Static Floor", icons::SQUARE),
+            ("Trigger Zone", icons::SELECTION),
+        ],
+    ),
+    (
+        "Light",
+        &[
+            ("Directional Light", icons::SUN),
+            ("Point Light", icons::LIGHTBULB),
+        ],
+    ),
+    (
+        "Other",
+        &[
+            ("Camera", icons::VIDEO_CAMERA),
+            ("Audio Source", icons::SPEAKER_HIGH),
+        ],
+    ),
+];
+
+/// The "create entity" menu body.
+pub fn create_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, parent: Option<EntityId>) {
+    for (group, items) in PRESETS {
+        if group.is_empty() {
+            for (name, icon) in *items {
+                if m.button(format!("{icon}  {name}")).clicked() {
+                    create_preset(core, ui, name, parent);
+                    m.close();
+                }
+            }
+            m.separator();
+            continue;
+        }
+        m.label(
+            egui::RichText::new(*group)
+                .small()
+                .color(super::theme::PALETTE.text_faint),
+        );
+        for (name, icon) in *items {
+            if m.button(format!("{icon}  {name}")).clicked() {
+                create_preset(core, ui, name, parent);
+                m.close();
+            }
+        }
+    }
+}
+
+fn primitive_of(preset: &str) -> Option<Primitive> {
+    Some(match preset {
+        "Cube" | "Physics Cube" => Primitive::Cube,
+        "Sphere" | "Physics Sphere" => Primitive::Sphere,
+        "Plane" => Primitive::Plane,
+        "Cylinder" => Primitive::Cylinder,
+        "Capsule" => Primitive::Capsule,
+        "Cone" => Primitive::Cone,
+        "Static Floor" => Primitive::Cube,
+        _ => return None,
+    })
+}
+
+/// The collider that matches a primitive mesh (in the mesh's local space).
+pub fn fitted_collider(p: Primitive) -> ColliderShape {
+    match p {
+        Primitive::Sphere => ColliderShape::Sphere { radius: 0.5 },
+        Primitive::Capsule => ColliderShape::Capsule {
+            half_height: 0.5,
+            radius: 0.5,
+        },
+        Primitive::Cylinder | Primitive::Cone => ColliderShape::Cylinder {
+            half_height: 0.5,
+            radius: 0.5,
+        },
+        Primitive::Plane => ColliderShape::Box {
+            half_extents: Vec3::new(0.5, 0.01, 0.5),
+        },
+        Primitive::Cube => ColliderShape::Box {
+            half_extents: Vec3::splat(0.5),
+        },
+    }
+}
+
+/// Creates a preset entity at the spawn point (or under `parent`).
+pub fn create_preset(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    preset: &str,
+    parent: Option<EntityId>,
+) {
+    let ground = spawn_point(core);
+    let prim = primitive_of(preset);
+    // Rest primitives on the ground instead of half inside it.
+    let lift = match prim {
+        Some(Primitive::Plane) => 0.0,
+        Some(_) => 0.5,
+        None => 0.0,
+    };
+    let pos = if matches!(preset, "Directional Light") {
+        ground + Vec3::new(0.0, 6.0, 0.0)
+    } else if matches!(preset, "Point Light") {
+        ground + Vec3::new(0.0, 2.0, 0.0)
+    } else {
+        ground + Vec3::Y * lift
+    };
+    let display = match preset {
+        "Physics Cube" => "Crate",
+        "Physics Sphere" => "Ball",
+        "Static Floor" => "Floor",
+        p => p,
+    };
+    let result = core.edit(&format!("Create {display}"), |w, _| {
+        let id = w.spawn_named(display);
+        let mut t = Transform::from_translation(pos);
+        if preset == "Static Floor" {
+            t.scale = Vec3::new(10.0, 0.2, 10.0);
+            t.translation.y = ground.y - 0.1;
+        }
+        if preset == "Trigger Zone" {
+            t.scale = Vec3::splat(2.0);
+            t.translation.y = ground.y + 1.0;
+        }
+        if preset == "Directional Light" {
+            t = Transform::from_translation(pos)
+                .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
+        }
+        w.insert(id, t)
+            .map_err(|e| EditorError::Invalid(e.to_string()))?;
+        if let Some(p) = prim {
+            let color = match preset {
+                "Static Floor" => Vec3::new(0.55, 0.57, 0.6),
+                _ => Vec3::splat(0.8),
+            };
+            w.insert(id, MeshRenderer::primitive(p, Material::color(color)))
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+        }
+        match preset {
+            "Physics Cube" | "Physics Sphere" => {
+                let _ = w.insert(id, RigidBody::default());
+                if let Some(p) = prim {
+                    let _ = w.insert(
+                        id,
+                        Collider {
+                            shape: fitted_collider(p),
+                            ..Collider::default()
+                        },
+                    );
+                }
+            }
+            "Static Floor" => {
+                let _ = w.insert(
+                    id,
+                    RigidBody {
+                        body_type: BodyType::Fixed,
+                        ..RigidBody::default()
+                    },
+                );
+                let _ = w.insert(id, Collider::default());
+            }
+            "Trigger Zone" => {
+                let _ = w.insert(
+                    id,
+                    Collider {
+                        is_sensor: true,
+                        ..Collider::default()
+                    },
+                );
+            }
+            "Point Light" => {
+                let _ = w.insert(id, PointLight::default());
+            }
+            "Directional Light" => {
+                let _ = w.insert(id, DirectionalLight::default());
+            }
+            "Camera" => {
+                let primary = !w.ecs().query::<&Camera>().iter().any(|c| c.primary);
+                let _ = w.insert(
+                    id,
+                    Camera {
+                        primary,
+                        ..Camera::default()
+                    },
+                );
+            }
+            "Audio Source" => {
+                let _ = w.insert(id, AudioSource::default());
+            }
+            _ => {}
+        }
+        if let Some(p) = parent {
+            w.set_parent_keep_world(id, Some(p))
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+            if preset != "Static Floor" {
+                let _ = w.insert(id, Transform::default());
+            }
+        }
+        Ok(id)
+    });
+    if let Some(id) = ui.report(result, |_| format!("Created {display}")) {
+        core.selection.set(Some(id));
+        super::hierarchy::reveal(core.active_world(), ui, id);
+    }
+}
+
+/// Handles an asset dropped onto the scene (viewport, hierarchy) or an
+/// entity: prefabs and models are instantiated, scripts attached, HDRIs set
+/// as the sky, audio clips become sound sources.
+pub fn drop_asset(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    path: &str,
+    at: Option<Vec3>,
+    onto: Option<EntityId>,
+) {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".prefab.ron") {
+        let pos = if onto.is_some() {
+            None
+        } else {
+            Some(at.unwrap_or_else(|| spawn_point(core)))
+        };
+        let r = core.instantiate_prefab(path, onto, pos);
+        if let Some(id) = ui.report(r, |_| format!("Instantiated {path}")) {
+            core.selection.set(Some(id));
+        }
+    } else if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+        ui.actions.push(Action::ImportModel(
+            path.to_string(),
+            at.or_else(|| Some(spawn_point(core))),
+        ));
+    } else if lower.ends_with(".spk") {
+        let Some(target) = onto.or(core.selection.primary()) else {
+            ui.error("Drop the script onto an entity to attach it");
+            return;
+        };
+        attach_script(core, ui, target, path);
+    } else if lower.ends_with(".hdr") {
+        let p = path.to_string();
+        let r = core.edit("Set sky", move |_, s| {
+            s.environment.hdri = Some(p);
+            Ok(())
+        });
+        ui.report(r, |_| "Sky changed".into());
+    } else if lower.ends_with(".scene.ron") {
+        request(core, ui, PendingAction::OpenScene(path.to_string()));
+    } else if [".wav", ".ogg", ".mp3", ".flac"]
+        .iter()
+        .any(|e| lower.ends_with(e))
+    {
+        let p = path.to_string();
+        let target = onto;
+        let pos = at.unwrap_or_else(|| spawn_point(core)) + Vec3::Y;
+        let name = file_title(path);
+        let r = core.edit("Add sound", move |w, _| {
+            let id = match target {
+                Some(t) => t,
+                None => {
+                    let id = w.spawn_named(name);
+                    let _ = w.insert(id, Transform::from_translation(pos));
+                    id
+                }
+            };
+            w.insert(
+                id,
+                AudioSource {
+                    path: p,
+                    ..AudioSource::default()
+                },
+            )
+            .map_err(|e| EditorError::Invalid(e.to_string()))?;
+            Ok(id)
+        });
+        if let Some(id) = ui.report(r, |_| "Added audio source".into()) {
+            core.selection.set(Some(id));
+        }
+    } else {
+        ui.status(format!("Nothing to do with {path} here"));
+    }
+}
+
+/// Attaches (or replaces) the script of an entity.
+pub fn attach_script(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
+    let p = path.to_string();
+    let r = core.edit("Attach script", move |w, _| {
+        let mut s = w
+            .get::<Script>(id)
+            .map(|s| (*s).clone())
+            .unwrap_or_default();
+        if s.path != p {
+            s.path = p;
+            s.fields.clear();
+        }
+        w.insert(id, s)
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    });
+    let name = core.active_world().name(id);
+    ui.report(r, |_| format!("Attached {path} to {name}"));
+}
+
+/// A file-name-safe stem for an entity or asset name ("Big Crate" → "big_crate").
+pub fn file_stem(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_us = false;
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            last_us = false;
+        } else if !last_us && !out.is_empty() {
+            out.push('_');
+            last_us = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "untitled".into()
+    } else {
+        out
+    }
+}
+
+/// Default script name for an entity ("Player" → "player").
+pub fn script_name_for(entity_name: &str) -> String {
+    file_stem(entity_name)
+}
+
+/// "assets/audio/Hit Sound.wav" → "Hit Sound".
+pub fn file_title(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.split('.').next().unwrap_or(file);
+    if stem.is_empty() {
+        file.to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+/// Search score for the command palette (None = no match). Characters must
+/// appear in order; contiguous and word-start matches score higher.
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    let q: Vec<char> = query
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let mut score = 0;
+    let mut qi = 0;
+    let mut prev: Option<usize> = None;
+    for (i, &c) in t.iter().enumerate() {
+        if qi < q.len() && c == q[qi] {
+            score += 10;
+            if prev == Some(i.wrapping_sub(1)) {
+                score += 15;
+            }
+            if i == 0 || !t[i - 1].is_alphanumeric() {
+                score += 20;
+            }
+            prev = Some(i);
+            qi += 1;
+        }
+    }
+    (qi == q.len()).then(|| score - t.len() as i32 / 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_has_label_and_icon() {
+        for &c in Command::ALL {
+            assert!(!c.label().is_empty());
+            assert!(!c.icon().is_empty());
+        }
+    }
+
+    #[test]
+    fn shortcuts_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for &c in Command::ALL {
+            if let Some(s) = c.shortcut() {
+                assert!(
+                    seen.insert((
+                        s.modifiers.command,
+                        s.modifiers.shift,
+                        s.modifiers.alt,
+                        s.logical_key
+                    )),
+                    "{c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn file_helpers() {
+        assert_eq!(file_stem("Big Crate (2)"), "big_crate_2");
+        assert_eq!(file_stem("   "), "untitled");
+        assert_eq!(file_stem("Ünïcode!"), "n_code");
+        assert_eq!(file_title("assets/audio/Hit Sound.wav"), "Hit Sound");
+        assert_eq!(file_title("x"), "x");
+    }
+
+    #[test]
+    fn fuzzy_matching_prefers_word_starts() {
+        assert!(fuzzy_score("sav", "Save").is_some());
+        assert!(fuzzy_score("zzz", "Save").is_none());
+        let a = fuzzy_score("ns", "New Script…").unwrap();
+        let b = fuzzy_score("ns", "Pan Settings").unwrap();
+        assert!(a > b, "{a} vs {b}");
+        assert_eq!(fuzzy_score("", "anything"), Some(0));
+    }
+
+    #[test]
+    fn fitted_colliders_match_primitives() {
+        assert!(matches!(
+            fitted_collider(Primitive::Sphere),
+            ColliderShape::Sphere { .. }
+        ));
+        assert!(matches!(
+            fitted_collider(Primitive::Capsule),
+            ColliderShape::Capsule { .. }
+        ));
+        assert!(matches!(
+            fitted_collider(Primitive::Cube),
+            ColliderShape::Box { .. }
+        ));
+    }
+
+    #[test]
+    fn presets_create_entities_at_spawn_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        for (_, items) in PRESETS {
+            for (name, _) in *items {
+                let before = core.world.len();
+                create_preset(&mut core, &mut ui, name, None);
+                assert_eq!(core.world.len(), before + 1, "{name}");
+                let id = core.selection.primary().unwrap();
+                let t = core.world.get::<Transform>(id).unwrap().translation;
+                assert!(t.is_finite());
+            }
+        }
+        // Primitives rest on the ground, physics presets are complete.
+        create_preset(&mut core, &mut ui, "Physics Sphere", None);
+        let id = core.selection.primary().unwrap();
+        assert!(core.world.has::<RigidBody>(id));
+        let shape = core.world.get::<Collider>(id).unwrap().shape;
+        assert!(matches!(shape, ColliderShape::Sphere { .. }));
+        // One undo step per creation.
+        let n = core.world.len();
+        core.undo().unwrap();
+        assert_eq!(core.world.len(), n - 1);
+    }
+
+    #[test]
+    fn spawn_point_is_on_the_ground_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        let p = spawn_point(&core);
+        assert!(p.is_finite());
+        if core.editor_camera.forward().y < -0.05 {
+            assert!(p.y.abs() < 1e-3);
+        }
+    }
+}

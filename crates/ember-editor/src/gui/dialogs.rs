@@ -1,0 +1,982 @@
+//! Modal dialogs and the command palette.
+
+use egui::{Align2, Color32, Key, RichText, Ui};
+use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::{Script, Transform};
+
+use super::commands::{self, Command};
+use super::icons;
+use super::state::{Dialog, PendingAction, UiState};
+use super::theme::PALETTE;
+use super::widgets;
+use crate::core::EditorCore;
+
+/// New-script templates: (name, description, source).
+pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
+    (
+        "Empty",
+        "Lifecycle hooks only.",
+        "// Runs on the entity this script is attached to.\nexport var speed: float = 1.0\n\nfn on_start() {\n}\n\nfn on_update(dt: float) {\n}\n",
+    ),
+    (
+        "Player controller",
+        "WASD / arrow keys move a physics body, Space jumps. Needs a Rigid Body (lock rotation) and a Collider.",
+        "// Player controller: WASD or arrow keys move, Space jumps.\n// Add a Rigid Body (Dynamic, Lock rotation on) and a Collider to this entity.\nexport var speed: float = 5.0\nexport var jump_speed: float = 5.0\n\nfn on_fixed_update(dt: float) {\n    let x = input.axis(\"A\", \"D\") + input.axis(\"Left\", \"Right\")\n    let z = input.axis(\"W\", \"S\") + input.axis(\"Up\", \"Down\")\n    var v = self.velocity\n    let dir = vec3(x, 0, z)\n    if dir.length() > 0.0 {\n        let d = dir.normalized() * speed\n        v.x = d.x\n        v.z = d.z\n    } else {\n        v.x = v.x * 0.8\n        v.z = v.z * 0.8\n    }\n    self.velocity = v\n}\n\nfn on_update(dt: float) {\n    let grounded = physics.raycast_from(self, self.world_position, vec3(0, -1, 0), 1.1)\n    if grounded and input.key_pressed(\"Space\") {\n        var v = self.velocity\n        v.y = jump_speed\n        self.velocity = v\n    }\n}\n",
+    ),
+    (
+        "Rotator",
+        "Spins the entity around its up axis.",
+        "// Spins the entity around the Y axis.\nexport var degrees_per_second: float = 90.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, degrees_per_second * dt, 0))\n}\n",
+    ),
+    (
+        "Follow camera",
+        "Smoothly follows a target entity from behind and above. Put it on the camera.",
+        "// Smoothly follows `target` (drag the player onto this field in the inspector).\nexport var target: entity\nexport var offset: vec3 = vec3(0, 4, 8)\nexport var smoothing: float = 5.0\n\nfn on_update(dt: float) {\n    if not target.valid() {\n        return\n    }\n    let goal = target.world_position + offset\n    let t = math.min(1.0, smoothing * dt)\n    self.position = self.position + (goal - self.position) * t\n    self.look_at(target.world_position)\n}\n",
+    ),
+    (
+        "Collectible",
+        "Destroys itself when something tagged \"player\" touches it. Make its collider a trigger.",
+        "// A pickup: disappears when the player touches it.\n// Make this entity's collider a trigger (Is trigger) and tag the player \"player\".\nexport var spin: float = 120.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, spin * dt, 0))\n}\n\nfn on_collision(other: entity) {\n    if other.has_tag(\"player\") {\n        print(\"picked up \" + self.name)\n        world.destroy(self)\n    }\n}\n",
+    ),
+];
+
+fn modal<R>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    icon: &str,
+    width: f32,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let resp = egui::Modal::new(egui::Id::unique(id))
+        .backdrop_color(Color32::from_black_alpha(140))
+        .frame(
+            egui::Frame::popup(&ctx.global_style())
+                .inner_margin(egui::Margin::same(16))
+                .corner_radius(8),
+        )
+        .show(ctx, |u| {
+            u.set_width(width);
+            u.horizontal(|u| {
+                u.label(RichText::new(icon).size(18.0).color(PALETTE.accent));
+                u.label(RichText::new(title).heading());
+            });
+            u.add_space(8.0);
+            body(u)
+        });
+    let escaped = resp.should_close();
+    (resp.inner, escaped)
+}
+
+fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
+    let mut out = (false, false);
+    u.add_space(10.0);
+    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+        let okb = u.add_enabled(
+            ok_enabled,
+            egui::Button::new(RichText::new(ok).color(Color32::WHITE))
+                .fill(PALETTE.accent.gamma_multiply(0.85))
+                .min_size(egui::vec2(90.0, 28.0)),
+        );
+        if okb.clicked() {
+            out.0 = true;
+        }
+        if u.add(egui::Button::new("Cancel").min_size(egui::vec2(80.0, 28.0)))
+            .clicked()
+        {
+            out.1 = true;
+        }
+    });
+    if ok_enabled && u.input(|i| i.key_pressed(Key::Enter)) {
+        out.0 = true;
+    }
+    out
+}
+
+fn path_error(path: &str, must_end: &str) -> Option<String> {
+    let p = path.trim();
+    if p.is_empty() {
+        return Some("Enter a name".into());
+    }
+    if ember_runtime::core::assets::normalize_path(p).is_err() {
+        return Some("Use a project-relative path without `..`".into());
+    }
+    if !must_end.is_empty() && !p.ends_with(must_end) {
+        return Some(format!("The file name must end with {must_end}"));
+    }
+    None
+}
+
+/// Draws the open dialog, if any.
+pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(dialog) = ui.dialog.clone() else {
+        return;
+    };
+    match dialog {
+        Dialog::UnsavedChanges(action) => {
+            let scripts = super::script_editor::dirty_scripts(ui);
+            let ((save, discard, cancel), esc) = modal(
+                ctx,
+                "unsaved",
+                "Unsaved changes",
+                icons::WARNING,
+                420.0,
+                |u| {
+                    let mut what = Vec::new();
+                    if core.dirty {
+                        what.push(format!("the scene {}", core.scene_path));
+                    }
+                    for s in &scripts {
+                        what.push(s.clone());
+                    }
+                    u.label(format!("You have unsaved changes in {}.", what.join(", ")));
+                    u.label(RichText::new("Save them before continuing?").color(PALETTE.text_dim));
+                    u.add_space(12.0);
+                    let mut r = (false, false, false);
+                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                        if widgets::primary_button(u, "Save").clicked() {
+                            r.0 = true;
+                        }
+                        if u.add(
+                            egui::Button::new(RichText::new("Don't save").color(PALETTE.error))
+                                .min_size(egui::vec2(90.0, 26.0)),
+                        )
+                        .clicked()
+                        {
+                            r.1 = true;
+                        }
+                        if u.add(egui::Button::new("Cancel").min_size(egui::vec2(80.0, 26.0)))
+                            .clicked()
+                        {
+                            r.2 = true;
+                        }
+                    });
+                    r
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if save {
+                ui.dialog = None;
+                for s in &scripts {
+                    super::script_editor::save(core, ui, s);
+                }
+                if core.dirty {
+                    if core.is_playing() {
+                        core.stop_play();
+                    }
+                    let r = core.save_scene(None);
+                    if ui.report(r, |p| format!("Saved {p}")).is_none() {
+                        return;
+                    }
+                }
+                commands::perform(core, ui, action);
+            } else if discard {
+                ui.dialog = None;
+                // Discarding scripts: revert the buffers so nothing asks again.
+                for s in &scripts {
+                    if let Some(d) = ui.scripts.get_mut(s) {
+                        d.text = d.saved.clone();
+                    }
+                }
+                if !matches!(action, PendingAction::Quit) {
+                    core.dirty = false;
+                }
+                commands::perform(core, ui, action);
+            }
+        }
+        Dialog::NewScene { mut name } => {
+            let path = format!("scenes/{}.scene.ron", commands::file_stem(&name));
+            let exists = core.project_dir.join(&path).exists();
+            let ((ok, cancel), esc) =
+                modal(ctx, "newscene", "New Scene", icons::FILE_PLUS, 380.0, |u| {
+                    widgets::row(u, "Name", |u| {
+                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
+                            .request_focus()
+                    });
+                    widgets::row(u, "File", |u| {
+                        u.label(RichText::new(&path).monospace().color(PALETTE.text_dim))
+                    });
+                    if exists {
+                        u.label(
+                            RichText::new(format!(
+                                "{}  A scene with this name exists; choose another name.",
+                                icons::WARNING
+                            ))
+                            .color(PALETTE.warning),
+                        );
+                    }
+                    widgets::hint(
+                        u,
+                        "The new scene starts with a camera, a light and a floor.",
+                    );
+                    buttons(u, "Create", !exists && !name.trim().is_empty())
+                });
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                let r = core.new_scene(&path, name.trim());
+                if ui.report(r, |_| format!("Created {path}")).is_some() {
+                    starter_content(core);
+                    let r = core.save_scene(None);
+                    ui.report(r, |_| String::new());
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewScene { name });
+            }
+        }
+        Dialog::SaveAs(mut path) => {
+            let err = path_error(&path, ".scene.ron");
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "saveas",
+                "Save Scene As",
+                icons::FLOPPY_DISK,
+                420.0,
+                |u| {
+                    widgets::row(u, "Path", |u| {
+                        u.add(egui::TextEdit::singleline(&mut path).desired_width(f32::INFINITY))
+                    });
+                    if let Some(e) = &err {
+                        u.label(RichText::new(e).color(PALETTE.error).small());
+                    }
+                    buttons(u, "Save", err.is_none())
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                let r = core.save_scene(Some(path.trim()));
+                ui.report(r, |p| format!("Saved {p}"));
+            } else {
+                ui.dialog = Some(Dialog::SaveAs(path));
+            }
+        }
+        Dialog::NewScript {
+            mut name,
+            mut template,
+            attach_to,
+        } => {
+            let stem = commands::file_stem(&name);
+            let path = format!("scripts/{stem}.spk");
+            let exists = core.project_dir.join(&path).exists();
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newscript",
+                "New Script",
+                icons::FILE_CODE,
+                460.0,
+                |u| {
+                    widgets::row(u, "Name", |u| {
+                        let r = u.add(
+                            egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY),
+                        );
+                        if u.memory(|m| m.focused().is_none()) {
+                            r.request_focus();
+                        }
+                    });
+                    widgets::row(u, "File", |u| {
+                        u.label(RichText::new(&path).monospace().color(PALETTE.text_dim))
+                    });
+                    u.add_space(4.0);
+                    u.label(RichText::new("Template").color(PALETTE.text_dim));
+                    for (i, (t, desc, _)) in SCRIPT_TEMPLATES.iter().enumerate() {
+                        u.radio_value(&mut template, i, RichText::new(*t).strong())
+                            .on_hover_text(*desc);
+                        u.horizontal(|u| {
+                            u.add_space(24.0);
+                            u.label(RichText::new(*desc).small().color(PALETTE.text_faint));
+                        });
+                    }
+                    if let Some(id) = attach_to {
+                        u.add_space(4.0);
+                        u.label(
+                            RichText::new(format!(
+                                "{}  Will be attached to {}",
+                                icons::LINK,
+                                core.active_world().name(id)
+                            ))
+                            .color(PALETTE.accent),
+                        );
+                    }
+                    if exists {
+                        u.label(
+                            RichText::new(format!(
+                                "{}  {path} already exists — it will be attached, not overwritten.",
+                                icons::INFO
+                            ))
+                            .color(PALETTE.warning),
+                        );
+                    }
+                    buttons(
+                        u,
+                        if exists { "Attach" } else { "Create" },
+                        !stem.is_empty(),
+                    )
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                let created = if exists {
+                    true
+                } else {
+                    let src = SCRIPT_TEMPLATES
+                        .get(template)
+                        .map_or(SCRIPT_TEMPLATES[0].2, |t| t.2);
+                    let r = core.write_script(&path, src, true);
+                    ui.report(r, |_| format!("Created {path}")).is_some()
+                };
+                if created {
+                    super::assets::refresh(core, ui, true);
+                    if let Some(id) = attach_to {
+                        commands::attach_script(core, ui, id, &path);
+                    }
+                    super::script_editor::open(core, ui, &path);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewScript {
+                    name,
+                    template,
+                    attach_to,
+                });
+            }
+        }
+        Dialog::Export(mut out) => {
+            let player = ember_runtime::export::default_player_binary();
+            let debug = player
+                .as_ref()
+                .is_some_and(|p| p.components().any(|c| c.as_os_str() == "debug"));
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "export",
+                "Export Game",
+                icons::EXPORT,
+                480.0,
+                |u| {
+                    widgets::row(u, "Output folder", |u| {
+                        u.add(egui::TextEdit::singleline(&mut out).desired_width(f32::INFINITY))
+                    });
+                    widgets::hint(
+                        u,
+                        "Creates a standalone executable and a .pak with the game's assets. Scripts are checked first; export stops on errors.",
+                    );
+                    match &player {
+                        Some(p) => {
+                            widgets::row(u, "Player", |u| {
+                                u.label(
+                                    RichText::new(p.display().to_string())
+                                        .small()
+                                        .color(PALETTE.text_dim),
+                                )
+                            });
+                            if debug {
+                                u.label(
+                                RichText::new(format!(
+                                    "{}  This is a debug build of the player: the game will be much larger and slower. Build a release player with `cargo build --release -p ember-runtime` and export from the release editor for distribution.",
+                                    icons::WARNING
+                                ))
+                                .color(PALETTE.warning)
+                                .small(),
+                            );
+                            }
+                        }
+                        None => {
+                            u.label(RichText::new(format!("{}  ember-player was not found next to the editor. Build it with `cargo build -p ember-runtime`.", icons::WARNING_CIRCLE)).color(PALETTE.error));
+                        }
+                    }
+                    buttons(u, "Export", player.is_some() && !out.trim().is_empty())
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                if let Some(player) = player {
+                    let r = core.export(std::path::Path::new(out.trim()), &player);
+                    if let Some(rep) =
+                        ui.report(r, |rep| format!("Exported {}", rep.executable.display()))
+                    {
+                        ui.toast(
+                            ember_runtime::LogLevel::Info,
+                            format!("Game exported to {}", rep.executable.display()),
+                        );
+                    }
+                }
+            } else {
+                ui.dialog = Some(Dialog::Export(out));
+            }
+        }
+        Dialog::CreatePrefab(id, mut path) => {
+            let err = path_error(&path, ".prefab.ron");
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "prefab",
+                "Save as Prefab",
+                icons::PACKAGE,
+                420.0,
+                |u| {
+                    widgets::row(u, "Path", |u| {
+                        u.add(egui::TextEdit::singleline(&mut path).desired_width(f32::INFINITY))
+                    });
+                    if let Some(e) = &err {
+                        u.label(RichText::new(e).color(PALETTE.error).small());
+                    }
+                    widgets::hint(
+                        u,
+                        "Saves this entity and its children so you can place copies from the Assets panel.",
+                    );
+                    buttons(u, "Save", err.is_none())
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                let r = core.create_prefab(id, path.trim());
+                if let Some(p) = ui.report(r, |p| format!("Saved prefab {p}")) {
+                    ui.toast(ember_runtime::LogLevel::Info, format!("Prefab saved: {p}"));
+                    super::assets::refresh(core, ui, true);
+                }
+            } else {
+                ui.dialog = Some(Dialog::CreatePrefab(id, path));
+            }
+        }
+        Dialog::RenameAsset { from, mut to } => {
+            let dir = from
+                .rfind('/')
+                .map_or(String::new(), |i| from[..i].to_string());
+            let target = if dir.is_empty() {
+                to.trim().to_string()
+            } else {
+                format!("{dir}/{}", to.trim())
+            };
+            let invalid = to.trim().is_empty()
+                || to.contains('/')
+                || to.contains('\\')
+                || to.starts_with('.');
+            let ((ok, cancel), esc) =
+                modal(ctx, "rename", "Rename", icons::PENCIL_SIMPLE, 400.0, |u| {
+                    widgets::row(u, "Name", |u| {
+                        u.add(egui::TextEdit::singleline(&mut to).desired_width(f32::INFINITY))
+                    });
+                    widgets::hint(u, "References in the open scene are updated automatically.");
+                    buttons(u, "Rename", !invalid && target != from)
+                });
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                let r = core.rename_asset(&from, &target);
+                if let Some(p) = ui.report(r, |p| format!("Renamed to {p}")) {
+                    if let Some(doc) = ui.scripts.remove(&from) {
+                        ui.scripts.insert(p.clone(), doc);
+                    }
+                    super::assets::refresh(core, ui, true);
+                }
+            } else {
+                ui.dialog = Some(Dialog::RenameAsset { from, to });
+            }
+        }
+        Dialog::DeleteAsset(path) => {
+            let ((ok, cancel), esc) = modal(ctx, "delete", "Delete", icons::TRASH, 400.0, |u| {
+                u.label(format!("Delete {path}?"));
+                u.label(RichText::new("This cannot be undone.").color(PALETTE.error));
+                buttons(u, "Delete", true)
+            });
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                let r = core.delete_asset(&path);
+                if ui.report(r, |_| format!("Deleted {path}")).is_some() {
+                    ui.scripts.remove(&path);
+                    super::assets::refresh(core, ui, true);
+                }
+            }
+        }
+        Dialog::NewFolder { parent, mut name } => {
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newfolder",
+                "New Folder",
+                icons::FOLDER_PLUS,
+                360.0,
+                |u| {
+                    widgets::row(u, "Name", |u| {
+                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
+                    });
+                    buttons(u, "Create", !name.trim().is_empty() && !name.contains('/'))
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                let p = if parent.is_empty() {
+                    name.trim().to_string()
+                } else {
+                    format!("{parent}/{}", name.trim())
+                };
+                let r = core.create_folder(&p);
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    ui.assets.dir = p;
+                    super::assets::refresh(core, ui, true);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewFolder { parent, name });
+            }
+        }
+        Dialog::CloseScript(path) => {
+            let ((save, discard, cancel), esc) = modal(
+                ctx,
+                "closescript",
+                "Unsaved script",
+                icons::WARNING,
+                400.0,
+                |u| {
+                    u.label(format!("Save changes to {path} before closing?"));
+                    u.add_space(12.0);
+                    let mut r = (false, false, false);
+                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                        if widgets::primary_button(u, "Save").clicked() {
+                            r.0 = true;
+                        }
+                        if u.add(
+                            egui::Button::new(RichText::new("Don't save").color(PALETTE.error))
+                                .min_size(egui::vec2(90.0, 26.0)),
+                        )
+                        .clicked()
+                        {
+                            r.1 = true;
+                        }
+                        if u.add(egui::Button::new("Cancel").min_size(egui::vec2(80.0, 26.0)))
+                            .clicked()
+                        {
+                            r.2 = true;
+                        }
+                    });
+                    r
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if save || discard {
+                ui.dialog = None;
+                if save {
+                    super::script_editor::save(core, ui, &path);
+                }
+                ui.scripts.remove(&path);
+                ui.tab_close_requests.push(super::state::Tab::Script(path));
+            }
+        }
+        Dialog::PlayWithErrors(n) => {
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "playerrors",
+                "Scripts have errors",
+                icons::WARNING_CIRCLE,
+                420.0,
+                |u| {
+                    u.label(format!(
+                        "{n} problem{} in scripts used by this scene. Those scripts will not run.",
+                        if n == 1 { "" } else { "s" }
+                    ));
+                    widgets::hint(u, "Open the Console or the script tab to see and fix them.");
+                    buttons(u, "Play anyway", true)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+                ui.focus_tab(super::state::Tab::Console);
+            } else if ok {
+                ui.dialog = None;
+                commands::start_play(core, ui);
+            }
+        }
+        Dialog::Preferences => {
+            let (ok, esc) = modal(ctx, "prefs", "Preferences", icons::GEAR, 440.0, |u| {
+                let mut c = false;
+                u.label(RichText::new("Interface").color(PALETTE.text_dim));
+                c |= widgets::row(u, "UI scale", |u| {
+                    u.add(egui::Slider::new(&mut ui.prefs.ui_scale, 0.6..=2.5).step_by(0.05))
+                        .changed()
+                });
+                c |= widgets::bool_row(
+                    u,
+                    "Clear console on play",
+                    &mut ui.prefs.clear_console_on_play,
+                );
+                u.add_space(6.0);
+                u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
+                c |= widgets::f32_row(
+                    u,
+                    "Fly speed",
+                    &mut ui.prefs.camera_speed,
+                    0.05,
+                    0.05..=50.0,
+                );
+                c |= widgets::f32_row(
+                    u,
+                    "Look sensitivity",
+                    &mut ui.prefs.look_sensitivity,
+                    0.05,
+                    0.1..=5.0,
+                );
+                c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
+                u.add_space(6.0);
+                u.label(RichText::new("Snapping").color(PALETTE.text_dim));
+                c |= widgets::f32_row(
+                    u,
+                    "Move step",
+                    &mut ui.prefs.snap_translate,
+                    0.01,
+                    0.001..=1000.0,
+                );
+                c |= widgets::f32_row(
+                    u,
+                    "Rotate step (°)",
+                    &mut ui.prefs.snap_rotate,
+                    0.5,
+                    0.1..=180.0,
+                );
+                c |= widgets::f32_row(
+                    u,
+                    "Scale step",
+                    &mut ui.prefs.snap_scale,
+                    0.01,
+                    0.001..=100.0,
+                );
+                if c {
+                    ui.prefs.sanitize();
+                    ui.prefs_dirty = true;
+                }
+                u.add_space(10.0);
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    widgets::primary_button(u, "Done").clicked()
+                })
+                .inner
+            });
+            if ok || esc {
+                ui.dialog = None;
+            }
+        }
+        Dialog::Shortcuts => {
+            let (done, esc) = modal(
+                ctx,
+                "shortcuts",
+                "Keyboard Shortcuts",
+                icons::KEYBOARD,
+                520.0,
+                |u| {
+                    egui::ScrollArea::vertical().max_height(ui.screen.y * 0.6).show(u, |u| {
+                    egui::Grid::new("shortcut_grid").num_columns(2).striped(true).spacing([24.0, 6.0]).show(u, |u| {
+                        for &c in Command::ALL {
+                            let s = c.shortcut_text(u.ctx());
+                            if s.is_empty() {
+                                continue;
+                            }
+                            u.label(format!("{}  {}", c.icon(), c.label()));
+                            u.label(RichText::new(s).monospace().color(PALETTE.accent));
+                            u.end_row();
+                        }
+                        for (k, v) in [
+                            ("Right mouse + drag", "Look around (WASD / Q E to fly, Shift faster, scroll = speed)"),
+                            ("Middle mouse + drag", "Pan"),
+                            ("Alt + left drag", "Orbit around the focus"),
+                            ("Mouse wheel", "Zoom"),
+                            ("Double-click (hierarchy)", "Frame the entity"),
+                            ("Ctrl / Shift + click", "Add to selection"),
+                            ("Left drag on empty space", "Box select"),
+                            ("Hold Ctrl while dragging", "Snap"),
+                            ("F5", "Play / stop"),
+                            ("Shift + Esc", "Release the mouse from the game"),
+                            ("Ctrl + F (script)", "Find in file"),
+                        ] {
+                            u.label(v);
+                            u.label(RichText::new(k).monospace().color(PALETTE.accent));
+                            u.end_row();
+                        }
+                    });
+                });
+                    u.add_space(8.0);
+                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                        widgets::primary_button(u, "Close").clicked()
+                    })
+                    .inner
+                },
+            );
+            if done || esc {
+                ui.dialog = None;
+            }
+        }
+        Dialog::About => {
+            let (done, esc) = modal(ctx, "about", "About Ember", icons::FIRE, 380.0, |u| {
+                u.label(format!("Ember Editor {}", env!("CARGO_PKG_VERSION")));
+                u.label(
+                    RichText::new("A 3D game engine with the Spark scripting language.")
+                        .color(PALETTE.text_dim),
+                );
+                u.add_space(6.0);
+                u.label(
+                    RichText::new("Fonts: Inter, JetBrains Mono (OFL) · Icons: Phosphor (MIT)")
+                        .small()
+                        .color(PALETTE.text_faint),
+                );
+                u.add_space(8.0);
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    widgets::primary_button(u, "Close").clicked()
+                })
+                .inner
+            });
+            if done || esc {
+                ui.dialog = None;
+            }
+        }
+    }
+}
+
+/// Fills a new scene with a camera, a sun and a floor so it is not a void.
+pub fn starter_content(core: &mut EditorCore) {
+    use ember_runtime::core::{
+        BodyType, Camera, Collider, DirectionalLight, Material, MeshRenderer, Primitive, RigidBody,
+    };
+    let _ = core.edit("Starter content", |w, _| {
+        let cam = w.spawn_named("Main Camera");
+        let _ = w.insert(
+            cam,
+            Transform::from_translation(Vec3::new(0.0, 4.0, 9.0)).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        let _ = w.insert(cam, Camera::default());
+        let sun = w.spawn_named("Sun");
+        let _ = w.insert(
+            sun,
+            Transform::from_translation(Vec3::new(4.0, 8.0, 4.0)).looking_at(Vec3::ZERO, Vec3::Y),
+        );
+        let _ = w.insert(sun, DirectionalLight::default());
+        let floor = w.spawn_named("Floor");
+        let mut t = Transform::from_translation(Vec3::new(0.0, -0.1, 0.0));
+        t.scale = Vec3::new(20.0, 0.2, 20.0);
+        let _ = w.insert(floor, t);
+        let _ = w.insert(
+            floor,
+            MeshRenderer::primitive(Primitive::Cube, Material::color(Vec3::splat(0.55))),
+        );
+        let _ = w.insert(
+            floor,
+            RigidBody {
+                body_type: BodyType::Fixed,
+                ..RigidBody::default()
+            },
+        );
+        let _ = w.insert(floor, Collider::default());
+        Ok(())
+    });
+    let _ = Script::default();
+}
+
+/// Draws the command palette (Ctrl+K): fuzzy search over commands, scenes,
+/// scripts and entities.
+pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(mut st) = ui.palette.take() else {
+        return;
+    };
+    #[derive(Clone)]
+    enum Item {
+        Cmd(Command),
+        Open(String),
+        Entity(ember_runtime::core::EntityId),
+    }
+    let mut items: Vec<(i32, String, String, Item)> = Vec::new();
+    for &c in Command::ALL {
+        if let Some(s) = commands::fuzzy_score(&st.query, c.label()) {
+            items.push((
+                s + 5,
+                format!("{}  {}", c.icon(), c.label()),
+                c.shortcut_text(ctx),
+                Item::Cmd(c),
+            ));
+        }
+    }
+    if !st.query.trim().is_empty() {
+        for f in &ui.assets.files {
+            let k = super::assets::kind_of(f);
+            if matches!(
+                k,
+                super::assets::AssetKind::Script
+                    | super::assets::AssetKind::Scene
+                    | super::assets::AssetKind::Prefab
+            ) && let Some(s) = commands::fuzzy_score(&st.query, f)
+            {
+                items.push((
+                    s,
+                    format!("{}  {f}", super::assets::kind_style(k).0),
+                    "open".into(),
+                    Item::Open(f.clone()),
+                ));
+            }
+        }
+        let w = core.active_world();
+        for e in w.entities() {
+            let name = w.name(e);
+            if let Some(s) = commands::fuzzy_score(&st.query, &name) {
+                items.push((
+                    s - 2,
+                    format!("{}  {name}", super::hierarchy::entity_icon(w, e)),
+                    format!("#{}", e.0),
+                    Item::Entity(e),
+                ));
+            }
+        }
+    }
+    items.sort_by_key(|it| std::cmp::Reverse(it.0));
+    items.truncate(40);
+    if st.index >= items.len() {
+        st.index = items.len().saturating_sub(1);
+    }
+    let mut chosen: Option<Item> = None;
+    let mut close = false;
+    let (up, down, enter, esc) = ctx.input(|i| {
+        (
+            i.key_pressed(Key::ArrowUp),
+            i.key_pressed(Key::ArrowDown),
+            i.key_pressed(Key::Enter),
+            i.key_pressed(Key::Escape),
+        )
+    });
+    if up {
+        st.index = st.index.saturating_sub(1);
+    }
+    if down && st.index + 1 < items.len() {
+        st.index += 1;
+    }
+    if enter && let Some(it) = items.get(st.index) {
+        chosen = Some(it.3.clone());
+    }
+    if esc {
+        close = true;
+    }
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("palette"))
+        .order(egui::Order::Foreground)
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(egui::pos2(screen.center().x, screen.min.y + 80.0))
+        .show(ctx, |a| {
+            egui::Frame::popup(&ctx.global_style())
+                .inner_margin(10)
+                .corner_radius(8)
+                .show(a, |a| {
+                    a.set_width(560.0);
+                    let r = widgets::search_field(
+                        a,
+                        &mut st.query,
+                        "Type a command, scene, script or entity name…",
+                    );
+                    r.request_focus();
+                    if r.changed() {
+                        st.index = 0;
+                    }
+                    a.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(360.0).show(a, |a| {
+                        for (i, (_, label, right, item)) in items.iter().enumerate() {
+                            let sel = i == st.index;
+                            let resp = a
+                                .horizontal(|a| {
+                                    let r = a.selectable_label(sel, label.as_str());
+                                    a.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |a| {
+                                            a.label(
+                                                RichText::new(right)
+                                                    .small()
+                                                    .color(PALETTE.text_faint),
+                                            );
+                                        },
+                                    );
+                                    r
+                                })
+                                .inner;
+                            if sel {
+                                resp.scroll_to_me(None);
+                            }
+                            if resp.clicked() {
+                                chosen = Some(item.clone());
+                            }
+                        }
+                        if items.is_empty() {
+                            a.label(RichText::new("No results").color(PALETTE.text_faint));
+                        }
+                    });
+                });
+        });
+    if ctx.input(|i| i.pointer.any_pressed()) && !ctx.is_pointer_over_egui() {
+        close = true;
+    }
+    match chosen {
+        Some(Item::Cmd(c)) => {
+            ui.palette = None;
+            if c != Command::Palette {
+                commands::run(c, ctx, core, ui);
+            }
+            return;
+        }
+        Some(Item::Open(f)) => {
+            ui.palette = None;
+            super::assets::open_asset(core, ui, &f);
+            return;
+        }
+        Some(Item::Entity(e)) => {
+            ui.palette = None;
+            core.selection.set(Some(e));
+            super::hierarchy::reveal(core.active_world(), ui, e);
+            ui.actions.push(super::state::Action::FrameSelection);
+            return;
+        }
+        None => {}
+    }
+    if !close {
+        ui.palette = Some(st);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_templates_compile() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        for (name, _, src) in SCRIPT_TEMPLATES {
+            let d = core.check_script_source("scripts/t.spk", src);
+            assert!(
+                d.is_empty(),
+                "template {name} has errors: {:?}",
+                d.iter().map(|d| d.to_string()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn path_validation() {
+        assert!(path_error("", ".spk").is_some());
+        assert!(path_error("../x.spk", ".spk").is_some());
+        assert!(path_error("scripts/x.txt", ".spk").is_some());
+        assert!(path_error("scripts/x.spk", ".spk").is_none());
+    }
+
+    #[test]
+    fn starter_content_is_one_undo_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/b.scene.ron", "B").unwrap();
+        starter_content(&mut core);
+        assert_eq!(core.world.len(), 3);
+        assert!(core.world.find_by_name("Floor").is_some());
+        core.undo().unwrap();
+        assert_eq!(core.world.len(), 0);
+    }
+}

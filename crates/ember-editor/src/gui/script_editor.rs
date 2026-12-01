@@ -1,0 +1,845 @@
+//! The Spark code editor: one dock tab per open script.
+//!
+//! It highlights with the real Spark lexer (so colours always agree with
+//! the compiler), shows line numbers and error markers in a gutter, lists
+//! diagnostics in a fixed strip (clicking one jumps to it), auto-indents,
+//! converts tabs to spaces, has a find bar, and never silently loses work:
+//! files changed on disk reload automatically when there are no local
+//! edits and raise a conflict banner when there are.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
+use egui::{Color32, FontId, RichText, TextBuffer, Ui};
+use ember_runtime::core::assets::AssetSource;
+use spark::lexer::{TokenKind, tokenize};
+
+use super::icons;
+use super::state::{ScriptDoc, Tab, UiState};
+use super::theme::PALETTE;
+use super::widgets;
+use crate::core::EditorCore;
+
+/// Code colours.
+mod syntax {
+    use egui::Color32;
+    pub const KEYWORD: Color32 = Color32::from_rgb(0xc6, 0x8a, 0xe6);
+    pub const TYPE: Color32 = Color32::from_rgb(0x5f, 0xc4, 0xc0);
+    pub const FUNCTION: Color32 = Color32::from_rgb(0x82, 0xaa, 0xf0);
+    pub const HOOK: Color32 = Color32::from_rgb(0xf2, 0xa4, 0x5a);
+    pub const STRING: Color32 = Color32::from_rgb(0x9c, 0xcc, 0x7a);
+    pub const NUMBER: Color32 = Color32::from_rgb(0xe8, 0xb4, 0x6a);
+    pub const COMMENT: Color32 = Color32::from_rgb(0x6e, 0x75, 0x80);
+    pub const PUNCT: Color32 = Color32::from_rgb(0xa8, 0xae, 0xb8);
+    pub const TEXT: Color32 = Color32::from_rgb(0xdc, 0xdf, 0xe4);
+    pub const SELF_KW: Color32 = Color32::from_rgb(0xe0, 0x6c, 0x75);
+}
+
+const TYPE_NAMES: &[&str] = &[
+    "unit", "bool", "int", "float", "str", "vec2", "vec3", "quat", "entity",
+];
+
+fn is_hook(name: &str) -> bool {
+    name.starts_with("on_")
+}
+
+/// Builds a syntax-highlighted layout job for Spark source. `marks` are byte
+/// ranges to highlight (find matches).
+pub fn highlight(source: &str, font: FontId, marks: &[(usize, usize)]) -> LayoutJob {
+    let (tokens, _) = tokenize(source);
+    let mut job = LayoutJob::default();
+    let fmt = |color: Color32| TextFormat::simple(font.clone(), color);
+    let mut pos = 0usize;
+    let mut prev_kind: Option<&TokenKind> = None;
+    let len = source.len();
+    let push = |job: &mut LayoutJob, from: usize, to: usize, color: Color32| {
+        if from >= to || to > len || !source.is_char_boundary(from) || !source.is_char_boundary(to)
+        {
+            return;
+        }
+        // Split around find marks.
+        let mut cur = from;
+        for &(ms, me) in marks {
+            let (s, e) = (ms.max(cur), me.min(to));
+            if s >= e || !source.is_char_boundary(s) || !source.is_char_boundary(e) {
+                continue;
+            }
+            if cur < s {
+                job.append(&source[cur..s], 0.0, fmt(color));
+            }
+            let mut f = fmt(color);
+            f.background = Color32::from_rgba_unmultiplied(0xf2, 0x8c, 0x28, 90);
+            job.append(&source[s..e], 0.0, f);
+            cur = e;
+        }
+        if cur < to {
+            job.append(&source[cur..to], 0.0, fmt(color));
+        }
+    };
+    for (i, t) in tokens.iter().enumerate() {
+        let (s, e) = (t.span.start as usize, t.span.end as usize);
+        if matches!(t.kind, TokenKind::Eof) {
+            break;
+        }
+        if s > pos {
+            // Gaps hold whitespace and comments.
+            let gap = &source[pos.min(len)..s.min(len)];
+            let color = if gap.trim().is_empty() {
+                syntax::TEXT
+            } else {
+                syntax::COMMENT
+            };
+            push(&mut job, pos, s, color);
+        }
+        if matches!(t.kind, TokenKind::Newline) {
+            push(&mut job, s.max(pos), e, syntax::TEXT);
+            pos = e.max(pos);
+            prev_kind = Some(&t.kind);
+            continue;
+        }
+        let next_is_call = tokens
+            .get(i + 1)
+            .is_some_and(|n| matches!(n.kind, TokenKind::LParen));
+        let color = match &t.kind {
+            TokenKind::Int(_) | TokenKind::Float(_) => syntax::NUMBER,
+            TokenKind::Str(_) => syntax::STRING,
+            TokenKind::SelfKw => syntax::SELF_KW,
+            TokenKind::True | TokenKind::False => syntax::NUMBER,
+            TokenKind::Ident(name) => {
+                if TYPE_NAMES.contains(&name.as_str()) {
+                    syntax::TYPE
+                } else if matches!(prev_kind, Some(TokenKind::Fn)) && is_hook(name) {
+                    syntax::HOOK
+                } else if matches!(prev_kind, Some(TokenKind::Fn)) || next_is_call {
+                    syntax::FUNCTION
+                } else {
+                    syntax::TEXT
+                }
+            }
+            k if TokenKind::keyword(&k.describe().replace('`', "")).is_some() => syntax::KEYWORD,
+            TokenKind::Fn
+            | TokenKind::Let
+            | TokenKind::Var
+            | TokenKind::Export
+            | TokenKind::If
+            | TokenKind::Else
+            | TokenKind::While
+            | TokenKind::For
+            | TokenKind::In
+            | TokenKind::Return
+            | TokenKind::Break
+            | TokenKind::Continue
+            | TokenKind::And
+            | TokenKind::Or
+            | TokenKind::Not => syntax::KEYWORD,
+            _ => syntax::PUNCT,
+        };
+        push(&mut job, s.max(pos), e, color);
+        pos = e.max(pos);
+        prev_kind = Some(&t.kind);
+    }
+    if pos < len {
+        let rest = &source[pos..];
+        let color = if rest.trim().is_empty() {
+            syntax::TEXT
+        } else {
+            syntax::COMMENT
+        };
+        push(&mut job, pos, len, color);
+    }
+    job
+}
+
+fn mtime(core: &EditorCore, path: &str) -> Option<SystemTime> {
+    std::fs::metadata(core.project_dir.join(path))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+/// Opens a script tab (loading it if needed) and optionally moves the
+/// cursor to (line, column).
+pub fn open_at(core: &mut EditorCore, ui: &mut UiState, path: &str, goto: Option<(usize, usize)>) {
+    if !ui.scripts.contains_key(path) {
+        match core.assets.read_string(path) {
+            Ok(text) => {
+                let doc = ScriptDoc {
+                    saved: text.clone(),
+                    text,
+                    disk_mtime: mtime(core, path),
+                    ..Default::default()
+                };
+                ui.scripts.insert(path.to_string(), doc);
+            }
+            Err(e) => {
+                ui.error(format!("Cannot open {path}: {e}"));
+                return;
+            }
+        }
+    }
+    if let Some(doc) = ui.scripts.get_mut(path) {
+        doc.goto = goto.or(doc.goto);
+    }
+    ui.open_tab(Tab::Script(path.to_string()));
+}
+
+/// Opens a script tab.
+pub fn open(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    open_at(core, ui, path, None);
+}
+
+/// Saves a script document (compiling it; saving with errors is allowed
+/// and reported).
+pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    let Some(doc) = ui.scripts.get(path) else {
+        return;
+    };
+    let text = doc.text.clone();
+    let r = core.write_script(path, &text, true);
+    let playing = core.is_playing();
+    if let Some(diags) = ui.report(r, |d| {
+        if d.is_empty() {
+            format!(
+                "Saved {path}{}",
+                if playing { " (hot reloaded)" } else { "" }
+            )
+        } else {
+            format!(
+                "Saved {path} with {} error{}",
+                d.len(),
+                if d.len() == 1 { "" } else { "s" }
+            )
+        }
+    }) && let Some(doc) = ui.scripts.get_mut(path)
+    {
+        doc.saved = text;
+        doc.diagnostics = diags;
+        doc.conflict = false;
+        doc.disk_mtime = mtime(core, path);
+    }
+}
+
+/// Checks open documents against the files on disk: clean documents reload,
+/// edited ones are flagged as conflicts. Called about once a second.
+pub fn sync_with_disk(core: &EditorCore, ui: &mut UiState) {
+    let mut reloaded = Vec::new();
+    for (path, doc) in ui.scripts.iter_mut() {
+        let now = mtime(core, path);
+        if now.is_none() || now == doc.disk_mtime {
+            continue;
+        }
+        let Ok(text) = core.assets.read_string(path) else {
+            continue;
+        };
+        doc.disk_mtime = now;
+        if text == doc.saved {
+            continue;
+        }
+        if doc.dirty() {
+            doc.conflict = true;
+        } else {
+            doc.text = text.clone();
+            doc.saved = text;
+            reloaded.push(path.clone());
+        }
+    }
+    for p in reloaded {
+        ui.status(format!("Reloaded {p} (changed on disk)"));
+    }
+}
+
+/// Unsaved script documents.
+pub fn dirty_scripts(ui: &UiState) -> Vec<String> {
+    ui.scripts
+        .iter()
+        .filter(|(_, d)| d.dirty())
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
+/// Byte offset of 1-based (line, col) in `text`.
+pub fn offset_of(text: &str, line: usize, col: usize) -> usize {
+    let mut off = 0;
+    for (i, l) in text.split_inclusive('\n').enumerate() {
+        if i + 1 == line {
+            let l_trim = l.trim_end_matches('\n');
+            let mut c = 0;
+            for (n, (bi, _)) in l_trim.char_indices().enumerate() {
+                if n + 1 == col {
+                    return off + bi;
+                }
+                c = bi + l_trim[bi..].chars().next().map_or(0, char::len_utf8);
+            }
+            return off + c.min(l_trim.len());
+        }
+        off += l.len();
+    }
+    text.len()
+}
+
+fn char_index(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
+fn byte_index(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(b, _)| b)
+}
+
+/// Applies editor conveniences after an edit: tabs become four spaces,
+/// a new line copies the previous indentation (plus one level after `{`),
+/// and `}` typed on a blank line dedents. Returns the new cursor (chars).
+pub fn post_edit(before: &str, text: &mut String, cursor: usize) -> usize {
+    let mut cursor = cursor;
+    // Tabs → spaces.
+    if text.contains('\t') {
+        let cb = byte_index(text, cursor);
+        let tabs_before = text[..cb].matches('\t').count();
+        *text = text.replace('\t', "    ");
+        cursor += tabs_before * 3;
+    }
+    let inserted = text.chars().count() as isize - before.chars().count() as isize;
+    if inserted != 1 || cursor == 0 {
+        return cursor;
+    }
+    let cb = byte_index(text, cursor);
+    let typed = text[..cb].chars().last();
+    match typed {
+        Some('\n') => {
+            let line_start = text[..cb - 1].rfind('\n').map_or(0, |p| p + 1);
+            let prev_line = &text[line_start..cb - 1];
+            let mut indent: String = prev_line.chars().take_while(|c| *c == ' ').collect();
+            if prev_line.trim_end().ends_with('{') {
+                indent.push_str("    ");
+            }
+            if !indent.is_empty() {
+                text.insert_str(cb, &indent);
+                cursor += indent.chars().count();
+            }
+        }
+        Some('}') => {
+            let line_start = text[..cb - 1].rfind('\n').map_or(0, |p| p + 1);
+            let before_brace = &text[line_start..cb - 1];
+            if !before_brace.is_empty() && before_brace.chars().all(|c| c == ' ') {
+                let remove = before_brace.len().min(4);
+                text.replace_range(cb - 1 - remove..cb - 1, "");
+                cursor -= remove;
+            }
+        }
+        _ => {}
+    }
+    cursor
+}
+
+/// Draws one script tab.
+pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    if !ui.scripts.contains_key(path) {
+        // The tab survived a restart (saved layout): load the document.
+        open_at(core, ui, path, None);
+        if !ui.scripts.contains_key(path) {
+            widgets::empty_state(u, icons::WARNING, "Script not found", path);
+            return;
+        }
+    }
+    let mut do_save = false;
+    let mut reload = false;
+    let mut keep_mine = false;
+    {
+        let doc = ui.scripts.get_mut(path).expect("document loaded");
+        // Live diagnostics.
+        if doc.text != doc.last_checked {
+            doc.diagnostics = core.check_script_source(path, &doc.text);
+            doc.last_checked = doc.text.clone();
+        }
+        // Toolbar.
+        u.horizontal(|u| {
+            u.label(RichText::new(icons::FILE_CODE).color(PALETTE.text_dim));
+            u.label(RichText::new(path).monospace().color(PALETTE.text_dim));
+            if doc.dirty() {
+                u.label(RichText::new("● unsaved").color(PALETTE.accent).small());
+            }
+            u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                if widgets::icon_text_button(u, icons::FLOPPY_DISK, "Save")
+                    .on_hover_text("Save and compile (Ctrl+S)")
+                    .clicked()
+                {
+                    do_save = true;
+                }
+                if widgets::icon_button(u, icons::MAGNIFYING_GLASS, "Find (Ctrl+F)").clicked() {
+                    doc.find = if doc.find.is_some() {
+                        None
+                    } else {
+                        Some(String::new())
+                    };
+                }
+                if doc.diagnostics.is_empty() {
+                    u.label(
+                        RichText::new(format!("{} No problems", icons::CHECK_CIRCLE))
+                            .color(PALETTE.success),
+                    );
+                } else {
+                    let n = doc.diagnostics.len();
+                    u.label(
+                        RichText::new(format!(
+                            "{} {n} problem{}",
+                            icons::WARNING_CIRCLE,
+                            if n == 1 { "" } else { "s" }
+                        ))
+                        .color(PALETTE.error),
+                    );
+                }
+            });
+        });
+        if doc.conflict {
+            egui::Frame::new()
+                .fill(PALETTE.accent_bg)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .corner_radius(4)
+                .show(u, |u| {
+                    u.horizontal(|u| {
+                        u.label(format!(
+                            "{}  This file changed on disk and you have unsaved edits.",
+                            icons::WARNING
+                        ));
+                        if u.button("Reload from disk").clicked() {
+                            reload = true;
+                        }
+                        if u.button("Keep my version").clicked() {
+                            keep_mine = true;
+                        }
+                    });
+                });
+        }
+    }
+    if reload
+        && let Ok(text) = core.assets.read_string(path)
+        && let Some(doc) = ui.scripts.get_mut(path)
+    {
+        doc.text = text.clone();
+        doc.saved = text;
+        doc.conflict = false;
+    }
+    if keep_mine && let Some(doc) = ui.scripts.get_mut(path) {
+        doc.conflict = false;
+    }
+
+    let editor_id = egui::Id::unique(("script_editor", path));
+    let (ctrl_s, ctrl_f) = u.input(|i| {
+        (
+            i.modifiers.command && i.key_pressed(egui::Key::S),
+            i.modifiers.command && i.key_pressed(egui::Key::F),
+        )
+    });
+    let has_focus = u.ctx().memory(|m| m.has_focus(editor_id));
+    if has_focus && ctrl_s {
+        do_save = true;
+    }
+    let doc = ui.scripts.get_mut(path).expect("document loaded");
+    if has_focus && ctrl_f {
+        doc.find = Some(doc.find.take().unwrap_or_default());
+    }
+    // Find bar.
+    let mut marks: Vec<(usize, usize)> = Vec::new();
+    let mut find_next = false;
+    if let Some(q) = &mut doc.find {
+        u.horizontal(|u| {
+            let r = widgets::search_field(u, q, "Find in file");
+            if r.lost_focus() && u.input(|i| i.key_pressed(egui::Key::Enter)) {
+                find_next = true;
+                r.request_focus();
+            }
+            if u.button("Next").clicked() {
+                find_next = true;
+            }
+        });
+        if !q.is_empty() {
+            let lower = doc.text.to_lowercase();
+            let ql = q.to_lowercase();
+            if lower.len() == doc.text.len() {
+                marks = lower
+                    .match_indices(&ql)
+                    .map(|(i, m)| (i, i + m.len()))
+                    .collect();
+            }
+            u.label(
+                RichText::new(format!(
+                    "{} match{}",
+                    marks.len(),
+                    if marks.len() == 1 { "" } else { "es" }
+                ))
+                .small()
+                .color(PALETTE.text_faint),
+            );
+        }
+    }
+
+    // Diagnostics strip (fixed height so the code never jumps).
+    let strip_h = 64.0;
+    let avail = u.available_height();
+    let code_h = (avail - strip_h - 8.0).max(80.0);
+
+    let font = FontId::monospace(13.0);
+    let row_h = u.fonts_mut(|f| f.row_height(&font));
+    let error_lines: std::collections::BTreeMap<usize, String> = doc
+        .diagnostics
+        .iter()
+        .map(|d| (d.line as usize, d.message.clone()))
+        .collect();
+    let mut goto = doc.goto.take();
+    if find_next && !marks.is_empty() {
+        let cur = egui::TextEdit::load_state(u.ctx(), editor_id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| byte_index(&doc.text, r.primary.index.0))
+            .unwrap_or(0);
+        let next = marks
+            .iter()
+            .find(|(s, _)| *s > cur)
+            .or(marks.first())
+            .copied();
+        if let Some((s, _)) = next {
+            let line = doc.text[..s].matches('\n').count() + 1;
+            let col = doc.text[..s]
+                .rsplit('\n')
+                .next()
+                .map_or(0, |l| l.chars().count())
+                + 1;
+            goto = Some((line, col));
+        }
+    }
+
+    let before = doc.text.clone();
+    let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _wrap: f32| -> Arc<egui::Galley> {
+        let job = highlight(buf.as_str(), font.clone(), &marks);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let mut new_cursor: Option<usize> = None;
+    let mut scroll_to: Option<egui::Rect> = None;
+    egui::ScrollArea::both()
+        .id_salt(("script_scroll", path))
+        .max_height(code_h)
+        .auto_shrink([false, false])
+        .show(u, |u| {
+            u.horizontal_top(|u| {
+                // Gutter.
+                let lines = doc.text.split('\n').count().max(1);
+                let digits = lines.to_string().len().max(3);
+                let gutter_w = digits as f32 * 8.0 + 18.0;
+                let (gutter, _) = u.allocate_exact_size(
+                    egui::vec2(gutter_w, lines as f32 * row_h + 4.0),
+                    egui::Sense::hover(),
+                );
+                let te = egui::TextEdit::multiline(&mut doc.text)
+                    .id(editor_id)
+                    .code_editor()
+                    .lock_focus(true)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(((code_h / row_h) as usize).max(4))
+                    .frame(egui::Frame::NONE)
+                    .layouter(&mut layouter);
+                let out = te.show(u);
+                let cursor_line = out.cursor_range.map(|r| {
+                    let b = byte_index(&doc.text, r.primary.index.0);
+                    doc.text[..b].matches('\n').count() + 1
+                });
+                // Paint the gutter aligned to the galley rows.
+                let painter = u.painter_at(gutter.expand2(egui::vec2(0.0, 2.0)));
+                let top = out.galley_pos.y;
+                for line in 1..=lines {
+                    let y = top + (line - 1) as f32 * row_h;
+                    if y > u.clip_rect().max.y || y + row_h < u.clip_rect().min.y {
+                        continue;
+                    }
+                    let err = error_lines.get(&line);
+                    let color = if err.is_some() {
+                        PALETTE.error
+                    } else if cursor_line == Some(line) {
+                        PALETTE.text
+                    } else {
+                        PALETTE.text_faint
+                    };
+                    painter.text(
+                        egui::pos2(gutter.max.x - 10.0, y + row_h / 2.0),
+                        egui::Align2::RIGHT_CENTER,
+                        line.to_string(),
+                        FontId::monospace(12.0),
+                        color,
+                    );
+                    if err.is_some() {
+                        painter.circle_filled(
+                            egui::pos2(gutter.min.x + 5.0, y + row_h / 2.0),
+                            3.0,
+                            PALETTE.error,
+                        );
+                        // Squiggle under the line.
+                        let x0 = out.galley_pos.x;
+                        let row_w = out
+                            .galley
+                            .rows
+                            .get(line - 1)
+                            .map_or(40.0, |r| r.rect().width())
+                            .max(12.0);
+                        let yb = y + row_h - 1.0;
+                        let mut pts = Vec::new();
+                        let mut x = x0;
+                        let mut up = true;
+                        while x < x0 + row_w {
+                            pts.push(egui::pos2(x, if up { yb - 1.5 } else { yb + 0.5 }));
+                            x += 3.0;
+                            up = !up;
+                        }
+                        u.painter().add(egui::Shape::line(
+                            pts,
+                            egui::Stroke::new(1.0, PALETTE.error),
+                        ));
+                    }
+                }
+                // Hover a gutter error dot / line number for its message.
+                if let Some(p) = u.ctx().pointer_hover_pos()
+                    && gutter.contains(p)
+                {
+                    let line = ((p.y - top) / row_h) as usize + 1;
+                    if let Some(msg) = error_lines.get(&line) {
+                        egui::Tooltip::always_open(
+                            u.ctx().clone(),
+                            u.layer_id(),
+                            egui::Id::unique("gutter_tip"),
+                            egui::PopupAnchor::Pointer,
+                        )
+                        .show(|u| {
+                            u.label(RichText::new(msg).color(PALETTE.error));
+                        });
+                    }
+                }
+                // Editor conveniences.
+                if doc.text != before
+                    && let Some(r) = out.cursor_range
+                {
+                    let c = post_edit(&before, &mut doc.text, r.primary.index.0);
+                    if c != r.primary.index.0
+                        || doc.text.chars().count() != before.chars().count() + 1
+                    {
+                        new_cursor = Some(c);
+                    }
+                }
+                if let Some((line, col)) = goto {
+                    let b = offset_of(&doc.text, line, col);
+                    let ci = char_index(&doc.text, b);
+                    new_cursor = Some(ci);
+                    let y = top + (line.saturating_sub(1)) as f32 * row_h;
+                    scroll_to = Some(egui::Rect::from_min_size(
+                        egui::pos2(out.galley_pos.x, y),
+                        egui::vec2(10.0, row_h),
+                    ));
+                }
+                if let Some(c) = new_cursor {
+                    let mut state = out.state.clone();
+                    state
+                        .cursor
+                        .set_char_range(Some(CCursorRange::one(CCursor::new(c))));
+                    state.store(u.ctx(), editor_id);
+                    if goto.is_some() {
+                        u.memory_mut(|m| m.request_focus(editor_id));
+                    }
+                }
+            });
+            if let Some(r) = scroll_to {
+                u.scroll_to_rect(r, Some(egui::Align::Center));
+            }
+        });
+
+    // Diagnostics strip.
+    let mut jump = None;
+    egui::Frame::new()
+        .fill(PALETTE.bg_deep)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .show(u, |u| {
+            u.set_min_height(strip_h - 8.0);
+            egui::ScrollArea::vertical()
+                .id_salt(("diag", path))
+                .max_height(strip_h - 8.0)
+                .auto_shrink([false, true])
+                .show(u, |u| {
+                    if doc.diagnostics.is_empty() {
+                        u.label(
+                            RichText::new(format!("{}  No problems in this script.", icons::CHECK))
+                                .color(PALETTE.text_faint),
+                        );
+                    }
+                    for d in &doc.diagnostics {
+                        let text = RichText::new(format!(
+                            "{}  Ln {}, Col {}   {}",
+                            icons::WARNING_CIRCLE,
+                            d.line,
+                            d.col,
+                            d.message
+                        ))
+                        .color(PALETTE.error)
+                        .monospace();
+                        if u.add(egui::Label::new(text).sense(egui::Sense::click()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Go to this line")
+                            .clicked()
+                        {
+                            jump = Some((d.line as usize, d.col as usize));
+                        }
+                    }
+                });
+        });
+    if let Some(j) = jump {
+        doc.goto = Some(j);
+    }
+    if do_save {
+        save(core, ui, path);
+    }
+}
+
+/// Tab title for a script ("player.spk ●" when dirty).
+pub fn title(ui: &UiState, path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let dirty = ui.scripts.get(path).is_some_and(ScriptDoc::dirty);
+    format!(
+        "{}  {name}{}",
+        icons::FILE_CODE,
+        if dirty { " ●" } else { "" }
+    )
+}
+
+/// Seconds between disk checks.
+pub const DISK_POLL: Duration = Duration::from_millis(800);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn colors(job: &LayoutJob, source: &str, needle: &str) -> Color32 {
+        let at = source.find(needle).unwrap();
+        job.sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= at && at < s.byte_range.end.0)
+            .map(|s| s.format.color)
+            .unwrap()
+    }
+
+    #[test]
+    fn highlights_keywords_types_hooks_strings_and_comments() {
+        let src = "// hello\nexport var speed: float = 2.0\nfn on_update(dt: float) {\n    print(\"hi\")\n    self.x = 1\n}\n";
+        let job = highlight(src, FontId::monospace(13.0), &[]);
+        let total: String = job
+            .sections
+            .iter()
+            .map(|s| &src[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(total, src, "every byte is covered exactly once");
+        assert_eq!(colors(&job, src, "// hello"), syntax::COMMENT);
+        assert_eq!(colors(&job, src, "export"), syntax::KEYWORD);
+        assert_eq!(colors(&job, src, "float"), syntax::TYPE);
+        assert_eq!(colors(&job, src, "on_update"), syntax::HOOK);
+        assert_eq!(colors(&job, src, "print"), syntax::FUNCTION);
+        assert_eq!(colors(&job, src, "\"hi\""), syntax::STRING);
+        assert_eq!(colors(&job, src, "2.0"), syntax::NUMBER);
+        assert_eq!(colors(&job, src, "self"), syntax::SELF_KW);
+    }
+
+    #[test]
+    fn highlight_survives_garbage_and_unicode() {
+        for src in [
+            "",
+            "@@@ ### \u{1F600}",
+            "fn (((",
+            "\"unterminated",
+            "/* open comment",
+            "é = 1 // ü",
+        ] {
+            let job = highlight(src, FontId::monospace(13.0), &[(0, 1)]);
+            let total: String = job
+                .sections
+                .iter()
+                .map(|s| &src[s.byte_range.start.0..s.byte_range.end.0])
+                .collect();
+            assert_eq!(total, src);
+        }
+    }
+
+    #[test]
+    fn find_marks_split_sections() {
+        let src = "let speed = 1\nspeed = 2\n";
+        let job = highlight(src, FontId::monospace(13.0), &[(4, 9), (14, 19)]);
+        let marked: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background != Color32::TRANSPARENT)
+            .map(|s| &src[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(marked, vec!["speed", "speed"]);
+    }
+
+    #[test]
+    fn auto_indent_and_dedent() {
+        let before = "fn f() {";
+        let mut t = "fn f() {\n".to_string();
+        let c = post_edit(before, &mut t, 9);
+        assert_eq!(t, "fn f() {\n    ");
+        assert_eq!(c, 13);
+        let before = t.clone();
+        let mut t = format!("{before}}}");
+        let c = post_edit(&before, &mut t, 14);
+        assert_eq!(t, "fn f() {\n}");
+        assert_eq!(c, 10);
+        // Keeps indentation of the previous line.
+        let before = "    x = 1";
+        let mut t = "    x = 1\n".to_string();
+        post_edit(before, &mut t, 10);
+        assert_eq!(t, "    x = 1\n    ");
+    }
+
+    #[test]
+    fn tabs_become_spaces() {
+        let before = "a";
+        let mut t = "a\t".to_string();
+        let c = post_edit(before, &mut t, 2);
+        assert_eq!(t, "a    ");
+        assert_eq!(c, 5);
+    }
+
+    #[test]
+    fn offsets_of_lines_and_columns() {
+        let t = "ab\ncdé\nf";
+        assert_eq!(offset_of(t, 1, 1), 0);
+        assert_eq!(offset_of(t, 2, 3), 5);
+        assert_eq!(offset_of(t, 2, 99), 7);
+        assert_eq!(offset_of(t, 9, 1), t.len());
+        assert_eq!(char_index(t, 7), 6);
+    }
+
+    #[test]
+    fn disk_sync_reloads_clean_and_flags_dirty_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script("scripts/a.spk", "fn on_start() {\n}\n", false)
+            .unwrap();
+        core.write_script("scripts/b.spk", "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, "scripts/a.spk");
+        open(&mut core, &mut ui, "scripts/b.spk");
+        ui.scripts
+            .get_mut("scripts/b.spk")
+            .unwrap()
+            .text
+            .push_str("// mine\n");
+        // Make sure the modification time changes.
+        for d in ui.scripts.values_mut() {
+            d.disk_mtime = Some(SystemTime::UNIX_EPOCH);
+        }
+        std::fs::write(dir.path().join("scripts/a.spk"), "// external a\n").unwrap();
+        std::fs::write(dir.path().join("scripts/b.spk"), "// external b\n").unwrap();
+        sync_with_disk(&core, &mut ui);
+        assert_eq!(ui.scripts["scripts/a.spk"].text, "// external a\n");
+        assert!(!ui.scripts["scripts/a.spk"].conflict);
+        assert!(ui.scripts["scripts/b.spk"].conflict);
+        assert!(ui.scripts["scripts/b.spk"].text.contains("// mine"));
+        assert_eq!(dirty_scripts(&ui), vec!["scripts/b.spk".to_string()]);
+    }
+}

@@ -11,3 +11,4 @@ pub mod gui;
 pub mod history;
 pub mod host;
 pub mod rpc;
+pub mod selection;

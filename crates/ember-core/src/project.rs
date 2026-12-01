@@ -206,6 +206,9 @@ pub fn starter_scene() -> SceneFile {
         MeshRenderer::primitive(Primitive::Cube, Material::color(Vec3::new(0.9, 0.3, 0.2))),
     )
     .ok();
+    // Solid by default: a static box collider matching the mesh, so a new
+    // player object collides with it instead of falling through.
+    w.insert(cube, Collider::default()).ok();
     SceneFile::from_world(&w, "Main", SceneSettings::default())
 }
 
@@ -289,6 +292,13 @@ mod tests {
             ProjectManifest::load(dir.path()),
             Err(ProjectError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn starter_cube_is_solid() {
+        let w = starter_scene().to_world().unwrap();
+        let cube = w.find_by_name("Cube").unwrap();
+        assert!(w.has::<Collider>(cube));
     }
 
     #[test]

@@ -69,6 +69,21 @@ impl EngineLog {
             LogLevel::Warn => log::warn!("[{source}] {message}"),
             LogLevel::Error => log::error!("[{source}] {message}"),
         }
+        self.push_quiet(level, source, message)
+    }
+
+    /// Appends an entry *without* forwarding it to the `log` crate. Used when
+    /// copying entries from another `EngineLog` that already forwarded them
+    /// (the editor mirrors the running game's log), so each message reaches
+    /// the terminal exactly once.
+    pub fn push_quiet(
+        &mut self,
+        level: LogLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+    ) -> u64 {
+        let source = source.into();
+        let message = message.into();
         let seq = self.next_seq;
         self.next_seq += 1;
         if self.entries.len() == self.capacity {
