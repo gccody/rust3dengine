@@ -189,6 +189,7 @@ pub fn detect_session_env() -> Vec<(&'static str, String)> {
 
 /// The newest X authority file a desktop session keeps in its runtime
 /// directory (GNOME/Mutter: `.mutter-Xwaylandauth.*`, KDE: `xauth_*`).
+#[cfg(unix)]
 fn find_xauthority(runtime_dir: &Path, uid: u32) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     sorted_names(runtime_dir)
@@ -201,6 +202,11 @@ fn find_xauthority(runtime_dir: &Path, uid: u32) -> Option<PathBuf> {
         })
         .max_by_key(|(t, _)| *t)
         .map(|(_, p)| p)
+}
+
+#[cfg(not(unix))]
+fn find_xauthority(_runtime_dir: &Path, _uid: u32) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(unix)]
