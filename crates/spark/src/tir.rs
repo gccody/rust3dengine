@@ -34,6 +34,11 @@ pub(crate) enum BinOp {
     MulInt,
     DivInt,
     RemInt,
+    BitAndInt,
+    BitOrInt,
+    BitXorInt,
+    ShlInt,
+    ShrInt,
     AddFloat,
     SubFloat,
     MulFloat,
@@ -173,10 +178,11 @@ pub(crate) enum TPlace {
         inner: Box<TPlace>,
         field: u16,
     },
-    /// Entry of a map (`m[k] = v` inserts or replaces).
+    /// Entry of a map (`m[k] = v` inserts or replaces). Boxed so that
+    /// `TPlace` (and every assignment statement) stays as small as before.
     MapEntry {
-        map: TExpr,
-        key: TExpr,
+        map: Box<TExpr>,
+        key: Box<TExpr>,
     },
 }
 
@@ -198,8 +204,8 @@ impl TPlace {
 pub(crate) struct TEnumArm {
     /// Variant tags this arm handles.
     pub(crate) tags: Vec<u32>,
-    /// `(local, payload index)` bindings.
-    pub(crate) bindings: Vec<(LocalId, u16)>,
+    /// `(local, payload index)` bindings, per tag (parallel to `tags`).
+    pub(crate) bindings: Vec<Vec<(LocalId, u16)>>,
     pub(crate) body: Vec<TStmt>,
 }
 
@@ -236,7 +242,7 @@ pub(crate) enum TStmt {
         var: LocalId,
         start: TExpr,
         end: TExpr,
-        step: Option<TExpr>,
+        step: Option<Box<TExpr>>,
         body: Vec<TStmt>,
     },
     ForEach {

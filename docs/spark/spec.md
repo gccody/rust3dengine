@@ -180,10 +180,12 @@ Lexing details:
 
 ```
 +  -  *  /  %  =  ==  !=  <  <=  >  >=  +=  -=  *=  /=  %=
-(  )  {  }  [  ]  ,  .  ..  :  ;  ->  =>  |
+&  |  ^  <<  >>  &=  |=  ^=  <<=  >>=
+(  )  {  }  [  ]  ,  .  ..  :  ;  ->  =>
 ```
 
 `&&`, `||` and `!` are rejected with a hint to use `and`, `or` and `not`.
+`|` is also the separator of `match` alternatives (§7.3).
 
 ### 2.6 Format strings
 
@@ -235,7 +237,8 @@ stmt         = local_decl | if_stmt | while_stmt | for_stmt | match_stmt | block
              | ( "return" [ expr ] | "break" | "continue"
                | expr [ assign_op expr ] ) term ;
 local_decl   = ( "var" | "let" ) ident [ ":" type ] [ "=" expr ] term ;
-assign_op    = "=" | "+=" | "-=" | "*=" | "/=" | "%=" ;
+assign_op    = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+             | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 if_stmt      = "if" hexpr block { "else" "if" hexpr block } [ "else" block ] ;
 while_stmt   = "while" hexpr block ;
 for_stmt     = "for" ident [ "," ident ] "in" hexpr [ ".." hexpr [ "step" hexpr ] ] block ;
@@ -250,8 +253,12 @@ expr         = or_expr ;
 or_expr      = and_expr { "or" and_expr } ;
 and_expr     = not_expr { "and" not_expr } ;
 not_expr     = "not" not_expr | cmp_expr ;
-cmp_expr     = add_expr [ cmp_op add_expr ] ;          (* not chainable *)
+cmp_expr     = bitor_expr [ cmp_op bitor_expr ] ;      (* not chainable *)
 cmp_op       = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+bitor_expr   = bitxor_expr { "|" bitxor_expr } ;
+bitxor_expr  = bitand_expr { "^" bitand_expr } ;
+bitand_expr  = shift_expr { "&" shift_expr } ;
+shift_expr   = add_expr { ( "<<" | ">>" ) add_expr } ;
 add_expr     = mul_expr { ( "+" | "-" ) mul_expr } ;
 mul_expr     = unary_expr { ( "*" | "/" | "%" ) unary_expr } ;
 unary_expr   = "-" unary_expr | postfix_expr ;
@@ -282,13 +289,18 @@ literals.
 | 2 | `and` | left |
 | 3 | `not` (prefix) | — |
 | 4 | `== != < <= > >=` | none (chaining is an error) |
-| 5 | `+ -` | left |
-| 6 | `* / %` | left |
-| 7 | `-` (prefix) | — |
-| 8 | `.field`, `.method(...)`, `[index]`, `f(...)` | left |
+| 5 | `\|` | left |
+| 6 | `^` | left |
+| 7 | `&` | left |
+| 8 | `<< >>` | left |
+| 9 | `+ -` | left |
+| 10 | `* / %` | left |
+| 11 | `-` (prefix) | — |
+| 12 | `.field`, `.method(...)`, `[index]`, `f(...)` | left |
 
 `not a == b` means `not (a == b)`. `a < b < c` is an error; write
-`a < b and b < c`.
+`a < b and b < c`. As in Rust, bitwise operators bind tighter than
+comparisons: `flags & MASK == 0` means `(flags & MASK) == 0`.
 
 Only named functions are callable: `f(x)`, `v.method(x)`, `module.fn(x)`.
 Assignment is a statement, not an expression.
@@ -535,6 +547,14 @@ evaluated before the receiver is passed, so they may read it. `this` is not a
 keyword: outside methods it is an ordinary name (and `self` is still the
 entity).
 
+The receiver is **copied in and written back**: while the method runs,
+`this` is a copy of the place. If the method (or a function it calls)
+replaces the variable, array or map that holds the receiver — for example
+it clears the array whose element the method was called on — writing the
+copy back would undo that change, so the call fails with the runtime error
+"the value holding the receiver of a `mut fn` call was changed while the
+method ran …" instead. Changes the method makes to *other* places are kept.
+
 ### 5.8 Modules and imports
 
 ```spark
@@ -588,6 +608,8 @@ except for the right operand of `and`/`or`.
 |---|---|---|---|---|
 | `int` | `+ - * / %` | `int` | `int` | wrapping two's-complement on overflow; `/` truncates toward zero; `%` has the sign of the dividend; `/` or `%` by zero is a **runtime error**; `i64::MIN / -1` wraps |
 | numeric | `+ - * / %` | numeric | `float` | if either side is `float`; IEEE-754 (`1.0 / 0.0` is `inf`, `0.0 / 0.0` is `NaN`) |
+| `int` | `& \| ^` | `int` | `int` | bitwise and, or, exclusive or (two's complement) |
+| `int` | `<< >>` | `int` | `int` | shift left / arithmetic shift right; bits shifted out are lost (`1 << 63` is the minimum `int`); a count outside `0..=63` is a **runtime error** |
 | `vec2`/`vec3` | `+ - * /` | same | same | component-wise |
 | `vec2`/`vec3` | `* /` | numeric | same | scale |
 | numeric | `*` | `vec2`/`vec3` | vector | scale |
@@ -629,7 +651,7 @@ except for the right operand of `and`/`or`.
 
 ```spark
 x = 1
-x += 2          // also -= *= /= %=
+x += 2          // also -= *= /= %= &= |= ^= <<= >>=
 v.x = 1.0       // component of a local/global vector
 a[i] = 3
 a[i].y += 1.0   // component of an array element
@@ -656,9 +678,15 @@ sub-expressions (array and index, property receiver) are evaluated before
 A compound assignment `p op= e` is `p = p op e` where `p`'s sub-expressions
 are evaluated **once**. For a component of a host property
 (`self.position.y += 1`) this compiles to exactly one getter call, a local
-update, and one setter call. The place is read before `e` is evaluated. The
-result type of `p op e` must equal the type of `p` (`i += 1.5` on an `int` is
-an error).
+update, and one setter call. The result type of `p op e` must equal the type
+of `p` (`i += 1.5` on an `int` is an error).
+
+The place is read before `e` is evaluated, except for fields and components
+when `e` can have side effects (it calls a function or method): then, as
+for plain assignments, `e` is evaluated **first** and the place is read
+after it, so `g.hp += h()` keeps a change `h()` makes to `g.mp`, and
+`arr[0].hp += f()` never writes back a stale copy of an array `f()` shrank
+(an index that became invalid is a runtime error).
 
 ### 7.2 Control flow
 
@@ -724,7 +752,11 @@ match key {
   (`Attack`) it matches any payload. Bindings are immutable and scoped to
   the arm.
 * Value patterns are literals (`3`, `-1`, `"w"`, `true`). `_` matches
-  anything. Alternatives are combined with `|`; they cannot bind values.
+  anything. Alternatives are combined with `|`.
+* Alternatives may bind values if every alternative binds the same names
+  with the same types: `A(x) | B(_, x) => use(x)` binds `x` from whichever
+  variant matched. A name bound in only some alternatives, with different
+  types, or next to `_` is a compile error.
 * **Exhaustiveness**: a match on an enum must cover every variant or have a
   `_` arm; on `bool` both values; on `int` and `str` it needs `_`. A missing
   case is a compile error naming it (with an example arm), so adding a
@@ -841,6 +873,10 @@ seed; identical seeds give identical sequences on every platform.
 | `str` | `len()` | `int`, number of Unicode scalar values |
 | | `contains(s)`, `starts_with(s)`, `ends_with(s)` | `bool` |
 | | `to_upper()`, `to_lower()` | `str` |
+| | `find(s) -> int` | character index of the first occurrence of `s`, or `-1` |
+| | `substring(start: int, end: int) -> str` | characters `start..end` (end excluded); runtime error unless `0 <= start <= end <= len()` |
+| | `replace(from: str, to: str) -> str` | every occurrence of `from` replaced; runtime error if `from` is empty |
+| | `split(sep: str) -> [str]` | the parts between occurrences of `sep` (`"a,,b".split(",")` is `["a", "", "b"]`); runtime error if `sep` is empty |
 | `[T]` | `len()` | `int` |
 | | `push(x: T)` | appends |
 | | `pop() -> T` | removes the last element; runtime error if empty |
@@ -848,6 +884,8 @@ seed; identical seeds give identical sequences on every platform.
 | | `remove(i: int) -> T` | `0 <= i < len`, otherwise runtime error |
 | | `contains(x: T) -> bool` | equality as `==` |
 | | `clear()` | removes all elements |
+| | `copy() -> [T]` | a deep copy: nested arrays and maps (also inside structs and enums) are copied, so changing the copy never changes the original |
+| `[str]` | `join(sep: str) -> str` | the elements with `sep` between them |
 | `{K: V}` | `len()` | `int`, number of entries |
 | | `has(k: K) -> bool` | |
 | | `get(k: K, default: V) -> V` | the value, or `default` if the key is missing |
@@ -855,6 +893,7 @@ seed; identical seeds give identical sequences on every platform.
 | | `remove(k: K) -> bool` | `true` if the key existed |
 | | `keys() -> [K]`, `values() -> [V]` | new arrays, in ascending key order |
 | | `clear()` | removes all entries |
+| | `copy() -> {K: V}` | a deep copy, as for arrays |
 | `entity` | `valid()` | `false` only for the invalid entity handle (the host may override `valid` to check liveness) |
 | | `send(value)` | queues a message for the entity (when the host enables messages) |
 
@@ -929,7 +968,8 @@ Exceeding a compile-time limit produces a diagnostic, never a crash.
 budget. Operations whose work grows with their input additionally cost one
 unit per 64 bytes or elements touched: string concatenation, comparison of
 strings, `len`, `contains`, `starts_with`, `ends_with`, `to_upper`,
-`to_lower`, `int(str)`/`float(str)`, `str(x)`/`print` (by output size),
+`to_lower`, `find`, `substring`, `replace`, `split`, `join`, `copy`,
+`int(str)`/`float(str)`, `str(x)`/`print` (by output size),
 array `insert`, `remove`, `contains` and `clear`. Every string or array the
 script creates (including array growth) is charged against the allocation
 budget. Formatting (`str`, `print`) stops as soon as the result would exceed

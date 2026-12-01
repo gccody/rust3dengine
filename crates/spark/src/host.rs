@@ -177,7 +177,8 @@ fn check_value_type(ty: &Type, what: &str) -> Result<(), RegistryError> {
             "{what} cannot have type `unit`"
         ))),
         Type::Array(e) => check_value_type(e, what),
-        Type::Map(k, v) => {
+        Type::Map(kv) => {
+            let (k, v) = &**kv;
             if !k.is_map_key() {
                 return Err(RegistryError::InvalidType(format!(
                     "map keys must be `int`, `str`, `bool` or `entity`, not `{k}`"

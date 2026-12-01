@@ -81,7 +81,7 @@ pub use types::{EnumType, FieldDef, StructType, Type, VariantDef};
 pub use value::{ArrayRef, EnumValue, INVALID_ENTITY, MapKey, MapRef, StructValue, Value};
 pub use vm::{
     DEFAULT_MESSAGE_LIMIT, MAX_BUFFERED_OUTPUT, MAX_PENDING_MESSAGES, Message, MessageTarget,
-    RuntimeError, TraceFrame, Vm, VmConfig,
+    RuntimeError, TRACE_INNER_FRAMES, TRACE_OUTER_FRAMES, TraceFrame, Vm, VmConfig,
 };
 
 /// Maximum number of diagnostics reported by a single compilation.

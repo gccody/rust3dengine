@@ -19,6 +19,34 @@ use crate::span::Span;
 /// height accepted by the parser.
 pub const MAX_NESTING: u32 = 128;
 
+/// A bitwise operator and its precedence (0 = loosest).
+fn bit_op(t: &TokenKind) -> Option<(BinaryOp, u8)> {
+    Some(match t {
+        TokenKind::Pipe => (BinaryOp::BitOr, 0),
+        TokenKind::Caret => (BinaryOp::BitXor, 1),
+        TokenKind::Amp => (BinaryOp::BitAnd, 2),
+        TokenKind::Shl => (BinaryOp::Shl, 3),
+        TokenKind::Shr => (BinaryOp::Shr, 3),
+        _ => return None,
+    })
+}
+
+/// `true` if the rightmost operand of `e` is a capitalised name (`P`,
+/// `util.P`): what a struct literal's type would be.
+fn ends_with_type_name(e: &Expr) -> bool {
+    let mut e = e;
+    loop {
+        match &e.kind {
+            ExprKind::Binary(_, _, r) | ExprKind::Unary(_, r) => e = r,
+            ExprKind::Ident(name) => return name.starts_with(|c: char| c.is_ascii_uppercase()),
+            ExprKind::Field { field, .. } => {
+                return field.name.starts_with(|c: char| c.is_ascii_uppercase());
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Lexes and parses `source`.
 ///
 /// Returns the (possibly partial) program and all lexical and syntactic
@@ -206,7 +234,31 @@ impl Parser<'_> {
             );
             return Err(Abort);
         }
+        if self.at(&TokenKind::LBrace) && self.struct_body_ahead() && ends_with_type_name(&e) {
+            let span = self.span();
+            self.push_diag(
+                Diagnostic::error(
+                    "struct literals in a condition must be written in parentheses",
+                    span,
+                )
+                .with_note(
+                    "help: `{` after a name here starts the block; write `if (p == P { x: 0 }) { ... }`",
+                ),
+            );
+            return Err(Abort);
+        }
         Ok(e)
+    }
+
+    /// After a header expression, the `{` at the cursor opens what looks
+    /// like a struct literal body (`{ x: ...` or `{ } {`), not a block.
+    fn struct_body_ahead(&self) -> bool {
+        let kind = |i: usize| self.toks.get(self.pos + i).map(|t| &t.kind);
+        matches!(
+            (kind(1), kind(2)),
+            (Some(TokenKind::Ident(_)), Some(TokenKind::Colon))
+                | (Some(TokenKind::RBrace), Some(TokenKind::LBrace))
+        )
     }
 
     fn expect_terminator(&mut self) -> PResult<()> {
@@ -672,7 +724,7 @@ impl Parser<'_> {
                     let member = self.expect_ident("type name after `.`")?;
                     let full = span.to(member.span);
                     return Ok(TypeExpr {
-                        kind: TypeExprKind::Qualified(Ident { name, span }, member),
+                        kind: TypeExprKind::Qualified(Box::new((Ident { name, span }, member))),
                         span: full,
                     });
                 }
@@ -930,6 +982,11 @@ impl Parser<'_> {
                     TokenKind::StarAssign => Some(AssignOp::Mul),
                     TokenKind::SlashAssign => Some(AssignOp::Div),
                     TokenKind::PercentAssign => Some(AssignOp::Rem),
+                    TokenKind::AmpAssign => Some(AssignOp::BitAnd),
+                    TokenKind::PipeAssign => Some(AssignOp::BitOr),
+                    TokenKind::CaretAssign => Some(AssignOp::BitXor),
+                    TokenKind::ShlAssign => Some(AssignOp::Shl),
+                    TokenKind::ShrAssign => Some(AssignOp::Shr),
                     _ => None,
                 };
                 match op {
@@ -991,7 +1048,7 @@ impl Parser<'_> {
         let start = self.expect(&TokenKind::For)?;
         let var = self.expect_ident("loop variable name")?;
         let second = if self.eat(&TokenKind::Comma) {
-            Some(self.expect_ident("second loop variable name")?)
+            Some(Box::new(self.expect_ident("second loop variable name")?))
         } else {
             None
         };
@@ -1002,9 +1059,9 @@ impl Parser<'_> {
             if matches!(self.peek(), TokenKind::Ident(w) if w == "step") {
                 self.bump();
                 ForIter::SteppedRange {
-                    start: first,
-                    end,
-                    step: self.header_expr()?,
+                    start: Box::new(first),
+                    end: Box::new(end),
+                    step: Box::new(self.header_expr()?),
                 }
             } else {
                 ForIter::Range(first, end)
@@ -1270,13 +1327,13 @@ impl Parser<'_> {
     }
 
     fn cmp_expr(&mut self) -> PResult<Expr> {
-        let lhs = self.add_expr()?;
+        let lhs = self.bitor_expr()?;
         let Some(op) = self.cmp_op() else {
             return Ok(lhs);
         };
         self.bump();
         self.skip_newlines();
-        let rhs = self.add_expr()?;
+        let rhs = self.bitor_expr()?;
         let e = self.binary(op, lhs, rhs)?;
         if self.cmp_op().is_some() {
             let span = self.span();
@@ -1287,6 +1344,39 @@ impl Parser<'_> {
             return Err(Abort);
         }
         Ok(e)
+    }
+
+    /// Bitwise operators bind tighter than comparisons and looser than
+    /// arithmetic, from loosest to tightest: `|`, `^`, `&`, `<< >>` (as in
+    /// Rust, so `flags & MASK == 0` means `(flags & MASK) == 0`).
+    ///
+    /// Precedence climbing keeps the common case (no bitwise operator
+    /// after an operand) to a single token check.
+    fn bitor_expr(&mut self) -> PResult<Expr> {
+        let lhs = self.add_expr()?;
+        if bit_op(self.peek()).is_none() {
+            return Ok(lhs);
+        }
+        self.bit_climb(lhs, 0)
+    }
+
+    /// Folds bitwise operators of precedence `min` or higher into `lhs`.
+    /// Recursion is bounded by the four precedence levels.
+    fn bit_climb(&mut self, mut lhs: Expr, min: u8) -> PResult<Expr> {
+        while let Some((op, prec)) = bit_op(self.peek())
+            && prec >= min
+        {
+            self.bump();
+            self.skip_newlines();
+            let mut rhs = self.add_expr()?;
+            while let Some((_, next)) = bit_op(self.peek())
+                && next > prec
+            {
+                rhs = self.bit_climb(rhs, prec + 1)?;
+            }
+            lhs = self.binary(op, lhs, rhs)?;
+        }
+        Ok(lhs)
     }
 
     fn add_expr(&mut self) -> PResult<Expr> {

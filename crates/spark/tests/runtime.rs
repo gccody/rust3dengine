@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use spark::{Instance, Value, Vm, VmConfig};
+use spark::{Instance, TRACE_INNER_FRAMES, TRACE_OUTER_FRAMES, Value, Vm, VmConfig};
 
 #[test]
 fn deep_recursion_is_a_runtime_error_not_a_crash() {
@@ -16,8 +16,36 @@ fn deep_recursion_is_a_runtime_error_not_a_crash() {
         "stack overflow: maximum call depth of 1024 exceeded"
     );
     assert_eq!(e.line(), 2);
-    assert_eq!(e.trace.len(), 1024);
-    assert!(e.trace.iter().all(|f| f.function == "down" && f.line == 2));
+    // 1024 frames: the innermost and outermost are kept, one marker stands
+    // for the rest.
+    assert_eq!(e.trace.len(), TRACE_INNER_FRAMES + 1 + TRACE_OUTER_FRAMES);
+    let marker = &e.trace[TRACE_INNER_FRAMES];
+    assert!(marker.is_omission());
+    let omitted = 1024 - TRACE_INNER_FRAMES - TRACE_OUTER_FRAMES;
+    assert_eq!(marker.function, format!("... {omitted} frames omitted ..."));
+    assert!(
+        e.trace
+            .iter()
+            .filter(|f| !f.is_omission())
+            .all(|f| f.function == "down" && f.line == 2)
+    );
+    let shown = e.render(src);
+    assert_eq!(shown.lines().filter(|l| l.contains("at down")).count(), 32);
+    assert!(shown.contains(&format!("    ... {omitted} frames omitted ...\n")));
+}
+
+#[test]
+fn shallow_traces_are_complete() {
+    // Exactly at the threshold nothing is omitted.
+    let depth = TRACE_INNER_FRAMES + TRACE_OUTER_FRAMES + 1;
+    let src = format!(
+        "fn down(n: int) -> int {{\n    if n == {} {{ return 10 / (n - n) }}\n    return down(n + 1)\n}}\n",
+        depth - 1
+    );
+    let mut h = Harness::new(&src);
+    let e = h.call("down", &[Value::Int(0)]).unwrap_err();
+    assert_eq!(e.trace.len(), depth);
+    assert!(e.trace.iter().all(|f| !f.is_omission()));
 }
 
 #[test]

@@ -26,6 +26,68 @@ fn int_arithmetic() {
 }
 
 #[test]
+fn bitwise_operators() {
+    assert_eq!(eval_int("12 & 10"), 8);
+    assert_eq!(eval_int("12 | 3"), 15);
+    assert_eq!(eval_int("12 ^ 10"), 6);
+    assert_eq!(eval_int("1 << 62"), 1 << 62);
+    assert_eq!(eval_int("1 << 63"), i64::MIN);
+    assert_eq!(eval_int("-16 >> 2"), -4);
+    assert_eq!(eval_int("-1 & 255"), 255);
+    // Precedence as in Rust: shifts > & > ^ > | > comparisons, and
+    // arithmetic binds tighter than all of them.
+    // 1 | (6 ^ (3 & (5 << 1))) == 5; left to right it would be 8.
+    assert_eq!(eval_int("1 | 6 ^ 3 & 5 << 1"), 5);
+    assert_eq!(eval_int("1 << 2 + 1"), 8);
+    assert!(eval_bool("6 & 4 == 4"));
+    assert!(eval_bool("not (5 & 2 != 0) and 5 | 2 == 7"));
+    // Not constant-folded: the same results at run time.
+    assert_eq!(
+        run_body(
+            "int",
+            "var flags = 0\nlet a = 3\nflags |= 1 << a\nflags |= 1\nflags &= 15\nflags ^= 2\nflags <<= 2\nflags >>= 1\nreturn flags"
+        ),
+        Value::Int(((((1 << 3) | 1) & 15) ^ 2) << 2 >> 1)
+    );
+    // Shift counts outside 0..=63 are runtime errors, never folded away.
+    for body in [
+        "let n = 64\nreturn 1 << n",
+        "let n = -1\nreturn 1 >> n",
+        "return 1 << 64",
+    ] {
+        let e = run_err("int", body);
+        assert!(
+            e.message.contains("shift count") && e.message.contains("out of range"),
+            "{body}: {}",
+            e.message
+        );
+    }
+    // Only `int`s; booleans get a hint towards `and`/`or`.
+    let d = assert_error(
+        "fn f() -> bool { return true & false }",
+        "operator `&` cannot be applied to types `bool` and `bool`",
+        1,
+        25,
+    );
+    assert!(d.notes.iter().any(|n| n.contains("use `and` for booleans")));
+    let d = assert_error(
+        "fn f() -> float { return 1.5 | 2.0 }",
+        "operator `|` cannot be applied to types `float` and `float`",
+        1,
+        26,
+    );
+    assert!(d.notes.iter().any(|n| n.contains("`int`s only")));
+    // `|` still separates match alternatives.
+    assert_eq!(
+        run_body(
+            "int",
+            "var r = 0\nmatch 2 | 1 {\n 1 | 3 => r = 1\n _ => r = 2\n}\nreturn r"
+        ),
+        Value::Int(1)
+    );
+}
+
+#[test]
 fn int_overflow_wraps() {
     assert_eq!(eval_int("9223372036854775807 + 1"), i64::MIN);
     assert_eq!(eval_int("-9223372036854775808"), i64::MIN);
@@ -185,6 +247,95 @@ fn strings() {
         ),
         Value::str("012")
     );
+}
+
+#[test]
+fn string_search_slicing_and_splitting() {
+    // Indices count characters, not bytes.
+    assert_eq!(eval_int("\"héllo wörld\".find(\"wö\")"), 6);
+    assert_eq!(eval_int("\"abc\".find(\"\")"), 0);
+    assert_eq!(eval_int("\"abc\".find(\"x\")"), -1);
+    assert_eq!(eval_str("\"héllo\".substring(1, 4)"), "éll");
+    assert_eq!(eval_str("\"abc\".substring(3, 3)"), "");
+    assert_eq!(eval_str("\"a-b-c\".replace(\"-\", \"+=\")"), "a+=b+=c");
+    assert_eq!(eval_str("\"aaa\".replace(\"aa\", \"b\")"), "ba");
+    assert_eq!(
+        eval("[str]", "\"a,,b\".split(\",\")"),
+        Value::array(vec![Value::str("a"), Value::str(""), Value::str("b")])
+    );
+    assert_eq!(
+        eval("[str]", "\"\".split(\",\")"),
+        Value::array(vec![Value::str("")])
+    );
+    assert_eq!(eval_str("[\"x\", \"y\", \"z\"].join(\", \")"), "x, y, z");
+    assert_eq!(
+        run_body("str", "let empty: [str] = []\nreturn empty.join(\",\")"),
+        Value::str("")
+    );
+    assert_eq!(eval_str("\"a b c\".split(\" \").join(\"\")"), "abc");
+    for (body, msg) in [
+        (
+            "return \"abc\".substring(2, 1)",
+            "substring range 2..1 out of bounds for a string of 3 characters",
+        ),
+        (
+            "return \"abc\".substring(-1, 2)",
+            "substring range -1..2 out of bounds",
+        ),
+        (
+            "return \"abc\".substring(0, 4)",
+            "substring range 0..4 out of bounds",
+        ),
+        (
+            "return \"abc\".replace(\"\", \"x\")",
+            "replace: the text to replace must not be empty",
+        ),
+        (
+            "return str(\"abc\".split(\"\"))",
+            "split: the separator must not be empty",
+        ),
+    ] {
+        let e = run_err("str", body);
+        assert!(e.message.contains(msg), "{body}: {}", e.message);
+    }
+    // `join` is only defined on `[str]`.
+    assert_error(
+        "fn f() -> str { return [1, 2].join(\",\") }",
+        "unknown method `join` on type `[int]`",
+        1,
+        31,
+    );
+}
+
+#[test]
+fn string_builders_respect_the_allocation_budget() {
+    let src = "fn grow() -> int {\n var s = \"ab\"\n for i in 0..40 { s = s.replace(\"a\", \"aa\") }\n return s.len()\n}\n\
+               fn many() -> int { return \"x,\".replace(\"x\", \"\").split(\",\").len() }";
+    let mut h = Harness::new(src);
+    h.vm.config_mut().max_allocation_bytes = Some(1 << 20);
+    let e = h.call("grow", &[]).unwrap_err();
+    assert!(
+        e.message.contains("memory limit exceeded") || e.message.contains("string too large"),
+        "{}",
+        e.message
+    );
+    assert_eq!(h.call_ok("many", &[]), Value::Int(2));
+}
+
+#[test]
+fn copy_is_deep_for_arrays_and_maps() {
+    let src = "struct Bag { items: [int] }\n\
+        fn f() -> str {\n\
+         var a = [[1], [2]]\n let b = a.copy()\n a[0].push(9)\n a.push([3])\n\
+         var m: {str: Bag} = {\"k\": Bag { items: [1] }}\n let n = m.copy()\n m[\"k\"].items.push(5)\n\
+         var shared = a\n shared.push([4])\n\
+         return f\"{b} {n[\"k\"].items} {a.len()}\"\n}\n\
+        fn budget() -> int {\n var big: [int] = []\n for i in 0..2000 { big.push(i) }\n var copies: [[int]] = []\n for i in 0..100 { copies.push(big.copy()) }\n return copies.len()\n}";
+    let mut h = Harness::new(src);
+    assert_eq!(h.call_ok("f", &[]), Value::str("[[1], [2]] [1] 4"));
+    h.vm.config_mut().max_allocation_bytes = Some(1 << 20);
+    let e = h.call("budget", &[]).unwrap_err();
+    assert!(e.message.contains("memory limit exceeded"), "{}", e.message);
 }
 
 #[test]

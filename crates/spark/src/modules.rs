@@ -19,7 +19,7 @@
 use crate::ast::{Ident, Program};
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 
@@ -184,7 +184,15 @@ impl Graph {
     /// diagnostics. Warnings of imported modules are dropped (they are
     /// reported when the module itself is compiled).
     pub(crate) fn into_root_diagnostics(mut self) -> Vec<Diagnostic> {
+        // Per unit: the units with errors of their own that it reaches
+        // (itself included), so that a broken module imported along two
+        // paths is listed once.
+        let mut origins: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); self.units.len()];
+        let mut listed: BTreeSet<usize> = BTreeSet::new();
         for &u in &self.order {
+            if self.units[u].diags.iter().any(Diagnostic::is_error) {
+                origins[u].insert(u);
+            }
             let imports = self.units[u].imports.clone();
             for imp in imports {
                 let target = &self.units[imp.target];
@@ -193,6 +201,25 @@ impl Graph {
                 if errors.is_empty() {
                     continue;
                 }
+                let reached = origins[imp.target].clone();
+                origins[u].extend(reached.iter().copied());
+                if u == 0 && !reached.is_empty() && reached.is_subset(&listed) {
+                    let first = reached.iter().next().copied().unwrap_or(imp.target);
+                    let d = Diagnostic::error(
+                        format!("imported module `{}` has an error", target.path),
+                        imp.span,
+                    )
+                    .with_note(format!(
+                        "it imports `{}`, whose errors are listed above",
+                        self.units[first].path
+                    ));
+                    self.units[u].diags.push(d);
+                    continue;
+                }
+                if u == 0 {
+                    listed.extend(reached);
+                }
+                let target = &self.units[imp.target];
                 let mut d = Diagnostic::error(
                     format!(
                         "imported module `{}` has {}",
@@ -277,7 +304,9 @@ pub(crate) fn load(
             program: root_program,
             imports: Vec::new(),
             diags: root_diags,
-            hash: source_hash(root_source),
+            // Only the hashes of imported modules are reported; hashing the
+            // root would cost a pass over the whole source.
+            hash: 0,
         }],
         by_path: HashMap::from([(path, 0)]),
         stack: vec![0],

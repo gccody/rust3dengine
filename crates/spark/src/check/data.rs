@@ -198,6 +198,31 @@ impl<'r, C> Checker<'r, C> {
                 })
             }
             StaticPath::Type(NamedType::Struct(s)) => {
+                let ty = Type::Struct(Rc::clone(&s));
+                let example = s
+                    .fields
+                    .first()
+                    .map_or_else(String::new, |f| format!(" {}: ... ", f.name));
+                let help = if self.lookup_method(&ty, &method.name).is_some() {
+                    format!(
+                        "help: `{m}` is a method: create a value with `{n} {{{example}}}` and call `value.{m}(...)`",
+                        n = s.name,
+                        m = method.name
+                    )
+                } else if matches!(
+                    &*method.name,
+                    "new" | "create" | "make" | "init" | "default"
+                ) {
+                    format!(
+                        "help: Spark has no constructors; create a value with a struct literal: `{} {{{example}}}` (omitted fields take their defaults)",
+                        s.name
+                    )
+                } else {
+                    format!(
+                        "help: `{}` has no method `{}`; create values with `{} {{{example}}}`",
+                        s.name, method.name, s.name
+                    )
+                };
                 self.push_diag(
                     Diagnostic::error(
                         format!(
@@ -206,10 +231,7 @@ impl<'r, C> Checker<'r, C> {
                         ),
                         span,
                     )
-                    .with_note(format!(
-                        "help: create a value with `{} {{ ... }}` and call `value.{}(...)`",
-                        s.name, method.name
-                    )),
+                    .with_note(help),
                 );
                 for a in args {
                     let _ = self.check_expr(a, None);
@@ -290,6 +312,17 @@ impl<'r, C> Checker<'r, C> {
                         .collect(),
                     _ => Vec::new(),
                 };
+                if path.len() == 1
+                    && let Some(q) = self.imported_member(&last.name, super::decl::Member::Type)
+                {
+                    self.push_diag(
+                        Diagnostic::error(format!("unknown struct `{display}`"), last.span)
+                            .with_note(format!(
+                                "help: did you mean `{q}`? Imported names need their module prefix"
+                            )),
+                    );
+                    return None;
+                }
                 let suggestion = did_you_mean(&last.name, cands.iter().map(String::as_str));
                 self.push_diag(with_suggestion(
                     Diagnostic::error(format!("unknown struct `{display}`"), last.span),
@@ -384,7 +417,7 @@ impl<'r, C> Checker<'r, C> {
         span: Span,
     ) -> TExpr {
         let expected = match expected {
-            Some(Type::Map(k, v)) => Some(((**k).clone(), (**v).clone())),
+            Some(Type::Map(kv)) => Some((**kv).clone()),
             _ => None,
         };
         if entries.is_empty() {

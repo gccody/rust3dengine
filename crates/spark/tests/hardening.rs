@@ -336,11 +336,12 @@ fn compound_case() -> vec3 { v = vec3(1, 2, 3)\n v.x += reset_v()\n return v }
     );
     h.call_ok("property_case", &[]);
     assert_eq!(h.world.positions[&SELF], Vec3::new(3.0, 5.0, 5.0));
-    // Compound assignment reads the place first (documented): 1 + 1 = 2,
-    // stored over the reset vector's other components.
+    // A compound assignment to a component evaluates a right-hand side with
+    // side effects first too, so the reset of the other components
+    // survives: 9 + 1 = 10.
     assert_eq!(
         h.call_ok("compound_case", &[]),
-        Value::Vec3(Vec3::new(2.0, 2.0, 3.0))
+        Value::Vec3(Vec3::new(10.0, 9.0, 9.0))
     );
 }
 

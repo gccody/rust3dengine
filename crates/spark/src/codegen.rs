@@ -506,9 +506,19 @@ impl FnGen {
                 rhs,
                 span,
             } => {
+                // For a field or component, a right-hand side with side
+                // effects runs first: the containing value is read after it,
+                // so changes it makes to sibling fields (or to the array
+                // holding the value) are not overwritten by a stale copy.
+                let rhs_first =
+                    matches!(place, TPlace::Comp { .. } | TPlace::Field { .. }) && has_effects(rhs);
+                let pre = rhs_first.then(|| self.expr_any(rhs));
                 let ep = self.eval_place(place, *span);
                 let cur = self.load(&ep, *span);
-                self.binop_with(*op, cur, cur, rhs, *span);
+                match pre {
+                    Some(r) => self.binop(*op, cur, cur, r, *span),
+                    None => self.binop_with(*op, cur, cur, rhs, *span),
+                }
                 if !matches!(ep, EPlace::Local(_)) {
                     self.store(&ep, cur, *span);
                 }
@@ -737,25 +747,43 @@ impl FnGen {
         let mut targets: Vec<Option<u32>> = vec![None; n];
         let mut end_jumps = Vec::new();
         for arm in arms {
-            let start = self.here();
-            for &tag in &arm.tags {
+            // One register per bound name, shared by all alternatives.
+            let mut seen: Vec<LocalId> = Vec::new();
+            for binds in &arm.bindings {
+                for &(local, _) in binds {
+                    if !seen.contains(&local) {
+                        seen.push(local);
+                        let r = self.alloc();
+                        self.locals.insert(local, r);
+                    }
+                }
+            }
+            // Without bindings every tag enters the body directly; with
+            // them each tag gets a prologue loading its own payload fields
+            // (`A(x) | B(_, x)` read different fields) and jumping to it.
+            // The last prologue falls through into the body.
+            let has_bindings = arm.bindings.iter().any(|b| !b.is_empty());
+            let mut prologue_jumps = Vec::new();
+            for (k, &tag) in arm.tags.iter().enumerate() {
+                let start = self.here();
+                if has_bindings {
+                    for &(local, field) in arm.bindings.get(k).map_or(&[][..], Vec::as_slice) {
+                        let dst = self.local(local);
+                        self.emit(Instr::GetField { dst, src: v, field }, span);
+                    }
+                    if k + 1 < arm.tags.len() {
+                        prologue_jumps.push(self.emit(Instr::Jump { target: 0 }, span));
+                    }
+                }
                 if let Some(slot) = targets.get_mut(tag as usize)
                     && slot.is_none()
                 {
                     *slot = Some(start);
                 }
             }
-            for &(local, field) in &arm.bindings {
-                let r = self.alloc();
-                self.locals.insert(local, r);
-                self.emit(
-                    Instr::GetField {
-                        dst: r,
-                        src: v,
-                        field,
-                    },
-                    span,
-                );
+            let body = self.here();
+            for j in prologue_jumps {
+                self.patch(j, body);
             }
             self.stmts(&arm.body);
             self.next_reg = arms_mark;
@@ -1249,6 +1277,15 @@ impl FnGen {
             TExprKind::CallMut { func, place, args } => {
                 self.clear = true;
                 let ep = self.eval_place(place, span);
+                // The receiver is copied in and written back. If it lives in
+                // a global, array or map, remember the containing value so a
+                // change made to it during the call is detected instead of
+                // being overwritten by the write-back.
+                let snapshot = root_slot(&ep).map(|root| {
+                    let r = self.alloc();
+                    self.load_into(root, r, span);
+                    (root, r)
+                });
                 let base = self.alloc_n(args.len() + 1);
                 let detached = place.is_local_rooted();
                 // Arguments first: they may read the receiver, which is
@@ -1277,6 +1314,11 @@ impl FnGen {
                     },
                     span,
                 );
+                if let Some((root, before)) = snapshot {
+                    let now = self.alloc();
+                    self.load_into(root, now, span);
+                    self.emit(Instr::CheckSame { a: before, b: now }, span);
+                }
                 self.store_impl(&ep, base, detached, span);
             }
             TExprKind::CallHost(import, args) => {
@@ -1509,6 +1551,11 @@ impl FnGen {
             B::MulInt => Instr::MulInt { dst, a, b },
             B::DivInt => Instr::DivInt { dst, a, b },
             B::RemInt => Instr::RemInt { dst, a, b },
+            B::BitAndInt => Instr::BitAnd { dst, a, b },
+            B::BitOrInt => Instr::BitOr { dst, a, b },
+            B::BitXorInt => Instr::BitXor { dst, a, b },
+            B::ShlInt => Instr::Shl { dst, a, b },
+            B::ShrInt => Instr::Shr { dst, a, b },
             B::AddFloat => Instr::AddFloat { dst, a, b },
             B::SubFloat => Instr::SubFloat { dst, a, b },
             B::MulFloat => Instr::MulFloat { dst, a, b },
@@ -1550,6 +1597,50 @@ impl FnGen {
             }
         };
         self.emit(instr, span);
+    }
+}
+
+/// The global, array element or map entry that (transitively) contains a
+/// place, if any (locals and host properties have none).
+fn root_slot(p: &EPlace) -> Option<&EPlace> {
+    match p {
+        EPlace::Global(_) | EPlace::Index { .. } | EPlace::MapEntry { .. } => Some(p),
+        EPlace::Field { inner, .. } | EPlace::Comp { inner, .. } => root_slot(inner),
+        EPlace::Local(_) | EPlace::Prop { .. } => None,
+    }
+}
+
+/// Returns `true` if evaluating `e` may have side effects (calls of script,
+/// host or impure builtin functions, messages, `print`).
+fn has_effects(e: &TExpr) -> bool {
+    let any = |v: &[TExpr]| v.iter().any(has_effects);
+    match &e.kind {
+        TExprKind::Call(..)
+        | TExprKind::CallHost(..)
+        | TExprKind::CallMut { .. }
+        | TExprKind::Send(..)
+        | TExprKind::Broadcast(..)
+        | TExprKind::Print(..) => true,
+        TExprKind::CallBuiltin(b, args) => !b.is_pure() || any(args),
+        TExprKind::Const(_)
+        | TExprKind::Local(_)
+        | TExprKind::Global(_)
+        | TExprKind::SelfEntity
+        | TExprKind::Error => false,
+        TExprKind::IntToFloat(a)
+        | TExprKind::Unary(_, a)
+        | TExprKind::Comp(a, _)
+        | TExprKind::Field(a, _) => has_effects(a),
+        TExprKind::Binary(_, a, b)
+        | TExprKind::And(a, b)
+        | TExprKind::Or(a, b)
+        | TExprKind::Index(a, b)
+        | TExprKind::MapGet(a, b) => has_effects(a) || has_effects(b),
+        TExprKind::Array(v)
+        | TExprKind::NewStruct(_, v)
+        | TExprKind::NewVariant(_, _, v)
+        | TExprKind::Format(v) => any(v),
+        TExprKind::NewMap(pairs) => pairs.iter().any(|(k, v)| has_effects(k) || has_effects(v)),
     }
 }
 

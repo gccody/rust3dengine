@@ -158,7 +158,7 @@ pub enum TypeExprKind {
     /// A named type such as `float`, `vec3` or a struct/enum name.
     Named(String),
     /// A type from an imported module: `util.Point`.
-    Qualified(Ident, Ident),
+    Qualified(Box<(Ident, Ident)>),
     /// An array type `[T]`.
     Array(Box<TypeExpr>),
     /// A map type `{K: V}`.
@@ -241,6 +241,16 @@ pub enum AssignOp {
     Div,
     /// `%=`
     Rem,
+    /// `&=`
+    BitAnd,
+    /// `|=`
+    BitOr,
+    /// `^=`
+    BitXor,
+    /// `<<=`
+    Shl,
+    /// `>>=`
+    Shr,
 }
 
 impl AssignOp {
@@ -254,6 +264,11 @@ impl AssignOp {
             AssignOp::Mul => BinaryOp::Mul,
             AssignOp::Div => BinaryOp::Div,
             AssignOp::Rem => BinaryOp::Rem,
+            AssignOp::BitAnd => BinaryOp::BitAnd,
+            AssignOp::BitOr => BinaryOp::BitOr,
+            AssignOp::BitXor => BinaryOp::BitXor,
+            AssignOp::Shl => BinaryOp::Shl,
+            AssignOp::Shr => BinaryOp::Shr,
         })
     }
 
@@ -267,6 +282,11 @@ impl AssignOp {
             AssignOp::Mul => "*=",
             AssignOp::Div => "/=",
             AssignOp::Rem => "%=",
+            AssignOp::BitAnd => "&=",
+            AssignOp::BitOr => "|=",
+            AssignOp::BitXor => "^=",
+            AssignOp::Shl => "<<=",
+            AssignOp::Shr => ">>=",
         }
     }
 }
@@ -276,14 +296,14 @@ impl AssignOp {
 pub enum ForIter {
     /// `start..end` (exclusive integer range).
     Range(Expr, Expr),
-    /// `start..end step k`.
+    /// `start..end step k` (boxed: rare, and it keeps statements small).
     SteppedRange {
         /// First value.
-        start: Expr,
+        start: Box<Expr>,
         /// Exclusive bound.
-        end: Expr,
+        end: Box<Expr>,
         /// Increment (may be negative, must not be zero).
-        step: Expr,
+        step: Box<Expr>,
     },
     /// Iteration over the elements of an array or the entries of a map.
     Each(Expr),
@@ -375,7 +395,7 @@ pub enum StmtKind {
         /// maps).
         var: Ident,
         /// Second loop variable: the element (arrays) or value (maps).
-        second: Option<Ident>,
+        second: Option<Box<Ident>>,
         /// What is iterated.
         iter: ForIter,
         /// Loop body.
@@ -436,6 +456,16 @@ pub enum BinaryOp {
     And,
     /// `or` (short-circuit)
     Or,
+    /// `&` (bitwise and of `int`s)
+    BitAnd,
+    /// `|` (bitwise or of `int`s)
+    BitOr,
+    /// `^` (bitwise exclusive or of `int`s)
+    BitXor,
+    /// `<<` (shift left; the count must be in `0..=63`)
+    Shl,
+    /// `>>` (arithmetic shift right; the count must be in `0..=63`)
+    Shr,
 }
 
 impl BinaryOp {
@@ -456,6 +486,11 @@ impl BinaryOp {
             BinaryOp::Ge => ">=",
             BinaryOp::And => "and",
             BinaryOp::Or => "or",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
         }
     }
 

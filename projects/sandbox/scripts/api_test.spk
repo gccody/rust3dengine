@@ -20,6 +20,7 @@ var mix_pos = 0.0
 
 // Spark language features (modules, structs, enums, maps, messages).
 enum Phase { Boot, Running(int), Done }
+enum Reading { Temp(int), Depth(str, int), Off }
 var phase = Phase.Boot
 var pings = 0
 var pongs = 0
@@ -59,6 +60,31 @@ fn language_features() {
         Running(n) => seen = n
     }
     check(seen == 3 and str(phase) == "Phase.Running(3)", "enum: payload match")
+    var either = 0
+    match Reading.Depth("m", 4) {
+        Temp(v) | Depth(_, v) => either = v
+        Off => either = -1
+    }
+    check(either == 4, "enum: or-pattern bindings")
+    // Strings and copies.
+    let csv = "hp=70;name=Ada"
+    let parts = csv.split(";")
+    check(parts.len() == 2 and parts[1] == "name=Ada", "str.split")
+    check(csv.find("name") == 6 and csv.find("zzz") == -1, "str.find")
+    check(csv.substring(3, 5) == "70", "str.substring")
+    check(csv.replace("=", ": ") == "hp: 70;name: Ada", "str.replace")
+    check(parts.join(" & ") == "hp=70 & name=Ada", "[str].join")
+    var mask = 1 << 3
+    mask |= 1
+    mask ^= 3
+    check(mask == 10 and mask & 8 != 0 and (mask >> 1) == 5 and (6 & 3 | 8) == 10, "bitwise operators")
+    var original = [[1], [2]]
+    var snapshot = original.copy()
+    original[0].push(9)
+    var table: {str: [int]} = {"a": [1]}
+    let table_copy = table.copy()
+    table["a"].push(2)
+    check(snapshot[0].len() == 1 and table_copy["a"].len() == 1, "array/map copy() is deep")
     // Maps.
     scores["b"] = 2
     scores["a"] = 1

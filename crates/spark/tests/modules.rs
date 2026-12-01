@@ -297,15 +297,16 @@ fn hot_reload_migrates_changed_struct_layouts() {
     migrated.sort();
     assert_eq!(migrated, vec!["list", "mode", "stats"]);
     assert!(report.reset.is_empty(), "{report:?}");
-    assert!(
-        report.notes.iter().any(|n| n == "`stats.armor` was added"),
-        "{report:?}"
-    );
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n == "`stats.name` was reset (its type changed to `[int]`)"),
+    // One note per variable, each change described once per type (not once
+    // per array element).
+    assert_eq!(
+        report.notes,
+        vec![
+            "`stats`: `Stats.armor` was added; `Stats.name` was reset (its type changed to `[int]`)"
+                .to_string(),
+            "`list`: `Stats.armor` was added; `Stats.name` was reset (its type changed to `[int]`)"
+                .to_string(),
+        ],
         "{report:?}"
     );
     assert_eq!(
@@ -336,7 +337,7 @@ fn hot_reload_migrates_changed_struct_layouts() {
         report
             .notes
             .iter()
-            .any(|n| n == "`stats.armor` was removed"),
+            .any(|n| n.starts_with("`stats`:") && n.contains("`Stats.armor` was removed")),
         "{report:?}"
     );
     assert_eq!(inst3.get_global("mode").unwrap().to_string(), "Mode.Fly");
