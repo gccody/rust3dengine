@@ -22,6 +22,9 @@ pub struct Time {
     /// removes the judder of a camera riding a physics body on displays
     /// faster than the physics rate.
     pub fixed_alpha: f64,
+    /// Real (unscaled, clamped) seconds since the previous frame: keeps pause menus and UI
+    /// animations running while `time_scale` is 0.
+    pub unscaled_delta: f64,
 }
 
 impl Default for Time {
@@ -34,6 +37,7 @@ impl Default for Time {
             time_scale: 1.0,
             max_delta: 0.25,
             fixed_alpha: 0.0,
+            unscaled_delta: 0.0,
         }
     }
 }
@@ -46,6 +50,7 @@ impl Time {
         } else {
             0.0
         };
+        self.unscaled_delta = real;
         self.delta = real * self.time_scale.max(0.0);
         self.elapsed += self.delta;
         self.frame += 1;
@@ -135,6 +140,7 @@ mod tests {
         };
         t.advance(0.1);
         assert_eq!(t.delta, 0.0);
+        assert_eq!(t.unscaled_delta, 0.1);
         t.time_scale = 2.0;
         t.advance(0.1);
         assert!((t.delta - 0.2).abs() < 1e-12);

@@ -5,24 +5,35 @@
 //! an [`AnimationPlayer`] that lives in the running game, not in the component, so scripts and
 //! RPC clients can drive it while scenes stay clean.
 //!
-//! [`update`] runs once per frame after the scripts' `on_update` and before global transforms
-//! are recomputed (see `Simulation::frame`): it advances the players by the frame's `dt`
-//! (deterministic under fixed stepping), collects the animation events crossed, applies root
-//! motion and writes the blended pose into the bound entities' `Transform`s and
-//! [`MorphWeights`]. Entities are visited in ascending id order and poses are applied in node
-//! order, so a run is reproducible. Bound entities that were destroyed are skipped, never
-//! touched.
+//! [`update`] runs once per frame after the scripts' `on_update` and before `on_late_update`
+//! and the global transform refresh (see `Simulation::frame`): it advances the players by the
+//! frame's `dt` (deterministic under fixed stepping), collects the animation events crossed,
+//! computes (and unless manual, applies) root motion and writes the blended pose into the
+//! bound entities' `Transform`s and [`MorphWeights`]. Entities are visited in ascending id
+//! order and poses are applied in node order, so a run is reproducible. Bound entities that
+//! were destroyed are skipped, never touched.
+//!
+//! When a runtime is created its node bindings are checked against the asset (node count
+//! and entity names): a re-exported model whose hierarchy changed is reported in the engine
+//! log and rebound by node name where possible, and the skins under it are rebound too.
+//!
+//! The per-frame path is allocation free once warmed up: each runtime keeps its pose buffer,
+//! its sorted event markers per clip and its bindings, and only animation events allocate
+//! (their names).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use ember_animation::{
     AnimationPlayer, BlendMode, Channel, Clip, ClipError, EvalOptions, EventMarker, Interpolation,
-    NodePose, Pose, Property, RestPose, crossed_events, evaluate, root_motion_delta, wrap_time,
+    Pose, PoseBuffer, Property, RestPose, crossed_ordered, evaluate, evaluate_into, marker_order,
+    root_motion_delta, root_motion_yaw_delta, wrap_time,
 };
 use ember_core::assets::{AssetSource, resolve_relative};
-use ember_core::glam::Vec3;
-use ember_core::{Animator, EntityId, MorphWeights, Transform, World, world::Uid};
+use ember_core::glam::{Affine3A, Quat, Vec3};
+use ember_core::{
+    AnimationEvent, Animator, EntityId, MorphWeights, Skin, Transform, World, world::Uid,
+};
 use ember_renderer::gltf_import::{
     GltfAnimation, GltfAnimationPath, GltfInterpolation, GltfScene, ParseOptions,
     parse_gltf_with_options,
@@ -37,20 +48,26 @@ const LOG_SOURCE: &str = "animation";
 /// Playback speeds are clamped to `[-MAX_SPEED, MAX_SPEED]`.
 pub const MAX_SPEED: f32 = 100.0;
 
-/// The clips and rest pose of one glTF asset.
+/// The clips, rest pose, hierarchy and skins of one glTF asset.
 #[derive(Debug)]
 pub struct ClipLibrary {
     clips: Vec<Clip>,
     rest: Vec<RestPose>,
     node_names: Vec<String>,
+    node_parents: Vec<Option<usize>>,
+    /// Joint node indices of every skin.
+    skins: Vec<Vec<usize>>,
+    /// The (valid) skin of each node's mesh.
+    node_skins: Vec<Option<usize>>,
     root_motion_node: Option<usize>,
     warnings: Vec<String>,
 }
 
 impl ClipLibrary {
     /// Builds the library of an imported scene. Animations that fail validation (no
-    /// channels, zero length, a channel targeting a missing node, malformed keyframes) are
-    /// skipped and reported in [`Self::warnings`]; so are duplicate clip names.
+    /// channels, a channel targeting a missing node, malformed keyframes) are skipped and
+    /// reported in [`Self::warnings`]; so are duplicate clip names and the import's own
+    /// warnings (e.g. ignored skins).
     #[must_use]
     pub fn from_scene(scene: &GltfScene) -> Self {
         let rest: Vec<RestPose> = scene
@@ -64,7 +81,7 @@ impl ClipLibrary {
             })
             .collect();
         let mut clips: Vec<Clip> = Vec::new();
-        let mut warnings = Vec::new();
+        let mut warnings = scene.warnings.clone();
         for animation in &scene.animations {
             match clip_from_gltf(animation, scene.nodes.len()) {
                 Ok(clip) if clips.iter().any(|c| c.name() == clip.name()) => warnings.push(
@@ -74,13 +91,14 @@ impl ClipLibrary {
                 Err(e) => warnings.push(format!("animation '{}' skipped: {e}", animation.name)),
             }
         }
+        let node_parents: Vec<Option<usize>> = scene.nodes.iter().map(|n| n.parent).collect();
         // Default root-motion node: the shallowest node with a translation channel.
         let depth = |mut n: usize| {
             let mut d = 0usize;
-            while let Some(p) = scene.nodes.get(n).and_then(|node| node.parent) {
+            while let Some(p) = node_parents.get(n).copied().flatten() {
                 d += 1;
                 n = p;
-                if d > scene.nodes.len() {
+                if d > node_parents.len() {
                     break;
                 }
             }
@@ -97,6 +115,9 @@ impl ClipLibrary {
             clips,
             rest,
             node_names: scene.nodes.iter().map(|n| n.name.clone()).collect(),
+            node_skins: scene.nodes.iter().map(|n| n.skin).collect(),
+            node_parents,
+            skins: scene.skins.iter().map(|s| s.joints.clone()).collect(),
             root_motion_node,
             warnings,
         }
@@ -148,6 +169,38 @@ impl ClipLibrary {
     #[must_use]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// A bone mask covering the subtrees of the nodes named in `roots` (comma separated;
+    /// empty: `None`, no mask). Fails on unknown names.
+    pub fn subtree_mask(&self, roots: &str) -> Result<Option<Vec<bool>>, String> {
+        let mut root_nodes = Vec::new();
+        for name in roots.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            let node = self
+                .node_names
+                .iter()
+                .position(|n| n == name)
+                .ok_or_else(|| format!("unknown node `{name}` in layer mask"))?;
+            root_nodes.push(node);
+        }
+        if root_nodes.is_empty() {
+            return Ok(None);
+        }
+        let mask = (0..self.node_count())
+            .map(|mut n| {
+                for _ in 0..=self.node_count() {
+                    if root_nodes.contains(&n) {
+                        return true;
+                    }
+                    match self.node_parents.get(n).copied().flatten() {
+                        Some(p) => n = p,
+                        None => return false,
+                    }
+                }
+                false
+            })
+            .collect();
+        Ok(Some(mask))
     }
 
     fn unknown_clip(&self, name: &str) -> String {
@@ -251,7 +304,7 @@ pub fn rest_pose(library: &ClipLibrary) -> Pose {
         .map(|(i, r)| {
             (
                 i,
-                NodePose {
+                ember_animation::NodePose {
                     translation: Some(r.translation),
                     rotation: Some(r.rotation),
                     scale: Some(r.scale),
@@ -262,6 +315,73 @@ pub fn rest_pose(library: &ClipLibrary) -> Pose {
         .collect()
 }
 
+/// Writes one node's animated properties into its entity (in place, no allocation once the
+/// entity has a `MorphWeights` of the right size).
+fn write_node(
+    world: &mut World,
+    id: EntityId,
+    translation: Option<Vec3>,
+    rotation: Option<Quat>,
+    scale: Option<Vec3>,
+    weights: Option<&[f32]>,
+) {
+    if translation.is_some() || rotation.is_some() || scale.is_some() {
+        let update = |t: &mut Transform| {
+            if let Some(v) = translation.filter(|v| v.is_finite()) {
+                t.translation = v;
+            }
+            if let Some(q) = rotation.filter(|q| q.is_finite()) {
+                t.rotation = q;
+            }
+            if let Some(s) = scale.filter(|s| s.is_finite()) {
+                t.scale = s;
+            }
+        };
+        if let Some(mut current) = world.get_mut::<Transform>(id) {
+            update(&mut current);
+        } else {
+            let mut t = Transform::default();
+            update(&mut t);
+            let _ = world.insert(id, t);
+        }
+    }
+    if let Some(w) = weights {
+        let sanitize = |v: &f32| if v.is_finite() { *v } else { 0.0 };
+        if let Some(mut current) = world.get_mut::<MorphWeights>(id) {
+            current.0.clear();
+            current.0.extend(w.iter().map(sanitize));
+        } else {
+            let _ = world.insert(id, MorphWeights(w.iter().map(sanitize).collect()));
+        }
+    }
+}
+
+fn live(world: &World, id: EntityId) -> bool {
+    id.is_valid() && world.contains(id)
+}
+
+/// The current world transform of `id` from the local transforms, without allocating
+/// (accumulated from the entity up to its root). A parent cycle stops the walk.
+fn world_affine(world: &World, id: EntityId) -> Affine3A {
+    let local = |e: EntityId| {
+        world
+            .get::<Transform>(e)
+            .map_or(Affine3A::IDENTITY, |t| t.to_affine())
+    };
+    let mut m = local(id);
+    let mut cursor = world.parent(id);
+    let mut guard = 0usize;
+    while let Some(p) = cursor {
+        guard += 1;
+        if guard > world.len() {
+            break;
+        }
+        m = local(p) * m;
+        cursor = world.parent(p);
+    }
+    m
+}
+
 /// Writes a pose into the entities bound to its nodes (`nodes[i]` animates node `i`). Nodes
 /// without a live entity are skipped. Returns the number of entities written.
 pub fn apply_pose(world: &mut World, nodes: &[EntityId], pose: &Pose) -> usize {
@@ -270,40 +390,45 @@ pub fn apply_pose(world: &mut World, nodes: &[EntityId], pose: &Pose) -> usize {
         let Some(&id) = nodes.get(*node) else {
             continue;
         };
-        if !id.is_valid() || !world.contains(id) {
+        if !live(world, id) {
             continue;
         }
-        if p.translation.is_some() || p.rotation.is_some() || p.scale.is_some() {
-            let mut t = world.get::<Transform>(id).map(|t| *t).unwrap_or_default();
-            if let Some(v) = p.translation.filter(|v| v.is_finite()) {
-                t.translation = v;
-            }
-            if let Some(q) = p.rotation.filter(|q| q.is_finite()) {
-                t.rotation = q;
-            }
-            if let Some(s) = p.scale.filter(|s| s.is_finite()) {
-                t.scale = s;
-            }
-            if let Some(mut current) = world.get_mut::<Transform>(id) {
-                *current = t;
-            } else {
-                let _ = world.insert(id, t);
-            }
-        }
-        if let Some(w) = &p.weights {
-            let w: Vec<f32> = w
-                .iter()
-                .map(|v| if v.is_finite() { *v } else { 0.0 })
-                .collect();
-            if let Some(mut current) = world.get_mut::<MorphWeights>(id) {
-                current.0 = w;
-            } else {
-                let _ = world.insert(id, MorphWeights(w));
-            }
-        }
+        write_node(
+            world,
+            id,
+            p.translation,
+            p.rotation,
+            p.scale,
+            p.weights.as_deref(),
+        );
         written += 1;
     }
     written
+}
+
+/// Writes an evaluated [`PoseBuffer`] into the bound entities.
+fn apply_buffer(world: &mut World, nodes: &[EntityId], pose: &PoseBuffer) {
+    for (slot, &id) in pose.nodes().iter().zip(nodes) {
+        if !slot.is_animated() || !live(world, id) {
+            continue;
+        }
+        write_node(
+            world,
+            id,
+            slot.translation,
+            slot.rotation,
+            slot.scale,
+            slot.has_weights.then_some(slot.weights.as_slice()),
+        );
+    }
+}
+
+/// Event markers of one clip, prepared for allocation-free crossing detection.
+#[derive(Debug, Default)]
+struct ClipMarkers {
+    names: Vec<String>,
+    /// Marker order for non-looping (`[0]`) and looping (`[1]`) playback.
+    order: [Vec<(f32, usize)>; 2],
 }
 
 /// The running state of one animator.
@@ -312,6 +437,47 @@ pub(crate) struct AnimatorRuntime {
     source: String,
     pub(crate) library: Arc<ClipLibrary>,
     pub(crate) player: AnimationPlayer,
+    /// The entity animated by each node of the library (validated, rebound by name).
+    pub(crate) bindings: Vec<EntityId>,
+    /// The animator's markers the cache below was built from.
+    events: Vec<AnimationEvent>,
+    /// Prepared markers per clip.
+    markers: Vec<ClipMarkers>,
+    pose: PoseBuffer,
+    crossed: Vec<usize>,
+    /// World-space root-motion displacement of the last update.
+    pub(crate) root_delta: Vec3,
+    /// Root-motion yaw change (radians about +Y) of the last update.
+    pub(crate) root_yaw: f32,
+}
+
+impl AnimatorRuntime {
+    fn rebuild_markers(&mut self, events: &[AnimationEvent]) {
+        self.events.clear();
+        self.events.extend_from_slice(events);
+        self.markers.clear();
+        if events.is_empty() {
+            return;
+        }
+        for clip in self.library.clips() {
+            let markers: Vec<EventMarker> = events
+                .iter()
+                .filter(|e| e.clip == clip.name())
+                .map(|e| EventMarker {
+                    time: e.time,
+                    name: e.name.clone(),
+                })
+                .collect();
+            let order = [
+                marker_order(&markers, clip.duration(), false),
+                marker_order(&markers, clip.duration(), true),
+            ];
+            self.markers.push(ClipMarkers {
+                names: markers.into_iter().map(|m| m.name).collect(),
+                order,
+            });
+        }
+    }
 }
 
 /// Clip libraries and the players of every animator of a running game.
@@ -320,6 +486,8 @@ pub struct Animations {
     /// Loaded libraries by asset path (`None` after a load error, reported once).
     libraries: HashMap<String, Option<Arc<ClipLibrary>>>,
     players: BTreeMap<EntityId, AnimatorRuntime>,
+    /// Scratch list of animator ids, reused every frame.
+    ids: Vec<EntityId>,
 }
 
 impl Animations {
@@ -360,6 +528,13 @@ impl Animations {
         self.players.clear();
     }
 
+    /// Forgets the cached libraries so they reload from disk (players are reset too, since
+    /// their clip indices refer to the old libraries).
+    pub fn reload_assets(&mut self) {
+        self.libraries.clear();
+        self.players.clear();
+    }
+
     /// Number of running animators.
     #[must_use]
     pub fn active_count(&self) -> usize {
@@ -375,82 +550,195 @@ fn sanitize_speed(speed: f32) -> f32 {
     }
 }
 
-/// The `Animator` of a live entity.
-fn animator_of(state: &GameState, id: EntityId) -> Result<Animator, String> {
+/// Binds every node of `library` to an entity: the animator's `nodes` entry when its name
+/// matches the node's, else the unique entity of that name in the animator's hierarchy, else
+/// the `nodes` entry as is. Mismatches are reported.
+fn bind_nodes(
+    world: &World,
+    id: EntityId,
+    nodes: &[EntityId],
+    library: &ClipLibrary,
+    source: &str,
+    log: &mut EngineLog,
+) -> Vec<EntityId> {
+    let names = library.node_names();
+    let mut bindings: Vec<EntityId> = (0..names.len())
+        .map(|i| nodes.get(i).copied().unwrap_or(EntityId::INVALID))
+        .collect();
+    let mismatched: Vec<usize> = (0..names.len())
+        .filter(|&i| !live(world, bindings[i]) || world.name(bindings[i]) != names[i])
+        .collect();
+    if mismatched.is_empty() && nodes.len() == names.len() {
+        return bindings;
+    }
+    // Index the animator's hierarchy by name (names appearing twice are ambiguous).
+    let mut by_name: HashMap<String, Option<EntityId>> = HashMap::new();
+    for e in std::iter::once(id).chain(world.descendants(id)) {
+        by_name
+            .entry(world.name(e))
+            .and_modify(|v| *v = None)
+            .or_insert(Some(e));
+    }
+    let mut rebound = 0usize;
+    let mut unbound = 0usize;
+    for &i in &mismatched {
+        match by_name.get(&names[i]).copied().flatten() {
+            Some(e) => {
+                bindings[i] = e;
+                rebound += 1;
+            }
+            None if live(world, bindings[i]) => {}
+            None => unbound += 1,
+        }
+    }
+    log.warn(
+        LOG_SOURCE,
+        format!(
+            "entity {id}: the animator's nodes do not match `{source}` ({} nodes in the asset, \
+             {} in the animator, {} mismatched); rebound {rebound} by name, {unbound} left \
+             unbound. Re-import the model if its hierarchy changed.",
+            names.len(),
+            nodes.len(),
+            mismatched.len()
+        ),
+    );
+    bindings
+}
+
+/// Points the `Skin`s of the skinned nodes at the bound joint entities when they disagree
+/// with the asset (a different joint count or joint names).
+fn rebind_skins(
+    world: &mut World,
+    id: EntityId,
+    bindings: &[EntityId],
+    library: &ClipLibrary,
+    log: &mut EngineLog,
+) {
+    for (node, skin) in library.node_skins.iter().enumerate() {
+        let (Some(skin), Some(&mesh)) = (skin, bindings.get(node)) else {
+            continue;
+        };
+        let Some(joint_nodes) = library.skins.get(*skin) else {
+            continue;
+        };
+        if !live(world, mesh) {
+            continue;
+        }
+        let Some(current) = world.get::<Skin>(mesh).map(|s| s.joints.clone()) else {
+            continue;
+        };
+        let expected: Vec<EntityId> = joint_nodes
+            .iter()
+            .map(|&n| bindings.get(n).copied().unwrap_or(EntityId::INVALID))
+            .collect();
+        let names_match = current.len() == expected.len()
+            && current.iter().zip(joint_nodes).all(|(e, &n)| {
+                library
+                    .node_names
+                    .get(n)
+                    .is_some_and(|name| live(world, *e) && world.name(*e) == *name)
+            });
+        if names_match || current == expected {
+            continue;
+        }
+        let _ = world.insert(mesh, Skin { joints: expected });
+        log.warn(
+            LOG_SOURCE,
+            format!(
+                "entity {id}: the skin of `{}` did not match the model's joints and was rebound",
+                world.name(mesh)
+            ),
+        );
+    }
+}
+
+/// Makes sure the animator of `id` has a runtime (loading its library, validating its node
+/// bindings and applying autoplay when it is created or its source changed). Fails when the
+/// entity has no animator, no source or the source cannot be loaded.
+pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), String> {
     if !state.world.contains(id) {
         return Err(format!("entity {id} does not exist"));
     }
-    state
-        .world
-        .get::<Animator>(id)
-        .map(|a| (*a).clone())
-        .ok_or_else(|| format!("entity {id} has no animator"))
-}
-
-/// Makes sure the animator of `id` has a runtime (loading its library and applying autoplay
-/// when it is created or its source changed). Fails when the entity has no animator, no
-/// source or the source cannot be loaded.
-pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<Animator, String> {
-    let animator = animator_of(state, id)?;
-    if animator.source.is_empty() {
-        state.animation.players.remove(&id);
-        return Err(format!("entity {id}'s animator has no source model"));
-    }
-    if state
-        .animation
-        .players
-        .get(&id)
-        .is_some_and(|r| r.source == animator.source)
-    {
-        return Ok(animator);
-    }
+    let (source, autoplay, looping, nodes, events) = {
+        let animator = state
+            .world
+            .get::<Animator>(id)
+            .ok_or_else(|| format!("entity {id} has no animator"))?;
+        if animator.source.is_empty() {
+            drop(animator);
+            state.animation.players.remove(&id);
+            return Err(format!("entity {id}'s animator has no source model"));
+        }
+        if state
+            .animation
+            .players
+            .get(&id)
+            .is_some_and(|r| r.source == animator.source)
+        {
+            return Ok(());
+        }
+        (
+            animator.source.clone(),
+            animator.autoplay.clone(),
+            animator.looping,
+            animator.nodes.clone(),
+            animator.events.clone(),
+        )
+    };
     let library = state
         .animation
-        .library(state.assets.as_ref(), &animator.source, &mut state.log)
-        .ok_or_else(|| format!("animation source `{}` could not be loaded", animator.source))?;
+        .library(state.assets.as_ref(), &source, &mut state.log)
+        .ok_or_else(|| format!("animation source `{source}` could not be loaded"))?;
+    let bindings = bind_nodes(&state.world, id, &nodes, &library, &source, &mut state.log);
+    rebind_skins(&mut state.world, id, &bindings, &library, &mut state.log);
     let mut player = AnimationPlayer::new();
-    if !animator.autoplay.is_empty() {
-        match library.clip_index(&animator.autoplay) {
+    if !autoplay.is_empty() {
+        match library.clip_index(&autoplay) {
             Some(clip) => {
                 if let Some(layer) = player.layer_mut(0) {
-                    layer.play(clip, animator.looping, 1.0);
+                    layer.play(clip, looping, 1.0);
                 }
             }
             None => {
                 state.log.warn(
                     LOG_SOURCE,
-                    format!(
-                        "entity {id}: autoplay {}",
-                        library.unknown_clip(&animator.autoplay)
-                    ),
+                    format!("entity {id}: autoplay {}", library.unknown_clip(&autoplay)),
                 );
             }
         }
     }
-    state.animation.players.insert(
-        id,
-        AnimatorRuntime {
-            source: animator.source.clone(),
-            library,
-            player,
-        },
-    );
-    Ok(animator)
+    let mut runtime = AnimatorRuntime {
+        source,
+        library,
+        player,
+        bindings,
+        events: Vec::new(),
+        markers: Vec::new(),
+        pose: PoseBuffer::new(),
+        crossed: Vec::new(),
+        root_delta: Vec3::ZERO,
+        root_yaw: 0.0,
+    };
+    runtime.rebuild_markers(&events);
+    state.animation.players.insert(id, runtime);
+    Ok(())
 }
 
-/// Runs `f` on the runtime of `id` (created on demand).
+/// Runs `f` on the runtime of `id` (created on demand); `f` also receives the animator's
+/// `looping` setting.
 pub(crate) fn with_runtime<T>(
     state: &mut GameState,
     id: EntityId,
-    f: impl FnOnce(&mut AnimatorRuntime, &Animator) -> Result<T, String>,
+    f: impl FnOnce(&mut AnimatorRuntime, bool) -> Result<T, String>,
 ) -> Result<T, String> {
-    let animator = ensure_runtime(state, id)?;
+    ensure_runtime(state, id)?;
+    let looping = state.world.get::<Animator>(id).is_none_or(|a| a.looping);
     let runtime = state
         .animation
         .players
         .get_mut(&id)
         .ok_or_else(|| format!("entity {id} has no animation runtime"))?;
-    f(runtime, &animator)
+    f(runtime, looping)
 }
 
 /// Resolves a clip name of the runtime's library.
@@ -461,142 +749,186 @@ pub(crate) fn clip_index(runtime: &AnimatorRuntime, name: &str) -> Result<usize,
         .ok_or_else(|| runtime.library.unknown_clip(name))
 }
 
-/// Advances every animator by `dt` seconds, applies root motion and poses, and returns the
-/// animation events crossed this frame as `(entity, event name)` in a deterministic order.
+/// The per-frame settings of one animator, copied out of its component.
+#[derive(Clone, Copy, Debug)]
+struct StepSettings {
+    speed: f32,
+    root_motion: bool,
+    root_node: Option<usize>,
+    root_yaw: bool,
+    manual: bool,
+    unscaled: bool,
+}
+
+/// Advances every animator by `dt` seconds (scaled game time; animators with
+/// `unscaled_time` use the frame's real time instead), applies root motion and poses, and
+/// returns the animation events crossed this frame as `(entity, event name)` in a
+/// deterministic order.
 pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
-    let mut ids: Vec<EntityId> = state
-        .world
-        .ecs()
-        .query::<(&Uid, &Animator)>()
-        .iter()
-        .map(|(u, _)| u.0)
-        .collect();
+    let mut ids = std::mem::take(&mut state.animation.ids);
+    ids.clear();
+    ids.extend(
+        state
+            .world
+            .ecs()
+            .query::<(&Uid, &Animator)>()
+            .iter()
+            .map(|(u, _)| u.0),
+    );
     ids.sort_unstable();
     // Animators that were removed (or whose entity died) lose their state.
     state
         .animation
         .players
         .retain(|id, _| ids.binary_search(id).is_ok());
-    let dt = if dt.is_finite() { dt as f32 } else { 0.0 };
+    let finite = |v: f64| if v.is_finite() { v as f32 } else { 0.0 };
+    let scaled = finite(dt);
+    let unscaled = finite(state.time.unscaled_delta);
     let mut fired = Vec::new();
-    for id in ids {
+    for &id in &ids {
         if !state.is_alive(id) {
             continue;
         }
-        let animator = match ensure_runtime(state, id) {
-            Ok(a) => a,
+        if ensure_runtime(state, id).is_err() {
             // No source or a broken asset (already reported once): nothing to play.
-            Err(_) => continue,
-        };
-        let Some(mut runtime) = state.animation.players.remove(&id) else {
+            continue;
+        }
+        let GameState {
+            world,
+            animation,
+            log,
+            ..
+        } = state;
+        let Some(runtime) = animation.players.get_mut(&id) else {
             continue;
         };
-        step_animator(state, id, &animator, &mut runtime, dt, &mut fired);
-        state.animation.players.insert(id, runtime);
+        let settings = {
+            let Some(a) = world.get::<Animator>(id) else {
+                continue;
+            };
+            if runtime.events != a.events {
+                runtime.rebuild_markers(&a.events);
+            }
+            StepSettings {
+                speed: sanitize_speed(a.speed),
+                root_motion: a.root_motion,
+                root_node: a.root_node,
+                root_yaw: a.root_motion_yaw,
+                manual: a.root_motion_manual,
+                unscaled: a.unscaled_time,
+            }
+        };
+        let dt = if settings.unscaled { unscaled } else { scaled };
+        step_animator(world, log, id, settings, runtime, dt, &mut fired);
     }
+    state.animation.ids = ids;
     fired
 }
 
 fn step_animator(
-    state: &mut GameState,
+    world: &mut World,
+    log: &mut EngineLog,
     id: EntityId,
-    animator: &Animator,
+    settings: StepSettings,
     runtime: &mut AnimatorRuntime,
     dt: f32,
     fired: &mut Vec<(EntityId, String)>,
 ) {
-    let library = runtime.library.clone();
+    let library = Arc::clone(&runtime.library);
     let clips = library.clips();
-    runtime
-        .player
-        .advance(dt * sanitize_speed(animator.speed), clips);
+    runtime.player.advance(dt * settings.speed, clips);
 
-    // Events of each layer's current clip.
-    if !animator.events.is_empty() {
+    // Events: the dominant playback of every audible layer (see `Layer::event_playback`).
+    if !runtime.markers.is_empty() {
         for layer in runtime.player.layers() {
-            let Some(playback) = layer.current() else {
+            let Some(playback) = layer.event_playback() else {
                 continue;
             };
-            let Some(clip) = clips.get(playback.clip) else {
+            let (Some(clip), Some(markers)) =
+                (clips.get(playback.clip), runtime.markers.get(playback.clip))
+            else {
                 continue;
             };
-            let markers: Vec<EventMarker> = animator
-                .events
-                .iter()
-                .filter(|e| e.clip == clip.name())
-                .map(|e| EventMarker {
-                    time: e.time,
-                    name: e.name.clone(),
-                })
-                .collect();
-            if markers.is_empty() {
+            let order = &markers.order[usize::from(playback.looping)];
+            if order.is_empty() {
                 continue;
             }
-            let mut crossed = Vec::new();
-            let complete = crossed_events(
-                &markers,
+            runtime.crossed.clear();
+            let complete = crossed_ordered(
+                order,
                 playback.prev_time,
                 playback.last_delta,
                 clip.duration(),
                 playback.looping,
-                &mut crossed,
+                &mut runtime.crossed,
             );
             if !complete {
-                state.log.warn(
+                log.warn(
                     LOG_SOURCE,
                     format!(
                         "entity {id}: too many animation events in one frame; the rest were dropped"
                     ),
                 );
             }
-            fired.extend(crossed.into_iter().map(|i| (id, markers[i].name.clone())));
+            fired.extend(
+                runtime
+                    .crossed
+                    .iter()
+                    .map(|&i| (id, markers.names[i].clone())),
+            );
         }
     }
 
-    let root = animator
+    let root = settings
         .root_motion
-        .then(|| animator.root_node.or(library.default_root_motion_node()))
+        .then(|| settings.root_node.or(library.default_root_motion_node()))
         .flatten()
         .filter(|&n| n < library.node_count());
+    runtime.root_delta = Vec3::ZERO;
+    runtime.root_yaw = 0.0;
     if let Some(node) = root {
-        let delta = root_motion_delta(&runtime.player, clips, node);
-        if delta != Vec3::ZERO && delta.is_finite() {
-            apply_root_motion(&mut state.world, id, animator, node, delta);
+        let local = root_motion_delta(&runtime.player, clips, node);
+        let yaw = if settings.root_yaw {
+            root_motion_yaw_delta(&runtime.player, clips, node)
+        } else {
+            0.0
+        };
+        let node_entity = runtime
+            .bindings
+            .get(node)
+            .copied()
+            .filter(|e| live(world, *e));
+        let parent_space = node_entity
+            .and_then(|e| world.parent(e))
+            .map_or(Affine3A::IDENTITY, |p| world_affine(world, p));
+        let world_delta = parent_space.transform_vector3(local);
+        if world_delta.is_finite() && yaw.is_finite() {
+            runtime.root_delta = world_delta;
+            runtime.root_yaw = yaw;
+            if !settings.manual {
+                apply_root_motion(world, id, world_delta, yaw);
+            }
         }
     }
-    let pose = evaluate(
+    evaluate_into(
         &runtime.player,
         clips,
         library.rest(),
         EvalOptions {
             root_motion_node: root,
+            root_motion_yaw: settings.root_yaw,
         },
+        &mut runtime.pose,
     );
-    apply_pose(&mut state.world, &animator.nodes, &pose);
+    apply_buffer(world, &runtime.bindings, &runtime.pose);
 }
 
-/// Moves the animator entity by a root-motion displacement given in the root node's parent
-/// space.
-fn apply_root_motion(
-    world: &mut World,
-    id: EntityId,
-    animator: &Animator,
-    node: usize,
-    delta: Vec3,
-) {
-    let node_entity = animator
-        .nodes
-        .get(node)
-        .copied()
-        .filter(|e| e.is_valid() && world.contains(*e));
-    let parent_space = node_entity
-        .and_then(|e| world.parent(e))
-        .map(|p| world.compute_global_transform(p).0)
-        .unwrap_or_default();
-    let world_delta = parent_space.transform_vector3(delta);
+/// Moves the animator entity by a world-space root-motion displacement and turns it by `yaw`
+/// about its local +Y.
+fn apply_root_motion(world: &mut World, id: EntityId, world_delta: Vec3, yaw: f32) {
     let local = match world.parent(id) {
         Some(p) => {
-            let parent = world.compute_global_transform(p).0;
+            let parent = world_affine(world, p);
             if parent.matrix3.determinant().abs() < 1e-12 {
                 return;
             }
@@ -609,6 +941,9 @@ fn apply_root_motion(
     }
     if let Some(mut t) = world.get_mut::<Transform>(id) {
         t.translation += local;
+        if yaw != 0.0 {
+            t.rotation = (t.rotation * Quat::from_rotation_y(yaw)).normalize();
+        }
     }
 }
 
@@ -619,7 +954,7 @@ pub fn seek(state: &mut GameState, id: EntityId, clip: &str, time: f32) -> Resul
     if !time.is_finite() {
         return Err(format!("time must be finite, got {time}"));
     }
-    let (pose, nodes) = with_runtime(state, id, |runtime, animator| {
+    let (pose, nodes) = with_runtime(state, id, |runtime, looping| {
         let index = clip_index(runtime, clip)?;
         let library = runtime.library.clone();
         let duration = library.clips()[index].duration();
@@ -628,7 +963,7 @@ pub fn seek(state: &mut GameState, id: EntityId, clip: &str, time: f32) -> Resul
             .layer_mut(0)
             .ok_or_else(|| "no base layer".to_string())?;
         if layer.current().is_none_or(|p| p.clip != index) || layer.is_fading() {
-            layer.play(index, animator.looping, 1.0);
+            layer.play(index, looping, 1.0);
         }
         if let Some(p) = layer.current_mut() {
             p.time = wrap_time(time, duration, p.looping);
@@ -641,11 +976,33 @@ pub fn seek(state: &mut GameState, id: EntityId, clip: &str, time: f32) -> Resul
             library.rest(),
             EvalOptions::default(),
         );
-        Ok((pose, animator.nodes.clone()))
+        Ok((pose, runtime.bindings.clone()))
     })?;
     apply_pose(&mut state.world, &nodes, &pose);
     state.world.update_global_transforms();
     Ok(())
+}
+
+/// Plays `clip` from its start on `layer` of `id`'s animator (a hard cut) and sets the layer
+/// weight, for tools and tests (scripts use the `play_animation*` bindings).
+pub fn play_on_layer(
+    state: &mut GameState,
+    id: EntityId,
+    layer: usize,
+    clip: &str,
+    looping: bool,
+    weight: f32,
+) -> Result<(), String> {
+    with_runtime(state, id, |runtime, _| {
+        let index = clip_index(runtime, clip)?;
+        let l = runtime
+            .player
+            .layer_mut(layer)
+            .ok_or_else(|| format!("layer must be in 0..{}", ember_animation::MAX_LAYERS))?;
+        l.play(index, looping, 1.0);
+        l.set_weight(weight);
+        Ok(())
+    })
 }
 
 /// A clip being played, as reported by [`snapshot`].
@@ -676,8 +1033,10 @@ pub struct LayerSnapshot {
     pub weight: f32,
     /// `"override"` or `"additive"`.
     pub mode: &'static str,
-    /// A crossfade is running.
+    /// A crossfade (or fade-out) is running.
     pub fading: bool,
+    /// The layer has a bone mask.
+    pub masked: bool,
     /// Playbacks: the clips fading out, then the current one (last).
     pub clips: Vec<PlaybackSnapshot>,
 }
@@ -698,7 +1057,7 @@ pub struct AnimatorSnapshot {
 /// The playback state of `id`'s animator, `None` when it has none or has not started.
 #[must_use]
 pub fn snapshot(state: &GameState, id: EntityId) -> Option<AnimatorSnapshot> {
-    let animator = state.world.get::<Animator>(id).map(|a| (*a).clone())?;
+    let speed = state.world.get::<Animator>(id).map(|a| a.speed)?;
     let runtime = state.animation.players.get(&id)?;
     let clips = runtime.library.clips();
     let layers = runtime
@@ -711,6 +1070,7 @@ pub fn snapshot(state: &GameState, id: EntityId) -> Option<AnimatorSnapshot> {
             weight: layer.weight(),
             mode: layer.mode().name(),
             fading: layer.is_fading(),
+            masked: layer.mask().is_some(),
             clips: layer
                 .playbacks()
                 .filter_map(|p| {
@@ -730,10 +1090,21 @@ pub fn snapshot(state: &GameState, id: EntityId) -> Option<AnimatorSnapshot> {
         .collect();
     Some(AnimatorSnapshot {
         source: runtime.source.clone(),
-        speed: animator.speed,
+        speed,
         playing: runtime.player.is_playing(clips),
         layers,
     })
+}
+
+/// The root motion of `id`'s last animation update: world-space displacement and yaw change
+/// (radians about +Y). Zero when root motion is off or the animator has not run.
+#[must_use]
+pub fn root_motion(state: &GameState, id: EntityId) -> (Vec3, f32) {
+    state
+        .animation
+        .players
+        .get(&id)
+        .map_or((Vec3::ZERO, 0.0), |r| (r.root_delta, r.root_yaw))
 }
 
 /// Parses a layer blend mode name for scripts and RPC.
@@ -786,10 +1157,9 @@ mod tests {
             clip_from_gltf(&anim(vec![]), 3),
             Err(ClipError::NoChannels(_))
         ));
-        assert!(matches!(
-            clip_from_gltf(&anim(vec![channel(0, vec![0.0], vec![1.0, 2.0, 3.0])]), 3),
-            Err(ClipError::ZeroLength(_))
-        ));
+        // A single-key pose clip is valid.
+        let pose = clip_from_gltf(&anim(vec![channel(0, vec![0.0], vec![1.0, 2.0, 3.0])]), 3);
+        assert_eq!(pose.unwrap().duration(), 0.0);
         assert!(matches!(
             clip_from_gltf(&anim(vec![channel(9, vec![0.0, 1.0], vec![0.0; 6])]), 3),
             Err(ClipError::MissingNode { node: 9, .. })

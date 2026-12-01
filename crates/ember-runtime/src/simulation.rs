@@ -189,6 +189,9 @@ impl Simulation {
             self.process_lifecycle();
         }
         self.update_animation(dt);
+        self.scripts
+            .call_all(&mut self.state, Hook::LateUpdate, &[Value::Float(dt)]);
+        self.process_lifecycle();
         self.state.world.update_global_transforms();
         // Audio runs on real time, unclamped (a device kept playing through
         // a hitch): fades and menu sounds continue while the game is paused;
@@ -225,8 +228,6 @@ impl Simulation {
                 );
             }
         }
-        // Entities spawned or destroyed by event handlers settle in the same frame.
-        self.process_lifecycle();
     }
 
     /// One fixed step, in the order (like Unity's): `on_fixed_update` →

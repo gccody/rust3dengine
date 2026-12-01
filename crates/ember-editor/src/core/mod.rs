@@ -97,6 +97,8 @@ pub struct EditorCore {
     pending: Option<(String, Snapshot)>,
     play_log_seq: u64,
     audio_enabled: bool,
+    /// Animation previews: cached clip libraries and the last preview's undo entry.
+    animation_preview: animation::PreviewState,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -148,6 +150,7 @@ impl EditorCore {
             play_log_seq: 0,
             audio_enabled: true,
             scene_mtime: None,
+            animation_preview: animation::PreviewState::default(),
             manifest,
         };
         let startup = core.manifest.startup_scene.clone();

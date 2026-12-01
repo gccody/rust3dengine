@@ -1,0 +1,114 @@
+//! Allocation cap of the per-frame animation update.
+//!
+//! This test binary installs a counting global allocator, so it lives in its own file: the
+//! counter sees every allocation of the process, and only this binary pays for it. The
+//! `unsafe` below is the `GlobalAlloc` contract itself (forwarding to the system allocator);
+//! nothing else in the engine needs it.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ember_runtime::Simulation;
+use ember_runtime::audio::Audio;
+use ember_runtime::core::assets::AssetSource;
+use ember_runtime::core::pak::{PakAssetSource, PakWriter};
+use ember_runtime::core::project::SimulationSettings;
+use ember_runtime::core::scene::{SceneFile, SceneSettings};
+use ember_runtime::core::{AnimationEvent, Animator, World};
+use ember_runtime::render::{instantiate_model, load_model_nodes};
+use ember_runtime::renderer::samples;
+
+struct Counting;
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+#[allow(unsafe_code)]
+// SAFETY: every method forwards to the system allocator with the caller's arguments, so the
+// `GlobalAlloc` contract is upheld by `System`; the counter is a relaxed atomic.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: same layout contract as the caller's.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` was allocated by `System` with `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `ptr` was allocated by `System` with `layout`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// Average allocations of one `animation::update` with `n` arms playing (with crossfades,
+/// a second layer, root motion and event markers that do not fire every frame).
+fn allocations_per_update(n: usize) -> usize {
+    let mut w = PakWriter::new();
+    w.add("arm.glb", samples::rigged_arm_glb().unwrap())
+        .unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap());
+    let layout = load_model_nodes(assets.as_ref(), "arm.glb").unwrap();
+    let mut world = World::new();
+    let mut roots = Vec::new();
+    for i in 0..n {
+        let root = instantiate_model(&mut world, &layout, "arm.glb", &format!("Arm{i}"));
+        let mut a = (*world.get::<Animator>(root).unwrap()).clone();
+        a.autoplay = "wave".into();
+        a.root_motion = true;
+        a.events.push(AnimationEvent {
+            clip: "wave".into(),
+            name: "peak".into(),
+            time: 1.0,
+        });
+        world.insert(root, a).unwrap();
+        roots.push(root);
+    }
+    let scene = SceneFile::from_world(&world, "Alloc", SceneSettings::default());
+    let mut sim = Simulation::new(
+        &scene,
+        assets,
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    sim.start();
+    for &root in &roots {
+        ember_runtime::animation::seek(&mut sim.state, root, "wave", 0.1).unwrap();
+        // A second, half-weight layer playing a cubic-spline clip.
+        ember_runtime::animation::play_on_layer(&mut sim.state, root, 1, "bend", true, 0.5)
+            .unwrap();
+    }
+    // Warm up: runtimes, pose buffers and scratch vectors reach their final sizes.
+    for _ in 0..10 {
+        let _ = ember_runtime::animation::update(&mut sim.state, 1.0 / 60.0);
+    }
+    // 30 frames of 1/60 s from t = ~0.27 s: no event marker is crossed.
+    let frames = 30;
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    for _ in 0..frames {
+        let fired = ember_runtime::animation::update(&mut sim.state, 1.0 / 60.0);
+        assert!(fired.is_empty());
+    }
+    let after = ALLOCATIONS.load(Ordering::Relaxed);
+    (after - before) / frames
+}
+
+#[test]
+fn steady_state_animation_update_does_not_allocate_per_character() {
+    let few = allocations_per_update(2);
+    let many = allocations_per_update(40);
+    eprintln!("allocations per update: 2 animators {few}, 40 animators {many}");
+    assert!(
+        many <= few + 1,
+        "allocations grow with the number of animators: {few} -> {many}"
+    );
+    assert!(many <= 2, "{many} allocations per update");
+}

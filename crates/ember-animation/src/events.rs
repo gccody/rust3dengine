@@ -36,7 +36,48 @@ pub fn crossed_events(
     looping: bool,
     out: &mut Vec<usize>,
 ) -> bool {
-    if markers.is_empty()
+    if markers.is_empty() {
+        return true;
+    }
+    let order = marker_order(markers, duration, looping);
+    crossed_ordered(&order, from, delta, duration, looping, out)
+}
+
+/// The markers' effective times and indices, sorted by time (equal times keep declaration
+/// order): non-finite times count as 0, times are clamped into `[0, duration]` and, when
+/// `looping`, a marker at `duration` becomes 0. Cache this per clip and pass it to
+/// [`crossed_ordered`] to detect crossings without allocating.
+#[must_use]
+pub fn marker_order(markers: &[EventMarker], duration: f32, looping: bool) -> Vec<(f32, usize)> {
+    let duration = if duration.is_finite() {
+        duration.max(0.0)
+    } else {
+        0.0
+    };
+    let mut order: Vec<(f32, usize)> = markers
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let t = if m.time.is_finite() { m.time } else { 0.0 };
+            let t = t.clamp(0.0, duration);
+            (if looping && t >= duration { 0.0 } else { t }, i)
+        })
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    order
+}
+
+/// [`crossed_events`] for markers already prepared by [`marker_order`] (with the same
+/// `duration` and `looping`); appends the crossed marker indices to `out`.
+pub fn crossed_ordered(
+    order: &[(f32, usize)],
+    from: f32,
+    delta: f32,
+    duration: f32,
+    looping: bool,
+    out: &mut Vec<usize>,
+) -> bool {
+    if order.is_empty()
         || delta == 0.0
         || !delta.is_finite()
         || !from.is_finite()
@@ -45,18 +86,6 @@ pub fn crossed_events(
     {
         return true;
     }
-    let marker_time = |m: &EventMarker| {
-        let t = if m.time.is_finite() { m.time } else { 0.0 };
-        let t = t.clamp(0.0, duration);
-        if looping && t >= duration { 0.0 } else { t }
-    };
-    // Markers sorted by time (stable for equal times: declaration order).
-    let mut order: Vec<(f32, usize)> = markers
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (marker_time(m), i))
-        .collect();
-    order.sort_by(|a, b| a.0.total_cmp(&b.0));
     let start_len = out.len();
     let emit = |out: &mut Vec<usize>, index: usize| -> bool {
         if out.len() - start_len >= MAX_EVENTS_PER_STEP {
@@ -114,12 +143,8 @@ pub fn crossed_events(
     let (lo, hi) = if forward { (from, end) } else { (end, from) };
     let first_lap = (lo / duration).floor() as i64;
     let last_lap = (hi / duration).floor() as i64;
-    let laps: Box<dyn Iterator<Item = i64>> = if forward {
-        Box::new(first_lap..=last_lap)
-    } else {
-        Box::new((first_lap..=last_lap).rev())
-    };
-    for lap in laps {
+    for k in 0..=(last_lap - first_lap).max(0) {
+        let lap = if forward { first_lap + k } else { last_lap - k };
         let base = lap as f32 * duration;
         let mut visit = |&(t, i): &(f32, usize)| -> bool {
             let instance = base + t;

@@ -18,10 +18,13 @@ struct VertexOut {
     @location(3) tangent: vec4<f32>,
     @location(4) @interpolate(flat) draw: u32,
     @location(5) color: vec4<f32>,
+    // Sign of the determinant of the vertex's object-to-world transform (skinning included).
+    @location(6) mirror: f32,
 };
 
-// Shared tail of the vertex shaders: object space to world and clip space.
-fn finish_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, tangent: vec4<f32>, color: vec4<f32>) -> VertexOut {
+// Shared tail of the vertex shaders: object space to world and clip space. `skin_mirror` is
+// -1 when the skinning matrix mirrors the vertex.
+fn finish_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, tangent: vec4<f32>, color: vec4<f32>, skin_mirror: f32) -> VertexOut {
     let d = draws[draw_index];
     let world = d.model * vec4<f32>(position, 1.0);
     let nm = mat3x3<f32>(d.normal_matrix[0].xyz, d.normal_matrix[1].xyz, d.normal_matrix[2].xyz);
@@ -32,16 +35,27 @@ fn finish_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>, uv: ve
     out.normal = nm * normal;
     out.uv = uv;
     // Mirrored transforms flip the bitangent handedness.
-    let mirror = select(1.0, -1.0, determinant(mm) < 0.0);
+    let mirror = select(1.0, -1.0, determinant(mm) < 0.0) * skin_mirror;
     out.tangent = vec4<f32>(mm * tangent.xyz, tangent.w * mirror);
     out.draw = draw_index;
     out.color = color;
+    out.mirror = skin_mirror;
     return out;
+}
+
+// Whether the fragment shows the front of its surface. For draws flagged in `alpha.z`
+// (culling disabled because their joints mix mirrored and unmirrored transforms) the
+// rasterizer's winding is corrected by the vertex's mirror sign.
+fn facing(in: VertexOut, front: bool) -> bool {
+    if draws[in.draw].alpha.z > 0.5 && in.mirror < 0.0 {
+        return !front;
+    }
+    return front;
 }
 
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
-    return finish_vertex(instance_indices[in.instance], in.position, in.normal, in.uv, in.tangent, in.color);
+    return finish_vertex(instance_indices[in.instance], in.position, in.normal, in.uv, in.tangent, in.color, 1.0);
 }
 
 // Shadow casters: position only, depth-only pipeline.
@@ -73,6 +87,8 @@ struct Deformed {
     position: vec3<f32>,
     normal: vec3<f32>,
     tangent: vec3<f32>,
+    // -1 when the skinning matrix mirrors the vertex.
+    mirror: f32,
 };
 
 // Applies the draw's morph weights, then its joint palette (relative to the mesh, so the
@@ -96,6 +112,7 @@ fn deform_vertex(in: DeformedIn, d: DrawData) -> Deformed {
     }
     let count = d.deform.y;
     let total = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
+    var mirror = 1.0;
     if count > 0u && total > 1e-6 {
         let w = in.weights / total;
         let last = count - 1u;
@@ -106,17 +123,22 @@ fn deform_vertex(in: DeformedIn, d: DrawData) -> Deformed {
             + joint_matrices[o + min(in.joints.w, last)] * w.w;
         p = (m * vec4<f32>(p, 1.0)).xyz;
         let m3 = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
-        n = m3 * n;
+        // Normals use the inverse transpose (the cofactor matrix, sign-corrected), exact
+        // under non-uniform and mirrored joint scale.
+        let det = determinant(m3);
+        mirror = select(1.0, -1.0, det < 0.0);
+        let cofactor = mat3x3<f32>(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
+        n = cofactor * n * mirror;
         t = m3 * t;
     }
-    return Deformed(p, n, t);
+    return Deformed(p, n, t, mirror);
 }
 
 @vertex
 fn vs_main_deformed(in: DeformedIn) -> VertexOut {
     let draw_index = instance_indices[in.instance];
     let v = deform_vertex(in, draws[draw_index]);
-    return finish_vertex(draw_index, v.position, v.normal, in.uv, vec4<f32>(v.tangent, in.tangent.w), in.color);
+    return finish_vertex(draw_index, v.position, v.normal, in.uv, vec4<f32>(v.tangent, in.tangent.w), in.color, v.mirror);
 }
 
 @vertex
@@ -138,7 +160,7 @@ fn prepass_normal(in: VertexOut, front: bool) -> vec4<f32> {
 
 @fragment
 fn fs_prepass(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return prepass_normal(in, front);
+    return prepass_normal(in, facing(in, front));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -315,7 +337,7 @@ fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @locati
     if coverage(in) < draws[in.draw].alpha.x {
         discard;
     }
-    return prepass_normal(in, front);
+    return prepass_normal(in, facing(in, front));
 }
 
 // Shadow casters with alpha-masked materials (depth only, cut-out texels cast no shadow).
@@ -329,7 +351,7 @@ fn fs_shadow_mask(in: VertexOut) {
 // Opaque and masked materials.
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shade(in, front, true);
+    let c = shade(in, facing(in, front), true);
     let d = draws[in.draw];
     if d.alpha.y > 0.5 && c.a < d.alpha.x {
         discard;
@@ -341,7 +363,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 // is skipped because the AO target describes the opaque surface behind the fragment.
 @fragment
 fn fs_blend(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shade(in, front, false);
+    let c = shade(in, facing(in, front), false);
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 

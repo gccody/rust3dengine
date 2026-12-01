@@ -73,6 +73,8 @@ pub enum Hook {
     JointBreak,
     /// `on_animation_event(name)`
     AnimationEvent,
+    /// `on_late_update(dt)`, after the animators posed their models
+    LateUpdate,
 }
 
 /// Accumulated cost of one script's hooks, for profiling by measurement
@@ -155,6 +157,7 @@ pub struct ScriptRuntime {
     on_contact: HookId,
     on_joint_break: HookId,
     on_animation_event: HookId,
+    on_late_update: HookId,
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     last_errors: HashMap<EntityId, String>,
@@ -197,6 +200,9 @@ impl ScriptRuntime {
         let on_animation_event = registry
             .hook_id(crate::bindings_animation::ANIMATION_EVENT_HOOK)
             .ok_or_else(|| "the on_animation_event hook is not registered".to_string())?;
+        let on_late_update = registry
+            .hook_id(crate::bindings_animation::LATE_UPDATE_HOOK)
+            .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
         let vm = Vm::with_config(VmConfig {
             instruction_budget: Some(budget),
             ..VmConfig::default()
@@ -207,6 +213,7 @@ impl ScriptRuntime {
             on_contact,
             on_joint_break,
             on_animation_event,
+            on_late_update,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -325,6 +332,7 @@ impl ScriptRuntime {
             Hook::Contact => self.on_contact,
             Hook::JointBreak => self.on_joint_break,
             Hook::AnimationEvent => self.on_animation_event,
+            Hook::LateUpdate => self.on_late_update,
         }
     }
 

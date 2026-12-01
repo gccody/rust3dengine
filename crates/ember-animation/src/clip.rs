@@ -79,9 +79,6 @@ pub enum ClipError {
         /// Animated property.
         property: Property,
     },
-    /// Every keyframe of the clip is at time zero.
-    #[error("clip '{0}' has zero length")]
-    ZeroLength(String),
 }
 
 /// How values between two keyframes are computed (glTF `sampler.interpolation`).
@@ -446,7 +443,9 @@ pub struct Clip {
 impl Clip {
     /// Builds a clip for a model with `node_count` nodes. Fails when there are no channels,
     /// when a channel targets a node that does not exist, when two channels animate the same
-    /// property of the same node, or when the clip has zero length.
+    /// property of the same node. A clip whose keys are all at time zero is a valid *pose*
+    /// clip (duration 0): it holds its values, finishes at once when not looping, and fires
+    /// no events.
     pub fn new(
         name: impl Into<String>,
         channels: Vec<Channel>,
@@ -476,9 +475,6 @@ impl Clip {
             });
         }
         let duration = channels.iter().map(Channel::end_time).fold(0.0, f32::max);
-        if duration <= 0.0 {
-            return Err(ClipError::ZeroLength(name));
-        }
         Ok(Self {
             name,
             duration,
@@ -779,11 +775,12 @@ mod tests {
             Clip::new("dup", vec![ch(), ch()], 1),
             Err(ClipError::DuplicateChannel { .. })
         ));
+        // Single-key pose clips are valid, with zero duration.
         let zero = Channel::translation(0, Interpolation::Linear, vec![0.0], &[Vec3::ONE]).unwrap();
-        assert_eq!(
-            Clip::new("zero", vec![zero], 1),
-            Err(ClipError::ZeroLength("zero".into()))
-        );
+        let pose = Clip::new("pose", vec![zero], 1).unwrap();
+        assert_eq!(pose.duration(), 0.0);
+        assert_eq!(pose.channels()[0].sample_vec3(3.0), Vec3::ONE);
+        assert_eq!(pose.wrap_time(5.0, true), 0.0);
         let clip = Clip::new("ok", vec![ch()], 1).unwrap();
         assert_eq!(clip.duration(), 3.0);
         assert_eq!(clip.targets(), vec![0]);
@@ -791,9 +788,9 @@ mod tests {
         assert!(clip.channel(0, Property::Rotation).is_none());
         // Errors render readable messages.
         assert!(
-            ClipError::ZeroLength("x".into())
+            ClipError::NoChannels("x".into())
                 .to_string()
-                .contains("zero length")
+                .contains("no channels")
         );
     }
 

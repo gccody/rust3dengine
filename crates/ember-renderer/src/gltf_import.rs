@@ -231,6 +231,8 @@ pub struct GltfScene {
     pub skins: Vec<GltfSkin>,
     /// Animations in document order.
     pub animations: Vec<GltfAnimation>,
+    /// Problems that did not fail the import (ignored skins, ...), for user-facing logs.
+    pub warnings: Vec<String>,
 }
 
 /// What [`parse_gltf_with_options`] decodes.
@@ -407,7 +409,8 @@ pub(crate) fn parse_gltf_with_budget(
     let skins = read_skins(document, &buffer_data, &mut budget)?;
     let animations = read_animations(document, &buffer_data, &mut budget)?;
     let mut nodes = read_nodes(document)?;
-    resolve_skins_and_weights(document, &mut nodes, &meshes, &skins);
+    let mut warnings = Vec::new();
+    resolve_skins_and_weights(document, &mut nodes, &meshes, &skins, &mut warnings);
     Ok(GltfScene {
         nodes,
         meshes,
@@ -415,6 +418,7 @@ pub(crate) fn parse_gltf_with_budget(
         textures,
         skins,
         animations,
+        warnings,
     })
 }
 
@@ -526,14 +530,15 @@ where
         budget.charge(joints.len() as u64 * (8 + 64), &what)?;
         let inverse_bind_matrices = match skin.inverse_bind_matrices() {
             None => vec![Mat4::IDENTITY; joints.len()],
+            // A count mismatch makes the skin unusable (see `skin_problem`) without failing
+            // the import: the meshes still render, unskinned.
+            Some(accessor) if accessor.count() != joints.len() => {
+                budget.charge(accessor.count() as u64 * 64, &what)?;
+                gltf::accessor::Iter::<[[f32; 4]; 4]>::new(accessor, buffer_data.clone())
+                    .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+                    .unwrap_or_default()
+            }
             Some(accessor) => {
-                if accessor.count() != joints.len() {
-                    return Err(RenderError::Gltf(format!(
-                        "{what}: {} inverse bind matrices for {} joints",
-                        accessor.count(),
-                        joints.len()
-                    )));
-                }
                 let matrices: Vec<Mat4> =
                     gltf::accessor::Iter::<[[f32; 4]; 4]>::new(accessor, buffer_data.clone())
                         .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
@@ -565,6 +570,13 @@ pub fn skin_problem(skin: &GltfSkin) -> Option<String> {
     if skin.joints.len() > usize::from(u16::MAX) + 1 {
         return Some(format!("it has {} joints (limit 65536)", skin.joints.len()));
     }
+    if skin.inverse_bind_matrices.len() != skin.joints.len() {
+        return Some(format!(
+            "it has {} inverse bind matrices for {} joints",
+            skin.inverse_bind_matrices.len(),
+            skin.joints.len()
+        ));
+    }
     for (i, m) in skin.inverse_bind_matrices.iter().enumerate() {
         if !m.is_finite() {
             return Some(format!("inverse bind matrix {i} is not finite"));
@@ -585,6 +597,7 @@ fn resolve_skins_and_weights(
     nodes: &mut [GltfNode],
     meshes: &[Vec<GltfPrimitive>],
     skins: &[GltfSkin],
+    warnings: &mut Vec<String>,
 ) {
     for gnode in document.nodes() {
         let Some(node) = nodes.get_mut(gnode.index()) else {
@@ -615,10 +628,12 @@ fn resolve_skins_and_weights(
             continue;
         };
         if let Some(problem) = skin_problem(skin) {
-            log::warn!(
-                "glTF node '{}': skin {skin_index} ignored because {problem}; the mesh renders unskinned",
+            let message = format!(
+                "node '{}': skin {skin_index} ignored because {problem}; the mesh renders unskinned",
                 node.name
             );
+            log::warn!("glTF {message}");
+            warnings.push(message);
             continue;
         }
         let max_joint = primitives
@@ -636,11 +651,13 @@ fn resolve_skins_and_weights(
         if let Some(max) = max_joint
             && max >= skin.joints.len()
         {
-            log::warn!(
-                "glTF node '{}': vertices use joint {max} but skin {skin_index} has {} joints; the mesh renders unskinned",
+            let message = format!(
+                "node '{}': vertices use joint {max} but skin {skin_index} has {} joints; the mesh renders unskinned",
                 node.name,
                 skin.joints.len()
             );
+            log::warn!("glTF {message}");
+            warnings.push(message);
             continue;
         }
         node.skin = Some(skin_index);
@@ -2198,12 +2215,31 @@ mod tests {
 
     #[test]
     fn broken_animation_and_skin_data_are_errors() {
-        // Inverse bind matrix count differs from the joint count.
+        // An inverse bind matrix count that differs from the joint count makes the skin
+        // unusable without failing the import.
         let mut b = GlbBuilder::new();
-        let j = b.add_node(GlbNode::default());
-        b.add_skin(&[j, j], &[Mat4::IDENTITY]);
-        let err = parse_gltf(&b.to_glb().unwrap(), &no_loader).unwrap_err();
-        assert!(err.to_string().contains("inverse bind"), "{err}");
+        let m = b.add_mesh(
+            "M",
+            &[(
+                &crate::samples::arm_mesh(),
+                None,
+                PrimitiveAttributes::default(),
+            )],
+        );
+        let joints: Vec<usize> = (0..3).map(|_| b.add_node(GlbNode::default())).collect();
+        let skin = b.add_skin(&joints, &[Mat4::IDENTITY; 2]);
+        b.add_node(GlbNode {
+            mesh: Some(m),
+            skin: Some(skin),
+            ..GlbNode::default()
+        });
+        let scene = parse_gltf(&b.to_glb().unwrap(), &no_loader).unwrap();
+        assert_eq!(scene.nodes[3].skin, None);
+        assert!(
+            scene.warnings[0].contains("2 inverse bind matrices for 3 joints"),
+            "{:?}",
+            scene.warnings
+        );
         // A channel whose sampler output accessor points past the buffer fails validation.
         let json = r#"{"asset":{"version":"2.0"},"nodes":[{}],
             "buffers":[{"byteLength":8,"uri":"data:application/octet-stream;base64,AAAAAAAAgD8="}],

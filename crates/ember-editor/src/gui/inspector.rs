@@ -1193,6 +1193,30 @@ fn animator_ui(
         ),
         |u| u.checkbox(&mut a.root_motion, "").changed(),
     );
+    if a.root_motion {
+        c |= row_with_tip(
+            u,
+            "Turn with root",
+            Some("Also turn the entity by the root bone's rotation around the up axis."),
+            |u| u.checkbox(&mut a.root_motion_yaw, "").changed(),
+        );
+        c |= row_with_tip(
+            u,
+            "Script applies",
+            Some(
+                "Compute the motion but don't move the entity: scripts read root_motion_delta() and move it themselves (character controllers, physics).",
+            ),
+            |u| u.checkbox(&mut a.root_motion_manual, "").changed(),
+        );
+    }
+    c |= row_with_tip(
+        u,
+        "Ignore pause",
+        Some(
+            "Keep animating with real time while the game is paused (time scale 0), e.g. for pause menus.",
+        ),
+        |u| u.checkbox(&mut a.unscaled_time, "").changed(),
+    );
     if !a.events.is_empty() {
         widgets::hint(
             u,
