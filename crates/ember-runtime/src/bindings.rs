@@ -1381,6 +1381,13 @@ fn register_time(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     ));
     reg!(r.function(
         "time",
+        "fixed_alpha",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Float(s.time.fixed_alpha)) }
+    ));
+    reg!(r.function(
+        "time",
         "scale",
         &[],
         Type::Float,

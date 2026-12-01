@@ -91,6 +91,34 @@ fn lifecycle_order_and_counts() {
 }
 
 #[test]
+fn fixed_alpha_reports_the_unsimulated_part_of_a_step() {
+    let src = r#"
+        export var alpha: float = -1.0
+        fn on_update(dt: float) { alpha = time.fixed_alpha() }
+    "#;
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| id = scripted(w, "A", "a.spk"));
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.start();
+    // A 144 Hz display over 60 Hz physics: 0.4167 of a step per frame.
+    let frame = 1.0 / 144.0;
+    s.step_frames(1, frame);
+    let a = export(&s, id, "alpha").as_float().unwrap();
+    assert!((a - 60.0 / 144.0).abs() < 1e-6, "alpha {a}");
+    s.step_frames(2, frame);
+    let a = export(&s, id, "alpha").as_float().unwrap();
+    assert!(
+        (a - (3.0 * 60.0 / 144.0 - 1.0)).abs() < 1e-6,
+        "one step ran, alpha wrapped: {a}"
+    );
+    // Frames matching the physics rate leave nothing over.
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.start();
+    s.step_frames(10, DT);
+    assert!(export(&s, id, "alpha").as_float().unwrap().abs() < 1e-6);
+}
+
+#[test]
 fn field_overrides_apply_before_start() {
     let src = "export var speed: float = 1.0\nexport var seen: float = 0.0\nfn on_start() { seen = speed }";
     let mut id = EntityId::INVALID;
