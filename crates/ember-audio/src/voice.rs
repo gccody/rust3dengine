@@ -769,10 +769,17 @@ impl Audio {
     /// Stops every voice not marked persistent (scene changes). Returns how
     /// many were stopped.
     pub fn stop_scene_voices(&mut self) -> usize {
+        self.stop_scene_voices_except(&|_| false)
+    }
+
+    /// Like [`Audio::stop_scene_voices`], but also keeps the voices for
+    /// which `keep` returns `true` (e.g. those of entities that survive the
+    /// scene change). Returns how many were stopped.
+    pub fn stop_scene_voices_except(&mut self, keep: &dyn Fn(VoiceId) -> bool) -> usize {
         let doomed: Vec<VoiceId> = self
             .voices
             .iter()
-            .filter(|(_, v)| !v.persistent)
+            .filter(|(id, v)| !v.persistent && !keep(**id))
             .map(|(id, _)| *id)
             .collect();
         for id in &doomed {

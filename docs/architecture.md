@@ -66,7 +66,8 @@ dependencies. Lower layers never know about higher ones.
 6. Global transforms recomputed; audio listener and entity voices follow
    their entities, pausable buses pause when the time scale is 0 (or the
    host pauses), and the audio system advances by real time.
-7. Input edge state is cleared; a requested scene change is applied.
+7. Input edge state is cleared; a requested scene change (or a finished
+   asynchronous load) is applied (see *Scenes and prefabs*).
 
 The renderer is driven separately by whoever owns the window (player or
 editor): `SceneRenderer` extracts draws, lights and debug lines from the
@@ -141,6 +142,72 @@ counting-allocator test enforces it). Known limits:
   the next play session (`Animations::reload_assets` drops the cache), while
   the editor's preview cache reloads when the file changes. A model is parsed
   separately by the renderer, the clip library and model instantiation.
+
+## Scenes and prefabs
+
+**Files.** Scenes (`*.scene.ron`) and prefabs (`*.prefab.ron`) are lists of
+entity records (`ember_core::scene`). They are written compactly and
+deterministically: every component without the fields equal to their
+default (`ember_core::compact` captures the serde calls of a value and of
+its `Default`, prunes equal fields and verifies by a RON round trip that the
+result reads back identically, falling back to less pruning when a type
+would not), one line per component, entities in id order, the leading
+comment block kept. Documents carry a format version (up to 2; files are
+written with the lowest version that represents them, so scenes without
+newer features stay readable by older engines); older
+versions go through migration functions (`SCENE_MIGRATIONS`,
+`PREFAB_MIGRATIONS`), and fields the engine does not know are reported as
+warnings (via `serde_ignored`) instead of being dropped silently. Files from
+a newer engine load on a best-effort basis with a warning.
+
+**Linked instances** (`ember_core::prefab`). A placed prefab keeps a
+`PrefabInstance` component on its root: the prefab path, the entity used for
+each prefab entity *key* (the prefab-local id, `"7/2"` for entities of a
+prefab nested at entity 7), the overrides (per entity and component, a map
+from a field path such as `material/base_color` to the value; objects are
+only descended into when both sides have the same keys, so applying a patch
+is exact), and the prefab entities the instance deleted. While editing, the
+entities are the truth: `PrefabCache::sync_instance` recomputes the
+overrides after every edit, `rebuild_instance` rebuilds the entities from
+the prefab plus the overrides when a prefab changes (added and removed
+prefab entities propagate, children the instance added are kept). Files
+store an instance as its root record only; loading expands it
+(`materialize_instances`). Prefabs nest the same way and are expanded
+recursively with cycle detection and depth/size limits. References from a
+prefab to entities outside it are cleared when a prefab is created,
+migrated or instantiated (`OutsideRefs::Clear`); `World::duplicate` keeps
+them (`OutsideRefs::Keep`).
+
+**Editor.** `EditorCore` wraps every prefab operation (create, instantiate,
+apply, revert, unpack, prefab edit mode) in one undo step; steps carry the
+prefab files they wrote (`history::FileChange`), so undo restores the scene
+and its prefabs together. Prefab files changed outside the editor update
+their instances when assets are polled (and clear the undo history, whose
+steps no longer match).
+
+**Runtime scene switches** (`ember_runtime::scene_manager`) are two-phase.
+*Prepare* (fallible, no side effects) parses the file, builds the world and
+expands prefabs — on a worker thread for `scene.load_async`, which also
+decodes the scene's textures, glTF models and sounds there. *Apply* runs
+`on_destroy` once for every script that goes away, stops their sounds,
+carries `Persistent` entities over with their ids, script instances and
+voices (the incoming scene is renumbered above every id used so far, so
+stale ids held by persistent scripts read as destroyed), swaps the world and
+starts it. A failed prepare leaves the running scene untouched. Decoded
+assets wait in `GameState::asset_uploads`; a host with a renderer drains
+them within a per-frame byte budget (`SceneRenderer::upload_pending`)
+before the switch. Additive scenes are instantiated into the running world
+with fresh ids and tracked by handle.
+
+**Asset caches and hot reload.** `SceneRenderer` remembers the modification
+times of the files behind every cached model, texture and HDRI; about twice
+a second while rendering it drops entries whose files changed (failed loads
+included, so a fixed file is retried) and, when a different world is shown
+(`World::generation` changed: another scene, play mode), frees the assets
+the new world does not use. `Simulation::poll_asset_changes` reloads scripts,
+sound clips, script-spawned models and prefabs; the player calls it twice a
+second and the editor through `EditorCore::poll_asset_changes`. Sources
+without modification times (packed games) never report changes.
 
 ## Ownership & borrowing model
 

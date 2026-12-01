@@ -15,9 +15,21 @@
 //! here from the joint entities' world transforms and the asset's inverse
 //! bind matrices; morphed meshes pass their [`MorphWeights`] (or the asset's
 //! defaults). The renderer deforms them on the GPU.
+//!
+//! **Cache lifetime.** Every cached asset remembers the modification time of
+//! the files it was built from. [`SceneRenderer::reload_changed_assets`]
+//! (run automatically about twice a second while rendering) drops entries
+//! whose files changed, so edited textures and models reload in the editor
+//! and the player, and loads that failed are retried once the file is fixed
+//! instead of being cached forever. When a different world is rendered (a
+//! new scene, entering or leaving play mode; see [`World::generation`]),
+//! assets the new world does not reference are freed, so GPU memory does
+//! not grow across scene changes.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use ember_core::assets::{AssetSource, resolve_relative};
 use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
@@ -35,8 +47,44 @@ use ember_renderer::{
 };
 
 use crate::hud::{HudRenderer, UiCommand};
+use crate::scene_manager::{AssetUploadQueue, DecodedAsset, scene_assets};
 use crate::simulation::active_camera;
 use crate::state::DebugLine;
+
+/// How often rendering checks cached assets for changed files.
+pub const ASSET_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Most reloaded paths kept for [`SceneRenderer::take_reloaded`].
+const MAX_RELOADED_REPORTS: usize = 64;
+
+/// Modification times of the files a cached asset was built from.
+type FileTimes = Vec<(String, Option<SystemTime>)>;
+
+fn file_times(assets: &dyn AssetSource, paths: impl IntoIterator<Item = String>) -> FileTimes {
+    paths
+        .into_iter()
+        .map(|p| {
+            let t = assets.modified(&p);
+            (p, t)
+        })
+        .collect()
+}
+
+fn files_changed(assets: &dyn AssetSource, files: &FileTimes) -> bool {
+    files.iter().any(|(p, t)| assets.modified(p) != *t)
+}
+
+/// A cached model (`None` when loading failed).
+struct CachedModel {
+    model: Option<Arc<ImportedModel>>,
+    files: FileTimes,
+}
+
+/// A cached texture (`None` when loading failed).
+struct CachedTexture {
+    texture: Option<TextureHandle>,
+    files: FileTimes,
+}
 
 /// Converts scene environment settings into renderer settings.
 pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
@@ -176,9 +224,13 @@ pub struct SceneRenderer {
     /// The underlying renderer.
     pub renderer: Renderer,
     primitives: HashMap<Primitive, MeshHandle>,
-    models: HashMap<String, Option<Arc<ImportedModel>>>,
-    textures: HashMap<(String, bool), Option<TextureHandle>>,
+    models: HashMap<String, CachedModel>,
+    textures: HashMap<(String, bool), CachedTexture>,
     environment: Option<(Option<String>, bool)>,
+    environment_files: FileTimes,
+    world_generation: Option<u64>,
+    last_poll: Option<Instant>,
+    reloaded: Vec<String>,
     errors: Vec<String>,
     draws: Vec<DrawItem>,
     point_lights: Vec<PointLightDesc>,
@@ -210,6 +262,10 @@ impl SceneRenderer {
             models: HashMap::new(),
             textures: HashMap::new(),
             environment: None,
+            environment_files: Vec::new(),
+            world_generation: None,
+            last_poll: None,
+            reloaded: Vec::new(),
             errors: Vec::new(),
             draws: Vec::new(),
             point_lights: Vec::new(),
@@ -225,10 +281,22 @@ impl SceneRenderer {
         std::mem::take(&mut self.errors)
     }
 
-    /// Drops cached assets so they reload from disk (e.g. after an asset
-    /// changed). The environment is reloaded on the next frame.
+    /// Drops every cached asset so it reloads from its file on next use.
+    /// The environment is reloaded on the next frame.
     pub fn clear_asset_cache(&mut self) {
-        for model in self.models.drain().filter_map(|(_, m)| m) {
+        let models: Vec<String> = self.models.keys().cloned().collect();
+        for path in models {
+            self.drop_model(&path);
+        }
+        let textures: Vec<(String, bool)> = self.textures.keys().cloned().collect();
+        for key in textures {
+            self.drop_texture(&key);
+        }
+        self.environment = None;
+    }
+
+    fn drop_model(&mut self, path: &str) {
+        if let Some(model) = self.models.remove(path).and_then(|c| c.model) {
             for m in &model.meshes {
                 self.renderer.destroy_mesh(*m);
             }
@@ -236,10 +304,169 @@ impl SceneRenderer {
                 self.renderer.destroy_texture(*t);
             }
         }
-        for t in self.textures.drain().filter_map(|(_, t)| t) {
+    }
+
+    fn drop_texture(&mut self, key: &(String, bool)) {
+        if let Some(t) = self.textures.remove(key).and_then(|c| c.texture) {
             self.renderer.destroy_texture(t);
         }
-        self.environment = None;
+    }
+
+    /// Number of cached models and textures (failed loads included).
+    pub fn cached_asset_count(&self) -> (usize, usize) {
+        (self.models.len(), self.textures.len())
+    }
+
+    /// Is the model or texture at `path` cached (loaded or failed)?
+    pub fn is_cached(&self, path: &str) -> bool {
+        self.models.contains_key(path) || self.textures.keys().any(|(p, _)| p == path)
+    }
+
+    /// Paths reloaded by automatic change polling since the last call.
+    pub fn take_reloaded(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.reloaded)
+    }
+
+    /// Drops every cached model, texture and environment whose files
+    /// changed since they were loaded (including failed loads, which are
+    /// retried on next use). Returns the affected paths, sorted.
+    pub fn reload_changed_assets(&mut self, assets: &dyn AssetSource) -> Vec<String> {
+        let mut changed = Vec::new();
+        let models: Vec<String> = self
+            .models
+            .iter()
+            .filter(|(_, c)| files_changed(assets, &c.files))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in models {
+            self.drop_model(&path);
+            changed.push(path);
+        }
+        let textures: Vec<(String, bool)> = self
+            .textures
+            .iter()
+            .filter(|(_, c)| files_changed(assets, &c.files))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in textures {
+            self.drop_texture(&key);
+            changed.push(key.0);
+        }
+        if self.environment.is_some() && files_changed(assets, &self.environment_files) {
+            self.environment = None;
+            changed.extend(self.environment_files.iter().map(|(p, _)| p.clone()));
+        }
+        changed.sort();
+        changed.dedup();
+        changed
+    }
+
+    /// Frees cached models and textures `world` does not reference. Called
+    /// automatically when a different world is rendered.
+    pub fn evict_unused(&mut self, world: &World) {
+        let used = scene_assets(world);
+        let models: Vec<String> = self
+            .models
+            .keys()
+            .filter(|p| !used.models.contains(*p))
+            .cloned()
+            .collect();
+        for path in models {
+            self.drop_model(&path);
+        }
+        let textures: Vec<(String, bool)> = self
+            .textures
+            .keys()
+            .filter(|k| !used.textures.contains(*k))
+            .cloned()
+            .collect();
+        for key in textures {
+            self.drop_texture(&key);
+        }
+    }
+
+    /// Uploads decoded assets of an asynchronous scene load (see
+    /// [`crate::scene_manager`]), at most about `budget_bytes` per call
+    /// (always at least one asset), and marks this renderer as the queue's
+    /// consumer. Call once per frame. Returns the number of assets
+    /// uploaded.
+    pub fn upload_pending(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        queue: &mut AssetUploadQueue,
+        budget_bytes: u64,
+    ) -> usize {
+        queue.attach_consumer();
+        let mut spent = 0u64;
+        let mut count = 0;
+        while spent < budget_bytes.max(1) {
+            let Some(asset) = queue.pop() else { break };
+            spent += asset.size_bytes();
+            count += 1;
+            match asset {
+                DecodedAsset::Texture { path, srgb, image } => {
+                    let key = (path.clone(), srgb);
+                    if self.textures.contains_key(&key) {
+                        continue;
+                    }
+                    let texture = match self.renderer.create_texture_rgba8(
+                        ctx,
+                        image.width,
+                        image.height,
+                        &image.pixels,
+                        srgb,
+                    ) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            self.errors.push(format!("{path}: {e}"));
+                            None
+                        }
+                    };
+                    let files = file_times(assets, [path]);
+                    self.textures.insert(key, CachedTexture { texture, files });
+                }
+                DecodedAsset::Model { path, scene } => {
+                    if self.models.contains_key(&path) {
+                        continue;
+                    }
+                    let model = match self.renderer.import_parsed_gltf(ctx, &scene) {
+                        Ok(m) => Some(Arc::new(m)),
+                        Err(e) => {
+                            self.errors.push(format!("{path}: {e}"));
+                            None
+                        }
+                    };
+                    let files = file_times(assets, [path.clone()]);
+                    self.models.insert(path, CachedModel { model, files });
+                }
+            }
+        }
+        count
+    }
+
+    /// Housekeeping before drawing `world`: periodic change polling and
+    /// eviction when a different world is shown.
+    fn maintain(&mut self, world: &World, assets: &dyn AssetSource) {
+        let now = Instant::now();
+        if self
+            .last_poll
+            .is_none_or(|t| now.duration_since(t) >= ASSET_POLL_INTERVAL)
+        {
+            self.last_poll = Some(now);
+            for p in self.reload_changed_assets(assets) {
+                log::info!("reloading changed asset {p}");
+                // Bounded: hosts that never drain the list do not grow it.
+                if self.reloaded.len() >= MAX_RELOADED_REPORTS {
+                    self.reloaded.remove(0);
+                }
+                self.reloaded.push(p);
+            }
+        }
+        if self.world_generation != Some(world.generation()) {
+            self.world_generation = Some(world.generation());
+            self.evict_unused(world);
+        }
     }
 
     fn primitive(&mut self, ctx: &GpuContext, p: Primitive) -> MeshHandle {
@@ -259,14 +486,17 @@ impl SceneRenderer {
         path: &str,
     ) -> Option<Arc<ImportedModel>> {
         if let Some(m) = self.models.get(path) {
-            return m.clone();
+            return m.model.clone();
         }
+        // External buffers and images are watched for changes as well.
+        let read: RefCell<Vec<String>> = RefCell::new(vec![path.to_string()]);
         let result = assets
             .read(path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| {
                 let loader = |uri: &str| -> Option<Vec<u8>> {
                     let p = resolve_relative(path, uri).ok()?;
+                    read.borrow_mut().push(p.clone());
                     assets.read(&p).ok()
                 };
                 self.renderer
@@ -284,7 +514,14 @@ impl SceneRenderer {
                 None
             }
         };
-        self.models.insert(path.to_string(), entry.clone());
+        let files = file_times(assets, read.into_inner());
+        self.models.insert(
+            path.to_string(),
+            CachedModel {
+                model: entry.clone(),
+                files,
+            },
+        );
         entry
     }
 
@@ -297,8 +534,9 @@ impl SceneRenderer {
     ) -> Option<TextureHandle> {
         let key = (path.to_string(), srgb);
         if let Some(t) = self.textures.get(&key) {
-            return *t;
+            return t.texture;
         }
+        let files = file_times(assets, [path.to_string()]);
         let result = assets.read(path).map_err(|e| e.to_string()).and_then(|b| {
             self.renderer
                 .create_texture_from_bytes(ctx, &b, srgb)
@@ -311,7 +549,13 @@ impl SceneRenderer {
                 None
             }
         };
-        self.textures.insert(key, entry);
+        self.textures.insert(
+            key,
+            CachedTexture {
+                texture: entry,
+                files,
+            },
+        );
         entry
     }
 
@@ -328,6 +572,7 @@ impl SceneRenderer {
         if self.environment.as_ref() == Some(&key) {
             return;
         }
+        self.environment_files = file_times(assets, env.hdri.clone());
         let bytes = env.hdri.as_ref().and_then(|p| match assets.read(p) {
             Ok(b) => Some(b),
             Err(e) => {
@@ -383,6 +628,7 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         extra_lines: &[DebugLine],
     ) -> Option<DirectionalLightDesc> {
+        self.maintain(world, assets);
         let has_sun = world
             .ecs()
             .query::<&DirectionalLight>()

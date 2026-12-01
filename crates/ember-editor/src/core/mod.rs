@@ -7,16 +7,18 @@ use std::sync::Arc;
 
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, normalize_path};
-use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::prefab::PrefabCache;
 use ember_runtime::core::project::{ProjectManifest, create_project};
 use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
-use ember_runtime::core::{EntityId, Name, Transform, World};
+use ember_runtime::core::{EntityId, Name, OutsideRefs, Transform, World};
 use ember_runtime::export::{ExportOptions, ExportReport, export_game};
 use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
 use crate::history::{Change, History, Snapshot};
 use crate::selection::Selection;
+
+mod prefabs;
 
 /// Errors from editor operations (reported to users and RPC clients).
 #[derive(Debug, thiserror::Error)]
@@ -99,6 +101,12 @@ pub struct EditorCore {
     audio_enabled: bool,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
+    /// Prefab documents and expansions (linked instances).
+    prefabs: PrefabCache,
+    /// The prefab open for editing (the scene waits inside).
+    prefab_mode: Option<prefabs::PrefabMode>,
+    /// The open scene file's leading comments (kept when saving).
+    scene_header: String,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -131,6 +139,7 @@ impl EditorCore {
         let assets = Arc::new(FsAssetSource::new(project_dir));
         let checker = ScriptRuntime::new(manifest.simulation.script_instruction_budget)
             .map_err(EditorError::State)?;
+        let shared: Arc<dyn AssetSource> = assets.clone();
         let mut core = Self {
             project_dir: project_dir.to_path_buf(),
             assets,
@@ -152,6 +161,9 @@ impl EditorCore {
             scene_mtime: None,
             animation_preview: animation::PreviewState::default(),
             manifest,
+            prefabs: PrefabCache::new(shared),
+            prefab_mode: None,
+            scene_header: String::new(),
         };
         let startup = core.manifest.startup_scene.clone();
         if core.assets.exists(&startup) {
@@ -173,21 +185,53 @@ impl EditorCore {
 
     // ------------------------------------------------------------ scenes
 
-    /// Loads a scene, replacing the edited world (stops play mode).
+    /// Leaves prefab edit mode before switching scenes; refuses if the
+    /// prefab has unsaved changes.
+    fn leave_prefab_mode(&mut self) -> EditorResult<()> {
+        if let Some(path) = self.prefab_mode().map(str::to_string) {
+            if self.dirty {
+                return Err(EditorError::State(format!(
+                    "the prefab `{path}` has unsaved changes; save or close it first"
+                )));
+            }
+            self.close_prefab(false)?;
+        }
+        Ok(())
+    }
+
+    /// Loads a scene, replacing the edited world (stops play mode). Linked
+    /// prefab instances are rebuilt from their prefabs; unknown fields,
+    /// migrations and broken instances are reported in the log.
     pub fn open_scene(&mut self, path: &str) -> EditorResult<()> {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
         let text = self
             .assets
             .read_string(&path)
             .map_err(|e| EditorError::Io(e.to_string()))?;
-        let scene = SceneFile::from_ron(&text).map_err(|e| invalid(format!("{path}: {e}")))?;
+        let (scene, warnings) = SceneFile::from_ron_with_warnings(&text)
+            .map_err(|e| invalid(format!("{path}: {e}")))?;
+        let mut world = scene.to_world().map_err(|e| invalid(e.to_string()))?;
+        self.leave_prefab_mode()?;
         self.stop_play();
-        self.world = scene.to_world().map_err(|e| invalid(e.to_string()))?;
+        // Prefab files changed since they were cached are read again.
+        for changed in self.prefabs.changed_paths() {
+            self.prefabs.invalidate(&changed);
+        }
+        for (root, e) in self.prefabs.materialize_instances(&mut world) {
+            self.log
+                .warn("editor", format!("{path}: prefab instance {root}: {e}"));
+        }
+        for w in warnings.into_iter().chain(self.prefabs.take_warnings()) {
+            self.log.warn("editor", format!("{path}: {w}"));
+        }
+        self.world = world;
         self.settings = scene.settings.clone();
         self.scene_name = scene.name.clone();
+        self.scene_header = scene.header.clone();
         self.scene_path = path.clone();
         self.selection.clear();
         self.history.clear();
+        self.pending = None;
         self.dirty = false;
         self.scene_mtime = self.assets.modified(&path);
         self.log.info("editor", format!("opened scene {path}"));
@@ -197,31 +241,60 @@ impl EditorCore {
     /// Replaces the edited world with an empty scene at `path` (not saved yet).
     pub fn new_scene(&mut self, path: &str, name: &str) -> EditorResult<()> {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        self.leave_prefab_mode()?;
         self.stop_play();
         self.world = World::new();
         self.settings = SceneSettings::default();
         self.scene_name = name.to_string();
+        self.scene_header.clear();
         self.scene_path = path;
         self.selection.clear();
         self.history.clear();
+        self.pending = None;
         self.dirty = true;
         self.scene_mtime = None;
         Ok(())
     }
 
-    /// The edited scene as a document.
+    /// The edited scene with every entity and component (linked prefab
+    /// instances fully expanded), as play mode and `scene.get` see it.
     pub fn scene_file(&self) -> SceneFile {
         SceneFile::from_world(&self.world, self.scene_name.clone(), self.settings.clone())
     }
 
-    /// Saves the edited scene (to `path`, or the current scene path).
+    /// The edited scene as it is saved: compact, with linked prefab
+    /// instances stored as their root and overrides.
+    pub fn scene_document(&mut self) -> SceneFile {
+        self.prefabs.sync_all(&mut self.world);
+        let mut scene = SceneFile::from_world_document(
+            &self.world,
+            self.scene_name.clone(),
+            self.settings.clone(),
+        );
+        scene.header = self.scene_header.clone();
+        scene
+    }
+
+    /// Saves the edited scene (to `path`, or the current scene path). While
+    /// a prefab is open for editing this saves the prefab instead.
     pub fn save_scene(&mut self, path: Option<&str>) -> EditorResult<String> {
+        if let Some(prefab) = self.prefab_mode().map(str::to_string) {
+            if let Some(p) = path
+                && normalize_path(p).ok().as_deref() != Some(prefab.as_str())
+            {
+                return Err(EditorError::State(format!(
+                    "`{prefab}` is open for editing; close it before saving the scene elsewhere"
+                )));
+            }
+            return self.save_prefab();
+        }
+        self.end_edit();
         let path = match path {
             Some(p) => normalize_path(p).map_err(|e| invalid(e.to_string()))?,
             None => self.scene_path.clone(),
         };
         let text = self
-            .scene_file()
+            .scene_document()
             .to_ron()
             .map_err(|e| invalid(e.to_string()))?;
         self.write_asset_text(&path, &text)?;
@@ -266,11 +339,18 @@ impl EditorCore {
         };
         let before = Snapshot::capture(world, settings);
         let result = f(world, settings);
+        if recording && result.is_ok() {
+            // Linked prefab instances record their new overrides in the same
+            // undo step.
+            self.prefabs.sync_all(world);
+        }
         let after = Snapshot::capture(world, settings);
         let change = Change::diff(label, &before, &after);
         match (&result, change) {
             // A failed edit must not leave half-applied changes behind.
-            (Err(_), Some(change)) => change.revert(world, settings),
+            (Err(_), Some(change)) => {
+                change.revert(world, settings);
+            }
             (Ok(_), Some(change)) if recording => {
                 self.history.push(change);
                 self.dirty = true;
@@ -296,6 +376,7 @@ impl EditorCore {
     /// Finishes a long edit started with [`EditorCore::begin_edit`].
     pub fn end_edit(&mut self) {
         if let Some((label, before)) = self.pending.take() {
+            self.prefabs.sync_all(&mut self.world);
             let after = Snapshot::capture(&self.world, &self.settings);
             if let Some(change) = Change::diff(label, &before, &after) {
                 self.history.push(change);
@@ -317,11 +398,29 @@ impl EditorCore {
             ));
         }
         self.end_edit();
-        let label = self.history.undo(&mut self.world, &mut self.settings);
-        if label.is_some() {
-            self.dirty = true;
+        let step = self.history.undo(&mut self.world, &mut self.settings);
+        Ok(self.finish_step(step))
+    }
+
+    /// Completes an undo/redo step: writes back the files it restores
+    /// (prefabs written by prefab operations) and marks the scene dirty.
+    fn finish_step(&mut self, step: Option<crate::history::Step>) -> Option<String> {
+        let step = step?;
+        self.note_prefabs_written(step.files.iter().map(|(p, _)| p.as_str()));
+        for (path, contents) in &step.files {
+            let result = match contents {
+                Some(bytes) => write_project_file(&self.assets, path, bytes),
+                None => remove_project_file(&self.assets, path),
+            };
+            if let Err(e) = result {
+                self.log
+                    .error("editor", format!("undo could not restore {path}: {e}"));
+            }
+            self.prefabs.invalidate(path);
         }
-        Ok(label)
+        self.dirty = true;
+        self.prune_selection();
+        Some(step.label)
     }
 
     /// Redoes the last undone edit.
@@ -331,11 +430,8 @@ impl EditorCore {
                 "redo is unavailable in play mode".into(),
             ));
         }
-        let label = self.history.redo(&mut self.world, &mut self.settings);
-        if label.is_some() {
-            self.dirty = true;
-        }
-        Ok(label)
+        let step = self.history.redo(&mut self.world, &mut self.settings);
+        Ok(self.finish_step(step))
     }
 
     /// Creates an entity with a name, optional parent and transform.
@@ -391,53 +487,6 @@ impl EditorCore {
     pub fn set_parent(&mut self, id: EntityId, parent: Option<EntityId>) -> EditorResult<()> {
         self.edit("Reparent", |w, _| {
             w.set_parent_keep_world(id, parent)
-                .map_err(|e| invalid(e.to_string()))
-        })
-    }
-
-    /// Saves an entity subtree as a prefab asset.
-    pub fn create_prefab(&mut self, id: EntityId, path: &str) -> EditorResult<String> {
-        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
-        let prefab =
-            Prefab::from_world(self.active_world(), id).map_err(|e| invalid(e.to_string()))?;
-        let text = prefab.to_ron().map_err(|e| invalid(e.to_string()))?;
-        self.write_asset_text(&path, &text)?;
-        Ok(path)
-    }
-
-    /// Instantiates a prefab asset into the active world. `position`
-    /// replaces only the root's translation: the prefab's saved rotation and
-    /// scale are kept.
-    pub fn instantiate_prefab(
-        &mut self,
-        path: &str,
-        parent: Option<EntityId>,
-        position: Option<Vec3>,
-    ) -> EditorResult<EntityId> {
-        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
-        if let Some(p) = position
-            && !p.is_finite()
-        {
-            return Err(invalid("position must be finite"));
-        }
-        let text = self
-            .assets
-            .read_string(&path)
-            .map_err(|e| EditorError::Io(e.to_string()))?;
-        let prefab = Prefab::from_ron(&text).map_err(|e| invalid(format!("{path}: {e}")))?;
-        let transform = position.map(|p| {
-            let mut t = prefab
-                .entities
-                .iter()
-                .find(|r| r.id == prefab.root)
-                .and_then(|r| r.transform)
-                .unwrap_or_default();
-            t.translation = p;
-            t
-        });
-        self.edit(&format!("Instantiate {path}"), |w, _| {
-            prefab
-                .instantiate(w, parent, transform)
                 .map_err(|e| invalid(e.to_string()))
         })
     }
@@ -584,7 +633,7 @@ impl EditorCore {
     }
 
     /// Serializes entity subtrees for the clipboard (RON prefabs, one per
-    /// root, in a list).
+    /// root, in a list, with the scene they come from).
     pub fn copy_entities(&self, ids: &[EntityId]) -> EditorResult<String> {
         let world = self.active_world();
         let mut prefabs = Vec::new();
@@ -594,11 +643,18 @@ impl EditorCore {
         if prefabs.is_empty() {
             return Err(invalid("nothing to copy"));
         }
-        ron::to_string(&ClipboardEntities { prefabs }).map_err(|e| invalid(e.to_string()))
+        ron::to_string(&ClipboardEntities {
+            prefabs,
+            scene: Some(self.scene_path.clone()),
+        })
+        .map_err(|e| invalid(e.to_string()))
     }
 
     /// Pastes entities produced by [`EditorCore::copy_entities`] under
-    /// `parent` as one undo step; returns the new roots.
+    /// `parent` as one undo step; returns the new roots. References to
+    /// entities outside the copied subtrees are kept when pasting into the
+    /// scene they were copied from and cleared otherwise (they would name
+    /// unrelated entities). Copies of linked prefab instances stay linked.
     pub fn paste_entities(
         &mut self,
         text: &str,
@@ -609,12 +665,17 @@ impl EditorCore {
         }
         let clip: ClipboardEntities = ron::from_str(text)
             .map_err(|_| invalid("the clipboard does not contain Ember entities"))?;
+        let outside = if clip.scene.as_deref() == Some(self.scene_path.as_str()) {
+            OutsideRefs::Keep
+        } else {
+            OutsideRefs::Clear
+        };
         self.edit("Paste", |w, _| {
             let mut out = Vec::new();
             for prefab in &clip.prefabs {
                 out.push(
                     prefab
-                        .instantiate(w, parent, None)
+                        .instantiate_with(w, parent, None, outside)
                         .map_err(|e| invalid(e.to_string()))?,
                 );
             }
@@ -713,6 +774,12 @@ impl EditorCore {
         if let Some(n) = remap(&self.scene_path) {
             self.scene_path = n;
         }
+        if let Some(mode) = &mut self.prefab_mode
+            && let Some(n) = remap(&mode.path)
+        {
+            mode.path = n;
+        }
+        self.prefabs.invalidate(&from_n);
         if self.play.is_none() {
             let _ = self.edit(&format!("Rename {from_n}"), |w, settings| {
                 for id in w.entities() {
@@ -777,7 +844,10 @@ impl EditorCore {
                 .replace(&exact.0, &exact.1)
                 .replace(&prefix.0, &prefix.1);
             match self.write_asset_text(&file, &new) {
-                Ok(()) => changed.push(file),
+                Ok(()) => {
+                    self.prefabs.invalidate(&file);
+                    changed.push(file);
+                }
                 Err(e) => {
                     self.log.warn(
                         "editor",
@@ -811,25 +881,7 @@ impl EditorCore {
 
     /// Writes a binary asset inside the project (creating directories).
     pub fn write_asset_bytes(&mut self, path: &str, bytes: &[u8]) -> EditorResult<()> {
-        let normalized = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
-        // Hidden files and directories (.git, .ember, ...) are tool state,
-        // never game assets; refusing them keeps automated clients from
-        // planting e.g. git hooks.
-        if normalized.split('/').any(|seg| seg.starts_with('.')) {
-            return Err(invalid(format!(
-                "refusing to write hidden path `{normalized}`"
-            )));
-        }
-        let full = self
-            .assets
-            .full_path(&normalized)
-            .map_err(|e| invalid(e.to_string()))?;
-        if let Some(dir) = full.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| EditorError::Io(format!("{}: {e}", dir.display())))?;
-        }
-        std::fs::write(&full, bytes)
-            .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))
+        write_project_file(&self.assets, path, bytes)
     }
 
     /// Compiles one script from source (without saving).
@@ -942,7 +994,15 @@ impl EditorCore {
         if self.play.is_some() {
             return Ok(());
         }
+        if let Some(path) = self.prefab_mode() {
+            return Err(EditorError::State(format!(
+                "close the prefab `{path}` before playing"
+            )));
+        }
         self.end_edit();
+        // The game rebuilds linked instances from their prefabs and the
+        // overrides, which must therefore be current.
+        self.prefabs.sync_all(&mut self.world);
         let audio = if self.audio_enabled {
             Audio::new()
         } else {
@@ -1115,20 +1175,23 @@ impl EditorCore {
         }
     }
 
-    /// Hot-reloads scripts changed on disk while playing.
+    /// Hot-reloads assets changed on disk: scripts (and sounds, models,
+    /// prefabs) of the running game, prefab instances of the edited scene.
+    /// Same as [`EditorCore::poll_asset_changes`]; hosts call it a few times
+    /// per second.
     pub fn reload_changed_scripts(&mut self) -> Vec<String> {
-        let reloaded = match &mut self.play {
-            Some(p) => p.sim.reload_changed_scripts(),
-            None => Vec::new(),
-        };
-        self.pump_play_log();
-        reloaded
+        self.poll_asset_changes()
     }
 
     // ------------------------------------------------------------ export
 
     /// Exports the project as a standalone game.
     pub fn export(&mut self, out_dir: &Path, player: &Path) -> EditorResult<ExportReport> {
+        if let Some(path) = self.prefab_mode() {
+            return Err(EditorError::State(format!(
+                "close the prefab `{path}` before exporting"
+            )));
+        }
         if self.dirty {
             self.save_scene(None)?;
         }
@@ -1162,12 +1225,58 @@ impl EditorCore {
 
 mod animation;
 #[cfg(test)]
+mod prefab_tests;
+#[cfg(test)]
 mod tests;
 
 /// Clipboard payload for copied entities.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct ClipboardEntities {
     prefabs: Vec<Prefab>,
+    /// The scene the entities were copied from.
+    #[serde(default)]
+    scene: Option<String>,
+}
+
+/// Validates a project-relative path for writing: normalized, not hidden.
+fn writable_path(assets: &FsAssetSource, path: &str) -> EditorResult<(String, PathBuf)> {
+    let normalized = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+    // Hidden files and directories (.git, .ember, ...) are tool state,
+    // never game assets; refusing them keeps automated clients from
+    // planting e.g. git hooks.
+    if normalized.split('/').any(|seg| seg.starts_with('.')) {
+        return Err(invalid(format!(
+            "refusing to write hidden path `{normalized}`"
+        )));
+    }
+    let full = assets
+        .full_path(&normalized)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok((normalized, full))
+}
+
+/// Writes a project file (creating directories).
+pub(crate) fn write_project_file(
+    assets: &FsAssetSource,
+    path: &str,
+    bytes: &[u8],
+) -> EditorResult<()> {
+    let (_, full) = writable_path(assets, path)?;
+    if let Some(dir) = full.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| EditorError::Io(format!("{}: {e}", dir.display())))?;
+    }
+    std::fs::write(&full, bytes).map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))
+}
+
+/// Deletes a project file (missing files are fine).
+pub(crate) fn remove_project_file(assets: &FsAssetSource, path: &str) -> EditorResult<()> {
+    let (_, full) = writable_path(assets, path)?;
+    match std::fs::remove_file(&full) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(EditorError::Io(format!("{}: {e}", full.display()))),
+    }
 }
 
 /// `"Crate"` -> `"Crate (2)"`, `"Crate (2)"` -> `"Crate (3)"`, skipping names

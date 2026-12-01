@@ -814,8 +814,20 @@ impl Renderer {
         loader: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> Result<ImportedModel, RenderError> {
         let scene = parse_gltf(bytes, loader)?;
+        self.import_parsed_gltf(ctx, &scene)
+    }
+
+    /// Uploads a glTF document already parsed with
+    /// [`crate::gltf_import::parse_gltf`] (which can run on another thread:
+    /// loaders decode models off the main thread and only upload here). On
+    /// error nothing stays allocated.
+    pub fn import_parsed_gltf(
+        &mut self,
+        ctx: &GpuContext,
+        scene: &crate::gltf_import::GltfScene,
+    ) -> Result<ImportedModel, RenderError> {
         let mut model = ImportedModel::default();
-        let result = self.upload_gltf(ctx, &scene, &mut model);
+        let result = self.upload_gltf(ctx, scene, &mut model);
         if let Err(e) = result {
             for mesh in model.meshes.drain(..) {
                 self.destroy_mesh(mesh);

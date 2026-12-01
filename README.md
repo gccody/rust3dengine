@@ -16,6 +16,7 @@ without a human at the keyboard.
 | **Audio** | kira playback: music streaming, mixer buses with effects, voice priorities and stealing, pause-aware buses, 3D attenuation/cones/doppler ([docs](docs/audio.md)) |
 | **Scripting** | Spark: a statically typed language compiled to a register bytecode VM, with `vec2`/`vec3`/`quat`/`entity` as first-class types, modules (`import`), structs, enums with exhaustive `match`, maps, format strings, typed messages between entities, "did you mean" diagnostics, lifecycle hooks, reference counting instead of a GC, and hot reload that keeps scene state (and migrates changed struct layouts) |
 | **ECS** | Archetype ECS (hecs) with stable entity ids, RON scenes and prefabs |
+| **Scenes & prefabs** | Compact, diff-friendly RON files (defaults omitted, versioned with migrations); linked prefab instances with per-component overrides, apply/revert/unpack, nested prefabs and a prefab edit mode; atomic scene switches with `on_destroy`, persistent entities, additive and asynchronous loading; hot reload of scripts, textures, models, sounds and prefabs |
 | **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
 | **Automation** | Localhost JSON-RPC server (58 methods), `ember-ctl` CLI client, headless mode |
 | **Shipping** | `ember-editor export` produces a standalone executable and a checksummed `.pak` asset bundle |

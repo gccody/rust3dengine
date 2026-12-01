@@ -298,8 +298,12 @@ fn play_entity_sound(state: &mut GameState, id: EntityId) -> R {
 
 /// Loads an audio clip into the audio system if needed (streaming long
 /// clips, see [`crate::bindings_audio::ensure_clip_mode`]) and returns its
-/// cache key, the normalized asset path.
+/// cache key, the normalized asset path. The file is watched for hot reload
+/// even when loading fails, so fixing it retries the load.
 pub fn ensure_clip(state: &mut GameState, path: &str) -> Result<String, String> {
+    if let Ok(key) = ember_core::assets::normalize_path(path) {
+        state.watch_asset(&key);
+    }
     crate::bindings_audio::ensure_clip_mode(state, path, ember_audio::LoadMode::Auto)
 }
 
@@ -348,6 +352,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_animation::register(&mut r)?;
     crate::bindings_audio::register(&mut r)?;
     crate::messages::register(&mut r)?;
+    crate::bindings_scene::register(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -1195,17 +1200,7 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let path = string(a, 0)?.to_string();
             let pos = finite3(vec3(a, 1)?, "position")?;
-            let prefab = s.prefab(&path)?.clone();
-            let mut t = prefab
-                .entities
-                .iter()
-                .find(|r| r.id == prefab.root)
-                .and_then(|r| r.transform)
-                .unwrap_or_default();
-            t.translation = pos;
-            let id = prefab
-                .instantiate(&mut s.world, None, Some(t))
-                .map_err(|e| e.to_string())?;
+            let id = s.instantiate_prefab(&path, pos)?;
             Ok(ent_value(id))
         }
     ));
@@ -1218,6 +1213,7 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let path = string(a, 0)?.to_string();
             let pos = finite3(vec3(a, 1)?, "position")?;
             if !s.model_cache.contains_key(&path) {
+                s.watch_asset(&path);
                 let layout = crate::render::load_model_nodes(s.assets.as_ref(), &path)?;
                 s.model_cache.insert(path.clone(), layout);
             }
@@ -1582,6 +1578,7 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 .audio
                 .play(&path, PlayParams::default())
                 .map_err(|e| e.to_string())?;
+            s.track_voice(v);
             Ok(voice_value(v))
         }
     ));
@@ -1603,6 +1600,7 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     },
                 )
                 .map_err(|e| e.to_string())?;
+            s.track_voice(v);
             Ok(voice_value(v))
         }
     ));
@@ -1625,6 +1623,7 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     },
                 )
                 .map_err(|e| e.to_string())?;
+            s.track_voice(v);
             Ok(voice_value(v))
         }
     ));
@@ -2003,6 +2002,7 @@ fn register_voice_control(r: &mut HostRegistry<GameState>) -> Result<(), String>
                     },
                 )
                 .map_err(|e| e.to_string())?;
+            s.track_voice(v);
             Ok(voice_value(v))
         }
     ));

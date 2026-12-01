@@ -1,0 +1,770 @@
+//! Runtime scene management: atomic scene switches, persistent entities,
+//! additive scenes, asynchronous loading and asset hot reload.
+//!
+//! A scene switch used to clear the running world first and then try to
+//! load the new scene, so a typo in a level file left the player in an empty
+//! world, and scripts never got `on_destroy`. Now every switch is two-phase:
+//!
+//! 1. **Prepare** (fallible, no side effects): read and parse the file,
+//!    build its world, expand linked prefab instances. Asynchronous loads do
+//!    this on a worker thread and also decode the scene's textures, glTF
+//!    models and sound clips there.
+//! 2. **Apply** (infallible): run `on_destroy` once for every script that is
+//!    going away, stop their sounds, carry over [`Persistent`] entities with
+//!    their ids, script instances and sounds, swap the world and start it.
+//!
+//! If phase 1 fails the previous scene keeps running and the error is
+//! logged. When persistent entities exist, every entity of the incoming
+//! scene gets a fresh id above all ids used so far (internal references are
+//! remapped): a persistent script still holding the id of an entity of the
+//! old scene then sees it as destroyed instead of silently pointing at an
+//! unrelated entity of the new scene.
+//!
+//! GPU uploads of an asynchronous load are budgeted: decoded assets wait in
+//! an [`AssetUploadQueue`] that a host with a renderer drains a few
+//! megabytes per frame (`SceneRenderer::upload_pending`); the switch happens
+//! once the queue is empty. Hosts without one never attach to the queue, and
+//! the switch happens as soon as the worker finishes.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::SystemTime;
+
+use ember_audio::DecodedClip;
+use ember_core::assets::{AssetSource, normalize_path, resolve_relative};
+use ember_core::prefab::PrefabCache;
+use ember_core::scene::{SceneFile, SceneSettings};
+use ember_core::{
+    AudioSource, EntityId, GlobalTransform, MeshRenderer, MeshSource, OutsideRefs, Persistent,
+    PrefabInstance, Transform, World, world::Uid,
+};
+use ember_renderer::gltf_import::GltfScene;
+use ember_renderer::image_data::Rgba8Image;
+
+use crate::state::GameState;
+
+/// Most additive scenes loaded at the same time.
+pub const MAX_ADDITIVE_SCENES: usize = 256;
+
+/// Default GPU upload budget per frame for asynchronous loads, in bytes.
+pub const DEFAULT_UPLOAD_BUDGET: u64 = 16 << 20;
+
+/// A decoded asset waiting for its GPU upload.
+#[derive(Debug)]
+pub enum DecodedAsset {
+    /// A texture, decoded for the color space it is sampled in.
+    Texture {
+        /// Asset path.
+        path: String,
+        /// Sampled as sRGB color (`false`: linear data).
+        srgb: bool,
+        /// Pixels.
+        image: Rgba8Image,
+    },
+    /// A parsed glTF model.
+    Model {
+        /// Asset path.
+        path: String,
+        /// The parsed document (meshes and decoded textures).
+        scene: Box<GltfScene>,
+    },
+}
+
+impl DecodedAsset {
+    /// Approximate upload size in bytes (used for budgeting and progress).
+    pub fn size_bytes(&self) -> u64 {
+        match self {
+            DecodedAsset::Texture { image, .. } => image.pixels.len() as u64,
+            DecodedAsset::Model { scene, .. } => {
+                let textures: usize = scene.textures.iter().map(|t| t.image.pixels.len()).sum();
+                let meshes: usize = scene
+                    .meshes
+                    .iter()
+                    .flatten()
+                    .map(|p| p.mesh.vertices.len() * 48 + p.mesh.indices.len() * 4)
+                    .sum();
+                (textures + meshes) as u64
+            }
+        }
+    }
+
+    /// Asset path.
+    pub fn path(&self) -> &str {
+        match self {
+            DecodedAsset::Texture { path, .. } | DecodedAsset::Model { path, .. } => path,
+        }
+    }
+}
+
+/// Decoded assets of an asynchronous scene load waiting to be uploaded to
+/// the GPU by the host's renderer.
+#[derive(Debug, Default)]
+pub struct AssetUploadQueue {
+    pending: VecDeque<DecodedAsset>,
+    consumer: bool,
+    total: u64,
+    done: u64,
+}
+
+impl AssetUploadQueue {
+    /// Declares that a renderer drains this queue every frame. Without a
+    /// consumer, decoded assets are dropped and the renderer loads them
+    /// lazily as before.
+    pub fn attach_consumer(&mut self) {
+        self.consumer = true;
+    }
+
+    /// Has a renderer attached?
+    pub fn has_consumer(&self) -> bool {
+        self.consumer
+    }
+
+    /// Queues a decoded asset (asynchronous loads queue theirs
+    /// automatically; tools can preload more).
+    pub fn push(&mut self, asset: DecodedAsset) {
+        self.total += asset.size_bytes();
+        self.pending.push_back(asset);
+    }
+
+    /// Takes the next asset to upload.
+    pub fn pop(&mut self) -> Option<DecodedAsset> {
+        let a = self.pending.pop_front()?;
+        self.done += a.size_bytes();
+        Some(a)
+    }
+
+    /// Nothing left to upload?
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Number of assets waiting.
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Fraction of the queued bytes uploaded so far (1 when empty).
+    pub fn progress(&self) -> f32 {
+        if self.total == 0 {
+            1.0
+        } else {
+            (self.done as f64 / self.total as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+
+    fn fill(&mut self, assets: Vec<DecodedAsset>) {
+        self.pending.clear();
+        self.total = assets.iter().map(DecodedAsset::size_bytes).sum();
+        self.done = 0;
+        self.pending.extend(assets);
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.total = 0;
+        self.done = 0;
+    }
+}
+
+/// A scene ready to replace the running one.
+#[derive(Debug)]
+pub struct PreparedScene {
+    /// Scene asset path (empty for scenes built in memory).
+    pub path: String,
+    /// Display name.
+    pub name: String,
+    /// Scene settings.
+    pub settings: SceneSettings,
+    /// The world with prefab instances expanded.
+    pub world: World,
+    /// Problems found while loading (unknown fields, broken prefabs).
+    pub warnings: Vec<String>,
+    /// Decoded textures and models (asynchronous loads only).
+    pub decoded: Vec<DecodedAsset>,
+    /// Decoded sound clips (asynchronous loads only).
+    pub clips: Vec<(String, DecodedClip)>,
+}
+
+/// Builds the world of a scene document, expanding linked prefab instances
+/// with `prefabs`. Fails only if the document itself is invalid; broken
+/// prefab instances are reported as warnings and left unexpanded.
+pub fn build_scene(
+    scene: &SceneFile,
+    path: &str,
+    prefabs: &mut PrefabCache,
+) -> Result<PreparedScene, String> {
+    let mut world = scene.to_world().map_err(|e| scene_error(path, e))?;
+    let mut warnings = Vec::new();
+    for (root, e) in prefabs.materialize_instances(&mut world) {
+        warnings.push(format!("prefab instance {root}: {e}"));
+    }
+    warnings.extend(prefabs.take_warnings());
+    Ok(PreparedScene {
+        path: path.to_string(),
+        name: scene.name.clone(),
+        settings: scene.settings.clone(),
+        world,
+        warnings,
+        decoded: Vec::new(),
+        clips: Vec::new(),
+    })
+}
+
+fn scene_error(path: &str, e: impl std::fmt::Display) -> String {
+    if path.is_empty() {
+        e.to_string()
+    } else {
+        format!("{path}: {e}")
+    }
+}
+
+/// Reads, parses and builds the scene at `path` (phase 1 of a switch).
+/// With `decode: Some(stream_min_seconds)`, the scene's textures, models
+/// and sounds are decoded too (worker threads); sounds at least that long
+/// are only validated, to be streamed (see `AudioConfig::stream_min_seconds`).
+/// `progress` receives values in `0..=1`.
+pub fn prepare_scene(
+    assets: &Arc<dyn AssetSource>,
+    path: &str,
+    decode: Option<f64>,
+    progress: &dyn Fn(f32),
+) -> Result<PreparedScene, String> {
+    let path = normalize_path(path).map_err(|e| e.to_string())?;
+    let text = assets
+        .read_string(&path)
+        .map_err(|e| scene_error(&path, e))?;
+    progress(0.1);
+    let (scene, mut warnings) =
+        SceneFile::from_ron_with_warnings(&text).map_err(|e| scene_error(&path, e))?;
+    progress(0.2);
+    let mut prefabs = PrefabCache::new(assets.clone());
+    let mut prepared = build_scene(&scene, &path, &mut prefabs)?;
+    warnings.append(&mut prepared.warnings);
+    prepared.warnings = warnings
+        .into_iter()
+        .map(|w| format!("{path}: {w}"))
+        .collect();
+    progress(0.35);
+    if let Some(stream_min_seconds) = decode {
+        let (decoded, clips, errors) =
+            decode_assets(assets.as_ref(), &prepared, stream_min_seconds, &|f| {
+                progress(0.35 + 0.65 * f);
+            });
+        prepared.decoded = decoded;
+        prepared.clips = clips;
+        prepared.warnings.extend(errors);
+    }
+    progress(1.0);
+    Ok(prepared)
+}
+
+/// The assets a world references, deduplicated and sorted: textures with
+/// their color space, models and sound clips.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SceneAssets {
+    /// `(path, srgb)` of every texture a drawn material samples.
+    pub textures: BTreeSet<(String, bool)>,
+    /// glTF/GLB models.
+    pub models: BTreeSet<String>,
+    /// Audio clips.
+    pub clips: BTreeSet<String>,
+}
+
+/// Collects the assets `world` uses (mirrors what the renderer and the
+/// audio system load).
+pub fn scene_assets(world: &World) -> SceneAssets {
+    let mut out = SceneAssets::default();
+    for (_, mr) in world.ecs().query::<(&Uid, &MeshRenderer)>().iter() {
+        let material_used = match &mr.mesh {
+            MeshSource::Primitive(_) => true,
+            MeshSource::Gltf { path, .. } => {
+                out.models.insert(path.clone());
+                mr.material.override_asset
+            }
+        };
+        if material_used {
+            let m = &mr.material;
+            for (p, srgb) in [
+                (&m.base_color_texture, true),
+                (&m.metallic_roughness_texture, false),
+                (&m.normal_texture, false),
+                (&m.occlusion_texture, false),
+                (&m.emissive_texture, true),
+            ] {
+                if let Some(p) = p {
+                    out.textures.insert((p.clone(), srgb));
+                }
+            }
+        }
+    }
+    for (_, a) in world.ecs().query::<(&Uid, &AudioSource)>().iter() {
+        if !a.path.is_empty() {
+            out.clips.insert(a.path.clone());
+        }
+    }
+    out
+}
+
+type Decoded = (Vec<DecodedAsset>, Vec<(String, DecodedClip)>, Vec<String>);
+
+fn decode_assets(
+    assets: &dyn AssetSource,
+    scene: &PreparedScene,
+    stream_min_seconds: f64,
+    progress: &dyn Fn(f32),
+) -> Decoded {
+    let used = scene_assets(&scene.world);
+    let total = (used.textures.len() + used.models.len() + used.clips.len()).max(1) as f32;
+    let mut step = 0.0;
+    let mut tick = || {
+        step += 1.0;
+        progress(step / total);
+    };
+    let mut decoded = Vec::new();
+    let mut clips = Vec::new();
+    let mut errors = Vec::new();
+    for (path, srgb) in used.textures {
+        match assets
+            .read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| ember_renderer::image_data::decode_rgba8(&b).map_err(|e| e.to_string()))
+        {
+            Ok(image) => decoded.push(DecodedAsset::Texture { path, srgb, image }),
+            Err(e) => errors.push(format!("{path}: {e}")),
+        }
+        tick();
+    }
+    for path in used.models {
+        let loader = |uri: &str| -> Option<Vec<u8>> {
+            let p = resolve_relative(&path, uri).ok()?;
+            assets.read(&p).ok()
+        };
+        match assets.read(&path).map_err(|e| e.to_string()).and_then(|b| {
+            ember_renderer::gltf_import::parse_gltf(&b, &loader).map_err(|e| e.to_string())
+        }) {
+            Ok(scene) => decoded.push(DecodedAsset::Model {
+                path,
+                scene: Box::new(scene),
+            }),
+            Err(e) => errors.push(format!("{path}: {e}")),
+        }
+        tick();
+    }
+    for path in used.clips {
+        match assets.read(&path).map_err(|e| e.to_string()).and_then(|b| {
+            ember_audio::decode_clip(&path, b, stream_min_seconds).map_err(|e| e.to_string())
+        }) {
+            Ok(clip) => clips.push((path, clip)),
+            Err(e) => errors.push(format!("{path}: {e}")),
+        }
+        tick();
+    }
+    (decoded, clips, errors)
+}
+
+/// Entities carrying [`Persistent`] and all their descendants, ascending.
+pub fn persistent_entities(world: &World) -> BTreeSet<EntityId> {
+    let mut out = BTreeSet::new();
+    let marked: Vec<EntityId> = world
+        .ecs()
+        .query::<(&Uid, &Persistent)>()
+        .iter()
+        .map(|(u, _)| u.0)
+        .collect();
+    for id in marked {
+        out.insert(id);
+        out.extend(world.descendants(id));
+    }
+    out
+}
+
+/// Rebuilds `world` with every entity renumbered from `first` upwards in
+/// ascending order, remapping every reference. References to entities not
+/// in the world are cleared.
+pub(crate) fn renumber(world: &World, first: u64) -> Result<World, String> {
+    let ids = world.entities();
+    if first
+        .checked_add(ids.len() as u64)
+        .is_none_or(|end| end > EntityId::MAX.0 + 1)
+    {
+        return Err("entity ids exhausted".into());
+    }
+    let map: HashMap<EntityId, EntityId> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, EntityId(first + i as u64)))
+        .collect();
+    let mut out = World::new();
+    let mut records = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let mut r = world.record(*id).map_err(|e| e.to_string())?;
+        r.id = map[id];
+        r.remap_entity_refs(&mut |e| map.get(&e).copied());
+        records.push(r);
+    }
+    for r in &records {
+        out.spawn_with_id(r.id).map_err(|e| e.to_string())?;
+    }
+    for r in &records {
+        out.apply_record(r.id, r).map_err(|e| e.to_string())?;
+    }
+    out.reserve_ids_through(EntityId(first.saturating_sub(1)));
+    out.update_global_transforms();
+    Ok(out)
+}
+
+/// Copies the persistent entities of `from` into `into` with their ids
+/// (`into` must not use those ids). A persistent entity whose parent stays
+/// behind becomes a root at its current world pose. References to entities
+/// that do not survive are cleared.
+pub(crate) fn carry_over(
+    from: &World,
+    into: &mut World,
+    persistent: &BTreeSet<EntityId>,
+) -> Result<(), String> {
+    let mut records = Vec::with_capacity(persistent.len());
+    for &id in persistent {
+        let mut r = from.record(id).map_err(|e| e.to_string())?;
+        let parent_survives = r.parent.is_some_and(|p| persistent.contains(&p.0));
+        if r.parent.is_some() && !parent_survives {
+            r.parent = None;
+            let g: GlobalTransform = from.compute_global_transform(id);
+            r.transform = Some(Transform::from_affine(&g.0));
+        }
+        r.remap_entity_refs(&mut |e| persistent.contains(&e).then_some(e));
+        records.push(r);
+    }
+    for r in &records {
+        into.spawn_with_id(r.id).map_err(|e| e.to_string())?;
+    }
+    for r in &records {
+        into.apply_record(r.id, r).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// An additive scene loaded into the running world.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdditiveScene {
+    /// Scene asset path.
+    pub path: String,
+    /// The roots of the scene's entities in the running world.
+    pub roots: Vec<EntityId>,
+}
+
+/// A running asynchronous scene load.
+#[derive(Debug)]
+pub(crate) struct SceneJob {
+    pub(crate) path: String,
+    progress: Arc<AtomicU32>,
+    rx: mpsc::Receiver<Result<PreparedScene, String>>,
+    pub(crate) ready: Option<PreparedScene>,
+    /// The worker's result, received by [`SceneJob::wait`] but not yet
+    /// processed by the poll.
+    received: Option<Result<PreparedScene, String>>,
+    reported: f32,
+}
+
+impl SceneJob {
+    fn start(
+        assets: Arc<dyn AssetSource>,
+        path: String,
+        stream_min_seconds: f64,
+    ) -> Result<Self, String> {
+        let progress = Arc::new(AtomicU32::new(0f32.to_bits()));
+        let (tx, rx) = mpsc::channel();
+        let p = progress.clone();
+        let job_path = path.clone();
+        std::thread::Builder::new()
+            .name(format!("scene-load {path}"))
+            .spawn(move || {
+                let report = |f: f32| {
+                    // Non-negative floats order like their bit patterns, so
+                    // `fetch_max` keeps the progress monotonic.
+                    let f = if f.is_finite() {
+                        f.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    p.fetch_max(f.to_bits(), Ordering::Relaxed);
+                };
+                let result = prepare_scene(&assets, &job_path, Some(stream_min_seconds), &report);
+                // The receiver is gone if the load was cancelled.
+                let _ = tx.send(result);
+            })
+            .map_err(|e| format!("cannot start the loader thread: {e}"))?;
+        Ok(Self {
+            path,
+            progress,
+            rx,
+            ready: None,
+            received: None,
+            reported: 0.0,
+        })
+    }
+
+    /// Blocks until the worker finished (the result is kept for the next
+    /// poll).
+    pub(crate) fn wait(&mut self) {
+        if self.ready.is_some() || self.received.is_some() {
+            return;
+        }
+        self.received = Some(
+            self.rx
+                .recv()
+                .unwrap_or_else(|_| Err(format!("{}: the loader thread stopped", self.path))),
+        );
+    }
+
+    /// Takes the worker's result if it is available.
+    fn try_take(&mut self) -> Option<Result<PreparedScene, String>> {
+        if let Some(r) = self.received.take() {
+            return Some(r);
+        }
+        match self.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err(format!("{}: the loader thread stopped", self.path)))
+            }
+        }
+    }
+}
+
+/// Scene bookkeeping owned by [`GameState`].
+#[derive(Debug, Default)]
+pub struct SceneState {
+    /// Path of the running main scene (empty if built in memory).
+    pub(crate) current: String,
+    pub(crate) additive: BTreeMap<u32, AdditiveScene>,
+    next_handle: u32,
+    pub(crate) job: Option<SceneJob>,
+}
+
+impl SceneState {
+    /// Additive scenes currently loaded, by handle.
+    pub fn additive(&self) -> &BTreeMap<u32, AdditiveScene> {
+        &self.additive
+    }
+
+    /// Path of the running main scene.
+    pub fn current(&self) -> &str {
+        &self.current
+    }
+
+    /// Path of the scene being loaded asynchronously.
+    pub fn loading(&self) -> Option<&str> {
+        self.job.as_ref().map(|j| j.path.as_str())
+    }
+}
+
+/// Modification times of loaded assets, to notice changed files.
+#[derive(Debug, Default)]
+pub struct AssetWatch {
+    files: BTreeMap<String, Option<SystemTime>>,
+}
+
+impl AssetWatch {
+    /// Starts watching `path` (no-op if already watched).
+    pub fn watch(&mut self, assets: &dyn AssetSource, path: &str) {
+        if !self.files.contains_key(path) {
+            self.files.insert(path.to_string(), assets.modified(path));
+        }
+    }
+
+    /// Stops watching `path`.
+    pub fn forget(&mut self, path: &str) {
+        self.files.remove(path);
+    }
+
+    /// Watched paths whose modification time changed since the last call
+    /// (sorted); their new times are remembered.
+    pub fn changed(&mut self, assets: &dyn AssetSource) -> Vec<String> {
+        let mut out = Vec::new();
+        for (path, known) in self.files.iter_mut() {
+            let now = assets.modified(path);
+            if now != *known {
+                *known = now;
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+}
+
+impl GameState {
+    /// Path of the running main scene (empty for scenes built in memory).
+    pub fn scene_path(&self) -> &str {
+        &self.scenes.current
+    }
+
+    /// Scene bookkeeping (additive scenes, asynchronous load).
+    pub fn scenes(&self) -> &SceneState {
+        &self.scenes
+    }
+
+    /// Loads the scene at `path` into the running world next to what is
+    /// already there (its settings are ignored). Entities get fresh ids;
+    /// references inside the scene are remapped. Returns a handle for
+    /// [`GameState::unload_scene`].
+    pub fn load_additive(&mut self, path: &str) -> Result<u32, String> {
+        if self.scenes.additive.len() >= MAX_ADDITIVE_SCENES {
+            return Err(format!(
+                "too many additive scenes (at most {MAX_ADDITIVE_SCENES})"
+            ));
+        }
+        let path = normalize_path(path).map_err(|e| e.to_string())?;
+        let text = self
+            .assets
+            .read_string(&path)
+            .map_err(|e| scene_error(&path, e))?;
+        let (scene, warnings) =
+            SceneFile::from_ron_with_warnings(&text).map_err(|e| scene_error(&path, e))?;
+        for w in warnings {
+            self.log.warn("engine", format!("{path}: {w}"));
+        }
+        let source = scene.to_world().map_err(|e| scene_error(&path, e))?;
+        let records: Vec<_> = source
+            .entities()
+            .into_iter()
+            .filter_map(|id| source.record(id).ok())
+            .collect();
+        let ids = self
+            .world
+            .instantiate_records(&records, OutsideRefs::Clear)
+            .map_err(|e| scene_error(&path, e))?;
+        for &id in &ids {
+            if self.world.has::<PrefabInstance>(id)
+                && let Err(e) = self.prefabs.rebuild_instance(&mut self.world, id)
+            {
+                self.log
+                    .warn("engine", format!("{path}: prefab instance {id}: {e}"));
+            }
+        }
+        let set: BTreeSet<EntityId> = ids.iter().copied().collect();
+        let roots: Vec<EntityId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.world.parent(*id).is_none_or(|p| !set.contains(&p)))
+            .collect();
+        self.world.update_global_transforms();
+        self.scenes.next_handle = self.scenes.next_handle.wrapping_add(1).max(1);
+        while self.scenes.additive.contains_key(&self.scenes.next_handle) {
+            self.scenes.next_handle = self.scenes.next_handle.wrapping_add(1).max(1);
+        }
+        let handle = self.scenes.next_handle;
+        self.scenes
+            .additive
+            .insert(handle, AdditiveScene { path, roots });
+        Ok(handle)
+    }
+
+    /// Unloads an additive scene: its entities still alive are destroyed at
+    /// the end of the frame (`on_destroy` runs).
+    pub fn unload_scene(&mut self, handle: u32) -> Result<(), String> {
+        let scene = self
+            .scenes
+            .additive
+            .remove(&handle)
+            .ok_or_else(|| format!("no additive scene with handle {handle}"))?;
+        for r in scene.roots {
+            self.destroy(r);
+        }
+        Ok(())
+    }
+
+    /// Starts loading the scene at `path` on a worker thread; the running
+    /// scene is replaced when it is ready (see the module docs).
+    pub fn load_scene_async(&mut self, path: &str) -> Result<(), String> {
+        if let Some(job) = &self.scenes.job {
+            return Err(format!("scene `{}` is already loading", job.path));
+        }
+        let path = normalize_path(path).map_err(|e| e.to_string())?;
+        if !self.assets.exists(&path) {
+            return Err(format!("scene `{path}` does not exist"));
+        }
+        self.scenes.job = Some(SceneJob::start(
+            self.assets.clone(),
+            path,
+            self.audio.stream_min_seconds(),
+        )?);
+        Ok(())
+    }
+
+    /// Is an asynchronous scene load in flight?
+    pub fn is_loading_scene(&self) -> bool {
+        self.scenes.job.is_some()
+    }
+
+    /// Progress of the asynchronous scene load in `0..=1` (never
+    /// decreases; 1 when no load is in flight). Decoding takes the first
+    /// 90 % and GPU uploads the rest when a renderer drains the upload
+    /// queue.
+    pub fn scene_load_progress(&mut self) -> f32 {
+        let consumer = self.asset_uploads.has_consumer();
+        let upload = self.asset_uploads.progress();
+        let Some(job) = &mut self.scenes.job else {
+            return 1.0;
+        };
+        let cpu = f32::from_bits(job.progress.load(Ordering::Relaxed));
+        let p = match (&job.ready, consumer) {
+            (None, true) => cpu * 0.9,
+            (None, false) => cpu,
+            (Some(_), true) => 0.9 + 0.1 * upload,
+            (Some(_), false) => 1.0,
+        };
+        // While the switch is still pending, never report completion.
+        let p = p.min(0.999);
+        job.reported = job.reported.max(p);
+        job.reported
+    }
+
+    /// Cancels the asynchronous load (the worker's result is discarded).
+    pub(crate) fn cancel_scene_load(&mut self) {
+        self.scenes.job = None;
+        self.asset_uploads.clear();
+    }
+
+    /// Advances the asynchronous load: collects the worker's result and
+    /// queues its decoded assets. Returns the prepared scene once it may
+    /// replace the running one.
+    pub(crate) fn poll_scene_job(&mut self) -> Option<Result<PreparedScene, String>> {
+        let job = self.scenes.job.as_mut()?;
+        if job.ready.is_none() {
+            match job.try_take()? {
+                Ok(mut prepared) => {
+                    let decoded = std::mem::take(&mut prepared.decoded);
+                    if self.asset_uploads.has_consumer() {
+                        self.asset_uploads.fill(decoded);
+                    }
+                    job.ready = Some(prepared);
+                }
+                Err(e) => {
+                    self.scenes.job = None;
+                    return Some(Err(e));
+                }
+            }
+        }
+        if self.asset_uploads.has_consumer() && !self.asset_uploads.is_empty() {
+            return None;
+        }
+        let job = self.scenes.job.take()?;
+        job.ready.map(Ok)
+    }
+
+    /// Blocks until the worker of the asynchronous load finished (the
+    /// switch still happens at the end of the next frame).
+    pub fn wait_for_scene_load(&mut self) {
+        if let Some(job) = &mut self.scenes.job {
+            job.wait();
+        }
+    }
+
+    /// Records that `path` was loaded so that changes to it are noticed by
+    /// hot reload.
+    pub(crate) fn watch_asset(&mut self, path: &str) {
+        let assets = self.assets.clone();
+        self.asset_watch.watch(assets.as_ref(), path);
+    }
+}

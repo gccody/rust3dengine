@@ -528,6 +528,12 @@ impl Animations {
         self.players.clear();
     }
 
+    /// Keeps only the players of animators for which `keep` returns `true`
+    /// (scene changes with persistent entities).
+    pub fn retain_players(&mut self, keep: impl Fn(EntityId) -> bool) {
+        self.players.retain(|id, _| keep(*id));
+    }
+
     /// Forgets the cached libraries so they reload from disk (players are reset too, since
     /// their clip indices refer to the old libraries).
     pub fn reload_assets(&mut self) {

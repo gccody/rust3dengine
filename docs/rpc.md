@@ -145,8 +145,18 @@ audible without a sound card; `audio.set_bus` drives the mixer.
 | `component.set` | `id: int, component: string, value: object` | Replace a component (missing fields use defaults). |
 | `component.patch` | `id: int, component: string, value: object` | Merge fields into a component (adds it if absent). |
 | `component.remove` | `id: int, component: string` | Remove a component. |
-| `prefab.create` | `id: int, path: string` | Save an entity subtree as a prefab asset. |
-| `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a prefab. Returns {id}. |
+| `prefab.create` | `id: int, path: string` | Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. Undoable (the file too). Returns {path}. |
+| `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}. |
+| `prefab.info` | `id: int` | Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities). |
+| `prefab.overrides` | `id: int` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. |
+| `prefab.apply` | `id: int, key?: string, component?: string` | Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. Undoable (the prefab file too). Returns {applied}. |
+| `prefab.revert` | `id: int, key?: string, component?: string` | Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. Undoable. Returns {reverted}. |
+| `prefab.unpack` | `id: int, completely?: bool` | Break the link of an instance root. Nested prefabs stay linked unless `completely`. Undoable. Returns {nested}. |
+| `prefab.instances` | `path: string` | Instance roots in the edited world using the prefab: [{id, direct}] (`direct: false` = through a nested prefab). |
+| `prefab.edit` | `path: string` | Open a prefab for editing (the scene waits with its undo history); scene.save saves the prefab and updates the scene's instances. Returns {root}. |
+| `prefab.save` | — | Save the prefab open for editing and update the waiting scene's instances (undoable in the scene). Returns {path}. |
+| `prefab.close` | `save?: bool` | Leave prefab editing (saving first if `save`, otherwise discarding unsaved changes) and return to the scene. |
+| `asset.poll` | — | Hot reload now: reload changed scripts, sounds, models and prefabs (instances update). Returns {changed}. |
 | `script.read` | `path: string` | Read a Spark script. |
 | `script.write` | `path: string, source: string, force?: bool` | Compile and save a script (hot-reloads in play mode). Fails with diagnostics unless force. |
 | `script.check` | `path?: string, source?: string` | Compile without saving: one script, given source, or the whole project. Returns {diagnostics}. |

@@ -526,3 +526,227 @@ fn agent_organises_the_hierarchy_and_assets() {
         );
     });
 }
+
+#[test]
+fn agent_works_with_linked_prefabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let project = dir.path().to_path_buf();
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let id = |v: &Value| v["id"].as_u64().unwrap();
+        let err = |c: &mut RpcClient, method: &str, params: Value| -> i64 {
+            c.call(method, params).unwrap().unwrap_err().code
+        };
+        let tower = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Tower", "components": {"mesh_renderer": {}}}),
+        ));
+        let flag = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Flag", "parent": tower, "components": {"point_light": {"range": 2.0}}}),
+        ));
+
+        // Create: the tower becomes a linked instance of the new prefab.
+        let path = call(
+            &mut c,
+            "prefab.create",
+            json!({"id": tower, "path": "prefabs/tower.prefab.ron"}),
+        )["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let info_root = call(&mut c, "prefab.info", json!({"id": tower}));
+        assert_eq!(info_root["linked"], true);
+        assert_eq!(info_root["is_root"], true);
+        assert_eq!(info_root["path"], json!(path));
+        assert_eq!(info_root["overrides"], 0);
+        let info_flag = call(&mut c, "prefab.info", json!({"id": flag}));
+        assert_eq!(info_flag["root"], json!(tower));
+        assert_eq!(info_flag["key"], "2");
+        assert_eq!(
+            err(
+                &mut c,
+                "prefab.create",
+                json!({"id": tower, "path": "prefabs/t.txt"})
+            ),
+            codes::INVALID_PARAMS
+        );
+
+        // A second, linked instance.
+        let copy = id(&call(
+            &mut c,
+            "prefab.instantiate",
+            json!({"path": path, "position": [6, 0, 0]}),
+        ));
+        let instances = call(&mut c, "prefab.instances", json!({"path": path}));
+        assert_eq!(
+            instances,
+            json!([{"id": tower, "direct": true}, {"id": copy, "direct": true}])
+        );
+
+        // Override the flag's range on the tower; list it.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": flag, "component": "point_light", "value": {"range": 9.0}}),
+        );
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": tower, "component": "name", "value": "Tall Tower"}),
+        );
+        let overrides = call(&mut c, "prefab.overrides", json!({"id": flag}));
+        let list = overrides.as_array().unwrap();
+        assert!(list.iter().any(|o| o["component"] == "point_light"
+            && o["kind"] == "modified"
+            && o["fields"] == json!(["range"])));
+        assert!(list.iter().any(|o| o["component"] == "name"));
+
+        // Apply only the point light: the copy follows, the name does not.
+        let applied = call(
+            &mut c,
+            "prefab.apply",
+            json!({"id": tower, "key": "2", "component": "point_light"}),
+        );
+        assert_eq!(applied["applied"], 1);
+        let copy_flag = call(&mut c, "entity.children", json!({"id": copy}))["ids"][0]
+            .as_u64()
+            .unwrap();
+        let range = |c: &mut RpcClient, e: u64| {
+            call(
+                c,
+                "component.get",
+                json!({"id": e, "component": "point_light"}),
+            )["range"]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(range(&mut c, copy_flag), 9.0);
+        let prefab_text = std::fs::read_to_string(project.join(&path)).unwrap();
+        assert!(prefab_text.contains("range: 9.0"), "{prefab_text}");
+        // Undo restores the prefab file and the copy.
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(range(&mut c, copy_flag), 2.0);
+        assert!(
+            std::fs::read_to_string(project.join(&path))
+                .unwrap()
+                .contains("range: 2.0")
+        );
+        call(&mut c, "history.redo", json!({}));
+        assert_eq!(range(&mut c, copy_flag), 9.0);
+
+        // Revert the name override.
+        let reverted = call(
+            &mut c,
+            "prefab.revert",
+            json!({"id": tower, "component": "name"}),
+        );
+        assert_eq!(reverted["reverted"], 1);
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": tower}))["name"],
+            "Tower"
+        );
+        assert_eq!(
+            err(
+                &mut c,
+                "prefab.revert",
+                json!({"id": tower, "component": "warp_drive"})
+            ),
+            codes::INVALID_PARAMS
+        );
+
+        // Edit the prefab itself; saving updates both instances.
+        let root = call(&mut c, "prefab.edit", json!({"path": path}))["root"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            call(&mut c, "editor.info", json!({}))["prefab_mode"],
+            json!(path)
+        );
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": root, "component": "tags", "value": ["tower"]}),
+        );
+        call(&mut c, "prefab.save", json!({}));
+        call(&mut c, "prefab.close", json!({}));
+        assert_eq!(
+            call(&mut c, "editor.info", json!({}))["prefab_mode"],
+            Value::Null
+        );
+        assert_eq!(
+            call(&mut c, "entity.find", json!({"tag": "tower"})),
+            json!([tower, copy])
+        );
+        assert!(c.call("prefab.save", json!({})).unwrap().is_err());
+
+        // Writing the prefab file through the API propagates (undoably).
+        let text = call(&mut c, "asset.read", json!({"path": path}))["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": path, "text": text.replace("\"Flag\"", "\"Banner\"")}),
+        );
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": copy_flag}))["name"],
+            "Banner"
+        );
+        // An external edit is picked up by polling.
+        std::fs::write(project.join(&path), text.replace("\"Flag\"", "\"Pennant\"")).unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(project.join(&path))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() + Duration::from_secs(30))
+            .unwrap();
+        let changed = call(&mut c, "asset.poll", json!({}))["changed"].clone();
+        assert_eq!(changed, json!([path]));
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": copy_flag}))["name"],
+            "Pennant"
+        );
+
+        // Save: the scene stores the instances compactly.
+        call(&mut c, "scene.save", json!({}));
+        let scene = std::fs::read_to_string(project.join("scenes/main.scene.ron")).unwrap();
+        assert!(scene.contains("prefab_instance"));
+        assert!(!scene.contains("Pennant"));
+
+        // Unpack breaks the link; undo restores it.
+        let nested = call(&mut c, "prefab.unpack", json!({"id": copy}));
+        assert_eq!(nested["nested"], json!([]));
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": copy}))["linked"],
+            false
+        );
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": copy}))["linked"],
+            true
+        );
+        assert_eq!(
+            err(&mut c, "prefab.unpack", json!({"id": copy_flag})),
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            err(&mut c, "prefab.overrides", json!({"id": 999_999})),
+            codes::INVALID_PARAMS
+        );
+        assert_eq!(
+            err(
+                &mut c,
+                "prefab.edit",
+                json!({"path": "prefabs/missing.prefab.ron"})
+            ),
+            codes::INVALID_PARAMS
+        );
+    });
+}

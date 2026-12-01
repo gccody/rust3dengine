@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ember_renderer::{GpuContext, WindowSurface};
@@ -23,6 +23,7 @@ use ember_runtime::display;
 use ember_runtime::export::bundle_for_executable;
 use ember_runtime::input_map::{map_key, map_mouse_button};
 use ember_runtime::render::{SceneRenderer, game_camera};
+use ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET;
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -45,6 +46,8 @@ struct Player {
     sim: Simulation,
     gfx: Option<Gfx>,
     last_frame: Instant,
+    /// Last check for changed asset files (hot reload).
+    last_asset_poll: Instant,
     error: Option<anyhow::Error>,
 }
 
@@ -78,6 +81,22 @@ impl Player {
         if let Some(gfx) = &self.gfx {
             let (w, h) = gfx.surface.size();
             self.sim.state.screen_size = Vec2::new(w as f32, h as f32);
+        }
+        // Hot reload: scripts, sounds and prefabs here, textures and models
+        // in the renderer (which polls by itself while drawing).
+        if now.duration_since(self.last_asset_poll) >= Duration::from_millis(500) {
+            self.last_asset_poll = now;
+            self.sim.poll_asset_changes();
+        }
+        // Assets decoded by an asynchronous scene load, a budget per frame.
+        if let Some(gfx) = &mut self.gfx {
+            let state = &mut self.sim.state;
+            gfx.renderer.upload_pending(
+                &gfx.ctx,
+                state.assets.as_ref(),
+                &mut state.asset_uploads,
+                DEFAULT_UPLOAD_BUDGET,
+            );
         }
         // Script output and errors are forwarded to the `log` crate by the
         // engine log, so they appear on stderr via env_logger.
@@ -299,6 +318,7 @@ fn main() -> Result<()> {
         sim,
         gfx: None,
         last_frame: Instant::now(),
+        last_asset_poll: Instant::now(),
         error: None,
     };
     event_loop.run_app(&mut player).context("event loop")?;

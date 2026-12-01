@@ -121,6 +121,8 @@ model.play_animation("walk")  crossfade_animation("run", 0.25)  play_animation_l
 animation_time / animation_speed (properties)  animation_clip()  animation_playing()  animation_clips()
 add_animation_event("walk", "step", 0.4) -> fn on_animation_event(name: str)  set_morph_weight(i, w)
 tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, "sine_in_out")
+scene.load_async(path)  scene.progress()  scene.is_loading()  self.persistent = true
+scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
 ```
 
 ## Patterns

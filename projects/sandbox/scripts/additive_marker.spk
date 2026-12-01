@@ -1,0 +1,9 @@
+// Part of scenes/additive_test.scene.ron, loaded additively by api_test.spk.
+// `partner` is set in the scene file and must follow the entity's new id.
+
+export var partner: entity
+export var started: bool = false
+
+fn on_start() {
+    started = true
+}
