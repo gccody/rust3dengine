@@ -29,8 +29,10 @@ use ember_core::{
 };
 use rapier3d::prelude as rp;
 
-const POSE_EPSILON: f32 = 1e-4;
-const VELOCITY_EPSILON: f32 = 1e-4;
+/// Relative tolerance for collider scale changes: global scales are
+/// decomposed from matrices, so a rotating parent adds rounding noise that
+/// must not rebuild the collider every step.
+const SCALE_EPSILON: f32 = 1e-5;
 
 fn to_rp(v: Vec3) -> rp::Vector {
     rp::Vector::new(v.x, v.y, v.z)
@@ -55,6 +57,72 @@ fn combine_rule(rule: CombineRule) -> rp::CoefficientCombineRule {
         CombineRule::Multiply => rp::CoefficientCombineRule::Multiply,
         CombineRule::Max => rp::CoefficientCombineRule::Max,
     }
+}
+
+/// World-space scale of a body's frame: its parent's world scale times its
+/// own local scale. Unlike decomposing the body's world matrix, this does
+/// not pick up rounding noise when the body rotates.
+fn body_scale(world: &World, body: EntityId) -> Vec3 {
+    let local = world
+        .get::<Transform>(body)
+        .map(|t| t.scale)
+        .unwrap_or(Vec3::ONE);
+    match world.parent(body) {
+        Some(p) => {
+            world
+                .global_transform(p)
+                .0
+                .to_scale_rotation_translation()
+                .0
+                * local
+        }
+        None => local,
+    }
+}
+
+/// The frame of a collider's shape: `(scale, rotation, translation)` where
+/// the pose is relative to its body (or the world for static colliders) and
+/// `scale` is the collider entity's world scale.
+///
+/// For attached colliders the pose is composed from the *local* transforms
+/// between the body and the collider, so it stays bit-identical while the
+/// body moves; deriving it from world matrices would add rounding noise
+/// every step and re-upload unchanged colliders.
+fn collider_frame(
+    world: &World,
+    id: EntityId,
+    body: Option<EntityId>,
+    offset: Vec3,
+) -> (Vec3, Quat, Vec3) {
+    let offset = Affine3A::from_translation(offset);
+    let relative = match body {
+        Some(b) => {
+            let mut chain = Affine3A::IDENTITY;
+            let mut cursor = Some(id);
+            let mut guard = 0;
+            while let Some(c) = cursor {
+                if c == b || guard > 1024 {
+                    break;
+                }
+                let local = world
+                    .get::<Transform>(c)
+                    .map(|t| t.to_affine())
+                    .unwrap_or(Affine3A::IDENTITY);
+                chain = local * chain;
+                cursor = world.parent(c);
+                guard += 1;
+            }
+            Affine3A::from_scale(body_scale(world, b)) * chain * offset
+        }
+        None => world.global_transform(id).0 * offset,
+    };
+    let (scale, rotation, translation) = relative.to_scale_rotation_translation();
+    (scale, rotation.normalize(), translation)
+}
+
+/// Returns `true` if two collider scales are equal up to decomposition noise.
+fn scale_matches(a: Vec3, b: Vec3) -> bool {
+    (a - b).abs().max_element() <= SCALE_EPSILON * a.abs().max(b.abs()).max_element().max(1.0)
 }
 
 fn pose(translation: Vec3, rotation: Quat) -> rp::Pose {
@@ -93,13 +161,45 @@ pub struct RayHit {
     pub distance: f32,
 }
 
+/// The ECS pose of a body as physics last read or wrote it.
+///
+/// External edits are detected by comparing the ECS against this snapshot
+/// *exactly*. Comparing against the simulated pose instead would need a
+/// tolerance (the ECS stores the pose in parent space, so the round trip
+/// through the parent matrix adds rounding noise), and any tolerance
+/// silently swallows script motions smaller than it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EcsPose {
+    /// Local translation.
+    translation: Vec3,
+    /// Local rotation.
+    rotation: Quat,
+    /// World transform of the parent (identity for roots): moving a parent
+    /// moves its child bodies.
+    parent: Affine3A,
+}
+
+impl EcsPose {
+    fn read(world: &World, id: EntityId) -> Self {
+        let local = world.get::<Transform>(id).map(|t| *t).unwrap_or_default();
+        Self {
+            translation: local.translation,
+            rotation: local.rotation,
+            parent: world
+                .parent(id)
+                .map(|p| world.global_transform(p).0)
+                .unwrap_or(Affine3A::IDENTITY),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BodyState {
     handle: rp::RigidBodyHandle,
     authored: RigidBody,
-    /// Last pose written to / read from the ECS, used to detect external edits.
-    synced_translation: Vec3,
-    synced_rotation: Quat,
+    /// ECS pose at the last sync or write-back, used to detect external edits.
+    synced_pose: EcsPose,
+    /// [`Velocity`] at the last sync or write-back.
     synced_velocity: Velocity,
 }
 
@@ -382,8 +482,7 @@ impl Physics {
                     BodyState {
                         handle,
                         authored,
-                        synced_translation: global.translation,
-                        synced_rotation: global.rotation,
+                        synced_pose: EcsPose::read(world, id),
                         synced_velocity: v,
                     },
                 );
@@ -396,36 +495,17 @@ impl Physics {
             let Some(body) = self.world.bodies.get_mut(state.handle) else {
                 continue;
             };
-            let moved = !global
-                .translation
-                .abs_diff_eq(state.synced_translation, POSE_EPSILON)
-                || !global
-                    .rotation
-                    .abs_diff_eq(state.synced_rotation, POSE_EPSILON);
-            match authored.body_type {
-                BodyType::KinematicPosition => {
-                    if moved {
-                        body.set_next_kinematic_position(pose(global.translation, global.rotation));
-                        state.synced_translation = global.translation;
-                        state.synced_rotation = global.rotation;
-                    }
+            let ecs_pose = EcsPose::read(world, id);
+            if ecs_pose != state.synced_pose {
+                if authored.body_type == BodyType::KinematicPosition {
+                    body.set_next_kinematic_position(pose(global.translation, global.rotation));
+                } else {
+                    body.set_position(pose(global.translation, global.rotation), true);
+                    self.needs_query_update = true;
                 }
-                _ => {
-                    if moved {
-                        body.set_position(pose(global.translation, global.rotation), true);
-                        state.synced_translation = global.translation;
-                        state.synced_rotation = global.rotation;
-                        self.needs_query_update = true;
-                    }
-                }
+                state.synced_pose = ecs_pose;
             }
-            if !velocity
-                .linear
-                .abs_diff_eq(state.synced_velocity.linear, VELOCITY_EPSILON)
-                || !velocity
-                    .angular
-                    .abs_diff_eq(state.synced_velocity.angular, VELOCITY_EPSILON)
-            {
+            if velocity != state.synced_velocity {
                 body.set_linvel(to_rp(velocity.linear), true);
                 body.set_angvel(to_rp(velocity.angular), true);
                 state.synced_velocity = velocity;
@@ -453,28 +533,9 @@ impl Physics {
         collider_entities.sort_unstable_by_key(|(id, _)| *id);
         for (id, authored) in collider_entities {
             live_colliders.insert(id);
-            let global = world
-                .get::<GlobalTransform>(id)
-                .map(|g| g.0)
-                .unwrap_or(Affine3A::IDENTITY);
-            let (scale, rot, trans) = global.to_scale_rotation_translation();
             let body_entity = Self::body_entity_for(world, id);
-            // Collider pose relative to its body (or the world).
-            let shape_world = Affine3A::from_rotation_translation(rot.normalize(), trans)
-                * Affine3A::from_translation(authored.offset * scale);
-            let relative = match body_entity {
-                Some(b) => {
-                    let bg = world
-                        .get::<GlobalTransform>(b)
-                        .map(|g| g.0)
-                        .unwrap_or(Affine3A::IDENTITY);
-                    let (_, br, bt) = bg.to_scale_rotation_translation();
-                    Affine3A::from_rotation_translation(br.normalize(), bt).inverse() * shape_world
-                }
-                None => shape_world,
-            };
-            let (_, rel_rot, rel_trans) = relative.to_scale_rotation_translation();
-            let rel_rot = rel_rot.normalize();
+            let (scale, rel_rot, rel_trans) =
+                collider_frame(world, id, body_entity, authored.offset);
 
             let existing = self.colliders.get(&id).copied();
             let body_handle = body_entity
@@ -485,7 +546,7 @@ impl Physics {
                 Some(s) => {
                     s.authored != authored
                         || s.body != body_entity
-                        || !s.scale.abs_diff_eq(scale, POSE_EPSILON)
+                        || !scale_matches(s.scale, scale)
                         || self.world.colliders.get(s.handle).is_none()
                 }
             };
@@ -515,8 +576,8 @@ impl Physics {
                 );
                 self.needs_query_update = true;
             } else if let Some(state) = self.colliders.get_mut(&id) {
-                let moved = !rel_trans.abs_diff_eq(state.relative_translation, POSE_EPSILON)
-                    || !rel_rot.abs_diff_eq(state.relative_rotation, POSE_EPSILON);
+                let moved =
+                    rel_trans != state.relative_translation || rel_rot != state.relative_rotation;
                 if moved && let Some(c) = self.world.colliders.get_mut(state.handle) {
                     if state.body.is_some() {
                         c.set_position_wrt_parent(pose(rel_trans, rel_rot));
@@ -699,6 +760,15 @@ impl Physics {
         self.world.bodies.get(s.handle).map(|b| from_rp(b.angvel()))
     }
 
+    /// Simulated world pose (translation, rotation) of a body.
+    pub fn body_pose(&self, id: EntityId) -> Option<(Vec3, Quat)> {
+        let s = self.bodies.get(&id)?;
+        self.world
+            .bodies
+            .get(s.handle)
+            .map(|b| (from_rp(b.translation()), quat_from_rp(b.rotation())))
+    }
+
     /// Mass of a body in kilograms.
     pub fn mass(&self, id: EntityId) -> Option<f32> {
         let s = self.bodies.get(&id)?;
@@ -784,6 +854,7 @@ impl Physics {
             })
             .collect();
         ids.sort_unstable();
+        let mut written = Vec::with_capacity(ids.len());
         let mut synced_depth = 0;
         for (depth, id) in ids {
             if depth > synced_depth {
@@ -828,12 +899,20 @@ impl Physics {
             let _ = world.insert(id, t);
             let _ = world.insert(id, velocity);
             if let Some(s) = self.bodies.get_mut(&id) {
-                s.synced_translation = translation;
-                s.synced_rotation = rotation;
                 s.synced_velocity = velocity;
             }
+            written.push(id);
         }
         world.update_global_transforms();
+        // Snapshot the poses exactly as the ECS now stores them (after the
+        // parents were written too), so the next sync recognizes them as
+        // untouched.
+        for id in written {
+            let pose = EcsPose::read(world, id);
+            if let Some(s) = self.bodies.get_mut(&id) {
+                s.synced_pose = pose;
+            }
+        }
     }
 
     fn hit_from(
