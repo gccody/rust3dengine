@@ -1041,7 +1041,7 @@ mod tests {
 
     #[test]
     fn constants_are_deduplicated() {
-        let m = build("fn f(x: float) -> float { return x * 1.5 + 1.5 - 1.5 * 2.5 }");
+        let m = build("fn f(x: float) -> float { return x * 1.5 + 1.5 - (1.5 - x) * 2.5 }");
         let f = &m.functions[0];
         assert_eq!(f.consts.len(), 1, "{}", m.disassemble());
         assert_eq!(f.fconsts, vec![1.5, 2.5], "{}", m.disassemble());
@@ -1098,6 +1098,38 @@ mod tests {
         assert_eq!(&*m.functions[1].name, "<init b>");
         assert_eq!(m.function_names().collect::<Vec<_>>(), vec!["f"]);
         assert!(m.disassemble().contains("SetGlobal"));
+    }
+
+    #[test]
+    fn let_constants_are_inlined() {
+        let m = build(
+            "let W = 64\nlet HALF = 0.5\nlet NAME = \"w\"\nvar grid = 3\nlet DERIVED = W * 2\n\
+             fn f(i: int, x: float) -> int { let a = i + W\n let b = x * HALF\n let c = W * W + DERIVED\n \
+             if b > 0.0 and NAME.len() > 0 { return a + c + grid }\n return 0 }",
+        );
+        let asm = m.disassemble();
+        let f = asm.split("fn #").find(|s| s.contains(" f(")).unwrap();
+        assert!(f.contains("AddIntImm { dst: 2, a: 0, imm: 64 }"), "{f}");
+        assert!(f.contains("MulFloatK"), "{f}");
+        // W * W + DERIVED folds to one constant.
+        assert!(f.contains("LoadInt { dst: 4, value: 4224 }"), "{f}");
+        // Only the mutable global is still read at run time.
+        assert_eq!(f.matches("GetGlobal").count(), 1, "{f}");
+    }
+
+    #[test]
+    fn let_constants_keep_their_runtime_value() {
+        use crate::{Instance, Value, Vm};
+        use std::rc::Rc;
+        let m = Rc::new(build(
+            "let K = 2.5\nlet ARR = [1, 2]\nvar out = 0.0\nfn f() -> float { out = K * 2.0\n return out + float(ARR.len()) }",
+        ));
+        let mut vm = Vm::new();
+        let mut inst = Instance::new(m, 0);
+        inst.init_globals(&mut vm, &mut ()).unwrap();
+        assert_eq!(inst.get_global("K"), Some(&Value::Float(2.5)));
+        let r = inst.call(&mut vm, "f", &[], &mut ()).unwrap();
+        assert_eq!(r, Value::Float(7.0));
     }
 
     #[test]

@@ -164,6 +164,24 @@ fn on_start() {
     check(near(lamp.light_intensity, 12.0), "light_intensity")
     lamp.light_color = vec3(1, 0.5, 0.2)
     check(near3(lamp.light_color, vec3(1, 0.5, 0.2)), "light_color")
+    lamp.light_range = 6.5
+    check(near(lamp.light_range, 6.5), "light_range")
+
+    // ---- environment
+    env.set_clear_color(vec3(0.1, 0.2, 0.3))
+    check(near3(env.clear_color(), vec3(0.1, 0.2, 0.3)), "env.clear_color")
+    let ibl = env.ibl_intensity()
+    env.set_ibl_intensity(0.25)
+    check(near(env.ibl_intensity(), 0.25), "env.ibl_intensity")
+    env.set_ibl_intensity(ibl)
+    let exposure = env.exposure()
+    env.set_exposure(1.5)
+    check(near(env.exposure(), 1.5), "env.exposure")
+    env.set_exposure(exposure)
+    let bloom = env.bloom_intensity()
+    env.set_bloom_intensity(0.3)
+    check(near(env.bloom_intensity(), 0.3), "env.bloom_intensity")
+    env.set_bloom_intensity(bloom)
 
     // ---- physics queries
     check(physics.raycast(vec3(0, 50, 0), vec3(0, -1, 0), 100.0), "raycast hits")
@@ -237,6 +255,8 @@ fn on_start() {
     ui.ring(vec2(50, 50), 8.0, 2.0, vec3(0, 1, 0))
     let fwd = camera.forward()
     check(camera.screen_ray(ss * 0.5).dot(fwd) > 0.999, "camera.screen_ray centre")
+    let main_cam = world.find("Main Camera")
+    check(camera.position().distance(main_cam.world_position) < 0.001, "camera.position is live")
     let ahead = camera.position() + fwd * 10.0
     check(camera.world_to_screen(ahead).distance(ss * 0.5) < 2.0, "camera.world_to_screen")
     check(camera.is_visible(ahead), "camera.is_visible")

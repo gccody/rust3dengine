@@ -1,0 +1,21 @@
+#![enable(implicit_some)]
+// One firefly of the swarm: a tiny emissive sphere that blooms. Fireflies
+// are never point lights (the renderer keeps only 64 of those); the swarm's
+// light comes from emissive + bloom plus a single "SwarmGlow" light.
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Firefly",
+      tags: ["firefly"],
+      transform: (translation: (0.0, -40.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.17, 0.17, 0.17)),
+      mesh_renderer: (
+        mesh: Primitive(Sphere),
+        material: (base_color: (0.9, 0.8, 0.4, 1.0), roughness: 0.6, emissive: (1.0, 0.7, 0.22), emissive_strength: 6.0),
+        cast_shadows: false,
+      ),
+    ),
+  ],
+)

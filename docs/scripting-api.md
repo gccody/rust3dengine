@@ -52,7 +52,7 @@ nothing matches; check with `e.valid()`.
 | `position` | `vec3` | Local position (world position for root entities). `self.position.y += 1.0` works. |
 | `rotation` | `quat` | Local rotation. |
 | `scale` | `vec3` | Local scale. |
-| `world_position` | `vec3` | Read-only. |
+| `world_position` | `vec3` | Read-only. Computed from the current hierarchy (cheap: O(depth)). |
 | `forward`, `right`, `up` | `vec3` | Read-only world-space axes (-Z, +X, +Y). |
 | `parent` | `entity` | Assigning keeps the world transform; assign an invalid entity to unparent. |
 | `velocity` | `vec3` | Linear velocity of the rigid body (m/s). |
@@ -67,6 +67,7 @@ nothing matches; check with `e.valid()`.
 | `light_intensity` | `float` | Point or directional light intensity. |
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
+| `light_range` | `float` | Point light range (distance at which it fades to zero). |
 
 ### Methods
 
@@ -212,6 +213,22 @@ The active game camera (the primary `camera` component).
 | `camera.screen_ray(pixel: vec2)` | `vec3` | Direction of the ray through a view pixel (it starts at `camera.position()`); use with `physics.raycast` for mouse picking. |
 | `camera.world_to_screen(p: vec3)` | `vec2` | Pixel position of a world point (`(-1, -1)` if behind the camera). |
 | `camera.is_visible(p: vec3)` | `bool` | Point is in front of the camera and inside the view. |
+
+## `env` (scene environment)
+
+Read and change the running scene's lighting environment, e.g. for a
+day/night cycle. Changes affect the running game only (play mode edits are
+discarded when play stops); they are applied every rendered frame without
+any reload cost.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `env.clear_color()` / `env.set_clear_color(c: vec3)` | `vec3` | Background color (linear RGB) used when the skybox is hidden. |
+| `env.ibl_intensity()` / `env.set_ibl_intensity(v: float)` | `float` | Scale of image-based (ambient) lighting. |
+| `env.exposure()` / `env.set_exposure(v: float)` | `float` | Exposure before tonemapping. |
+| `env.bloom_intensity()` / `env.set_bloom_intensity(v: float)` | `float` | Bloom strength. |
+
+Values must be finite; negative values are clamped to 0.
 
 ## `scene`, `game`, `debug`
 

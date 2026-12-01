@@ -641,6 +641,13 @@ impl World {
             .unwrap_or_default()
     }
 
+    /// Alias of [`World::compute_global_transform`]: the world transform
+    /// from the *current* local transforms (O(depth)), leaving the cached
+    /// [`GlobalTransform`]s untouched.
+    pub fn live_global_transform(&self, id: EntityId) -> GlobalTransform {
+        self.compute_global_transform(id)
+    }
+
     /// Recomputes and stores the [`GlobalTransform`] of a single entity
     /// (see [`World::compute_global_transform`]) and returns it.
     pub fn refresh_global_transform(&mut self, id: EntityId) -> GlobalTransform {

@@ -51,6 +51,11 @@ struct GlobalSym {
     ty: Option<Type>,
     mutable: bool,
     span: Span,
+    /// For an immutable (`let`) global whose initializer folded to a
+    /// constant: that constant. Uses of the global are replaced by it, so
+    /// `let` constants cost nothing in hot loops and fold further
+    /// (`let W = 10` makes `W * W` a constant and `i + W` an immediate).
+    constant: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +297,7 @@ impl<'r, C> Checker<'r, C> {
             ty,
             mutable: g.mutable,
             span: g.name.span,
+            constant: None,
         });
     }
 
@@ -434,7 +440,12 @@ impl<'r, C> Checker<'r, C> {
         let mut init = TGlobalInit::Default;
         if let Some(e) = init_expr {
             match const_eval(&e) {
-                Some(v) => init = TGlobalInit::Const(v),
+                Some(v) => {
+                    if !g.mutable && !matches!(v, Value::Array(_)) {
+                        self.globals[index].constant = Some(v.clone());
+                    }
+                    init = TGlobalInit::Const(v);
+                }
                 None => {
                     if g.export {
                         self.push_diag(
@@ -1158,7 +1169,17 @@ impl<'r, C> Checker<'r, C> {
                 };
                 let l = self.coerce(l, &lt);
                 let r = self.coerce(r, &rt);
-                mk(TExprKind::Binary(bop, Box::new(l), Box::new(r)), result)
+                let e = mk(TExprKind::Binary(bop, Box::new(l), Box::new(r)), result);
+                // Fold operations on constants (e.g. `W * W` with `let W`).
+                // Faulting operations (integer division by zero) are not
+                // folded, so they still fail at run time.
+                match const_eval(&e) {
+                    Some(v) if !matches!(v, Value::Array(_)) => TExpr {
+                        kind: TExprKind::Const(v),
+                        ..e
+                    },
+                    _ => e,
+                }
             }
             ExprKind::Call { callee, args } => self.check_call(callee, args, span),
             ExprKind::MethodCall {
@@ -1255,6 +1276,13 @@ impl<'r, C> Checker<'r, C> {
                     .with_note(format!("`{name}` is declared on line {line}")),
                 );
                 return TExpr::error(span);
+            }
+            if let (Some(v), Some(ty)) = (&g.constant, &g.ty) {
+                return TExpr {
+                    kind: TExprKind::Const(v.clone()),
+                    ty: ty.clone(),
+                    span,
+                };
             }
             return match &g.ty {
                 Some(ty) => TExpr {

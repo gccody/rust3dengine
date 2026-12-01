@@ -223,6 +223,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "The Spark engine API reference (markdown).",
     },
     MethodDoc {
+        name: "script.stats",
+        params: "reset?: bool",
+        doc: "Play mode profiling: per script {calls, instructions, time_us} accumulated since play started or the last reset (reset clears after reading).",
+    },
+    MethodDoc {
         name: "play.start",
         params: "",
         doc: "Enter play mode.",
@@ -271,6 +276,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "input.scroll",
         params: "x?: float (0), y: float",
         doc: "Scroll the mouse wheel (lines; positive y is away from the user).",
+    },
+    MethodDoc {
+        name: "input.mouse_scroll",
+        params: "dy: float, dx?: float (0)",
+        doc: "Scroll the mouse wheel (lines; positive dy scrolls up). Seen by `input.scroll()` on the next frame.",
     },
     MethodDoc {
         name: "log.read",
@@ -837,6 +847,33 @@ pub fn dispatch(
             };
             Ok(json!({"ok": diags.is_empty(), "diagnostics": diags}))
         }
+        "script.stats" => {
+            let reset = param(p, "reset").and_then(Value::as_bool).unwrap_or(false);
+            let play = core
+                .play
+                .as_mut()
+                .ok_or_else(|| RpcError::app("not in play mode"))?;
+            let stats: Map<String, Value> = play
+                .sim
+                .scripts()
+                .stats()
+                .iter()
+                .map(|(path, s)| {
+                    (
+                        path.clone(),
+                        json!({
+                            "calls": s.calls,
+                            "instructions": s.instructions,
+                            "time_us": u64::try_from(s.time.as_micros()).unwrap_or(u64::MAX),
+                        }),
+                    )
+                })
+                .collect();
+            if reset {
+                play.sim.reset_script_stats();
+            }
+            Ok(Value::Object(stats))
+        }
         "script.fields" => {
             let id = req_id(p, "id")?;
             require_entity(core.active_world(), id)?;
@@ -931,6 +968,24 @@ pub fn dispatch(
                 play.sim.state.input.release_mouse(button);
             }
             Ok(json!({"button": idx, "down": down}))
+        }
+        "input.mouse_scroll" => {
+            let dy = param(p, "dy")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| RpcError::invalid_params("missing `dy`"))?;
+            let dx = param(p, "dx").and_then(Value::as_f64).unwrap_or(0.0);
+            if !dx.is_finite() || !dy.is_finite() {
+                return Err(RpcError::invalid_params("scroll deltas must be finite"));
+            }
+            let play = core
+                .play
+                .as_mut()
+                .ok_or_else(|| RpcError::app("not in play mode"))?;
+            play.sim
+                .state
+                .input
+                .add_scroll(glam::Vec2::new(dx as f32, dy as f32));
+            Ok(json!({"dx": dx, "dy": dy}))
         }
         "input.mouse_move" => {
             let x = param(p, "x")
@@ -1135,6 +1190,46 @@ mod tests {
                 m.name
             );
         }
+    }
+
+    #[test]
+    fn mouse_scroll_reaches_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        rpc(
+            &mut core,
+            "script.write",
+            json!({"path": "scripts/wheel.spk", "source": "export var total: float = 0.0\nfn on_update(dt: float) { total += input.scroll().y }\n"}),
+        )
+        .unwrap();
+        let cube = core.world.find_by_name("Cube").unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "script", "value": {"path": "scripts/wheel.spk"}}),
+        )
+        .unwrap();
+        // Not playing: refused.
+        assert!(rpc(&mut core, "input.mouse_scroll", json!({"dy": 1.0})).is_err());
+        rpc(&mut core, "play.start", json!({})).unwrap();
+        assert!(rpc(&mut core, "input.mouse_scroll", json!({})).is_err());
+        rpc(&mut core, "input.mouse_scroll", json!({"dy": 2.5})).unwrap();
+        rpc(&mut core, "play.step", json!({"frames": 3})).unwrap();
+        let fields = rpc(&mut core, "script.fields", json!({"id": cube.0})).unwrap();
+        // Counted once: the wheel delta is cleared after the frame.
+        assert_eq!(fields["total"], json!(2.5));
+
+        // Profiling counters: 3 frames of on_update so far.
+        let stats = rpc(&mut core, "script.stats", json!({"reset": true})).unwrap();
+        assert_eq!(stats["scripts/wheel.spk"]["calls"], json!(3));
+        assert!(stats["scripts/wheel.spk"]["instructions"].as_u64().unwrap() > 0);
+        let stats = rpc(&mut core, "script.stats", json!({})).unwrap();
+        assert_eq!(stats, json!({}), "reset");
     }
 
     #[test]

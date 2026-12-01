@@ -1,0 +1,78 @@
+#![enable(implicit_some)]
+// A lantern tower: stone base, pillar, roof and a glowing lamp with a point
+// light. The game script relies on the child order: 0 = base, 1 = lamp,
+// 2 = light.
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Tower",
+      tags: ["tower"],
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ),
+    (
+      id: 2,
+      name: "Base",
+      parent: 1,
+      transform: (translation: (0.0, 0.3, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.9, 0.6, 1.9)),
+      mesh_renderer: (
+        mesh: Primitive(Cylinder),
+        material: (base_color: (0.16, 0.16, 0.19, 1.0), roughness: 0.9),
+      ),
+    ),
+    (
+      id: 3,
+      name: "Lamp",
+      parent: 1,
+      transform: (translation: (0.0, 3.05, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.75, 0.75, 0.75)),
+      mesh_renderer: (
+        mesh: Primitive(Sphere),
+        material: (base_color: (1.0, 0.85, 0.5, 1.0), roughness: 0.3, emissive: (1.0, 0.7, 0.3), emissive_strength: 14.0),
+        cast_shadows: false,
+      ),
+    ),
+    (
+      id: 4,
+      name: "Light",
+      parent: 1,
+      transform: (translation: (0.0, 3.6, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      point_light: (color: (1.0, 0.72, 0.38), intensity: 12.0, range: 9.0),
+    ),
+    (
+      id: 5,
+      name: "Pillar",
+      parent: 1,
+      transform: (translation: (0.0, 1.55, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.55, 2.0, 0.55)),
+      mesh_renderer: (
+        mesh: Primitive(Cylinder),
+        material: (base_color: (0.22, 0.2, 0.22, 1.0), roughness: 0.8),
+      ),
+    ),
+    (
+      id: 6,
+      name: "Roof",
+      parent: 1,
+      transform: (translation: (0.0, 3.9, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.95, 0.55, 0.95)),
+      mesh_renderer: (
+        mesh: Primitive(Cone),
+        material: (base_color: (0.1, 0.09, 0.12, 1.0), roughness: 0.7, metallic: 0.3),
+      ),
+    ),
+    (
+      id: 7,
+      name: "Post A",
+      parent: 1,
+      transform: (translation: (0.42, 3.05, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.08, 0.9, 0.08)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.08, 0.07, 0.08, 1.0), roughness: 0.6, metallic: 0.6)),
+    ),
+    (
+      id: 8,
+      name: "Post B",
+      parent: 1,
+      transform: (translation: (-0.42, 3.05, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.08, 0.9, 0.08)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.08, 0.07, 0.08, 1.0), roughness: 0.6, metallic: 0.6)),
+    ),
+  ],
+)

@@ -1,0 +1,61 @@
+// Isometric camera rig for Lumen Swarm.
+//
+// The camera orbits a focus point on the ground at a fixed pitch. Scroll
+// zooms, WASD / arrow keys pan the focus, Q / E rotate around it. The rig is
+// smoothed so zooming and panning feel soft.
+
+export var distance: float = 40.0      // target distance from the focus
+export var min_distance: float = 16.0
+export var max_distance: float = 62.0
+export var pitch_deg: float = 56.0
+export var yaw: float = 0.0            // radians, around +Y
+export var pan_speed: float = 14.0
+export var focus: vec3 = vec3(0, 0, 2)
+
+var cur_distance = 40.0
+var cur_yaw = 0.0
+
+fn on_start() {
+    cur_distance = distance
+    cur_yaw = yaw
+    place()
+}
+
+fn place() {
+    let pitch = math.radians(pitch_deg)
+    let back = vec3(math.sin(cur_yaw), 0, math.cos(cur_yaw))
+    let offset = back * (math.cos(pitch) * cur_distance) + vec3(0, math.sin(pitch) * cur_distance, 0)
+    self.position = focus + offset
+    self.look_at(focus)
+}
+
+fn on_update(dt: float) {
+    let wheel = input.scroll().y
+    if wheel != 0.0 {
+        distance = math.clamp(distance * math.pow(0.9, wheel), min_distance, max_distance)
+    }
+    if input.key_down("Q") {
+        yaw -= 1.4 * dt
+    }
+    if input.key_down("E") {
+        yaw += 1.4 * dt
+    }
+    var pan = vec3(0, 0, 0)
+    pan.x = input.axis("A", "D") + input.axis("Left", "Right")
+    pan.z = input.axis("W", "S") + input.axis("Up", "Down")
+    if pan.length() > 0.0 {
+        // Pan relative to the view direction.
+        let fwd = vec3(-math.sin(yaw), 0, -math.cos(yaw))
+        let right = vec3(math.cos(yaw), 0, -math.sin(yaw))
+        let move = (right * pan.x - fwd * pan.z).normalized() * pan_speed * (distance / 40.0) * dt
+        focus = focus + move
+        let r = vec3(focus.x, 0, focus.z).length()
+        if r > 20.0 {
+            focus = focus * (20.0 / r)
+        }
+    }
+    let k = math.min(1.0, dt * 8.0)
+    cur_distance = math.lerp(cur_distance, distance, k)
+    cur_yaw = math.lerp(cur_yaw, yaw, k)
+    place()
+}

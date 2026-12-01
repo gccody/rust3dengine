@@ -1,0 +1,19 @@
+#![enable(implicit_some)]
+// A ground tile (the script varies its height, scale and color).
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Tile",
+      tags: ["tile"],
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (2.5, 0.4, 2.5)),
+      mesh_renderer: (
+        mesh: Primitive(Cube),
+        material: (base_color: (0.05, 0.08, 0.06, 1.0), roughness: 0.95),
+        cast_shadows: false,
+      ),
+    ),
+  ],
+)

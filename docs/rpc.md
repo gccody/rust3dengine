@@ -124,6 +124,7 @@ disable a spawner) without editing the scene.
 | `script.fields` | `id: int` | Live exported field values of an entity's script (play mode) or its overrides. |
 | `script.set_field` | `id: int, name: string, value: any` | Set a live exported field of a running script (play mode), e.g. to stage a test. |
 | `script.api` | — | The Spark engine API reference (markdown). |
+| `script.stats` | `reset?: bool` | Play-mode profiling: per script `{calls, instructions, time_us}` since play started or the last reset (`reset` clears after reading). |
 | `play.start` | — | Enter play mode. |
 | `play.stop` | — | Leave play mode (game state discarded). |
 | `play.pause` | `paused: bool` | Pause or resume real-time play. |
@@ -134,6 +135,7 @@ disable a spawner) without editing the scene.
 | `input.mouse_move` | `x: float, y: float` | Move the cursor (pixels from the top-left). |
 | `input.mouse_motion` | `dx: float, dy: float` | Relative mouse motion (as from a locked cursor) for mouse-look; the cursor stays put. |
 | `input.scroll` | `x?: float (0), y: float` | Scroll the mouse wheel (lines; positive y is away from the user). |
+| `input.mouse_scroll` | `dy: float, dx?: float (0)` | Scroll the mouse wheel (lines; positive `dy` scrolls up), seen by `input.scroll()` on the next frame. |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |
 | `history.undo` | — | Undo the last edit. |

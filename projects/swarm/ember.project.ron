@@ -1,0 +1,7 @@
+(
+  name: "Lumen Swarm",
+  version: "0.1.0",
+  startup_scene: "scenes/main.scene.ron",
+  window: (title: "Lumen Swarm", width: 1280, height: 720, vsync: true, fullscreen: false, resizable: true),
+  simulation: (fixed_hz: 60.0, max_steps_per_frame: 4, script_instruction_budget: 20000000),
+)

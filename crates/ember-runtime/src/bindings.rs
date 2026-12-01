@@ -18,7 +18,7 @@ use ember_core::{
 use spark::{HostRegistry, StandardHooks, Type, Value};
 
 use crate::hud::{MAX_UI_COMMANDS, MAX_UI_TEXT, TextAlign, UiCommand};
-use crate::render::{game_camera, screen_ray, world_to_screen};
+use crate::render::{live_game_camera, screen_ray, world_to_screen};
 use crate::state::{DebugLine, GameState};
 
 type R = Result<Value, String>;
@@ -113,10 +113,7 @@ fn world_pos(state: &GameState, id: EntityId) -> Vec3 {
 /// The game camera with an up-to-date transform (only the active camera's
 /// global transform is refreshed, not the whole hierarchy).
 fn current_camera(state: &mut GameState) -> ember_renderer::CameraDesc {
-    if let Some(cam) = crate::simulation::active_camera(&state.world) {
-        state.world.refresh_global_transform(cam);
-    }
-    game_camera(&state.world)
+    live_game_camera(&state.world)
 }
 
 fn alive(state: &GameState, id: EntityId) -> Result<(), String> {
@@ -139,7 +136,14 @@ fn transform(state: &GameState, id: EntityId) -> Result<Transform, String> {
 }
 
 fn edit_transform(state: &mut GameState, id: EntityId, f: impl FnOnce(&mut Transform)) -> R {
-    let mut t = transform(state, id)?;
+    alive(state, id)?;
+    // Edit in place: scripts write transforms of hundreds of entities per
+    // frame, and re-inserting the component costs an archetype lookup.
+    if let Some(mut t) = state.world.get_mut::<Transform>(id) {
+        f(&mut t);
+        return unit();
+    }
+    let mut t = Transform::default();
     f(&mut t);
     state.world.insert(id, t).map_err(|e| e.to_string())?;
     unit()
@@ -155,9 +159,13 @@ fn mesh_renderer(state: &GameState, id: EntityId) -> Result<MeshRenderer, String
 }
 
 fn edit_mesh(state: &mut GameState, id: EntityId, f: impl FnOnce(&mut MeshRenderer)) -> R {
-    let mut m = mesh_renderer(state, id)?;
+    alive(state, id)?;
+    // In place, without cloning the material (which owns texture paths).
+    let mut m = state
+        .world
+        .get_mut::<MeshRenderer>(id)
+        .ok_or_else(|| format!("entity {id} has no mesh_renderer"))?;
     f(&mut m);
-    state.world.insert(id, m).map_err(|e| e.to_string())?;
     unit()
 }
 
@@ -357,6 +365,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_voice_control(&mut r)?;
     register_camera_fov(&mut r)?;
     register_mesh_flags(&mut r)?;
+    register_environment(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -2002,6 +2011,119 @@ fn register_mesh_flags(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let v = boolean(a, 1)?;
             edit_mesh(s, entity(a, 0)?, |m| m.cast_shadows = v)
+        }
+    ));
+    Ok(())
+}
+
+/// Point light range and the scene environment (`env.*`): what a day/night
+/// cycle needs to animate the mood of a scene from a script. Environment
+/// changes made while playing affect the running game only.
+fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.property(
+        Type::Entity,
+        "light_range",
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            s.world
+                .get::<PointLight>(id)
+                .map(|l| Value::Float(f64::from(l.range)))
+                .ok_or_else(|| format!("entity {id} has no point_light"))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let v = finite_f32(float(a, 1)?, "light_range")?.max(0.0);
+            let mut light = s
+                .world
+                .get_mut::<PointLight>(id)
+                .ok_or_else(|| format!("entity {id} has no point_light"))?;
+            light.range = v;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "clear_color",
+        &[],
+        Type::Vec3,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Vec3(s.settings.environment.clear_color)) }
+    ));
+    reg!(r.function(
+        "env",
+        "set_clear_color",
+        &[Type::Vec3],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let c = finite3(vec3(a, 0)?, "clear color")?.max(Vec3::ZERO);
+            s.settings.environment.clear_color = c;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "ibl_intensity",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Float(f64::from(
+                s.settings.environment.ibl_intensity,
+            )))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_ibl_intensity",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite_f32(float(a, 0)?, "ibl intensity")?.max(0.0);
+            s.settings.environment.ibl_intensity = v;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "exposure",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Float(f64::from(s.settings.environment.exposure)))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_exposure",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite_f32(float(a, 0)?, "exposure")?.max(0.0);
+            s.settings.environment.exposure = v;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "bloom_intensity",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Float(f64::from(
+                s.settings.environment.bloom.intensity,
+            )))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_bloom_intensity",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite_f32(float(a, 0)?, "bloom intensity")?.max(0.0);
+            s.settings.environment.bloom.intensity = v;
+            unit()
         }
     ));
     Ok(())

@@ -1,0 +1,48 @@
+#![enable(implicit_some)]
+// A small, fast shadow creature: a squat dark capsule with two red eyes.
+// The root carries no mesh so the script can scale/rotate it uniformly;
+// child 0 is the body (flashed when the swarm hits it).
+(
+  version: 1,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "Crawler",
+      tags: ["creature"],
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ),
+    (
+      id: 2,
+      name: "Body",
+      parent: 1,
+      transform: (translation: (0.0, 0.42, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.95, 0.42, 1.15)),
+      mesh_renderer: (
+        mesh: Primitive(Capsule),
+        material: (base_color: (0.005, 0.004, 0.007, 1.0), roughness: 1.0, emissive: (0.004, 0.0, 0.008), emissive_strength: 1.0),
+      ),
+    ),
+    (
+      id: 3,
+      name: "Eye L",
+      parent: 1,
+      transform: (translation: (-0.19, 0.6, -0.56), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.15, 0.1, 0.1)),
+      mesh_renderer: (
+        mesh: Primitive(Sphere),
+        material: (base_color: (1.0, 0.2, 0.1, 1.0), emissive: (1.0, 0.1, 0.03), emissive_strength: 9.0),
+        cast_shadows: false,
+      ),
+    ),
+    (
+      id: 4,
+      name: "Eye R",
+      parent: 1,
+      transform: (translation: (0.19, 0.6, -0.56), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.15, 0.1, 0.1)),
+      mesh_renderer: (
+        mesh: Primitive(Sphere),
+        material: (base_color: (1.0, 0.2, 0.1, 1.0), emissive: (1.0, 0.1, 0.03), emissive_strength: 9.0),
+        cast_shadows: false,
+      ),
+    ),
+  ],
+)

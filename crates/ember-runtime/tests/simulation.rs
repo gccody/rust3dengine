@@ -513,3 +513,34 @@ fn physics_substeps_setting_reaches_physics_and_scripts() {
     assert_eq!(s.state.physics.solver_substeps(), 2);
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));
 }
+
+#[test]
+fn script_stats_count_calls_and_instructions() {
+    let scene = scene_with(|w| {
+        scripted(w, "A", "scripts/loop.spk");
+        scripted(w, "B", "scripts/loop.spk");
+        scripted(w, "C", "scripts/idle.spk");
+    });
+    let mut sim = sim(
+        &scene,
+        &[
+            (
+                "scripts/loop.spk",
+                "var acc = 0\nfn on_update(dt: float) { for i in 0..100 { acc += i } }",
+            ),
+            ("scripts/idle.spk", "fn on_start() { }"),
+        ],
+    );
+    sim.step_frames(10, DT);
+    let stats = sim.scripts().stats();
+    let looped = stats["scripts/loop.spk"];
+    // Two instances x 10 frames of on_update (loop.spk has no on_start).
+    assert_eq!(looped.calls, 20);
+    assert!(looped.instructions >= 20 * 200, "{looped:?}");
+    // The idle script only ran its (empty) on_start once.
+    assert_eq!(stats["scripts/idle.spk"].calls, 1);
+    sim.reset_script_stats();
+    assert!(sim.scripts().stats().is_empty());
+    sim.step_frames(1, DT);
+    assert_eq!(sim.scripts().stats()["scripts/loop.spk"].calls, 2);
+}

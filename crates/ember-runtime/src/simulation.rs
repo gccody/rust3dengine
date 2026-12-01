@@ -93,6 +93,11 @@ impl Simulation {
         &self.scripts
     }
 
+    /// Clears the per-script profiling counters ([`ScriptRuntime::stats`]).
+    pub fn reset_script_stats(&mut self) {
+        self.scripts.reset_stats();
+    }
+
     /// Creates script instances, runs `on_start`, starts `play_on_start`
     /// audio and performs the initial physics sync.
     pub fn start(&mut self) {
