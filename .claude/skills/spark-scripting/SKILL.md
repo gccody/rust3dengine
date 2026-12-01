@@ -89,3 +89,16 @@ scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  pri
 * Exported vars need constant initializers (`export var p = self.position` is
   rejected; assign it in `on_start`).
 * Runtime errors name `path:line:col`; read them with `log.read`.
+* Module names (`game`, `world`, `scene`, `time`, `camera`, `ui`, ...) cannot
+  be variable names: `var game: entity` fails; use `director` or similar.
+* Right after `world.instantiate`, other scripts can *set* the new entity's
+  exports (applied before its `on_start`) but only *read* the ones the prefab
+  overrides. Pass data in (`e.set_int("wave", 3)`) and let `on_start` derive
+  the rest.
+* There is no literal for the invalid entity; keep a `var nobody: entity`
+  global (it defaults to invalid) to clear entity variables.
+* Scripts cannot call each other's functions. Use exported fields as
+  mailboxes: the attacker adds to `target.pending_damage`, the target applies
+  it in its own `on_update` (one place for armor, flashes and death).
+* `visible` and `emissive` affect only the entity's own mesh; loop over
+  `children()` for multi-part models.
