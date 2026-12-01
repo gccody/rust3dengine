@@ -47,8 +47,12 @@ walkers moved with `move_and_slide`) and `mesh_collider` (TriMesh/ConvexHull
 of a mesh, or a Heightfield). Name collision layers with
 `ectl physics.set_layers '{"layers": ["default", "player", "enemy"]}'` and set
 `collider.layers`/`collider.mask` bits.
-Reusable objects: build once, `prefab.create`, spawn from scripts with
-`world.instantiate("prefabs/x.prefab.ron", pos)`.
+Reusable objects: build once, `prefab.create` (the entity becomes a linked
+instance), place more with `prefab.instantiate`, spawn from scripts with
+`world.instantiate("prefabs/x.prefab.ron", pos)`. Edits to an instance are
+overrides (`prefab.overrides`); push them to every copy with `prefab.apply`
+or undo them with `prefab.revert`; edit the prefab itself with
+`prefab.edit` / `scene.save` / `prefab.close`.
 
 ## 3. Write scripts
 ```sh

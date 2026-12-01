@@ -13,10 +13,12 @@
 //! * **Stable.** Entities are written in ascending id order, fields in
 //!   declaration order, maps sorted, so saving unchanged data produces an
 //!   identical file.
-//! * **Versioned.** Documents carry [`FORMAT_VERSION`]. Older versions are
+//! * **Versioned.** Documents carry a format version. Older versions are
 //!   migrated on load by the functions in [`SCENE_MIGRATIONS`] and
-//!   [`PREFAB_MIGRATIONS`] (one per version step); saving writes the current
-//!   version.
+//!   [`PREFAB_MIGRATIONS`] (one per version step). Saving writes the
+//!   *lowest* version that can represent the document (see
+//!   [`required_version`]), so a scene that uses no newer feature stays
+//!   loadable by older engines.
 //! * **Tolerant.** Fields this engine does not know (written by a newer
 //!   engine, or typos in hand-written files) do not fail the load: they are
 //!   reported as warnings ([`SceneFile::from_ron_with_warnings`]) so nothing
@@ -36,12 +38,28 @@ pub use crate::world::EntityRecord;
 use crate::world::OutsideRefs;
 use crate::{EntityId, Transform, World, WorldError};
 
-/// Current scene/prefab format version.
+/// Newest scene/prefab format version this engine reads and writes.
 ///
-/// * 1 — every field written out.
-/// * 2 — default fields omitted, linked prefab instances, nested prefabs;
-///   prefabs no longer reference entities outside themselves.
+/// * 1 — the original format. Fields may be omitted (every component is
+///   `#[serde(default)]`), which is how this engine writes compact files.
+/// * 2 — linked prefab instances ([`crate::PrefabInstance`], nested
+///   prefabs) and persistent entities ([`crate::Persistent`]), which an
+///   engine reading version 1 would drop; prefabs never reference entities
+///   outside themselves.
 pub const FORMAT_VERSION: u32 = 2;
+
+/// The lowest format version able to represent `records`: 2 if any record
+/// uses a component introduced in version 2, else 1.
+pub fn required_version(records: &[EntityRecord]) -> u32 {
+    if records
+        .iter()
+        .any(|r| r.prefab_instance.is_some() || r.persistent.is_some())
+    {
+        2
+    } else {
+        1
+    }
+}
 
 /// A migration step of a scene document from version `n` to `n + 1`; it may
 /// push human-readable notes about what it changed.
@@ -476,8 +494,10 @@ impl SceneFile {
 
     /// Serializes to compact, stable RON (see the module docs).
     pub fn to_ron(&self) -> Result<String, SceneError> {
-        let mut fields: Vec<(&'static str, Node)> =
-            vec![("version", Node::U64(u64::from(FORMAT_VERSION)))];
+        let mut fields: Vec<(&'static str, Node)> = vec![(
+            "version",
+            Node::U64(u64::from(required_version(&self.entities))),
+        )];
         if !self.name.is_empty() {
             fields.push(("name", Node::Str(self.name.clone())));
         }
@@ -600,7 +620,10 @@ impl Prefab {
         let node = Node::Struct(
             "Prefab",
             vec![
-                ("version", Node::U64(u64::from(FORMAT_VERSION))),
+                (
+                    "version",
+                    Node::U64(u64::from(required_version(&self.entities))),
+                ),
                 ("root", Node::U64(self.root.0)),
                 ("entities", Node::Seq(entities)),
             ],
@@ -978,7 +1001,7 @@ mod tests {
         assert_eq!(scene.version, FORMAT_VERSION);
         assert_eq!(scene.settings, SceneSettings::default());
         let text = scene.to_ron().unwrap();
-        assert!(text.contains("version: 2"));
+        assert!(text.contains("version: 1"), "nothing needs version 2");
         assert!(text.contains("camera: ()"), "{text}");
         assert_eq!(SceneFile::from_ron(&text).unwrap().entities, scene.entities);
 
@@ -1001,6 +1024,25 @@ mod tests {
         assert_eq!(fields["me"], FieldValue::Entity(EntityId(4)));
         assert_eq!(prefab.entities[1].joint.unwrap().target, EntityId::INVALID);
         assert_eq!(prefab.entities[1].parent, Some(Parent(EntityId(4))));
+    }
+
+    #[test]
+    fn files_use_the_lowest_version_that_represents_them() {
+        let mut w = sample_world();
+        let plain = SceneFile::from_world(&w, "T", SceneSettings::default());
+        assert!(plain.to_ron().unwrap().contains("version: 1,"));
+        let cam = w.find_by_name("Camera").unwrap();
+        w.insert(cam, crate::Persistent {}).unwrap();
+        let with_new = SceneFile::from_world(&w, "T", SceneSettings::default());
+        let text = with_new.to_ron().unwrap();
+        assert!(text.contains("version: 2,"), "{text}");
+        assert_eq!(
+            SceneFile::from_ron(&text).unwrap().entities,
+            with_new.entities
+        );
+        let cube = w.find_by_name("Cube").unwrap();
+        let prefab = Prefab::from_world(&w, cube).unwrap();
+        assert!(prefab.to_ron().unwrap().contains("version: 1,"));
     }
 
     #[test]

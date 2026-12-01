@@ -23,7 +23,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_collision_end(other: entity)` | Contact with `other` ended. |
 | `fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float)` | An impact: the contact force between a collider of this entity and `other` rose above the pair's `contact_force_threshold` (default 0: every new impact). `point` is the world-space contact point, `normal` the unit contact normal pointing from `other` towards this entity (the direction this entity is pushed), `impulse` the total impulse of the contact during that step (N·s, ≥ 0) — use it to scale impact sounds or damage. A steady resting contact does not repeat it, but a contact whose force drops to zero and rises again (a jittering stack) reports again — raise the collider's `contact_force_threshold` (`set_contact_threshold`) to hear only real impacts. Sensors never produce it. |
 | `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
-| `fn on_destroy()` | Before the entity is destroyed (or the script is removed). |
+| `fn on_destroy()` | Before the entity is destroyed (or the script is removed), and once for every script that goes away when the scene changes (not for persistent entities). |
 
 Script globals are per entity: each entity running the script has its own
 copy. `export var` globals appear in the editor inspector and can be
@@ -76,6 +76,7 @@ nothing matches; check with `e.valid()`.
 | `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
 | `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
 | `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `move_and_slide`. |
+| `persistent` | `bool` | The entity (with its children) survives scene changes: it keeps its id, components, script state and playing sounds, and neither `on_destroy` nor `on_start` runs for it. Stored as the `persistent` component, so it can also be set in the scene file. |
 | `render_position` / `render_rotation` | `vec3` / `quat` | Read-only pose the entity is *drawn* at this frame: physics bodies (and their children) are drawn interpolated between the last two physics steps. Follow cameras that track a body should aim at `render_position` to stay perfectly smooth. Equals the world transform for everything else. |
 
 ### Methods
@@ -137,7 +138,7 @@ nothing matches; check with `e.valid()`.
 |----------|---------|-------------|
 | `world.spawn(name: str)` | `entity` | Empty entity with a transform. |
 | `world.spawn_primitive(shape: str, position: vec3)` | `entity` | Entity with a primitive mesh. |
-| `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`). |
+| `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`) with prefabs nested in it expanded, its root at `position` (the prefab's rotation and scale are kept). Runtime copies are plain entities, not linked to the prefab. References from the prefab to entities outside it are invalid. |
 | `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). |
 | `world.destroy(e: entity)` | | Destroy at the end of the frame (`on_destroy` runs; children too). `e.valid()` is false immediately. |
 | `world.find(name: str)` | `entity` | First entity with that name (invalid if none). |
@@ -363,7 +364,48 @@ Values must be finite; negative values are clamped to 0.
 
 ## `scene`, `game`, `debug`
 
-* `scene.load(path: str)` — switch scenes at the end of the frame.
+* `scene.load(path: str)` — switch scenes at the end of the frame. The
+  switch is atomic: if the file is missing or invalid the current scene keeps
+  running and the error is logged. Every script that goes away gets
+  `on_destroy` once; entities marked `persistent` survive (see below).
 * `game.quit()` — request exit (the player closes; the editor stops play).
 * `debug.line(a: vec3, b: vec3, color: vec3)` — draw a line this frame.
 * `debug.warn(message: str)` — log a warning. (`print(...)` logs info.)
+
+### Scene management
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `scene.load_async(path: str)` | | Start loading a scene in the background (reading, parsing, prefab expansion, and decoding its textures, models and sounds on a worker thread). The running scene continues; it is replaced at the end of the frame in which loading completes (a host with a renderer first uploads the decoded assets, a few megabytes per frame). Errors: the file does not exist, or a load is already in flight. A load that fails later is logged and the current scene keeps running. A `scene.load` cancels it. |
+| `scene.is_loading()` | `bool` | An asynchronous load is in flight. |
+| `scene.progress()` | `float` | Progress of the asynchronous load in 0..1. It never decreases and reaches 1 when no load is in flight; use it for loading bars. |
+| `scene.current()` | `str` | Path of the running main scene (empty for scenes built in memory). |
+| `scene.load_additive(path: str)` | `int` | Load a scene into the running world next to the current one (its settings are ignored) and return a handle. Its entities get fresh ids; references inside it are remapped. At most 256 additive scenes at a time. |
+| `scene.unload(handle: int)` | | Destroy the entities of an additive scene at the end of the frame (`on_destroy` runs). Unknown handles are an error. |
+| `scene.is_loaded(handle: int)` | `bool` | The additive scene is loaded. A main scene change unloads every additive scene. |
+
+**Persistent entities.** `self.persistent = true` keeps the entity and its
+children across `scene.load` / `scene.load_async`. Entities of the incoming
+scene then get fresh ids above every id used so far (their references are
+remapped), so an entity id a persistent script remembered from the old
+scene reads as destroyed (`valid()` is false) instead of naming something in
+the new scene. A persistent entity whose parent is not persistent becomes a
+root at its current world position.
+
+```spark
+// A music manager that plays across levels.
+var music = -1
+fn on_start() {
+    self.persistent = true
+    music = audio.play_looped("audio/theme.ogg", 0.6)
+}
+```
+
+```spark
+// A loading screen.
+fn on_start() { scene.load_async("scenes/level2.scene.ron") }
+fn on_update(dt: float) {
+    ui.text("Loading " + str(math.floor(scene.progress() * 100.0)) + "%", vec2(40, 40), 24.0, vec3(1, 1, 1))
+}
+```
+

@@ -523,6 +523,34 @@ fn linked_instances_expand_when_a_scene_starts() {
 }
 
 #[test]
+fn scene_changes_free_sounds_the_new_scene_does_not_use() {
+    let (dir, assets) = project(&[
+        (
+            "scenes/a.scene.ron",
+            r#"(version: 2, entities: [(id: 1, name: "Hum", audio_source: (path: "sounds/hum.wav", play_on_start: true))])"#,
+        ),
+        (
+            "scenes/b.scene.ron",
+            r#"(version: 2, entities: [(id: 1, name: "Beep", audio_source: (path: "sounds/beep.wav"))])"#,
+        ),
+    ]);
+    write(dir.path(), "sounds/hum.wav", &wav(0.2));
+    write(dir.path(), "sounds/beep.wav", &wav(0.1));
+    let mut sim = start(assets, "scenes/a.scene.ron");
+    sim.step_frames(1, DT);
+    assert!(sim.state.audio.has_clip("sounds/hum.wav"));
+    sim.state.load_scene_async("scenes/b.scene.ron").unwrap();
+    sim.state.wait_for_scene_load();
+    sim.step_frames(1, DT);
+    assert_eq!(sim.state.scene_path(), "scenes/b.scene.ron");
+    assert!(!sim.state.audio.has_clip("sounds/hum.wav"));
+    assert!(
+        sim.state.audio.has_clip("sounds/beep.wav"),
+        "decoded by the loader thread"
+    );
+}
+
+#[test]
 fn hot_reload_picks_up_changed_prefabs_and_sounds() {
     let (dir, assets) = project(&[
         ("prefabs/bolt.prefab.ron", PREFAB_V1),

@@ -71,6 +71,8 @@ self.add_character_controller()  self.move_and_slide(velocity, dt) -> vec3  self
 self.add_mesh_collider("convex"|"trimesh")  self.lock_translation(x, y, z)  self.set_mass(kg)
 audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()
 scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  print(...)
+scene.load_async(path)  scene.progress()  scene.is_loading()  self.persistent = true
+scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
 ```
 
 ## Patterns

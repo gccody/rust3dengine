@@ -686,7 +686,7 @@ pub fn dispatch(
         "editor.quit" => {
             if param(p, "save").and_then(Value::as_bool).unwrap_or(false) {
                 core.stop_play();
-                core.save_scene(None).map_err(from_editor)?;
+                core.save_all().map_err(from_editor)?;
             }
             effects.quit = true;
             Ok(json!({"quitting": true}))

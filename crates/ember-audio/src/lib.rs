@@ -354,6 +354,13 @@ impl Audio {
         self.clips.get(path).map(|c| c.duration())
     }
 
+    /// Paths of every loaded clip, sorted.
+    pub fn clip_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.clips.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
     /// Forgets a clip (playing voices continue).
     pub fn unload_clip(&mut self, path: &str) {
         self.clips.remove(path);

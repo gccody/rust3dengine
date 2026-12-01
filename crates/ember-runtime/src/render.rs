@@ -48,6 +48,9 @@ use crate::state::DebugLine;
 /// How often rendering checks cached assets for changed files.
 pub const ASSET_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Most reloaded paths kept for [`SceneRenderer::take_reloaded`].
+const MAX_RELOADED_REPORTS: usize = 64;
+
 /// Modification times of the files a cached asset was built from.
 type FileTimes = Vec<(String, Option<SystemTime>)>;
 
@@ -443,6 +446,10 @@ impl SceneRenderer {
             self.last_poll = Some(now);
             for p in self.reload_changed_assets(assets) {
                 log::info!("reloading changed asset {p}");
+                // Bounded: hosts that never drain the list do not grow it.
+                if self.reloaded.len() >= MAX_RELOADED_REPORTS {
+                    self.reloaded.remove(0);
+                }
                 self.reloaded.push(p);
             }
         }

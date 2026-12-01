@@ -582,8 +582,7 @@ fn cycles_are_rejected() {
     let _ = s;
     let err = cache
         .create_prefab(&mut w, l, &lamp)
-        .err()
-        .expect("cycle must be rejected");
+        .expect_err("cycle must be rejected");
     assert!(matches!(err, PrefabError::Cycle(_)), "{err}");
     // A hand-written file with a cycle fails to expand instead of hanging.
     assets.write(
@@ -773,7 +772,7 @@ fn compact_documents_round_trip_through_files() {
 
 #[test]
 fn missing_prefab_keeps_instance_data() {
-    let (_assets, mut cache) = setup();
+    let (assets, mut cache) = setup();
     let mut w = World::new();
     let r = w.spawn_named("Ghost");
     let inst = PrefabInstance {
@@ -800,6 +799,24 @@ fn missing_prefab_keeps_instance_data() {
     // The document keeps the instance data for when the prefab returns.
     let doc = document_records(&w, None);
     assert_eq!(doc[0].prefab_instance.as_ref(), Some(&inst));
+    // When the file appears, the failed load is retried and the instance
+    // expands with its stored ids and overrides.
+    assert!(cache.changed_paths().is_empty());
+    assets.write(
+        "prefabs/gone.prefab.ron",
+        r#"(version: 2, root: 1, entities: [(id: 1, name: "Ghost Prefab"), (id: 2, name: "Tail", parent: 1)])"#,
+    );
+    let changed = cache.changed_paths();
+    assert_eq!(changed, vec!["prefabs/gone.prefab.ron".to_string()]);
+    cache.invalidate(&changed[0]);
+    assert_eq!(
+        cache.rebuild_dependents(&mut w, &changed[0]).unwrap(),
+        vec![r]
+    );
+    assert_eq!(w.name(r), "Kept");
+    assert_eq!(w.children(r), vec![EntityId(50)]);
+    assert_eq!(w.name(EntityId(50)), "Tail");
+    assert!(cache.changed_paths().is_empty());
 }
 
 #[test]

@@ -202,6 +202,10 @@ impl EditorCore {
         let mut world = scene.to_world().map_err(|e| invalid(e.to_string()))?;
         self.leave_prefab_mode()?;
         self.stop_play();
+        // Prefab files changed since they were cached are read again.
+        for changed in self.prefabs.changed_paths() {
+            self.prefabs.invalidate(&changed);
+        }
         for (root, e) in self.prefabs.materialize_instances(&mut world) {
             self.log
                 .warn("editor", format!("{path}: prefab instance {root}: {e}"));
@@ -391,6 +395,7 @@ impl EditorCore {
     /// (prefabs written by prefab operations) and marks the scene dirty.
     fn finish_step(&mut self, step: Option<crate::history::Step>) -> Option<String> {
         let step = step?;
+        self.note_prefabs_written(step.files.iter().map(|(p, _)| p.as_str()));
         for (path, contents) in &step.files {
             let result = match contents {
                 Some(bytes) => write_project_file(&self.assets, path, bytes),
@@ -1117,6 +1122,8 @@ impl EditorCore {
     }
 }
 
+#[cfg(test)]
+mod prefab_tests;
 #[cfg(test)]
 mod tests;
 

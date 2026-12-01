@@ -546,6 +546,7 @@ impl Simulation {
             }
         }
         // on_destroy, once, for every instance that goes away (id order).
+        let had_job = self.state.is_loading_scene();
         let doomed: Vec<EntityId> = self
             .state
             .instances
@@ -560,8 +561,12 @@ impl Simulation {
             self.state.instances.remove(&id);
             self.scripts.forget(id);
         }
-        // `scene.load` from `on_destroy` during a switch is ignored.
+        // Scene loads requested from `on_destroy` during a switch are
+        // ignored.
         self.state.requested_scene = None;
+        if !had_job {
+            self.state.cancel_scene_load();
+        }
         // Sounds of everything that goes away stop; persistent entities'
         // sounds (their audio sources and voices their scripts started)
         // keep playing.
@@ -590,6 +595,16 @@ impl Simulation {
             state.entity_voices.retain(|e, _| persistent.contains(e));
             state.voice_owners.retain(|_, e| persistent.contains(e));
         }
+        // Sound clips the new scene does not use are freed (playing voices
+        // keep their data); script-spawned model data too.
+        let used = crate::scene_manager::scene_assets(&incoming).clips;
+        for clip_path in self.state.audio.clip_paths() {
+            if !used.contains(&clip_path) {
+                self.state.audio.unload_clip(&clip_path);
+                self.state.asset_watch.forget(&clip_path);
+            }
+        }
+        self.state.model_cache.clear();
         for (clip_path, clip) in clips {
             self.state.audio.insert_clip(&clip_path, clip);
             self.state.watch_asset(&clip_path);

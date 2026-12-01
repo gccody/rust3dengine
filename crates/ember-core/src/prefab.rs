@@ -302,6 +302,10 @@ pub struct PrefabCache {
     docs: HashMap<String, CachedPrefab>,
     expanded: HashMap<String, Arc<ExpandedPrefab>>,
     overlay: HashMap<String, Arc<Prefab>>,
+    /// Prefabs that failed to load, with the file time at that moment, so
+    /// that fixing (or creating) the file is noticed by
+    /// [`PrefabCache::changed_paths`].
+    failed: HashMap<String, Option<SystemTime>>,
     warnings: Vec<String>,
 }
 
@@ -337,6 +341,7 @@ impl PrefabCache {
             docs: HashMap::new(),
             expanded: HashMap::new(),
             overlay: HashMap::new(),
+            failed: HashMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -369,14 +374,28 @@ impl PrefabCache {
             return Ok(c.prefab.clone());
         }
         let modified = self.assets.modified(&path);
-        let bytes = self.assets.read(&path).map_err(|e| load_error(&path, e))?;
-        if bytes.len() > MAX_PREFAB_BYTES {
-            return Err(load_error(&path, "file is too large"));
-        }
-        let hash = crate::pak::fnv1a64(&bytes);
-        let text = String::from_utf8(bytes).map_err(|_| load_error(&path, "not UTF-8"))?;
-        let (prefab, warnings) =
-            Prefab::from_ron_with_warnings(&text).map_err(|e| load_error(&path, e))?;
+        let parsed = self
+            .assets
+            .read(&path)
+            .map_err(|e| load_error(&path, e))
+            .and_then(|bytes| {
+                if bytes.len() > MAX_PREFAB_BYTES {
+                    return Err(load_error(&path, "file is too large"));
+                }
+                let hash = crate::pak::fnv1a64(&bytes);
+                let text = String::from_utf8(bytes).map_err(|_| load_error(&path, "not UTF-8"))?;
+                Prefab::from_ron_with_warnings(&text)
+                    .map(|(p, w)| (p, w, hash))
+                    .map_err(|e| load_error(&path, e))
+            });
+        let (prefab, warnings, hash) = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                self.failed.insert(path, modified);
+                return Err(e);
+            }
+        };
+        self.failed.remove(&path);
         self.warnings
             .extend(warnings.into_iter().map(|w| format!("{path}: {w}")));
         let prefab = Arc::new(prefab);
@@ -420,14 +439,24 @@ impl PrefabCache {
     pub fn clear(&mut self) {
         self.docs.clear();
         self.expanded.clear();
+        self.failed.clear();
     }
 
     /// Cached prefabs whose file changed (content differs) or disappeared
-    /// since it was loaded. Sources without modification times never report
-    /// changes. The cache is not modified; call [`PrefabCache::invalidate`]
-    /// once the old version is no longer needed.
+    /// since it was loaded, and prefabs that failed to load whose file
+    /// changed or appeared since (so they are retried). Sources without
+    /// modification times never report changes. Cached documents are kept;
+    /// call [`PrefabCache::invalidate`] once the old version is no longer
+    /// needed.
     pub fn changed_paths(&mut self) -> Vec<String> {
         let mut changed = Vec::new();
+        for (path, known) in self.failed.iter_mut() {
+            let now = self.assets.modified(path);
+            if now != *known {
+                *known = now;
+                changed.push(path.clone());
+            }
+        }
         let mut refreshed = Vec::new();
         for (path, c) in &self.docs {
             let now = self.assets.modified(path);
@@ -657,6 +686,28 @@ impl PrefabCache {
         {
             return Err(PrefabError::NoSuchEntity(p));
         }
+        if !linked {
+            // A plain copy of the expanded records: the fast path for games
+            // spawning many objects per frame.
+            let mut records: Vec<EntityRecord> = exp
+                .entities
+                .iter()
+                .map(|e| EntityRecord {
+                    prefab_instance: None,
+                    ..e.record.clone()
+                })
+                .collect();
+            if let Some(t) = transform {
+                records[0].transform = Some(t);
+            }
+            let ids = world.instantiate_records(&records, crate::world::OutsideRefs::Clear)?;
+            let root = ids[0];
+            if let Some(p) = parent {
+                world.insert(root, Parent(p))?;
+            }
+            world.update_global_transforms();
+            return Ok(root);
+        }
         let root = world.next_id();
         world.spawn_with_id(root)?;
         let inst = PrefabInstance {
@@ -677,9 +728,6 @@ impl PrefabCache {
         if let Err(e) = result {
             let _ = world.despawn(root);
             return Err(e);
-        }
-        if !linked {
-            world.remove::<PrefabInstance>(root);
         }
         world.update_global_transforms();
         Ok(root)
@@ -1576,6 +1624,11 @@ fn apply_expansion(
             }
             None => fresh.push(i),
         }
+    }
+    // Fresh ids must not take an id this instance claims but has not
+    // spawned yet.
+    if let Some(max) = assign.iter().map(|(_, id)| *id).max() {
+        world.reserve_ids_through(max);
     }
     // Validate fresh allocations up front so a failure leaves no trace.
     if world.next_id().0 + fresh.len() as u64 > EntityId::MAX.0 + 1 {

@@ -131,6 +131,7 @@ impl EditorCore {
         match &result {
             Ok(_) => {
                 let changes = files.changes;
+                self.note_prefabs_written(changes.iter().map(|c| c.path.as_str()));
                 self.prefabs.sync_all(&mut self.world);
                 let after = Snapshot::capture(&self.world, &self.settings);
                 if let Some(change) = Change::diff_with_files(label, &before, &after, changes) {
@@ -153,6 +154,19 @@ impl EditorCore {
         self.world.update_global_transforms();
         self.prune_selection();
         result
+    }
+
+    /// While a prefab is open for editing, prefabs written by edits (or
+    /// restored by undo) are remembered so that the waiting scene's
+    /// instances follow them when it comes back.
+    pub(crate) fn note_prefabs_written<'p>(&mut self, paths: impl Iterator<Item = &'p str>) {
+        if let Some(mode) = &mut self.prefab_mode {
+            mode.changed.extend(
+                paths
+                    .filter(|p| p.ends_with(".prefab.ron"))
+                    .map(str::to_string),
+            );
+        }
     }
 
     /// Where an entity sits relative to linked prefab instances (in the
@@ -386,6 +400,33 @@ impl EditorCore {
         self.prefab_mode.as_ref().map(|m| m.path.as_str())
     }
 
+    /// Documents with unsaved changes: the edited scene or prefab, and the
+    /// scene waiting behind a prefab open for editing.
+    pub fn unsaved_documents(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.dirty {
+            out.push(self.scene_path.clone());
+        }
+        if let Some(m) = &self.prefab_mode
+            && m.scene.dirty
+        {
+            out.push(m.scene.path.clone());
+        }
+        out
+    }
+
+    /// Saves everything: a prefab open for editing (which is then closed)
+    /// and the scene. Returns the saved paths.
+    pub fn save_all(&mut self) -> EditorResult<Vec<String>> {
+        let mut saved = Vec::new();
+        if self.prefab_mode.is_some() {
+            saved.push(self.save_prefab()?);
+            self.close_prefab(false)?;
+        }
+        saved.push(self.save_scene(None)?);
+        Ok(saved)
+    }
+
     /// Opens a prefab for editing: the scene waits (with its selection and
     /// undo history) and the prefab becomes the edited document, with
     /// prefabs nested in it as linked instances. `scene.save` (or
@@ -509,21 +550,27 @@ impl EditorCore {
         self.dirty = s.dirty;
         self.scene_mtime = s.mtime;
         self.pending = None;
-        // Prefabs changed on disk while the scene waited: its instances
-        // follow (outside the undo history, which no longer matches).
-        let mut changed_world = false;
-        for path in &mode.changed {
+        // Prefabs that changed while the scene waited (on disk, or written by
+        // edits inside the prefab): its instances follow. Their overrides
+        // were recorded when the prefab was opened. This happens outside the
+        // scene's undo history, which no longer matches and is cleared.
+        if !mode.changed.is_empty() {
             let before = Snapshot::capture(&self.world, &self.settings);
-            let _ = self.prefabs.rebuild_dependents(&mut self.world, path);
+            for path in &mode.changed {
+                let _ = self.prefabs.rebuild_dependents(&mut self.world, path);
+            }
+            self.prefabs.sync_all(&mut self.world);
             let after = Snapshot::capture(&self.world, &self.settings);
-            changed_world |= Change::diff("", &before, &after).is_some();
-        }
-        if changed_world {
-            self.history.clear();
-            self.log.warn(
-                "editor",
-                "prefabs changed on disk while editing a prefab; the scene's undo history was cleared",
-            );
+            if Change::diff("", &before, &after).is_some() {
+                self.history.clear();
+                self.log.warn(
+                    "editor",
+                    format!(
+                        "{} changed while editing a prefab; the scene's instances were updated and its undo history was cleared",
+                        mode.changed.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                );
+            }
         }
         self.prune_selection();
         self.log
