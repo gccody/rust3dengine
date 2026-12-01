@@ -551,6 +551,26 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     end_if_idle(u, core, ui);
 }
 
+/// For the transform rows (position, rotation, scale): do the other
+/// selected entities hold different values than the primary?
+fn mixed_transform_rows(core: &EditorCore, id: EntityId, t: &Transform) -> [bool; 3] {
+    let world = core.active_world();
+    let mut out = [false; 3];
+    let e = t.euler_degrees();
+    for &o in core.selection.ids() {
+        if o == id {
+            continue;
+        }
+        let Some(ot) = world.get::<Transform>(o).map(|x| *x) else {
+            continue;
+        };
+        out[0] |= !ot.translation.abs_diff_eq(t.translation, 1e-4);
+        out[1] |= !ot.euler_degrees().abs_diff_eq(e, 1e-3);
+        out[2] |= !ot.scale.abs_diff_eq(t.scale, 1e-4);
+    }
+    out
+}
+
 /// Applies the change `before -> after` (made on the primary entity) to
 /// `other` relatively: translation and Euler angles are offset, scale is
 /// multiplied per axis.
@@ -631,20 +651,54 @@ fn component_body(
     match kind.name() {
         "transform" => {
             if let Some(t) = &mut rec.transform {
+                // With several objects selected, flag rows whose values
+                // differ: edits there offset each object (see
+                // `relative_transform`) instead of copying the value.
+                let mixed = mixed_transform_rows(core, id, t);
+                let label = |name: &str, m: bool| {
+                    if m {
+                        format!("{name}  ≠")
+                    } else {
+                        name.to_string()
+                    }
+                };
+                const MIXED_TIP: &str = "The selected objects have different values here. Dragging or typing moves each of them by the same amount.";
                 clean_vec(&mut t.translation);
-                c |= widgets::vec3_row(u, "Position", &mut t.translation, 0.02);
+                let before_t = t.translation;
+                c |= row_with_tip(
+                    u,
+                    &label("Position", mixed[0]),
+                    mixed[0].then_some(MIXED_TIP),
+                    |u| widgets::vec3_fields(u, &mut t.translation, 0.02),
+                );
                 let mut euler = t.euler_degrees();
                 clean_vec(&mut euler);
                 let before = euler;
-                if widgets::vec3_row(u, "Rotation", &mut euler, 0.5) && euler != before {
+                if row_with_tip(
+                    u,
+                    &label("Rotation", mixed[1]),
+                    mixed[1].then_some(MIXED_TIP),
+                    |u| widgets::vec3_fields(u, &mut euler, 0.5),
+                ) && euler != before
+                    && euler.is_finite()
+                {
                     t.set_euler_degrees(euler);
                     c = true;
                 }
                 let mut s = t.scale;
                 clean_vec(&mut s);
-                if widgets::vec3_row(u, "Scale", &mut s, 0.01) {
+                if row_with_tip(
+                    u,
+                    &label("Scale", mixed[2]),
+                    mixed[2].then_some(MIXED_TIP),
+                    |u| widgets::vec3_fields(u, &mut s, 0.01),
+                ) && s.is_finite()
+                {
                     t.scale = s;
                     c = true;
+                }
+                if !t.translation.is_finite() {
+                    t.translation = before_t;
                 }
             }
         }
@@ -1978,6 +2032,23 @@ mod tests {
         rotated.set_euler_degrees(Vec3::new(0.0, 30.0, 0.0));
         let r = relative_transform(&before, &rotated, &other);
         assert!((r.euler_degrees().y - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mixed_rows_detect_differences() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let a = core
+            .create_entity("A", None, Some(Transform::from_translation(Vec3::X)))
+            .unwrap();
+        let b = core
+            .create_entity("B", None, Some(Transform::from_translation(Vec3::Y)))
+            .unwrap();
+        core.selection.set_many([b, a]);
+        let t = *core.world.get::<Transform>(a).unwrap();
+        assert_eq!(mixed_transform_rows(&core, a, &t), [true, false, false]);
+        core.selection.set(Some(a));
+        assert_eq!(mixed_transform_rows(&core, a, &t), [false, false, false]);
     }
 
     #[test]
