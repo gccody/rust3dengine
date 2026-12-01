@@ -1010,6 +1010,20 @@ pub fn create_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, parent: 
             }
         }
     }
+    m.separator();
+    m.menu_button(format!("{}  Game UI", icons::SQUARES_FOUR), |m| {
+        for preset in crate::core::UiPreset::ALL {
+            if m.button(preset.label()).clicked() {
+                let parent = parent.or_else(|| core.selection.primary());
+                let r = core.create_ui(preset, parent);
+                if let Some(id) = ui.report(r, |_| format!("Created {}", preset.label())) {
+                    core.selection.set(Some(id));
+                    super::hierarchy::reveal(core.active_world(), ui, id);
+                }
+                m.close();
+            }
+        }
+    });
 }
 
 fn primitive_of(preset: &str) -> Option<Primitive> {
