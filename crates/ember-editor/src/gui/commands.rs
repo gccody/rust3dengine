@@ -3,7 +3,7 @@
 //! has the same name, shortcut and behaviour wherever it is invoked.
 
 use egui::{Key, KeyboardShortcut, Modifiers, Ui};
-use ember_runtime::core::glam::{Vec2, Vec3};
+use ember_runtime::core::glam::{Quat, Vec2, Vec3};
 use ember_runtime::core::{
     AudioSource, BodyType, Camera, Collider, ColliderShape, DirectionalLight, EntityId, Material,
     MeshRenderer, PointLight, Primitive, RigidBody, Script, Transform,
@@ -57,6 +57,22 @@ pub enum Command {
     Frame,
     /// Group the selection under a new empty entity.
     Group,
+    /// Align selection X to the primary.
+    AlignX,
+    /// Align selection Y to the primary.
+    AlignY,
+    /// Align selection Z to the primary.
+    AlignZ,
+    /// Distribute selection evenly along X.
+    DistributeX,
+    /// Distribute selection evenly along Z.
+    DistributeZ,
+    /// Drop the selection onto the surface below.
+    DropToFloor,
+    /// Start playing with the player placed at the camera's view.
+    PlayFromHere,
+    /// Maximize / restore the scene view.
+    ToggleMaximize,
     /// Toggle play mode.
     PlayToggle,
     /// Pause / resume.
@@ -69,6 +85,8 @@ pub enum Command {
     ToolRotate,
     /// Scale gizmo.
     ToolScale,
+    /// Resize (bounding-box faces) gizmo.
+    ToolResize,
     /// Toggle world/local space.
     ToggleSpace,
     /// Toggle snapping.
@@ -120,12 +138,21 @@ impl Command {
         Command::Rename,
         Command::Frame,
         Command::Group,
+        Command::AlignX,
+        Command::AlignY,
+        Command::AlignZ,
+        Command::DistributeX,
+        Command::DistributeZ,
+        Command::DropToFloor,
         Command::PlayToggle,
+        Command::PlayFromHere,
+        Command::ToggleMaximize,
         Command::Pause,
         Command::Step,
         Command::ToolMove,
         Command::ToolRotate,
         Command::ToolScale,
+        Command::ToolResize,
         Command::ToggleSpace,
         Command::ToggleSnap,
         Command::ToggleGrid,
@@ -165,12 +192,21 @@ impl Command {
             Command::Rename => "Rename",
             Command::Frame => "Frame Selection",
             Command::Group => "Group Selection",
+            Command::AlignX => "Align X to Active",
+            Command::AlignY => "Align Y to Active",
+            Command::AlignZ => "Align Z to Active",
+            Command::DistributeX => "Distribute Along X",
+            Command::DistributeZ => "Distribute Along Z",
+            Command::DropToFloor => "Drop to Floor",
+            Command::PlayFromHere => "Play From Here",
+            Command::ToggleMaximize => "Maximize Scene View",
             Command::PlayToggle => "Play / Stop",
             Command::Pause => "Pause / Resume",
             Command::Step => "Step One Frame",
             Command::ToolMove => "Move Tool",
             Command::ToolRotate => "Rotate Tool",
             Command::ToolScale => "Scale Tool",
+            Command::ToolResize => "Resize Tool (drag faces)",
             Command::ToggleSpace => "Toggle Local / World Space",
             Command::ToggleSnap => "Toggle Snapping",
             Command::Palette => "Command Palette…",
@@ -207,12 +243,18 @@ impl Command {
             Command::Rename => icons::PENCIL_SIMPLE,
             Command::Frame => icons::FRAME_CORNERS,
             Command::Group => icons::FOLDER_SIMPLE,
+            Command::AlignX | Command::AlignY | Command::AlignZ => icons::ARROWS_LEFT_RIGHT,
+            Command::DistributeX | Command::DistributeZ => icons::DOTS_THREE,
+            Command::DropToFloor => icons::DOWNLOAD_SIMPLE,
+            Command::PlayFromHere => icons::PERSON_SIMPLE_RUN,
+            Command::ToggleMaximize => icons::CORNERS_OUT,
             Command::PlayToggle => icons::PLAY,
             Command::Pause => icons::PAUSE,
             Command::Step => icons::SKIP_FORWARD,
             Command::ToolMove => icons::ARROWS_OUT_CARDINAL,
             Command::ToolRotate => icons::ARROWS_CLOCKWISE,
             Command::ToolScale => icons::CORNERS_OUT,
+            Command::ToolResize => icons::BOUNDING_BOX,
             Command::ToggleSpace => icons::GLOBE,
             Command::ToggleSnap => icons::MAGNET,
             Command::Palette => icons::MAGNIFYING_GLASS,
@@ -255,12 +297,16 @@ impl Command {
             Command::Rename => k(n, Key::F2),
             Command::Frame => k(n, Key::F),
             Command::Group => k(c, Key::G),
+            Command::DropToFloor => k(n, Key::End),
+            Command::ToggleMaximize => k(Modifiers::SHIFT, Key::Space),
+            Command::PlayFromHere => k(Modifiers::COMMAND | Modifiers::SHIFT, Key::F5),
             Command::PlayToggle => k(c, Key::P),
             Command::Pause => k(cs, Key::P),
             Command::Step => k(Modifiers::COMMAND | Modifiers::ALT, Key::P),
             Command::ToolMove => k(n, Key::W),
             Command::ToolRotate => k(n, Key::E),
             Command::ToolScale => k(n, Key::R),
+            Command::ToolResize => k(n, Key::T),
             Command::ToggleSpace => k(n, Key::X),
             Command::Palette => k(c, Key::K),
             _ => None,
@@ -313,7 +359,12 @@ impl Command {
             | Command::Duplicate
             | Command::Delete
             | Command::Frame => has_sel,
-            Command::Group => has_sel && !playing,
+            Command::Group | Command::DropToFloor => has_sel && !playing,
+            Command::AlignX
+            | Command::AlignY
+            | Command::AlignZ
+            | Command::DistributeX
+            | Command::DistributeZ => core.selection.len() > 1 && !playing,
             Command::Rename => core.selection.len() == 1,
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::NewScene | Command::Export => !playing,
@@ -387,6 +438,14 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::Frame => ui.actions.push(Action::FrameSelection),
         Command::Group => group_selection(core, ui),
+        Command::AlignX => align_selection(core, ui, Align::X),
+        Command::AlignY => align_selection(core, ui, Align::Y),
+        Command::AlignZ => align_selection(core, ui, Align::Z),
+        Command::DistributeX => align_selection(core, ui, Align::DistributeX),
+        Command::DistributeZ => align_selection(core, ui, Align::DistributeZ),
+        Command::DropToFloor => ui.actions.push(Action::DropToFloor),
+        Command::PlayFromHere => play_from_here(core, ui),
+        Command::ToggleMaximize => ui.toggle_maximize(),
         Command::PlayToggle => toggle_play(core, ui),
         Command::Pause => {
             let paused = core.play.as_ref().is_some_and(|p| p.paused);
@@ -400,6 +459,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToolMove => ui.gizmo_mode = GizmoMode::Translate,
         Command::ToolRotate => ui.gizmo_mode = GizmoMode::Rotate,
         Command::ToolScale => ui.gizmo_mode = GizmoMode::Scale,
+        Command::ToolResize => ui.gizmo_mode = GizmoMode::Resize,
         Command::ToggleSpace => {
             ui.gizmo_space = match ui.gizmo_space {
                 GizmoSpace::World => GizmoSpace::Local,
@@ -462,6 +522,7 @@ pub fn handle_shortcuts(
                             | Command::PasteAsChild
                             | Command::SelectAll
                             | Command::Duplicate
+                            | Command::ToggleMaximize
                     ));
             if blocked_by_text || (flying && cmd.is_plain_key()) {
                 continue;
@@ -852,6 +913,16 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Level blockout",
+        &[
+            ("Wall", icons::SQUARE),
+            ("Platform", icons::SQUARES_FOUR),
+            ("Ramp", icons::TRIANGLE),
+            ("Stairs", icons::STACK),
+            ("Pillar", icons::CYLINDER),
+        ],
+    ),
+    (
         "Light",
         &[
             ("Directional Light", icons::SUN),
@@ -935,6 +1006,10 @@ pub fn create_preset(
     preset: &str,
     parent: Option<EntityId>,
 ) {
+    if matches!(preset, "Wall" | "Platform" | "Ramp" | "Stairs" | "Pillar") {
+        create_blockout(core, ui, preset, parent);
+        return;
+    }
     let ground = spawn_point(core);
     let prim = primitive_of(preset);
     // Rest primitives on the ground instead of half inside it.
@@ -1047,6 +1122,212 @@ pub fn create_preset(
         core.selection.set(Some(id));
         super::hierarchy::reveal(core.active_world(), ui, id);
     }
+}
+
+/// Level blockout pieces: static, collidable, sized in whole metres and
+/// resting on the ground, so greyboxing never needs typed numbers or
+/// trigonometry. Ramps rise exactly 1 m over 4 m; stairs have 0.25 m risers
+/// and 0.4 m treads.
+pub fn create_blockout(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    preset: &str,
+    parent: Option<EntityId>,
+) {
+    let ground = spawn_point(core);
+    // Face the camera's horizontal direction, snapped to 90°.
+    let fwd = core.editor_camera.forward();
+    let yaw = (-fwd.x).atan2(-fwd.z);
+    let yaw = (yaw / std::f32::consts::FRAC_PI_2).round() * std::f32::consts::FRAC_PI_2;
+    let facing = Quat::from_rotation_y(yaw);
+    let grey = |v: f32| {
+        let mut m = Material::color(Vec3::splat(v));
+        m.roughness = 0.9;
+        m
+    };
+    let solid = |w: &mut ember_runtime::core::World, id: EntityId| {
+        let _ = w.insert(
+            id,
+            RigidBody {
+                body_type: BodyType::Fixed,
+                ..RigidBody::default()
+            },
+        );
+        let _ = w.insert(id, Collider::default());
+    };
+    let r = core.edit(&format!("Create {preset}"), |w, _| {
+        let root = w.spawn_named(preset);
+        let mut t = Transform::from_translation(ground);
+        t.rotation = facing;
+        match preset {
+            "Wall" => {
+                t.scale = Vec3::new(4.0, 3.0, 0.25);
+                t.translation.y += 1.5;
+                let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.7)));
+                solid(w, root);
+            }
+            "Platform" => {
+                t.scale = Vec3::new(4.0, 0.5, 4.0);
+                t.translation.y += 0.25;
+                let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.6)));
+                solid(w, root);
+            }
+            "Pillar" => {
+                t.scale = Vec3::new(0.5, 3.0, 0.5);
+                t.translation.y += 1.5;
+                let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.65)));
+                solid(w, root);
+            }
+            "Ramp" => {
+                // A 4 m slab tilted so it rises 1 m: its low edge touches
+                // the ground at -Z, its high edge is 1 m up at +Z.
+                let len = 4.0f32;
+                let rise = 1.0f32;
+                let angle = (rise / len).asin();
+                let thick = 0.2f32;
+                t.rotation = facing * Quat::from_rotation_x(angle);
+                t.scale = Vec3::new(2.0, thick, len);
+                t.translation.y += rise * 0.5 + thick * 0.5 * angle.cos();
+                let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.55)));
+                solid(w, root);
+            }
+            "Stairs" => {
+                // An empty parent with one box per step (a static compound).
+                let _ = w.insert(
+                    root,
+                    RigidBody {
+                        body_type: BodyType::Fixed,
+                        ..RigidBody::default()
+                    },
+                );
+                for i in 0..5 {
+                    let step = w.spawn_named(format!("Step {}", i + 1));
+                    let h = 0.25 * (i + 1) as f32;
+                    let mut st = Transform::from_translation(Vec3::new(
+                        0.0,
+                        h * 0.5,
+                        -1.0 + 0.4 * i as f32 + 0.2,
+                    ));
+                    st.scale = Vec3::new(2.0, h, 0.4);
+                    let _ = w.insert(step, st);
+                    let _ = w.insert(step, MeshRenderer::primitive(Primitive::Cube, grey(0.6)));
+                    let _ = w.insert(step, Collider::default());
+                    w.set_parent(step, Some(root))
+                        .map_err(|e| EditorError::Invalid(e.to_string()))?;
+                }
+            }
+            _ => {}
+        }
+        w.insert(root, t)
+            .map_err(|e| EditorError::Invalid(e.to_string()))?;
+        if let Some(p) = parent {
+            w.set_parent_keep_world(root, Some(p))
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+        }
+        Ok(root)
+    });
+    if let Some(id) = ui.report(r, |_| format!("Created {preset}")) {
+        core.selection.set(Some(id));
+        super::hierarchy::reveal(core.active_world(), ui, id);
+    }
+}
+
+/// Sets an entity's world position (keeping rotation/scale), converting
+/// into its parent's space.
+fn set_world_translation(w: &mut ember_runtime::core::World, id: EntityId, pos: Vec3) {
+    let parent = w.parent(id).map(|p| w.global_transform(p).0);
+    if let Some(mut t) = w.get::<Transform>(id).map(|t| *t) {
+        t.translation = match parent {
+            Some(p) => p.inverse().transform_point3(pos),
+            None => pos,
+        };
+        let _ = w.insert(id, t);
+    }
+}
+
+/// How to line up the selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    /// Same X as the primary.
+    X,
+    /// Same Y as the primary.
+    Y,
+    /// Same Z as the primary.
+    Z,
+    /// Evenly spaced along X between the outermost objects.
+    DistributeX,
+    /// Evenly spaced along Z between the outermost objects.
+    DistributeZ,
+}
+
+/// Aligns or distributes the selected objects (by their origins) as one
+/// undo step.
+pub fn align_selection(core: &mut EditorCore, ui: &mut UiState, how: Align) {
+    let roots = core.selection.roots(&core.world);
+    let Some(primary) = core.selection.primary() else {
+        return;
+    };
+    if roots.len() < 2 {
+        ui.status("Select two or more objects to align them");
+        return;
+    }
+    let target = core.world.global_transform(primary).translation();
+    let r = core.edit("Align", |w, _| {
+        let mut pos: Vec<(EntityId, Vec3)> = roots
+            .iter()
+            .map(|&id| (id, w.global_transform(id).translation()))
+            .collect();
+        match how {
+            Align::X | Align::Y | Align::Z => {
+                for (id, p) in &mut pos {
+                    match how {
+                        Align::X => p.x = target.x,
+                        Align::Y => p.y = target.y,
+                        _ => p.z = target.z,
+                    }
+                    set_world_translation(w, *id, *p);
+                }
+            }
+            Align::DistributeX | Align::DistributeZ => {
+                let axis = if how == Align::DistributeX { 0 } else { 2 };
+                pos.sort_by(|a, b| a.1[axis].total_cmp(&b.1[axis]));
+                let (lo, hi) = (pos[0].1[axis], pos[pos.len() - 1].1[axis]);
+                let n = (pos.len() - 1) as f32;
+                for (i, (id, p)) in pos.iter_mut().enumerate() {
+                    p[axis] = lo + (hi - lo) * i as f32 / n;
+                    set_world_translation(w, *id, *p);
+                }
+            }
+        }
+        w.update_global_transforms();
+        Ok(())
+    });
+    ui.report(r, |_| "Aligned".into());
+}
+
+/// Starts play mode and puts the entity tagged `player` at the point the
+/// editor camera looks at, to test a spot without moving the player in the
+/// scene.
+pub fn play_from_here(core: &mut EditorCore, ui: &mut UiState) {
+    let spot = spawn_point(core) + Vec3::Y * 1.0;
+    if core.is_playing() {
+        core.stop_play();
+    }
+    let r = core.start_play();
+    if ui.report(r, |_| String::new()).is_none() {
+        return;
+    }
+    let Some(play) = &mut core.play else { return };
+    let world = &mut play.sim.state.world;
+    match world.find_by_tag("player").first().copied() {
+        Some(p) => {
+            set_world_translation(world, p, spot);
+            world.update_global_transforms();
+            ui.status("Playing from the camera's view — the player was placed there");
+        }
+        None => ui.status("Playing — tag your player entity `player` to start it here"),
+    }
+    ui.focus_tab(Tab::Scene);
 }
 
 /// Handles an asset dropped onto the scene (viewport, hierarchy) or an
@@ -1288,7 +1569,8 @@ mod tests {
             for (name, _) in *items {
                 let before = core.world.len();
                 create_preset(&mut core, &mut ui, name, None);
-                assert_eq!(core.world.len(), before + 1, "{name}");
+                let expected = if *name == "Stairs" { 6 } else { 1 };
+                assert_eq!(core.world.len(), before + expected, "{name}");
                 let id = core.selection.primary().unwrap();
                 let t = core.world.get::<Transform>(id).unwrap().translation;
                 assert!(t.is_finite());
@@ -1329,6 +1611,96 @@ mod tests {
             placed
                 .iter()
                 .all(|p| Vec2::new(p.x - c.x, p.z - c.z).length() > 1.0)
+        );
+    }
+
+    #[test]
+    fn blockout_pieces_rest_on_the_ground_and_ramps_rise_one_metre() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        create_preset(&mut core, &mut ui, "Ramp", None);
+        let ramp = core.selection.primary().unwrap();
+        assert!(core.world.has::<Collider>(ramp));
+        let m = core.world.global_transform(ramp).matrix();
+        // Top surface corners of the unit cube scaled into the slab.
+        let ys: Vec<f32> = [Vec3::new(0.0, 0.5, -0.5), Vec3::new(0.0, 0.5, 0.5)]
+            .iter()
+            .map(|c| m.transform_point3(*c).y)
+            .collect();
+        let ground = spawn_point(&core).y;
+        let rise = (ys[0] - ys[1]).abs();
+        assert!((rise - 1.0).abs() < 0.02, "rise {rise}");
+        let low = ys[0].min(ys[1]) - ground;
+        assert!(
+            low > 0.0 && low < 0.25,
+            "low edge sits on the ground: {low}"
+        );
+        create_preset(&mut core, &mut ui, "Stairs", None);
+        let stairs = core.selection.primary().unwrap();
+        assert_eq!(core.world.children(stairs).len(), 5);
+    }
+
+    #[test]
+    fn align_and_distribute() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ids: Vec<EntityId> = [1.0f32, 7.0, 2.0]
+            .iter()
+            .map(|x| {
+                core.create_entity(
+                    "E",
+                    None,
+                    Some(Transform::from_translation(Vec3::new(*x, *x, 0.0))),
+                )
+                .unwrap()
+            })
+            .collect();
+        core.selection.set_many(ids.clone());
+        align_selection(&mut core, &mut ui, Align::Y);
+        for id in &ids {
+            assert_eq!(
+                core.world.global_transform(*id).translation().y,
+                2.0,
+                "aligned to the primary (last)"
+            );
+        }
+        align_selection(&mut core, &mut ui, Align::DistributeX);
+        let mut xs: Vec<f32> = ids
+            .iter()
+            .map(|i| core.world.global_transform(*i).translation().x)
+            .collect();
+        xs.sort_by(f32::total_cmp);
+        assert_eq!(xs, vec![1.0, 4.0, 7.0]);
+        core.undo().unwrap();
+        assert_eq!(core.world.global_transform(ids[2]).translation().x, 2.0);
+    }
+
+    #[test]
+    fn play_from_here_moves_the_player() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut ui = UiState::default();
+        let p = core
+            .create_entity(
+                "Hero",
+                None,
+                Some(Transform::from_translation(Vec3::new(50.0, 0.0, 50.0))),
+            )
+            .unwrap();
+        core.world
+            .insert(p, ember_runtime::core::Tags(vec!["player".into()]))
+            .unwrap();
+        play_from_here(&mut core, &mut ui);
+        let pos = core.active_world().global_transform(p).translation();
+        let spot = spawn_point(&core);
+        assert!(Vec2::new(pos.x - spot.x, pos.z - spot.z).length() < 1e-3);
+        assert_eq!(
+            core.world.global_transform(p).translation().x,
+            50.0,
+            "the scene itself is untouched"
         );
     }
 

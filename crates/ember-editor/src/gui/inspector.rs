@@ -443,6 +443,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let Some(patch) = reflect::diff_patch(&json_before[k], &now) else {
                     continue;
                 };
+                // Transforms change relatively: every selected object moves,
+                // turns or scales by the same amount instead of snapping to
+                // the primary's values.
+                if k.name() == "transform"
+                    && let (Some(before), Some(after)) =
+                        (original.transform, world.get::<Transform>(id).map(|t| *t))
+                {
+                    for &o in &others {
+                        if let Some(t) = world.get::<Transform>(o).map(|t| *t) {
+                            let n = relative_transform(&before, &after, &t);
+                            let _ = world.insert(o, n);
+                        }
+                    }
+                    continue;
+                }
                 for &o in &others {
                     if world.has_component(o, *k) {
                         let _ = world.patch_component_json(o, *k, patch.clone());
@@ -512,6 +527,32 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     end_if_idle(u, core, ui);
+}
+
+/// Applies the change `before -> after` (made on the primary entity) to
+/// `other` relatively: translation and Euler angles are offset, scale is
+/// multiplied per axis.
+pub fn relative_transform(before: &Transform, after: &Transform, other: &Transform) -> Transform {
+    let mut t = *other;
+    t.translation += after.translation - before.translation;
+    let (eb, ea) = (before.euler_degrees(), after.euler_degrees());
+    if (ea - eb).length_squared() > 1e-10 {
+        let eo = other.euler_degrees();
+        t.set_euler_degrees(eo + (ea - eb));
+    }
+    for i in 0..3 {
+        if after.scale[i] != before.scale[i] {
+            t.scale[i] = if before.scale[i].abs() > 1e-6 {
+                other.scale[i] * after.scale[i] / before.scale[i]
+            } else {
+                after.scale[i]
+            };
+        }
+    }
+    if !(t.translation.is_finite() && t.rotation.is_finite() && t.scale.is_finite()) {
+        return *other;
+    }
+    t
 }
 
 fn rec_kind_known(k: ComponentKind) -> bool {
@@ -1087,7 +1128,7 @@ fn material_ui(u: &mut Ui, id: EntityId, m: &mut Material, ctx: &mut FieldCtx<'_
         "Metallic",
         Some("0 = plastic, wood, stone… 1 = bare metal."),
         |u| {
-            u.spacing_mut().slider_width = (u.available_width() - 64.0).max(60.0);
+            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
             u.add(egui::Slider::new(&mut m.metallic, 0.0..=1.0).max_decimals(2))
                 .changed()
         },
@@ -1097,7 +1138,7 @@ fn material_ui(u: &mut Ui, id: EntityId, m: &mut Material, ctx: &mut FieldCtx<'_
         "Roughness",
         Some("0 = mirror-smooth, 1 = fully matte."),
         |u| {
-            u.spacing_mut().slider_width = (u.available_width() - 64.0).max(60.0);
+            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
             u.add(egui::Slider::new(&mut m.roughness, 0.0..=1.0).max_decimals(2))
                 .changed()
         },
@@ -1237,7 +1278,7 @@ fn layer_mask_row(
         };
         egui::ComboBox::from_id_salt(id)
             .selected_text(text)
-            .width((u.available_width() - 4.0).clamp(80.0, 240.0))
+            .width((u.available_width() - 30.0).clamp(60.0, 240.0))
             .show_ui(u, |u| {
                 if u.button("Everything").clicked() {
                     *mask = u32::MAX;
@@ -1473,7 +1514,7 @@ fn script_ui(
         c = true;
     }
     u.horizontal(|u| {
-        u.add_space(super::theme::LABEL_WIDTH + 6.0);
+        u.add_space((u.available_width() * 0.38).clamp(72.0, super::theme::LABEL_WIDTH) + 6.0);
         if !script.path.is_empty() {
             if u.small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
                 .clicked()
@@ -1575,10 +1616,8 @@ fn add_component_button(
         let popup_id = u.make_persistent_id("add_component_popup");
         if resp.clicked() {
             filter.clear();
-            egui::Popup::open_id(u.ctx(), popup_id);
         }
-        egui::Popup::from_response(&resp)
-            .open_memory(None)
+        egui::Popup::from_toggle_button_response(&resp)
             .id(popup_id)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .width(280.0)
@@ -1698,6 +1737,26 @@ mod tests {
             assert!(!i.category.is_empty());
             assert!(!i.title.contains('_'), "{} should be prettified", i.title);
         }
+    }
+
+    #[test]
+    fn multi_edit_transforms_are_relative() {
+        let before = Transform::from_translation(Vec3::new(1.0, 0.0, 0.0));
+        let mut after = before;
+        after.translation.x = 3.0;
+        after.scale = Vec3::new(2.0, 1.0, 1.0);
+        let other = Transform {
+            translation: Vec3::new(10.0, 5.0, 0.0),
+            scale: Vec3::new(3.0, 1.0, 1.0),
+            ..Transform::IDENTITY
+        };
+        let n = relative_transform(&before, &after, &other);
+        assert_eq!(n.translation, Vec3::new(12.0, 5.0, 0.0));
+        assert_eq!(n.scale, Vec3::new(6.0, 1.0, 1.0));
+        let mut rotated = before;
+        rotated.set_euler_degrees(Vec3::new(0.0, 30.0, 0.0));
+        let r = relative_transform(&before, &rotated, &other);
+        assert!((r.euler_degrees().y - 30.0).abs() < 1e-3);
     }
 
     #[test]

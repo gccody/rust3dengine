@@ -168,7 +168,8 @@ pub fn load_session(project: &Path) -> ProjectSession {
 
 fn save_session(core: &EditorCore, ui: &UiState) {
     let s = ProjectSession {
-        layout: Some(ui.dock.clone()),
+        // While the scene view is maximized, remember the full layout.
+        layout: Some(ui.maximized.clone().unwrap_or_else(|| ui.dock.clone())),
         camera: Some(core.editor_camera.to_array()),
         view: ui.view,
         asset_dir: ui.assets.dir.clone(),
@@ -402,6 +403,74 @@ impl App {
         (min.is_finite() && max.is_finite()).then_some((min, max))
     }
 
+    /// Moves each selected object straight down until its bounds rest on the
+    /// first surface below (or the ground plane), as one undo step.
+    fn drop_to_floor(&mut self) {
+        let roots = self.core.selection.roots(&self.core.world);
+        let mut moves: Vec<(EntityId, f32)> = Vec::new();
+        for root in roots {
+            let Some((min, max)) = self.subtree_bounds(root).or_else(|| {
+                let p = self.core.world.global_transform(root).translation();
+                Some((p, p))
+            }) else {
+                continue;
+            };
+            let subtree: Vec<EntityId> = std::iter::once(root)
+                .chain(self.core.world.descendants(root))
+                .collect();
+            let origin = Vec3::new((min.x + max.x) * 0.5, min.y + 1e-3, (min.z + max.z) * 0.5);
+            let mut best: Option<f32> = if origin.y > 0.0 { Some(0.0) } else { None };
+            if let Some(gpu) = &mut self.gpu {
+                let world = &self.core.world;
+                for id in world.entities() {
+                    if subtree.contains(&id)
+                        || world
+                            .get::<ember_runtime::core::MeshRenderer>(id)
+                            .is_none_or(|m| !m.visible)
+                    {
+                        continue;
+                    }
+                    let Some(b) =
+                        gpu.scene
+                            .local_bounds(&gpu.ctx, self.core.assets.as_ref(), world, id)
+                    else {
+                        continue;
+                    };
+                    let m = world.global_transform(id).matrix();
+                    if let Some(t) = ray_obb(origin, Vec3::NEG_Y, m, b) {
+                        let y = origin.y - t;
+                        if best.is_none_or(|by| y > by) {
+                            best = Some(y);
+                        }
+                    }
+                }
+            }
+            if let Some(y) = best {
+                moves.push((root, y - min.y));
+            }
+        }
+        if moves.is_empty() {
+            self.ui.status("Nothing below the selection");
+            return;
+        }
+        let r = self.core.edit("Drop to floor", |w, _| {
+            for (id, dy) in &moves {
+                if let Some(mut t) = w.get::<ember_runtime::core::Transform>(*id).map(|t| *t) {
+                    let parent = w.parent(*id).map(|p| w.global_transform(p).0);
+                    let world_pos = w.global_transform(*id).translation() + Vec3::Y * *dy;
+                    t.translation = match parent {
+                        Some(p) => p.inverse().transform_point3(world_pos),
+                        None => world_pos,
+                    };
+                    let _ = w.insert(*id, t);
+                }
+            }
+            w.update_global_transforms();
+            Ok(())
+        });
+        self.ui.report(r, |_| "Dropped to floor".into());
+    }
+
     /// Lifts a freshly placed object so its bottom rests at height `y`.
     fn rest_on(&mut self, root: EntityId, y: f32) {
         let Some((min, _)) = self.subtree_bounds(root) else {
@@ -449,6 +518,7 @@ impl App {
                         hierarchy::reveal(self.core.active_world(), &mut self.ui, id);
                     }
                 }
+                Action::DropToFloor => self.drop_to_floor(),
                 Action::FrameSelection => {
                     let ids = self.core.selection.ids().to_vec();
                     if ids.is_empty() {
@@ -673,6 +743,13 @@ impl App {
             }
         }
         self.egui_ctx.set_zoom_factor(self.ui.prefs.ui_scale);
+
+        // Bounds of the primary selection for the resize tool.
+        self.ui.primary_bounds = self
+            .core
+            .selection
+            .primary()
+            .and_then(|id| self.selection_bounds(id));
 
         // UI.
         let Some(gpu) = &mut self.gpu else { return };

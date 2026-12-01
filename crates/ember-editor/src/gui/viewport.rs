@@ -24,7 +24,7 @@ use super::theme::{self, PALETTE};
 use super::widgets;
 use crate::camera::{screen_ray, world_to_screen};
 use crate::core::EditorCore;
-use crate::gizmo::{Axis, Gizmo, GizmoDrag, GizmoMode, GizmoSpace, Snap};
+use crate::gizmo::{Axis, Gizmo, GizmoBounds, GizmoDrag, GizmoMode, GizmoSpace, Snap};
 
 fn map_egui_key(k: egui::Key) -> Option<Key> {
     use egui::Key as E;
@@ -280,7 +280,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     g.rotation,
                     &cam,
                     size,
-                ),
+                )
+                .with_bounds(ui.primary_bounds.map(|(min, max)| GizmoBounds {
+                    min,
+                    max,
+                    scale: g.scale,
+                })),
             )
         })
     };
@@ -328,6 +333,25 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         // The primary first: its drag drives everyone else.
         let mut ids = vec![pid];
         ids.extend(roots.iter().copied().filter(|&r| r != pid));
+        // Shift+drag duplicates the selection and drags the copies (like
+        // Alt-drag in Unreal or Ctrl-drag in Blender).
+        if modifiers.shift && ui.gizmo_mode == GizmoMode::Translate {
+            match core.duplicate_entities(&ids) {
+                Ok(copies) => {
+                    core.selection.set_many(copies.iter().rev().copied());
+                    ids = copies;
+                    ui.status(format!(
+                        "Duplicated {} — drag to place",
+                        if ids.len() == 1 {
+                            "1 object".to_string()
+                        } else {
+                            format!("{} objects", ids.len())
+                        }
+                    ));
+                }
+                Err(e) => ui.error(e.to_string()),
+            }
+        }
         for id in ids {
             let local = core
                 .world
@@ -349,6 +373,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 GizmoMode::Translate => "Move",
                 GizmoMode::Rotate => "Rotate",
                 GizmoMode::Scale => "Scale",
+                GizmoMode::Resize => "Resize",
             };
             core.begin_edit(label);
             ui.drag = Some(drags);
@@ -358,7 +383,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         ui.drag = None;
         core.end_edit();
     }
-    if let (Some(drags), Some(p)) = (&ui.drag, pointer) {
+    // Apply only while the button is down: on the release frame modifiers
+    // (Ctrl for snapping) may already be up, which would un-snap the result.
+    if primary && let (Some(drags), Some(p)) = (&ui.drag, pointer) {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
         if let Some((first, pid)) = drags.first()
@@ -392,6 +419,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     GizmoMode::Scale => {
                         t.scale = dr.start_local.scale * dscale;
                     }
+                    // Resize edits only the primary (its own bounds).
+                    GizmoMode::Resize => continue,
                 }
                 if t.translation.is_finite() && t.rotation.is_finite() && t.scale.is_finite() {
                     let _ = core.world.insert(*id, t);
@@ -409,6 +438,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     "× {:.2}, {:.2}, {:.2}",
                     new_primary.scale.x, new_primary.scale.y, new_primary.scale.z
                 ),
+                GizmoMode::Resize => match (ui.primary_bounds, first.axis) {
+                    (Some((min, max)), Axis::Face(f)) => {
+                        let ax = (f / 2) as usize;
+                        format!("size {:.2}", (max - min)[ax] * new_primary.scale[ax].abs())
+                    }
+                    _ => String::new(),
+                },
             };
             painter.text(
                 p + egui::vec2(16.0, 16.0),
@@ -589,6 +625,16 @@ fn draw_gizmo(
             .iter()
             .map(|p| Pos2::new(p.x + rect.min.x, p.y + rect.min.y))
             .collect();
+        if matches!(h.axis, Axis::Face(_)) {
+            painter.rect(
+                Rect::from_center_size(pts[0], EVec2::splat(if hot { 12.0 } else { 9.0 })),
+                2.0,
+                color,
+                Stroke::new(1.0, Color32::BLACK),
+                egui::StrokeKind::Outside,
+            );
+            continue;
+        }
         if h.axis == Axis::Center {
             if g.mode == GizmoMode::Translate {
                 painter.circle(
@@ -758,6 +804,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                             Command::ToolRotate,
                         ),
                         (GizmoMode::Scale, icons::CORNERS_OUT, Command::ToolScale),
+                        (GizmoMode::Resize, icons::BOUNDING_BOX, Command::ToolResize),
                     ] {
                         let tip = format!("{} ({})", cmd.label(), cmd.shortcut_text(&ctx));
                         if widgets::icon_toggle(a, ui.gizmo_mode == mode, icon, &tip).clicked() {

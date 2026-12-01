@@ -65,6 +65,13 @@ impl TabViewer for Tabs<'_> {
     }
 
     fn ui(&mut self, u: &mut Ui, tab: &mut Tab) {
+        // Lay panels out within what is visible: the dock can hand a tab a
+        // region wider than its clip rect, and content would then run off
+        // the right edge (and keep the panel wide on later frames).
+        let visible = (u.clip_rect().right() - u.max_rect().left()).max(60.0);
+        if visible < u.max_rect().width() {
+            u.set_max_width(visible);
+        }
         match tab {
             Tab::Scene => viewport::show(u, self.core, self.ui),
             Tab::Hierarchy => hierarchy::show(u, self.core, self.ui),
@@ -311,6 +318,19 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            m.separator();
+            m.menu_button(format!("{}  Arrange", icons::ARROWS_LEFT_RIGHT), |m| {
+                for c in [
+                    Command::DropToFloor,
+                    Command::AlignX,
+                    Command::AlignY,
+                    Command::AlignZ,
+                    Command::DistributeX,
+                    Command::DistributeZ,
+                ] {
+                    commands::menu_item(m, c, core, ui);
+                }
+            });
         });
         m.menu_button("Create", |m| {
             let parent = None;
@@ -333,11 +353,17 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.checkbox(&mut ui.view.colliders, "Colliders");
             m.checkbox(&mut ui.view.stats, "Statistics");
             m.separator();
+            commands::menu_item(m, Command::ToggleMaximize, core, ui);
             commands::menu_item(m, Command::ResetLayout, core, ui);
             commands::menu_item(m, Command::Palette, core, ui);
         });
         m.menu_button("Play", |m| {
-            for c in [Command::PlayToggle, Command::Pause, Command::Step] {
+            for c in [
+                Command::PlayToggle,
+                Command::PlayFromHere,
+                Command::Pause,
+                Command::Step,
+            ] {
                 commands::menu_item(m, c, core, ui);
             }
         });
@@ -523,6 +549,9 @@ fn toasts(ctx: &egui::Context, ui: &mut UiState) {
 pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Thumbnails) {
     let ctx = root.ctx().clone();
     ui.screen = ctx.content_rect().size();
+    // Keep the project file list fresh even when the Assets tab is hidden
+    // (pickers and the palette use it).
+    assets::refresh(core, ui, false);
     egui::Panel::top("menu")
         .frame(
             egui::Frame::new()

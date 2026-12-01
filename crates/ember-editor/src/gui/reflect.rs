@@ -183,11 +183,7 @@ pub fn asset_field(
         changed = true;
     }
     let popup_id = id.with("popup");
-    if resp.clicked() {
-        egui::Popup::open_id(ui.ctx(), popup_id);
-    }
-    egui::Popup::from_response(&resp)
-        .open_memory(None)
+    egui::Popup::from_toggle_button_response(&resp)
         .id(popup_id)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(width.max(240.0))
@@ -304,11 +300,7 @@ pub fn entity_field(
         changed = true;
     }
     let popup_id = id.with("popup");
-    if resp.clicked() {
-        egui::Popup::open_id(ui.ctx(), popup_id);
-    }
-    egui::Popup::from_response(&resp)
-        .open_memory(None)
+    egui::Popup::from_toggle_button_response(&resp)
         .id(popup_id)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(width.max(220.0))

@@ -22,6 +22,9 @@ pub enum GizmoMode {
     Rotate,
     /// Scale along local axes (centre handle: uniform).
     Scale,
+    /// Resize by dragging the faces of the object's bounding box: the
+    /// opposite face stays put (greyboxing walls, floors and steps).
+    Resize,
 }
 
 /// The orientation of the gizmo axes.
@@ -51,6 +54,9 @@ pub enum Axis {
     YZ,
     /// Centre handle (uniform scale / screen-plane move).
     Center,
+    /// A bounding-box face (resize mode): 0 = +X, 1 = -X, 2 = +Y, 3 = -Y,
+    /// 4 = +Z, 5 = -Z.
+    Face(u8),
 }
 
 impl Axis {
@@ -66,6 +72,7 @@ impl Axis {
             Axis::Y | Axis::XZ => Vec3::Y,
             Axis::Z | Axis::XY => Vec3::Z,
             Axis::Center => Vec3::ZERO,
+            Axis::Face(f) => face_normal(f),
         }
     }
 
@@ -82,8 +89,34 @@ impl Axis {
             Axis::Y | Axis::XZ => [0.35, 0.85, 0.3],
             Axis::Z | Axis::XY => [0.3, 0.5, 0.95],
             Axis::Center => [0.9, 0.9, 0.9],
+            Axis::Face(f) => match f / 2 {
+                0 => [0.92, 0.25, 0.25],
+                1 => [0.35, 0.85, 0.3],
+                _ => [0.3, 0.5, 0.95],
+            },
         }
     }
+}
+
+/// Local unit normal of a bounding-box face (see [`Axis::Face`]).
+pub fn face_normal(f: u8) -> Vec3 {
+    let n = match f / 2 {
+        0 => Vec3::X,
+        1 => Vec3::Y,
+        _ => Vec3::Z,
+    };
+    if f.is_multiple_of(2) { n } else { -n }
+}
+
+/// The local (unscaled) bounding box of the edited object, for resize mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GizmoBounds {
+    /// Local minimum corner.
+    pub min: Vec3,
+    /// Local maximum corner.
+    pub max: Vec3,
+    /// World scale of the object.
+    pub scale: Vec3,
 }
 
 /// Screen-space size of the gizmo in pixels.
@@ -143,6 +176,8 @@ pub struct Gizmo {
     pub length: f32,
     /// Camera position (for screen-plane moves).
     pub eye: Vec3,
+    /// Bounding box for resize mode.
+    pub bounds: Option<GizmoBounds>,
 }
 
 /// A drawable handle: a polyline (or filled quad for planes) in screen space.
@@ -242,12 +277,31 @@ impl Gizmo {
             rotation: rotation.normalize(),
             length: GIZMO_PIXELS * world_per_pixel,
             eye: camera.position,
+            bounds: None,
         }
+    }
+
+    /// Supplies the object's bounds (required for resize handles).
+    pub fn with_bounds(mut self, bounds: Option<GizmoBounds>) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
+    /// World position of a bounding-box face centre.
+    pub fn face_center(&self, f: u8) -> Option<Vec3> {
+        let b = self.bounds?;
+        let center = (b.min + b.max) * 0.5;
+        let half = (b.max - b.min) * 0.5;
+        let n = face_normal(f);
+        let local = (center + n * half) * b.scale;
+        Some(self.origin + self.rotation * local)
     }
 
     /// The world direction of a principal axis (the normal of a plane).
     pub fn axis_dir(&self, axis: Axis) -> Vec3 {
-        let local = self.mode == GizmoMode::Scale || self.space == GizmoSpace::Local;
+        let local = matches!(self.mode, GizmoMode::Scale | GizmoMode::Resize)
+            || self.space == GizmoSpace::Local
+            || matches!(axis, Axis::Face(_));
         if local {
             self.rotation * axis.unit()
         } else {
@@ -269,11 +323,22 @@ impl Gizmo {
     pub fn handles(&self, camera: &CameraDesc, viewport: Vec2) -> Vec<Handle> {
         let project = |p: Vec3| world_to_screen(camera, p, viewport);
         let mut out = Vec::new();
+        if self.mode == GizmoMode::Resize {
+            for f in 0..6u8 {
+                if let Some(p) = self.face_center(f).and_then(project) {
+                    out.push(Handle {
+                        axis: Axis::Face(f),
+                        points: vec![p],
+                    });
+                }
+            }
+            return out;
+        }
         let center = project(self.origin);
         for axis in Axis::XYZ {
             let dir = self.axis_dir(axis);
             let points: Option<Vec<Vec2>> = match self.mode {
-                GizmoMode::Translate | GizmoMode::Scale => {
+                GizmoMode::Translate | GizmoMode::Scale | GizmoMode::Resize => {
                     let pts: Option<Vec<Vec2>> = [self.origin, self.origin + dir * self.length]
                         .into_iter()
                         .map(project)
@@ -339,6 +404,14 @@ impl Gizmo {
     /// over axes when the cursor is on them.
     pub fn hit(&self, camera: &CameraDesc, viewport: Vec2, cursor: Vec2) -> Option<Axis> {
         let handles = self.handles(camera, viewport);
+        if self.mode == GizmoMode::Resize {
+            return handles
+                .iter()
+                .map(|h| (h.points[0].distance(cursor), h.axis))
+                .filter(|(d, _)| *d <= 9.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, a)| a);
+        }
         for h in &handles {
             if h.axis == Axis::Center && h.points[0].distance(cursor) <= 7.0 {
                 return Some(Axis::Center);
@@ -426,6 +499,12 @@ impl GizmoDrag {
                 drag.start_vec = ray_plane(ray.0, ray.1, gizmo.origin, gizmo.axis_dir(a))?;
             }
             (_, Axis::Center) => {}
+            (GizmoMode::Resize, Axis::Face(f)) => {
+                let c = gizmo.face_center(f)?;
+                drag.start_param =
+                    closest_line_param(c, gizmo.axis_dir(Axis::Face(f)), ray.0, ray.1)?;
+            }
+            (GizmoMode::Resize, _) => return None,
             (GizmoMode::Rotate, a) => {
                 let n = gizmo.axis_dir(a);
                 let p = ray_plane(ray.0, ray.1, gizmo.origin, n)?;
@@ -450,9 +529,13 @@ impl GizmoDrag {
         }
         let g = &self.gizmo;
         let dir = g.axis_dir(self.axis);
+        let base = match self.axis {
+            Axis::Face(f) => g.face_center(f).unwrap_or(g.origin),
+            _ => g.origin,
+        };
         if let (Some(p0), Some(p1)) = (
-            world_to_screen(camera, g.origin, viewport),
-            world_to_screen(camera, g.origin + dir * g.length, viewport),
+            world_to_screen(camera, base, viewport),
+            world_to_screen(camera, base + dir * g.length, viewport),
         ) {
             let s = (p1 - p0) / g.length.max(1e-6);
             // Below ~4 px per handle length the axis points at the camera.
@@ -563,7 +646,7 @@ impl GizmoDrag {
                         Axis::XY => (true, true, false),
                         Axis::XZ => (true, false, true),
                         Axis::YZ => (false, true, true),
-                        Axis::Center => (true, true, true),
+                        Axis::Center | Axis::Face(_) => (true, true, true),
                     };
                     if x {
                         t.x = snap_to(t.x, step);
@@ -576,6 +659,40 @@ impl GizmoDrag {
                     }
                 }
             }
+            (GizmoMode::Resize, Axis::Face(f)) => {
+                let Some(b) = g.bounds else {
+                    return self.start_local;
+                };
+                let c = g.face_center(f).unwrap_or(g.origin);
+                let n = g.axis_dir(Axis::Face(f));
+                let param = self
+                    .screen_param_delta(cursor)
+                    .map(|d| self.start_param + d)
+                    .or_else(|| closest_line_param(c, n, ray.0, ray.1));
+                let Some(t) = param else {
+                    return self.start_local;
+                };
+                let mut delta = t - self.start_param;
+                if snap {
+                    delta = snap_to(delta, self.snap.translate);
+                }
+                let ax = (f / 2) as usize;
+                let size = (b.max - b.min)[ax] * b.scale[ax].abs();
+                if size <= 1e-6 {
+                    return self.start_local;
+                }
+                let new_size = (size + delta).max(0.01);
+                let ratio = new_size / size;
+                // Keep the opposite face fixed: the centre moves half the
+                // growth along the face normal.
+                let shift = n * (new_size - size) * 0.5;
+                let new_world_t = world.translation + shift;
+                let mut local = self.start_local;
+                local.scale[ax] *= ratio;
+                local.translation = self.parent_world.inverse().transform_point3(new_world_t);
+                return local;
+            }
+            (GizmoMode::Resize, _) => return self.start_local,
             (GizmoMode::Rotate, Axis::Center) => {}
             (GizmoMode::Rotate, a) => {
                 let n = g.axis_dir(a);
@@ -963,6 +1080,46 @@ mod tests {
         let perp = Vec2::new(-step.y, step.x);
         let c = drag.update(screen_ray(&cam, start + perp, size), start + perp, false);
         assert!(c.translation.x.abs() < 1e-3);
+    }
+
+    #[test]
+    fn resize_face_keeps_the_opposite_face_fixed() {
+        let (cam, size, _) = setup(GizmoMode::Resize);
+        let g = Gizmo::new(GizmoMode::Resize, Vec3::ZERO, Quat::IDENTITY, &cam, size).with_bounds(
+            Some(GizmoBounds {
+                min: Vec3::splat(-0.5),
+                max: Vec3::splat(0.5),
+                scale: Vec3::new(2.0, 1.0, 1.0),
+            }),
+        );
+        assert_eq!(g.handles(&cam, size).len(), 6);
+        let px = world_to_screen(&cam, Vec3::new(1.0, 0.0, 0.0), size).unwrap();
+        assert_eq!(g.hit(&cam, size, px), Some(Axis::Face(0)));
+        let start_local = Transform {
+            scale: Vec3::new(2.0, 1.0, 1.0),
+            ..Transform::IDENTITY
+        };
+        let drag = GizmoDrag::begin(
+            g,
+            Axis::Face(0),
+            start_local,
+            start_local.to_affine(),
+            Affine3A::IDENTITY,
+            screen_ray(&cam, px, size),
+            px,
+        )
+        .unwrap()
+        .with_screen_axis(&cam, size);
+        let target = world_to_screen(&cam, Vec3::new(2.0, 0.0, 0.0), size).unwrap();
+        let t = drag.update(screen_ray(&cam, target, size), target, false);
+        // Width 2 -> 3 (face moved from x=1 to x=2); the -X face stays at -1.
+        assert!((t.scale.x - 3.0).abs() < 0.05, "{}", t.scale.x);
+        let left = t.translation.x - t.scale.x * 0.5;
+        assert!((left + 1.0).abs() < 0.03, "left face at {left}");
+        assert_eq!(t.scale.y, 1.0);
+        // Without bounds there are no handles.
+        let none = Gizmo::new(GizmoMode::Resize, Vec3::ZERO, Quat::IDENTITY, &cam, size);
+        assert!(none.handles(&cam, size).is_empty());
     }
 
     #[test]

@@ -87,7 +87,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         section(u, "camera", icons::CAMERA, "Exposure & Tone Mapping", |u| {
             let mut c = false;
             c |= row_with_tip(u, "Exposure", Some("Brightness multiplier applied before tone mapping."), |u| {
-                u.spacing_mut().slider_width = (u.available_width() - 64.0).max(60.0);
+                u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
                 u.add(egui::Slider::new(&mut env.exposure, 0.01..=16.0).logarithmic(true).max_decimals(2)).changed()
             });
             let tms = [Tonemapping::Aces, Tonemapping::AgX, Tonemapping::None];

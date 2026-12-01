@@ -133,6 +133,8 @@ pub enum Action {
     },
     /// Frame the selected entities.
     FrameSelection,
+    /// Drop the selected entities onto the surface below them.
+    DropToFloor,
     /// Import a glTF model as an entity hierarchy at a position.
     ImportModel(String, Option<Vec3>),
     /// An asset was dropped on the viewport at a viewport-local position.
@@ -337,6 +339,9 @@ pub struct UiState {
     pub hovered_axis: Option<Axis>,
     /// Gizmo axis that was under the cursor when the left button went down.
     pub press_axis: Option<Axis>,
+    /// Local (unscaled) bounds of the primary selection, refreshed each frame
+    /// by the app (needed by the resize tool).
+    pub primary_bounds: Option<(Vec3, Vec3)>,
     /// Inspector state.
     pub inspector: InspectorState,
     /// Deferred actions.
@@ -378,6 +383,8 @@ pub struct UiState {
     pub tab_requests: Vec<Tab>,
     /// Tabs to close after the dock is drawn.
     pub tab_close_requests: Vec<Tab>,
+    /// The full layout while the scene view is maximized.
+    pub maximized: Option<DockState<Tab>>,
 }
 
 /// Console filters.
@@ -479,6 +486,7 @@ impl Default for UiState {
             drag: None,
             hovered_axis: None,
             press_axis: None,
+            primary_bounds: None,
             inspector: InspectorState::default(),
             actions: Vec::new(),
             console: ConsoleState::default(),
@@ -502,6 +510,7 @@ impl Default for UiState {
             inspector_world_editing: false,
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
+            maximized: None,
         }
     }
 }
@@ -658,6 +667,18 @@ impl UiState {
         }
     }
 
+    /// Maximizes the scene view (hiding every other panel) or restores the
+    /// previous layout.
+    pub fn toggle_maximize(&mut self) {
+        match self.maximized.take() {
+            Some(layout) => self.dock = layout,
+            None => {
+                let full = std::mem::replace(&mut self.dock, DockState::new(vec![Tab::Scene]));
+                self.maximized = Some(full);
+            }
+        }
+    }
+
     /// Resets the dock layout (keeping open script tabs).
     pub fn reset_layout(&mut self) {
         let scripts: Vec<Tab> = self
@@ -771,6 +792,15 @@ mod tests {
             .0
             .node_path();
         assert_ne!(h, i, "not stacked into the inspector panel");
+    }
+
+    #[test]
+    fn maximize_round_trips_the_layout() {
+        let mut ui = UiState::default();
+        ui.toggle_maximize();
+        assert!(ui.has_tab(&Tab::Scene) && !ui.has_tab(&Tab::Inspector));
+        ui.toggle_maximize();
+        assert!(ui.has_tab(&Tab::Inspector) && ui.maximized.is_none());
     }
 
     #[test]

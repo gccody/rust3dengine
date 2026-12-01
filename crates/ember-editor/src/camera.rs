@@ -110,8 +110,8 @@ impl EditorCamera {
     /// around it.
     pub fn frame(&mut self, center: Vec3, radius: f32) {
         self.focus = center;
-        let r = radius.max(0.1);
-        self.distance = (r / (self.fov_y_degrees.to_radians() * 0.5).sin() * 1.9)
+        let r = radius.max(0.6);
+        self.distance = (r / (self.fov_y_degrees.to_radians() * 0.5).sin() * 2.2)
             .clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 

@@ -28,21 +28,23 @@ pub fn row_with_tip<R>(
     tip: Option<&str>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    ui.horizontal(|ui| {
+    // The label column shrinks on narrow panels (small screens) so the
+    // values keep room; it never grows past LABEL_WIDTH.
+    let lw = (ui.available_width() * 0.32).clamp(64.0, LABEL_WIDTH);
+    let r = ui.horizontal(|ui| {
         ui.set_min_height(ROW_HEIGHT);
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(LABEL_WIDTH, ROW_HEIGHT), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(lw, ROW_HEIGHT), Sense::hover());
         let galley = ui.painter().layout(
             label.to_string(),
             egui::FontId::proportional(theme::BODY_SIZE - 0.5),
             PALETTE.text_dim,
-            LABEL_WIDTH - 6.0,
+            lw - 6.0,
         );
         let truncated = galley.rows.len() > 1;
         let text_pos = egui::pos2(rect.min.x, rect.center().y - galley.rows[0].height() / 2.0);
         if truncated {
             let one = ui.painter().layout_no_wrap(
-                ellipsize(label, LABEL_WIDTH - 6.0, ui),
+                ellipsize(label, lw - 6.0, ui),
                 egui::FontId::proportional(theme::BODY_SIZE - 0.5),
                 PALETTE.text_dim,
             );
@@ -61,8 +63,8 @@ pub fn row_with_tip<R>(
         }
         ui.with_layout(Layout::left_to_right(Align::Center), add)
             .inner
-    })
-    .inner
+    });
+    r.inner
 }
 
 fn ellipsize(text: &str, width: f32, ui: &Ui) -> String {
@@ -130,7 +132,7 @@ pub fn slider_row(
     range: std::ops::RangeInclusive<f32>,
 ) -> bool {
     row(ui, label, |ui| {
-        ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(60.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 72.0).max(40.0);
         ui.add(egui::Slider::new(v, range).max_decimals(3))
             .changed()
     })
@@ -196,10 +198,18 @@ fn axis_field(
 
 /// An XYZ vector editor (without a label).
 pub fn vec3_fields(ui: &mut Ui, v: &mut Vec3, speed: f64) -> bool {
+    // Compact number fields so three of them fit beside the label even in
+    // a narrow (laptop) inspector.
+    ui.spacing_mut().button_padding.x = 3.0;
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.spacing_mut().interact_size.x = 24.0;
+    ui.style_mut()
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
     // Each axis is a 14 pt badge overlapping its field by 4 pt; five item
     // gaps separate the six widgets.
     let gap = ui.spacing().item_spacing.x;
-    let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(30.0, 120.0);
+    let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(28.0, 120.0);
     let mut c = false;
     c |= axis_field(ui, "X", PALETTE.axis_x, &mut v.x, speed, w);
     c |= axis_field(ui, "Y", PALETTE.axis_y, &mut v.y, speed, w);
@@ -276,7 +286,7 @@ fn hex_edit(ui: &mut Ui, salt: &str, c: &mut Vec3) -> bool {
     let r = ui.add(
         egui::TextEdit::singleline(&mut text)
             .font(egui::TextStyle::Monospace)
-            .desired_width(64.0)
+            .desired_width(74.0)
             .text_color(PALETTE.text_dim),
     );
     let mut changed = false;
@@ -336,7 +346,7 @@ pub fn combo(
     let current = options.get(*selected).copied().unwrap_or("—");
     egui::ComboBox::from_id_salt(id)
         .selected_text(current)
-        .width((ui.available_width() - 4.0).clamp(80.0, 240.0))
+        .width((ui.available_width() - 30.0).clamp(60.0, 240.0))
         .show_ui(ui, |ui| {
             for (i, o) in options.iter().enumerate() {
                 if ui.selectable_label(*selected == i, *o).clicked() && *selected != i {
@@ -544,7 +554,11 @@ pub fn component_card(
             });
         });
     });
+    // The collapsing body can be handed a rect wider than the card (it
+    // follows the header row); keep it within the panel.
+    let width = ui.available_width();
     state.show_body_unindented(ui, |ui| {
+        ui.set_max_width(width);
         egui::Frame::new()
             .inner_margin(egui::Margin {
                 left: 8,
