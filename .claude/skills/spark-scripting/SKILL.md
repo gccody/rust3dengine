@@ -50,6 +50,49 @@ fn helper(a: float, b: float) -> float { return a * b }   // params need types
   `length normalized dot cross distance lerp`, quat `inverse slerp rotate
   to_euler`, `quat.from_axis_angle`, `quat.look_rotation`.
 
+## Structured data, modules and messages
+
+```spark
+const MAX_HP = 100                       // compile-time constant (no global slot)
+
+struct Stats {                           // value type: copies are independent
+    hp: int = MAX_HP                     // defaults must be constants
+    speed: float = 4.0
+    fn alive() -> bool { return this.hp > 0 }           // `this` = receiver
+    mut fn damage(n: int) { this.hp = math.max(this.hp - n, 0) }
+}
+
+enum State { Idle, Chase(entity), Flee(vec3, float) }
+
+var stats = Stats { speed: 6.0 }         // omitted fields take defaults
+var state = State.Idle
+var loot: {str: int}                     // map: keys int/str/bool/entity, sorted
+
+fn on_update(dt: float) {
+    stats.damage(1)                      // mut fn on a `var` place
+    match state {                        // must cover every variant (or `_`)
+        Idle => { }
+        Chase(t) => self.look_at(t.position)
+        Flee(dir, _) => self.position += dir * dt
+    }
+    loot["gold"] = loot.get("gold", 0) + 1
+    for k, v in loot { ui.text(f"{k}: {v}", vec2(10, 10), 18.0, vec3(1, 1, 1)) }
+    for i in 0..10 step 2 { }
+}
+```
+
+* Imports: `import "scripts/lib/combat.spk"` (project asset path) gives
+  `combat.fn(...)`, `combat.CONST`, `combat.Type { }`, `combat.Enum.Variant`;
+  `import "..." as c` renames. Imported modules may only contain functions,
+  constants and types (no `var`). Cycles are errors.
+* Messages: `target.send(value)` / `broadcast(value)`; receive with
+  `fn on_message(msg: T[, from: entity])` for one type `T` — put a shared
+  `enum` in an imported module and `match` on it. Delivered after this
+  frame's `on_update` + lifecycle, in send order; messages to destroyed
+  entities are dropped.
+* Format strings: `f"hp {hp} speed {v:.1}"` (`{{`/`}}` for braces).
+* `export var s: Stats` is exported field by field (`s.hp`, `s.speed`).
+
 ## Engine API essentials
 
 ```text
@@ -90,7 +133,12 @@ tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, 
   and spawn/destroy cube entities to display it.
 * **Game state for tests/AI:** expose `export var score`, `game_over`, etc.
   — readable with `ember-ctl script.fields '{"id": N}'`.
-* **Cross-entity data:** `world.find("GameManager").get_int("score")`.
+* **Cross-entity data:** `world.find("GameManager").get_int("score")` to
+  read; to *tell* another entity something, send a message
+  (`manager.send(Event.Scored(10))`).
+* **Shared code:** put structs, enums, constants and helper functions in
+  `scripts/lib/*.spk` and `import` them; never copy-paste helpers between
+  scripts.
 * **Ground check:** `physics.raycast_from(self, self.world_position, vec3(0, -1, 0), half_height + 0.1)`.
 * **Platformer / FPS character:** `add_character_controller()` once, then
   every `on_fixed_update` call `self.move_and_slide(input_dir * speed + vec3(0, vy, 0), dt)`
@@ -125,9 +173,21 @@ tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, 
   the rest.
 * There is no literal for the invalid entity; keep a `var nobody: entity`
   global (it defaults to invalid) to clear entity variables.
-* Scripts cannot call each other's functions. Use exported fields as
-  mailboxes: the attacker adds to `target.pending_damage`, the target applies
-  it in its own `on_update` (one place for armor, flashes and death).
+* Scripts cannot call each other's functions. Send a message instead: the
+  attacker does `target.send(combat.Hit.Damage(10))`, the target handles it
+  in `on_message` (one place for armor, flashes and death). The handler only
+  receives its declared type; a mismatch is logged once as a dropped message.
+* `this` is the struct/enum receiver inside methods; `self` is always the
+  entity. Calling a `mut fn` needs a `var` (not `let`, a parameter or a
+  temporary).
+* Structs are values: `let e = enemies[i]; e.hp -= 1` changes a copy — write
+  `enemies[i].hp -= 1`. Arrays and maps are references.
+* A struct or enum cannot contain itself (even through arrays); store an
+  index or an entity instead.
+* `m[key]` on a missing key is a runtime error; use `m.get(key, default)`
+  or `m.has(key)`.
+* In `if`/`while`/`for`/`match` headers, `Name {` starts the body, not a
+  struct literal — parenthesize: `if (p == Point { x: 0 }) { }`.
 * `visible` and `emissive` affect only the entity's own mesh; loop over
   `children()` for multi-part models.
 * Animation methods go on the entity with the `animator` (the model's root

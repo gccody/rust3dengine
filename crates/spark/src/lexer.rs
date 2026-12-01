@@ -60,6 +60,16 @@ pub enum TokenKind {
     Not,
     /// `self`
     SelfKw,
+    /// `struct`
+    Struct,
+    /// `enum`
+    Enum,
+    /// `match`
+    Match,
+    /// `import`
+    Import,
+    /// `const`
+    Const,
 
     /// `+`
     Plus,
@@ -119,6 +129,21 @@ pub enum TokenKind {
     Semi,
     /// `->`
     Arrow,
+    /// `=>`
+    FatArrow,
+    /// `|`
+    Pipe,
+    /// Start of a format string (`f"`).
+    FStrStart,
+    /// End of a format string (the closing `"`).
+    FStrEnd,
+    /// `{` opening an interpolated expression inside a format string.
+    InterpStart,
+    /// `}` closing an interpolated expression inside a format string.
+    InterpEnd,
+    /// The format specification after `:` in an interpolation
+    /// (`{x:.2}` → `.2`).
+    FmtSpec(String),
     /// A significant line break.
     Newline,
     /// End of input (always the last token).
@@ -148,6 +173,11 @@ impl TokenKind {
             "or" => TokenKind::Or,
             "not" => TokenKind::Not,
             "self" => TokenKind::SelfKw,
+            "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
+            "match" => TokenKind::Match,
+            "import" => TokenKind::Import,
+            "const" => TokenKind::Const,
             _ => return None,
         })
     }
@@ -160,6 +190,11 @@ impl TokenKind {
             TokenKind::Float(v) => format!("float `{v:?}`"),
             TokenKind::Str(_) => "string literal".to_string(),
             TokenKind::Ident(name) => format!("identifier `{name}`"),
+            TokenKind::FStrStart => "format string".to_string(),
+            TokenKind::FStrEnd => "end of format string".to_string(),
+            TokenKind::InterpStart => "`{` in format string".to_string(),
+            TokenKind::InterpEnd => "`}` in format string".to_string(),
+            TokenKind::FmtSpec(s) => format!("format specification `{s}`"),
             TokenKind::Newline => "newline".to_string(),
             TokenKind::Eof => "end of file".to_string(),
             other => format!("`{}`", other.symbol()),
@@ -188,6 +223,11 @@ impl TokenKind {
             TokenKind::Or => "or",
             TokenKind::Not => "not",
             TokenKind::SelfKw => "self",
+            TokenKind::Struct => "struct",
+            TokenKind::Enum => "enum",
+            TokenKind::Match => "match",
+            TokenKind::Import => "import",
+            TokenKind::Const => "const",
             TokenKind::Plus => "+",
             TokenKind::Minus => "-",
             TokenKind::Star => "*",
@@ -217,6 +257,13 @@ impl TokenKind {
             TokenKind::Colon => ":",
             TokenKind::Semi => ";",
             TokenKind::Arrow => "->",
+            TokenKind::FatArrow => "=>",
+            TokenKind::Pipe => "|",
+            TokenKind::FStrStart => "f\"",
+            TokenKind::FStrEnd => "\"",
+            TokenKind::InterpStart => "{",
+            TokenKind::InterpEnd => "}",
+            TokenKind::FmtSpec(_) => "<format spec>",
             TokenKind::Newline => "\\n",
             TokenKind::Eof => "<eof>",
             TokenKind::Int(_) => "<int>",
@@ -258,10 +305,15 @@ pub fn tokenize(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         diags: Vec::new(),
         brackets: Vec::new(),
         open_counts: [0; 3],
+        fstring_depth: 0,
     };
     lexer.run();
     (lexer.tokens, lexer.diags)
 }
+
+/// Maximum nesting of format strings inside interpolations
+/// (`f"{f"{x}"}"`), which bounds the lexer's recursion.
+const MAX_FSTRING_NESTING: u32 = 8;
 
 struct Lexer<'s> {
     src: &'s str,
@@ -277,6 +329,9 @@ struct Lexer<'s> {
     /// without any matching opener is rejected in O(1) (keeps lexing linear
     /// even for adversarial input such as `((((...}}}}`).
     open_counts: [usize; 3],
+    /// Current nesting of format strings (bounded by
+    /// [`MAX_FSTRING_NESTING`]).
+    fstring_depth: u32,
 }
 
 fn bracket_slot(b: u8) -> usize {
@@ -358,40 +413,202 @@ impl Lexer<'_> {
 
     fn run(&mut self) {
         while let Some(b) = self.peek() {
-            let m = self.mark();
-            match b {
-                b' ' | b'\t' | b'\r' => {
-                    self.bump();
-                }
-                b'\n' => {
-                    self.bump();
-                    let suppressed = matches!(self.brackets.last(), Some(b'(' | b'['));
-                    let redundant = matches!(
-                        self.tokens.last().map(|t| &t.kind),
-                        None | Some(TokenKind::Newline)
-                    );
-                    if !suppressed && !redundant {
-                        self.push(TokenKind::Newline, m);
-                    }
-                }
-                b'/' if self.peek_at(1) == Some(b'/') => {
-                    while let Some(c) = self.peek() {
-                        if c == b'\n' {
-                            break;
-                        }
-                        self.bump();
-                    }
-                }
-                b'/' if self.peek_at(1) == Some(b'*') => self.block_comment(m),
-                b'"' => self.string(m),
-                b'0'..=b'9' => self.number(m),
-                b'.' if matches!(self.peek_at(1), Some(b'0'..=b'9')) => self.number(m),
-                _ if is_ident_start(b) => self.ident(m),
-                _ => self.punct(m, b),
-            }
+            self.token(b);
         }
         let m = self.mark();
         self.push(TokenKind::Eof, m);
+    }
+
+    /// Lexes one token (or skips whitespace/comments) starting with byte `b`.
+    fn token(&mut self, b: u8) {
+        let m = self.mark();
+        match b {
+            b' ' | b'\t' | b'\r' => {
+                self.bump();
+            }
+            b'\n' => {
+                self.bump();
+                let suppressed = matches!(self.brackets.last(), Some(b'(' | b'['));
+                let redundant = matches!(
+                    self.tokens.last().map(|t| &t.kind),
+                    None | Some(TokenKind::Newline)
+                );
+                if !suppressed && !redundant {
+                    self.push(TokenKind::Newline, m);
+                }
+            }
+            b'/' if self.peek_at(1) == Some(b'/') => {
+                while let Some(c) = self.peek() {
+                    if c == b'\n' {
+                        break;
+                    }
+                    self.bump();
+                }
+            }
+            b'/' if self.peek_at(1) == Some(b'*') => self.block_comment(m),
+            b'"' => self.string(m),
+            b'f' if self.peek_at(1) == Some(b'"') => self.format_string(m),
+            b'0'..=b'9' => self.number(m),
+            b'.' if matches!(self.peek_at(1), Some(b'0'..=b'9')) => self.number(m),
+            _ if is_ident_start(b) => self.ident(m),
+            _ => self.punct(m, b),
+        }
+    }
+
+    /// Lexes `f"text {expr} {x:.2} {{literal}}"`.
+    ///
+    /// Emits `FStrStart`, then `Str` tokens for literal text and
+    /// `InterpStart`, the expression's tokens, an optional `FmtSpec` and
+    /// `InterpEnd` for every interpolation, and finally `FStrEnd`. Lexing the
+    /// interpolated expressions inline keeps their spans exact.
+    fn format_string(&mut self, m: Mark) {
+        self.bump(); // f
+        self.bump(); // "
+        self.push(TokenKind::FStrStart, m);
+        if self.fstring_depth >= MAX_FSTRING_NESTING {
+            let span = self.span_from(m);
+            self.error("format strings are nested too deeply", span);
+            // Skip the rest of the line instead of recursing further.
+            while self.peek().is_some_and(|c| c != b'\n') {
+                self.bump();
+            }
+            let end = self.mark();
+            self.push(TokenKind::FStrEnd, end);
+            return;
+        }
+        self.fstring_depth += 1;
+        let mut text = String::new();
+        let mut text_start = self.mark();
+        loop {
+            let Some(c) = self.peek() else {
+                let span = self.span_from(m);
+                self.error("unterminated format string", span);
+                self.flush_text(&mut text, text_start);
+                let end = self.mark();
+                self.push(TokenKind::FStrEnd, end);
+                break;
+            };
+            match c {
+                b'"' => {
+                    self.flush_text(&mut text, text_start);
+                    let end = self.mark();
+                    self.bump();
+                    self.push(TokenKind::FStrEnd, end);
+                    break;
+                }
+                b'\n' => {
+                    let span = self.span_from(m);
+                    self.error("unterminated format string", span);
+                    self.flush_text(&mut text, text_start);
+                    let end = self.mark();
+                    self.push(TokenKind::FStrEnd, end);
+                    break;
+                }
+                b'{' if self.peek_at(1) == Some(b'{') => {
+                    self.bump();
+                    self.bump();
+                    text.push('{');
+                }
+                b'}' if self.peek_at(1) == Some(b'}') => {
+                    self.bump();
+                    self.bump();
+                    text.push('}');
+                }
+                b'}' => {
+                    let s = self.mark();
+                    self.bump();
+                    let span = self.span_from(s);
+                    self.error(
+                        "unmatched `}` in format string; write `}}` for a literal brace",
+                        span,
+                    );
+                }
+                b'{' => {
+                    self.flush_text(&mut text, text_start);
+                    let s = self.mark();
+                    self.bump();
+                    self.push(TokenKind::InterpStart, s);
+                    if !self.interpolation(s) {
+                        let end = self.mark();
+                        self.push(TokenKind::FStrEnd, end);
+                        break;
+                    }
+                    text_start = self.mark();
+                }
+                b'\\' => self.escape(&mut text),
+                _ => {
+                    if let Some(ch) = self.bump_char() {
+                        text.push(ch);
+                    }
+                }
+            }
+        }
+        self.fstring_depth -= 1;
+    }
+
+    /// Pushes the pending literal text of a format string as a `Str` token.
+    fn flush_text(&mut self, text: &mut String, start: Mark) {
+        if !text.is_empty() {
+            let value = std::mem::take(text);
+            self.push(TokenKind::Str(value), start);
+        }
+    }
+
+    /// Lexes the tokens of one interpolated expression up to its closing
+    /// `}`. Returns `false` if the format string ended early (an error was
+    /// reported).
+    fn interpolation(&mut self, open: Mark) -> bool {
+        // Newlines are rejected below; the bracket keeps the shared
+        // bracket stack consistent with the `}` that closes the expression.
+        self.push_bracket(b'(');
+        let mut depth = 0u32;
+        let ok = loop {
+            let Some(b) = self.peek() else {
+                let span = self.span_from(open);
+                self.error("unterminated interpolation in format string", span);
+                break false;
+            };
+            match b {
+                b'\n' => {
+                    let span = self.span_from(open);
+                    self.error(
+                        "unterminated interpolation in format string (it must end on the same line)",
+                        span,
+                    );
+                    break false;
+                }
+                b'}' if depth == 0 => {
+                    let m = self.mark();
+                    self.bump();
+                    self.push(TokenKind::InterpEnd, m);
+                    break true;
+                }
+                b':' if depth == 0 => {
+                    let m = self.mark();
+                    self.bump();
+                    let start = self.pos;
+                    while self
+                        .peek()
+                        .is_some_and(|c| !matches!(c, b'}' | b'"' | b'\n' | b'{'))
+                    {
+                        self.bump();
+                    }
+                    let spec = self.src[start..self.pos].to_string();
+                    self.push(TokenKind::FmtSpec(spec), m);
+                }
+                b'{' => {
+                    depth += 1;
+                    self.token(b);
+                }
+                b'}' => {
+                    depth -= 1;
+                    self.token(b);
+                }
+                _ => self.token(b),
+            }
+        };
+        self.pop_bracket(b'(');
+        ok
     }
 
     fn block_comment(&mut self, m: Mark) {
@@ -450,52 +667,7 @@ impl Lexer<'_> {
                     self.error("unterminated string literal", span);
                     break;
                 }
-                b'\\' => {
-                    let esc = self.mark();
-                    self.bump();
-                    match self.peek() {
-                        Some(b'n') => {
-                            self.bump();
-                            value.push('\n');
-                        }
-                        Some(b't') => {
-                            self.bump();
-                            value.push('\t');
-                        }
-                        Some(b'r') => {
-                            self.bump();
-                            value.push('\r');
-                        }
-                        Some(b'0') => {
-                            self.bump();
-                            value.push('\0');
-                        }
-                        Some(b'\\') => {
-                            self.bump();
-                            value.push('\\');
-                        }
-                        Some(b'"') => {
-                            self.bump();
-                            value.push('"');
-                        }
-                        Some(b'\'') => {
-                            self.bump();
-                            value.push('\'');
-                        }
-                        Some(b'u') => {
-                            self.bump();
-                            self.unicode_escape(esc, &mut value);
-                        }
-                        Some(b'\n') | None => {
-                            // Let the main loop report the unterminated string.
-                        }
-                        Some(_) => {
-                            let ch = self.bump_char().unwrap_or('?');
-                            let span = self.span_from(esc);
-                            self.error(format!("unknown escape sequence `\\{ch}`"), span);
-                        }
-                    }
-                }
+                b'\\' => self.escape(&mut value),
                 _ => {
                     if let Some(ch) = self.bump_char() {
                         value.push(ch);
@@ -504,6 +676,54 @@ impl Lexer<'_> {
             }
         }
         self.push(TokenKind::Str(value), m);
+    }
+
+    /// Lexes an escape sequence (the current byte is the backslash).
+    fn escape(&mut self, value: &mut String) {
+        let esc = self.mark();
+        self.bump();
+        match self.peek() {
+            Some(b'n') => {
+                self.bump();
+                value.push('\n');
+            }
+            Some(b't') => {
+                self.bump();
+                value.push('\t');
+            }
+            Some(b'r') => {
+                self.bump();
+                value.push('\r');
+            }
+            Some(b'0') => {
+                self.bump();
+                value.push('\0');
+            }
+            Some(b'\\') => {
+                self.bump();
+                value.push('\\');
+            }
+            Some(b'"') => {
+                self.bump();
+                value.push('"');
+            }
+            Some(b'\'') => {
+                self.bump();
+                value.push('\'');
+            }
+            Some(b'u') => {
+                self.bump();
+                self.unicode_escape(esc, value);
+            }
+            Some(b'\n') | None => {
+                // Let the caller report the unterminated string.
+            }
+            Some(_) => {
+                let ch = self.bump_char().unwrap_or('?');
+                let span = self.span_from(esc);
+                self.error(format!("unknown escape sequence `\\{ch}`"), span);
+            }
+        }
     }
 
     /// Parses the `{XXXX}` part of a `\u{XXXX}` escape.
@@ -675,6 +895,7 @@ impl Lexer<'_> {
             (b'<', Some(b'=')) => (TokenKind::Le, 2),
             (b'>', Some(b'=')) => (TokenKind::Ge, 2),
             (b'-', Some(b'>')) => (TokenKind::Arrow, 2),
+            (b'=', Some(b'>')) => (TokenKind::FatArrow, 2),
             (b'.', Some(b'.')) => (TokenKind::DotDot, 2),
             (b'&', Some(b'&')) => (TokenKind::And, 2),
             (b'|', Some(b'|')) => (TokenKind::Or, 2),
@@ -687,6 +908,7 @@ impl Lexer<'_> {
             (b'<', _) => (TokenKind::Lt, 1),
             (b'>', _) => (TokenKind::Gt, 1),
             (b'!', _) => (TokenKind::Not, 1),
+            (b'|', _) => (TokenKind::Pipe, 1),
             (b'(', _) => (TokenKind::LParen, 1),
             (b')', _) => (TokenKind::RParen, 1),
             (b'{', _) => (TokenKind::LBrace, 1),
@@ -867,5 +1089,71 @@ mod tests {
         assert!(d[0].message.contains("not a valid code point"));
         let (_, d) = tokenize(r#""\u41""#);
         assert!(d[0].message.contains("invalid unicode escape"));
+    }
+
+    #[test]
+    fn new_keywords_and_punctuation() {
+        assert_eq!(
+            kinds("struct enum match import const => | step mut as"),
+            vec![
+                TokenKind::Struct,
+                TokenKind::Enum,
+                TokenKind::Match,
+                TokenKind::Import,
+                TokenKind::Const,
+                TokenKind::FatArrow,
+                TokenKind::Pipe,
+                TokenKind::Ident("step".into()),
+                TokenKind::Ident("mut".into()),
+                TokenKind::Ident("as".into()),
+                TokenKind::Eof
+            ]
+        );
+    }
+
+    #[test]
+    fn format_strings() {
+        assert_eq!(
+            kinds(r#"f"hp {hp} / {max:.1} {{x}}""#),
+            vec![
+                TokenKind::FStrStart,
+                TokenKind::Str("hp ".into()),
+                TokenKind::InterpStart,
+                TokenKind::Ident("hp".into()),
+                TokenKind::InterpEnd,
+                TokenKind::Str(" / ".into()),
+                TokenKind::InterpStart,
+                TokenKind::Ident("max".into()),
+                TokenKind::FmtSpec(".1".into()),
+                TokenKind::InterpEnd,
+                TokenKind::Str(" {x}".into()),
+                TokenKind::FStrEnd,
+                TokenKind::Eof
+            ]
+        );
+        // Nested strings, braces and format strings inside interpolations.
+        let k = kinds(r#"f"{name + "!"} {m["k"]} {f"{x}"}""#);
+        assert_eq!(k.iter().filter(|t| **t == TokenKind::FStrStart).count(), 2);
+        assert!(k.contains(&TokenKind::Str("!".into())));
+        // Spans of interpolated tokens point into the source.
+        let (toks, _) = tokenize("f\"a{bc}\"");
+        let bc = toks
+            .iter()
+            .find(|t| t.kind == TokenKind::Ident("bc".into()))
+            .unwrap();
+        assert_eq!((bc.span.start, bc.span.col), (4, 5));
+    }
+
+    #[test]
+    fn format_string_errors() {
+        let (_, d) = tokenize("f\"abc");
+        assert_eq!(d[0].message, "unterminated format string");
+        let (_, d) = tokenize("f\"a{x\n\"");
+        assert!(d[0].message.contains("unterminated interpolation"));
+        let (_, d) = tokenize("f\"a}b\"");
+        assert!(d[0].message.contains("unmatched `}`"));
+        let deep = format!("{}x{}", "f\"{".repeat(20), "}\"".repeat(20));
+        let (_, d) = tokenize(&deep);
+        assert!(d.iter().any(|d| d.message.contains("nested too deeply")));
     }
 }

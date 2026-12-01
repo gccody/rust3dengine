@@ -4,6 +4,8 @@
 // scene headless for 150 frames and asserts `completed == true` and
 // `failures == 0`. Every failed check is printed as `FAIL: <what>`.
 
+import "scripts/lib/api_types.spk" as types
+
 export var failures: int = 0
 export var checks: int = 0
 export var completed: bool = false
@@ -15,6 +17,69 @@ var collisions = 0
 var mix_amb = -1
 var mix_at = -1
 var mix_pos = 0.0
+
+// Spark language features (modules, structs, enums, maps, messages).
+enum Phase { Boot, Running(int), Done }
+var phase = Phase.Boot
+var pings = 0
+var pongs = 0
+var ping_from: entity
+var stats = types.Stats { }
+var scores: {str: int}
+
+fn on_message(msg: types.Probe, from: entity) {
+    match msg {
+        Ping(n) => {
+            pings += n
+            ping_from = from
+        }
+        Pong => pongs += 1
+    }
+}
+
+fn language_features() {
+    // Imported constants, functions, structs and methods.
+    check(types.MAX_HP == 100 and types.clamp_hp(250) == 100, "import: constants and functions")
+    check(stats.hp == 100 and near(stats.speed, 2.5) and stats.alive(), "import: struct defaults and methods")
+    stats.damage(30)
+    stats.pos.y += 2.0
+    check(stats.hp == 70 and near(stats.pos.y, 2.0), "struct: mut fn and nested field update")
+    var copy = stats
+    copy.hp = 1
+    check(stats.hp == 70, "struct: value semantics")
+    let crowd = [types.Stats { hp: 5 }, types.Stats { hp: 6 }]
+    crowd[1].damage(10)
+    check(crowd[1].hp == 0 and not crowd[1].alive(), "struct: arrays of structs")
+    check(types.Stats { hp: 70, pos: vec3(0, 2, 0) } == stats, "struct: equality")
+    // Enums and match.
+    phase = Phase.Running(3)
+    var seen = 0
+    match phase {
+        Boot | Done => seen = -1
+        Running(n) => seen = n
+    }
+    check(seen == 3 and str(phase) == "Phase.Running(3)", "enum: payload match")
+    // Maps.
+    scores["b"] = 2
+    scores["a"] = 1
+    scores["a"] += 10
+    check(scores.len() == 2 and scores["a"] == 11 and scores.has("b") and not scores.has("c"), "map: index and has")
+    check(scores.get("c", -1) == -1 and str(scores.keys()) == "[\"a\", \"b\"]", "map: get and ordered keys")
+    var total = 0
+    for k, v in scores { total += v }
+    check(total == 13 and scores.remove("b") and scores.len() == 1, "map: iteration and remove")
+    // Format strings, `step` and constants.
+    check(f"{stats.hp}/{types.MAX_HP} {1.0 / 3.0:.2}" == "70/100 0.33", "format string")
+    var stepped = ""
+    for i in 10..0 step -4 { stepped += str(i) }
+    check(stepped == "1062", "for step")
+    // Messages: delivered after this frame's `on_update`.
+    self.send(types.Probe.Ping(3))
+    broadcast(types.Probe.Pong)
+    let gone = world.spawn("Gone")
+    world.destroy(gone)
+    gone.send(types.Probe.Ping(100))
+}
 
 fn check(cond: bool, what: str) {
     checks += 1
@@ -40,6 +105,7 @@ fn sum_to(n: int) -> int {
 }
 
 fn on_start() {
+    language_features()
     // ---- language & math
     check(1 + 2 * 3 == 7, "int precedence")
     check(7 / 2 == 3 and 7 % 2 == 1, "int division")
@@ -423,6 +489,11 @@ fn on_update(dt: float) {
     }
     if frames == 100 {
         physics_lab_results()
+    }
+    if frames == 2 {
+        // Sent in `on_start`; the message to the destroyed entity was dropped.
+        check(pings == 3 and ping_from == self, "messages: send and sender")
+        check(pongs == 1, "messages: broadcast")
     }
     if frames == 120 {
         check(spawned.position.y < 5.0, "spawned body falls")

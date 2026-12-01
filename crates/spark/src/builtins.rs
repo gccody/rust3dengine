@@ -8,7 +8,7 @@
 use crate::meter::Meter;
 use crate::rng::Rng;
 use crate::types::Type;
-use crate::value::{INVALID_ENTITY, Value};
+use crate::value::{INVALID_ENTITY, MapKey, Value};
 use glam::{EulerRot, Mat3, Quat, Vec2, Vec3};
 use std::rc::Rc;
 
@@ -22,8 +22,103 @@ pub(crate) const BUILTIN_MODULES: &[&str] = &["math", "vec2", "vec3", "quat"];
 
 /// Names of the built-in free functions.
 pub(crate) const BUILTIN_FUNCTIONS: &[&str] = &[
-    "print", "vec2", "vec3", "quat", "int", "float", "str", "assert",
+    "print",
+    "vec2",
+    "vec3",
+    "quat",
+    "int",
+    "float",
+    "str",
+    "assert",
+    "broadcast",
 ];
+
+/// Maximum number of entries a map may hold.
+pub const MAX_MAP_LEN: usize = 1 << 24;
+
+/// Names of the functions of each builtin module (for suggestions).
+pub(crate) fn module_fn_names(module: &str) -> &'static [&'static str] {
+    match module {
+        "math" => &[
+            "sin",
+            "cos",
+            "tan",
+            "asin",
+            "acos",
+            "atan",
+            "atan2",
+            "sqrt",
+            "abs",
+            "floor",
+            "ceil",
+            "round",
+            "min",
+            "max",
+            "clamp",
+            "lerp",
+            "pow",
+            "exp",
+            "ln",
+            "log10",
+            "sign",
+            "radians",
+            "degrees",
+            "random",
+            "random_range",
+            "seed",
+            "pi",
+            "tau",
+            "e",
+            "infinity",
+        ],
+        "vec2" => &["zero", "one"],
+        "vec3" => &[
+            "zero", "one", "up", "down", "left", "right", "forward", "back",
+        ],
+        "quat" => &["identity", "from_euler", "from_axis_angle", "look_rotation"],
+        _ => &[],
+    }
+}
+
+/// Names of the builtin methods of `ty` (for suggestions).
+pub(crate) fn method_names(ty: &Type) -> &'static [&'static str] {
+    match ty {
+        Type::Vec2 => &[
+            "length",
+            "length_squared",
+            "normalized",
+            "dot",
+            "distance",
+            "lerp",
+        ],
+        Type::Vec3 => &[
+            "length",
+            "length_squared",
+            "normalized",
+            "dot",
+            "cross",
+            "distance",
+            "lerp",
+        ],
+        Type::Quat => &["normalized", "inverse", "slerp", "to_euler", "rotate"],
+        Type::Str => &[
+            "len",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "to_upper",
+            "to_lower",
+        ],
+        Type::Array(_) => &[
+            "len", "push", "pop", "clear", "insert", "remove", "contains",
+        ],
+        Type::Map(..) => &[
+            "len", "has", "get", "set", "remove", "keys", "values", "clear",
+        ],
+        Type::Entity => &["valid", "send"],
+        _ => &[],
+    }
+}
 
 /// Identifies a builtin operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +133,8 @@ pub(crate) enum Builtin {
     BoolToFloat,
     StrToFloat,
     ToStr,
+    /// `str` with a number of decimals (`f"{x:.2}"`): `[value, digits]`.
+    ToStrPrec,
     Assert,
     AssertMsg,
     // math
@@ -112,6 +209,15 @@ pub(crate) enum Builtin {
     ArrayInsert,
     ArrayRemove,
     ArrayContains,
+    // map methods
+    MapLen,
+    MapHas,
+    MapGet,
+    MapSet,
+    MapRemove,
+    MapKeys,
+    MapValues,
+    MapClear,
     // entity methods
     EntityValid,
 }
@@ -260,15 +366,29 @@ pub(crate) fn method(receiver: &Type, name: &str) -> Option<Sig> {
         (Type::Array(e), "insert") => call(Builtin::ArrayInsert, &[Int, (**e).clone()], Type::Unit),
         (Type::Array(e), "remove") => call(Builtin::ArrayRemove, &[Int], (**e).clone()),
         (Type::Array(e), "contains") => call(Builtin::ArrayContains, &[(**e).clone()], Bool),
+        (Type::Map(..), "len") => call(Builtin::MapLen, &[], Int),
+        (Type::Map(k, _), "has") => call(Builtin::MapHas, &[(**k).clone()], Bool),
+        (Type::Map(k, v), "get") => call(
+            Builtin::MapGet,
+            &[(**k).clone(), (**v).clone()],
+            (**v).clone(),
+        ),
+        (Type::Map(k, v), "set") => {
+            call(Builtin::MapSet, &[(**k).clone(), (**v).clone()], Type::Unit)
+        }
+        (Type::Map(k, _), "remove") => call(Builtin::MapRemove, &[(**k).clone()], Bool),
+        (Type::Map(k, _), "keys") => call(Builtin::MapKeys, &[], Type::array((**k).clone())),
+        (Type::Map(_, v), "values") => call(Builtin::MapValues, &[], Type::array((**v).clone())),
+        (Type::Map(..), "clear") => call(Builtin::MapClear, &[], Type::Unit),
         (Type::Entity, "valid") => call(Builtin::EntityValid, &[], Bool),
         _ => return None,
     })
 }
 
 /// Names of builtin methods available on `ty` (used to reject conflicting
-/// host registrations).
+/// host registrations). `entity.send` is reserved for messages.
 pub(crate) fn has_method(ty: &Type, name: &str) -> bool {
-    method(ty, name).is_some()
+    method(ty, name).is_some() || (*ty == Type::Entity && name == "send")
 }
 
 /// Returns `true` if `name` is a component field of `ty` (`x`, `y`, ...).
@@ -294,7 +414,7 @@ impl Builtin {
             B::QuatNew => "quat",
             B::FloatToInt | B::BoolToInt | B::StrToInt => "int",
             B::BoolToFloat | B::StrToFloat => "float",
-            B::ToStr => "str",
+            B::ToStr | B::ToStrPrec => "str",
             B::Assert | B::AssertMsg => "assert",
             B::Sin => "math.sin",
             B::Cos => "math.cos",
@@ -336,8 +456,15 @@ impl Builtin {
             B::QuatSlerp => "slerp",
             B::QuatToEuler => "to_euler",
             B::QuatRotate => "rotate",
-            B::StrLen | B::ArrayLen => "len",
+            B::StrLen | B::ArrayLen | B::MapLen => "len",
             B::StrContains | B::ArrayContains => "contains",
+            B::MapHas => "has",
+            B::MapGet => "get",
+            B::MapSet => "set",
+            B::MapRemove => "remove",
+            B::MapKeys => "keys",
+            B::MapValues => "values",
+            B::MapClear => "clear",
             B::StrStartsWith => "starts_with",
             B::StrEndsWith => "ends_with",
             B::StrToUpper => "to_upper",
@@ -369,6 +496,9 @@ impl Builtin {
                 | Builtin::ArrayRemove
                 | Builtin::StrToInt
                 | Builtin::StrToFloat
+                | Builtin::MapSet
+                | Builtin::MapRemove
+                | Builtin::MapClear
         )
     }
 }
@@ -436,6 +566,66 @@ fn arr(args: &[Value], i: usize) -> Result<&crate::value::ArrayRef, String> {
     match args.get(i) {
         Some(Value::Array(a)) => Ok(a),
         _ => fault(),
+    }
+}
+
+fn map(args: &[Value], i: usize) -> Result<&crate::value::MapRef, String> {
+    match args.get(i) {
+        Some(Value::Map(m)) => Ok(m),
+        _ => fault(),
+    }
+}
+
+/// The map key in `args[i]`.
+pub(crate) fn key(args: &[Value], i: usize) -> Result<MapKey, String> {
+    args.get(i)
+        .and_then(MapKey::from_value)
+        .ok_or_else(|| TYPE_FAULT.to_string())
+}
+
+/// Error for a missing map key (`m[k]` reads).
+pub(crate) fn missing_key(key: &MapKey) -> String {
+    let mut shown = String::new();
+    let full = key.to_value().write_bounded(&mut shown, 64);
+    let shown = match key {
+        MapKey::Str(_) if full => format!("{shown:?}"),
+        _ if full => shown,
+        _ => format!("{shown}..."),
+    };
+    format!("key {shown} not found in map (use `has` or `get` with a default)")
+}
+
+/// Inserts into a map, charging a new entry and enforcing [`MAX_MAP_LEN`].
+pub(crate) fn map_insert(
+    m: &crate::value::MapRef,
+    key: MapKey,
+    value: Value,
+    meter: &mut Meter,
+) -> Result<(), String> {
+    let mut entries = m.try_borrow_mut().map_err(|_| borrow_err())?;
+    if let Some(slot) = entries.get_mut(&key) {
+        *slot = value;
+        return Ok(());
+    }
+    if entries.len() >= MAX_MAP_LEN {
+        return Err(format!(
+            "map too large (the limit is {MAX_MAP_LEN} entries)"
+        ));
+    }
+    meter.alloc(2 * size_of::<Value>())?;
+    entries.insert(key, value);
+    Ok(())
+}
+
+/// Formats `v` with `digits` decimals for floats and vector components.
+fn format_precision(v: &Value, digits: usize) -> String {
+    let p = |x: f32| format!("{:.digits$}", f64::from(x));
+    match v {
+        Value::Float(x) => format!("{x:.digits$}"),
+        Value::Vec2(v) => format!("vec2({}, {})", p(v.x), p(v.y)),
+        Value::Vec3(v) => format!("vec3({}, {}, {})", p(v.x), p(v.y), p(v.z)),
+        Value::Quat(q) => format!("quat({}, {}, {}, {})", p(q.x), p(q.y), p(q.z), p(q.w)),
+        other => other.to_string(),
     }
 }
 
@@ -571,6 +761,13 @@ pub(crate) fn exec(
             Some(v) => format_value(v, meter)?,
             None => return fault(),
         },
+        B::ToStrPrec => {
+            let v = args.first().ok_or_else(|| TYPE_FAULT.to_string())?;
+            let digits = usize::try_from(int(args, 1)?.clamp(0, 17)).unwrap_or(0);
+            let text = format_precision(v, digits);
+            meter.alloc(text.len())?;
+            make_str(text)?
+        }
         B::Assert => {
             if !boolean(args, 0)? {
                 return Err("assertion failed".to_string());
@@ -802,6 +999,51 @@ pub(crate) fn exec(
             meter.charge_work(items.len().saturating_mul(per_item))?;
             Value::Bool(items.iter().any(|v| v == needle))
         }
+        B::MapLen => {
+            let m = map(args, 0)?;
+            let len = m.try_borrow().map_err(|_| borrow_err())?.len();
+            Value::Int(i64::try_from(len).unwrap_or(i64::MAX))
+        }
+        B::MapHas => {
+            let k = key(args, 1)?;
+            let m = map(args, 0)?.try_borrow().map_err(|_| borrow_err())?;
+            Value::Bool(m.contains_key(&k))
+        }
+        B::MapGet => {
+            let k = key(args, 1)?;
+            let m = map(args, 0)?.try_borrow().map_err(|_| borrow_err())?;
+            match m.get(&k) {
+                Some(v) => v.clone(),
+                None => args.get(2).cloned().ok_or_else(|| TYPE_FAULT.to_string())?,
+            }
+        }
+        B::MapSet => {
+            let k = key(args, 1)?;
+            let v = args.get(2).cloned().ok_or_else(|| TYPE_FAULT.to_string())?;
+            map_insert(map(args, 0)?, k, v, meter)?;
+            Value::Unit
+        }
+        B::MapRemove => {
+            let k = key(args, 1)?;
+            let mut m = map(args, 0)?.try_borrow_mut().map_err(|_| borrow_err())?;
+            Value::Bool(m.remove(&k).is_some())
+        }
+        B::MapKeys | B::MapValues => {
+            let m = map(args, 0)?.try_borrow().map_err(|_| borrow_err())?;
+            meter.alloc(m.len().saturating_mul(size_of::<Value>()))?;
+            let items: Vec<Value> = if b == B::MapKeys {
+                m.keys().map(MapKey::to_value).collect()
+            } else {
+                m.values().cloned().collect()
+            };
+            Value::array(items)
+        }
+        B::MapClear => {
+            let mut m = map(args, 0)?.try_borrow_mut().map_err(|_| borrow_err())?;
+            meter.charge_work(m.len())?;
+            m.clear();
+            Value::Unit
+        }
         B::EntityValid => match args.first() {
             Some(Value::Entity(e)) => Value::Bool(*e != INVALID_ENTITY),
             _ => return fault(),
@@ -919,6 +1161,90 @@ mod tests {
         .unwrap();
         let e = run(Builtin::QuatToEuler, &[r]).unwrap().as_vec3().unwrap();
         assert!(e.abs_diff_eq(Vec3::new(0.3, 0.5, -0.2), 1e-5), "{e}");
+    }
+
+    #[test]
+    fn map_operations() {
+        let m = Value::empty_map();
+        run(
+            Builtin::MapSet,
+            &[m.clone(), Value::str("b"), Value::Int(2)],
+        )
+        .unwrap();
+        run(
+            Builtin::MapSet,
+            &[m.clone(), Value::str("a"), Value::Int(1)],
+        )
+        .unwrap();
+        run(
+            Builtin::MapSet,
+            &[m.clone(), Value::str("a"), Value::Int(5)],
+        )
+        .unwrap();
+        assert_eq!(
+            run(Builtin::MapLen, std::slice::from_ref(&m)),
+            Ok(Value::Int(2))
+        );
+        assert_eq!(
+            run(Builtin::MapHas, &[m.clone(), Value::str("a")]),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            run(
+                Builtin::MapGet,
+                &[m.clone(), Value::str("zz"), Value::Int(-1)]
+            ),
+            Ok(Value::Int(-1))
+        );
+        assert_eq!(
+            run(Builtin::MapKeys, std::slice::from_ref(&m))
+                .unwrap()
+                .to_string(),
+            "[\"a\", \"b\"]"
+        );
+        assert_eq!(
+            run(Builtin::MapValues, std::slice::from_ref(&m))
+                .unwrap()
+                .to_string(),
+            "[5, 2]"
+        );
+        assert_eq!(
+            run(Builtin::MapRemove, &[m.clone(), Value::str("a")]),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            run(Builtin::MapRemove, &[m.clone(), Value::str("a")]),
+            Ok(Value::Bool(false))
+        );
+        run(Builtin::MapClear, std::slice::from_ref(&m)).unwrap();
+        assert_eq!(m.to_string(), "{}");
+        assert_eq!(
+            run(Builtin::MapHas, &[m, Value::Float(1.0)]),
+            Err(TYPE_FAULT.into())
+        );
+        let k = MapKey::new(Value::str("x")).unwrap();
+        assert!(missing_key(&k).contains("key \"x\" not found"));
+        let long = MapKey::new(Value::str(&"y".repeat(500))).unwrap();
+        assert!(missing_key(&long).len() < 200);
+    }
+
+    #[test]
+    fn precision_formatting() {
+        assert_eq!(
+            run(Builtin::ToStrPrec, &[Value::Float(1.23456), Value::Int(2)]),
+            Ok(Value::str("1.23"))
+        );
+        assert_eq!(
+            run(
+                Builtin::ToStrPrec,
+                &[Value::Vec2(Vec2::new(1.0, 0.5)), Value::Int(1)]
+            ),
+            Ok(Value::str("vec2(1.0, 0.5)"))
+        );
+        assert_eq!(
+            run(Builtin::ToStrPrec, &[Value::Float(2.0), Value::Int(0)]),
+            Ok(Value::str("2"))
+        );
     }
 
     #[test]

@@ -561,6 +561,32 @@ fn script_value_json(v: &spark::Value) -> Value {
         V::Entity(e) => json!({"entity": e}),
         V::Str(s) => json!(s.as_ref()),
         V::Array(a) => Value::Array(a.borrow().iter().map(script_value_json).collect()),
+        // Map keys become object keys in their printed form (`"3"`,
+        // `"name"`, `"entity(4)"`), in the map's (sorted) order.
+        V::Map(m) => Value::Object(
+            m.borrow()
+                .iter()
+                .map(|(k, v)| {
+                    let key = match k {
+                        spark::MapKey::Str(s) => s.to_string(),
+                        other => other.to_value().to_string(),
+                    };
+                    (key, script_value_json(v))
+                })
+                .collect(),
+        ),
+        V::Struct(s) => Value::Object(
+            s.ty()
+                .fields()
+                .iter()
+                .zip(s.fields())
+                .map(|(f, v)| (f.name().to_string(), script_value_json(v)))
+                .collect(),
+        ),
+        V::Enum(e) => json!({
+            "variant": e.variant(),
+            "values": e.payload().iter().map(script_value_json).collect::<Vec<_>>(),
+        }),
     }
 }
 
@@ -595,7 +621,7 @@ fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
             V::Quat(glam::Quat::from_xyzw(f[0], f[1], f[2], f[3]))
         }
         V::Entity(_) => V::Entity(v.get("entity").unwrap_or(v).as_u64()?),
-        V::Unit | V::Array(_) => return None,
+        V::Unit | V::Array(_) | V::Map(_) | V::Struct(_) | V::Enum(_) => return None,
     })
 }
 
@@ -1778,5 +1804,32 @@ mod tests {
         let mut a = json!({"x": 1, "o": {"a": 1, "b": 2}});
         merge(&mut a, json!({"o": {"b": 3}, "y": 2}));
         assert_eq!(a, json!({"x": 1, "y": 2, "o": {"a": 1, "b": 3}}));
+    }
+
+    #[test]
+    fn structured_script_values_to_json() {
+        let src = "struct P { x: int\n tags: {str: int} }\nenum E { A, B(int, str) }\n\
+                   fn p() -> P { return P { x: 1, tags: {\"b\": 2, \"a\": 1} } }\n\
+                   fn e() -> E { return E.B(3, \"s\") }\nfn m() -> {int: bool} { return {2: true, 1: false} }";
+        let reg: spark::HostRegistry<()> = spark::HostRegistry::new();
+        let module = std::rc::Rc::new(spark::compile(src, "t.spk", &reg).unwrap());
+        let mut vm = spark::Vm::new();
+        let mut inst = spark::Instance::new(module, 1);
+        let mut call = |f: &str| inst.call(&mut vm, f, &[], &mut ()).unwrap();
+        let p = call("p");
+        assert_eq!(
+            script_value_json(&p),
+            json!({"x": 1, "tags": {"a": 1, "b": 2}})
+        );
+        assert_eq!(
+            script_value_json(&call("e")),
+            json!({"variant": "B", "values": [3, "s"]})
+        );
+        assert_eq!(
+            script_value_json(&call("m")),
+            json!({"1": false, "2": true})
+        );
+        // Structured values are not editable through JSON.
+        assert_eq!(json_script_value(&json!({"x": 2}), &p), None);
     }
 }

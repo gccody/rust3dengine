@@ -85,15 +85,26 @@ source ──lexer──▶ tokens ──parser──▶ AST (spans) ──type 
   writable+executable memory), and makes hot reload and debugging harder.
   Typed register bytecode captures most of the achievable speed for gameplay
   scripts, which are dominated by host calls and vector math.
-* **Zero-GC memory** — only `str` and arrays live on the heap, and they are
-  reference counted (`Rc<str>`, `Rc<RefCell<Vec<Value>>>`). Memory is freed
-  deterministically the moment the last reference disappears, so there are
-  no collection pauses and no frame-time spikes. Reference cycles — the
-  classic weakness of reference counting — cannot occur: an array of type
-  `[T]` can only contain values of the strictly smaller type `T`, so no array
-  can ever (directly or indirectly) contain itself. Function frames that may
-  hold heap values are cleared when they return, so the VM never keeps
-  garbage alive between calls.
+* **Zero-GC memory** — only `str`, arrays, maps, structs and enums live on
+  the heap, and they are reference counted (`Rc<str>`,
+  `Rc<RefCell<Vec<Value>>>`, ...). Memory is freed deterministically the
+  moment the last reference disappears, so there are no collection pauses and
+  no frame-time spikes. Reference cycles — the classic weakness of reference
+  counting — cannot occur: an array `[T]` or map `{K: T}` can only contain
+  values of the strictly smaller type `T`, and the compiler rejects struct
+  and enum declarations that contain themselves (directly or through other
+  types), so no value can ever contain itself. Function frames that may hold
+  heap values are cleared when they return, so the VM never keeps garbage
+  alive between calls.
+* **Value types without copies** — structs and enums have value semantics
+  but are stored behind a reference count: copying one bumps the count, and
+  the first write through a shared reference clones it (copy on write).
+  Field updates of values held in arrays, maps, globals and locals are done
+  in place (the compiler detaches the container's reference for the duration
+  of the update), so `enemies[i].hp -= 1` allocates nothing.
+* **Static linking of imports** — `import` resolves modules at compile time
+  and compiles their functions into the importing module; calls to imported
+  functions are ordinary indexed calls with no lookup at run time.
 
 ---
 
@@ -135,11 +146,14 @@ Keywords (reserved, cannot be used as names):
 
 ```
 fn let var export if else while for in return break continue
-true false and or not self
+true false and or not self struct enum match import const
 ```
 
 Type names (`int`, `float`, `bool`, `str`, `vec2`, `vec3`, `quat`, `entity`,
-`unit`) are not keywords; they are resolved by context.
+`unit`) are not keywords; they are resolved by context. `step` (after a
+range in `for`), `as` (after an import path), `mut` (before `fn` in a type
+body) and `this` (inside methods) are *contextual*: they keep their meaning
+as ordinary names everywhere else.
 
 ### 2.4 Literals
 
@@ -148,6 +162,7 @@ Type names (`int`, `float`, `bool`, `str`, `vec2`, `vec3`, `quat`, `entity`,
 | integer | `0`, `42`, `1_000_000`, `0xFF`, `0b1010` | `_` separators allowed; must fit in `i64` (`-9223372036854775808` is allowed) |
 | float | `1.5`, `1.`, `.5`, `1e3`, `2.5E-3`, `1_000.25` | 64-bit IEEE-754 |
 | string | `"hi\n"` | escapes: `\n \t \r \0 \\ \" \'`, `\u{1F600}` (1–6 hex digits) |
+| format string | `f"hp {hp}/{max} {speed:.1}"` | see §2.6 |
 | bool | `true`, `false` | |
 
 Lexing details:
@@ -165,10 +180,28 @@ Lexing details:
 
 ```
 +  -  *  /  %  =  ==  !=  <  <=  >  >=  +=  -=  *=  /=  %=
-(  )  {  }  [  ]  ,  .  ..  :  ;  ->
+(  )  {  }  [  ]  ,  .  ..  :  ;  ->  =>  |
 ```
 
 `&&`, `||` and `!` are rejected with a hint to use `and`, `or` and `not`.
+
+### 2.6 Format strings
+
+`f"..."` is a string with interpolated expressions:
+
+```spark
+let s = f"hp {hp}/{MAX_HP}  speed {speed:.1} m/s  {{literal braces}}"
+```
+
+* `{expr}` evaluates `expr` (any non-`unit` value) and formats it as `str()`
+  does; strings are inserted as they are.
+* `{expr:.N}` formats a number or vector with `N` digits after the decimal
+  point (`N` from 0 to 17; `int` values are converted to `float`).
+* `{{` and `}}` are literal braces. Escapes work as in normal strings.
+* An interpolation must end on the same line; format strings may be nested
+  up to 8 levels (`f"{f"{x}"}"`).
+* A format string whose parts are all constants is folded at compile time;
+  otherwise it compiles to one concatenation of all parts.
 
 ---
 
@@ -178,24 +211,39 @@ EBNF. `NL` is a newline token, `term` a statement terminator.
 
 ```ebnf
 program      = { NL | ";" | item } EOF ;
-item         = fn_decl | global_decl ;
+item         = fn_decl | global_decl | const_decl | import_decl
+             | struct_decl | enum_decl ;
 
 global_decl  = [ "export" ] ( "var" | "let" ) ident [ ":" type ] [ "=" expr ] term ;
+const_decl   = "const" ident [ ":" type ] "=" expr term ;
+import_decl  = "import" string [ "as" ident ] term ;
 fn_decl      = "fn" ident "(" [ param { "," param } [ "," ] ] ")"
                [ "->" type ] block ;
 param        = ident ":" type ;
-type         = ident                    (* int float bool str vec2 vec3 quat entity unit *)
-             | "[" type "]" ;
+struct_decl  = "struct" ident "{" { NL | ";" | "," | field | method } "}" ;
+field        = ident ":" type [ "=" expr ] ;          (* ends at NL, ";", "," or "}" *)
+enum_decl    = "enum" ident "{" { NL | ";" | "," | variant | method } "}" ;
+variant      = ident [ "(" [ type { "," type } [ "," ] ] ")" ] ;
+method       = [ "mut" ] fn_decl ;
+type         = ident                    (* built-in, struct or enum name *)
+             | ident "." ident          (* type of an imported module *)
+             | "[" type "]"
+             | "{" type ":" type "}" ;  (* map *)
 
 block        = "{" { NL | ";" | stmt } "}" ;
-stmt         = local_decl | if_stmt | while_stmt | for_stmt | block
+stmt         = local_decl | if_stmt | while_stmt | for_stmt | match_stmt | block
              | ( "return" [ expr ] | "break" | "continue"
                | expr [ assign_op expr ] ) term ;
 local_decl   = ( "var" | "let" ) ident [ ":" type ] [ "=" expr ] term ;
 assign_op    = "=" | "+=" | "-=" | "*=" | "/=" | "%=" ;
-if_stmt      = "if" expr block { "else" "if" expr block } [ "else" block ] ;
-while_stmt   = "while" expr block ;
-for_stmt     = "for" ident "in" expr [ ".." expr ] block ;
+if_stmt      = "if" hexpr block { "else" "if" hexpr block } [ "else" block ] ;
+while_stmt   = "while" hexpr block ;
+for_stmt     = "for" ident [ "," ident ] "in" hexpr [ ".." hexpr [ "step" hexpr ] ] block ;
+match_stmt   = "match" hexpr "{" { NL | ";" | "," | arm } "}" ;
+arm          = pattern { "|" pattern } "=>" ( block [ "," ] | stmt ) ;
+pattern      = "_" | [ "-" ] int | string | "true" | "false"
+             | ident { "." ident } [ "(" [ ident { "," ident } ] ")" ] ;
+hexpr        = expr ;                   (* without struct or map literals, see below *)
 term         = NL | ";" | (* before "}" *) | (* before EOF *) ;
 
 expr         = or_expr ;
@@ -208,12 +256,23 @@ add_expr     = mul_expr { ( "+" | "-" ) mul_expr } ;
 mul_expr     = unary_expr { ( "*" | "/" | "%" ) unary_expr } ;
 unary_expr   = "-" unary_expr | postfix_expr ;
 postfix_expr = primary { "." ident [ call_args ] | "[" expr "]" } ;
-primary      = int | float | string | "true" | "false" | "self"
+primary      = int | float | string | fstring | "true" | "false" | "self"
              | ident [ call_args ]
+             | struct_lit
              | "(" expr ")"
-             | "[" [ expr { "," expr } [ "," ] ] "]" ;
+             | "[" [ expr { "," expr } [ "," ] ] "]"
+             | "{" [ expr ":" expr { "," expr ":" expr } [ "," ] ] "}" ;   (* map *)
+struct_lit   = ident [ "." ident ] "{" [ field_init { "," field_init } [ "," ] ] "}" ;
+field_init   = ident [ ":" expr ] ;
+fstring      = 'f"' { text | "{" expr [ ":" spec ] "}" } '"' ;
 call_args    = "(" [ expr { "," expr } [ "," ] ] ")" ;
 ```
+
+In the header of `if`, `while`, `for` and `match` (`hexpr`) a `{` starts the
+body, so `Name {` is not read as a struct literal there and `{` not as a map
+literal; parenthesize them to use them in a condition
+(`if (p == Point { x: 0 }) { }`). Newlines are allowed inside struct and map
+literals.
 
 ### 3.1 Operator precedence (lowest to highest)
 
@@ -249,6 +308,9 @@ Assignment is a statement, not an expression.
 | `entity` | value | opaque 64-bit handle | the invalid entity (`0`) |
 | `str` | reference (immutable) | `Rc<str>` | `""` |
 | `[T]` | reference (mutable) | `Rc<RefCell<Vec<Value>>>` | a new empty array |
+| `{K: V}` | reference (mutable) | ordered map (`Rc<RefCell<BTreeMap>>`) | a new empty map |
+| struct | value (copy on write) | `Rc<StructValue>` | every field at its default |
+| enum | value (copy on write) | `Rc<EnumValue>` | the first variant (default payload) |
 | `unit` | — | no value; return type of procedures | — |
 
 * **Value types** are copied on assignment: `var b = a; b.x = 1` does not
@@ -258,8 +320,19 @@ Assignment is a statement, not an expression.
 * **Strings** are immutable; `+` creates a new string.
 * Vector and quaternion components are `f32`. Reading a component yields a
   `float` (widened exactly); writing narrows the `float` to `f32`.
-* `unit` cannot be the type of a variable, parameter or array element.
-* `[[T]]` (arrays of arrays) are allowed.
+* **Maps have reference semantics** like arrays. Keys must be `int`, `str`,
+  `bool` or `entity`; values may be any type except `unit`. Iteration and
+  `keys()`/`values()` are in ascending key order (strings byte-wise), which
+  keeps scripts deterministic.
+* **Structs and enums are values**: `var b = a; b.hp = 1` does not change
+  `a`. Arrays and maps stored in a struct field are still references, so a
+  copy of the struct shares them.
+* `unit` cannot be the type of a variable, parameter, field or element.
+* `[[T]]` (arrays of arrays) and nested maps are allowed.
+* A struct or enum cannot contain itself, directly or through arrays, maps
+  or other types (`struct Node { children: [Node] }` is an error: store
+  indices into an array instead). This is what makes reference cycles
+  impossible.
 * The coordinate convention of the `vec3` helpers is right-handed, Y-up,
   with **-Z forward**.
 
@@ -338,9 +411,28 @@ let GRAVITY = 9.81               // immutable
   by zero) are left to fail at run time.
 * `export var` declares an editor-visible variable. Exported variables must
   be `var` (not `let`), must have one of the types `bool`, `int`, `float`,
-  `str`, `vec2`, `vec3`, `quat`, `entity`, and their initializer (if any) must
-  be a constant expression — the editor shows the default before the script
-  runs.
+  `str`, `vec2`, `vec3`, `quat`, `entity` — or be a struct whose fields
+  (recursively) have these types, which is exported field by field as
+  `name.field` (`stats.hp`, `stats.pos`) — and their initializer (if any)
+  must be a constant expression — the editor shows the default before the
+  script runs.
+
+### 5.1.1 Constants
+
+```spark
+const MAX_HP = 100
+const SPAWN = vec3(0, 2, 0) * 3.0
+const ORIGIN = Point { x: 0.0, y: 0.0 }
+```
+
+* A `const` is a compile-time constant: its initializer must fold to a value
+  (literals, operators, other constants, struct and enum literals of
+  constants, and pure builtins such as `vec3(...)` or `math.sqrt(...)`; not
+  arrays or maps, script functions, variables or `self`).
+* Constants occupy no global slot; every use is replaced by the value.
+* Constants are visible in the whole file but are evaluated in source order:
+  a constant (or a field default) may only use constants declared before it.
+* `const` is only allowed at the top level (use `let` inside functions).
 
 ### 5.2 Locals
 
@@ -372,9 +464,116 @@ var c: [int]       // default value (a new empty array)
 
 ### 5.4 Reserved names
 
-The names of modules — the builtin modules `math`, `vec2`, `vec3`, `quat` and
-every module registered by the host (e.g. `input`, `world`) — cannot be used
-as variable or parameter names.
+The names of modules — the builtin modules `math`, `vec2`, `vec3`, `quat`,
+every module registered by the host (e.g. `input`, `world`) and the modules a
+script imports — cannot be used as variable or parameter names. Within a
+file, functions, global variables, constants, types and import names share
+one namespace.
+
+### 5.5 Structs
+
+```spark
+struct Enemy {
+    hp: int = 100
+    speed: float = 2.5
+    target: entity
+    pos: vec3
+
+    fn alive() -> bool { return this.hp > 0 }
+    mut fn damage(amount: int) { this.hp -= amount }
+}
+
+var e = Enemy { speed: 4.0 }          // omitted fields take their defaults
+let pos = vec3(1, 0, 0)
+let f = Enemy { hp: 10, pos }         // `pos` is short for `pos: pos`
+e.damage(5)
+e.pos.y += 1.0
+```
+
+* Fields are declared with a type and an optional default, which must be a
+  constant expression (array and map fields always start empty). Fields
+  without a default start at their type's default.
+* A struct literal names the type (`Enemy { ... }`, `util.Enemy { ... }`),
+  initializes each field at most once and may omit fields that have
+  defaults (all fields have one). Unknown fields are errors with a
+  suggestion for misspelled names.
+* `s.field` reads a field; fields of mutable places can be assigned,
+  including nested ones (`a[i].pos.y += 1.0`), with the evaluation-order
+  rules of §7.1.
+* At most 255 fields per struct.
+
+### 5.6 Enums
+
+```spark
+enum State {
+    Idle
+    Chase(entity)
+    Attack(entity, float)
+    fn busy() -> bool { match this { Idle => return false, _ => return true } }
+}
+
+var s = State.Idle
+s = State.Attack(target, 2.5)
+```
+
+* A variant is a unit variant (`Idle`) or carries a payload of positional
+  values (`Chase(entity)`). Unit variants are written `State.Idle`, payload
+  variants are constructed like calls: `State.Chase(e)`.
+* Enum values are inspected with `match` (§7.3) and compared with `==` when
+  all payload types are comparable. They print as `State.Chase(entity(3))`.
+* At most 65 535 variants per enum and 255 values per variant.
+
+### 5.7 Methods
+
+Functions declared inside a `struct` or `enum` body are methods, called as
+`value.method(args)`. The receiver is the implicit, read-only parameter
+`this`. A method declared with `mut fn` may modify `this`; it can only be
+called on a mutable place (`var` local or global, array element, map entry,
+field of one of these), and the receiver is written back when the method
+returns (if the method faults, the receiver is unchanged). The arguments are
+evaluated before the receiver is passed, so they may read it. `this` is not a
+keyword: outside methods it is an ordinary name (and `self` is still the
+entity).
+
+### 5.8 Modules and imports
+
+```spark
+// scripts/lib/combat.spk
+const MAX_HP = 100
+struct Health { hp: int = MAX_HP }
+enum Hit { Damage(int), Kill }
+fn clamp_hp(hp: int) -> int { return math.clamp(hp, 0, MAX_HP) }
+
+// scripts/enemy.spk
+import "scripts/lib/combat.spk"            // visible as `combat`
+import "scripts/lib/ai.spk" as brain       // visible as `brain`
+
+var health = combat.Health { }
+fn on_message(h: combat.Hit) { ... }
+```
+
+* `import "path"` makes the module's top-level functions, constants and
+  types available under a namespace: the file stem (`combat`), or the name
+  given with `as`. Members are always qualified: `combat.clamp_hp(5)`,
+  `combat.MAX_HP`, `combat.Health { }`, `combat.Hit.Kill`, and in types
+  `var h: combat.Health`.
+* The path is interpreted by the host. In the Ember engine it is a
+  project-relative asset path of a `.spk` file; paths that leave the
+  project are rejected.
+* Imports are not transitive: a module only sees what it imports itself.
+  A file imported along several paths is loaded once, so its types are the
+  same everywhere.
+* Import cycles (`a` imports `b` imports `a`) are errors naming the cycle.
+  At most 256 modules per compilation and import chains of at most 32.
+* An imported module may only declare functions, constants (`const`, or
+  `let` with a constant initializer) and types; `var` and `export var` are
+  errors there (per-entity state belongs to the script attached to the
+  entity). Hooks in an imported module are ordinary functions.
+* Errors inside an imported module are reported at the `import` that brought
+  it in, with the module's own locations in the notes.
+* Imported functions are compiled into the importing script (static
+  linking). When an imported file changes, the scripts that import it are
+  recompiled (the engine does this automatically on hot reload).
 
 ---
 
@@ -417,6 +616,10 @@ except for the right operand of `and`/`or`.
 * `f(x)` — script function, builtin function or host global function.
 * `a[i]` — array element; `i` must be an `int`; out-of-range indices
   (including negative ones) are runtime errors.
+* `m[k]` — map entry; reading a missing key is a runtime error (use
+  `m.get(k, default)` or `m.has(k)`), assigning inserts or replaces.
+* `s.field` — struct field; `State.Variant` / `State.Variant(args)` — enum
+  variants; `module.name` — constants and functions of an imported module.
 
 ---
 
@@ -434,14 +637,16 @@ self.position += dir * speed * dt         // host property
 self.position.y += 1                      // component of a host property
 ```
 
-Assignable places: mutable locals and globals, array elements, writable host
-properties and the components of any of these that hold a `vec2`, `vec3` or
-`quat`. The right-hand side is converted to the place's type
-(`int → float` only).
+Assignable places: mutable locals and globals, array elements, map entries,
+writable host properties, fields of structs held in any of these, and the
+components of any of these that hold a `vec2`, `vec3` or `quat`. The
+right-hand side is converted to the place's type (`int → float` only).
+Constants, `let` bindings, parameters (including `this` outside `mut fn`
+methods) and loop variables cannot be assigned.
 
-**Evaluation order.** For a plain assignment to a *component*
-(`v.x = e`, `a[i].y = e`, `self.position.x = e`), the right-hand side `e` is
-evaluated **first**; then the containing value is read, the component is
+**Evaluation order.** For a plain assignment to a *component* or a *field*
+(`v.x = e`, `a[i].y = e`, `self.position.x = e`, `enemy.hp = e`), the
+right-hand side `e` is evaluated **first**; then the containing value is read, the component is
 replaced and the container is written back. Side effects of `e` on the
 container (for example a function that reassigns `v` or moves the entity)
 are therefore preserved. For other plain assignments the place's
@@ -461,7 +666,11 @@ an error).
 if cond { } else if other { } else { }
 while cond { }
 for i in 0..10 { }       // int range, end exclusive
+for i in 10..0 step -2 { }   // 10, 8, 6, 4, 2
 for item in array { }    // array elements
+for i, item in array { } // index and element
+for key in map { }       // keys in ascending order
+for key, value in map { }
 break                    // leaves the innermost loop
 continue                 // next iteration of the innermost loop
 return expr              // or `return` in a unit function
@@ -472,14 +681,59 @@ return expr              // or `return` in a unit function
 * `for i in a..b`: `a` and `b` are `int`s evaluated once, before the loop;
   the loop runs for `a, a+1, ..., b-1` (no iterations if `a >= b`). The
   loop variable is a new immutable binding.
+* `for i in a..b step k`: `k` is an `int` evaluated once; the loop runs for
+  `a, a+k, a+2k, ...` while the value is `< b` (positive `k`) or `> b`
+  (negative `k`). A step of zero is a compile error when constant and a
+  runtime error otherwise. If adding `k` would overflow `int`, the loop
+  ends. `step` is only a keyword in this position.
 * `for x in arr`: iterates by index; the length is re-checked on every
   iteration, so elements pushed during the loop are visited and removed ones
   are not. The loop variable is an immutable copy of the element (for arrays
-  of arrays it refers to the same inner array).
+  of arrays it refers to the same inner array). `for i, x in arr` also binds
+  the index.
+* `for k in map` / `for k, v in map`: visits the entries in ascending key
+  order. Each step continues after the previous key, so entries inserted
+  ahead of the current key during the loop are visited and removed ones are
+  not.
 * In a `unit` function, `return g()` is allowed when `g()` also returns
   `unit`: the call is evaluated and the function returns.
 * Code after `return`, `break` or `continue` in the same block produces an
   "unreachable code" warning.
+
+### 7.3 `match`
+
+```spark
+match state {
+    Idle => wander()
+    Chase(target) => {
+        self.look_at(target.position)
+    }
+    Attack(_, cooldown) => { }      // `_` ignores a payload value
+}
+match key {
+    "w" | "up" => dir.z = -1.0,
+    _ => { }
+}
+```
+
+* `match` works on enums, `int`, `str` and `bool`. Arms are tested in
+  order; the first matching arm runs (there is no fall-through).
+* Enum patterns name a variant, unqualified (`Idle`) or qualified
+  (`State.Idle`, `util.State.Idle`). A payload variant may bind its values
+  with names or ignore them with `_` (`Attack(t, _)`); without parentheses
+  (`Attack`) it matches any payload. Bindings are immutable and scoped to
+  the arm.
+* Value patterns are literals (`3`, `-1`, `"w"`, `true`). `_` matches
+  anything. Alternatives are combined with `|`; they cannot bind values.
+* **Exhaustiveness**: a match on an enum must cover every variant or have a
+  `_` arm; on `bool` both values; on `int` and `str` it needs `_`. A missing
+  case is a compile error naming it (with an example arm), so adding a
+  variant points at every `match` that must handle it. Patterns that can
+  never match (a variant already covered, anything after `_`) are warned
+  about.
+* An arm is a block or a single statement, optionally followed by `,`. A
+  match whose arms all return counts as returning (§5.3).
+* Enum matches compile to one jump-table dispatch on the variant's tag.
 * An expression statement that has no effect (not a call) produces an
   "unused expression result" warning.
 
@@ -502,7 +756,18 @@ fixed signatures. They are optional. The engine declares:
 If a script defines a function with a hook's name, its parameter types must
 match exactly and it must return `unit`; otherwise compilation fails with
 `invalid signature for hook ...`. Hooks may also be called from script code
-like any other function.
+like any other function. A function whose name is a near miss of a hook
+(`on_udpate`) produces a warning, since the engine would never call it.
+
+**Messages.** If the host enables messages (the Ember engine does), scripts
+can send any non-`unit` value to another entity with `target.send(value)` or
+to every script with `broadcast(value)`, and receive values with a handler
+`fn on_message(msg: T)` or `fn on_message(msg: T, from: entity)` for one
+message type `T` of the script's choosing — usually an enum shared through
+an imported module, matched with `match`. Messages are queued (values are
+deep-copied) and delivered by the host; a handler only receives values of
+exactly its type `T`. A single call may send at most 1024 messages by
+default.
 
 `self` is an implicit `entity` bound to the entity the instance belongs to.
 It cannot be assigned.
@@ -583,7 +848,18 @@ seed; identical seeds give identical sequences on every platform.
 | | `remove(i: int) -> T` | `0 <= i < len`, otherwise runtime error |
 | | `contains(x: T) -> bool` | equality as `==` |
 | | `clear()` | removes all elements |
+| `{K: V}` | `len()` | `int`, number of entries |
+| | `has(k: K) -> bool` | |
+| | `get(k: K, default: V) -> V` | the value, or `default` if the key is missing |
+| | `set(k: K, v: V)` | inserts or replaces (same as `m[k] = v`) |
+| | `remove(k: K) -> bool` | `true` if the key existed |
+| | `keys() -> [K]`, `values() -> [V]` | new arrays, in ascending key order |
+| | `clear()` | removes all entries |
 | `entity` | `valid()` | `false` only for the invalid entity handle (the host may override `valid` to check liveness) |
+| | `send(value)` | queues a message for the entity (when the host enables messages) |
+
+`broadcast(value)` queues a message for every script whose handler accepts
+the value's type (when the host enables messages).
 
 Hosts add further modules, functions, entity properties and methods (see
 `abi.md`).
@@ -613,6 +889,11 @@ state modified before the fault is kept. Faults never crash the engine.
 | string or array too large | `string too large (...)`, `array too large (...)` |
 | host function error | `host function `world.destroy` failed: <host message>` |
 | host returned a wrong type | `host function `x.y` returned a value of type `str` but is declared to return `int`` |
+| missing map key | `key "b" not found in map (use `has` or `get` with a default)` |
+| map too large | `map too large (the limit is 16777216 entries)` |
+| zero `for` step | `the step of a `for` loop must not be zero` |
+| too many messages | `message limit exceeded: a single call may send at most 1024 messages` |
+| message queue full | `message queue full (65536 messages are waiting to be delivered)` |
 
 ---
 
@@ -624,6 +905,16 @@ state modified before the fault is kept. Faults never crash the engine.
 | registers per function, constants per function (each pool) | 65 535 |
 | functions, globals and distinct host bindings per module | 65 535 |
 | array length | 16 777 216 elements |
+| map size | 16 777 216 entries |
+| fields per struct, values per enum variant | 255 |
+| nesting depth of a struct or enum type (fields, payloads, arrays and maps) | 64 |
+| variants per enum | 65 535 |
+| modules per compilation (including the script) | 256 |
+| import chain length | 32 |
+| total source of all modules of a compilation | 64 MiB |
+| format string nesting | 8 |
+| messages sent per top-level call (default) | 1 024 |
+| messages queued on a VM | 65 536 |
 | string length produced at run time | 16 MiB |
 | diagnostics per compilation | 200 |
 | source file size | 8 MiB |
@@ -651,7 +942,19 @@ run by one `init_globals` (or hot-reload migration) share a single budget.
 
 Every diagnostic has a severity (`error` or `warning`), a message, a source
 span (byte range plus 1-based line and column, columns counted in Unicode
-scalar values) and optional notes, and renders like rustc:
+scalar values) and optional notes, and renders like rustc. Notes that start
+with `help: ` render as `= help:`; they carry suggestions:
+
+* **"did you mean"** for misspelled variables, functions, module functions,
+  properties, methods, struct fields, enum variants, types and modules
+  (edit distance with transpositions, relative to the name's length), plus
+  names from other languages (`string` → `str`, `Vector3` → `vec3`,
+  `this` → `self`);
+* **hints for common mistakes**: `"score: " + score` suggests `str(...)` or
+  a format string; `float` where an `int` is expected suggests `int(x)`;
+  `if x = 1` suggests `==`; a non-`bool` condition suggests an explicit
+  comparison; `null` explains that Spark has no null; `len(xs)` points to
+  the method form.
 
 ```
 error: unknown variable `nope`
@@ -660,6 +963,9 @@ error: unknown variable `nope`
 2 |     let a = nope + 1
   |             ^^^^
 ```
+
+Errors in an imported module are reported at the `import` declaration, with
+`path:line:col: message` notes for the module's own errors (at most 10).
 
 Compilation reports **all** syntax errors (the parser recovers at statement
 and item boundaries). If the file parses, it then reports all type errors;

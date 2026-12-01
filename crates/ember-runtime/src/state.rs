@@ -1,7 +1,7 @@
 //! [`GameState`]: everything a running game owns, and the host context type
 //! passed to every Spark host function.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use ember_audio::{Audio, VoiceId};
@@ -14,6 +14,7 @@ use ember_core::{CollisionLayers, EntityId, World};
 use ember_physics::{Physics, RayHit};
 
 use crate::log::EngineLog;
+use crate::messages::MessageStats;
 
 /// A world-space debug line requested by a script this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +78,13 @@ pub struct GameState {
     pub(crate) model_cache: HashMap<String, crate::render::ModelLayout>,
     /// Animation clip libraries and the playback state of every animator.
     pub animation: crate::animation::Animations,
+    /// Messages queued by scripts, delivered after the next `on_update`.
+    pub(crate) messages: VecDeque<spark::Message>,
+    pub(crate) message_stats: MessageStats,
+    /// `(script path, message type)` pairs already warned about.
+    pub(crate) message_warned: BTreeSet<(String, String)>,
+    /// The queue overflowed since the last delivery (warned once).
+    pub(crate) message_queue_overflowed: bool,
 }
 
 impl std::fmt::Debug for GameState {
@@ -126,7 +134,21 @@ impl GameState {
             entity_voices: BTreeMap::new(),
             model_cache: HashMap::new(),
             animation: crate::animation::Animations::default(),
+            messages: VecDeque::new(),
+            message_stats: MessageStats::default(),
+            message_warned: BTreeSet::new(),
+            message_queue_overflowed: false,
         }
+    }
+
+    /// Cumulative message counters (see [`crate::messages`]).
+    pub fn message_stats(&self) -> MessageStats {
+        self.message_stats
+    }
+
+    /// Number of messages waiting for delivery.
+    pub fn pending_messages(&self) -> usize {
+        self.messages.len()
     }
 
     /// Returns `true` if the entity exists and is not scheduled for

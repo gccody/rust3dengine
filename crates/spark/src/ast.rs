@@ -9,17 +9,129 @@ use crate::span::Span;
 /// A whole source file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Program {
-    /// Top-level items in source order.
+    /// Functions and variables (including `const`s) in source order.
     pub items: Vec<Item>,
+    /// `import` declarations in source order.
+    pub imports: Vec<ImportDecl>,
+    /// `struct` and `enum` declarations in source order.
+    pub types: Vec<TypeDecl>,
 }
 
-/// A top-level item.
+/// A top-level function or variable.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     /// `fn name(params) -> ret { ... }`
     Fn(FnDecl),
-    /// `[export] var|let name [: type] [= init]`
+    /// `[export] var|let name [: type] [= init]` or `const name = init`
     Global(GlobalDecl),
+}
+
+/// A top-level type declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeDecl {
+    /// `struct Name { fields and methods }`
+    Struct(StructDecl),
+    /// `enum Name { variants and methods }`
+    Enum(EnumDecl),
+}
+
+impl TypeDecl {
+    /// The declared type name.
+    #[must_use]
+    pub fn name(&self) -> &Ident {
+        match self {
+            TypeDecl::Struct(s) => &s.name,
+            TypeDecl::Enum(e) => &e.name,
+        }
+    }
+
+    /// Span of the whole declaration.
+    #[must_use]
+    pub fn span(&self) -> Span {
+        match self {
+            TypeDecl::Struct(s) => s.span,
+            TypeDecl::Enum(e) => e.span,
+        }
+    }
+
+    /// The methods declared in the type's body.
+    #[must_use]
+    pub fn methods(&self) -> &[MethodDecl] {
+        match self {
+            TypeDecl::Struct(s) => &s.methods,
+            TypeDecl::Enum(e) => &e.methods,
+        }
+    }
+}
+
+/// `import "scripts/util.spk" [as alias]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportDecl {
+    /// The path as written.
+    pub path: String,
+    /// Span of the path literal.
+    pub path_span: Span,
+    /// Optional `as alias`.
+    pub alias: Option<Ident>,
+    /// Span of the whole declaration.
+    pub span: Span,
+}
+
+/// A method declared inside a `struct` or `enum` body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MethodDecl {
+    /// `mut fn`: the method may modify `this`.
+    pub mutating: bool,
+    /// The function (its implicit receiver `this` is not listed).
+    pub func: FnDecl,
+}
+
+/// A field of a `struct` declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldDecl {
+    /// Field name.
+    pub name: Ident,
+    /// Field type.
+    pub ty: TypeExpr,
+    /// Optional default (a constant expression).
+    pub default: Option<Expr>,
+}
+
+/// `struct Name { x: float = 0.0, y: float  fn len() -> float { ... } }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructDecl {
+    /// Type name.
+    pub name: Ident,
+    /// Fields in declaration order.
+    pub fields: Vec<FieldDecl>,
+    /// Methods.
+    pub methods: Vec<MethodDecl>,
+    /// Span of the whole declaration.
+    pub span: Span,
+}
+
+/// A variant of an `enum` declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VariantDecl {
+    /// Variant name.
+    pub name: Ident,
+    /// Payload types (`Hit(int, vec3)`); empty for unit variants.
+    pub fields: Vec<TypeExpr>,
+    /// Span of the variant.
+    pub span: Span,
+}
+
+/// `enum Name { A, B(int)  fn m() { ... } }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnumDecl {
+    /// Type name.
+    pub name: Ident,
+    /// Variants in declaration order.
+    pub variants: Vec<VariantDecl>,
+    /// Methods.
+    pub methods: Vec<MethodDecl>,
+    /// Span of the whole declaration.
+    pub span: Span,
 }
 
 /// An identifier with its location.
@@ -43,10 +155,14 @@ pub struct TypeExpr {
 /// Shape of a [`TypeExpr`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeExprKind {
-    /// A named type such as `float` or `vec3`.
+    /// A named type such as `float`, `vec3` or a struct/enum name.
     Named(String),
+    /// A type from an imported module: `util.Point`.
+    Qualified(Ident, Ident),
     /// An array type `[T]`.
     Array(Box<TypeExpr>),
+    /// A map type `{K: V}`.
+    Map(Box<TypeExpr>, Box<TypeExpr>),
 }
 
 /// A function declaration.
@@ -78,8 +194,10 @@ pub struct Param {
 pub struct GlobalDecl {
     /// `export var` — visible to and editable by the host/editor.
     pub export: bool,
-    /// `var` (true) or `let` (false).
+    /// `var` (true) or `let`/`const` (false).
     pub mutable: bool,
+    /// `const`: the initializer must be a compile-time constant.
+    pub constant: bool,
     /// Variable name.
     pub name: Ident,
     /// Optional type annotation.
@@ -158,8 +276,58 @@ impl AssignOp {
 pub enum ForIter {
     /// `start..end` (exclusive integer range).
     Range(Expr, Expr),
-    /// Iteration over the elements of an array.
+    /// `start..end step k`.
+    SteppedRange {
+        /// First value.
+        start: Expr,
+        /// Exclusive bound.
+        end: Expr,
+        /// Increment (may be negative, must not be zero).
+        step: Expr,
+    },
+    /// Iteration over the elements of an array or the entries of a map.
     Each(Expr),
+}
+
+/// A `match` pattern.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pattern {
+    /// The shape of the pattern.
+    pub kind: PatternKind,
+    /// Where it appears.
+    pub span: Span,
+}
+
+/// Shapes of [`Pattern`]s.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatternKind {
+    /// `_` — matches anything.
+    Wildcard,
+    /// An integer literal (possibly negative).
+    Int(i64),
+    /// A string literal.
+    Str(String),
+    /// `true` / `false`.
+    Bool(bool),
+    /// An enum variant: `Idle`, `State.Idle`, `util.State.Hit(dmg, _)`.
+    Variant {
+        /// The (possibly qualified) variant name.
+        path: Vec<Ident>,
+        /// Payload bindings (`None` when written without parentheses).
+        /// `_` ignores a payload value.
+        bindings: Option<Vec<Ident>>,
+    },
+}
+
+/// One arm of a `match` statement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchArm {
+    /// Alternatives (`A | B => ...`).
+    pub patterns: Vec<Pattern>,
+    /// The arm's body (single statements are wrapped in a block).
+    pub body: Block,
+    /// Span of the arm.
+    pub span: Span,
 }
 
 /// Statement kinds.
@@ -201,14 +369,24 @@ pub enum StmtKind {
         /// Loop body.
         body: Block,
     },
-    /// `for var in iter { }`
+    /// `for var in iter { }` / `for a, b in iter { }`
     For {
-        /// Loop variable.
+        /// Loop variable (the index for `for i, x in array`, the key for
+        /// maps).
         var: Ident,
+        /// Second loop variable: the element (arrays) or value (maps).
+        second: Option<Ident>,
         /// What is iterated.
         iter: ForIter,
         /// Loop body.
         body: Block,
+    },
+    /// `match value { pattern => body ... }`
+    Match {
+        /// The value matched against.
+        value: Expr,
+        /// Arms in order.
+        arms: Vec<MatchArm>,
     },
     /// `return [value]`
     Return(Option<Expr>),
@@ -319,6 +497,24 @@ impl Expr {
             ExprKind::MethodCall { receiver, args, .. } => receiver.height.max(max_height(args)),
             ExprKind::Field { object, .. } => object.height,
             ExprKind::Index { object, index } => object.height.max(index.height),
+            ExprKind::StructLit { fields, .. } => fields
+                .iter()
+                .filter_map(|(_, e)| e.as_ref().map(|e| e.height))
+                .max()
+                .unwrap_or(0),
+            ExprKind::Map(entries) => entries
+                .iter()
+                .map(|(k, v)| k.height.max(v.height))
+                .max()
+                .unwrap_or(0),
+            ExprKind::Format(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    FormatPart::Expr { expr, .. } => Some(expr.height),
+                    FormatPart::Lit(_) => None,
+                })
+                .max()
+                .unwrap_or(0),
         };
         Self {
             kind,
@@ -384,6 +580,32 @@ pub enum ExprKind {
     },
     /// `[a, b, c]`.
     Array(Vec<Expr>),
+    /// `Point { x: 1.0, y }` / `util.Point { ... }`.
+    StructLit {
+        /// The (possibly qualified) type name.
+        path: Vec<Ident>,
+        /// Field initializers; `None` is the shorthand `Point { x }` that
+        /// reads the variable `x`.
+        fields: Vec<(Ident, Option<Expr>)>,
+    },
+    /// `{key: value, ...}`.
+    Map(Vec<(Expr, Expr)>),
+    /// `f"text {expr} {x:.2}"`.
+    Format(Vec<FormatPart>),
+}
+
+/// A piece of a format string.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FormatPart {
+    /// Literal text.
+    Lit(String),
+    /// An interpolated expression with an optional precision (`{x:.2}`).
+    Expr {
+        /// The expression.
+        expr: Box<Expr>,
+        /// Digits after the decimal point for floats and vectors.
+        precision: Option<u8>,
+    },
 }
 
 #[cfg(test)]

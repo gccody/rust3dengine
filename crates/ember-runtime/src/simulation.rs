@@ -182,6 +182,12 @@ impl Simulation {
         self.scripts
             .call_all(&mut self.state, Hook::Update, &[Value::Float(dt)]);
         self.process_lifecycle();
+        // Messages are delivered after the lifecycle pass (new entities have
+        // run `on_start`, destroyed ones are gone); handlers may spawn or
+        // destroy entities, which a second pass takes care of.
+        if !self.state.messages.is_empty() && self.scripts.deliver_messages(&mut self.state) > 0 {
+            self.process_lifecycle();
+        }
         self.update_animation(dt);
         self.state.world.update_global_transforms();
         // Audio runs on real time: fades and menu sounds continue while the
@@ -534,6 +540,7 @@ impl Simulation {
         }
         self.state.instances.clear();
         self.state.pending_destroy.clear();
+        self.state.messages.clear();
         self.state.animation.clear_players();
         self.audio_started.clear();
         if let Err(e) = scene.load_into(&mut self.state.world) {
@@ -571,19 +578,17 @@ impl Simulation {
         self.scripts.hot_reload(&mut self.state, path, source)
     }
 
-    /// Re-reads every loaded script from the asset source and hot-reloads
-    /// the ones whose text changed. Returns the reloaded paths.
+    /// Re-reads every loaded script (and every script it imports) from the
+    /// asset source and hot-reloads the scripts whose text or imports
+    /// changed. Returns the reloaded paths.
     pub fn reload_changed_scripts(&mut self) -> Vec<String> {
         let mut reloaded = Vec::new();
-        for path in self.scripts.loaded_paths() {
-            let Ok(text) = self.state.assets.read_string(&path) else {
-                continue;
-            };
-            if self.scripts.cached_source(&path) != Some(text.as_str())
-                && self
-                    .scripts
-                    .hot_reload(&mut self.state, &path, &text)
-                    .is_ok()
+        let assets = Arc::clone(&self.state.assets);
+        for (path, text) in self.scripts.changed_scripts(assets.as_ref()) {
+            if self
+                .scripts
+                .hot_reload(&mut self.state, &path, &text)
+                .is_ok()
             {
                 reloaded.push(path);
             }

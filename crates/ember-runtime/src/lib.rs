@@ -15,6 +15,7 @@ pub mod export;
 pub mod hud;
 pub mod input_map;
 pub mod log;
+pub mod messages;
 pub mod physics_meshes;
 pub mod render;
 pub mod scripts;
@@ -23,6 +24,7 @@ pub mod state;
 pub mod window;
 
 pub use log::{EngineLog, LogEntry, LogLevel};
+pub use messages::MessageStats;
 pub use scripts::{Hook, ScriptDiagnostic, ScriptRuntime, ScriptStats};
 pub use simulation::{Simulation, active_camera};
 pub use state::{DebugLine, GameState};

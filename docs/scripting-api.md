@@ -25,6 +25,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
 | `fn on_destroy()` | Before the entity is destroyed (or the script is removed). |
 | `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
+| `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
 
 Script globals are per entity: each entity running the script has its own
 copy. `export var` globals appear in the editor inspector and can be
@@ -41,6 +42,79 @@ fn on_update(dt: float) {
 ```
 
 `self` is the entity the script runs on.
+
+## Sharing code: imports
+
+A script can import another script's functions, constants, structs and
+enums (see the [language reference](spark/spec.md#58-modules-and-imports)).
+Import paths are project asset paths of `.spk` files (`..` and absolute
+paths are rejected):
+
+```text
+// scripts/lib/combat.spk — a module: functions, constants and types only
+enum Hit { Damage(int), Heal(int) }
+struct Health { hp: int = 100 }
+const MAX_HP = 100
+
+// scripts/enemy.spk
+import "scripts/lib/combat.spk"           // used as `combat.*`
+var health = combat.Health { }
+fn on_message(hit: combat.Hit) {
+    match hit {
+        Damage(n) => health.hp -= n
+        Heal(n) => health.hp = math.min(health.hp + n, combat.MAX_HP)
+    }
+}
+```
+
+Modules are compiled into every script that imports them. Saving an
+imported file in the editor (or changing it on disk while playing)
+recompiles every script that imports it; running instances keep their state,
+and struct values whose layout changed keep the fields that still exist
+(new fields take their defaults; the log lists what changed).
+
+## Messages between entities
+
+Scripts talk to each other with typed messages instead of reading and
+writing each other's fields:
+
+| Call | Description |
+|------|-------------|
+| `target.send(value)` | Queue `value` for `target`'s `on_message`. Any value type except `unit`. |
+| `broadcast(value)` | Queue `value` for every script whose `on_message` accepts its type. |
+
+```spark
+enum Alarm { Raised(vec3), Cleared }
+
+fn on_collision(other: entity) {
+    if other.has_tag("player") { broadcast(Alarm.Raised(self.position)) }
+}
+
+fn on_message(msg: Alarm, from: entity) {
+    match msg {
+        Raised(where) => self.look_at(where)
+        Cleared => { }
+    }
+}
+```
+
+* A script declares the type it receives with its `on_message` parameter
+  (one type per script; use an enum, shared through an imported module, for
+  several kinds of messages). A message is delivered only to handlers of
+  exactly its type; unicast messages that no handler accepts are dropped
+  with a warning in the log.
+* **When:** messages are delivered once per frame, after every `on_update`
+  and the end-of-frame lifecycle pass (entities spawned this frame have run
+  `on_start`; entities destroyed this frame are gone), in the order they
+  were sent. Broadcasts reach scripts in ascending entity order. Messages
+  sent by `on_message` handlers are delivered in the same frame.
+* Messages to destroyed entities are dropped silently. The value is copied
+  when it is sent, so later changes by the sender are not seen.
+* **Budgets:** every `on_message` call has the normal per-hook instruction
+  budget; a script can send at most 1024 messages per hook call, and a frame
+  processes at most 4096 messages and 16384 deliveries (the rest are dropped
+  with a warning, so message loops cannot hang the game); at most 65536
+  messages wait for delivery at a time.
 
 ## Entities
 
