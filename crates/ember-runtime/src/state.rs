@@ -73,7 +73,9 @@ pub struct GameState {
     /// The project's named collision layers.
     pub(crate) collision_layers: CollisionLayers,
     pub(crate) entity_voices: HashMap<EntityId, VoiceId>,
-    pub(crate) model_cache: HashMap<String, Vec<crate::render::ModelNode>>,
+    pub(crate) model_cache: HashMap<String, crate::render::ModelLayout>,
+    /// Animation clip libraries and the playback state of every animator.
+    pub animation: crate::animation::Animations,
 }
 
 impl std::fmt::Debug for GameState {
@@ -122,6 +124,7 @@ impl GameState {
             collision_layers: CollisionLayers::default(),
             entity_voices: HashMap::new(),
             model_cache: HashMap::new(),
+            animation: crate::animation::Animations::default(),
         }
     }
 

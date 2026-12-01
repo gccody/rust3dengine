@@ -1059,6 +1059,7 @@ impl EditorCore {
     }
 }
 
+mod animation;
 #[cfg(test)]
 mod tests;
 

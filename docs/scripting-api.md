@@ -24,6 +24,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float)` | An impact: the contact force between a collider of this entity and `other` rose above the pair's `contact_force_threshold` (default 0: every new impact). `point` is the world-space contact point, `normal` the unit contact normal pointing from `other` towards this entity (the direction this entity is pushed), `impulse` the total impulse of the contact during that step (N·s, ≥ 0) — use it to scale impact sounds or damage. A steady resting contact does not repeat it, but a contact whose force drops to zero and rises again (a jittering stack) reports again — raise the collider's `contact_force_threshold` (`set_contact_threshold`) to hear only real impacts. Sensors never produce it. |
 | `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
 | `fn on_destroy()` | Before the entity is destroyed (or the script is removed). |
+| `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
 
 Script globals are per entity: each entity running the script has its own
 copy. `export var` globals appear in the editor inspector and can be
@@ -138,7 +139,7 @@ nothing matches; check with `e.valid()`.
 | `world.spawn(name: str)` | `entity` | Empty entity with a transform. |
 | `world.spawn_primitive(shape: str, position: vec3)` | `entity` | Entity with a primitive mesh. |
 | `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`). |
-| `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). |
+| `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). Skinned meshes get a `skin`; an animated model's root gets an `animator` (see [Animation](#animation)). |
 | `world.destroy(e: entity)` | | Destroy at the end of the frame (`on_destroy` runs; children too). `e.valid()` is false immediately. |
 | `world.find(name: str)` | `entity` | First entity with that name (invalid if none). |
 | `world.find_all(tag: str)` | `[entity]` | All entities with a tag. |
@@ -360,6 +361,90 @@ any reload cost.
 | `env.bloom_intensity()` / `env.set_bloom_intensity(v: float)` | `float` | Bloom strength. |
 
 Values must be finite; negative values are clamped to 0.
+
+## Animation
+
+Imported glTF models with animations get an `animator` component on their
+root entity (`world.spawn_model`, the editor's model import or the RPC
+`model.import`). Its clips are the glTF animations (translation, rotation,
+scale and morph-target weight channels; STEP, LINEAR and CUBICSPLINE
+interpolation). Call the methods below on the entity with the animator. Each
+frame the animators advance after every script's `on_update` and before world
+transforms are recomputed, so poses are deterministic under fixed stepping
+(`play.step`); bones written by a clip override script changes to the same
+property, other bones stay script-controlled.
+
+| Method / property | Returns | Description |
+|-------------------|---------|-------------|
+| `play_animation(clip: str)` | | Play a clip on the base layer from its start (hard cut). Loops according to the animator's `looping` (default true). |
+| `crossfade_animation(clip: str, duration: float)` | | Fade from whatever plays into `clip` over `duration` seconds (weights always sum to 1). Crossfading into the clip already playing keeps its time. |
+| `play_animation_layer(layer: int, clip: str, looping: bool, fade: float)` | | Play on layer 0–7 (`fade` 0 cuts). Higher layers blend over lower ones. |
+| `set_animation_layer(layer: int, weight: float, additive: bool)` | | Layer weight (0–1) and mode: override (blend towards the layer's pose) or additive (add the clip's motion relative to its first frame, e.g. breathing on top of walking). |
+| `stop_animation()` / `stop_animation_layer(layer: int)` | | Stop every layer / one layer (the pose stays where it is). |
+| `animation_time` | `float` | Base-layer clip time in seconds; setting it seeks (no events fire for the skipped time). |
+| `animation_speed` | `float` | Speed multiplier for every layer (negative plays backwards); stored in the component. |
+| `animation_length()` | `float` | Length of the base layer's clip (0 when idle). |
+| `animation_playing()` | `bool` | A layer plays a clip that has not finished (non-looping clips finish at their end and hold the last frame). |
+| `animation_clip()` | `str` | Name of the base layer's clip (`""` when idle). |
+| `animation_clips()` | `[str]` | Every clip of the model. |
+| `clip_length(clip: str)` | `float` | Length of a clip. |
+| `add_animation_event(clip: str, name: str, time: float)` | | Add an event marker; crossing it calls `on_animation_event(name)` on this entity. Markers can also be authored in the scene (`animator.events`). |
+| `root_motion` | `bool` | When on, the root node's horizontal motion moves this entity instead of the bone (`animator.root_node` picks the node; default: the topmost translated node). |
+| `set_morph_weight(index: int, weight: float)` / `morph_weight(index: int)` | `float` | Morph-target weights of a mesh entity (overridden by clips that animate them). |
+
+Events fire exactly once per crossing, in playback order, even when a long
+frame skips over several markers or loops; a marker at a frame boundary fires
+in one frame only. Only the current clip of each layer fires events (clips
+fading out do not). Unknown clips, layers outside 0–7 and non-finite numbers
+are errors that name the problem (unknown clips list the available ones).
+
+```spark
+export var steps: int = 0
+
+fn on_start() {
+    self.add_animation_event("walk", "step", 0.4)
+    self.crossfade_animation("walk", 0.25)
+}
+
+fn on_animation_event(name: str) {
+    if name == "step" {
+        steps += 1
+    }
+}
+
+fn on_update(dt: float) {
+    if input.key_pressed("Space") and self.animation_clip() == "walk" {
+        self.play_animation_layer(1, "wave", false, 0.2)
+    }
+}
+```
+
+## `tween`
+
+Easing curves for script-driven motion (UI, doors, cameras). `t` is clamped
+to 0–1; every curve starts at 0 and ends at 1 (`back` and `elastic`
+overshoot in between).
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `tween.ease(curve: str, t: float)` | `float` | Eased progress. |
+| `tween.float(a: float, b: float, t: float, curve: str)` | `float` | `a + (b - a) * ease(t)`. |
+| `tween.vec3(a: vec3, b: vec3, t: float, curve: str)` | `vec3` | Eased vector interpolation. |
+| `tween.quat(a: quat, b: quat, t: float, curve: str)` | `quat` | Eased shortest-path rotation (extrapolates for overshooting curves). |
+| `tween.easings()` | `[str]` | Every curve name. |
+
+Curves: `linear`, `smoothstep`, and `quad`, `cubic`, `quart`, `quint`,
+`sine`, `expo`, `circ`, `back`, `elastic`, `bounce`, each as `_in`, `_out`
+and `_in_out` (e.g. `quad_out`, `bounce_in_out`).
+
+```spark
+var t = 0.0
+
+fn on_update(dt: float) {
+    t += dt / 0.8
+    self.position = tween.vec3(vec3(0, 0, 0), vec3(0, 3, 0), t, "back_out")
+}
+```
 
 ## `scene`, `game`, `debug`
 

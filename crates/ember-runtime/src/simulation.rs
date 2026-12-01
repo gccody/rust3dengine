@@ -145,6 +145,7 @@ impl Simulation {
         self.scripts
             .call_all(&mut self.state, Hook::Update, &[Value::Float(dt)]);
         self.process_lifecycle();
+        self.update_animation(dt);
         self.state.world.update_global_transforms();
         self.sync_audio(dt);
         self.state.input.end_frame();
@@ -159,6 +160,27 @@ impl Simulation {
         for _ in 0..frames {
             self.frame(dt);
         }
+    }
+
+    /// Advances the animators (after `on_update`, before global transforms are refreshed)
+    /// and delivers the animation events they crossed to `on_animation_event`.
+    fn update_animation(&mut self, dt: f64) {
+        let events = crate::animation::update(&mut self.state, dt);
+        if events.is_empty() {
+            return;
+        }
+        for (id, name) in events {
+            if self.state.is_alive(id) {
+                self.scripts.call(
+                    &mut self.state,
+                    id,
+                    Hook::AnimationEvent,
+                    &[Value::str(&name)],
+                );
+            }
+        }
+        // Entities spawned or destroyed by event handlers settle in the same frame.
+        self.process_lifecycle();
     }
 
     fn fixed_step(&mut self) {
@@ -477,6 +499,7 @@ impl Simulation {
         self.state.entity_voices.clear();
         self.state.instances.clear();
         self.state.pending_destroy.clear();
+        self.state.animation.clear_players();
         self.audio_started.clear();
         if let Err(e) = scene.load_into(&mut self.state.world) {
             self.state

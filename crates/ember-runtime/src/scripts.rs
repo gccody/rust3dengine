@@ -61,6 +61,8 @@ pub enum Hook {
     Contact,
     /// `on_joint_break(other)`
     JointBreak,
+    /// `on_animation_event(name)`
+    AnimationEvent,
 }
 
 /// Accumulated cost of one script's hooks, for profiling by measurement
@@ -87,6 +89,7 @@ pub struct ScriptRuntime {
     hooks: StandardHooks,
     on_contact: HookId,
     on_joint_break: HookId,
+    on_animation_event: HookId,
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     last_errors: HashMap<EntityId, String>,
@@ -126,6 +129,9 @@ impl ScriptRuntime {
         };
         let on_contact = hook("on_contact")?;
         let on_joint_break = hook("on_joint_break")?;
+        let on_animation_event = registry
+            .hook_id(crate::bindings_animation::ANIMATION_EVENT_HOOK)
+            .ok_or_else(|| "the on_animation_event hook is not registered".to_string())?;
         let vm = Vm::with_config(VmConfig {
             instruction_budget: Some(budget),
             ..VmConfig::default()
@@ -135,6 +141,7 @@ impl ScriptRuntime {
             hooks,
             on_contact,
             on_joint_break,
+            on_animation_event,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -238,6 +245,7 @@ impl ScriptRuntime {
             Hook::Destroy => self.hooks.on_destroy,
             Hook::Contact => self.on_contact,
             Hook::JointBreak => self.on_joint_break,
+            Hook::AnimationEvent => self.on_animation_event,
         }
     }
 

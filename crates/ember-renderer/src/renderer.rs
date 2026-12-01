@@ -1,4 +1,9 @@
 //! The [`Renderer`]: resource management and the per-frame render graph.
+//!
+//! Deformed (skinned or morphed) draws copy their joint palette and morph weights into two
+//! per-frame storage buffers; their culling bounds are derived from per-joint bounds of the
+//! mesh transformed by the palette and grown by the weighted morph displacements, so animated
+//! meshes are never culled while visible.
 
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -8,27 +13,33 @@ use wgpu::util::DeviceExt;
 
 use crate::context::GpuContext;
 use crate::error::RenderError;
-use crate::frame::{AlphaMode, FrameDesc, MaterialParams, MeshHandle, TextureHandle};
-use crate::gltf_import::{GltfMaterial, parse_gltf};
+use crate::frame::{
+    AlphaMode, DrawItem, FrameDesc, MaterialKey, MaterialParams, MeshHandle, TextureHandle,
+};
+use crate::gltf_import::{GltfAnimation, GltfMaterial, GltfSkin, parse_gltf};
 use crate::gpu_util::{self, GpuTexture, LDR_FORMAT, MipGenerator};
 use crate::ibl::{Environment, EnvironmentOptions, IblGenerator};
 use crate::image_data::{ProceduralSky, RgbaF32Image, decode_hdr, decode_rgba8};
 use crate::math::Frustum;
-use crate::mesh::{Aabb, MeshData};
+use crate::mesh::{Aabb, MeshData, SkinVertex};
 use crate::pipelines::{OutputPipelines, Pipelines, Samplers};
 use crate::pool::Pool;
 use crate::shadow::{Cascade, CascadeParams, MAX_CASCADES, compute_cascades};
 use crate::targets::{Readback, ShadowMap, TargetBuffers, Targets};
 use crate::uniforms::{
     Batch, GpuDraw, LightsUniform, LineVertex, Params4, SSAO_SAMPLES, SortItem, SsaoUniform,
-    ViewUniform, build_batches, clamp_radiance, merge_batches, select_point_lights, ssao_kernel,
-    ssao_noise,
+    UvTransformUniform, ViewUniform, build_batches, clamp_radiance, merge_batches,
+    select_point_lights, ssao_kernel, ssao_noise,
 };
 
 /// Number of view uniform slots: main camera + one per shadow cascade.
 const VIEW_SLOTS: u64 = 1 + MAX_CASCADES as u64;
 /// Resolution of the procedural sky panorama.
 const PROCEDURAL_SKY_SIZE: (u32, u32) = (256, 128);
+/// Largest joint palette accepted for one draw.
+const MAX_DRAW_JOINTS: u32 = 1 << 16;
+/// Morph weights are clamped to `[-MAX_MORPH_WEIGHT, MAX_MORPH_WEIGHT]`.
+const MAX_MORPH_WEIGHT: f32 = 16.0;
 
 /// A node of an imported glTF model.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +56,11 @@ pub struct ImportedNode {
     pub scale: Vec3,
     /// Meshes drawn at this node with their materials (one entry per glTF primitive).
     pub primitives: Vec<(MeshHandle, MaterialParams)>,
+    /// Index into [`ImportedModel::skins`] when the node's mesh is skinned (with a valid
+    /// skin).
+    pub skin: Option<usize>,
+    /// Default morph-target weights of the node's mesh (empty without morph targets).
+    pub weights: Vec<f32>,
 }
 
 impl ImportedNode {
@@ -64,6 +80,10 @@ pub struct ImportedModel {
     pub meshes: Vec<MeshHandle>,
     /// Every texture created by the import (for [`Renderer::destroy_texture`]).
     pub textures: Vec<TextureHandle>,
+    /// Skins (joint node indices and inverse bind matrices).
+    pub skins: Vec<GltfSkin>,
+    /// Animations, as raw keyframes (the renderer does not play them).
+    pub animations: Vec<GltfAnimation>,
 }
 
 impl ImportedModel {
@@ -141,6 +161,81 @@ struct GpuMesh {
     index: Option<wgpu::Buffer>,
     index_count: u32,
     aabb: Option<Aabb>,
+    /// Deformation resources (`None` for rigid meshes).
+    deform: Option<GpuDeform>,
+}
+
+/// GPU resources and culling data of a skinned and/or morphed mesh.
+#[derive(Debug)]
+struct GpuDeform {
+    /// Joint indices and weights (all zero for meshes that are only morphed).
+    skin_stream: wgpu::Buffer,
+    /// Group 3: the morph-target deltas (a dummy buffer without morph targets).
+    group: wgpu::BindGroup,
+    /// Whether the mesh has real skin attributes.
+    skinned: bool,
+    morph_targets: u32,
+    /// Bind-pose bounds of the vertices influenced by each joint.
+    joint_bounds: Vec<(u16, Aabb)>,
+    /// Bounds of vertices without joint weights.
+    unbound: Option<Aabb>,
+    /// Largest absolute displacement of each morph target.
+    morph_extents: Vec<Vec3>,
+}
+
+impl GpuDeform {
+    /// Mesh-space bounds of the deformed mesh for a palette and morph weights.
+    fn bounds(&self, base: Aabb, palette: &[[[f32; 4]; 4]], weights: &[f32]) -> Aabb {
+        deformed_bounds(
+            &DeformBounds {
+                joint_bounds: &self.joint_bounds,
+                unbound: self.unbound,
+                morph_extents: &self.morph_extents,
+            },
+            base,
+            palette,
+            weights,
+        )
+    }
+}
+
+/// Culling data of a deformable mesh.
+struct DeformBounds<'a> {
+    joint_bounds: &'a [(u16, Aabb)],
+    unbound: Option<Aabb>,
+    morph_extents: &'a [Vec3],
+}
+
+/// Conservative mesh-space bounds of a deformed mesh: every vertex is a convex combination of
+/// its joints' transforms applied to it, so the union of each joint's (morph-grown) bind-pose
+/// box transformed by that joint's palette matrix contains it.
+fn deformed_bounds(
+    data: &DeformBounds<'_>,
+    base: Aabb,
+    palette: &[[[f32; 4]; 4]],
+    weights: &[f32],
+) -> Aabb {
+    let grow: Vec3 = data
+        .morph_extents
+        .iter()
+        .zip(weights)
+        .map(|(e, w)| *e * w.abs())
+        .sum();
+    let expand = |b: Aabb| Aabb {
+        min: b.min - grow,
+        max: b.max + grow,
+    };
+    if palette.is_empty() || data.joint_bounds.is_empty() {
+        return expand(base);
+    }
+    let last = palette.len() - 1;
+    let mut out = data.unbound.map(expand);
+    for (joint, b) in data.joint_bounds {
+        let m = Mat4::from_cols_array_2d(&palette[usize::from(*joint).min(last)]);
+        let t = expand(*b).transformed(&m);
+        out = Some(out.map_or(t, |o| o.union(&t)));
+    }
+    out.unwrap_or_else(|| expand(base))
 }
 
 /// Buffer that grows (power of two) when more space is needed.
@@ -202,8 +297,14 @@ struct Scratch {
     casters: Vec<(SortItem, Aabb)>,
     cascade_items: Vec<SortItem>,
     lines: Vec<LineVertex>,
-    material_keys: Vec<[Option<TextureHandle>; 5]>,
-    material_lookup: HashMap<[Option<TextureHandle>; 5], usize>,
+    material_keys: Vec<MaterialKey>,
+    material_lookup: HashMap<MaterialKey, usize>,
+    /// Joint palettes of this frame's deformed draws.
+    joints: Vec<[[f32; 4]; 4]>,
+    /// Morph weights of this frame's deformed draws.
+    morph_weights: Vec<f32>,
+    /// Whether any visible or shadow-casting draw is deformed.
+    any_deformed: bool,
 }
 
 /// The wgpu renderer. See the crate documentation for an overview.
@@ -222,12 +323,17 @@ pub struct Renderer {
     flat_normal: GpuTexture,
     black_view: wgpu::TextureView,
     noise_view: wgpu::TextureView,
-    material_groups: HashMap<[Option<TextureHandle>; 5], wgpu::BindGroup>,
+    material_groups: HashMap<MaterialKey, wgpu::BindGroup>,
+    /// Group 3 for meshes that are skinned but not morphed.
+    empty_deform_group: wgpu::BindGroup,
+    warned_bad_deform: bool,
 
     view_buffer: wgpu::Buffer,
     view_stride: u64,
     draw_buffer: GrowBuffer,
     instance_buffer: GrowBuffer,
+    joint_buffer: GrowBuffer,
+    morph_weight_buffer: GrowBuffer,
     line_buffer: GrowBuffer,
     lights_buffer: wgpu::Buffer,
     ssao_buffer: wgpu::Buffer,
@@ -338,14 +444,34 @@ impl Renderer {
             64 * size_of::<GpuDraw>() as u64,
         );
         let instance_buffer = GrowBuffer::new(device, "instance indices", storage, 1024);
+        let joint_buffer = GrowBuffer::new(device, "joint matrices", storage, 64 * 64);
+        let morph_weight_buffer = GrowBuffer::new(device, "morph weights", storage, 1024);
         let line_buffer = GrowBuffer::new(device, "debug lines", wgpu::BufferUsages::VERTEX, 4096);
         let view_group = Self::create_view_group(
             device,
             &pipelines,
-            &view_buffer,
-            &draw_buffer.buffer,
-            &instance_buffer.buffer,
+            &ViewBuffers {
+                view: &view_buffer,
+                draws: &draw_buffer.buffer,
+                instances: &instance_buffer.buffer,
+                joints: &joint_buffer.buffer,
+                morph_weights: &morph_weight_buffer.buffer,
+            },
         );
+        let empty_deform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("empty morph deltas"),
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let empty_deform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("empty deform group"),
+            layout: &pipelines.deform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: empty_deform.as_entire_binding(),
+            }],
+        });
 
         let ssao_buffer = uniform_buffer(device, "ssao params", size_of::<SsaoUniform>() as u64);
         let params4 = size_of::<Params4>() as u64;
@@ -362,10 +488,14 @@ impl Renderer {
             black_view,
             noise_view,
             material_groups: HashMap::new(),
+            empty_deform_group,
+            warned_bad_deform: false,
             view_buffer,
             view_stride,
             draw_buffer,
             instance_buffer,
+            joint_buffer,
+            morph_weight_buffer,
             line_buffer,
             lights_buffer: uniform_buffer(device, "lights", size_of::<LightsUniform>() as u64),
             ssao_buffer,
@@ -398,9 +528,7 @@ impl Renderer {
     fn create_view_group(
         device: &wgpu::Device,
         pipelines: &Pipelines,
-        view: &wgpu::Buffer,
-        draws: &wgpu::Buffer,
-        instances: &wgpu::Buffer,
+        buffers: &ViewBuffers<'_>,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("view bind group"),
@@ -409,18 +537,26 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: view,
+                        buffer: buffers.view,
                         offset: 0,
                         size: wgpu::BufferSize::new(size_of::<ViewUniform>() as u64),
                     }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: draws.as_entire_binding(),
+                    resource: buffers.draws.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: instances.as_entire_binding(),
+                    resource: buffers.instances.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: buffers.joints.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: buffers.morph_weights.as_entire_binding(),
                 },
             ],
         })
@@ -442,6 +578,7 @@ impl Renderer {
                     index: None,
                     index_count: 0,
                     aabb: None,
+                    deform: None,
                 })
             }
         }
@@ -464,6 +601,11 @@ impl Renderer {
         }
         let index_count = u32::try_from(data.indices.len())
             .map_err(|_| RenderError::LimitExceeded("more than u32::MAX indices".into()))?;
+        let deform = if data.is_deformable() && !data.indices.is_empty() {
+            Some(self.create_deform(ctx, data)?)
+        } else {
+            None
+        };
         let (vertex, index) = if data.indices.is_empty() {
             (None, None)
         } else {
@@ -495,7 +637,77 @@ impl Renderer {
                 index_count
             },
             aabb: data.aabb(),
+            deform,
         }))
+    }
+
+    /// Uploads the skin stream and morph deltas of a deformable mesh.
+    fn create_deform(&self, ctx: &GpuContext, data: &MeshData) -> Result<GpuDeform, RenderError> {
+        let device = &ctx.device;
+        let count = data.vertices.len();
+        let targets = data.morph_targets.len();
+        let limits = device.limits();
+        let delta_bytes = (count as u64)
+            .saturating_mul(targets as u64)
+            .saturating_mul(32);
+        if delta_bytes > limits.max_storage_buffer_binding_size
+            || delta_bytes > limits.max_buffer_size
+        {
+            return Err(RenderError::LimitExceeded(format!(
+                "{targets} morph targets of {count} vertices need {delta_bytes} bytes, \
+                 more than the device allows in one storage buffer"
+            )));
+        }
+        let skin_stream: Vec<SkinVertex> = data
+            .skin
+            .clone()
+            .unwrap_or_else(|| vec![SkinVertex::default(); count]);
+        let skin_stream = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mesh skin stream"),
+            contents: bytemuck::cast_slice(&skin_stream),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let group = if targets == 0 {
+            self.empty_deform_group.clone()
+        } else {
+            // [vertex][target][position, normal] so the shader needs no vertex count.
+            let mut deltas: Vec<[f32; 4]> = Vec::with_capacity(count * targets * 2);
+            for v in 0..count {
+                for t in &data.morph_targets {
+                    let p = t.positions.get(v).copied().unwrap_or_default();
+                    let n = t.normals.get(v).copied().unwrap_or_default();
+                    deltas.push([p[0], p[1], p[2], 0.0]);
+                    deltas.push([n[0], n[1], n[2], 0.0]);
+                }
+            }
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("morph deltas"),
+                contents: bytemuck::cast_slice(&deltas),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("morph delta group"),
+                layout: &self.pipelines.deform_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            })
+        };
+        let (joint_bounds, unbound) = data.joint_bounds();
+        Ok(GpuDeform {
+            skin_stream,
+            group,
+            skinned: data.skin.is_some(),
+            morph_targets: targets as u32,
+            joint_bounds,
+            unbound,
+            morph_extents: data
+                .morph_targets
+                .iter()
+                .map(crate::mesh::MorphTarget::max_displacement)
+                .collect(),
+        })
     }
 
     fn insert_mesh(&mut self, mesh: GpuMesh) -> MeshHandle {
@@ -566,7 +778,7 @@ impl Renderer {
             .is_some();
         if removed {
             self.material_groups
-                .retain(|key, _| !key.contains(&Some(texture)));
+                .retain(|key, _| !key.textures.contains(&Some(texture)));
         }
         removed
     }
@@ -645,6 +857,7 @@ impl Renderer {
             emissive_texture: m.emissive_texture.and_then(|i| textures.get(i).copied()),
             double_sided: m.double_sided,
             alpha_mode: m.alpha_mode,
+            uv_transforms: m.uv_transforms,
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);
         let materials: Vec<MaterialParams> = scene
@@ -679,8 +892,12 @@ impl Renderer {
                     .mesh
                     .and_then(|m| mesh_primitives.get(m).cloned())
                     .unwrap_or_default(),
+                skin: n.skin,
+                weights: n.weights.clone(),
             })
             .collect();
+        model.skins = scene.skins.clone();
+        model.animations = scene.animations.clone();
         Ok(())
     }
 
@@ -1017,17 +1234,28 @@ impl Renderer {
             .map_or_else(|| fallback.view.clone(), |t| t.view.clone())
     }
 
-    fn ensure_material_group(&mut self, device: &wgpu::Device, key: [Option<TextureHandle>; 5]) {
+    fn ensure_material_group(
+        &mut self,
+        device: &wgpu::Device,
+        key: MaterialKey,
+        uv: &UvTransformUniform,
+    ) {
         if self.material_groups.contains_key(&key) {
             return;
         }
+        let t = key.textures;
         let views = [
-            self.texture_view(key[0], &self.white),
-            self.texture_view(key[1], &self.white),
-            self.texture_view(key[2], &self.flat_normal),
-            self.texture_view(key[3], &self.white),
-            self.texture_view(key[4], &self.white),
+            self.texture_view(t[0], &self.white),
+            self.texture_view(t[1], &self.white),
+            self.texture_view(t[2], &self.flat_normal),
+            self.texture_view(t[3], &self.white),
+            self.texture_view(t[4], &self.white),
         ];
+        let uv_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("material uv transforms"),
+            contents: bytemuck::bytes_of(uv),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views
             .iter()
             .enumerate()
@@ -1039,6 +1267,10 @@ impl Renderer {
         entries.push(wgpu::BindGroupEntry {
             binding: 5,
             resource: wgpu::BindingResource::Sampler(&self.samplers.material),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 6,
+            resource: uv_buffer.as_entire_binding(),
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material bind group"),
@@ -1102,6 +1334,9 @@ impl Renderer {
 
         let (main_batches, transparent_batches) =
             self.collect_draws(device, frame, &view, shadows_active, scratch);
+        if scratch.any_deformed {
+            self.pipelines.ensure_deformed(device);
+        }
         let mut cascades = Vec::new();
         let mut cascade_batches = Vec::new();
         if let (true, Some(dir)) = (shadows_active, sun_dir) {
@@ -1184,6 +1419,19 @@ impl Renderer {
         scratch.casters.clear();
         scratch.material_keys.clear();
         scratch.material_lookup.clear();
+        scratch.joints.clear();
+        scratch.morph_weights.clear();
+        scratch.any_deformed = false;
+        let mut uv_uniforms: Vec<UvTransformUniform> = Vec::new();
+        let mut bad_deform = false;
+        // The per-frame palette and weight buffers are bound whole: keep them within the
+        // device's storage binding limit; half of it, because they grow to the next power of
+        // two (draws beyond it render undeformed).
+        let binding_limit = device.limits().max_storage_buffer_binding_size as usize;
+        let capacity = DeformCapacity {
+            joints: binding_limit / size_of::<[[f32; 4]; 4]>() / 2,
+            weights: binding_limit / size_of::<f32>() / 2,
+        };
         for item in frame.draws {
             let Some(mesh) = self.meshes.get(item.mesh.index, item.mesh.generation) else {
                 continue;
@@ -1192,12 +1440,32 @@ impl Renderer {
             if mesh.index_count == 0 || !item.transform.is_finite() {
                 continue;
             }
-            let world = aabb.transformed(&item.transform);
+            let mut gpu_draw = GpuDraw::new(item);
+            let (local, deformed) = match (&mesh.deform, item.deform) {
+                (Some(deform), Some(_)) => {
+                    match Self::prepare_deform(frame, item, deform, aabb, scratch, capacity) {
+                        // Nothing to skin or morph (e.g. an empty palette): rigid.
+                        Some((_, [_, 0, _, 0])) => (aabb, false),
+                        Some((bounds, words)) => {
+                            gpu_draw.deform = words;
+                            (bounds, true)
+                        }
+                        None => {
+                            bad_deform = true;
+                            (aabb, false)
+                        }
+                    }
+                }
+                _ => (aabb, false),
+            };
+            scratch.any_deformed |= deformed;
+            let world = local.transformed(&item.transform);
             let draw_index = scratch.draws.len() as u32;
-            scratch.draws.push(GpuDraw::new(item));
-            let key = item.material.texture_key();
+            scratch.draws.push(gpu_draw);
+            let key = item.material.material_key();
             let material = *scratch.material_lookup.entry(key).or_insert_with(|| {
                 scratch.material_keys.push(key);
+                uv_uniforms.push(UvTransformUniform::new(&item.material.uv_transforms));
                 scratch.material_keys.len() - 1
             });
             let blend = item.material.alpha_mode == AlphaMode::Blend;
@@ -1206,6 +1474,7 @@ impl Renderer {
                 double_sided: item.material.double_sided,
                 mirrored: Mat3::from_mat4(item.transform).determinant() < 0.0,
                 masked,
+                deformed,
                 material,
                 mesh: item.mesh.index as usize,
                 draw: draw_index,
@@ -1230,8 +1499,14 @@ impl Renderer {
                 scratch.casters.push((caster, world));
             }
         }
-        for &key in &scratch.material_keys {
-            self.ensure_material_group(device, key);
+        if bad_deform && !self.warned_bad_deform {
+            self.warned_bad_deform = true;
+            log::warn!(
+                "draws with out-of-range or non-finite joint matrices (or beyond the per-frame deformation capacity) were rendered undeformed"
+            );
+        }
+        for (key, uv) in scratch.material_keys.iter().zip(&uv_uniforms) {
+            self.ensure_material_group(device, *key, uv);
         }
         let main = build_batches(&mut scratch.visible, &mut scratch.instances);
         // Back to front; ties keep submission order so the result is deterministic.
@@ -1246,6 +1521,78 @@ impl Renderer {
         (main, transparent)
     }
 
+    /// Copies a draw's joint palette and morph weights into the frame buffers. Returns the
+    /// deformed mesh-space bounds and the draw's deform words, or `None` when the joint range
+    /// is invalid or the frame's buffers are full (the draw then renders undeformed).
+    fn prepare_deform(
+        frame: &FrameDesc<'_>,
+        item: &DrawItem,
+        deform: &GpuDeform,
+        aabb: Aabb,
+        scratch: &mut Scratch,
+        capacity: DeformCapacity,
+    ) -> Option<(Aabb, [u32; 4])> {
+        let request = item.deform?;
+        let joints_needed = if deform.skinned {
+            request.joint_count as usize
+        } else {
+            0
+        };
+        if scratch.joints.len() + joints_needed > capacity.joints
+            || scratch.morph_weights.len() + deform.morph_targets as usize > capacity.weights
+        {
+            return None;
+        }
+        let joint_offset = scratch.joints.len();
+        let mut joint_count = 0;
+        if deform.skinned && request.joint_count > 0 {
+            if request.joint_count > MAX_DRAW_JOINTS {
+                return None;
+            }
+            let start = request.joint_offset as usize;
+            let end = start.checked_add(request.joint_count as usize)?;
+            let palette = frame.joint_matrices.get(start..end)?;
+            if !palette.iter().all(Mat4::is_finite) {
+                return None;
+            }
+            scratch
+                .joints
+                .extend(palette.iter().map(Mat4::to_cols_array_2d));
+            joint_count = request.joint_count;
+        }
+        let weight_offset = scratch.morph_weights.len();
+        let targets = deform.morph_targets as usize;
+        if targets > 0 {
+            let start = request.weight_offset as usize;
+            let given = start
+                .checked_add(request.weight_count as usize)
+                .and_then(|end| frame.morph_weights.get(start..end))
+                .unwrap_or(&[]);
+            scratch.morph_weights.extend((0..targets).map(|i| {
+                let w = given.get(i).copied().unwrap_or(0.0);
+                if w.is_finite() {
+                    w.clamp(-MAX_MORPH_WEIGHT, MAX_MORPH_WEIGHT)
+                } else {
+                    0.0
+                }
+            }));
+        }
+        let bounds = deform.bounds(
+            aabb,
+            &scratch.joints[joint_offset..],
+            &scratch.morph_weights[weight_offset..],
+        );
+        Some((
+            bounds,
+            [
+                joint_offset as u32,
+                joint_count,
+                weight_offset as u32,
+                deform.morph_targets,
+            ],
+        ))
+    }
+
     fn material_group(&self, scratch: &Scratch, material: usize) -> &wgpu::BindGroup {
         self.material_groups
             .get(&scratch.material_keys[material])
@@ -1256,24 +1603,38 @@ impl Renderer {
         let (device, queue) = (&ctx.device, &ctx.queue);
         let draw_bytes: &[u8] = bytemuck::cast_slice(&scratch.draws);
         let instance_bytes: &[u8] = bytemuck::cast_slice(&scratch.instances);
+        let joint_bytes: &[u8] = bytemuck::cast_slice(&scratch.joints);
+        let weight_bytes: &[u8] = bytemuck::cast_slice(&scratch.morph_weights);
         let grew_draws = self.draw_buffer.ensure(device, draw_bytes.len() as u64);
         let grew_instances = self
             .instance_buffer
             .ensure(device, instance_bytes.len() as u64);
-        if grew_draws || grew_instances {
+        let grew_joints = self.joint_buffer.ensure(device, joint_bytes.len() as u64);
+        let grew_weights = self
+            .morph_weight_buffer
+            .ensure(device, weight_bytes.len() as u64);
+        if grew_draws || grew_instances || grew_joints || grew_weights {
             self.view_group = Self::create_view_group(
                 device,
                 &self.pipelines,
-                &self.view_buffer,
-                &self.draw_buffer.buffer,
-                &self.instance_buffer.buffer,
+                &ViewBuffers {
+                    view: &self.view_buffer,
+                    draws: &self.draw_buffer.buffer,
+                    instances: &self.instance_buffer.buffer,
+                    joints: &self.joint_buffer.buffer,
+                    morph_weights: &self.morph_weight_buffer.buffer,
+                },
             );
         }
-        if !draw_bytes.is_empty() {
-            queue.write_buffer(&self.draw_buffer.buffer, 0, draw_bytes);
-        }
-        if !instance_bytes.is_empty() {
-            queue.write_buffer(&self.instance_buffer.buffer, 0, instance_bytes);
+        for (buffer, bytes) in [
+            (&self.draw_buffer.buffer, draw_bytes),
+            (&self.instance_buffer.buffer, instance_bytes),
+            (&self.joint_buffer.buffer, joint_bytes),
+            (&self.morph_weight_buffer.buffer, weight_bytes),
+        ] {
+            if !bytes.is_empty() {
+                queue.write_buffer(buffer, 0, bytes);
+            }
         }
     }
 
@@ -1495,15 +1856,17 @@ impl Renderer {
             });
             let offset = (self.view_stride * (i as u64 + 1)) as u32;
             pass.set_bind_group(0, &self.view_group, &[offset]);
-            let mut current_masked: Option<bool> = None;
+            let mut current: Option<(bool, bool)> = None;
             for batch in batches {
-                if current_masked != Some(batch.masked) {
+                let state = (batch.masked, batch.deformed);
+                if current != Some(state) {
+                    let set = self.pipelines.mesh(batch.deformed);
                     pass.set_pipeline(if batch.masked {
-                        &self.pipelines.shadow_mask
+                        &set.shadow_mask
                     } else {
-                        &self.pipelines.shadow
+                        &set.shadow
                     });
-                    current_masked = Some(batch.masked);
+                    current = Some(state);
                 }
                 if batch.masked {
                     pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
@@ -1544,14 +1907,15 @@ impl Renderer {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.view_group, &[0]);
-        let mut current: Option<(bool, usize)> = None;
+        let mut current: Option<(bool, bool, usize)> = None;
         for batch in &plan.main_batches {
-            let state = (batch.masked, batch.variant());
+            let state = (batch.masked, batch.deformed, batch.variant());
             if current != Some(state) {
+                let set = self.pipelines.mesh(batch.deformed);
                 pass.set_pipeline(if batch.masked {
-                    &self.pipelines.prepass_mask[batch.variant()]
+                    &set.prepass_mask[batch.variant()]
                 } else {
-                    &self.pipelines.prepass[batch.variant()]
+                    &set.prepass[batch.variant()]
                 });
                 current = Some(state);
             }
@@ -1627,12 +1991,12 @@ impl Renderer {
         });
         pass.set_bind_group(0, &self.view_group, &[0]);
         pass.set_bind_group(2, lighting_group, &[]);
-        let mut current_pipeline: Option<usize> = None;
+        let mut current_pipeline: Option<(bool, usize)> = None;
         let mut current_material: Option<usize> = None;
         for batch in &plan.main_batches {
-            if current_pipeline != Some(batch.variant()) {
-                pass.set_pipeline(&self.pipelines.main[batch.variant()]);
-                current_pipeline = Some(batch.variant());
+            if current_pipeline != Some((batch.deformed, batch.variant())) {
+                pass.set_pipeline(&self.pipelines.mesh(batch.deformed).main[batch.variant()]);
+                current_pipeline = Some((batch.deformed, batch.variant()));
             }
             if current_material != Some(batch.material) {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
@@ -1647,12 +2011,12 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         // Alpha-blended surfaces last, back to front over the opaque scene and the sky.
-        let mut current_pipeline: Option<usize> = None;
+        let mut current_pipeline: Option<(bool, usize)> = None;
         let mut current_material: Option<usize> = None;
         for batch in &plan.transparent_batches {
-            if current_pipeline != Some(batch.variant()) {
-                pass.set_pipeline(&self.pipelines.blend[batch.variant()]);
-                current_pipeline = Some(batch.variant());
+            if current_pipeline != Some((batch.deformed, batch.variant())) {
+                pass.set_pipeline(&self.pipelines.mesh(batch.deformed).blend[batch.variant()]);
+                current_pipeline = Some((batch.deformed, batch.variant()));
             }
             if current_material != Some(batch.material) {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
@@ -1778,6 +2142,13 @@ impl Renderer {
         let (Some(vertex), Some(index)) = (&mesh.vertex, &mesh.index) else {
             return;
         };
+        if batch.deformed {
+            let (Some(deform), Some(_)) = (&mesh.deform, &self.pipelines.deformed) else {
+                return;
+            };
+            pass.set_vertex_buffer(1, deform.skin_stream.slice(..));
+            pass.set_bind_group(3, &deform.group, &[]);
+        }
         pass.set_vertex_buffer(0, vertex.slice(..));
         pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(
@@ -1786,6 +2157,22 @@ impl Renderer {
             batch.first..batch.first + batch.count,
         );
     }
+}
+
+/// How many joint matrices and morph weights one frame may upload.
+#[derive(Clone, Copy, Debug)]
+struct DeformCapacity {
+    joints: usize,
+    weights: usize,
+}
+
+/// The buffers bound in the view bind group (group 0).
+struct ViewBuffers<'a> {
+    view: &'a wgpu::Buffer,
+    draws: &'a wgpu::Buffer,
+    instances: &'a wgpu::Buffer,
+    joints: &'a wgpu::Buffer,
+    morph_weights: &'a wgpu::Buffer,
 }
 
 /// Everything the pass encoders need, produced by [`Renderer::prepare_frame`].
@@ -1916,6 +2303,8 @@ mod tests {
             rotation: Quat::IDENTITY,
             scale: Vec3::ONE,
             primitives: vec![],
+            skin: None,
+            weights: vec![],
         };
         // Child listed before its parent.
         let model = ImportedModel {
@@ -1955,6 +2344,8 @@ mod tests {
                     rotation: Quat::IDENTITY,
                     scale: Vec3::ONE,
                     primitives: vec![],
+                    skin: None,
+                    weights: vec![],
                 })
                 .collect(),
             ..ImportedModel::default()
@@ -1990,6 +2381,39 @@ mod tests {
         odd.nodes[0].parent = Some(99);
         odd.nodes[1].parent = Some(1);
         assert!(odd.world_transforms().iter().all(|w| w.w_axis.x == 1.0));
+    }
+
+    #[test]
+    fn deformed_bounds_follow_joints_and_morphs() {
+        let base = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 2.0, 1.0));
+        let joint_bounds = [
+            (0u16, Aabb::new(Vec3::ZERO, Vec3::ONE)),
+            (1u16, Aabb::new(Vec3::Y, Vec3::new(1.0, 2.0, 1.0))),
+        ];
+        let data = DeformBounds {
+            joint_bounds: &joint_bounds,
+            unbound: None,
+            morph_extents: &[Vec3::new(0.5, 0.0, 0.0)],
+        };
+        let id = Mat4::IDENTITY.to_cols_array_2d();
+        // Bind pose: the union of the joint boxes is the mesh box.
+        assert_eq!(deformed_bounds(&data, base, &[id, id], &[]), base);
+        // Joint 1 moved 10 units: its vertices' box moves along.
+        let moved = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)).to_cols_array_2d();
+        let b = deformed_bounds(&data, base, &[id, moved], &[]);
+        assert!(b.contains(Vec3::new(11.0, 2.0, 1.0)) && b.contains(Vec3::ZERO));
+        // Morph weights grow the box by the weighted displacement (negative weights too).
+        let b = deformed_bounds(&data, base, &[], &[-2.0]);
+        assert_eq!(b.min.x, -1.0);
+        assert_eq!(b.max.x, 2.0);
+        // Joint indices beyond the palette use its last matrix; unbound vertices count.
+        let data = DeformBounds {
+            joint_bounds: &[(7, Aabb::new(Vec3::ZERO, Vec3::ONE))],
+            unbound: Some(Aabb::new(Vec3::splat(-3.0), Vec3::splat(-3.0))),
+            morph_extents: &[],
+        };
+        let b = deformed_bounds(&data, base, &[id, moved], &[]);
+        assert!(b.contains(Vec3::new(10.5, 0.5, 0.5)) && b.contains(Vec3::splat(-3.0)));
     }
 
     #[test]

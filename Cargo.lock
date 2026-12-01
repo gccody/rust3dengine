@@ -930,6 +930,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ember-animation"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ember-audio"
 version = "0.1.0"
 dependencies = [
@@ -1018,6 +1026,7 @@ dependencies = [
  "anyhow",
  "egui",
  "egui-wgpu",
+ "ember-animation",
  "ember-audio",
  "ember-core",
  "ember-physics",

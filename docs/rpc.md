@@ -87,6 +87,17 @@ mouse-look use `input.mouse_motion` (relative motion, like a locked cursor);
 changes a live exported field to stage a situation (give the player 1 HP,
 disable a spawner) without editing the scene.
 
+## Animation
+
+`model.import` brings a glTF/GLB model into the scene; if it has animations its
+root gets an `animator` component (`source`, `nodes`, `autoplay`, `speed`,
+`looping`, `root_motion`, `events`), editable with `component.patch` like any
+other component (e.g. `{"autoplay": "walk"}` or an event marker
+`{"events": [{"clip": "walk", "name": "step", "time": 0.4}]}`).
+`animation.clips` lists the clips, `animation.preview` poses the model at a
+clip time (undoable in edit mode, a seek in play mode) and `animation.state`
+reports layers, times and crossfade weights while playing.
+
 ## Methods
 
 | Method | Params | Description |
@@ -143,6 +154,10 @@ disable a spawner) without editing the scene.
 | `play.pause` | `paused: bool` | Pause or resume real-time play. |
 | `play.step` | `frames?: int (1), dt?: float (1/60)` | Advance play mode deterministically (works while paused). |
 | `play.state` | — | {playing, paused, frame, elapsed, entities}. |
+| `model.import` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a glTF/GLB model's node hierarchy into the active world: one entity per node, a `skin` on skinned meshes and an `animator` on the root of animated models. Returns `{id}` of the root. |
+| `animation.clips` | `id: int` | Clips of an entity's animator: `{source, clips: [{name, duration, channels, events}], warnings}` (works in edit and play mode). |
+| `animation.preview` | `id: int, clip?: string, time?: float (0)` | Show a clip at a time (clamped to the clip). Edit mode: applies the pose to the edited scene as an undoable change (no `clip`: the model's rest pose). Play mode: the running animator plays `clip` from `time` (no events fire for the skipped time). |
+| `animation.state` | `id: int` | Play mode: the animator's `{source, speed, playing, layers: [{index, weight, mode, fading, clips: [{clip, time, duration, speed, looping, weight, finished}]}]}`. |
 | `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |
 | `input.mouse_button` | `button: int, down: bool` | Press/release a mouse button (0 left, 1 right, 2 middle). |
 | `input.mouse_move` | `x: float, y: float` | Move the cursor (pixels from the top-left). |

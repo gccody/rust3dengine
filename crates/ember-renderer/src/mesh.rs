@@ -6,6 +6,10 @@
 //! - `tangent.w` is the bitangent sign: `bitangent = cross(normal, tangent.xyz) * tangent.w`,
 //!   where the bitangent points towards *decreasing* `v` (image "up"), which is what
 //!   OpenGL-convention (+Y up) normal maps such as glTF's expect.
+//!
+//! Skinned meshes carry a second vertex stream ([`SkinVertex`]: four joint indices and
+//! weights) and morphable meshes a list of [`MorphTarget`]s (per-vertex position and normal
+//! deltas). Both are optional, so rigid meshes pay nothing for them.
 
 use std::f32::consts::{PI, TAU};
 
@@ -14,9 +18,9 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 
 use crate::error::RenderError;
 
-/// A single interleaved vertex as uploaded to the GPU (48 bytes).
+/// A single interleaved vertex as uploaded to the GPU (64 bytes).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct Vertex {
     /// Object-space position.
     pub position: [f32; 3],
@@ -26,10 +30,26 @@ pub struct Vertex {
     pub uv: [f32; 2],
     /// Object-space unit tangent (`xyz`) and bitangent sign (`w`, ±1).
     pub tangent: [f32; 4],
+    /// Linear RGBA vertex color (glTF `COLOR_0`), multiplied with the base color. White
+    /// unless the asset provides colors.
+    pub color: [f32; 4],
+}
+
+impl Default for Vertex {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            normal: [0.0; 3],
+            uv: [0.0; 2],
+            tangent: [0.0; 4],
+            color: [1.0; 4],
+        }
+    }
 }
 
 impl Vertex {
-    /// Creates a vertex with a zero tangent (call [`MeshData::generate_tangents`] afterwards).
+    /// Creates a white vertex with a zero tangent (call [`MeshData::generate_tangents`]
+    /// afterwards).
     #[must_use]
     pub fn new(position: Vec3, normal: Vec3, uv: Vec2) -> Self {
         Self {
@@ -37,11 +57,60 @@ impl Vertex {
             normal: normal.to_array(),
             uv: uv.to_array(),
             tangent: [0.0; 4],
+            color: [1.0; 4],
         }
     }
 
     /// Byte stride of one vertex in the vertex buffer.
     pub const STRIDE: u64 = size_of::<Self>() as u64;
+}
+
+/// Largest number of morph targets per mesh.
+pub const MAX_MORPH_TARGETS: usize = 256;
+
+/// Skinning attributes of one vertex (glTF `JOINTS_0` / `WEIGHTS_0`), uploaded as a second
+/// vertex stream (24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct SkinVertex {
+    /// Indices into the skin's joint list.
+    pub joints: [u16; 4],
+    /// Influence of each joint. The importer normalizes them to sum to one; the shader
+    /// normalizes again, and an all-zero set leaves the vertex in its bind pose.
+    pub weights: [f32; 4],
+}
+
+impl SkinVertex {
+    /// Byte stride of one skin vertex in its vertex buffer.
+    pub const STRIDE: u64 = size_of::<Self>() as u64;
+
+    /// A vertex fully bound to `joint`.
+    #[must_use]
+    pub fn single(joint: u16) -> Self {
+        Self {
+            joints: [joint, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// One morph target (blend shape): per-vertex displacements added with a weight.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MorphTarget {
+    /// Position delta of every vertex.
+    pub positions: Vec<[f32; 3]>,
+    /// Normal delta of every vertex (empty when the target does not change normals).
+    pub normals: Vec<[f32; 3]>,
+}
+
+impl MorphTarget {
+    /// Largest absolute position delta along each axis (used to grow culling bounds).
+    #[must_use]
+    pub fn max_displacement(&self) -> Vec3 {
+        self.positions
+            .iter()
+            .fold(Vec3::ZERO, |m, p| m.max(Vec3::from(*p).abs()))
+    }
 }
 
 /// Axis-aligned bounding box.
@@ -162,13 +231,58 @@ pub struct MeshData {
     pub vertices: Vec<Vertex>,
     /// Triangle list indices (three per triangle, counter-clockwise front faces).
     pub indices: Vec<u32>,
+    /// Skinning attributes, one per vertex (`None` for rigid meshes).
+    pub skin: Option<Vec<SkinVertex>>,
+    /// Morph targets (empty for meshes without blend shapes).
+    pub morph_targets: Vec<MorphTarget>,
 }
 
 impl MeshData {
-    /// Creates a mesh from vertices and indices without modifying them.
+    /// Creates a rigid mesh from vertices and indices without modifying them.
     #[must_use]
     pub fn new(vertices: Vec<Vertex>, indices: Vec<u32>) -> Self {
-        Self { vertices, indices }
+        Self {
+            vertices,
+            indices,
+            skin: None,
+            morph_targets: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when the mesh has skinning attributes or morph targets.
+    #[must_use]
+    pub fn is_deformable(&self) -> bool {
+        self.skin.is_some() || !self.morph_targets.is_empty()
+    }
+
+    /// Bounds of the vertices influenced by each joint (weight > 0) as
+    /// `(joint index, bounds)` sorted by joint, plus the bounds of the vertices without any
+    /// influence (they stay in the bind pose). Empty for meshes without skin.
+    #[must_use]
+    pub fn joint_bounds(&self) -> (Vec<(u16, Aabb)>, Option<Aabb>) {
+        let Some(skin) = &self.skin else {
+            return (Vec::new(), None);
+        };
+        let mut boxes: std::collections::BTreeMap<u16, Aabb> = std::collections::BTreeMap::new();
+        let mut unbound: Option<Aabb> = None;
+        for (v, s) in self.vertices.iter().zip(skin) {
+            let p = Vec3::from(v.position);
+            let point = Aabb::new(p, p);
+            let mut bound = false;
+            for (j, w) in s.joints.iter().zip(s.weights) {
+                if w > 0.0 && w.is_finite() {
+                    bound = true;
+                    boxes
+                        .entry(*j)
+                        .and_modify(|b| *b = b.union(&point))
+                        .or_insert(point);
+                }
+            }
+            if !bound {
+                unbound = Some(unbound.map_or(point, |b| b.union(&point)));
+            }
+        }
+        (boxes.into_iter().collect(), unbound)
     }
 
     /// Number of triangles.
@@ -209,6 +323,55 @@ impl MeshData {
                 "vertex attributes contain NaN or infinity".into(),
             ));
         }
+        if self
+            .vertices
+            .iter()
+            .any(|v| !v.color.iter().all(|c| c.is_finite()))
+        {
+            return Err(RenderError::InvalidInput(
+                "vertex colors contain NaN or infinity".into(),
+            ));
+        }
+        if let Some(skin) = &self.skin {
+            if skin.len() != count {
+                return Err(RenderError::InvalidInput(format!(
+                    "{} skin vertices for {count} vertices",
+                    skin.len()
+                )));
+            }
+            if skin
+                .iter()
+                .any(|s| s.weights.iter().any(|w| !w.is_finite()))
+            {
+                return Err(RenderError::InvalidInput(
+                    "skin weights contain NaN or infinity".into(),
+                ));
+            }
+        }
+        if self.morph_targets.len() > MAX_MORPH_TARGETS {
+            return Err(RenderError::InvalidInput(format!(
+                "{} morph targets (limit {MAX_MORPH_TARGETS})",
+                self.morph_targets.len()
+            )));
+        }
+        for (i, t) in self.morph_targets.iter().enumerate() {
+            let normals_ok = t.normals.is_empty() || t.normals.len() == count;
+            if t.positions.len() != count || !normals_ok {
+                return Err(RenderError::InvalidInput(format!(
+                    "morph target {i} does not have one delta per vertex"
+                )));
+            }
+            if t.positions
+                .iter()
+                .chain(&t.normals)
+                .flatten()
+                .any(|c| !c.is_finite())
+            {
+                return Err(RenderError::InvalidInput(format!(
+                    "morph target {i} contains NaN or infinity"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -227,18 +390,36 @@ impl MeshData {
     /// Converts the mesh into a non-indexed one where every triangle owns its vertices and
     /// assigns each triangle its geometric (flat) normal. This is what glTF mandates for
     /// primitives without a `NORMAL` attribute. Triangles with out-of-range indices are dropped.
+    ///
+    /// Skin attributes and morph-target deltas are unwelded with the vertices; morph normal
+    /// deltas are dropped because the flat normals replace the vertex normals.
     pub fn generate_flat_normals(&mut self) {
         let mut vertices = Vec::with_capacity(self.indices.len());
+        let mut sources = Vec::with_capacity(self.indices.len());
         for [i0, i1, i2] in self.valid_triangles() {
             let [a, b, c] = [i0, i1, i2].map(|i| self.vertices[i]);
             let pa = Vec3::from(a.position);
             let pb = Vec3::from(b.position);
             let pc = Vec3::from(c.position);
             let n = (pb - pa).cross(pc - pa).normalize_or(Vec3::Y);
-            for mut v in [a, b, c] {
+            for (mut v, src) in [(a, i0), (b, i1), (c, i2)] {
                 v.normal = n.to_array();
                 vertices.push(v);
+                sources.push(src);
             }
+        }
+        if let Some(skin) = &mut self.skin {
+            *skin = sources
+                .iter()
+                .map(|&i| skin.get(i).copied().unwrap_or_default())
+                .collect();
+        }
+        for target in &mut self.morph_targets {
+            target.positions = sources
+                .iter()
+                .map(|&i| target.positions.get(i).copied().unwrap_or_default())
+                .collect();
+            target.normals.clear();
         }
         let count = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
         self.indices = (0..count).collect();
@@ -341,7 +522,7 @@ impl MeshData {
             // cross(u_axis, v_axis) == -normal for all faces above, so wind accordingly.
             indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
         }
-        let mut mesh = Self { vertices, indices };
+        let mut mesh = Self::new(vertices, indices);
         mesh.generate_tangents();
         mesh
     }
@@ -387,7 +568,7 @@ impl MeshData {
                 }
             }
         }
-        let mut mesh = Self { vertices, indices };
+        let mut mesh = Self::new(vertices, indices);
         mesh.generate_tangents();
         mesh
     }
@@ -415,7 +596,7 @@ impl MeshData {
                 indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
             }
         }
-        let mut mesh = Self { vertices, indices };
+        let mut mesh = Self::new(vertices, indices);
         mesh.generate_tangents();
         mesh
     }
@@ -539,7 +720,7 @@ impl MeshData {
                 }
             }
         }
-        let mut mesh = Self { vertices, indices };
+        let mut mesh = Self::new(vertices, indices);
         mesh.generate_tangents();
         mesh
     }
@@ -869,5 +1050,112 @@ mod tests {
         );
         assert!(MeshData::new(vec![v; 3], vec![0, 1, 2]).validate().is_ok());
         assert!(MeshData::default().validate().is_ok());
+        let mut bad_color = v;
+        bad_color.color[3] = f32::INFINITY;
+        assert!(
+            MeshData::new(vec![bad_color; 3], vec![0, 1, 2])
+                .validate()
+                .is_err()
+        );
+    }
+
+    fn triangle() -> MeshData {
+        MeshData::new(
+            vec![
+                Vertex::new(Vec3::ZERO, Vec3::Z, Vec2::ZERO),
+                Vertex::new(Vec3::X, Vec3::Z, Vec2::X),
+                Vertex::new(Vec3::Y, Vec3::Z, Vec2::Y),
+            ],
+            vec![0, 1, 2],
+        )
+    }
+
+    #[test]
+    fn skin_and_morph_validation() {
+        let mut m = triangle();
+        assert!(!m.is_deformable());
+        assert_eq!(Vertex::STRIDE, 64);
+        assert_eq!(SkinVertex::STRIDE, 24);
+        m.skin = Some(vec![SkinVertex::single(0); 2]);
+        assert!(m.validate().is_err(), "one skin vertex per vertex");
+        m.skin = Some(vec![SkinVertex::single(0); 3]);
+        assert!(m.is_deformable());
+        m.validate().unwrap();
+        m.skin.as_mut().unwrap()[1].weights[2] = f32::NAN;
+        assert!(m.validate().is_err());
+        m.skin = None;
+        m.morph_targets.push(MorphTarget {
+            positions: vec![[0.0; 3]; 3],
+            normals: vec![],
+        });
+        m.validate().unwrap();
+        m.morph_targets[0].normals = vec![[0.0; 3]; 2];
+        assert!(
+            m.validate().is_err(),
+            "normal deltas must cover every vertex"
+        );
+        m.morph_targets[0].normals.clear();
+        m.morph_targets[0].positions[2][1] = f32::NAN;
+        assert!(m.validate().is_err());
+        m.morph_targets = vec![
+            MorphTarget {
+                positions: vec![[0.0; 3]; 3],
+                normals: vec![],
+            };
+            MAX_MORPH_TARGETS + 1
+        ];
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn joint_bounds_cover_influenced_vertices() {
+        let mut m = triangle();
+        assert_eq!(m.joint_bounds(), (Vec::new(), None));
+        m.skin = Some(vec![
+            SkinVertex::single(0),
+            SkinVertex {
+                joints: [0, 2, 0, 0],
+                weights: [0.5, 0.5, 0.0, 0.0],
+            },
+            SkinVertex::default(),
+        ]);
+        let (boxes, unbound) = m.joint_bounds();
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[0], (0, Aabb::new(Vec3::ZERO, Vec3::X)));
+        assert_eq!(boxes[1], (2, Aabb::new(Vec3::X, Vec3::X)));
+        assert_eq!(unbound, Some(Aabb::new(Vec3::Y, Vec3::Y)));
+        let t = MorphTarget {
+            positions: vec![[0.0, -2.0, 0.5], [1.0, 0.0, 0.0], [0.0; 3]],
+            normals: vec![],
+        };
+        assert_eq!(t.max_displacement(), Vec3::new(1.0, 2.0, 0.5));
+    }
+
+    #[test]
+    fn flat_normals_unweld_skin_and_morph_targets() {
+        let mut m = triangle();
+        m.indices = vec![0, 1, 2, 2, 1, 0];
+        m.skin = Some(vec![
+            SkinVertex::single(0),
+            SkinVertex::single(1),
+            SkinVertex::single(2),
+        ]);
+        m.morph_targets.push(MorphTarget {
+            positions: vec![[0.0; 3], [1.0; 3], [2.0; 3]],
+            normals: vec![[0.0; 3]; 3],
+        });
+        m.generate_flat_normals();
+        assert_eq!(m.vertices.len(), 6);
+        let joints: Vec<u16> = m
+            .skin
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.joints[0])
+            .collect();
+        assert_eq!(joints, vec![0, 1, 2, 2, 1, 0]);
+        assert_eq!(m.morph_targets[0].positions[3], [2.0; 3]);
+        assert!(m.morph_targets[0].normals.is_empty());
+        m.validate().unwrap();
     }
 }

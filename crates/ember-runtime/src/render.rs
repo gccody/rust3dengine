@@ -10,6 +10,11 @@
 //! two fixed steps, so motion stays smooth when the display runs faster
 //! than the physics. Without interpolated poses (edit mode) this is simply
 //! the global transform.
+//!
+//! Skinned glTF meshes ([`Skin`] component) get their joint palette built
+//! here from the joint entities' world transforms and the asset's inverse
+//! bind matrices; morphed meshes pass their [`MorphWeights`] (or the asset's
+//! defaults). The renderer deforms them on the GPU.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,13 +24,14 @@ use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
 use ember_core::physics::render_transform;
 use ember_core::scene::{EnvironmentSettings, SceneSettings, Tonemapping};
 use ember_core::{
-    Camera, DirectionalLight, EntityId, GlobalTransform, InterpolatedPose, Material, MeshRenderer,
-    MeshSource, Name, Parent, PointLight, Primitive, Transform, World, world::Uid,
+    Animator, Camera, DirectionalLight, EntityId, GlobalTransform, InterpolatedPose, Material,
+    MeshRenderer, MeshSource, MorphWeights, Name, Parent, PointLight, Primitive, Skin, Transform,
+    World, world::Uid,
 };
 use ember_renderer::{
-    Aabb, CameraDesc, DebugLine as RDebugLine, DirectionalLightDesc, DrawItem, EnvironmentOptions,
-    FrameDesc, GpuContext, ImportedModel, MaterialParams, MeshData, MeshHandle, PointLightDesc,
-    RenderError, RenderSettings, Renderer, TextureHandle, Tonemapper,
+    Aabb, CameraDesc, DebugLine as RDebugLine, Deform, DirectionalLightDesc, DrawItem,
+    EnvironmentOptions, FrameDesc, GpuContext, ImportedModel, MaterialParams, MeshData, MeshHandle,
+    PointLightDesc, RenderError, RenderSettings, Renderer, TextureHandle, Tonemapper,
 };
 
 use crate::hud::{HudRenderer, UiCommand};
@@ -177,6 +183,8 @@ pub struct SceneRenderer {
     draws: Vec<DrawItem>,
     point_lights: Vec<PointLightDesc>,
     lines: Vec<RDebugLine>,
+    joint_matrices: Vec<Mat4>,
+    morph_weights: Vec<f32>,
     hud: HudRenderer,
 }
 
@@ -206,6 +214,8 @@ impl SceneRenderer {
             draws: Vec::new(),
             point_lights: Vec::new(),
             lines: Vec::new(),
+            joint_matrices: Vec::new(),
+            morph_weights: Vec::new(),
             hud: HudRenderer::new(),
         })
     }
@@ -379,6 +389,8 @@ impl SceneRenderer {
         self.draws.clear();
         self.point_lights.clear();
         self.lines.clear();
+        self.joint_matrices.clear();
+        self.morph_weights.clear();
 
         let mut renderables: Vec<(EntityId, MeshRenderer, Mat4)> = world
             .ecs()
@@ -400,7 +412,7 @@ impl SceneRenderer {
                 *transform = render_transform(world, *id).matrix();
             }
         }
-        for (_, mr, transform) in renderables {
+        for (id, mr, transform) in renderables {
             match &mr.mesh {
                 MeshSource::Primitive(p) => {
                     let mesh = self.primitive(ctx, *p);
@@ -410,6 +422,7 @@ impl SceneRenderer {
                         material,
                         transform,
                         cast_shadows: mr.cast_shadows,
+                        deform: None,
                     });
                 }
                 MeshSource::Gltf { path, node } => {
@@ -423,6 +436,7 @@ impl SceneRenderer {
                         .material
                         .override_asset
                         .then(|| self.material(ctx, assets, &mr.material));
+                    let deform = self.deformation(world, id, &model, *node, transform);
                     for (mesh, asset_material) in &n.primitives {
                         let material = match &override_material {
                             Some(m) => *m,
@@ -442,6 +456,7 @@ impl SceneRenderer {
                             material,
                             transform,
                             cast_shadows: mr.cast_shadows,
+                            deform,
                         });
                     }
                 }
@@ -496,6 +511,57 @@ impl SceneRenderer {
         sun
     }
 
+    /// The skinning palette and morph weights of a glTF mesh entity, appended to the frame
+    /// buffers. `None` for rigid meshes.
+    fn deformation(
+        &mut self,
+        world: &World,
+        id: EntityId,
+        model: &ImportedModel,
+        node: usize,
+        mesh_world: Mat4,
+    ) -> Option<Deform> {
+        let n = model.nodes.get(node)?;
+        let mut deform = Deform {
+            joint_offset: self.joint_matrices.len() as u32,
+            weight_offset: self.morph_weights.len() as u32,
+            ..Deform::default()
+        };
+        let skin = n.skin.and_then(|s| model.skins.get(s));
+        if let (Some(skin), Some(joints)) = (skin, world.get::<Skin>(id)) {
+            let joint_world: Vec<Option<Mat4>> = (0..skin.joints.len())
+                .map(|i| {
+                    joints
+                        .joints
+                        .get(i)
+                        .filter(|e| e.is_valid() && world.contains(**e))
+                        .map(|e| world.global_transform(*e).matrix())
+                })
+                .collect();
+            let before = self.joint_matrices.len();
+            ember_animation::joint_palette(
+                &mesh_world,
+                &joint_world,
+                &skin.inverse_bind_matrices,
+                &mut self.joint_matrices,
+            );
+            deform.joint_count = (self.joint_matrices.len() - before) as u32;
+        }
+        if !n.weights.is_empty() {
+            // One weight per morph target of the mesh: extra component values are ignored
+            // (a scene file cannot make extraction arbitrarily expensive), missing ones are
+            // the asset defaults.
+            let targets = n.weights.len();
+            let custom = world.get::<MorphWeights>(id);
+            let custom = custom.as_ref().map_or(&[][..], |w| w.0.as_slice());
+            let start = self.morph_weights.len();
+            self.morph_weights
+                .extend((0..targets).map(|i| custom.get(i).copied().unwrap_or(n.weights[i])));
+            deform.weight_count = (self.morph_weights.len() - start) as u32;
+        }
+        (deform.joint_count > 0 || deform.weight_count > 0).then_some(deform)
+    }
+
     /// Renders `world` from `camera` into `target` (a `width`×`height` view
     /// of the renderer's output format). `overlay` lines are drawn without
     /// depth testing (editor gizmos, selection outlines).
@@ -524,6 +590,8 @@ impl SceneRenderer {
             draws: &self.draws,
             debug_lines: &self.lines,
             settings: &render_settings,
+            joint_matrices: &self.joint_matrices,
+            morph_weights: &self.morph_weights,
         };
         self.renderer.render(ctx, &frame, target, width, height);
         let format = self.renderer.output_format();
@@ -553,6 +621,8 @@ impl SceneRenderer {
             draws: &self.draws,
             debug_lines: &self.lines,
             settings: &render_settings,
+            joint_matrices: &self.joint_matrices,
+            morph_weights: &self.morph_weights,
         };
         let hud = &mut self.hud;
         self.renderer.render_to_rgba_with_overlay(
@@ -674,62 +744,107 @@ pub struct ModelNode {
     pub transform: Transform,
     /// Whether the node has geometry.
     pub has_mesh: bool,
+    /// Joint node indices of the node's (valid) skin, in skin order.
+    pub skin: Option<Vec<usize>>,
+}
+
+/// The node structure of a glTF model plus the names of its animation clips.
+/// Dereferences to the node list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelLayout {
+    /// Nodes in document order.
+    pub nodes: Vec<ModelNode>,
+    /// Animation names in document order.
+    pub animations: Vec<String>,
+}
+
+impl std::ops::Deref for ModelLayout {
+    type Target = [ModelNode];
+
+    fn deref(&self) -> &[ModelNode] {
+        &self.nodes
+    }
 }
 
 /// Node structure of a model imported into the renderer.
-pub fn model_nodes(model: &ImportedModel) -> Vec<ModelNode> {
-    model
-        .nodes
-        .iter()
-        .map(|n| ModelNode {
-            name: n.name.clone(),
-            parent: n.parent,
-            transform: Transform {
-                translation: n.translation,
-                rotation: n.rotation,
-                scale: n.scale,
-            },
-            has_mesh: !n.primitives.is_empty(),
-        })
-        .collect()
+pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
+    ModelLayout {
+        nodes: model
+            .nodes
+            .iter()
+            .map(|n| ModelNode {
+                name: n.name.clone(),
+                parent: n.parent,
+                transform: Transform {
+                    translation: n.translation,
+                    rotation: n.rotation,
+                    scale: n.scale,
+                },
+                has_mesh: !n.primitives.is_empty(),
+                skin: n
+                    .skin
+                    .and_then(|s| model.skins.get(s))
+                    .map(|s| s.joints.clone()),
+            })
+            .collect(),
+        animations: model.animations.iter().map(|a| a.name.clone()).collect(),
+    }
 }
 
-/// Parses a glTF/GLB asset on the CPU (no GPU needed) and returns its nodes.
-pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<Vec<ModelNode>, String> {
+/// Parses a glTF/GLB asset on the CPU (no GPU needed, textures are not
+/// decoded) and returns its node structure and animation names.
+pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLayout, String> {
     let bytes = assets.read(path).map_err(|e| e.to_string())?;
     let loader = |uri: &str| -> Option<Vec<u8>> {
         let p = resolve_relative(path, uri).ok()?;
         assets.read(&p).ok()
     };
-    let scene = ember_renderer::gltf_import::parse_gltf(&bytes, &loader)
-        .map_err(|e| format!("{path}: {e}"))?;
-    Ok(scene
-        .nodes
-        .iter()
-        .map(|n| ModelNode {
-            name: n.name.clone(),
-            parent: n.parent,
-            transform: Transform {
-                translation: n.translation,
-                rotation: n.rotation,
-                scale: n.scale,
-            },
-            has_mesh: n
-                .mesh
-                .is_some_and(|m| scene.meshes.get(m).is_some_and(|p| !p.is_empty())),
-        })
-        .collect())
+    let scene = ember_renderer::gltf_import::parse_gltf_with_options(
+        &bytes,
+        &loader,
+        ember_renderer::gltf_import::ParseOptions {
+            decode_textures: false,
+        },
+    )
+    .map_err(|e| format!("{path}: {e}"))?;
+    Ok(ModelLayout {
+        nodes: scene
+            .nodes
+            .iter()
+            .map(|n| ModelNode {
+                name: n.name.clone(),
+                parent: n.parent,
+                transform: Transform {
+                    translation: n.translation,
+                    rotation: n.rotation,
+                    scale: n.scale,
+                },
+                has_mesh: n
+                    .mesh
+                    .is_some_and(|m| scene.meshes.get(m).is_some_and(|p| !p.is_empty())),
+                skin: n
+                    .skin
+                    .and_then(|s| scene.skins.get(s))
+                    .map(|s| s.joints.clone()),
+            })
+            .collect(),
+        animations: scene.animations.iter().map(|a| a.name.clone()).collect(),
+    })
 }
 
 /// Spawns entities mirroring a glTF model's node hierarchy. Every node with
-/// geometry gets a [`MeshRenderer`] referencing `path`. Returns the new root
-/// entity (all model roots are parented under it).
+/// geometry gets a [`MeshRenderer`] referencing `path`; skinned meshes get a
+/// [`Skin`] bound to the joint entities, and an animated model's root gets an
+/// [`Animator`] for its clips (nothing plays until a script, the animator's
+/// `autoplay` or an RPC client starts a clip). Returns the new root entity
+/// (all model roots are parented under it).
 pub fn instantiate_model(
     world: &mut World,
-    nodes: &[ModelNode],
+    layout: &ModelLayout,
     path: &str,
     name: &str,
 ) -> EntityId {
+    let nodes = &layout.nodes;
     let root = world.spawn_named(name);
     let mut ids = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter().enumerate() {
@@ -757,6 +872,18 @@ pub fn instantiate_model(
             .and_then(|p| ids.get(p).copied())
             .unwrap_or(root);
         let _ = world.insert(ids[i], Parent(parent));
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        if let (true, Some(joints)) = (node.has_mesh, &node.skin) {
+            let joints = joints
+                .iter()
+                .map(|&j| ids.get(j).copied().unwrap_or(EntityId::INVALID))
+                .collect();
+            let _ = world.insert(ids[i], Skin { joints });
+        }
+    }
+    if !layout.animations.is_empty() {
+        let _ = world.insert(root, Animator::new(path, ids));
     }
     world.update_global_transforms();
     root
@@ -885,10 +1012,15 @@ mod tests {
                 scale: Vec3::ONE,
             },
             has_mesh,
+            skin: None,
         };
-        let nodes = vec![node("root", None, false), node("child", Some(0), true)];
+        let nodes = ModelLayout {
+            nodes: vec![node("root", None, false), node("child", Some(0), true)],
+            animations: vec![],
+        };
         let mut w = World::new();
         let root = instantiate_model(&mut w, &nodes, "m.glb", "Model");
+        assert!(!w.has::<Animator>(root), "no clips, no animator");
         let kids = w.children(root);
         assert_eq!(kids.len(), 1);
         assert_eq!(w.name(kids[0]), "root");
@@ -920,6 +1052,21 @@ mod tests {
         let nodes = load_model_nodes(&assets, "assets/models/textured_crate.glb").unwrap();
         assert_eq!(nodes.len(), 3);
         assert_eq!(nodes.iter().filter(|n| n.has_mesh).count(), 2);
+        assert!(nodes.animations.is_empty());
+
+        // The rigged arm: a skinned mesh bound to three joints, and three clips.
+        let arm = load_model_nodes(&assets, "assets/models/rigged_arm.glb").unwrap();
+        assert_eq!(arm.animations, ["wave", "bend", "walk"]);
+        let mut w = World::new();
+        let root = instantiate_model(&mut w, &arm, "assets/models/rigged_arm.glb", "Arm");
+        let animator = (*w.get::<Animator>(root).unwrap()).clone();
+        assert_eq!(animator.source, "assets/models/rigged_arm.glb");
+        assert_eq!(animator.nodes.len(), 5);
+        let mesh = animator.nodes[3];
+        assert_eq!(w.name(mesh), "ArmMesh");
+        let skin = (*w.get::<Skin>(mesh).unwrap()).clone();
+        let names: Vec<String> = skin.joints.iter().map(|j| w.name(*j)).collect();
+        assert_eq!(names, ["Bone0", "Bone1", "Bone2"]);
         assert!(load_model_nodes(&assets, "assets/models/missing.glb").is_err());
         assert!(
             load_model_nodes(&assets, "ember.project.ron").is_err(),

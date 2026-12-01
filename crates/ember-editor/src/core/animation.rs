@@ -1,0 +1,154 @@
+//! Editor-side animation tools: importing a (possibly animated) glTF model, listing an
+//! animator's clips, previewing a pose in edit mode and seeking the running game's animators
+//! in play mode.
+//!
+//! Edit-mode previews write the sampled pose into the edited world through
+//! [`EditorCore::edit`], so they are undoable like any other change (and mark the scene dirty;
+//! undo restores the previous pose). In play mode the running animator itself is seeked, so
+//! subsequent `play.step` calls continue from the previewed time.
+
+use ember_runtime::animation::{
+    apply_pose, load_library, rest_pose, sample_clip_pose, seek, snapshot,
+};
+use ember_runtime::core::assets::normalize_path;
+use ember_runtime::core::{Animator, EntityId, Transform};
+use ember_runtime::render::{instantiate_model, load_model_nodes};
+use serde_json::{Value, json};
+
+use super::{EditorCore, EditorError, EditorResult, invalid};
+
+impl EditorCore {
+    /// Instantiates a glTF/GLB model's node hierarchy into the active world (skinned meshes
+    /// get a `skin`, animated models an `animator` on the returned root entity).
+    pub fn import_model(
+        &mut self,
+        path: &str,
+        parent: Option<EntityId>,
+        transform: Option<Transform>,
+    ) -> EditorResult<EntityId> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        let layout = load_model_nodes(self.assets.as_ref(), &path).map_err(invalid)?;
+        if let Some(p) = parent
+            && !self.active_world().contains(p)
+        {
+            return Err(invalid(format!("entity {p} does not exist")));
+        }
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        self.edit(&format!("Import {name}"), |w, _| {
+            let root = instantiate_model(w, &layout, &path, &name);
+            if let Some(t) = transform {
+                w.insert(root, t).map_err(|e| invalid(e.to_string()))?;
+            }
+            if let Some(p) = parent {
+                w.set_parent(root, Some(p))
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+            Ok(root)
+        })
+    }
+
+    /// The animator of an entity of the active world.
+    fn animator(&self, id: EntityId) -> EditorResult<Animator> {
+        let world = self.active_world();
+        if !world.contains(id) {
+            return Err(invalid(format!("entity {id} does not exist")));
+        }
+        world
+            .get::<Animator>(id)
+            .map(|a| (*a).clone())
+            .ok_or_else(|| invalid(format!("entity {id} has no animator")))
+    }
+
+    /// The clips of an entity's animator: `{source, clips: [{name, duration, channels,
+    /// events}], warnings}`.
+    pub fn animation_clips(&self, id: EntityId) -> EditorResult<Value> {
+        let animator = self.animator(id)?;
+        let library = load_library(self.assets.as_ref(), &animator.source).map_err(invalid)?;
+        let clips: Vec<Value> = library
+            .clips()
+            .iter()
+            .map(|clip| {
+                let mut events: Vec<(f32, &str)> = animator
+                    .events
+                    .iter()
+                    .filter(|e| e.clip == clip.name())
+                    .map(|e| (e.time, e.name.as_str()))
+                    .collect();
+                events.sort_by(|a, b| a.0.total_cmp(&b.0));
+                json!({
+                    "name": clip.name(),
+                    "duration": clip.duration(),
+                    "channels": clip.channels().len(),
+                    "events": events
+                        .iter()
+                        .map(|(time, name)| json!({"name": name, "time": time}))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "source": animator.source,
+            "clips": clips,
+            "warnings": library.warnings(),
+        }))
+    }
+
+    /// Shows `clip` at `time` (clamped to the clip). In edit mode the pose is applied to the
+    /// edited world as an undoable change (`clip: None` restores the model's rest pose); in
+    /// play mode the running animator plays `clip` from `time`.
+    pub fn preview_animation(
+        &mut self,
+        id: EntityId,
+        clip: Option<&str>,
+        time: f32,
+    ) -> EditorResult<Value> {
+        if !time.is_finite() {
+            return Err(invalid(format!("time must be finite, got {time}")));
+        }
+        let animator = self.animator(id)?;
+        if let Some(play) = &mut self.play {
+            let clip =
+                clip.ok_or_else(|| invalid("`clip` is required in play mode".to_string()))?;
+            seek(&mut play.sim.state, id, clip, time).map_err(invalid)?;
+            return Ok(json!({"clip": clip, "time": time, "playing": true}));
+        }
+        let library = load_library(self.assets.as_ref(), &animator.source).map_err(invalid)?;
+        let pose = match clip {
+            Some(name) => {
+                let index = library.clip_index(name).ok_or_else(|| {
+                    invalid(format!(
+                        "unknown animation clip `{name}` (available: {})",
+                        library.clip_names().join(", ")
+                    ))
+                })?;
+                sample_clip_pose(&library, index, time)
+            }
+            None => rest_pose(&library),
+        };
+        let label = match clip {
+            Some(name) => format!("Preview {name} at {time:.2}s"),
+            None => "Rest pose".to_string(),
+        };
+        let nodes = animator.nodes.clone();
+        let written = self.edit(&label, |w, _| Ok(apply_pose(w, &nodes, &pose)))?;
+        Ok(json!({"clip": clip, "time": time, "playing": false, "nodes": written}))
+    }
+
+    /// The playback state of an animator in play mode (layers, clips, times, weights).
+    pub fn animation_state(&self, id: EntityId) -> EditorResult<Value> {
+        let animator = self.animator(id)?;
+        let play = self
+            .play
+            .as_ref()
+            .ok_or_else(|| EditorError::State("not in play mode".into()))?;
+        match snapshot(&play.sim.state, id) {
+            Some(s) => serde_json::to_value(s).map_err(|e| EditorError::State(e.to_string())),
+            None => Ok(json!({
+                "source": animator.source,
+                "speed": animator.speed,
+                "playing": false,
+                "layers": [],
+            })),
+        }
+    }
+}

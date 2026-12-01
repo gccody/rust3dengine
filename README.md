@@ -10,13 +10,14 @@ without a human at the keyboard.
 
 | | |
 |---|---|
-| **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from HDRIs, cascaded shadow maps with PCF, SSAO, HDR pipeline with bloom and ACES/AgX tonemapping, glTF/GLB import |
+| **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from HDRIs, cascaded shadow maps with PCF, SSAO, HDR pipeline with bloom and ACES/AgX tonemapping, glTF/GLB import with vertex colors and texture transforms |
+| **Animation** | glTF clips (translation/rotation/scale and morph weights; step, linear, cubic spline), GPU skinning and morph targets in every pass, layered animators with crossfades and additive blending, exactly-once animation events, root motion, easing curves for tweening |
 | **Physics** | rapier3d rigid bodies (dynamic, fixed, kinematic) with per-axis locks and explicit mass/centre of mass; box/sphere/capsule/cylinder, convex-hull, triangle-mesh and heightfield colliders; named collision layers and masks; sensors; collision and contact-impact events (point, normal, impulse); ray, ray-all, shape-cast and overlap queries; fixed/hinge/slider/ball/distance/spring joints with limits, motors and break force; kinematic character controller; render interpolation; deterministic |
 | **Audio** | kira playback with spatial voices that follow entities |
 | **Scripting** | Spark: a statically typed language compiled to a register bytecode VM, with `vec2`/`vec3`/`quat`/`entity` as first-class types, lifecycle hooks, reference counting instead of a GC, and hot reload that keeps scene state |
 | **ECS** | Archetype ECS (hecs) with stable entity ids, RON scenes and prefabs |
 | **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
-| **Automation** | Localhost JSON-RPC server (48 methods), `ember-ctl` CLI client, headless mode |
+| **Automation** | Localhost JSON-RPC server (58 methods), `ember-ctl` CLI client, headless mode |
 | **Shipping** | `ember-editor export` produces a standalone executable and a checksummed `.pak` asset bundle |
 
 ## Quick start

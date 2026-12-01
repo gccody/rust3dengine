@@ -283,6 +283,26 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "{playing, paused, frame, elapsed, entities}.",
     },
     MethodDoc {
+        name: "model.import",
+        params: "path: string, parent?: int, position?: [x,y,z]",
+        doc: "Instantiate a glTF/GLB model's node hierarchy (skins and animator included). Returns {id} of the root.",
+    },
+    MethodDoc {
+        name: "animation.clips",
+        params: "id: int",
+        doc: "Clips of an entity's animator: {source, clips: [{name, duration, channels, events}], warnings}.",
+    },
+    MethodDoc {
+        name: "animation.preview",
+        params: "id: int, clip?: string, time?: float (0)",
+        doc: "Show a clip at a time. Edit mode: undoable pose of the edited scene (no clip: rest pose). Play mode: the animator plays the clip from that time.",
+    },
+    MethodDoc {
+        name: "animation.state",
+        params: "id: int",
+        doc: "Play mode: the animator's layers with their clips, times, speeds and weights.",
+    },
+    MethodDoc {
         name: "input.key",
         params: "key: string, down: bool",
         doc: "Press/release a key in the running game (e.g. \"W\", \"Space\").",
@@ -1056,6 +1076,32 @@ pub fn dispatch(
             Ok(play_state(core))
         }
         "play.state" => Ok(play_state(core)),
+        "model.import" => {
+            let path = req_str(p, "path")?.to_owned();
+            let parent = opt_id(p, "parent")?;
+            let transform =
+                vec3_param(p, "position")?.map(ember_runtime::core::Transform::from_translation);
+            let id = core
+                .import_model(&path, parent, transform)
+                .map_err(from_editor)?;
+            Ok(json!({"id": id.0}))
+        }
+        "animation.clips" => core.animation_clips(req_id(p, "id")?).map_err(from_editor),
+        "animation.preview" => {
+            let id = req_id(p, "id")?;
+            let clip = opt_str(p, "clip")?.map(str::to_owned);
+            let time = match param(p, "time") {
+                None => 0.0,
+                Some(v) => v
+                    .as_f64()
+                    .map(|t| t as f32)
+                    .filter(|t| t.is_finite())
+                    .ok_or_else(|| RpcError::invalid_params("`time` must be a finite number"))?,
+            };
+            core.preview_animation(id, clip.as_deref(), time)
+                .map_err(from_editor)
+        }
+        "animation.state" => core.animation_state(req_id(p, "id")?).map_err(from_editor),
         "input.key" => {
             let name = req_str(p, "key")?;
             let key = Key::from_name(name)

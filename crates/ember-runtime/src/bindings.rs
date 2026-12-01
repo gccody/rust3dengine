@@ -367,6 +367,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_mesh_flags(&mut r)?;
     register_environment(&mut r)?;
     crate::bindings_physics::register(&mut r)?;
+    crate::bindings_animation::register(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -1241,8 +1242,8 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let path = string(a, 0)?.to_string();
             let pos = finite3(vec3(a, 1)?, "position")?;
             if !s.model_cache.contains_key(&path) {
-                let nodes = crate::render::load_model_nodes(s.assets.as_ref(), &path)?;
-                s.model_cache.insert(path.clone(), nodes);
+                let layout = crate::render::load_model_nodes(s.assets.as_ref(), &path)?;
+                s.model_cache.insert(path.clone(), layout);
             }
             let nodes = s.model_cache.get(&path).cloned().unwrap_or_default();
             let name = path.rsplit('/').next().unwrap_or(&path).to_string();

@@ -11,7 +11,8 @@
 //!   every built-in component (used by the editor inspector and the JSON-RPC
 //!   control server).
 //! * [`components`] — the closed set of built-in components (transform,
-//!   camera, mesh renderer, lights, rigid bodies, colliders, scripts, audio).
+//!   camera, mesh renderer, lights, rigid bodies, colliders, scripts, audio),
+//!   plus the [`animation`] components (animator, skin, morph weights).
 //! * [`physics`] — joints, character controllers, mesh colliders, named
 //!   collision layers and the render interpolation pose.
 //! * [`scene`] — RON scene and prefab documents with versioning.
@@ -20,6 +21,7 @@
 //! * [`assets`] and [`pak`] — virtual asset paths, filesystem and packed
 //!   bundle sources used by exported games.
 
+pub mod animation;
 pub mod assets;
 pub mod components;
 pub mod hierarchy;
@@ -32,6 +34,7 @@ pub mod scene;
 pub mod time;
 pub mod world;
 
+pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
 pub use components::*;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;

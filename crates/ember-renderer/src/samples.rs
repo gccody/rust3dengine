@@ -1,15 +1,18 @@
 //! Procedurally generated sample assets.
 //!
 //! [`crate_glb`] builds the textured crate model shipped as
-//! `projects/sandbox/assets/models/textured_crate.glb` (written by the
-//! `generate_sample_assets` example). Everything is generated from code, so the asset has no
-//! third-party provenance or license restrictions.
+//! `projects/sandbox/assets/models/textured_crate.glb`, [`rigged_arm_glb`] the skinned,
+//! animated arm and [`morph_cube_glb`] the blend-shape cube shipped next to it (all written by
+//! the `generate_sample_assets` example). Everything is generated from code, so the assets have
+//! no third-party provenance or license restrictions. The animated samples double as test
+//! fixtures for skinning, morph targets, vertex colors and every animation interpolation mode.
 
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 
 use crate::error::RenderError;
-use crate::glb::{GlbBuilder, GlbMaterial, GlbNode, PrimitiveAttributes, encode_png};
-use crate::mesh::MeshData;
+use crate::glb::{GlbBuilder, GlbChannel, GlbMaterial, GlbNode, PrimitiveAttributes, encode_png};
+use crate::gltf_import::{GltfAnimationPath, GltfInterpolation};
+use crate::mesh::{MeshData, MorphTarget, SkinVertex, Vertex};
 
 /// Edge length of the generated crate textures.
 pub const CRATE_TEXTURE_SIZE: u32 = 256;
@@ -230,6 +233,292 @@ pub fn crate_glb() -> Result<Vec<u8>, RenderError> {
     b.to_glb()
 }
 
+/// Height of one bone of the sample arm.
+pub const ARM_BONE_LENGTH: f32 = 1.0;
+/// Number of bones (joints) of the sample arm.
+pub const ARM_BONES: usize = 3;
+
+/// The skinned sample arm mesh: a square column `ARM_BONES` bones tall (bottom at the origin,
+/// growing along +Y), with vertex colors fading from orange at the base to blue at the tip.
+/// Each vertex is weighted to the bone it lies on, blended half-and-half at the joints.
+#[must_use]
+pub fn arm_mesh() -> MeshData {
+    const HALF: f32 = 0.2;
+    const SEGMENTS_PER_BONE: usize = 4;
+    let segments = SEGMENTS_PER_BONE * ARM_BONES;
+    let height = ARM_BONE_LENGTH * ARM_BONES as f32;
+    let color = |y: f32| {
+        let t = (y / height).clamp(0.0, 1.0);
+        [1.0 - 0.8 * t, 0.45, 0.1 + 0.9 * t, 1.0]
+    };
+    let skin_at = |y: f32| {
+        let pos = y / ARM_BONE_LENGTH;
+        let bone = (pos.floor() as usize).min(ARM_BONES - 1);
+        let frac = pos - bone as f32;
+        // Exactly on an inner joint: shared between the two bones.
+        if frac.abs() < 1e-4 && bone > 0 {
+            SkinVertex {
+                joints: [bone as u16 - 1, bone as u16, 0, 0],
+                weights: [0.5, 0.5, 0.0, 0.0],
+            }
+        } else {
+            SkinVertex::single(bone as u16)
+        }
+    };
+    let mut vertices = Vec::new();
+    let mut skin = Vec::new();
+    let mut indices = Vec::new();
+    // Four sides: (normal, tangent direction along the face).
+    let sides = [
+        (Vec3::Z, Vec3::X),
+        (Vec3::X, Vec3::NEG_Z),
+        (Vec3::NEG_Z, Vec3::NEG_X),
+        (Vec3::NEG_X, Vec3::Z),
+    ];
+    for (normal, across) in sides {
+        let base = vertices.len() as u32;
+        for row in 0..=segments {
+            let y = height * row as f32 / segments as f32;
+            for col in 0..2 {
+                let side = if col == 0 { -1.0 } else { 1.0 };
+                let p = normal * HALF + across * HALF * side + Vec3::Y * y;
+                let mut v = Vertex::new(p, normal, Vec2::new(col as f32, 1.0 - y / height));
+                v.color = color(y);
+                vertices.push(v);
+                skin.push(skin_at(y));
+            }
+        }
+        for row in 0..segments as u32 {
+            let a = base + row * 2;
+            indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
+        }
+    }
+    // Caps.
+    for (y, normal) in [(0.0, Vec3::NEG_Y), (height, Vec3::Y)] {
+        let base = vertices.len() as u32;
+        for (x, z) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let mut v = Vertex::new(
+                Vec3::new(x * HALF, y, z * HALF),
+                normal,
+                Vec2::new((x + 1.0) * 0.5, (z + 1.0) * 0.5),
+            );
+            v.color = color(y);
+            vertices.push(v);
+            skin.push(skin_at(y));
+        }
+        if normal.y > 0.0 {
+            indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        } else {
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    let mut mesh = MeshData::new(vertices, indices);
+    mesh.generate_tangents();
+    mesh.skin = Some(skin);
+    mesh
+}
+
+/// Node indices of [`rigged_arm_glb`]: the three bones (base first), the skinned mesh node
+/// and the root.
+pub const ARM_NODES: ([usize; ARM_BONES], usize, usize) = ([2, 1, 0], 3, 4);
+
+fn rotation_z_keys(angles_deg: &[f32]) -> Vec<f32> {
+    angles_deg
+        .iter()
+        .flat_map(|a| Quat::from_rotation_z(a.to_radians()).to_array())
+        .collect()
+}
+
+/// Builds the sample "rigged arm" GLB: a three-bone column (`Bone0` → `Bone1` → `Bone2`,
+/// one unit apart along +Y) skinning the [`arm_mesh`], under an `Arm` root. Clips:
+///
+/// * `wave` (2 s, LINEAR): `Bone1` and `Bone2` rotate about Z, 0° → 45° → 0°, and `Bone2`
+///   scales with STEP keys.
+/// * `bend` (1 s, CUBICSPLINE): `Bone1` bends to 90° and back.
+/// * `walk` (1 s, LINEAR): `Bone0` travels 2 units along +Z (a root-motion clip), bobbing.
+pub fn rigged_arm_glb() -> Result<Vec<u8>, RenderError> {
+    let mut b = GlbBuilder::new();
+    let material = b.add_material(GlbMaterial {
+        name: "ArmPaint".into(),
+        roughness: 0.6,
+        ..GlbMaterial::default()
+    });
+    let mesh = b.add_mesh(
+        "ArmMesh",
+        &[(
+            &arm_mesh(),
+            Some(material),
+            PrimitiveAttributes {
+                tangents: true,
+                ..PrimitiveAttributes::default()
+            },
+        )],
+    );
+    let bone2 = b.add_node(GlbNode {
+        name: "Bone2".into(),
+        translation: [0.0, ARM_BONE_LENGTH, 0.0],
+        ..GlbNode::default()
+    });
+    let bone1 = b.add_node(GlbNode {
+        name: "Bone1".into(),
+        translation: [0.0, ARM_BONE_LENGTH, 0.0],
+        children: vec![bone2],
+        ..GlbNode::default()
+    });
+    let bone0 = b.add_node(GlbNode {
+        name: "Bone0".into(),
+        children: vec![bone1],
+        ..GlbNode::default()
+    });
+    let joints = [bone0, bone1, bone2];
+    let binds: Vec<Mat4> = (0..ARM_BONES)
+        .map(|i| Mat4::from_translation(Vec3::new(0.0, -ARM_BONE_LENGTH * i as f32, 0.0)))
+        .collect();
+    let skin = b.add_skin(&joints, &binds);
+    let mesh_node = b.add_node(GlbNode {
+        name: "ArmMesh".into(),
+        mesh: Some(mesh),
+        skin: Some(skin),
+        ..GlbNode::default()
+    });
+    let root = b.add_node(GlbNode {
+        name: "Arm".into(),
+        children: vec![bone0, mesh_node],
+        ..GlbNode::default()
+    });
+    debug_assert_eq!((joints, mesh_node, root), ARM_NODES);
+    b.set_scene_roots(vec![root]);
+
+    let linear = GltfInterpolation::Linear;
+    b.add_animation(
+        "wave",
+        &[
+            GlbChannel {
+                node: bone1,
+                path: GltfAnimationPath::Rotation,
+                interpolation: linear,
+                times: vec![0.0, 1.0, 2.0],
+                values: rotation_z_keys(&[0.0, 45.0, 0.0]),
+            },
+            GlbChannel {
+                node: bone2,
+                path: GltfAnimationPath::Rotation,
+                interpolation: linear,
+                times: vec![0.0, 1.0, 2.0],
+                values: rotation_z_keys(&[0.0, 45.0, 0.0]),
+            },
+            GlbChannel {
+                node: bone2,
+                path: GltfAnimationPath::Scale,
+                interpolation: GltfInterpolation::Step,
+                times: vec![0.0, 1.0],
+                values: vec![1.0, 1.0, 1.0, 1.2, 1.2, 1.2],
+            },
+        ],
+    );
+    // Cubic spline: (in-tangent, value, out-tangent) per key; zero tangents ease in and out.
+    let zero = [0.0; 4];
+    let bend: Vec<f32> = [0.0f32, 90.0, 0.0]
+        .iter()
+        .flat_map(|a| {
+            let q = Quat::from_rotation_z(a.to_radians()).to_array();
+            [zero, q, zero].into_iter().flatten()
+        })
+        .collect();
+    b.add_animation(
+        "bend",
+        &[GlbChannel {
+            node: bone1,
+            path: GltfAnimationPath::Rotation,
+            interpolation: GltfInterpolation::CubicSpline,
+            times: vec![0.0, 0.5, 1.0],
+            values: bend,
+        }],
+    );
+    b.add_animation(
+        "walk",
+        &[GlbChannel {
+            node: bone0,
+            path: GltfAnimationPath::Translation,
+            interpolation: linear,
+            times: vec![0.0, 0.5, 1.0],
+            values: vec![0.0, 0.0, 0.0, 0.0, 0.1, 1.0, 0.0, 0.0, 2.0],
+        }],
+    );
+    b.to_glb()
+}
+
+/// The sample blend-shape cube: a unit cube with two morph targets, `inflate` (every face
+/// pushed 0.25 outwards along its normal) and `stretch` (the top face raised by 0.5).
+#[must_use]
+pub fn morph_cube_mesh() -> MeshData {
+    let mut mesh = MeshData::cube(1.0);
+    let inflate = MorphTarget {
+        positions: mesh
+            .vertices
+            .iter()
+            .map(|v| (Vec3::from(v.normal) * 0.25).to_array())
+            .collect(),
+        normals: Vec::new(),
+    };
+    let stretch = MorphTarget {
+        positions: mesh
+            .vertices
+            .iter()
+            .map(|v| {
+                if v.position[1] > 0.0 {
+                    [0.0, 0.5, 0.0]
+                } else {
+                    [0.0; 3]
+                }
+            })
+            .collect(),
+        normals: Vec::new(),
+    };
+    for v in &mut mesh.vertices {
+        v.color = [0.3, 0.8, 0.4, 1.0];
+    }
+    mesh.morph_targets = vec![inflate, stretch];
+    mesh
+}
+
+/// Builds the sample "morph cube" GLB: one `MorphCube` node with [`morph_cube_mesh`] and a
+/// `pulse` clip (1 s, LINEAR weights 0,0 → 1,0.5 → 0,0).
+pub fn morph_cube_glb() -> Result<Vec<u8>, RenderError> {
+    let mut b = GlbBuilder::new();
+    let material = b.add_material(GlbMaterial {
+        name: "Jelly".into(),
+        roughness: 0.3,
+        ..GlbMaterial::default()
+    });
+    let mesh = b.add_mesh(
+        "MorphCube",
+        &[(
+            &morph_cube_mesh(),
+            Some(material),
+            PrimitiveAttributes::default(),
+        )],
+    );
+    let node = b.add_node(GlbNode {
+        name: "MorphCube".into(),
+        mesh: Some(mesh),
+        weights: vec![0.0, 0.0],
+        ..GlbNode::default()
+    });
+    b.set_scene_roots(vec![node]);
+    b.add_animation(
+        "pulse",
+        &[GlbChannel {
+            node,
+            path: GltfAnimationPath::Weights,
+            interpolation: GltfInterpolation::Linear,
+            times: vec![0.0, 0.5, 1.0],
+            values: vec![0.0, 0.0, 1.0, 0.5, 0.0, 0.0],
+        }],
+    );
+    b.to_glb()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +561,36 @@ mod tests {
             "sandbox crate model missing: run `cargo run -p ember-renderer --example generate_sample_assets`",
         );
         assert_eq!(shipped, crate_glb().unwrap(), "regenerate the sample asset");
+        for (name, generated) in [
+            ("rigged_arm.glb", rigged_arm_glb().unwrap()),
+            ("morph_cube.glb", morph_cube_glb().unwrap()),
+        ] {
+            let path = format!(
+                "{}/../../projects/sandbox/assets/models/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let shipped = std::fs::read(&path).expect(
+                "sandbox animated model missing: run `cargo run -p ember-renderer --example generate_sample_assets`",
+            );
+            assert_eq!(shipped, generated, "regenerate {name}");
+        }
+    }
+
+    #[test]
+    fn arm_mesh_is_valid_and_weighted() {
+        let mesh = arm_mesh();
+        mesh.validate().unwrap();
+        let skin = mesh.skin.as_ref().unwrap();
+        for (v, s) in mesh.vertices.iter().zip(skin) {
+            let total: f32 = s.weights.iter().sum();
+            assert!((total - 1.0).abs() < 1e-6);
+            let expected = (v.position[1] / ARM_BONE_LENGTH).floor().min(2.0) as u16;
+            assert!(s.joints.contains(&expected));
+        }
+        assert!(mesh.vertices[0].color != mesh.vertices.last().unwrap().color);
+        let (boxes, unbound) = mesh.joint_bounds();
+        assert_eq!(boxes.len(), ARM_BONES);
+        assert!(unbound.is_none());
+        morph_cube_mesh().validate().unwrap();
     }
 }

@@ -1,0 +1,29 @@
+//! # ember-animation
+//!
+//! Engine-agnostic animation for the Ember engine: keyframed [`Clip`]s (translation,
+//! rotation, scale and morph-target weight channels with step, linear and cubic-spline
+//! interpolation), an [`AnimationPlayer`] with layers, speed, looping and crossfades, pose
+//! [`evaluate`]-ion with override and additive blending, exactly-once animation
+//! [`events`], root motion, skinning palettes and easing curves for tweening.
+//!
+//! The crate depends only on `glam`: it knows nothing about entities, files or GPUs. The
+//! runtime imports clips from glTF, binds node indices to entities, applies [`Pose`]s to the
+//! ECS and hands joint palettes to the renderer. Keeping the math here makes it testable in
+//! isolation and deterministic (no hidden state, no randomness, no iteration over hash maps).
+
+pub mod clip;
+pub mod easing;
+pub mod events;
+pub mod player;
+pub mod pose;
+pub mod skin;
+
+pub use clip::{Channel, Clip, ClipError, Interpolation, Property, slerp_shortest, wrap_time};
+pub use easing::Easing;
+pub use events::{EventMarker, MAX_EVENTS_PER_STEP, crossed_events};
+pub use player::{AnimationPlayer, BlendMode, Layer, MAX_LAYERS, Playback};
+pub use pose::{EvalOptions, NodePose, Pose, RestPose, displacement, evaluate, root_motion_delta};
+pub use skin::{SkinError, joint_palette, validate_inverse_binds, validate_joint_indices};
+
+/// Re-export of the math library used in the public API.
+pub use glam;
