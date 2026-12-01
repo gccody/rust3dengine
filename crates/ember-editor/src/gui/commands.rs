@@ -544,6 +544,16 @@ pub fn handle_shortcuts(
                 fire.push(cmd);
             }
         }
+        // The windowing layer turns Ctrl+C / Ctrl+X into clipboard events
+        // instead of key presses; outside text fields they are the editor's
+        // Copy / Cut.
+        if !text_focus {
+            for cmd in clipboard_commands(&i.events) {
+                if !fire.contains(&cmd) {
+                    fire.push(cmd);
+                }
+            }
+        }
     });
     for cmd in fire {
         run(cmd, ctx, core, ui);
@@ -551,6 +561,22 @@ pub fn handle_shortcuts(
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// Editor commands for the clipboard events of a frame (`Copy`, `Cut`).
+pub fn clipboard_commands(events: &[egui::Event]) -> Vec<Command> {
+    let mut out = Vec::new();
+    for e in events {
+        let cmd = match e {
+            egui::Event::Copy => Command::Copy,
+            egui::Event::Cut => Command::Cut,
+            _ => continue,
+        };
+        if !out.contains(&cmd) {
+            out.push(cmd);
+        }
+    }
+    out
+}
 
 /// Opens a documentation page: the local copy next to the editor when one
 /// exists (development builds and packaged editors ship `docs/`), else the
@@ -1524,6 +1550,13 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_events_map_to_copy_and_cut() {
+        let evs = vec![egui::Event::Copy, egui::Event::Copy, egui::Event::Cut];
+        assert_eq!(clipboard_commands(&evs), vec![Command::Copy, Command::Cut]);
+        assert!(clipboard_commands(&[egui::Event::Text("c".into())]).is_empty());
+    }
 
     #[test]
     fn blockout_stairs_are_walkable_steps() {

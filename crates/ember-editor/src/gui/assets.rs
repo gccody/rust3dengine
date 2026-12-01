@@ -384,7 +384,11 @@ fn folder_row(
             format!("{dir}/{}", file_name(&src))
         };
         let r = core.rename_asset(&src, &to);
-        ui.report(r, |p| format!("Moved to {p}"));
+        if let Some(p) = ui.report(r, |p| format!("Moved to {p}")) {
+            // Open script tabs follow the file, so saving never recreates it
+            // at the old path.
+            super::dialogs::rename_open_documents(ui, &src, &p);
+        }
         ui.assets.refreshed = None;
     }
 }
