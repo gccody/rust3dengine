@@ -632,6 +632,46 @@ impl World {
             .unwrap_or_default()
     }
 
+    /// The current world transform of one entity, computed from its own and
+    /// its ancestors' local transforms.
+    ///
+    /// Unlike [`World::update_global_transforms`] this costs O(depth) and
+    /// does not touch other entities, so scripts can query positions many
+    /// times per frame (hundreds of enemies asking where the player is)
+    /// without recomputing the whole hierarchy each time. The cached
+    /// [`GlobalTransform`] components are not modified.
+    pub fn compute_global_transform(&self, id: EntityId) -> Affine3A {
+        let local = |e: EntityId| {
+            self.get::<Transform>(e)
+                .map(|t| t.to_affine())
+                .unwrap_or(Affine3A::IDENTITY)
+        };
+        let mut m = local(id);
+        let mut cursor = self.parent(id);
+        let mut depth = 0;
+        while let Some(p) = cursor {
+            depth += 1;
+            if depth > 1024 || p == id {
+                // Parent cycle (only possible through direct ECS edits):
+                // treat the entity as a root, like the full update does.
+                return local(id);
+            }
+            m = local(p) * m;
+            cursor = self.parent(p);
+        }
+        m
+    }
+
+    /// Recomputes and stores the [`GlobalTransform`] of a single entity
+    /// (see [`World::compute_global_transform`]) and returns it.
+    pub fn refresh_global_transform(&mut self, id: EntityId) -> GlobalTransform {
+        let g = GlobalTransform(self.compute_global_transform(id));
+        if let Some(e) = self.index.get(&id) {
+            let _ = self.ecs.insert_one(*e, g);
+        }
+        g
+    }
+
     /// Recomputes [`GlobalTransform`] for every entity from the hierarchy.
     /// Entities trapped in a parent cycle (only possible through direct ECS
     /// edits) are treated as roots.
@@ -833,6 +873,58 @@ mod tests {
         assert_eq!(w.descendants(root), vec![child, grandchild]);
         assert_eq!(w.roots(), vec![root]);
         assert_eq!(w.parent(grandchild), Some(child));
+    }
+
+    #[test]
+    fn single_entity_global_transform_matches_full_update() {
+        let mut w = World::new();
+        let root = w.spawn();
+        let child = w.spawn();
+        let grandchild = w.spawn();
+        w.insert(
+            root,
+            Transform::from_translation(Vec3::new(1.0, 0.0, 0.0))
+                .with_scale(Vec3::splat(2.0))
+                .with_rotation(Quat::from_rotation_y(0.7)),
+        )
+        .unwrap();
+        w.insert(child, Transform::from_translation(Vec3::new(0.0, 1.0, 0.5)))
+            .unwrap();
+        w.insert(
+            grandchild,
+            Transform::from_translation(Vec3::new(0.3, 0.0, 1.0))
+                .with_rotation(Quat::from_rotation_x(-0.4)),
+        )
+        .unwrap();
+        w.set_parent(child, Some(root)).unwrap();
+        w.set_parent(grandchild, Some(child)).unwrap();
+        w.update_global_transforms();
+        // Move the root without a full update: the cached value is stale,
+        // the computed one is current.
+        let stale = w.global_transform(grandchild).0;
+        w.insert(root, Transform::from_translation(Vec3::new(-3.0, 0.0, 0.0)))
+            .unwrap();
+        let fresh = w.compute_global_transform(grandchild);
+        assert!(w.global_transform(grandchild).0.abs_diff_eq(stale, 1e-6));
+        w.update_global_transforms();
+        assert!(fresh.abs_diff_eq(w.global_transform(grandchild).0, 1e-5));
+        assert!(!fresh.abs_diff_eq(stale, 1e-3));
+        // refresh stores the value for that entity only.
+        w.insert(child, Transform::from_translation(Vec3::new(0.0, 5.0, 0.0)))
+            .unwrap();
+        let g = w.refresh_global_transform(grandchild);
+        assert_eq!(w.global_transform(grandchild), g);
+        assert!(g.translation().abs_diff_eq(Vec3::new(-2.7, 5.0, 1.0), 1e-5));
+        assert!(
+            w.global_transform(child)
+                .translation()
+                .abs_diff_eq(Vec3::new(-3.0, 1.0, 0.5), 1e-5),
+            "other entities keep their cached value"
+        );
+        assert_eq!(
+            w.compute_global_transform(EntityId(999)),
+            Affine3A::IDENTITY
+        );
     }
 
     #[test]

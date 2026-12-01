@@ -12,8 +12,8 @@ use ember_core::glam::{Quat, Vec2, Vec3, Vec4};
 use ember_core::input::{Key, MouseButton};
 use ember_core::{
     BodyType, Collider, ColliderShape, ComponentKind, DirectionalLight, EntityId, FieldValue,
-    MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script, Tags, Transform,
-    Velocity,
+    GlobalTransform, MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script,
+    Tags, Transform, Velocity,
 };
 use spark::{HostRegistry, StandardHooks, Type, Value};
 
@@ -102,6 +102,22 @@ fn unit() -> R {
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// Current world position of an entity. Computed from its ancestors alone
+/// (O(depth)) rather than by recomputing every global transform, which made
+/// each position query O(entities) and dominated busy scenes.
+fn world_pos(state: &GameState, id: EntityId) -> Vec3 {
+    state.world.compute_global_transform(id).translation.into()
+}
+
+/// The game camera with an up-to-date transform (only the active camera's
+/// global transform is refreshed, not the whole hierarchy).
+fn current_camera(state: &mut GameState) -> ember_renderer::CameraDesc {
+    if let Some(cam) = crate::simulation::active_camera(&state.world) {
+        state.world.refresh_global_transform(cam);
+    }
+    game_camera(&state.world)
+}
 
 fn alive(state: &GameState, id: EntityId) -> Result<(), String> {
     if state.world.contains(id) {
@@ -271,8 +287,7 @@ fn play_entity_sound(state: &mut GameState, id: EntityId) -> R {
         state.audio.stop(v);
     }
     ensure_clip(state, &source.path)?;
-    state.world.update_global_transforms();
-    let pos = state.world.global_transform(id).translation();
+    let pos = world_pos(state, id);
     let voice = state
         .audio
         .play(
@@ -415,8 +430,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
-            s.world.update_global_transforms();
-            Ok(Value::Vec3(s.world.global_transform(id).translation()))
+            Ok(Value::Vec3(world_pos(s, id)))
         }
     ));
     for (name, dir) in [
@@ -431,8 +445,8 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             move |s: &mut GameState, a: &[Value]| {
                 let id = entity(a, 0)?;
                 alive(s, id)?;
-                s.world.update_global_transforms();
-                let rot = s.world.global_transform(id).to_transform().rotation;
+                let global = GlobalTransform(s.world.compute_global_transform(id));
+                let rot = global.to_transform().rotation;
                 Ok(Value::Vec3((rot * dir).normalize_or_zero()))
             }
         ));
@@ -1798,10 +1812,7 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         "position",
         &[],
         Type::Vec3,
-        |s: &mut GameState, _a: &[Value]| {
-            s.world.update_global_transforms();
-            Ok(Value::Vec3(game_camera(&s.world).position))
-        }
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Vec3(current_camera(s).position)) }
     ));
     reg!(r.function(
         "camera",
@@ -1809,8 +1820,7 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[],
         Type::Vec3,
         |s: &mut GameState, _a: &[Value]| {
-            s.world.update_global_transforms();
-            let cam = game_camera(&s.world);
+            let cam = current_camera(s);
             Ok(Value::Vec3(
                 cam.view
                     .inverse()
@@ -1826,8 +1836,7 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Vec3,
         |s: &mut GameState, a: &[Value]| {
             let p = vec2(a, 0)?;
-            s.world.update_global_transforms();
-            let (_, dir) = screen_ray(&game_camera(&s.world), p, s.screen_size);
+            let (_, dir) = screen_ray(&current_camera(s), p, s.screen_size);
             Ok(Value::Vec3(dir))
         }
     ));
@@ -1838,9 +1847,8 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Vec2,
         |s: &mut GameState, a: &[Value]| {
             let p = finite3(vec3(a, 0)?, "point")?;
-            s.world.update_global_transforms();
-            let v = world_to_screen(&game_camera(&s.world), p, s.screen_size)
-                .unwrap_or(Vec2::splat(-1.0));
+            let v =
+                world_to_screen(&current_camera(s), p, s.screen_size).unwrap_or(Vec2::splat(-1.0));
             Ok(Value::Vec2(v))
         }
     ));
@@ -1851,9 +1859,8 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Bool,
         |s: &mut GameState, a: &[Value]| {
             let p = finite3(vec3(a, 0)?, "point")?;
-            s.world.update_global_transforms();
             let size = s.screen_size;
-            let visible = world_to_screen(&game_camera(&s.world), p, size)
+            let visible = world_to_screen(&current_camera(s), p, size)
                 .is_some_and(|q| q.x >= 0.0 && q.y >= 0.0 && q.x <= size.x && q.y <= size.y);
             Ok(Value::Bool(visible))
         }
