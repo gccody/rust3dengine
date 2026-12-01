@@ -730,29 +730,19 @@ fn register_joints(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.method(
         e.clone(),
         "add_distance_joint",
-        &[
-            Type::Entity,
-            Type::Vec3,
-            Type::Vec3,
-            Type::Float,
-            Type::Float
-        ],
+        &[Type::Entity, Type::Vec3, Type::Vec3, Type::Float],
         Type::Unit,
         |s: &mut GameState, a: &[Value]| {
             let anchor = finite3(vec3(a, 2)?, "anchor")?;
             let target_anchor = finite3(vec3(a, 3)?, "target anchor")?;
-            let min = non_negative(float(a, 4)?, "min distance")?;
-            let max = positive(float(a, 5)?, "max distance")?;
-            if min > max {
-                return Err(format!("min distance {min} exceeds max distance {max}"));
-            }
+            let max = positive(float(a, 4)?, "max distance")?;
             add_joint(
                 s,
                 entity(a, 0)?,
                 entity(a, 1)?,
                 anchor,
                 target_anchor,
-                JointKind::Distance { min, max },
+                JointKind::Distance { min: 0.0, max },
             )
         }
     ));
@@ -804,11 +794,13 @@ fn register_joints(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     *limits = Some([min, max]);
                     Ok(())
                 }
-                JointKind::Distance { min: lo, max: hi } => {
-                    if min < 0.0 || max <= 0.0 {
-                        return Err("distance limits need min >= 0 and max > 0".into());
+                JointKind::Distance { max: hi, .. } => {
+                    if min != 0.0 || max <= 0.0 {
+                        return Err(
+                            "a distance joint only limits the maximum distance: use set_joint_limits(0.0, max) with max > 0"
+                                .into(),
+                        );
                     }
-                    *lo = min;
                     *hi = max;
                     Ok(())
                 }
@@ -904,6 +896,26 @@ fn register_joints(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         }
     ));
     reg!(r.method(
+        e.clone(),
+        "joint_force",
+        &[],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            joint(s, id)?;
+            Ok(Value::Float(f64::from(
+                s.physics.joint_load(id).map(|(f, _)| f).unwrap_or(0.0),
+            )))
+        }
+    ));
+    reg!(r.function(
+        "physics",
+        "world_anchor",
+        &[],
+        Type::Entity,
+        |_s: &mut GameState, _a: &[Value]| Ok(ent_value(EntityId::INVALID))
+    ));
+    reg!(r.method(
         e,
         "has_joint",
         &[],
@@ -983,6 +995,26 @@ fn register_character(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let id = entity(a, 0)?;
             alive(s, id)?;
             Ok(Value::Bool(s.physics.is_grounded(id)))
+        }
+    ));
+    reg!(r.readonly_property(
+        e.clone(),
+        "touching_wall",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            Ok(Value::Bool(s.physics.character_on_wall(id)))
+        }
+    ));
+    reg!(r.readonly_property(
+        e.clone(),
+        "touching_ceiling",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            Ok(Value::Bool(s.physics.character_on_ceiling(id)))
         }
     ));
     reg!(r.method(
@@ -1121,7 +1153,7 @@ fn register_mesh_colliders(r: &mut HostRegistry<GameState>) -> Result<(), String
                         shape: MeshColliderShape::Heightfield {
                             rows,
                             cols,
-                            heights,
+                            heights: heights.into(),
                             size,
                         },
                     },

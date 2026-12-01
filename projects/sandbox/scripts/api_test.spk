@@ -373,7 +373,8 @@ fn physics_lab_setup() {
 
     // Joints.
     lab_door = lab_box(vec3(54.5, 1.2, 0), vec3(1, 2, 0.1), "dynamic")
-    lab_door.add_hinge_joint(world.find("No Such Entity"), vec3(54, 1.2, 0), vec3(0, 1, 0))
+    check(not physics.world_anchor().valid(), "physics.world_anchor")
+    lab_door.add_hinge_joint(physics.world_anchor(), vec3(54, 1.2, 0), vec3(0, 1, 0))
     lab_door.set_joint_limits(-0.5, 0.5)
     lab_door.set_joint_motor_position(0.3, 50.0, 5.0, 0.0)
     lab_door.disable_joint_motor()
@@ -400,7 +401,7 @@ fn physics_lab_setup() {
     lab_rope = world.spawn_primitive("sphere", vec3(67.5, 6, 0))
     lab_rope.add_rigid_body("dynamic")
     lab_rope.add_sphere_collider(0.2)
-    lab_rope.add_distance_joint(anchor, vec3(67.5, 6, 0), vec3(66, 6, 0), 0.0, 2.0)
+    lab_rope.add_distance_joint(anchor, vec3(67.5, 6, 0), vec3(66, 6, 0), 2.0)
     lab_spring = world.spawn_primitive("sphere", vec3(70, 5, 0))
     lab_spring.add_rigid_body("dynamic")
     lab_spring.add_sphere_collider(0.2)
@@ -497,6 +498,9 @@ fn physics_lab_results() {
     check(lab_spring.world_position.y < 6.0 and lab_spring.world_position.y > 4.0, "spring joint")
     check(lab_rider.world_position.distance(vec3(67, 6, 0)) < 0.05, "fixed joint holds")
     check(lab_hero.is_grounded, "character is grounded")
+    check(not lab_hero.touching_wall and not lab_hero.touching_ceiling, "touching_wall / touching_ceiling")
+    let rider_weight = lab_rider.mass * 9.81
+    check(math.abs(lab_rider.joint_force() - rider_weight) < 0.05 * rider_weight + 0.01, "joint_force carries the weight")
     check(lab_hero.position.x > hero_start.x + 2.5 and near(lab_hero.position.y, hero_start.y), "move_and_slide walks")
     check(hero_moved.distance(lab_hero.position - hero_start) < 0.01, "move_and_slide returns the motion")
     check(math.abs(lab_rock.world_position.y - 0.5) < 0.05, "convex hull rests on the floor")

@@ -161,8 +161,19 @@ impl Simulation {
         }
     }
 
+    /// One fixed step, in the order (like Unity's): `on_fixed_update` →
+    /// physics sync → step → write-back → `on_collision` /
+    /// `on_collision_end` / `on_contact` / `on_joint_break`.
+    ///
+    /// Scripts drive the step they precede: forces, kinematic targets and
+    /// character moves set in `on_fixed_update` are simulated right away,
+    /// and the write-back after the step is the last word on every body's
+    /// pose, so all of them (kinematic platforms and characters too) are
+    /// drawn interpolated between steps.
     fn fixed_step(&mut self) {
         let fixed = self.stepper.step();
+        self.scripts
+            .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
         let state = &mut self.state;
         state.world.update_global_transforms();
         state.physics.sync_from_world(&state.world);
@@ -246,8 +257,6 @@ impl Simulation {
                 }
             }
         }
-        self.scripts
-            .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
     }
 
     /// Creates instances for new scripts, runs `on_start`, destroys pending

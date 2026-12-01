@@ -18,7 +18,7 @@ entity the script is attached to (in ascending entity-id order).
 |------|------|
 | `fn on_start()` | Once, before the entity's first update (also for entities spawned at runtime). |
 | `fn on_update(dt: float)` | Every rendered frame. `dt` is the scaled frame time in seconds. |
-| `fn on_fixed_update(dt: float)` | Every fixed physics step (default 60 Hz). Apply forces here. |
+| `fn on_fixed_update(dt: float)` | Before every fixed physics step (default 60 Hz). Forces, kinematic moves and `move_and_slide` here are simulated in that step, and the bodies are then drawn smoothly between steps. Collision hooks of the step follow it. |
 | `fn on_collision(other: entity)` | A collider of this entity started touching `other` (also sensors). |
 | `fn on_collision_end(other: entity)` | Contact with `other` ended. |
 | `fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float)` | An impact: the contact force between a collider of this entity and `other` rose above the pair's `contact_force_threshold` (default 0: every new impact). `point` is the world-space contact point, `normal` the unit contact normal pointing from `other` towards this entity (the direction this entity is pushed), `impulse` the total impulse of the contact during that step (N·s, ≥ 0) — use it to scale impact sounds or damage. A steady resting contact does not repeat it, but a contact whose force drops to zero and rises again (a jittering stack) reports again — raise the collider's `contact_force_threshold` (`set_contact_threshold`) to hear only real impacts. Sensors never produce it. |
@@ -76,6 +76,7 @@ nothing matches; check with `e.valid()`.
 | `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
 | `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
 | `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `move_and_slide`. |
+| `touching_wall` / `touching_ceiling` | `bool` | Read-only: the last `move_and_slide` touched a wall (steeper than the climbable slope) / a ceiling. |
 | `render_position` / `render_rotation` | `vec3` / `quat` | Read-only pose the entity is *drawn* at this frame: physics bodies (and their children) are drawn interpolated between the last two physics steps. Follow cameras that track a body should aim at `render_position` to stay perfectly smooth. Equals the world transform for everything else. |
 
 ### Methods
@@ -89,7 +90,7 @@ nothing matches; check with `e.valid()`.
 | `rotate(q: quat)` | | Apply a rotation. |
 | `children()` | `[entity]` | Direct children. |
 | `has_tag(tag: str)` / `add_tag(tag)` / `remove_tag(tag)` | | Tags. |
-| `apply_force(f: vec3)` | | Continuous force for the next physics step. |
+| `apply_force(f: vec3)` | | Continuous force for the next physics step. Forces, torques and impulses all act at the next step (reading `velocity` right after an impulse still shows the old value). |
 | `apply_impulse(i: vec3)` | | Instant velocity change × mass. |
 | `apply_torque(t: vec3)` / `apply_torque_impulse(t: vec3)` | | Rotational equivalents. |
 | `set_mesh(shape: str)` | | Primitive mesh: `cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`. |
@@ -112,23 +113,24 @@ nothing matches; check with `e.valid()`.
 | `set_center_of_mass(local: vec3)` / `reset_center_of_mass()` | | Override the centre of mass (body-local), e.g. low for a stable car. |
 | `set_collider_rotation(q: quat)` | | Rotate the collider shape relative to the entity (a capsule lying on its side). |
 | `set_contact_threshold(force: float)` | | Minimum contact force (N) for `on_contact` (0 = every impact). |
-| `add_mesh_collider(kind: str)` | | Collider from the entity's own mesh: `"convex"` (convex hull, any body) or `"trimesh"` (exact triangles; fixed, kinematic or static only). Problems with the mesh are logged and leave the entity without a collider. |
-| `add_heightfield_collider(rows: int, cols: int, heights: [float], size: vec3)` | | Terrain: `rows` × `cols` heights (row-major, rows along Z), `size` = (X extent, height scale, Z extent), centred on the entity. Fixed/static only. 2..4096 samples per side. |
-| `add_fixed_joint(target: entity, anchor: vec3)` | | Weld this entity's body to `target`'s at the world point `anchor` (pass an invalid entity, e.g. `world.find("")`, to pin it to the world). |
+| `add_mesh_collider(kind: str)` | | Collider from the entity's own mesh: `"convex"` (convex hull, any body) or `"trimesh"` (exact triangles; fixed, kinematic or static only). Problems with the mesh are logged and leave the entity without a collider. Mesh shapes follow the entity's scale in 1% steps (a negative scale does not mirror them). |
+| `add_heightfield_collider(rows: int, cols: int, heights: [float], size: vec3)` | | Terrain: `rows` × `cols` heights (row-major, rows along Z), `size` = (X extent, height scale, Z extent), centred on the entity. Fixed, kinematic or static (no body) only. 2..4096 samples per side. |
+| `add_fixed_joint(target: entity, anchor: vec3)` | | Weld this entity's body to `target`'s at the world point `anchor` (pass `physics.world_anchor()` to pin it to the world). |
 | `add_hinge_joint(target: entity, anchor: vec3, axis: vec3)` | | Hinge about a world-space `axis` through `anchor` (doors, wheels, pendulums). |
 | `add_slider_joint(target: entity, anchor: vec3, axis: vec3)` | | Slide along a world-space `axis` only (pistons, elevators). |
 | `add_ball_joint(target: entity, anchor: vec3)` | | Ball-and-socket at `anchor` (ragdoll shoulders, chains). |
-| `add_distance_joint(target: entity, anchor: vec3, target_anchor: vec3, min: float, max: float)` | | Keep the two world anchor points `min`..`max` apart (a rope when `min` is 0). |
+| `add_distance_joint(target: entity, anchor: vec3, target_anchor: vec3, max: float)` | | A rope: keep the two world anchor points at most `max` apart. (There is no minimum distance — use a spring or a limited slider to keep bodies apart.) |
 | `add_spring_joint(target: entity, anchor: vec3, target_anchor: vec3, rest_length: float, stiffness: float, damping: float)` | | Damped spring between two world anchor points. |
-| `set_joint_limits(min: float, max: float)` / `clear_joint_limits()` | | Hinge angle (radians) or slider travel (m) limits relative to the pose at creation; distance joints change their range. |
+| `set_joint_limits(min: float, max: float)` / `clear_joint_limits()` | | Hinge angle (radians) or slider travel (m) limits relative to the pose at creation; distance joints take `(0, max)`. |
 | `set_joint_motor(target_velocity: float, damping: float, max_force: float)` | | Velocity motor on a hinge or slider (`max_force` 0 = unlimited). |
 | `set_joint_motor_position(target: float, stiffness: float, damping: float, max_force: float)` | | Spring motor towards a hinge angle or slider position (servo). |
 | `disable_joint_motor()` | | |
 | `set_joint_break_force(force: float, torque: float)` | | Break the joint above this force (N) or torque (N·m); 0 = unbreakable. |
 | `joint_position()` | `float` | Hinge angle (rad), slider offset (m) or anchor distance; errors until the joint is active (the next physics step). |
 | `has_joint()` | `bool` | The joint is active in the simulation (both bodies exist, not broken). |
+| `joint_force()` | `float` | Force (N) the joint transmitted during the last step — use it to choose a break force. |
 | `add_character_controller()` | | Make the entity a kinematic character (adds a `KinematicPosition` body if it has none). Give it a collider (a capsule works best). |
-| `move_and_slide(velocity: vec3, dt: float)` | `vec3` | Move the character by `velocity * dt`, sliding along walls, climbing steps and slopes, snapping to the ground and riding the platform it stands on. Returns the motion actually made; the transform is updated immediately. Add gravity to `velocity` yourself. NaN or a `dt` outside (0, 1] is an error. |
+| `move_and_slide(velocity: vec3, dt: float)` | `vec3` | Move the character by `velocity * dt`, sliding along walls, climbing steps and slopes, snapping to the ground and riding the platform it stands on (moving and turning platforms carry its position; its facing is left to the script), and pressing dynamic bodies it stands on with its weight. Returns the motion actually made; the transform is updated immediately. Add gravity to `velocity` yourself. NaN, a `dt` outside (0, 1], more than 1000 m in one call or a zero scale is an error. |
 | `set_step_height(h: float)` / `set_max_slope(degrees: float)` / `set_snap_to_ground(distance: float)` | | Character tuning (defaults 0.3 m, 45°, 0.2 m). |
 
 ## `world`
@@ -200,6 +202,7 @@ simulated pose) to move in step with what is drawn.
 | `physics.overlap_sphere(center: vec3, radius: float)` | `[entity]` | Colliders overlapping a sphere. |
 | `physics.overlap_sphere_masked(center, radius, mask: int)` | `[entity]` | Same, filtered by layers. |
 | `physics.overlap_box(center: vec3, half_extents: vec3, rotation: quat, mask: int)` | `[entity]` | Colliders overlapping a box (sensors included). |
+| `physics.world_anchor()` | `entity` | The "world" joint target: pass it to `add_*_joint` to pin a body to a fixed point. |
 | `physics.overlap_capsule(center: vec3, half_height: float, radius: float, rotation: quat, mask: int)` | `[entity]` | Colliders overlapping a capsule. |
 | `physics.layer(name: str)` | `int` | Bit of a named collision layer (project setting `simulation.collision_layers`; default `["default"]`). Unknown names are an error. |
 | `physics.mask(names: str)` | `int` | Mask of several layers: `"player\|enemy"` (also `,`), `"all"`, `"none"`. Masks are plain ints: `physics.layer("a") + physics.layer("b")` works too. |
@@ -207,7 +210,13 @@ simulated pose) to move in step with what is drawn.
 | `physics.substeps()` | `int` | Solver substeps per physics step (project setting `simulation.physics_substeps`, default 4). A constant force `f` on mass `m` moves a body by `v*dt + (f/m)*dt*dt*(n+1)/(2n)` per step, so trajectory previews can integrate exactly like the engine. With 1 substep the step is symplectic Euler, which keeps orbits under script gravity from gaining energy. |
 
 Query masks select colliders by their *layers* only; a collider's own mask
-only decides what it touches. Casts and rays ignore sensors, overlaps
+only decides what it touches. Overlaps return *collider* entities (the
+`hit_*` functions return the body, `hit_collider_at` the collider).
+Editing a collider or body (material, layers, mass, damping...) never
+re-creates it: touching colliders stay touching without new
+`on_collision` / `on_collision_end` events, a layer change that separates
+them reports one end, and switching a collider between solid and sensor
+reports one end and one start. Casts and rays ignore sensors, overlaps
 include them. Sizes must be positive and finite, directions non-zero and
 masks between 0 and 4294967295 — anything else is a script error.
 
@@ -238,9 +247,19 @@ fn on_update(dt: float) {
 ### Joints
 
 Joints connect the entity's body to another entity's body (or to the world
-when the target is invalid). Anchors and axes are given in world space when
-the joint is added; limits and positions are measured from that pose. If
-either body is destroyed the joint simply stops acting.
+with `physics.world_anchor()`). Anchors and axes are given in world space
+when the joint is added; limits and positions are measured from that pose
+for the joint's whole life — changing motors, limits or break forces later
+(even every frame) never moves that zero. If either body is destroyed the
+joint simply stops acting.
+
+* **Mass ratios.** The solver cannot hold a heavy body with a chain of very
+  light ones: keep connected bodies within about 1:10 of each other (a
+  0.1 m sphere at the default density weighs 4 g — give links `set_mass`)
+  and raise `simulation.physics_substeps` for long chains.
+* **Break forces** compare with the instantaneous force (`joint_force()`),
+  which includes dynamic peaks: a load that drops onto a rope pulls up to
+  about twice its weight. Leave a margin.
 
 ```spark
 fn on_start() {

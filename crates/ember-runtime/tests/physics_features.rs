@@ -295,7 +295,7 @@ fn physics_problems_are_logged_once() {
                     shape: MeshColliderShape::Heightfield {
                         rows: 2,
                         cols: 2,
-                        heights: vec![0.0; 5],
+                        heights: vec![0.0; 5].into(),
                         size: Vec3::ONE,
                     },
                 },
@@ -366,7 +366,7 @@ fn on_start() {
     if case == 12 { self.set_mass(-1.0) }
     if case == 13 { physics.raycast_all(vec3(0, 5, 0), down, 1.0 / 0.0, all) }
     if case == 14 { self.add_mesh_collider("sphere") }
-    if case == 15 { self.add_distance_joint(none, vec3(0, 0, 0), vec3(0, 1, 0), 2.0, 1.0) }
+    if case == 15 { self.add_distance_joint(none, vec3(0, 0, 0), vec3(0, 1, 0), -1.0) }
     if case == 16 { physics.overlap_capsule(vec3(0, 0, 0), 1.0, 0.0, quat.identity(), all) }
 }
 "#;
@@ -389,7 +389,7 @@ fn bad_physics_calls_are_script_errors() {
         "mass must not be negative",
         "max distance must be finite",
         "unknown mesh collider kind `sphere`",
-        "min distance 2 exceeds max distance 1",
+        "max distance must be positive",
         "radius must be positive",
     ];
     let mut sim = sim_with(
@@ -437,4 +437,125 @@ fn bad_physics_calls_are_script_errors() {
     }
     let script_errors = errs.iter().filter(|e| e.contains("bad.spk")).count();
     assert_eq!(script_errors, expected.len(), "{errs:#?}");
+}
+
+fn scripted(script: &str) -> Simulation {
+    sim_with(
+        |w| {
+            let e = w.spawn_named("Main");
+            w.insert(e, Transform::default()).unwrap();
+            w.insert(e, Script::new("scripts/main.spk")).unwrap();
+        },
+        &[("scripts/main.spk", script)],
+        &SimulationSettings::default(),
+    )
+}
+
+/// A character and a kinematic platform both moved in `on_fixed_update`.
+const MOVERS: &str = r#"
+var hero: entity
+var plat: entity
+var t = 0.0
+fn on_start() {
+    let floor = world.spawn_primitive("cube", vec3(0, -0.5, 0))
+    floor.scale = vec3(80, 1, 80)
+    floor.add_rigid_body("fixed")
+    floor.add_box_collider(vec3(0.5, 0.5, 0.5))
+    hero = world.spawn("Hero")
+    hero.position = vec3(0, 0.82, 0)
+    hero.add_capsule_collider(0.5, 0.3)
+    hero.add_character_controller()
+    plat = world.spawn_primitive("cube", vec3(0, 3, 5))
+    plat.name = "Plat"
+    plat.add_rigid_body("kinematic")
+    plat.add_box_collider(vec3(0.5, 0.5, 0.5))
+}
+fn on_fixed_update(dt: float) {
+    t += dt
+    hero.move_and_slide(vec3(3, -5, 0), dt)
+    plat.position = vec3(t * 3.0, 3, 5)
+}
+"#;
+
+#[test]
+fn characters_and_kinematic_bodies_moved_in_fixed_update_draw_smoothly() {
+    let mut sim = scripted(MOVERS);
+    sim.start();
+    for _ in 0..30 {
+        sim.frame(1.0 / 144.0);
+    }
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    let hero = sim.state.world.find_by_name("Hero").unwrap();
+    let plat = sim.state.world.find_by_name("Plat").unwrap();
+    let drawn =
+        |sim: &Simulation, e: EntityId| render_transform(&sim.state.world, e).translation().x;
+    let mut last = (drawn(&sim, hero), drawn(&sim, plat));
+    let ideal = 3.0 / 144.0;
+    for frame in 0..144 {
+        sim.frame(1.0 / 144.0);
+        let now = (drawn(&sim, hero), drawn(&sim, plat));
+        for (name, d) in [("hero", now.0 - last.0), ("platform", now.1 - last.1)] {
+            assert!(
+                (d - ideal).abs() < 0.2 * ideal,
+                "frame {frame}: {name} drawn step {d} (ideal {ideal})"
+            );
+        }
+        last = now;
+    }
+}
+
+/// A door whose motor is re-issued every fixed step, then reversed.
+const DOOR: &str = r#"
+export var max_angle: float = 0.0
+export var angle: float = 0.0
+export var reported: float = 0.0
+var door: entity
+var t = 0.0
+fn on_start() {
+    door = world.spawn_primitive("cube", vec3(0.5, 1.1, 0))
+    door.scale = vec3(1, 2, 0.1)
+    door.add_rigid_body("dynamic")
+    door.add_box_collider(vec3(0.5, 0.5, 0.5))
+    door.add_hinge_joint(physics.world_anchor(), vec3(0, 1.1, 0), vec3(0, 1, 0))
+    door.set_joint_limits(-1.0, 1.0)
+}
+fn on_fixed_update(dt: float) {
+    t += dt
+    if t < 3.0 {
+        door.set_joint_motor(2.0, 100.0, 0.0)
+    } else {
+        door.set_joint_motor(-2.0, 100.0, 0.0)
+    }
+    let f = door.rotation * vec3(1, 0, 0)
+    angle = math.atan2(-f.z, f.x)
+    if math.abs(angle) > max_angle { max_angle = math.abs(angle) }
+    if door.has_joint() { reported = door.joint_position() }
+}
+"#;
+
+#[test]
+fn re_issued_motors_keep_door_limits_where_they_were() {
+    let mut sim = scripted(DOOR);
+    sim.start();
+    sim.step_frames(360, 1.0 / 60.0);
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    let main = sim.state.world.find_by_name("Main").unwrap();
+    let get = |n: &str| {
+        sim.state
+            .script_export(main, n)
+            .unwrap()
+            .as_float()
+            .unwrap()
+    };
+    assert!(
+        get("max_angle") < 1.05,
+        "swung to {} (limits +-1)",
+        get("max_angle")
+    );
+    assert!(
+        (get("angle") + 1.0).abs() < 0.05,
+        "closed against the far stop: {}",
+        get("angle")
+    );
+    assert!((get("reported") - get("angle")).abs() < 0.02);
 }

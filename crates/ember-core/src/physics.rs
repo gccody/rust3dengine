@@ -12,6 +12,8 @@
 //! files store them and the editor edits them through the generic component
 //! reflection.
 
+use std::sync::Arc;
+
 use glam::{Affine3A, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -199,12 +201,16 @@ pub enum JointKind {
     /// A ball-and-socket joint: free rotation about the anchor.
     #[default]
     Ball,
-    /// Keeps the anchors between `min` and `max` metres apart (a rope when
-    /// `min` is 0).
+    /// A rope: keeps the anchors at most `max` metres apart.
+    ///
+    /// `min` must be 0: rapier does not enforce a minimum on this kind of
+    /// constraint, so a non-zero `min` is reported as an error instead of
+    /// being silently ignored (use a [`JointKind::Spring`] or a
+    /// [`JointKind::Slider`] with limits to keep bodies apart).
     Distance {
-        /// Minimum distance.
+        /// Minimum distance; must be 0.
         min: f32,
-        /// Maximum distance.
+        /// Maximum distance (> 0).
         max: f32,
     },
     /// A damped spring between the anchors.
@@ -229,9 +235,22 @@ pub enum JointKind {
 /// entity: put further joints of the same body on child entities without a
 /// body of their own.
 ///
-/// If either body disappears the joint is dropped (it comes back if both
-/// exist again). A joint whose `break_force`/`break_torque` is exceeded is
-/// removed from the entity and scripts get `on_joint_break`.
+/// The joint frames are captured once, when the joint is first created (or
+/// its anchors, axis, kind or bodies change): limits and positions are
+/// measured from that pose for the joint's whole life. Changing only motors,
+/// limits, spring settings or break limits updates the running joint in
+/// place.
+///
+/// If either body disappears the joint stops acting (it resumes, with its
+/// original frames, if both exist again). A joint whose
+/// `break_force`/`break_torque` is exceeded is removed from the entity and
+/// scripts get `on_joint_break`.
+///
+/// Mass ratios matter: an iterative solver cannot hold a heavy body with a
+/// chain of very light links (the default density of 1 kg/m³ makes a 0.1 m
+/// link weigh about 4 g). Keep neighbouring bodies within roughly 1:10 of
+/// each other — give links an explicit `RigidBody::mass` — and raise the
+/// project's `physics_substeps` for long chains.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Joint {
@@ -350,14 +369,16 @@ pub enum MeshColliderShape {
         mesh: MeshSource,
     },
     /// A height grid on the local XZ plane, centred on the entity. Only for
-    /// fixed and kinematic bodies (or static geometry).
+    /// fixed and kinematic bodies (or static geometry without a body).
     Heightfield {
         /// Samples along Z (at least 2).
         rows: u32,
         /// Samples along X (at least 2).
         cols: u32,
         /// `rows * cols` heights, row-major (`heights[row * cols + col]`).
-        heights: Vec<f32>,
+        /// Shared (`Arc`) so the physics can tell an unchanged terrain from
+        /// a replaced one without comparing every sample each step.
+        heights: Arc<[f32]>,
         /// Size of the grid: X extent, height scale, Z extent.
         size: Vec3,
     },
@@ -374,7 +395,10 @@ impl Default for MeshColliderShape {
 /// Replaces the shape of the entity's [`Collider`](crate::Collider) with a
 /// triangle mesh, convex hull or heightfield. The `Collider` (or its default
 /// when absent) still provides the offset, rotation, material, layers and
-/// sensor flag. Shapes are scaled by the entity's world scale.
+/// sensor flag. Shapes are scaled by the entity's world scale (its
+/// absolute value: mirroring with a negative scale is not supported). To keep animated
+/// scales cheap, mesh shapes are rebuilt only when the scale changes by
+/// about 1% (they use the scale rounded to 1% steps).
 ///
 /// Invalid geometry (missing asset, empty, NaN or degenerate data, a
 /// triangle mesh on a dynamic body) is reported in the log and produces no
@@ -513,7 +537,7 @@ mod tests {
             shape: MeshColliderShape::Heightfield {
                 rows: 2,
                 cols: 2,
-                heights: vec![0.0, 1.0, 2.0, 3.0],
+                heights: vec![0.0, 1.0, 2.0, 3.0].into(),
                 size: Vec3::new(10.0, 1.0, 10.0),
             },
         };

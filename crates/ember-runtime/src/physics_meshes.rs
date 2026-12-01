@@ -89,6 +89,11 @@ fn append(out: &mut MeshGeometry, mesh: &MeshData) {
 }
 
 impl MeshProvider for AssetMeshProvider {
+    fn clear(&self) {
+        self.models.borrow_mut().clear();
+        self.primitives.borrow_mut().clear();
+    }
+
     fn mesh(&self, source: &MeshSource) -> Result<Arc<MeshGeometry>, String> {
         match source {
             MeshSource::Primitive(p) => {

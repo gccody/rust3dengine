@@ -91,7 +91,9 @@ impl QueryShape {
 pub struct QueryOptions {
     /// Only colliders whose layers intersect this mask.
     pub mask: u32,
-    /// Ignore this entity's body (all its colliders) and its own collider.
+    /// Ignore this entity: its own collider and every collider of the body
+    /// it belongs to (its own body, or the body a child collider is attached
+    /// to).
     pub exclude: Option<EntityId>,
     /// Also report sensors.
     pub include_sensors: bool,
@@ -140,7 +142,10 @@ impl Physics {
             filter = filter.exclude_sensors();
         }
         if let Some(ex) = options.exclude {
-            if let Some(b) = self.bodies.get(&ex) {
+            // The entity's own body, or the body its collider is attached
+            // to: excluding a child collider skips all of its siblings too.
+            let body = self.colliders.get(&ex).and_then(|c| c.body).unwrap_or(ex);
+            if let Some(b) = self.bodies.get(&body) {
                 filter = filter.exclude_rigid_body(b.handle);
             }
             if let Some(h) = self.colliders.get(&ex).and_then(|c| c.handle) {
@@ -319,6 +324,12 @@ impl Physics {
 
     /// Entities owning colliders that overlap `shape` posed at `center` with
     /// `rotation`, in ascending id order.
+    ///
+    /// Overlaps report *collider* entities (a compound body with several
+    /// child colliders appears once per overlapping child), while casts
+    /// report both: [`RayHit::entity`] is the collider and [`RayHit::body`]
+    /// its body. Use the collider's body (its nearest ancestor with a rigid
+    /// body) when a gameplay object is needed.
     pub fn overlap(
         &self,
         shape: QueryShape,

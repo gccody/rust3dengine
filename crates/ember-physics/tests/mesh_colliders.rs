@@ -137,8 +137,9 @@ fn a_thousand_instances_share_one_shape() {
     let hit = p
         .raycast(Vec3::new(0.0, 5.0, -10.0), Vec3::NEG_Y, 10.0, None)
         .unwrap();
+    // Mesh shapes use the scale rounded to 1% steps.
     assert!(
-        (hit.point.y - 1.0).abs() < 1e-4,
+        (hit.point.y - 1.0).abs() < 0.005,
         "scaled cube top at {:?}",
         hit.point
     );
@@ -183,7 +184,7 @@ fn heightfields_support_bodies_at_the_right_height() {
         MeshColliderShape::Heightfield {
             rows: 3,
             cols: 3,
-            heights,
+            heights: heights.into(),
             size: Vec3::new(10.0, 1.0, 10.0),
         },
     );
@@ -245,7 +246,7 @@ fn bad_mesh_data_is_reported_once_and_never_panics() {
             MeshColliderShape::Heightfield {
                 rows: 2,
                 cols: 2,
-                heights: vec![0.0; 3],
+                heights: vec![0.0; 3].into(),
                 size: Vec3::ONE,
             },
             None,
@@ -255,7 +256,7 @@ fn bad_mesh_data_is_reported_once_and_never_panics() {
             MeshColliderShape::Heightfield {
                 rows: 2,
                 cols: 2,
-                heights: vec![0.0, f32::INFINITY, 0.0, 0.0],
+                heights: vec![0.0, f32::INFINITY, 0.0, 0.0].into(),
                 size: Vec3::ONE,
             },
             None,
@@ -265,7 +266,7 @@ fn bad_mesh_data_is_reported_once_and_never_panics() {
             MeshColliderShape::Heightfield {
                 rows: 2,
                 cols: 2,
-                heights: vec![0.0; 4],
+                heights: vec![0.0; 4].into(),
                 size: Vec3::ONE,
             },
             Some(BodyType::Dynamic),
@@ -303,7 +304,7 @@ fn bad_mesh_data_is_reported_once_and_never_panics() {
             shape: MeshColliderShape::Heightfield {
                 rows: 2,
                 cols: 2,
-                heights: vec![0.0; 4],
+                heights: vec![0.0; 4].into(),
                 size: Vec3::ONE,
             },
         },
