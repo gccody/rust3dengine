@@ -2,24 +2,46 @@
 //!
 //! ```text
 //! cargo run -p ember-renderer --example showcase --release -- [output.png] [width] [height]
+//!     [--view <debug view>] [--lookdev] [--msaa <samples>] [--ortho]
 //! ```
 //!
 //! The scene exercises every major feature: the Poly Haven HDRI environment (IBL + skybox), a
 //! grid of spheres with varying metalness/roughness, cascaded shadows from the sun, point
 //! lights, SSAO, an emissive object with bloom, ACES tonemapping, the imported textured crate
-//! GLB and debug lines.
+//! GLB and debug lines. `--lookdev` adds shadowed spot and point lights, height fog, color
+//! grading with a vignette and a second directional light; `--view normals` (or any
+//! [`DebugView`] name) renders a debug visualisation.
 
 use std::path::PathBuf;
 
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
-    AlphaMode, CameraDesc, DebugLine, DirectionalLightDesc, DrawItem, EnvironmentOptions,
-    FrameDesc, GpuContext, MaterialParams, MeshData, PointLightDesc, RenderSettings, Renderer,
-    wgpu,
+    AlphaMode, CameraDesc, DebugLine, DebugView, DirectionalLightDesc, DrawItem,
+    EnvironmentOptions, FogMode, FrameDesc, GpuContext, MaterialParams, MeshData, PointLightDesc,
+    RenderSettings, Renderer, SpotLightDesc, wgpu,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let mut flag = |name: &str, value: bool| -> Option<String> {
+        let i = args.iter().position(|a| a == name)?;
+        let v = if value && i + 1 < args.len() {
+            Some(args.remove(i + 1))
+        } else {
+            Some(String::new())
+        };
+        args.remove(i);
+        v
+    };
+    let view = flag("--view", true)
+        .map(|v| DebugView::from_name(&v).ok_or(format!("unknown view `{v}`")))
+        .transpose()?
+        .unwrap_or_default();
+    let lookdev = flag("--lookdev", false).is_some();
+    let ortho = flag("--ortho", false).is_some();
+    let msaa: u32 = flag("--msaa", true)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
     let out = args
         .get(1)
         .map_or_else(|| PathBuf::from("showcase.png"), PathBuf::from);
@@ -193,12 +215,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             color: Vec3::new(1.0, 0.5, 0.15),
             intensity: 8.0,
             range: 6.0,
+            cast_shadows: lookdev,
         },
         PointLightDesc {
             position: Vec3::new(-4.5, 0.6, 2.5),
             color: Vec3::new(0.2, 0.5, 1.0),
             intensity: 3.0,
             range: 4.0,
+            cast_shadows: false,
         },
     ];
 
@@ -236,16 +260,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut settings = RenderSettings {
         exposure: 0.8,
+        msaa_samples: msaa,
         ..RenderSettings::default()
     };
     settings.bloom.intensity = 0.5;
-    let camera = CameraDesc::look_at(
-        Vec3::new(0.0, 3.4, 8.2),
-        Vec3::new(0.0, 0.6, -0.6),
-        50f32.to_radians(),
-        0.1,
-        200.0,
-    );
+    let spot_lights = [
+        SpotLightDesc {
+            position: Vec3::new(-2.0, 3.5, 1.5),
+            direction: Vec3::new(0.35, -1.0, -0.5),
+            color: Vec3::new(1.0, 0.85, 0.6),
+            intensity: 40.0,
+            range: 12.0,
+            inner_angle: 18f32.to_radians(),
+            outer_angle: 28f32.to_radians(),
+            cast_shadows: true,
+        },
+        SpotLightDesc {
+            position: Vec3::new(2.5, 3.0, 2.0),
+            direction: Vec3::new(-0.2, -1.0, -0.6),
+            color: Vec3::new(0.3, 0.6, 1.0),
+            intensity: 30.0,
+            range: 10.0,
+            inner_angle: 10f32.to_radians(),
+            outer_angle: 20f32.to_radians(),
+            cast_shadows: true,
+        },
+    ];
+    let fill = [DirectionalLightDesc {
+        direction: Vec3::new(0.6, -0.4, 0.7),
+        color: Vec3::new(0.4, 0.5, 1.0),
+        intensity: 0.4,
+        cast_shadows: false,
+    }];
+    if lookdev {
+        settings.fog.enabled = true;
+        settings.fog.mode = FogMode::Exponential;
+        settings.fog.density = 0.015;
+        settings.fog.height_fog = true;
+        settings.fog.height = 0.0;
+        settings.fog.height_density = 0.08;
+        settings.fog.height_falloff = 0.6;
+        settings.fog.sky_tint = 0.6;
+        settings.fog.sun_scattering = 0.3;
+        settings.grading.temperature = 12.0;
+        settings.grading.contrast = 1.1;
+        settings.grading.saturation = 1.1;
+        settings.grading.vignette_intensity = 0.35;
+    }
+    let camera = if ortho {
+        CameraDesc::orthographic(
+            Vec3::new(0.0, 3.4, 8.2),
+            Vec3::new(0.0, 0.6, -0.6),
+            3.5,
+            0.1,
+            200.0,
+        )
+    } else {
+        CameraDesc::look_at(
+            Vec3::new(0.0, 3.4, 8.2),
+            Vec3::new(0.0, 0.6, -0.6),
+            50f32.to_radians(),
+            0.1,
+            200.0,
+        )
+    };
     let frame = FrameDesc {
         camera,
         sun: Some(DirectionalLightDesc {
@@ -260,6 +338,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings: &settings,
         joint_matrices: &[],
         morph_weights: &[],
+        directional_lights: if lookdev { &fill } else { &[] },
+        spot_lights: if lookdev { &spot_lights } else { &[] },
+        debug_view: view,
+        delta_time: 0.0,
     };
     let start = std::time::Instant::now();
     let pixels = renderer.render_to_rgba(&ctx, &frame, width, height)?;

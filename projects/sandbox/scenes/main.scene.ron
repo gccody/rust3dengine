@@ -1,11 +1,12 @@
 #![enable(implicit_some)]
 // The Ember sandbox: a test scene exercising every engine feature —
 // PBR materials, IBL, cascaded shadows, SSAO, bloom, tonemapping, point
-// lights, hierarchy, rigid bodies (dynamic, fixed, kinematic), sensors,
-// prefabs, spatial audio with a mixer demo (mixer_demo.spk), a navigation
-// lab around x = -50 (navmesh baked at play start, a patrolling agent, a
-// ladder link, a carving crate and a mud area), and the full Spark scripting
-// API (api_test.spk).
+// and spot lights with shadows, fog, color grading with a LUT, MSAA, a
+// material asset, hierarchy, rigid bodies (dynamic, fixed, kinematic),
+// sensors, prefabs, spatial audio with a mixer demo (mixer_demo.spk), a
+// navigation lab around x = -50 (navmesh baked at play start, a patrolling
+// agent, a ladder link, a carving crate and a mud area), and the full Spark
+// scripting API (api_test.spk).
 (
   version: 1,
   name: "Sandbox",
@@ -18,8 +19,16 @@
       ibl_intensity: 0.8,
       show_skybox: true,
       bloom: (enabled: true, threshold: 1.0, intensity: 0.15),
-      ssao: (enabled: true, radius: 0.5, intensity: 1.0),
-      shadows: (enabled: true, cascades: 4, resolution: 2048, max_distance: 60.0, pcf_radius: 1.5),
+      ssao: (enabled: true, radius: 0.5, intensity: 1.0, direct_lighting: 0.25),
+      shadows: (enabled: true, cascades: 4, resolution: 2048, max_distance: 60.0, pcf_radius: 1.5, local_shadows: true, max_local_shadows: 4, local_atlas_resolution: 4096, local_tile_resolution: 512),
+      sky_intensity: 1.0,
+      sky_tint: (1.0, 0.98, 0.95),
+      hdri_rotation: 30.0,
+      fog: (enabled: true, mode: Exponential, color: (0.62, 0.68, 0.76), density: 0.006, start: 8.0, height_fog: true, height: 0.0, height_density: 0.03, height_falloff: 0.35, sky_tint: 0.6, sun_scattering: 0.25, max_opacity: 0.9, sky_amount: 0.0),
+      grading: (exposure_compensation: 0.0, temperature: 6.0, contrast: 1.05, saturation: 1.05, lut_strength: 0.4, vignette_intensity: 0.22, vignette_smoothness: 0.55),
+      color_lut: "assets/luts/warm.cube",
+      msaa_samples: 4,
+      fxaa: false,
     ),
   ),
   entities: [
@@ -126,7 +135,7 @@
       id: 13,
       name: "Lamp B",
       transform: (translation: (4.0, 2.0, 2.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      point_light: (color: (0.3, 0.6, 1.0), intensity: 8.0, range: 8.0),
+      point_light: (color: (0.3, 0.6, 1.0), intensity: 8.0, range: 8.0, cast_shadows: true),
     ),
     (
       id: 14,
@@ -267,6 +276,20 @@
       parent: 206,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
       mesh_renderer: (mesh: Gltf(path: "assets/models/morph_cube.glb", node: 0)),
+    ),
+    (
+      id: 208,
+      name: "Spot Lamp",
+      transform: (translation: (-6.0, 5.0, -2.0), rotation: (-0.608761, 0.0, 0.0, 0.793353), scale: (1.0, 1.0, 1.0)),
+      spot_light: (color: (1.0, 0.95, 0.9), intensity: 40.0, range: 14.0, inner_angle: 18.0, outer_angle: 28.0, cast_shadows: true, use_temperature: true, temperature: 3200.0),
+    ),
+    (
+      id: 209,
+      name: "Material Ball",
+      transform: (translation: (-6.0, 1.0, -4.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.5, 1.5, 1.5)),
+      mesh_renderer: (mesh: Primitive(Sphere), material_asset: "assets/materials/brushed_copper.material.ron"),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Sphere(radius: 0.5)),
     ),
     (
       id: 300,

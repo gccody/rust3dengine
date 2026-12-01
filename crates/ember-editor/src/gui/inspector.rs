@@ -172,7 +172,10 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
 
 /// Components the user never edits directly.
 fn hidden_kind(kind: ComponentKind) -> bool {
-    matches!(kind.name(), "name" | "tags" | "parent" | "sibling_order")
+    matches!(
+        kind.name(),
+        "name" | "tags" | "parent" | "sibling_order" | "prefab_instance" | "inactive"
+    )
 }
 
 /// Entity display label for the hierarchy and pickers.
@@ -262,6 +265,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut paste: Option<(ComponentKind, Json)> = None;
     let mut copy: Option<(ComponentKind, Json)> = None;
     let mut actions: Vec<InspectorAction> = Vec::new();
+    let mut prefab_actions: Vec<super::prefab_ui::PrefabAction> = Vec::new();
+    let membership = super::prefab_ui::membership(core, id);
+    let prefab_overrides = match &membership {
+        Some(m) => {
+            let now = u.input(|i| i.time);
+            super::prefab_ui::overrides(core, ui, m.root, now)
+        }
+        None => Vec::new(),
+    };
 
     // ---- Header: icon, name, id, tags.
     egui::Frame::new()
@@ -270,6 +282,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .inner_margin(egui::Margin::same(8))
         .show(u, |u| {
             u.horizontal(|u| {
+                let mut active = rec.inactive.is_none();
+                if u.checkbox(&mut active, "")
+                    .on_hover_text("Active: inactive entities (and everything under them) are not drawn, simulated or scripted")
+                    .changed()
+                {
+                    rec.inactive = (!active).then(ember_runtime::core::Inactive::default);
+                }
                 let world = core.active_world();
                 u.label(RichText::new(super::hierarchy::entity_icon(world, id)).size(20.0).color(PALETTE.text_dim));
                 let mut name = rec.name.clone().unwrap_or_default().0;
@@ -329,6 +348,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             });
         });
+    if let Some(m) = &membership {
+        u.add_space(4.0);
+        prefab_actions.extend(super::prefab_ui::inspector_bar(u, core, ui, id, m));
+    }
     u.add_space(4.0);
 
     let mut ctx = FieldCtx {
@@ -360,6 +383,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         if !info.description.is_empty() {
                             // Shown on hover of the card body's first line.
                             u.set_min_width(0.0);
+                        }
+                        if let Some(m) = &membership {
+                            prefab_actions.extend(super::prefab_ui::override_strip(
+                                u,
+                                id,
+                                &m.key,
+                                kind,
+                                &prefab_overrides,
+                            ));
                         }
                         component_body(
                             u,
@@ -398,6 +430,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
 
     // ---- Apply.
+    if let Some(a) = prefab_actions.into_iter().next() {
+        super::prefab_ui::perform(core, ui, a);
+        end_if_idle(u, core, ui);
+        return;
+    }
     if let Some((k, j)) = copy {
         ui.component_clipboard = Some((k.name().to_string(), j));
         ui.status(format!("Copied {} values", component_info(k).title));
@@ -487,6 +524,26 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     let _ = world.remove_component(o, *k);
                 }
             }
+            // Header edits: tags added or removed, and the active flag.
+            let tags_of = |r: &EntityRecord| r.tags.clone().map(|t| t.0).unwrap_or_default();
+            let (old_tags, new_tags) = (tags_of(&original), tags_of(&rec));
+            for &o in &others {
+                let current: Vec<String> = world
+                    .get::<Tags>(o)
+                    .map(|t| t.0.clone())
+                    .unwrap_or_default();
+                let next = merge_tag_edit(&current, &old_tags, &new_tags);
+                if next != current {
+                    if next.is_empty() {
+                        let _ = world.remove::<Tags>(o);
+                    } else {
+                        let _ = world.insert(o, Tags(next));
+                    }
+                }
+                if rec.inactive != original.inactive {
+                    let _ = world.set_active(o, rec.inactive.is_none());
+                }
+            }
         }
         for a in &actions {
             match a {
@@ -549,6 +606,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     end_if_idle(u, core, ui);
+}
+
+/// Applies a tag edit made on the primary entity (`before` → `after`) to
+/// another selected entity's tags: tags the user added are added, tags the
+/// user removed are removed, the entity's other tags are kept.
+pub fn merge_tag_edit(current: &[String], before: &[String], after: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = current
+        .iter()
+        .filter(|t| !(before.contains(t) && !after.contains(t)))
+        .cloned()
+        .collect();
+    for t in after {
+        if !before.contains(t) && !out.contains(t) {
+            out.push(t.clone());
+        }
+    }
+    out
 }
 
 /// For the transform rows (position, rotation, scale): do the other
@@ -2046,6 +2120,47 @@ fn rolloff_label(model: ember_runtime::core::AudioRolloff) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_edits_apply_to_the_whole_selection() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Adding "coin" on the primary adds it to another entity, keeping its own tags.
+        assert_eq!(
+            merge_tag_edit(&v(&["gold"]), &v(&[]), &v(&["coin"])),
+            v(&["gold", "coin"])
+        );
+        // No duplicates.
+        assert_eq!(
+            merge_tag_edit(&v(&["coin"]), &v(&[]), &v(&["coin"])),
+            v(&["coin"])
+        );
+        // Removing a tag removes it everywhere, other tags stay.
+        assert_eq!(
+            merge_tag_edit(&v(&["coin", "gold"]), &v(&["coin"]), &v(&[])),
+            v(&["gold"])
+        );
+    }
+
+    #[test]
+    fn header_owned_components_are_not_listed_as_cards() {
+        // The header edits these (name, tags, active flag) or the prefab bar
+        // shows them; a second, generic card would be confusing.
+        for name in [
+            "name",
+            "tags",
+            "parent",
+            "sibling_order",
+            "prefab_instance",
+            "inactive",
+        ] {
+            let kind = ComponentKind::from_name(name).unwrap();
+            assert!(hidden_kind(kind), "{name}");
+        }
+        assert!(!hidden_kind(ComponentKind::from_name("transform").unwrap()));
+        assert!(!hidden_kind(
+            ComponentKind::from_name("persistent").unwrap()
+        ));
+    }
 
     #[test]
     fn every_rolloff_model_has_a_distinct_label() {

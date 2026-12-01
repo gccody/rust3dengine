@@ -477,7 +477,7 @@ fn scene_change_unloads_clips_except_those_still_playing() {
 
     // Next level: an empty scene.
     let next = SceneFile::from_world(&World::new(), "Next", SceneSettings::default());
-    sim.load_scene(&next);
+    sim.load_scene(&next).unwrap();
     sim.step_frames(1, DT);
     assert!(sim.state.audio.is_playing(music), "music carries over");
     assert_eq!(sim.state.audio.voice_count(), 1, "scene sounds stopped");

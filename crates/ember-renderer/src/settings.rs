@@ -62,12 +62,18 @@ impl Default for BloomSettings {
 pub struct SsaoSettings {
     /// Enables SSAO.
     pub enabled: bool,
-    /// Sampling hemisphere radius in world units.
+    /// Sampling radius in world (view-space) units.
     pub radius: f32,
-    /// Occlusion strength multiplier (1 = physically plausible, >1 exaggerated).
+    /// Occlusion strength: the AO term is raised to this power (1 = physically plausible,
+    /// larger values darken contact areas more).
     pub intensity: f32,
     /// Depth bias in world units to avoid self-occlusion on flat surfaces.
     pub bias: f32,
+    /// Fraction of the occlusion also applied to direct (sun, point and spot) lighting
+    /// (`0..=1`; 0 is physically correct, a little helps objects feel grounded).
+    pub direct_lighting_strength: f32,
+    /// Samples per pixel, clamped to `4..=32`.
+    pub samples: u32,
 }
 
 impl Default for SsaoSettings {
@@ -77,6 +83,8 @@ impl Default for SsaoSettings {
             radius: 0.5,
             intensity: 1.0,
             bias: 0.025,
+            direct_lighting_strength: 0.25,
+            samples: 16,
         }
     }
 }
@@ -101,6 +109,17 @@ pub struct ShadowSettings {
     pub normal_bias: f32,
     /// Blend between logarithmic (1.0) and uniform (0.0) cascade split distribution.
     pub split_lambda: f32,
+    /// Enables shadow maps for point and spot lights with `cast_shadows`.
+    pub local_shadows: bool,
+    /// Per-frame budget of shadowed local lights (the most important ones get shadows,
+    /// the others stay unshadowed), clamped to `0..=32`.
+    pub max_local_shadows: u32,
+    /// Edge length of the local-light shadow atlas, clamped to `512..=8192` and the device
+    /// limit. Allocated only while a shadowed local light is visible.
+    pub local_atlas_resolution: u32,
+    /// Edge length of one atlas tile (a spot light uses one tile, a point light six),
+    /// clamped to `64..=local_atlas_resolution`.
+    pub local_tile_resolution: u32,
 }
 
 impl Default for ShadowSettings {
@@ -114,6 +133,10 @@ impl Default for ShadowSettings {
             depth_bias: 1.0,
             normal_bias: 1.5,
             split_lambda: 0.8,
+            local_shadows: true,
+            max_local_shadows: 8,
+            local_atlas_resolution: 4096,
+            local_tile_resolution: 512,
         }
     }
 }
@@ -130,6 +153,216 @@ impl ShadowSettings {
     pub fn clamped_resolution(&self) -> u32 {
         self.resolution.clamp(256, 8192)
     }
+
+    /// `(atlas edge, tile edge, tiles per row)` of the local-light shadow atlas, clamped to
+    /// the supported ranges and to `max_dimension` (the device's texture limit). The tile
+    /// count is limited to [`crate::uniforms::MAX_SHADOW_TILES`].
+    #[must_use]
+    pub fn local_atlas_layout(&self, max_dimension: u32) -> (u32, u32, u32) {
+        let atlas = self
+            .local_atlas_resolution
+            .clamp(512, 8192)
+            .min(max_dimension.max(512));
+        let mut tile = self.local_tile_resolution.clamp(64, atlas);
+        // Never more tiles than the uniform can describe.
+        while (atlas / tile).pow(2) > crate::uniforms::MAX_SHADOW_TILES as u32 {
+            tile *= 2;
+        }
+        let tile = tile.min(atlas);
+        (atlas, tile, (atlas / tile).max(1))
+    }
+
+    /// Local shadow budget clamped to the supported range.
+    #[must_use]
+    pub fn local_shadow_budget(&self) -> u32 {
+        self.max_local_shadows.min(32)
+    }
+}
+
+/// Distance fog falloff curve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FogMode {
+    /// Fog grows linearly from `start` (0 %) to `end` (100 %).
+    Linear,
+    /// Exponential falloff: `1 - exp(-density · (d - start))`.
+    #[default]
+    Exponential,
+    /// Squared exponential falloff: `1 - exp(-(density · (d - start))²)` (clear near the
+    /// camera, then thickening quickly).
+    ExponentialSquared,
+}
+
+impl FogMode {
+    /// Shader-side identifier.
+    #[must_use]
+    pub(crate) fn shader_id(self) -> f32 {
+        match self {
+            Self::Linear => 0.0,
+            Self::Exponential => 1.0,
+            Self::ExponentialSquared => 2.0,
+        }
+    }
+}
+
+/// Distance and height fog, applied to every surface in the forward pass and to the sky.
+///
+/// The fog amount at a surface combines the distance term (see [`FogMode`]) and, with
+/// `height_fog`, an exponential height fog whose optical depth is integrated analytically
+/// along the view ray. The sky receives the height fog integrated to infinity (so the horizon
+/// is foggy and the zenith clears) plus `sky_amount` times the distance fog at infinity.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FogSettings {
+    /// Enables fog.
+    pub enabled: bool,
+    /// Distance falloff curve.
+    pub mode: FogMode,
+    /// Linear RGB fog color (multiplied by the sky tint blend, see `sky_tint`).
+    pub color: Vec3,
+    /// Density per world unit for the exponential modes.
+    pub density: f32,
+    /// Distance from the camera where fog starts (all modes).
+    pub start: f32,
+    /// Distance where linear fog reaches full opacity.
+    pub end: f32,
+    /// Adds exponential height fog (denser near `height`, thinning above it).
+    pub height_fog: bool,
+    /// World height of the height fog's reference density.
+    pub height: f32,
+    /// Height fog density per world unit at `height`.
+    pub height_density: f32,
+    /// How quickly height fog thins with altitude (per world unit, > 0).
+    pub height_falloff: f32,
+    /// Blend of the fog color towards the environment's color in the view direction
+    /// (0 = flat `color`, 1 = sky colored fog).
+    pub sky_tint: f32,
+    /// Strength of the in-scattered glow around the primary directional light.
+    pub sun_scattering: f32,
+    /// Upper bound of the fog opacity (`0..=1`).
+    pub max_opacity: f32,
+    /// Fraction of the distance fog applied to the sky (`0..=1`). Height fog always
+    /// applies to the sky.
+    pub sky_amount: f32,
+}
+
+impl Default for FogSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: FogMode::Exponential,
+            color: Vec3::new(0.6, 0.65, 0.72),
+            density: 0.02,
+            start: 0.0,
+            end: 100.0,
+            height_fog: false,
+            height: 0.0,
+            height_density: 0.05,
+            height_falloff: 0.2,
+            sky_tint: 0.0,
+            sun_scattering: 0.0,
+            max_opacity: 1.0,
+            sky_amount: 1.0,
+        }
+    }
+}
+
+/// Color grading and lens effects of the final image (all neutral by default).
+///
+/// Order in the tonemap pass: exposure compensation, white balance, contrast and saturation
+/// on scene-linear values; then tonemapping; then lift/gamma/gain on display-linear values,
+/// the optional 3D LUT on sRGB-encoded values, vignette and film grain. Chromatic aberration
+/// offsets the red and blue HDR samples before everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorGradingSettings {
+    /// Exposure offset in stops (EV), applied on top of `RenderSettings::exposure`.
+    pub exposure_compensation: f32,
+    /// White balance temperature shift in `-100..=100` (negative = cooler/bluer, positive =
+    /// warmer). The scene is adapted from a correspondingly shifted white point to D65.
+    pub temperature: f32,
+    /// White balance tint in `-100..=100` (negative = green, positive = magenta).
+    pub tint: f32,
+    /// Contrast around middle grey (0.18) in log space (1 = neutral).
+    pub contrast: f32,
+    /// Saturation (0 = greyscale, 1 = neutral, 2 = doubled).
+    pub saturation: f32,
+    /// Lift: raises the shadows per channel (0 = neutral).
+    pub lift: Vec3,
+    /// Gamma: mid-tone power per channel (1 = neutral, larger brightens).
+    pub gamma: Vec3,
+    /// Gain: highlight multiplier per channel (1 = neutral).
+    pub gain: Vec3,
+    /// Blend of the color LUT set with [`crate::Renderer::set_color_lut`] (`0..=1`).
+    pub lut_strength: f32,
+    /// Darkening of the image corners (`0..=1`).
+    pub vignette_intensity: f32,
+    /// Width of the vignette's falloff (`0.01..=1`, larger = softer and wider).
+    pub vignette_smoothness: f32,
+    /// Lateral chromatic aberration strength (`0..=1`; 1 shifts red/blue by 1 % of the
+    /// screen at the corners).
+    pub chromatic_aberration: f32,
+    /// Animated film grain strength (`0..=1`).
+    pub grain_intensity: f32,
+}
+
+impl Default for ColorGradingSettings {
+    fn default() -> Self {
+        Self {
+            exposure_compensation: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            lift: Vec3::ZERO,
+            gamma: Vec3::ONE,
+            gain: Vec3::ONE,
+            lut_strength: 1.0,
+            vignette_intensity: 0.0,
+            vignette_smoothness: 0.5,
+            chromatic_aberration: 0.0,
+            grain_intensity: 0.0,
+        }
+    }
+}
+
+/// Automatic exposure (eye adaptation) from a luminance histogram of the HDR image.
+///
+/// The metered EV is `log2(average luminance / 0.18)` over the histogram between
+/// `low_percent` and `high_percent` (center weighted), clamped to `min_ev..=max_ev`. The
+/// image is multiplied by `2^-EV` on top of the manual exposure and compensation, and the EV
+/// adapts towards its target at `speed_up` (getting brighter) or `speed_down` stops per
+/// second (exponential approach).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoExposureSettings {
+    /// Enables eye adaptation.
+    pub enabled: bool,
+    /// Lowest metered EV (limits how much dark scenes are brightened).
+    pub min_ev: f32,
+    /// Highest metered EV (limits how much bright scenes are darkened).
+    pub max_ev: f32,
+    /// Adaptation rate towards a brighter scene (1/s).
+    pub speed_up: f32,
+    /// Adaptation rate towards a darker scene (1/s).
+    pub speed_down: f32,
+    /// Darkest fraction of the histogram ignored by the meter (`0..1`).
+    pub low_percent: f32,
+    /// Brightest fraction kept (`low_percent..=1`); the rest is ignored.
+    pub high_percent: f32,
+}
+
+impl Default for AutoExposureSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_ev: -5.0,
+            max_ev: 5.0,
+            speed_up: 3.0,
+            speed_down: 1.0,
+            low_percent: 0.1,
+            high_percent: 0.9,
+        }
+    }
 }
 
 /// Global per-view rendering settings.
@@ -140,8 +373,15 @@ pub struct RenderSettings {
     pub exposure: f32,
     /// Tonemapping operator.
     pub tonemapper: Tonemapper,
-    /// Multiplier for image-based (environment) lighting and the skybox.
+    /// Multiplier for image-based (environment) lighting.
     pub ibl_intensity: f32,
+    /// Brightness of the visible sky relative to `ibl_intensity` (the skybox is drawn at
+    /// `ibl_intensity × sky_intensity`).
+    pub sky_intensity: f32,
+    /// Linear RGB tint of the environment (skybox and image-based lighting).
+    pub sky_tint: Vec3,
+    /// Rotation of the environment around +Y in radians (counter-clockwise seen from above).
+    pub environment_rotation: f32,
     /// Draws the environment as background; otherwise `clear_color` is used.
     pub show_skybox: bool,
     /// Linear HDR background color used when `show_skybox` is false.
@@ -154,6 +394,15 @@ pub struct RenderSettings {
     pub shadows: ShadowSettings,
     /// Fast approximate anti-aliasing of the final image.
     pub fxaa: bool,
+    /// Multisample anti-aliasing sample count: 1 (off), 2, 4 or 8. Counts the device does
+    /// not support fall back to the next lower supported count.
+    pub msaa_samples: u32,
+    /// Distance and height fog.
+    pub fog: FogSettings,
+    /// Color grading and lens effects.
+    pub grading: ColorGradingSettings,
+    /// Eye adaptation.
+    pub auto_exposure: AutoExposureSettings,
 }
 
 impl Default for RenderSettings {
@@ -162,12 +411,32 @@ impl Default for RenderSettings {
             exposure: 1.0,
             tonemapper: Tonemapper::Aces,
             ibl_intensity: 1.0,
+            sky_intensity: 1.0,
+            sky_tint: Vec3::ONE,
+            environment_rotation: 0.0,
             show_skybox: true,
             clear_color: Vec3::new(0.05, 0.05, 0.06),
             bloom: BloomSettings::default(),
             ssao: SsaoSettings::default(),
             shadows: ShadowSettings::default(),
             fxaa: true,
+            msaa_samples: 1,
+            fog: FogSettings::default(),
+            grading: ColorGradingSettings::default(),
+            auto_exposure: AutoExposureSettings::default(),
+        }
+    }
+}
+
+impl RenderSettings {
+    /// MSAA sample count rounded down to a power of two in `1..=8`.
+    #[must_use]
+    pub fn msaa_sample_count(&self) -> u32 {
+        match self.msaa_samples {
+            0 | 1 => 1,
+            2 | 3 => 2,
+            4..=7 => 4,
+            _ => 8,
         }
     }
 }
@@ -182,6 +451,9 @@ mod tests {
             exposure: 1.7,
             tonemapper: Tonemapper::AgX,
             ibl_intensity: 0.3,
+            sky_intensity: 0.5,
+            sky_tint: Vec3::new(1.0, 0.9, 0.8),
+            environment_rotation: 1.25,
             show_skybox: false,
             clear_color: Vec3::new(0.1, 0.2, 0.3),
             bloom: BloomSettings {
@@ -196,6 +468,8 @@ mod tests {
                 radius: 1.5,
                 intensity: 2.0,
                 bias: 0.1,
+                direct_lighting_strength: 0.5,
+                samples: 24,
             },
             shadows: ShadowSettings {
                 enabled: false,
@@ -206,8 +480,53 @@ mod tests {
                 depth_bias: 0.5,
                 normal_bias: 0.25,
                 split_lambda: 0.5,
+                local_shadows: false,
+                max_local_shadows: 3,
+                local_atlas_resolution: 2048,
+                local_tile_resolution: 256,
             },
             fxaa: false,
+            msaa_samples: 4,
+            fog: FogSettings {
+                enabled: true,
+                mode: FogMode::Linear,
+                color: Vec3::new(0.2, 0.3, 0.4),
+                density: 0.1,
+                start: 2.0,
+                end: 30.0,
+                height_fog: true,
+                height: 1.5,
+                height_density: 0.3,
+                height_falloff: 0.7,
+                sky_tint: 0.4,
+                sun_scattering: 0.2,
+                max_opacity: 0.9,
+                sky_amount: 0.25,
+            },
+            grading: ColorGradingSettings {
+                exposure_compensation: -1.0,
+                temperature: 20.0,
+                tint: -5.0,
+                contrast: 1.2,
+                saturation: 0.8,
+                lift: Vec3::splat(0.01),
+                gamma: Vec3::splat(1.1),
+                gain: Vec3::splat(0.9),
+                lut_strength: 0.5,
+                vignette_intensity: 0.3,
+                vignette_smoothness: 0.6,
+                chromatic_aberration: 0.2,
+                grain_intensity: 0.1,
+            },
+            auto_exposure: AutoExposureSettings {
+                enabled: true,
+                min_ev: -2.0,
+                max_ev: 3.0,
+                speed_up: 2.0,
+                speed_down: 0.5,
+                low_percent: 0.2,
+                high_percent: 0.8,
+            },
         };
         let json = serde_json_like(&settings);
         let back: RenderSettings = serde_json_like_parse(&json);
@@ -243,6 +562,52 @@ mod tests {
         assert_eq!(Tonemapper::Aces.shader_id(), 0);
         assert_eq!(Tonemapper::AgX.shader_id(), 1);
         assert_eq!(Tonemapper::None.shader_id(), 2);
+        assert_eq!(FogMode::Linear.shader_id(), 0.0);
+        assert_eq!(FogMode::ExponentialSquared.shader_id(), 2.0);
+        let mut r = RenderSettings::default();
+        for (requested, used) in [
+            (0, 1),
+            (1, 1),
+            (2, 2),
+            (3, 2),
+            (4, 4),
+            (7, 4),
+            (8, 8),
+            (64, 8),
+        ] {
+            r.msaa_samples = requested;
+            assert_eq!(r.msaa_sample_count(), used);
+        }
+        assert_eq!(ShadowSettings::default().local_shadow_budget(), 8);
+        let huge = ShadowSettings {
+            max_local_shadows: 1000,
+            ..ShadowSettings::default()
+        };
+        assert_eq!(huge.local_shadow_budget(), 32);
+    }
+
+    #[test]
+    fn local_atlas_layout_is_bounded() {
+        let s = ShadowSettings::default();
+        assert_eq!(s.local_atlas_layout(16384), (4096, 512, 8));
+        // Device limit caps the atlas.
+        assert_eq!(s.local_atlas_layout(2048), (2048, 512, 4));
+        // Tiny tiles are grown until the tile count fits the uniform.
+        let tiny = ShadowSettings {
+            local_tile_resolution: 1,
+            ..ShadowSettings::default()
+        };
+        let (atlas, tile, per_row) = tiny.local_atlas_layout(16384);
+        assert_eq!(atlas, 4096);
+        assert!((per_row * per_row) as usize <= crate::uniforms::MAX_SHADOW_TILES);
+        assert_eq!(atlas / tile, per_row);
+        // Garbage sizes are clamped.
+        let odd = ShadowSettings {
+            local_atlas_resolution: 0,
+            local_tile_resolution: 100_000,
+            ..ShadowSettings::default()
+        };
+        assert_eq!(odd.local_atlas_layout(16384), (512, 512, 1));
     }
 
     fn serde_json_like(value: &RenderSettings) -> String {

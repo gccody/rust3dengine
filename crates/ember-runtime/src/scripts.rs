@@ -418,7 +418,9 @@ impl ScriptRuntime {
             return;
         };
         let mut instance = spark::Instance::new(module, id.0);
+        let previous = state.current_entity.replace(id);
         let init = instance.init_globals(&mut self.vm, state);
+        state.current_entity = previous;
         self.flush_prints(state, &path);
         if let Err(e) = init {
             self.report(state, id, &path, &e);
@@ -453,7 +455,9 @@ impl ScriptRuntime {
         let path = slot.path.clone();
         if instance.has_hook_id(hook_id) {
             let started = Instant::now();
+            let previous = state.current_entity.replace(id);
             let result = instance.call_hook_id(&mut self.vm, hook_id, args, state);
+            state.current_entity = previous;
             self.record(&path, started.elapsed());
             self.flush_prints(state, &path);
             if let Err(e) = result {
@@ -465,11 +469,14 @@ impl ScriptRuntime {
         }
     }
 
-    /// Invokes a hook on every instance in ascending entity order.
+    /// Invokes a hook on every instance in ascending entity order, skipping
+    /// destroyed and inactive entities (activity is checked right before
+    /// each call, so an entity deactivated by an earlier script this frame
+    /// is skipped too).
     pub fn call_all(&mut self, state: &mut GameState, hook: Hook, args: &[Value]) {
         let ids: Vec<EntityId> = state.instances.keys().copied().collect();
         for id in ids {
-            if !state.is_alive(id) {
+            if !state.is_alive(id) || !state.world.is_active(id) {
                 continue;
             }
             self.call(state, id, hook, args);

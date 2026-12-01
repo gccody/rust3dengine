@@ -367,7 +367,9 @@ impl Command {
             | Command::DistributeZ => core.selection.len() > 1 && !playing,
             Command::Rename => core.selection.len() == 1,
             Command::Pause | Command::Step => playing,
-            Command::SaveAs | Command::NewScene | Command::Export => !playing,
+            Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
+            Command::NewScene => !playing,
+            Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             _ => true,
         }
     }
@@ -399,7 +401,8 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             })
         }
         Command::Export => ui.dialog = Some(Dialog::Export(default_export_dir(core))),
-        Command::Quit => ui.actions.push(Action::Quit),
+        // Every way out asks about unsaved work (menu, Ctrl+Q, window close).
+        Command::Quit => request(core, ui, PendingAction::Quit),
         Command::Undo => {
             let r = core.undo();
             ui.report(r, |l| {
@@ -541,6 +544,16 @@ pub fn handle_shortcuts(
                 fire.push(cmd);
             }
         }
+        // The windowing layer turns Ctrl+C / Ctrl+X into clipboard events
+        // instead of key presses; outside text fields they are the editor's
+        // Copy / Cut.
+        if !text_focus {
+            for cmd in clipboard_commands(&i.events) {
+                if !fire.contains(&cmd) {
+                    fire.push(cmd);
+                }
+            }
+        }
     });
     for cmd in fire {
         run(cmd, ctx, core, ui);
@@ -548,6 +561,22 @@ pub fn handle_shortcuts(
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// Editor commands for the clipboard events of a frame (`Copy`, `Cut`).
+pub fn clipboard_commands(events: &[egui::Event]) -> Vec<Command> {
+    let mut out = Vec::new();
+    for e in events {
+        let cmd = match e {
+            egui::Event::Copy => Command::Copy,
+            egui::Event::Cut => Command::Cut,
+            _ => continue,
+        };
+        if !out.contains(&cmd) {
+            out.push(cmd);
+        }
+    }
+    out
+}
 
 /// Opens a documentation page: the local copy next to the editor when one
 /// exists (development builds and packaged editors ship `docs/`), else the
@@ -609,6 +638,13 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
     if let Some((_, Tab::Script(path))) = ui.dock.find_active_focused().map(|(r, t)| (r, t.clone()))
     {
         super::script_editor::save(core, ui, &path);
+        // Saving from a script tab also saves a modified scene: users
+        // expect Ctrl+S to leave nothing behind (and `scene.load` in a game
+        // reads the file on disk).
+        if core.has_unsaved_changes() && !core.is_playing() {
+            let r = core.save_scene(None);
+            ui.report(r, |p| format!("Saved {path} and {p}"));
+        }
         return;
     }
     if core.is_playing() {
@@ -623,11 +659,21 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
 pub fn request(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
     let scripts_dirty = !super::script_editor::dirty_scripts(ui).is_empty();
     let leaves_app = matches!(action, PendingAction::Quit | PendingAction::OpenProject(_));
-    if core.dirty || (leaves_app && scripts_dirty) {
+    if core.has_unsaved_changes() || (leaves_app && scripts_dirty) {
         ui.dialog = Some(Dialog::UnsavedChanges(action));
     } else {
         perform(core, ui, action);
     }
+}
+
+/// Drops unsaved scene and prefab changes (the user chose "Don't save"):
+/// a prefab open for editing is closed without saving and the scene is
+/// marked clean, so nothing asks again.
+pub fn discard_changes(core: &mut EditorCore) {
+    if core.prefab_mode().is_some() {
+        let _ = core.close_prefab(false);
+    }
+    core.dirty = false;
 }
 
 /// Performs a pending action without asking.
@@ -655,7 +701,7 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
             match cmd.spawn() {
                 // The new process takes over; this one closes.
                 Ok(_) => {
-                    core.dirty = false;
+                    discard_changes(core);
                     ui.actions.push(Action::Quit);
                 }
                 Err(e) => ui.error(format!("cannot start the editor: {e}")),
@@ -666,6 +712,7 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
                 name: "New Scene".into(),
             })
         }
+        PendingAction::ClosePrefab => super::prefab_ui::close(core, ui, false),
     }
 }
 
@@ -1200,15 +1247,20 @@ pub fn create_blockout(
                         ..RigidBody::default()
                     },
                 );
-                for i in 0..5 {
+                // Low, deep steps (15 cm rise, 30 cm run) that a capsule
+                // player can walk up; 8 steps reach 1.2 m.
+                const STEPS: usize = 8;
+                const RISE: f32 = 0.15;
+                const RUN: f32 = 0.3;
+                for i in 0..STEPS {
                     let step = w.spawn_named(format!("Step {}", i + 1));
-                    let h = 0.25 * (i + 1) as f32;
+                    let h = RISE * (i + 1) as f32;
                     let mut st = Transform::from_translation(Vec3::new(
                         0.0,
                         h * 0.5,
-                        -1.0 + 0.4 * i as f32 + 0.2,
+                        -(STEPS as f32 * RUN) * 0.5 + RUN * i as f32 + RUN * 0.5,
                     ));
-                    st.scale = Vec3::new(2.0, h, 0.4);
+                    st.scale = Vec3::new(2.0, h, RUN);
                     let _ = w.insert(step, st);
                     let _ = w.insert(step, MeshRenderer::primitive(Primitive::Cube, grey(0.6)));
                     let _ = w.insert(step, Collider::default());
@@ -1500,6 +1552,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clipboard_events_map_to_copy_and_cut() {
+        let evs = vec![egui::Event::Copy, egui::Event::Copy, egui::Event::Cut];
+        assert_eq!(clipboard_commands(&evs), vec![Command::Copy, Command::Cut]);
+        assert!(clipboard_commands(&[egui::Event::Text("c".into())]).is_empty());
+    }
+
+    #[test]
+    fn blockout_stairs_are_walkable_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        create_preset(&mut core, &mut ui, "Stairs", None);
+        let root = core.selection.primary().unwrap();
+        let steps = core.world.children(root);
+        assert_eq!(steps.len(), 8);
+        let heights: Vec<f32> = steps
+            .iter()
+            .map(|s| core.world.get::<Transform>(*s).unwrap().scale.y)
+            .collect();
+        // Every step rises at most 15 cm above the previous one.
+        let mut prev = 0.0;
+        for h in heights {
+            assert!(h - prev <= 0.151, "rise {}", h - prev);
+            prev = h;
+        }
+    }
+
+    #[test]
+    fn quit_command_asks_about_unsaved_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        core.dirty = true;
+        run(Command::Quit, &egui::Context::default(), &mut core, &mut ui);
+        assert!(matches!(
+            ui.dialog,
+            Some(Dialog::UnsavedChanges(PendingAction::Quit))
+        ));
+        assert!(!ui.actions.contains(&Action::Quit));
+        // Nothing to save: quits right away.
+        let mut ui = UiState::default();
+        core.dirty = false;
+        run(Command::Quit, &egui::Context::default(), &mut core, &mut ui);
+        assert!(ui.actions.contains(&Action::Quit));
+    }
+
+    #[test]
     fn every_command_has_label_and_icon() {
         for &c in Command::ALL {
             assert!(!c.label().is_empty());
@@ -1569,7 +1668,7 @@ mod tests {
             for (name, _) in *items {
                 let before = core.world.len();
                 create_preset(&mut core, &mut ui, name, None);
-                let expected = if *name == "Stairs" { 6 } else { 1 };
+                let expected = if *name == "Stairs" { 9 } else { 1 };
                 assert_eq!(core.world.len(), before + expected, "{name}");
                 let id = core.selection.primary().unwrap();
                 let t = core.world.get::<Transform>(id).unwrap().translation;
@@ -1638,7 +1737,7 @@ mod tests {
         );
         create_preset(&mut core, &mut ui, "Stairs", None);
         let stairs = core.selection.primary().unwrap();
-        assert_eq!(core.world.children(stairs).len(), 5);
+        assert_eq!(core.world.children(stairs).len(), 8);
     }
 
     #[test]

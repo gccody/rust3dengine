@@ -508,7 +508,7 @@ fn physics_substeps_setting_reaches_physics_and_scripts() {
     let probe = s.state.world.find_by_name("Probe").unwrap();
     assert_eq!(s.state.script_export(probe, "n"), Some(Value::Int(2)));
     // Loading another scene keeps the project setting.
-    s.load_scene(&scene);
+    s.load_scene(&scene).unwrap();
     s.step_frames(1, DT);
     assert_eq!(s.state.physics.solver_substeps(), 2);
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));

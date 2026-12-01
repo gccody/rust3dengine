@@ -387,6 +387,14 @@ pub fn post_edit(before: &str, text: &mut String, cursor: usize) -> usize {
     cursor
 }
 
+/// Does a key accept the highlighted completion? Tab always does; Enter
+/// only reaches here after the user navigated the list (see
+/// `ScriptDoc::completion_nav`), so typing a word and pressing Enter never
+/// replaces it with a suggestion.
+pub fn completion_accepts(enter_after_navigation: bool, tab: bool) -> bool {
+    enter_after_navigation || tab
+}
+
 /// Draws one script tab.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if !ui.scripts.contains_key(path) {
@@ -583,25 +591,32 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         }
         if let Some((items, index)) = &mut doc.completion {
             let n = items.len();
+            let navigated = doc.completion_nav;
             let (down, up, enter, tab, esc) = u.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    // Enter only belongs to the list once the user picked an
+                    // item with the arrows; otherwise it stays a newline.
+                    navigated && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 )
             });
+            let typed_enter = !enter && u.input(|i| i.key_pressed(egui::Key::Enter));
+            if (down || up) && n > 0 {
+                doc.completion_nav = true;
+            }
             if down && n > 0 {
                 *index = (*index + 1) % n;
             }
             if up && n > 0 {
                 *index = (*index + n - 1) % n;
             }
-            if (enter || tab) && n > 0 {
+            if completion_accepts(enter, tab) && n > 0 {
                 accept = items.get(*index).cloned();
             }
-            if esc || enter || tab {
+            if esc || enter || tab || typed_enter {
                 doc.completion = None;
             }
         }
@@ -800,6 +815,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             Vec::new()
                         };
                         doc.completion = (!items.is_empty()).then_some((items, 0));
+                        doc.completion_nav = false;
                     }
                     if let Some((items, index)) = &doc.completion {
                         let cursor_rect = out.galley.pos_from_cursor(r.primary);
@@ -948,6 +964,18 @@ pub const DISK_POLL: Duration = Duration::from_millis(800);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_is_a_newline_unless_the_list_was_navigated() {
+        assert!(completion_accepts(false, true), "Tab accepts");
+        assert!(
+            completion_accepts(true, false),
+            "Enter after arrows accepts"
+        );
+        assert!(!completion_accepts(false, false));
+        // A fresh list starts un-navigated.
+        assert!(!ScriptDoc::default().completion_nav);
+    }
 
     fn colors(job: &LayoutJob, source: &str, needle: &str) -> Color32 {
         let at = source.find(needle).unwrap();

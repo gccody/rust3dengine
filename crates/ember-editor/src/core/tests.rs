@@ -328,6 +328,34 @@ fn hidden_asset_paths_are_refused() {
 }
 
 #[test]
+fn asset_writes_are_atomic_and_leave_no_temporaries() {
+    use ember_runtime::core::fsutil::{TEMP_PREFIX, is_temp_file_name};
+    let (dir, mut core) = project();
+    core.write_asset_text("data/a.txt", "one").unwrap();
+    core.write_asset_text("data/a.txt", "two").unwrap();
+    core.save_scene(None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("data").join("a.txt")).unwrap(),
+        "two"
+    );
+    for sub in ["", "data", "scenes"] {
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join(sub))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(is_temp_file_name))
+            .collect();
+        assert!(leftovers.is_empty(), "{sub}: {leftovers:?}");
+    }
+    // A temporary orphaned by a crash is not a project asset.
+    std::fs::write(
+        dir.path().join(format!("{TEMP_PREFIX}9-9-x.txt")),
+        "partial",
+    )
+    .unwrap();
+    assert!(!core.assets.list().iter().any(|p| p.contains(TEMP_PREFIX)));
+}
+
+#[test]
 fn prefab_instantiation_keeps_rotation_and_scale() {
     let (_dir, mut core) = project();
     let cube = core.world.find_by_name("Cube").unwrap();
@@ -648,4 +676,133 @@ fn sandbox_navmesh_bakes_interactively_and_draws_debug_geometry() {
         surface.baked_path.is_empty(),
         "undo restores the previous path"
     );
+}
+
+#[test]
+fn material_assets_create_read_write() {
+    let (dir, mut core) = project();
+    let path = core
+        .create_material(
+            "assets/materials\\stone.material.ron",
+            Some(serde_json::json!({"roughness": 0.9, "filter": "Nearest"})),
+            false,
+        )
+        .unwrap();
+    assert_eq!(path, "assets/materials/stone.material.ron");
+    assert!(dir.path().join(&path).is_file());
+    let m = core.read_material(&path).unwrap();
+    assert_eq!(m.roughness, 0.9);
+    assert_eq!(
+        m.filter,
+        ember_runtime::core::lookdev::TextureFilter::Nearest
+    );
+    // Existing files are kept unless overwritten.
+    assert!(core.create_material(&path, None, false).is_err());
+    assert!(core.create_material(&path, None, true).is_ok());
+    assert_eq!(core.read_material(&path).unwrap().roughness, 0.5);
+    // Patches change only the given fields.
+    let m = core
+        .write_material(
+            &path,
+            serde_json::json!({"metallic": 1.0, "uv_transform": {"scale": [3.0, 3.0]}}),
+        )
+        .unwrap();
+    assert_eq!(
+        (m.metallic, m.roughness, m.uv_transform.scale.x),
+        (1.0, 0.5, 3.0)
+    );
+    assert_eq!(core.read_material(&path).unwrap(), m);
+    // Bad input is rejected without touching the file.
+    for (bad_path, patch) in [
+        (path.as_str(), serde_json::json!({"metalic": 1.0})),
+        (path.as_str(), serde_json::json!({"roughness": "rough"})),
+        (
+            path.as_str(),
+            serde_json::json!({"normal_texture": "../../x.png"}),
+        ),
+        ("assets/missing.material.ron", serde_json::json!({})),
+        ("assets/wrong.ron", serde_json::json!({})),
+    ] {
+        assert!(core.write_material(bad_path, patch).is_err(), "{bad_path}");
+    }
+    assert_eq!(core.read_material(&path).unwrap(), m);
+    assert!(
+        core.create_material("../outside.material.ron", None, false)
+            .is_err()
+    );
+    assert!(
+        core.create_material(".hidden/x.material.ron", None, false)
+            .is_err()
+    );
+    std::fs::write(dir.path().join("assets/broken.material.ron"), "(((").unwrap();
+    assert!(core.read_material("assets/broken.material.ron").is_err());
+}
+
+#[test]
+fn gltf_materials_extract_to_assets_and_textures() {
+    let (dir, mut core) = project();
+    let glb = ember_runtime::renderer::samples::crate_glb().unwrap();
+    core.write_asset_bytes("assets/models/crate.glb", &glb)
+        .unwrap();
+    let out = core
+        .extract_gltf_materials("assets/models/crate.glb", None, false)
+        .unwrap();
+    assert!(!out.materials.is_empty());
+    assert!(!out.textures.is_empty());
+    for p in out.materials.iter().chain(&out.textures) {
+        assert!(p.starts_with("assets/models/crate_materials/"), "{p}");
+        assert!(dir.path().join(p).is_file(), "{p}");
+    }
+    // Materials reference the extracted textures and load like any material asset.
+    let m = core.read_material(&out.materials[0]).unwrap();
+    let tex = m.base_color_texture.expect("base color texture extracted");
+    assert!(out.textures.contains(&tex));
+    let png = std::fs::read(dir.path().join(&tex)).unwrap();
+    assert!(ember_runtime::renderer::image_data::decode_rgba8(&png).is_ok());
+    // A second extraction refuses to overwrite, unless asked; a custom directory works.
+    assert!(
+        core.extract_gltf_materials("assets/models/crate.glb", None, false)
+            .is_err()
+    );
+    assert!(
+        core.extract_gltf_materials("assets/models/crate.glb", None, true)
+            .is_ok()
+    );
+    let custom = core
+        .extract_gltf_materials("assets/models/crate.glb", Some("assets/mats"), false)
+        .unwrap();
+    assert!(
+        custom
+            .materials
+            .iter()
+            .all(|p| p.starts_with("assets/mats/"))
+    );
+    // Missing or invalid models are errors.
+    assert!(
+        core.extract_gltf_materials("assets/models/none.glb", None, false)
+            .is_err()
+    );
+    core.write_asset_text("assets/models/bad.glb", "not a model")
+        .unwrap();
+    assert!(
+        core.extract_gltf_materials("assets/models/bad.glb", None, false)
+            .is_err()
+    );
+    assert!(
+        core.extract_gltf_materials("assets/models/crate.glb", Some("../escape"), false)
+            .is_err()
+    );
+}
+
+#[test]
+fn play_mode_reports_the_edited_scene_file() {
+    // Games restart with `scene.load(scene.current())`; in the editor that
+    // must name the edited scene, as it does in the player.
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.start_play().unwrap();
+    let path = core.scene_path.clone();
+    assert!(!path.is_empty());
+    assert_eq!(core.play.as_ref().unwrap().sim.state.scene_path(), path);
+    core.stop_play();
 }

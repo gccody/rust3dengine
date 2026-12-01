@@ -205,14 +205,15 @@ impl Navigation {
 
 // ------------------------------------------------------------------ settings
 
-/// The surface that defines the scene's navmesh: the lowest-id entity with a
-/// [`NavMeshSurface`].
+/// The surface that defines the scene's navmesh: the lowest-id active entity
+/// with a [`NavMeshSurface`].
 pub fn surface_entity(world: &World) -> Option<(EntityId, NavMeshSurface)> {
     let mut v: Vec<(EntityId, NavMeshSurface)> = world
         .ecs()
         .query::<(&Uid, &NavMeshSurface)>()
         .iter()
         .map(|(u, s)| (u.0, s.clone()))
+        .filter(|(id, _)| world.is_active(*id))
         .collect();
     v.sort_by_key(|(id, _)| *id);
     v.into_iter().next()
@@ -429,7 +430,8 @@ pub fn collect_geometry(
         NavGeometrySource::Meshes | NavGeometrySource::Both
     );
     for id in world.entities() {
-        if !is_static(world, id) {
+        // Inactive subtrees (pooled props, unloaded sections) are not baked.
+        if !world.is_active(id) || !is_static(world, id) {
             continue;
         }
         let area = world
@@ -643,6 +645,7 @@ pub fn off_mesh_links(world: &World) -> Vec<OffMeshLink> {
         .query::<(&Uid, &NavLink)>()
         .iter()
         .map(|(u, l)| (u.0, *l))
+        .filter(|(id, _)| world.is_active(*id))
         .collect();
     v.sort_by_key(|(id, _)| *id);
     v.into_iter()
@@ -703,6 +706,7 @@ fn obstacles(world: &World) -> Vec<(EntityId, NavObstacle)> {
         .query::<(&Uid, &NavObstacle)>()
         .iter()
         .map(|(u, o)| (u.0, *o))
+        .filter(|(id, _)| world.is_active(*id))
         .collect();
     v.sort_by_key(|(id, _)| *id);
     v
@@ -1003,14 +1007,15 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
         .query::<(&Uid, &NavAgent)>()
         .iter()
         .map(|(u, a)| (u.0, *a))
-        .filter(|(id, _)| state.is_alive(*id))
+        .filter(|(id, _)| state.is_alive(*id) && state.world.is_active(*id))
         .collect();
     agents.sort_by_key(|(id, _)| *id);
     let nav = &mut state.navigation;
     let Some(mesh) = nav.mesh.as_ref() else {
         return Vec::new();
     };
-    // Agents that lost their component or entity.
+    // Agents that lost their component or entity, or were deactivated. A
+    // deactivated agent keeps its destination and resumes when reactivated.
     let gone: Vec<AgentId> = nav
         .crowd
         .ids()
@@ -1021,9 +1026,12 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
         })
         .collect();
     for aid in gone {
+        let id = EntityId(aid.0);
         nav.crowd.remove_agent(aid);
-        nav.params.remove(&EntityId(aid.0));
-        nav.destinations.remove(&EntityId(aid.0));
+        nav.params.remove(&id);
+        if !(state.world.contains(id) && state.world.has::<NavAgent>(id)) {
+            nav.destinations.remove(&id);
+        }
     }
     for (id, a) in &agents {
         let aid = AgentId(id.0);
@@ -1032,6 +1040,11 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
         if nav.crowd.agent(aid).is_none() {
             nav.crowd.add_agent(aid, params, pos, mesh);
             nav.params.insert(*id, params);
+            if !nav.requests.contains_key(id)
+                && let Some(&target) = nav.destinations.get(id)
+            {
+                nav.requests.insert(*id, MoveRequest::Target(target));
+            }
         } else {
             if nav.params.get(id) != Some(&params) {
                 nav.crowd.set_params(aid, params);

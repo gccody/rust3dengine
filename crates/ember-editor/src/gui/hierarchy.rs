@@ -426,14 +426,24 @@ fn draw_row(
             }
         }
     }
-    // Icon.
+    // Icon (linked prefab instances: the prefab icon on the root, the
+    // prefab colour on every member).
+    let prefab = ember_runtime::core::prefab::membership_of(world, id);
     let icon_x = x0 + 18.0;
+    let (icon, mut icon_col) = match &prefab {
+        Some(m) if m.is_root => (icons::PACKAGE, PALETTE.prefab),
+        Some(_) => (entity_icon(world, id), PALETTE.prefab),
+        None => (entity_icon(world, id), icon_color(world, id)),
+    };
+    if !world.is_active(id) {
+        icon_col = icon_col.gamma_multiply(0.4);
+    }
     painter.text(
         Pos2::new(icon_x, rect.center().y),
         Align2::LEFT_CENTER,
-        entity_icon(world, id),
+        icon,
         FontId::proportional(14.0),
-        icon_color(world, id),
+        icon_col,
     );
     // Name (or inline rename field).
     let name_x = icon_x + 22.0;
@@ -445,7 +455,11 @@ fn draw_row(
     } else {
         PALETTE.text
     };
-    if hidden {
+    if prefab.is_some() && !selected {
+        text_color = PALETTE.prefab;
+    }
+    let inactive = !world.is_active(id);
+    if hidden || inactive {
         text_color = PALETTE.text_faint;
     }
     let renaming_this = matches!(&ui.renaming, Some((rid, _)) if *rid == id);
@@ -775,6 +789,73 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
         let r = core.move_entities(&sel_roots, None, None);
         ui.report(r, |_| String::new());
         m.close();
+    }
+    if let Some(info) = core.prefab_info(id).filter(|_| !many && !core.is_playing()) {
+        m.separator();
+        m.menu_button(
+            RichText::new(format!("{}  Prefab", icons::PACKAGE)).color(PALETTE.prefab),
+            |pm| {
+                use super::prefab_ui::PrefabAction;
+                let mut action = None;
+                if pm
+                    .button(format!("{}  Open prefab", icons::PENCIL_SIMPLE))
+                    .clicked()
+                {
+                    action = Some(PrefabAction::Open(info.path.clone()));
+                }
+                if pm
+                    .button(format!("{}  Show prefab file", icons::FOLDER_OPEN))
+                    .clicked()
+                {
+                    action = Some(PrefabAction::Reveal(info.path.clone()));
+                }
+                if !info.is_root
+                    && pm
+                        .button(format!("{}  Select instance root", icons::ARROW_U_UP_LEFT))
+                        .clicked()
+                {
+                    action = Some(PrefabAction::SelectRoot(info.root));
+                }
+                pm.separator();
+                if pm.button("Apply all overrides").clicked() {
+                    action = Some(PrefabAction::Apply {
+                        id,
+                        key: None,
+                        component: None,
+                    });
+                }
+                if pm.button("Revert all overrides").clicked() {
+                    action = Some(PrefabAction::Revert {
+                        id,
+                        key: None,
+                        component: None,
+                    });
+                }
+                pm.separator();
+                if pm
+                    .button(format!("{}  Unpack", icons::LINK_BREAK))
+                    .clicked()
+                {
+                    action = Some(PrefabAction::Unpack {
+                        id: info.root,
+                        completely: false,
+                    });
+                }
+                if pm
+                    .button(format!("{}  Unpack completely", icons::LINK_BREAK))
+                    .clicked()
+                {
+                    action = Some(PrefabAction::Unpack {
+                        id: info.root,
+                        completely: true,
+                    });
+                }
+                if let Some(a) = action {
+                    super::prefab_ui::perform(core, ui, a);
+                    pm.close();
+                }
+            },
+        );
     }
     if !many
         && m.button(format!("{}  Save as prefab…", icons::PACKAGE))

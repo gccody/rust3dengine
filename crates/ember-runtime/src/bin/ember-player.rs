@@ -3,13 +3,23 @@
 //! * Exported games: the executable loads `<its file stem>.pak` (or
 //!   `game.pak`) from its own directory.
 //! * Development: `ember-player --project <dir>` runs a project folder.
+//!
+//! Shipping hygiene: release builds on Windows use the GUI subsystem (no
+//! console window); everything logged also goes to a rotating log file and
+//! panics leave a crash report, both in the game's per-user data directory
+//! (see `ember_core::userdata`). Save games and preferences live there too.
+//! Lost surfaces and lost GPU devices are recovered step by step (see
+//! `ember_runtime::surface_recovery`).
 
+// Release builds of a game must not open a console window on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // A command-line program legitimately prints its usage text to stdout.
 #![allow(clippy::print_stdout)]
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ember_renderer::{GpuContext, WindowSurface};
@@ -19,33 +29,82 @@ use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::Vec2;
 use ember_runtime::core::pak::PakAssetSource;
 use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest};
+use ember_runtime::core::save::FsSaveBackend;
+use ember_runtime::core::userdata;
+use ember_runtime::crash::{self, CrashInfo};
 use ember_runtime::display;
 use ember_runtime::export::bundle_for_executable;
+use ember_runtime::gamepad::GamepadBackend;
+use ember_runtime::hud::{UiCommand, scale_commands};
 use ember_runtime::input_map::{map_key, map_mouse_button};
+use ember_runtime::logfile;
 use ember_runtime::render::{SceneRenderer, game_camera};
-use ember_runtime::window::create_window_gpu;
+use ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET;
+use ember_runtime::surface_recovery::{AcquireOutcome, RecoveryAction, SurfaceRecovery};
+use ember_runtime::window::{GpuHealth, create_window_gpu, recreate_window_surface, watch_device};
+use ember_runtime::window_settings::{
+    FullscreenMode, VideoMode, choose_video_mode, distinct_resolutions,
+};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+
+const LOG_FILTER: &str =
+    "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,sctk_adwaita=error,arboard=error,gilrs=warn";
 
 struct Gfx {
     window: Arc<Window>,
     ctx: GpuContext,
     surface: WindowSurface,
     renderer: SceneRenderer,
+    health: Arc<GpuHealth>,
 }
 
 struct Player {
-    /// Cursor lock currently applied to the window.
-    cursor_applied: bool,
+    /// Cursor lock and visibility currently applied to the window.
+    cursor_applied: (bool, bool),
+    focused: bool,
     manifest: ProjectManifest,
     sim: Simulation,
     gfx: Option<Gfx>,
+    gamepads: GamepadBackend,
+    recovery: SurfaceRecovery,
     last_frame: Instant,
+    /// Last check for changed asset files (hot reload).
+    last_asset_poll: Instant,
     error: Option<anyhow::Error>,
+}
+
+fn fullscreen_mode(window: &Window) -> FullscreenMode {
+    match window.fullscreen() {
+        None => FullscreenMode::Windowed,
+        Some(Fullscreen::Borderless(_)) => FullscreenMode::Borderless,
+        Some(Fullscreen::Exclusive(_)) => FullscreenMode::Exclusive,
+    }
+}
+
+fn monitor_modes(window: &Window) -> Vec<(VideoMode, winit::monitor::VideoModeHandle)> {
+    window
+        .current_monitor()
+        .map(|m| {
+            m.video_modes()
+                .map(|h| {
+                    let size = h.size();
+                    (
+                        VideoMode {
+                            width: size.width,
+                            height: size.height,
+                            refresh_millihertz: h.refresh_rate_millihertz(),
+                        },
+                        h,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Player {
@@ -59,39 +118,123 @@ impl Player {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = Arc::new(event_loop.create_window(attrs).context("creating window")?);
-        let (ctx, surface) = create_window_gpu(event_loop, window.clone(), w.vsync, false)
+        self.gfx = Some(self.build_gfx(event_loop, window)?);
+        self.sync_window_state();
+        Ok(())
+    }
+
+    /// Creates the GPU device, surface and renderer for `window`.
+    fn build_gfx(&self, event_loop: &ActiveEventLoop, window: Arc<Window>) -> Result<Gfx> {
+        let vsync = self.sim.state.window.vsync;
+        let (ctx, surface) = create_window_gpu(event_loop, window.clone(), vsync, false)
             .context("initializing GPU")?;
+        let health = watch_device(&ctx);
         let renderer = SceneRenderer::new(&ctx, surface.format()).context("creating renderer")?;
-        self.gfx = Some(Gfx {
+        Ok(Gfx {
             window,
             ctx,
             surface,
             renderer,
-        });
-        Ok(())
+            health,
+        })
+    }
+
+    /// Reports the window's real state (mode, size, monitor resolutions,
+    /// display scale) to the game.
+    fn sync_window_state(&mut self) {
+        let Some(gfx) = &self.gfx else { return };
+        let size = gfx.window.inner_size();
+        let state = &mut self.sim.state;
+        let vsync = state.window.vsync;
+        state.window.set_actual(
+            fullscreen_mode(&gfx.window),
+            (size.width, size.height),
+            vsync,
+        );
+        let modes: Vec<VideoMode> = monitor_modes(&gfx.window)
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect();
+        state.window.resolutions = distinct_resolutions(&modes);
+        state.scale_factor = (gfx.window.scale_factor() as f32).clamp(0.25, 8.0);
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = now;
+        self.gamepads.poll(&mut self.sim.state.input, self.focused);
         if let Some(gfx) = &self.gfx {
             let (w, h) = gfx.surface.size();
-            self.sim.state.screen_size = Vec2::new(w as f32, h as f32);
+            let scale = (gfx.window.scale_factor() as f32).clamp(0.25, 8.0);
+            let state = &mut self.sim.state;
+            state.scale_factor = scale;
+            // Scripts lay out the HUD in logical pixels so it keeps its
+            // physical size on HiDPI displays.
+            state.screen_size = Vec2::new(w as f32, h as f32) / scale;
+        }
+        // Hot reload: scripts, sounds and prefabs here, textures and models
+        // in the renderer (which polls by itself while drawing).
+        if now.duration_since(self.last_asset_poll) >= Duration::from_millis(500) {
+            self.last_asset_poll = now;
+            self.sim.poll_asset_changes();
+        }
+        // Assets decoded by an asynchronous scene load, a budget per frame.
+        if let Some(gfx) = &mut self.gfx {
+            let state = &mut self.sim.state;
+            gfx.renderer.upload_pending(
+                &gfx.ctx,
+                state.assets.as_ref(),
+                &mut state.asset_uploads,
+                DEFAULT_UPLOAD_BUDGET,
+            );
         }
         // Script output and errors are forwarded to the `log` crate by the
-        // engine log, so they appear on stderr via env_logger.
+        // engine log, so they appear on stderr and in the log file.
         self.sim.frame(dt);
-        self.apply_cursor_lock();
+        for request in std::mem::take(&mut self.sim.state.rumble_requests) {
+            self.gamepads.rumble(&request);
+        }
+        self.apply_window_changes();
+        self.apply_cursor();
         if self.sim.state.quit_requested {
             event_loop.exit();
             return;
         }
+        if let Some(reason) = self.gfx.as_ref().and_then(|g| g.health.take_lost()) {
+            let (action, msg) = self.recovery.on_device_lost(&reason);
+            self.recover(event_loop, action, msg);
+            return;
+        }
+        self.present(event_loop);
+        if let Some(gfx) = &self.gfx {
+            gfx.window.request_redraw();
+        }
+    }
+
+    fn present(&mut self, event_loop: &ActiveEventLoop) {
         let Some(gfx) = &mut self.gfx else { return };
-        match gfx.surface.acquire(&gfx.ctx) {
-            Ok(Some(frame)) => {
+        let (outcome, frame) = match gfx.surface.acquire(&gfx.ctx) {
+            Ok(Some(frame)) => (AcquireOutcome::Frame, Some(frame)),
+            Ok(None) => (AcquireOutcome::Skipped, None),
+            Err(e) => (AcquireOutcome::Failed(e.to_string()), None),
+        };
+        let (action, msg) = self.recovery.on_acquire(&outcome);
+        match (action, frame) {
+            (RecoveryAction::Render, Some(frame)) => {
+                if let Some(msg) = msg {
+                    log::info!("{msg}");
+                }
                 let (width, height) = gfx.surface.size();
                 let state = &self.sim.state;
+                let physical = Vec2::new(width as f32, height as f32);
+                // HUD commands are in logical pixels; scale them to the
+                // swapchain on HiDPI displays.
+                let ui: Cow<'_, [UiCommand]> = if state.screen_size == physical {
+                    Cow::Borrowed(&state.ui)
+                } else {
+                    Cow::Owned(scale_commands(&state.ui, state.screen_size, physical))
+                };
                 gfx.renderer.render(
                     &gfx.ctx,
                     &state.world,
@@ -100,7 +243,7 @@ impl Player {
                     game_camera(&state.world),
                     &state.debug_lines,
                     &[],
-                    &state.ui,
+                    &ui,
                     frame.view(),
                     width,
                     height,
@@ -110,34 +253,208 @@ impl Player {
                     log::error!("asset error: {err}");
                 }
             }
-            Ok(None) => {}
-            Err(e) => log::error!("surface error: {e}"),
+            (action, _) => self.recover(event_loop, action, msg),
         }
-        gfx.window.request_redraw();
     }
-}
 
-impl Player {
-    /// Mirrors the script-requested cursor lock onto the window.
-    fn apply_cursor_lock(&mut self) {
-        let want = self.sim.state.cursor_locked;
-        let Some(gfx) = &self.gfx else { return };
-        if want == self.cursor_applied {
+    /// Carries out a recovery step chosen by [`SurfaceRecovery`].
+    fn recover(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        action: RecoveryAction,
+        msg: Option<String>,
+    ) {
+        if let Some(msg) = &msg {
+            log::warn!("{msg}");
+        }
+        let vsync = self.sim.state.window.vsync;
+        match action {
+            RecoveryAction::Render | RecoveryAction::Skip => {}
+            RecoveryAction::Reconfigure => {
+                if let Some(gfx) = &mut self.gfx {
+                    let size = gfx.window.inner_size();
+                    gfx.surface.resize(&gfx.ctx, size.width, size.height);
+                }
+            }
+            RecoveryAction::RecreateSurface => {
+                let Some(old) = self.gfx.take() else { return };
+                let Gfx {
+                    window,
+                    ctx,
+                    surface,
+                    renderer,
+                    health,
+                } = old;
+                // Only one swapchain may exist per window on some platforms.
+                drop(surface);
+                match recreate_window_surface(&ctx, window.clone(), vsync, false) {
+                    Ok(surface) if surface.format() == renderer.output_format() => {
+                        self.gfx = Some(Gfx {
+                            window,
+                            ctx,
+                            surface,
+                            renderer,
+                            health,
+                        });
+                    }
+                    Ok(surface) => {
+                        // The new swapchain format differs: rebuild the renderer.
+                        drop(renderer);
+                        match SceneRenderer::new(&ctx, surface.format()) {
+                            Ok(renderer) => {
+                                self.gfx = Some(Gfx {
+                                    window,
+                                    ctx,
+                                    surface,
+                                    renderer,
+                                    health,
+                                });
+                            }
+                            Err(e) => {
+                                log::error!("cannot recreate the renderer: {e}");
+                                self.rebuild_device(event_loop, window);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("cannot recreate the surface: {e}");
+                        drop(renderer);
+                        drop(ctx);
+                        self.rebuild_device(event_loop, window);
+                    }
+                }
+            }
+            RecoveryAction::RecreateDevice => {
+                let Some(old) = self.gfx.take() else { return };
+                let window = old.window.clone();
+                drop(old);
+                self.rebuild_device(event_loop, window);
+            }
+            RecoveryAction::GiveUp(reason) => {
+                self.error = Some(anyhow::anyhow!(reason));
+                event_loop.exit();
+                return;
+            }
+        }
+        if let Some(gfx) = &self.gfx {
+            gfx.window.request_redraw();
+        }
+    }
+
+    /// Recreates the device, surface and renderer for an existing window.
+    fn rebuild_device(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>) {
+        match self.build_gfx(event_loop, window) {
+            Ok(gfx) => {
+                gfx.window.request_redraw();
+                self.gfx = Some(gfx);
+                self.recovery.on_recreated();
+                log::info!("GPU device recreated");
+            }
+            Err(e) => {
+                let (action, msg) = self.recovery.on_device_lost(&format!("{e:#}"));
+                match action {
+                    RecoveryAction::GiveUp(reason) => {
+                        self.error = Some(anyhow::anyhow!(reason));
+                        event_loop.exit();
+                    }
+                    _ => {
+                        if let Some(msg) = msg {
+                            log::warn!("{msg}");
+                        }
+                        // Without a window handle to retry with, give up.
+                        self.error = Some(e.context("recreating the GPU device"));
+                        event_loop.exit();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies window changes requested by scripts this frame.
+    fn apply_window_changes(&mut self) {
+        let changes = self.sim.state.window.take_changes();
+        if changes.is_empty() {
             return;
         }
-        if want {
-            let grabbed = gfx
-                .window
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| gfx.window.set_cursor_grab(CursorGrabMode::Confined));
-            if let Err(e) = grabbed {
-                log::warn!("cannot lock the cursor: {e}");
-            }
-        } else {
-            let _ = gfx.window.set_cursor_grab(CursorGrabMode::None);
+        let Some(gfx) = &mut self.gfx else { return };
+        if let Some(vsync) = changes.vsync {
+            gfx.surface.set_vsync(&gfx.ctx, vsync);
         }
-        gfx.window.set_cursor_visible(!want);
-        self.cursor_applied = want;
+        if changes.fullscreen.is_some() || changes.size.is_some() {
+            let state = &self.sim.state.window;
+            let mode = changes.fullscreen.unwrap_or(state.fullscreen);
+            let size = changes.size.unwrap_or(state.size);
+            match mode {
+                FullscreenMode::Windowed => {
+                    gfx.window.set_fullscreen(None);
+                    if changes.size.is_some() {
+                        let _ = gfx
+                            .window
+                            .request_inner_size(PhysicalSize::new(size.0, size.1));
+                    }
+                }
+                FullscreenMode::Borderless => {
+                    gfx.window
+                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+                FullscreenMode::Exclusive => {
+                    let modes = monitor_modes(&gfx.window);
+                    let list: Vec<VideoMode> = modes.iter().map(|(m, _)| *m).collect();
+                    let chosen = choose_video_mode(&list, size.0, size.1)
+                        .and_then(|c| modes.into_iter().find(|(m, _)| *m == c).map(|(_, h)| h));
+                    match chosen {
+                        Some(handle) => gfx
+                            .window
+                            .set_fullscreen(Some(Fullscreen::Exclusive(handle))),
+                        None => {
+                            log::warn!(
+                                "no {}x{} video mode on this monitor; using borderless fullscreen",
+                                size.0,
+                                size.1
+                            );
+                            gfx.window
+                                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_window_state();
+    }
+
+    /// Mirrors the script-requested cursor lock and visibility onto the
+    /// window.
+    fn apply_cursor(&mut self) {
+        // While unfocused the cursor belongs to the user: never locked or
+        // hidden.
+        let lock = self.sim.state.cursor_locked && self.focused;
+        let visible = (self.sim.state.window.cursor_visible || !self.focused) && !lock;
+        let Some(gfx) = &self.gfx else { return };
+        if (lock, visible) == self.cursor_applied {
+            return;
+        }
+        if lock != self.cursor_applied.0 {
+            if lock {
+                let grabbed = gfx
+                    .window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| gfx.window.set_cursor_grab(CursorGrabMode::Confined));
+                if let Err(e) = grabbed {
+                    log::warn!("cannot lock the cursor: {e}");
+                }
+            } else {
+                let _ = gfx.window.set_cursor_grab(CursorGrabMode::None);
+            }
+        }
+        gfx.window.set_cursor_visible(visible);
+        self.cursor_applied = (lock, visible);
+    }
+
+    /// Persists preferences the game changed but did not save.
+    fn shutdown(&mut self) {
+        if let Err(e) = self.sim.state.saves.flush_prefs() {
+            log::error!("could not save preferences: {e}");
+        }
     }
 }
 
@@ -146,7 +463,7 @@ impl ApplicationHandler for Player {
         // Raw motion drives mouse-look while the cursor is locked (the
         // cursor position no longer changes then).
         if let DeviceEvent::MouseMotion { delta } = event
-            && self.cursor_applied
+            && self.cursor_applied.0
         {
             self.sim
                 .state
@@ -170,6 +487,7 @@ impl ApplicationHandler for Player {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let scale = self.sim.state.scale_factor.max(0.25);
         let input = &mut self.sim.state.input;
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -177,15 +495,22 @@ impl ApplicationHandler for Player {
                 if let Some(gfx) = &mut self.gfx {
                     gfx.surface.resize(&gfx.ctx, size.width, size.height);
                 }
+                self.sync_window_state();
             }
-            WindowEvent::Focused(false) => {
-                input.reset();
-                // Give the cursor back while unfocused; re-applied on focus.
-                if let Some(gfx) = &self.gfx {
-                    let _ = gfx.window.set_cursor_grab(CursorGrabMode::None);
-                    gfx.window.set_cursor_visible(true);
+            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Moved(_) => {
+                self.sync_window_state();
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    input.reset();
+                    // Give the cursor back while unfocused; re-applied on focus.
+                    if let Some(gfx) = &self.gfx {
+                        let _ = gfx.window.set_cursor_grab(CursorGrabMode::None);
+                        gfx.window.set_cursor_visible(true);
+                    }
+                    self.cursor_applied = (false, true);
                 }
-                self.cursor_applied = false;
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key
@@ -196,10 +521,17 @@ impl ApplicationHandler for Player {
                         ElementState::Released => input.release_key(key),
                     }
                 }
+                if event.state == ElementState::Pressed
+                    && let Some(text) = &event.text
+                {
+                    input.push_text(text);
+                }
             }
+            WindowEvent::Ime(Ime::Commit(text)) => input.push_text(&text),
             WindowEvent::CursorMoved { position, .. } => {
-                let p = Vec2::new(position.x as f32, position.y as f32);
-                if self.cursor_applied {
+                // Logical pixels, matching the HUD coordinates.
+                let p = Vec2::new(position.x as f32, position.y as f32) / scale;
+                if self.cursor_applied.0 {
                     input.set_mouse_position_only(p);
                 } else {
                     input.set_mouse_position(p);
@@ -223,6 +555,10 @@ impl ApplicationHandler for Player {
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.shutdown();
     }
 }
 
@@ -269,13 +605,44 @@ fn configure_session_env() -> Vec<(&'static str, String)> {
 
 fn main() -> Result<()> {
     let session_env = configure_session_env();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
-        "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,sctk_adwaita=error,arboard=error",
-    ))
-    .init();
     let assets = open_assets()?;
     let manifest = ProjectManifest::from_ron(&assets.read_string(PROJECT_FILE)?)
         .context("reading project manifest")?;
+    let game_dir = userdata::game_data_dir(&manifest.data_identity());
+    let logs = game_dir.as_deref().map(userdata::logs_dir);
+    let log_file = logfile::init(LOG_FILTER, logs.as_deref(), logfile::DEFAULT_KEEP_RUNS);
+    let crash_dir = game_dir
+        .as_deref()
+        .map(userdata::crashes_dir)
+        .unwrap_or_else(|| std::env::temp_dir().join("ember-crashes"));
+    crash::install_panic_hook(
+        crash_dir,
+        CrashInfo {
+            game: manifest.name.clone(),
+            game_version: manifest.version.clone(),
+        },
+    );
+    match &log_file {
+        Ok(path) => log::info!("logging to {}", path.display()),
+        Err(reason) => log::warn!("not writing a log file: {reason}"),
+    }
+    // From here on failures also reach the log file (release builds on
+    // Windows have no console to print them to).
+    let result = run(assets, manifest, game_dir, &session_env);
+    if let Err(e) = &result {
+        log::error!("{e:#}");
+    }
+    log::logger().flush();
+    result
+}
+
+/// Builds the game and runs the event loop until the window closes.
+fn run(
+    assets: Arc<dyn AssetSource>,
+    manifest: ProjectManifest,
+    game_dir: Option<PathBuf>,
+    session_env: &[(&'static str, String)],
+) -> Result<()> {
     let mut sim = Simulation::from_scene_path(
         &manifest.startup_scene,
         assets,
@@ -285,7 +652,27 @@ fn main() -> Result<()> {
     .map_err(anyhow::Error::msg)
     .context("loading startup scene")?;
     sim.configure_audio(&manifest.audio);
-    for (k, v) in &session_env {
+    match &game_dir {
+        Some(dir) => {
+            sim.set_save_backend(Arc::new(FsSaveBackend::new(userdata::saves_root(dir))));
+            log::info!("save data in {}", dir.display());
+        }
+        None => log::warn!(
+            "no per-user data directory (set {}); saves will not persist",
+            userdata::DATA_DIR_ENV
+        ),
+    }
+    let w = &manifest.window;
+    sim.state.window.set_actual(
+        if w.fullscreen {
+            FullscreenMode::Borderless
+        } else {
+            FullscreenMode::Windowed
+        },
+        (w.width, w.height),
+        w.vsync,
+    );
+    for (k, v) in session_env {
         log::info!("{k} was not set; using the desktop session's {k}={v}");
     }
     if !display::display_configured() {
@@ -294,16 +681,20 @@ fn main() -> Result<()> {
     let event_loop = EventLoop::new().context("creating event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut player = Player {
-        cursor_applied: false,
+        cursor_applied: (false, true),
+        focused: true,
         manifest,
         sim,
         gfx: None,
+        gamepads: GamepadBackend::new(),
+        recovery: SurfaceRecovery::new(),
         last_frame: Instant::now(),
+        last_asset_poll: Instant::now(),
         error: None,
     };
     event_loop.run_app(&mut player).context("event loop")?;
-    if let Some(e) = player.error {
-        return Err(e);
+    match player.error {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(())
 }

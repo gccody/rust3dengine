@@ -23,7 +23,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_collision_end(other: entity)` | Contact with `other` ended. |
 | `fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float)` | An impact: the contact force between a collider of this entity and `other` rose above the pair's `contact_force_threshold` (default 0: every new impact). `point` is the world-space contact point, `normal` the unit contact normal pointing from `other` towards this entity (the direction this entity is pushed), `impulse` the total impulse of the contact during that step (N·s, ≥ 0) — use it to scale impact sounds or damage. A steady resting contact does not repeat it, but a contact whose force drops to zero and rises again (a jittering stack) reports again — raise the collider's `contact_force_threshold` (`set_contact_threshold`) to hear only real impacts. Sensors never produce it. |
 | `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
-| `fn on_destroy()` | Before the entity is destroyed (or the script is removed). |
+| `fn on_destroy()` | Before the entity is destroyed (or the script is removed), and once for every script that goes away when the scene changes (not for persistent entities). |
 | `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
 | `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
 | `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
@@ -44,6 +44,15 @@ fn on_update(dt: float) {
 ```
 
 `self` is the entity the script runs on.
+
+Entities that are not active in the hierarchy (see `active` below) get no
+hooks: their script is not instantiated and `on_start` does not run until
+the entity is first active; a running script pauses (keeping its
+variables) while the entity is inactive and resumes where it stopped.
+`on_destroy` still runs when an inactive entity is destroyed.
+
+Module names (`input`, `time`, `save`, `display`, ...) cannot be used as
+variable names.
 
 ## Sharing code: imports
 
@@ -144,16 +153,26 @@ nothing matches; check with `e.valid()`.
 | `metallic`, `roughness` | `float` | PBR parameters in [0, 1]. |
 | `emissive` | `vec3` | Emissive color (HDR, values > 1 bloom). |
 | `visible` | `bool` | Mesh visibility. |
-| `light_color` | `vec3` | Point or directional light color. |
-| `light_intensity` | `float` | Point or directional light intensity. |
+| `light_color` | `vec3` | Point, spot or directional light color. |
+| `light_intensity` | `float` | Point, spot or directional light intensity (point/spot: candela-like, illuminance `I / d²`; directional: illuminance). |
+| `light_temperature` | `float` | Black-body color temperature in Kelvin multiplied into the light color (clamped to 1000–40000); `0` turns it off (reads `0` when off). Any light type. |
+| `light_shadows` | `bool` | Whether the light casts shadows. Point and spot shadows are budgeted per frame (`shadows.max_local_shadows`, the most important lights win); only the first shadow-casting directional light casts shadows. |
+| `spot_inner_angle` / `spot_outer_angle` | `float` | Spot cone angles in degrees from the axis (outer clamped to 0.1–89). Widening the inner angle past the outer widens the cone; narrowing the outer below the inner narrows the core. Errors without a `spot_light`. |
+| `material_asset` | `str` | `.material.ron` asset the mesh renders with (`""` = none, use the inline material). Must be an existing material asset path. The inline material's color tints it and its emissive adds. |
+| `camera_orthographic` | `bool` | Orthographic projection of the entity's camera. |
+| `camera_ortho_size` | `float` | Half of the visible height in world units for orthographic cameras (clamped to 0.001–100000). |
+| `camera_exposure` | `float` | Per-camera exposure offset in stops (−16..16). |
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
-| `light_range` | `float` | Point light range (distance at which it fades to zero). |
+| `light_range` | `float` | Point or spot light range (distance at which it fades to zero). |
+| `active` | `bool` | The entity's own activation flag (the `inactive` component). `false` switches the entity *and its whole subtree* off: not drawn, no physics body or collider (no contacts, no ray hits), no script hooks. Setting it back to `true` resumes everything: bodies are rebuilt at the current transform with the stored `velocity`, scripts continue without a second `on_start`; animators pause. Sounds already playing are not stopped. Inactive entities can still be found with `world.find`. |
+| `active_in_hierarchy` | `bool` | Read-only: the entity and all its ancestors are active. |
 | `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
 | `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
 | `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
 | `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `move_and_slide`. |
 | `touching_wall` / `touching_ceiling` | `bool` | Read-only: the last `move_and_slide` touched a wall (steeper than the climbable slope) / a ceiling. |
+| `persistent` | `bool` | The entity (with its children) survives scene changes: it keeps its id, components, script state and playing sounds, and neither `on_destroy` nor `on_start` runs for it. Stored as the `persistent` component, so it can also be set in the scene file. |
 | `render_position` / `render_rotation` | `vec3` / `quat` | Read-only pose the entity is *drawn* at this frame: physics bodies (and their children) are drawn interpolated between the last two physics steps. Follow cameras that track a body should aim at `render_position` to stay perfectly smooth. Equals the world transform for everything else. |
 
 ### Methods
@@ -221,7 +240,7 @@ nothing matches; check with `e.valid()`.
 |----------|---------|-------------|
 | `world.spawn(name: str)` | `entity` | Empty entity with a transform. |
 | `world.spawn_primitive(shape: str, position: vec3)` | `entity` | Entity with a primitive mesh. |
-| `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`). |
+| `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`) with prefabs nested in it expanded, its root at `position` (the prefab's rotation and scale are kept). Runtime copies are plain entities, not linked to the prefab. References from the prefab to entities outside it are invalid. |
 | `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). Skinned meshes get a `skin`; an animated model's root gets an `animator` (see [Animation](#animation)). |
 | `world.destroy(e: entity)` | | Destroy at the end of the frame (`on_destroy` runs; children too). `e.valid()` is false immediately. |
 | `world.find(name: str)` | `entity` | First entity with that name (invalid if none). |
@@ -248,12 +267,155 @@ Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`
 | `input.scroll()` | `vec2` — wheel movement this frame |
 | `input.lock_cursor(locked: bool)` | Hide and lock the cursor for mouse-look (`mouse_delta` keeps reporting motion). |
 | `input.cursor_locked()` | `bool` |
+| `input.text()` | `str` — characters typed this frame (keyboard layout and IME applied; control keys excluded). |
+| `input.edit_text(current: str, max_chars: int)` | `str` — `current` with this frame's typing applied (Backspace deletes), at most `max_chars` characters (0-4096). One line makes a name-entry field: `name = input.edit_text(name, 16)`. |
+
+**Edges in fixed steps.** `*_pressed` and `*_released` (keys, mouse
+buttons, gamepad buttons, actions) are tracked separately for rendered
+frames and for fixed steps: in `on_update` they report what happened since
+the previous frame, in `on_fixed_update` (and collision hooks) what happened
+since the previous fixed step. Every press is therefore seen by exactly one
+`on_update` *and* exactly one `on_fixed_update`, even when a frame runs no
+fixed step (fast displays) or several (slow ones), and even for a tap shorter
+than one step. While gameplay time is stopped (`time.set_scale(0.0)`), edges
+are only delivered to `on_update`: presses made in a pause menu do not reach
+gameplay when it resumes. `mouse_delta`, `scroll` and `text` are per frame.
+
+```spark
+fn on_fixed_update(dt: float) {
+    // Safe here: one jump per press, whatever the frame rate.
+    if input.action_pressed("jump") and self.velocity.y <= 0.0 {
+        self.apply_impulse(vec3(0, 5, 0))
+    }
+}
+```
+
+## Input actions
+
+Actions name what the player wants to do ("jump", "move") instead of which
+key does it. They are defined in the project's `input.ron` (path set by
+`simulation.input_actions` in `ember.project.ron`); a malformed file stops
+the game from starting with the file, line and column of the problem. Every
+binding of an action is live at once, so keyboard, mouse and every connected
+gamepad all work without a settings menu.
+
+```ron
+(
+    version: 1,
+    actions: {
+        "jump": (bindings: [Key(Space), Button(South)]),
+        "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive, deadzone: 0.1)], threshold: 0.5),
+        "steer": (kind: Axis, bindings: [KeyAxis(negative: A, positive: D), Axis(axis: LeftX, deadzone: 0.2)]),
+        "move": (kind: Vector, bindings: [Keys(up: W, down: S, left: A, right: D), Stick(stick: Left, deadzone: 0.15, mode: Radial)]),
+    },
+)
+```
+
+| Binding | Meaning |
+|---------|---------|
+| `Key(Space)` | A key (names as in [`input`](#input), e.g. `W`, `Digit1`, `LeftBracket`). |
+| `Mouse(Left)` | `Left`, `Right`, `Middle`, `Back`, `Forward`. |
+| `Button(South)` | A gamepad button on any pad (see [`gamepad`](#gamepad)). |
+| `Axis(axis: LeftX, half: Full, deadzone: 0.15)` | A gamepad axis on any pad; `half: Positive`/`Negative` reads one direction as 0..1. |
+| `KeyAxis(negative: A, positive: D)` | Two keys as a -1..1 axis. |
+| `Keys(up: W, down: S, left: A, right: D)` | Four keys as a 2D vector (diagonals normalized). |
+| `Stick(stick: Left, deadzone: 0.15, mode: Radial)` | `Left`, `Right` or `DPad`; `mode: Axial` snaps small diagonals to the axes. |
+
+Kinds: `Button` (default; value 0..1, the strongest binding), `Axis`
+(-1..1, the binding with the largest magnitude) and `Vector` (2D bindings
+summed, length clamped to 1). An action is *down* while its value's
+magnitude is at least `threshold` (default 0.5); *pressed*/*released* are
+crossings of that threshold, so an analog trigger presses exactly once when
+pulled past half-way. Deadzones ignore small deflections and rescale the
+rest to start at 0; a radial deadzone works on the stick vector's length
+and keeps its direction.
+
+| Function | Returns |
+|----------|---------|
+| `input.action_down(name: str)` / `action_pressed` / `action_released` | `bool` |
+| `input.action_value(name: str)` | `float` — Button 0..1, Axis -1..1, Vector length |
+| `input.action_vector(name: str)` | `vec2` — Vector actions (+Y up); other kinds `(value, 0)` |
+| `input.has_action(name: str)` | `bool` |
+| `input.action_bindings(name: str)` | `[str]` — bindings in text form |
+| `input.add_binding(name: str, binding: str)` | Add a binding at run time (duplicates are ignored). |
+| `input.remove_binding(name: str, index: int)` | Remove the binding at `index`. |
+| `input.clear_bindings(name: str)` | Remove all bindings of an action. |
+| `input.reset_bindings()` | Restore every action from `input.ron`. |
+| `input.pressed_binding()` | `str` — the key, mouse button or gamepad button pressed this frame (`""` if none), for "press a key" rebinding screens. |
+
+Binding text form: `key:Space`, `mouse:Left` (or `mouse:0`),
+`button:South`, `axis:LeftX`, `axis:RightTrigger+` / `axis:LeftY-` (one
+half), `axis:LeftX@0.2` (deadzone), `keyaxis:A,D`, `keys:W,S,A,D` (up, down,
+left, right), `stick:Left`, `stick:Right@0.2`, `stick:Left@0.1:axial`,
+`stick:DPad`. Unknown action names and malformed bindings are script errors.
+
+```spark
+// A rebinding screen: wait for a key or button, then make it the only jump binding.
+var waiting = true
+fn on_update(dt: float) {
+    let pressed = input.pressed_binding()
+    if waiting and pressed != "" {
+        input.clear_bindings("jump")
+        input.add_binding("jump", pressed)
+        prefs.set_str("bind.jump", pressed)
+        prefs.save()
+        waiting = false
+    }
+}
+```
+
+## `gamepad`
+
+Up to 8 gamepads, hot-pluggable. A pad keeps its id (0-7) while connected;
+a newly connected pad takes the lowest free id. Button names (Xbox and
+PlayStation aliases in parentheses): `South` (`A`, `Cross`), `East` (`B`,
+`Circle`), `West` (`X`, `Square`), `North` (`Y`, `Triangle`), `LeftBumper`
+(`LB`), `RightBumper` (`RB`), `LeftTrigger` (`LT`), `RightTrigger` (`RT`),
+`Select` (`Back`), `Start` (`Menu`), `Guide`, `LeftStick` (`L3`),
+`RightStick` (`R3`), `DPadUp`, `DPadDown`, `DPadLeft`, `DPadRight`. Axes:
+`LeftX`, `LeftY`, `RightX`, `RightY` (-1..1, +Y is **up**) and
+`LeftTrigger`, `RightTrigger` (0..1). Unplugging a pad while a button is
+held reports a release; when the window loses focus every button is
+released and the sticks return to rest.
+
+| Function | Returns |
+|----------|---------|
+| `gamepad.connected()` | `[int]` — ids of connected pads |
+| `gamepad.is_connected(pad: int)` / `just_connected` / `just_disconnected` | `bool` |
+| `gamepad.name(pad: int)` | `str` — device name (`""` if not connected) |
+| `gamepad.button_down(pad: int, button: str)` / `button_pressed` / `button_released` | `bool` |
+| `gamepad.any_pressed(button: str)` | `bool` — pressed on any pad ("press Start to join") |
+| `gamepad.axis(pad: int, axis: str)` | `float` — raw value, no deadzone |
+| `gamepad.stick(pad: int, stick: str, deadzone: float)` | `vec2` — `"left"` or `"right"` stick with a radial deadzone (0-0.95) |
+| `gamepad.rumble(pad: int, strength: float, seconds: float)` | Vibrate (strength 0..1, at most 10 s; 0 stops). Silently ignored for pads without force feedback. |
+
+Pad ids outside 0-7 and unknown button/axis names are script errors;
+querying a slot without a pad returns `false` / `0`.
 
 ## `time`
 
 `time.delta()`, `time.elapsed()`, `time.frame() -> int`,
 `time.fixed_delta()`, `time.scale()`, `time.set_scale(s: float)` (0 pauses
 gameplay time).
+
+`time.unscaled_delta()` and `time.unscaled_elapsed()` are real seconds that
+ignore the time scale (with the same clamping of long hitches as `delta`):
+use them for pause menus, UI animations and anything that must keep moving
+while the game is paused.
+
+```spark
+var paused = false
+fn on_update(dt: float) {
+    if input.key_pressed("Escape") {
+        paused = not paused
+        if paused { time.set_scale(0.0) } else { time.set_scale(1.0) }
+    }
+    if paused {
+        let pulse = 0.5 + 0.5 * math.sin(time.unscaled_elapsed() * 4.0)
+        ui.text_alpha("PAUSED", ui.screen_size() * 0.5, 48.0, vec3(1, 1, 1), pulse)
+    }
+}
+```
 
 `time.fixed_alpha() -> float` is the fraction (0..1) of a fixed step that
 has passed since the last physics step. Physics bodies are drawn
@@ -546,9 +708,16 @@ Drawn over the game view every frame (commands are cleared at the start of
 each frame, so draw from `on_update`). Positions are pixels from the top-left
 of the view; colors are display RGB in 0..1.
 
+HUD pixels are *logical* pixels: on a HiDPI display (scale factor 2) the
+player maps one HUD pixel to two physical pixels, so text and bars keep
+their size instead of shrinking. `ui.screen_size()` and
+`input.mouse_position()` use the same logical units, so layouts written
+against them work at every scale.
+
 | Function | Description |
 |----------|-------------|
-| `ui.screen_size() -> vec2` | Size of the game view in pixels. |
+| `ui.screen_size() -> vec2` | Size of the game view in (logical) pixels. |
+| `ui.scale_factor() -> float` | Physical pixels per HUD pixel (1 on standard displays, 2 on typical HiDPI ones). |
 | `ui.text(text: str, pos: vec2, size: float, color: vec3)` | Text with its top-left at `pos`; `size` is the font height in pixels. |
 | `ui.text_centered(...)` / `ui.text_right(...)` | Same, anchored at the top-centre / top-right. |
 | `ui.text_alpha(text: str, pos: vec2, size: float, color: vec3, alpha: float)` | Like `ui.text` with opacity (`alpha` clamped to 0..1) — fading messages and damage numbers. |
@@ -582,8 +751,41 @@ any reload cost.
 | `env.ibl_intensity()` / `env.set_ibl_intensity(v: float)` | `float` | Scale of image-based (ambient) lighting. |
 | `env.exposure()` / `env.set_exposure(v: float)` | `float` | Exposure before tonemapping. |
 | `env.bloom_intensity()` / `env.set_bloom_intensity(v: float)` | `float` | Bloom strength. |
+| `env.sky_intensity()` / `env.set_sky_intensity(v: float)` | `float` | Brightness of the visible sky relative to `ibl_intensity`. |
+| `env.sky_tint()` / `env.set_sky_tint(c: vec3)` | `vec3` | Tint of the sky and of the ambient light it casts. |
+| `env.hdri_rotation()` / `env.set_hdri_rotation(deg: float)` | `float` | Rotation of the environment around the vertical axis in degrees. |
+| `env.fog_enabled()` / `env.set_fog_enabled(on: bool)` | `bool` | Distance (and height) fog. |
+| `env.fog_mode()` / `env.set_fog_mode(m: str)` | `str` | `"linear"`, `"exponential"` or `"exponential_squared"`. |
+| `env.fog_density()` / `env.set_fog_density(v: float)` | `float` | Density per world unit (exponential modes, 0–100). |
+| `env.fog_color()` / `env.set_fog_color(c: vec3)` | `vec3` | Fog color (linear RGB). |
+| `env.fog_start()`, `env.fog_end()` / `env.set_fog_distance(start: float, end: float)` | `float` | Where fog starts (all modes) and where linear fog is opaque; `end` must exceed `start`. |
+| `env.set_height_fog(on: bool, height: float, density: float, falloff: float)` | — | Exponential height fog: `density` at `height`, thinning upwards by `falloff` per unit. |
+| `env.height_fog_density()` / `env.set_height_fog_density(v: float)` | `float` | Height fog density. |
+| `env.exposure_compensation()` / `env.set_exposure_compensation(ev: float)` | `float` | Exposure offset in stops (−16..16). |
+| `env.saturation()` / `env.set_saturation(v: float)` | `float` | 0 = greyscale, 1 = neutral (0–4). |
+| `env.contrast()` / `env.set_contrast(v: float)` | `float` | Contrast around middle grey, 1 = neutral (0–4). |
+| `env.white_balance()` / `env.set_white_balance(v: float)` | `float` | White balance temperature shift, −100 (cool) … 100 (warm). |
+| `env.tint()` / `env.set_tint(v: float)` | `float` | White balance tint, −100 (green) … 100 (magenta). |
+| `env.lift()`, `env.gamma()`, `env.gain()` / `env.set_lift(c)`, `env.set_gamma(c)`, `env.set_gain(c)` | `vec3` | Lift (shadows, neutral 0), gamma (mid-tones, neutral 1) and gain (highlights, neutral 1) per channel. |
+| `env.vignette()` / `env.set_vignette(v: float)` | `float` | Corner darkening (0–1). |
+| `env.chromatic_aberration()` / `env.set_chromatic_aberration(v: float)` | `float` | Lens color fringing (0–1). |
+| `env.film_grain()` / `env.set_film_grain(v: float)` | `float` | Animated grain (0–1). |
+| `env.color_lut()` / `env.set_color_lut(path: str)` | `str` | 3D color LUT asset (`.cube` file or PNG/JPEG strip of `size² × size` pixels); `""` removes it. The file must exist. |
+| `env.lut_strength()` / `env.set_lut_strength(v: float)` | `float` | LUT blend (0–1). |
+| `env.auto_exposure()` / `env.set_auto_exposure(on: bool)` | `bool` | Eye adaptation (range and speeds are scene settings). |
+| `env.msaa_samples()` / `env.set_msaa_samples(n: int)` | `int` | Multisample anti-aliasing: 1, 2, 4 or 8 (other values are an error; counts the GPU lacks fall back). |
 
-Values must be finite; negative values are clamped to 0.
+Values must be finite and are clamped to the documented ranges (negative
+values to 0 unless a range says otherwise).
+
+```spark
+// Dusk: warm white balance, thicker fog, a dimmer sky and a vignette.
+env.set_white_balance(35.0)
+env.set_fog_enabled(true)
+env.set_fog_density(0.03)
+env.set_sky_intensity(0.4)
+env.set_vignette(0.3)
+```
 
 ## Animation
 
@@ -772,9 +974,129 @@ fn on_update(dt: float) {
 }
 ```
 
+## `save` and `prefs`
+
+Persistent data. `save.*` edits a working *save game* that is written to a
+named slot with `save.commit(slot)` and replaced by `save.load(slot)`;
+`prefs.*` edits the player's *preferences* (one set shared by all slots),
+written with `prefs.save()` (the player also saves changed preferences when
+the game exits). Exported games store both in the per-user data directory
+(`%APPDATA%\Ember\<game>`, `~/Library/Application Support/Ember/<game>`,
+`~/.local/share/ember/<game>`; the folder name comes from the manifest's
+`identifier`, or its `name`); writes are atomic, so a crash mid-save keeps
+the previous save. In the editor, play mode uses an in-memory store unless
+configured otherwise (see `save.mode` in [rpc.md](rpc.md)).
+
+Both modules have the same typed key/value functions for `int`, `float`,
+`bool`, `str`, `vec2` and `vec3`:
+
+| Function | Description |
+|----------|-------------|
+| `save.set_int(key: str, value: int)` (`set_float`, `set_bool`, `set_str`, `set_vec2`, `set_vec3`) | Store a value. Floats must be finite; strings at most 64 KiB; at most 4096 keys. |
+| `save.get_int(key: str, default: int) -> int` (`get_float`, ...) | The value, or `default` if the key is missing. Reading a key as the wrong type is an error. |
+| `save.has(key: str) -> bool` / `save.type_of(key: str) -> str` | Presence / stored type name (`""` if missing). |
+| `save.remove(key: str) -> bool` / `save.keys() -> [str]` / `save.clear()` | |
+| `save.commit(slot: str) -> bool` | Write the working save to a slot. |
+| `save.load(slot: str) -> bool` | Replace the working save with a slot; `false` if it does not exist or is damaged. |
+| `save.exists(slot: str) -> bool` / `save.delete(slot: str) -> bool` / `save.list() -> [str]` | Slot management. |
+| `prefs.set_*` / `prefs.get_*` / `prefs.has` / `prefs.type_of` / `prefs.remove` / `prefs.keys` / `prefs.clear` | Same as above, on the preferences. |
+| `prefs.save() -> bool` / `prefs.reload() -> bool` | Write the preferences / discard unsaved changes. |
+
+Slot names are 1-64 characters of ASCII letters, digits, `_` and `-` (not a
+Windows device name such as `CON`); anything else — `../x`, spaces, dots —
+is a script error, as are invalid keys and values. Problems with the
+player's disk or files (I/O errors, a truncated or corrupt slot) are not:
+the call returns `false` and the reason is logged, so the game can offer a
+new game instead.
+
+```spark
+fn on_start() {
+    if save.load("slot1") {
+        self.position = save.get_vec3("checkpoint", self.position)
+    }
+    audio.set_master_volume(prefs.get_float("volume", 1.0))
+}
+
+fn on_collision(other: entity) {
+    if other.has_tag("checkpoint") {
+        save.set_vec3("checkpoint", other.world_position)
+        save.set_int("coins", save.get_int("coins", 0) + 1)
+        if not save.commit("slot1") {
+            debug.warn("could not save the game")
+        }
+    }
+}
+```
+
+## `display`
+
+Window settings for settings menus. Requests are validated immediately and
+applied by the player after the frame; headless and in the editor they are
+only recorded, so menus are testable. Persist the player's choice in
+`prefs` and re-apply it in `on_start`.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `display.fullscreen()` / `display.set_fullscreen(mode: str)` | `str` | `"windowed"`, `"borderless"` (desktop resolution) or `"exclusive"` (the video mode matching `display.size()`; falls back to borderless when the monitor has no such mode). |
+| `display.size()` / `display.set_size(width: int, height: int)` | `vec2` | Window size (or exclusive video mode) in physical pixels, 320-16384 per side. |
+| `display.vsync()` / `display.set_vsync(on: bool)` | `bool` | Synchronize presentation with the display. |
+| `display.cursor_visible()` / `display.set_cursor_visible(visible: bool)` | `bool` | Show or hide the OS cursor (a locked cursor is always hidden). |
+| `display.resolutions()` | `[vec2]` | Resolutions of the current monitor, largest first (empty without a window). |
+
+```spark
+fn on_start() {
+    display.set_fullscreen(prefs.get_str("display.mode", "windowed"))
+    let r = display.resolutions()
+    if r.len() > 0 and prefs.get_str("display.mode", "") == "exclusive" {
+        display.set_size(int(r[0].x), int(r[0].y))
+    }
+}
+```
+
 ## `scene`, `game`, `debug`
 
-* `scene.load(path: str)` — switch scenes at the end of the frame.
+* `scene.load(path: str)` — switch scenes at the end of the frame. The
+  switch is atomic: if the file is missing or invalid the current scene keeps
+  running and the error is logged. Every script that goes away gets
+  `on_destroy` once; entities marked `persistent` survive (see below).
 * `game.quit()` — request exit (the player closes; the editor stops play).
 * `debug.line(a: vec3, b: vec3, color: vec3)` — draw a line this frame.
 * `debug.warn(message: str)` — log a warning. (`print(...)` logs info.)
+
+### Scene management
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `scene.load_async(path: str)` | | Start loading a scene in the background (reading, parsing, prefab expansion, and decoding its textures, models and sounds on a worker thread). The running scene continues; it is replaced at the end of the frame in which loading completes (a host with a renderer first uploads the decoded assets, a few megabytes per frame). Errors: the file does not exist, or a load is already in flight. A load that fails later is logged and the current scene keeps running. A `scene.load` cancels it. |
+| `scene.is_loading()` | `bool` | An asynchronous load is in flight. |
+| `scene.progress()` | `float` | Progress of the asynchronous load in 0..1. It never decreases and reaches 1 when no load is in flight; use it for loading bars. |
+| `scene.current()` | `str` | Path of the running main scene (empty for scenes built in memory). |
+| `scene.load_additive(path: str)` | `int` | Load a scene into the running world next to the current one (its settings are ignored) and return a handle. Its entities get fresh ids; references inside it are remapped. At most 256 additive scenes at a time. |
+| `scene.unload(handle: int)` | | Destroy the entities of an additive scene at the end of the frame (`on_destroy` runs). Unknown handles are an error. |
+| `scene.is_loaded(handle: int)` | `bool` | The additive scene is loaded. A main scene change unloads every additive scene. |
+
+**Persistent entities.** `self.persistent = true` keeps the entity and its
+children across `scene.load` / `scene.load_async`. Entities of the incoming
+scene then get fresh ids above every id used so far (their references are
+remapped), so an entity id a persistent script remembered from the old
+scene reads as destroyed (`valid()` is false) instead of naming something in
+the new scene. A persistent entity whose parent is not persistent becomes a
+root at its current world position.
+
+```spark
+// A music manager that plays across levels.
+var music = -1
+fn on_start() {
+    self.persistent = true
+    music = audio.play_looped("audio/theme.ogg", 0.6)
+}
+```
+
+```spark
+// A loading screen.
+fn on_start() { scene.load_async("scenes/level2.scene.ron") }
+fn on_update(dt: float) {
+    ui.text("Loading " + str(math.floor(scene.progress() * 100.0)) + "%", vec2(40, 40), 24.0, vec3(1, 1, 1))
+}
+```
+

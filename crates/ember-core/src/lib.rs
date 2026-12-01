@@ -13,6 +13,8 @@
 //! * [`components`] — the closed set of built-in components (transform,
 //!   camera, mesh renderer, lights, rigid bodies, colliders, scripts, audio),
 //!   plus the [`animation`] components (animator, skin, morph weights).
+//! * [`lookdev`] — spot lights, material texture transforms and samplers, fog, color
+//!   grading, eye adaptation and `.material.ron` assets.
 //! * [`physics`] — joints, character controllers, mesh colliders, named
 //!   collision layers and the render interpolation pose.
 //! * [`scene`] — RON scene and prefab documents with versioning.
@@ -20,38 +22,57 @@
 //! * [`project`] — the `ember.project.ron` project manifest.
 //! * [`assets`] and [`pak`] — virtual asset paths, filesystem and packed
 //!   bundle sources used by exported games.
+//! * [`actions`] — named, rebindable input actions (`input.ron`).
+//! * [`activation`] — the [`Inactive`] component that switches subtrees off.
+//! * [`save`] and [`userdata`] — save games and preferences in the
+//!   per-user data directory.
+//! * [`fsutil`] — crash-safe (atomic) file writes used for every file the
+//!   engine saves.
 //! * [`audio`] — audio data shared by scenes and the manifest (attenuation
 //!   models, mixer bus declarations).
 //! * [`navigation`] — navmesh surface, agent, obstacle, link and area components.
 
+pub mod actions;
+pub mod activation;
 pub mod animation;
 pub mod assets;
 pub mod audio;
+pub mod compact;
 pub mod components;
+pub mod fsutil;
 pub mod hierarchy;
 pub mod id;
 pub mod input;
+pub mod lookdev;
 pub mod navigation;
 pub mod pak;
+pub mod persistent;
 pub mod physics;
+pub mod prefab;
 pub mod project;
+pub mod save;
 pub mod scene;
 pub mod time;
+pub mod userdata;
 pub mod world;
 
+pub use activation::Inactive;
 pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
 pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, AudioRolloff};
 pub use components::*;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
+pub use lookdev::SpotLight;
 pub use navigation::{
     NavAgent, NavArea, NavGeometrySource, NavLink, NavMeshSurface, NavObstacle, NavObstacleShape,
 };
+pub use persistent::Persistent;
 pub use physics::{
     CharacterController, CollisionLayers, InterpolatedPose, Joint, JointKind, JointMotor,
     MeshCollider, MeshColliderShape,
 };
-pub use world::{ComponentKind, World, WorldError};
+pub use prefab::{EntityOverride, PrefabInstance};
+pub use world::{ComponentKind, OutsideRefs, World, WorldError};
 
 /// Re-export of the math library used throughout the engine.
 pub use glam;

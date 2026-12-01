@@ -17,6 +17,7 @@ hecs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ron.workspace = true
+serde_ignored.workspace = true
 log.workspace = true
 thiserror.workspace = true
 

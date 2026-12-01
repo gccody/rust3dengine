@@ -84,6 +84,9 @@ pub struct SimulationSettings {
     /// gravity forces from gaining energy. A constant force over `n`
     /// substeps moves a body by `v*dt + a*dt*dt*(n+1)/(2n)` per step.
     pub physics_substeps: u32,
+    /// Input action map asset (see [`crate::actions`]). A missing file means
+    /// the game defines no actions; a malformed one fails to start.
+    pub input_actions: String,
     /// Named collision layers: the name at index `i` is layer bit `i`
     /// (see [`CollisionLayers`](crate::CollisionLayers)). At most 32.
     pub collision_layers: Vec<String>,
@@ -96,6 +99,7 @@ impl Default for SimulationSettings {
             max_steps_per_frame: 8,
             script_instruction_budget: 10_000_000,
             physics_substeps: 4,
+            input_actions: crate::actions::DEFAULT_ACTIONS_PATH.into(),
             collision_layers: crate::physics::default_layer_names(),
         }
     }
@@ -115,6 +119,11 @@ pub struct ProjectManifest {
     pub window: WindowSettings,
     /// Simulation configuration.
     pub simulation: SimulationSettings,
+    /// Stable identity of the game for per-user data (save games,
+    /// preferences, logs, crash reports), e.g. `"com.studio.mygame"`. Empty
+    /// derives it from `name` (see [`ProjectManifest::data_identity`]).
+    /// Changing it after release orphans the players' existing saves.
+    pub identifier: String,
     /// Audio mixer and streaming configuration.
     pub audio: AudioProjectSettings,
 }
@@ -127,8 +136,40 @@ impl Default for ProjectManifest {
             startup_scene: "scenes/main.scene.ron".into(),
             window: WindowSettings::default(),
             simulation: SimulationSettings::default(),
+            identifier: String::new(),
             audio: AudioProjectSettings::default(),
         }
+    }
+}
+
+/// Longest per-user data directory name derived by
+/// [`ProjectManifest::data_identity`].
+pub const MAX_IDENTITY_LEN: usize = 64;
+
+/// Turns arbitrary text into a portable directory name: ASCII letters,
+/// digits, `_` and interior `.` survive, every other run of characters
+/// becomes one `-`; the result is lowercase, at most [`MAX_IDENTITY_LEN`]
+/// bytes and never empty, `.`/`..` or a Windows device name.
+pub fn sanitize_identity(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.trim().chars() {
+        if out.len() >= MAX_IDENTITY_LEN {
+            break;
+        }
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        "game".to_string()
+    } else if crate::save::is_reserved_name(trimmed) {
+        format!("game-{trimmed}")
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -144,6 +185,17 @@ impl ProjectManifest {
             .map_err(|e| ProjectError::Parse(e.to_string()))
     }
 
+    /// The directory name of this game's per-user data: the sanitized
+    /// [`identifier`](Self::identifier), or the sanitized `name` when no
+    /// identifier is set.
+    pub fn data_identity(&self) -> String {
+        if self.identifier.trim().is_empty() {
+            sanitize_identity(&self.name)
+        } else {
+            sanitize_identity(&self.identifier)
+        }
+    }
+
     /// Loads `dir/ember.project.ron`.
     pub fn load(dir: &Path) -> Result<Self, ProjectError> {
         let path = dir.join(PROJECT_FILE);
@@ -152,10 +204,12 @@ impl ProjectManifest {
         Self::from_ron(&text)
     }
 
-    /// Saves to `dir/ember.project.ron`.
+    /// Saves to `dir/ember.project.ron` atomically (a crash mid-save keeps
+    /// the previous manifest; see [`crate::fsutil`]).
     pub fn save(&self, dir: &Path) -> Result<(), ProjectError> {
         let path = dir.join(PROJECT_FILE);
-        std::fs::write(&path, self.to_ron()?).map_err(|source| ProjectError::Io { path, source })
+        crate::fsutil::atomic_write(&path, self.to_ron()?.as_bytes())
+            .map_err(|source| ProjectError::Io { path, source })
     }
 }
 
@@ -239,10 +293,12 @@ pub fn create_project(dir: &Path, name: &str) -> Result<ProjectManifest, Project
         ..ProjectManifest::default()
     };
     let scene_path = dir.join(&manifest.startup_scene);
-    std::fs::write(&scene_path, starter_scene().to_ron()?).map_err(|source| ProjectError::Io {
-        path: scene_path,
-        source,
-    })?;
+    crate::fsutil::atomic_write(&scene_path, starter_scene().to_ron()?.as_bytes()).map_err(
+        |source| ProjectError::Io {
+            path: scene_path,
+            source,
+        },
+    )?;
     manifest.save(dir)?;
     Ok(manifest)
 }
@@ -260,6 +316,26 @@ mod tests {
         assert_eq!(partial.name, "Tetris");
         assert_eq!(partial.window.width, 1280);
         assert!(ProjectManifest::from_ron("(name: 5)").is_err());
+    }
+
+    #[test]
+    fn data_identity_is_portable() {
+        let mut m = ProjectManifest {
+            name: "Cinderfall Arena!".into(),
+            ..ProjectManifest::default()
+        };
+        assert_eq!(m.data_identity(), "cinderfall-arena");
+        m.identifier = "com.Studio.Game".into();
+        assert_eq!(m.data_identity(), "com.studio.game");
+        assert_eq!(sanitize_identity("../../etc"), "etc");
+        assert_eq!(sanitize_identity(""), "game");
+        assert_eq!(sanitize_identity(".."), "game");
+        assert_eq!(sanitize_identity("CON"), "game-con");
+        assert_eq!(sanitize_identity("ゲーム"), "game");
+        assert!(sanitize_identity(&"x".repeat(500)).len() <= MAX_IDENTITY_LEN);
+        let m = ProjectManifest::from_ron(r#"(name: "A")"#).unwrap();
+        assert_eq!(m.simulation.input_actions, "input.ron");
+        assert_eq!(m.identifier, "");
     }
 
     #[test]

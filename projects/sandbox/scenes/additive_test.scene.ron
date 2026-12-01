@@ -1,0 +1,21 @@
+#![enable(implicit_some)]
+// A tiny scene that api_test.spk loads additively (scene.load_additive) and
+// unloads again. Its ids collide with the main scene on purpose: additive
+// loading gives every entity a fresh id and remaps the references.
+(
+  version: 2,
+  name: "Additive Test",
+  entities: [
+    (
+      id: 1,
+      name: "Additive Marker",
+      transform: (translation: (40.0, 0.5, 40.0)),
+      script: (path: "scripts/additive_marker.spk", fields: {"partner": Entity(2)}),
+    ),
+    (
+      id: 2,
+      name: "Additive Partner",
+      transform: (translation: (41.0, 0.5, 40.0)),
+    ),
+  ],
+)

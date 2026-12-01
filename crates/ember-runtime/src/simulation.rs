@@ -1,11 +1,37 @@
 //! The game loop: physics, scripts, lifecycle and audio for one scene.
+//!
+//! Scene switches (`scene.load`, `scene.load_async`, [`Simulation::load_scene`])
+//! are atomic and run `on_destroy`; persistent entities survive them. See
+//! [`crate::scene_manager`].
+//!
+//! ## Input edges and fixed steps
+//!
+//! Input edges ("pressed this frame") are consumed by two kinds of hooks
+//! that run at different rates. Each rendered frame evaluates the input
+//! actions in the frame context for `on_update`; each fixed step switches
+//! the input into its fixed context, re-evaluates the actions and runs the
+//! collision hooks and `on_fixed_update`, then clears the fixed edges. A
+//! press is therefore seen by exactly one `on_update` and exactly one
+//! `on_fixed_update` (see [`ember_core::input`]). Frames that run no fixed
+//! step carry fixed edges over to the next step, except while gameplay
+//! time is stopped (`time.set_scale(0)`): presses made in a pause menu are
+//! discarded instead of being delivered to gameplay on resume.
+//!
+//! ## Inactive entities
+//!
+//! Entities that are not active in the hierarchy
+//! ([`ember_core::activation`]) receive no hooks: their scripts are not
+//! instantiated (and `on_start` does not run) until they first become
+//! active, and running instances pause, keeping their state.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ember_audio::Audio;
+use ember_core::actions::{ActionMap, ActionSet};
 use ember_core::assets::AssetSource;
 use ember_core::project::SimulationSettings;
+use ember_core::save::{SaveBackend, SaveSystem};
 use ember_core::scene::SceneFile;
 use ember_core::time::FixedStepper;
 use ember_core::{
@@ -14,7 +40,9 @@ use ember_core::{
 };
 use spark::Value;
 
+use crate::bindings::ensure_clip;
 use crate::bindings_audio;
+use crate::scene_manager::{PreparedScene, build_scene, carry_over, persistent_entities, renumber};
 use crate::scripts::{Hook, ScriptDiagnostic, ScriptRuntime};
 use crate::state::GameState;
 
@@ -54,8 +82,14 @@ impl Simulation {
         audio: Audio,
         settings: &SimulationSettings,
     ) -> Result<Self, String> {
-        let world = scene.to_world().map_err(|e| e.to_string())?;
-        let mut state = GameState::new(world, scene.settings.clone(), assets, audio);
+        let actions = load_input_actions(assets.as_ref(), &settings.input_actions)?;
+        let mut state = GameState::new(World::new(), scene.settings.clone(), assets, audio);
+        let prepared = build_scene(scene, "", &mut state.prefabs)?;
+        state.world = prepared.world;
+        for w in prepared.warnings {
+            state.log.warn("engine", w);
+        }
+        state.actions = ActionSet::new(actions);
         let fixed = 1.0 / settings.fixed_hz.clamp(1.0, 1000.0);
         state.time.fixed_delta = fixed;
         state.physics.set_solver_substeps(settings.physics_substeps);
@@ -81,6 +115,13 @@ impl Simulation {
         })
     }
 
+    /// Records which scene file the running scene came from (what
+    /// `scene.current()` returns), for hosts that build the simulation from
+    /// an in-memory copy of a file, like the editor's play mode.
+    pub fn set_scene_path(&mut self, path: &str) {
+        self.state.scenes.current = path.to_string();
+    }
+
     /// Loads a scene asset and builds a simulation for it.
     pub fn from_scene_path(
         path: &str,
@@ -89,8 +130,29 @@ impl Simulation {
         settings: &SimulationSettings,
     ) -> Result<Self, String> {
         let text = assets.read_string(path).map_err(|e| e.to_string())?;
-        let scene = SceneFile::from_ron(&text).map_err(|e| format!("{path}: {e}"))?;
-        Self::new(&scene, assets, audio, settings)
+        let (scene, warnings) =
+            SceneFile::from_ron_with_warnings(&text).map_err(|e| format!("{path}: {e}"))?;
+        let mut sim = Self::new(&scene, assets, audio, settings)?;
+        for w in warnings {
+            sim.state.log.warn("engine", format!("{path}: {w}"));
+        }
+        sim.state.scenes.current = path.to_string();
+        Ok(sim)
+    }
+
+    /// Replaces the save-game backend (the default keeps saves in memory)
+    /// and loads the preferences from it. A preferences file that cannot be
+    /// read is logged and replaced by defaults.
+    pub fn set_save_backend(&mut self, backend: Arc<dyn SaveBackend>) {
+        let location = backend.location();
+        let (saves, warning) = SaveSystem::new(backend);
+        self.state.saves = saves;
+        if let Some(e) = warning {
+            self.state.log.warn(
+                "engine",
+                format!("preferences in {location} could not be loaded ({e}); using defaults"),
+            );
+        }
     }
 
     /// Applies the project's audio configuration (voice limit, streaming
@@ -167,10 +229,18 @@ impl Simulation {
         }
         self.state.debug_lines.clear();
         self.state.ui.clear();
+        self.state.rumble_requests.clear();
         self.state.time.advance(real_dt);
+        self.state.input.set_fixed_context(false);
+        self.state.actions.update(&self.state.input);
         let steps = self.stepper.advance(self.state.time.delta);
         for _ in 0..steps {
             self.fixed_step();
+        }
+        if steps == 0 && self.state.time.delta <= 0.0 {
+            // Gameplay time is stopped: edges belong to whatever runs in
+            // `on_update` (a pause menu), not to the next fixed step.
+            self.state.input.end_fixed_step();
         }
         self.state.time.fixed_alpha = self.stepper.alpha().clamp(0.0, 1.0);
         // Render poses between the last two steps; scripts can read them
@@ -200,7 +270,24 @@ impl Simulation {
         self.sync_audio(real_dt);
         self.state.input.end_frame();
         if let Some(path) = self.state.requested_scene.take() {
+            // A synchronous load wins over one in flight.
+            self.state.cancel_scene_load();
             self.switch_scene(&path);
+        } else if let Some(result) = self.state.poll_scene_job() {
+            match result {
+                Ok(prepared) => {
+                    let path = prepared.path.clone();
+                    self.apply_scene(prepared);
+                    self.state
+                        .log
+                        .info("engine", format!("loaded scene {path}"));
+                }
+                Err(e) => {
+                    self.state
+                        .log
+                        .error("engine", format!("scene.load_async: {e}"));
+                }
+            }
         }
     }
 
@@ -220,7 +307,7 @@ impl Simulation {
             return;
         }
         for (id, name) in events {
-            if self.state.is_alive(id) {
+            if self.state.is_alive(id) && self.state.world.is_active(id) {
                 self.scripts.call(
                     &mut self.state,
                     id,
@@ -256,6 +343,9 @@ impl Simulation {
     /// drawn interpolated between steps.
     fn fixed_step(&mut self) {
         let fixed = self.stepper.step();
+        // Everything in a fixed step reads the fixed-step input layer.
+        self.state.input.set_fixed_context(true);
+        self.state.actions.update(&self.state.input);
         self.scripts
             .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
         self.update_navigation(fixed);
@@ -285,7 +375,7 @@ impl Simulation {
                 targets.push((ev.body_b, ev.body_a));
             }
             for (target, other) in targets {
-                if self.state.is_alive(target) {
+                if self.state.is_alive(target) && self.state.world.is_active(target) {
                     self.scripts
                         .call(&mut self.state, target, hook, &[Value::Entity(other.0)]);
                 }
@@ -313,7 +403,7 @@ impl Simulation {
                     targets.push(body);
                 }
                 for target in targets {
-                    if self.state.is_alive(target) {
+                    if self.state.is_alive(target) && self.state.world.is_active(target) {
                         let args = [
                             Value::Entity(other.0),
                             Value::Vec3(impact.point),
@@ -332,7 +422,7 @@ impl Simulation {
                 targets.push(b.body);
             }
             for target in targets {
-                if self.state.is_alive(target) {
+                if self.state.is_alive(target) && self.state.world.is_active(target) {
                     self.scripts.call(
                         &mut self.state,
                         target,
@@ -342,6 +432,8 @@ impl Simulation {
                 }
             }
         }
+        self.state.input.end_fixed_step();
+        self.state.input.set_fixed_context(false);
     }
 
     /// Creates instances for new scripts, runs `on_start`, destroys pending
@@ -390,6 +482,7 @@ impl Simulation {
                 }
                 if !self.state.instances.contains_key(id)
                     && !self.state.pending_destroy.contains(id)
+                    && self.state.world.is_active(*id)
                 {
                     self.scripts.instantiate(&mut self.state, *id, script);
                     changed = true;
@@ -401,7 +494,7 @@ impl Simulation {
                 .state
                 .instances
                 .iter()
-                .filter(|(_, s)| !s.started)
+                .filter(|(id, s)| !s.started && self.state.world.is_active(**id))
                 .map(|(id, _)| *id)
                 .collect();
             for id in to_start {
@@ -421,6 +514,7 @@ impl Simulation {
                 .iter()
                 .filter(|(u, a)| a.play_on_start && !self.audio_started.contains(&u.0))
                 .map(|(u, a)| (u.0, a.clone()))
+                .filter(|(id, _)| self.state.world.is_active(*id))
                 .collect();
             for (id, source) in audio {
                 self.audio_started.insert(id);
@@ -482,13 +576,14 @@ impl Simulation {
     }
 
     /// The entity whose transform the audio listener follows: the first
-    /// entity with an [`AudioListener`], else the active camera.
+    /// active entity with an [`AudioListener`], else the active camera.
     pub fn listener_entity(world: &World) -> Option<EntityId> {
         let mut listeners: Vec<EntityId> = world
             .ecs()
             .query::<(&Uid, &AudioListener)>()
             .iter()
             .map(|(u, _)| u.0)
+            .filter(|id| world.is_active(*id))
             .collect();
         listeners.sort_unstable();
         listeners.first().copied().or_else(|| active_camera(world))
@@ -520,6 +615,8 @@ impl Simulation {
             state.audio.set_listener_volume(volume);
         }
         bindings_audio::follow_entities(state);
+        let audio = &state.audio;
+        state.voice_owners.retain(|v, _| audio.is_playing(*v));
         state.audio.update(dt);
         for error in state.audio.take_errors() {
             state.log.error("audio", error);
@@ -527,60 +624,153 @@ impl Simulation {
     }
 
     fn switch_scene(&mut self, path: &str) {
-        let text = match self.state.assets.read_string(path) {
-            Ok(t) => t,
+        let prepared = crate::scene_manager::prepare_scene(&self.state.assets, path, None, &|_| {});
+        match prepared {
+            Ok(prepared) => {
+                self.apply_scene(prepared);
+                self.state
+                    .log
+                    .info("engine", format!("loaded scene {path}"));
+            }
             Err(e) => {
                 self.state
                     .log
                     .error("engine", format!("scene.load({path}): {e}"));
-                return;
             }
-        };
-        let scene = match SceneFile::from_ron(&text) {
-            Ok(s) => s,
-            Err(e) => {
-                self.state
-                    .log
-                    .error("engine", format!("scene.load({path}): {e}"));
-                return;
-            }
-        };
-        self.load_scene(&scene);
-        self.state
-            .log
-            .info("engine", format!("loaded scene {path}"));
+        }
     }
 
-    /// Replaces the running scene (instances are dropped without
-    /// `on_destroy`, as when a game changes level).
-    pub fn load_scene(&mut self, scene: &SceneFile) {
-        // Persistent voices (music) carry over; the clip cache keeps only
-        // what they still play and what scripts pinned.
-        self.state.audio.stop_scene_voices();
-        self.state.entity_voices.clear();
-        let unloaded = self.state.audio.unload_unused_clips();
-        if !unloaded.is_empty() {
-            log::debug!(
-                "unloaded {} audio clip(s) from the previous scene",
-                unloaded.len()
-            );
+    /// Replaces the running scene with `scene` (as a game changing level):
+    /// `on_destroy` runs for every script instance that goes away,
+    /// persistent entities are kept, and the new scene starts. Atomic: if
+    /// the scene cannot be built, the running scene is untouched and the
+    /// error is returned (and logged).
+    pub fn load_scene(&mut self, scene: &SceneFile) -> Result<(), String> {
+        match build_scene(scene, "", &mut self.state.prefabs) {
+            Ok(prepared) => {
+                self.apply_scene(prepared);
+                Ok(())
+            }
+            Err(e) => {
+                self.state
+                    .log
+                    .error("engine", format!("cannot load scene: {e}"));
+                Err(e)
+            }
         }
-        self.state.instances.clear();
-        self.state.pending_destroy.clear();
+    }
+
+    /// Phase 2 of a scene switch (see [`crate::scene_manager`]).
+    fn apply_scene(&mut self, prepared: PreparedScene) {
+        let PreparedScene {
+            path,
+            name,
+            settings,
+            world: mut incoming,
+            warnings,
+            decoded: _,
+            clips,
+        } = prepared;
+        let persistent = persistent_entities(&self.state.world);
+        if !persistent.is_empty() {
+            // Fresh ids above everything used so far, so ids held by
+            // surviving scripts never name an entity of the new scene.
+            let first = self.state.world.next_id().0;
+            match renumber(&incoming, first)
+                .and_then(|mut w| carry_over(&self.state.world, &mut w, &persistent).map(|()| w))
+            {
+                Ok(w) => incoming = w,
+                Err(e) => {
+                    self.state
+                        .log
+                        .error("engine", format!("cannot load scene {path}: {e}"));
+                    return;
+                }
+            }
+        }
+        // on_destroy, once, for every instance that goes away (id order).
+        let had_job = self.state.is_loading_scene();
+        let doomed: Vec<EntityId> = self
+            .state
+            .instances
+            .keys()
+            .copied()
+            .filter(|id| !persistent.contains(id))
+            .collect();
+        for &id in &doomed {
+            self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
+        }
+        for id in doomed {
+            self.state.instances.remove(&id);
+            self.scripts.forget(id);
+        }
+        // Scene loads requested from `on_destroy` during a switch are
+        // ignored.
+        self.state.requested_scene = None;
+        if !had_job {
+            self.state.cancel_scene_load();
+        }
+        // Sounds of everything that goes away stop. Persistent voices
+        // (music) and the sounds of persistent entities (their audio
+        // sources and voices their scripts started) keep playing.
+        {
+            let state = &mut self.state;
+            let keep: std::collections::HashSet<ember_audio::VoiceId> = state
+                .entity_voices
+                .iter()
+                .filter(|(e, _)| persistent.contains(e))
+                .flat_map(|(_, v)| v.iter().copied())
+                .chain(
+                    state
+                        .voice_owners
+                        .iter()
+                        .filter(|(_, e)| persistent.contains(e))
+                        .map(|(v, _)| *v),
+                )
+                .collect();
+            state.audio.stop_scene_voices_except(&|v| keep.contains(&v));
+            state.entity_voices.retain(|e, _| persistent.contains(e));
+            state.voice_owners.retain(|_, e| persistent.contains(e));
+        }
+        // Scene-specific state of everything that goes away.
         self.state.messages.clear();
-        self.state.animation.clear_players();
         self.state.navigation.reset();
-        self.audio_started.clear();
-        if let Err(e) = scene.load_into(&mut self.state.world) {
-            self.state
-                .log
-                .error("engine", format!("cannot load scene: {e}"));
+        self.state
+            .animation
+            .retain_players(|id| persistent.contains(&id));
+        // Sound clips the new scene does not use are freed unless pinned
+        // (`audio.keep_loaded`) or still playing; script-spawned model data
+        // too.
+        let used = crate::scene_manager::scene_assets(&incoming).clips;
+        for clip_path in self.state.audio.loaded_clips() {
+            if !used.contains(&clip_path)
+                && !self.state.audio.is_clip_kept_loaded(&clip_path)
+                && self.state.audio.unload_clip(&clip_path).is_ok()
+            {
+                self.state.asset_watch.forget(&clip_path);
+            }
         }
-        self.state.settings = scene.settings.clone();
+        self.state.model_cache.clear();
+        for (clip_path, clip) in clips {
+            // A clip a surviving voice still plays keeps its loaded data.
+            let _ = self.state.audio.insert_clip(&clip_path, clip);
+            self.state.watch_asset(&clip_path);
+        }
+        self.state
+            .pending_destroy
+            .retain(|e| persistent.contains(e));
+        self.audio_started.retain(|e| persistent.contains(e));
+        self.state.scenes.additive.clear();
+        self.state.world = incoming;
+        self.state.settings = settings;
         self.state.physics.clear();
-        self.state.physics.set_gravity(scene.settings.gravity);
+        self.state.physics.set_gravity(self.state.settings.gravity);
         self.stepper.reset();
-        self.scene_name = scene.name.clone();
+        self.scene_name = name;
+        self.state.scenes.current = path;
+        for w in warnings {
+            self.state.log.warn("engine", w);
+        }
         self.started = false;
         self.start();
     }
@@ -604,6 +794,59 @@ impl Simulation {
     /// instances (live hot reload; scene state is preserved).
     pub fn hot_reload(&mut self, path: &str, source: &str) -> Result<usize, Vec<ScriptDiagnostic>> {
         self.scripts.hot_reload(&mut self.state, path, source)
+    }
+
+    /// Hot reload: re-reads every changed asset the game loaded — scripts
+    /// (recompiled, instances migrated), sound clips (playing voices finish
+    /// with the old data), models spawned by scripts and prefabs (later
+    /// `world.instantiate` calls use the new version) — and returns the
+    /// changed paths. Assets that failed to load are retried once their
+    /// file changes. Sources without modification times (packed games)
+    /// never report changes. Hosts call this a few times per second.
+    pub fn poll_asset_changes(&mut self) -> Vec<String> {
+        let mut changed = self.reload_changed_scripts();
+        let prefabs = self.state.prefabs.changed_paths();
+        for p in &prefabs {
+            self.state.prefabs.invalidate(p);
+        }
+        changed.extend(prefabs);
+        let assets = self.state.assets.clone();
+        let files = self.state.asset_watch.changed(assets.as_ref());
+        let mut models_changed = false;
+        for path in files {
+            if self.state.model_cache.remove(&path).is_some() || path_is_model(&path) {
+                models_changed = true;
+            }
+            if self.state.audio.has_clip(&path)
+                || ember_core::assets::extension(&path)
+                    .is_some_and(|e| matches!(e.as_str(), "wav" | "ogg" | "mp3" | "flac"))
+            {
+                let free = !self.state.audio.has_clip(&path)
+                    || self.state.audio.unload_clip(&path).is_ok();
+                if !free {
+                    self.state.log.warn(
+                        &path,
+                        "changed while playing; the new version loads after a restart",
+                    );
+                } else if let Err(e) = ensure_clip(&mut self.state, &path) {
+                    self.state.log.error(&path, format!("reload failed: {e}"));
+                }
+            }
+            changed.push(path);
+        }
+        if models_changed {
+            // Mesh colliders built from now on use the new geometry.
+            self.state.physics.set_mesh_provider(Box::new(
+                crate::physics_meshes::AssetMeshProvider::new(assets.clone()),
+            ));
+            self.state.physics.clear_mesh_cache();
+        }
+        for p in &changed {
+            self.state.log.info("engine", format!("reloaded {p}"));
+        }
+        changed.sort();
+        changed.dedup();
+        changed
     }
 
     /// Re-reads every loaded script (and every script it imports) from the
@@ -639,18 +882,37 @@ impl Simulation {
     }
 }
 
-/// The camera used for the game view: the lowest-id camera marked
-/// `primary`, else the lowest-id camera.
+fn path_is_model(path: &str) -> bool {
+    ember_core::assets::extension(path).is_some_and(|e| e == "glb" || e == "gltf")
+}
+
+/// The camera used for the game view: the lowest-id active camera marked
+/// `primary`, else the lowest-id active camera (inactive cameras are
+/// ignored, see [`ember_core::activation`]).
 pub fn active_camera(world: &World) -> Option<EntityId> {
     let mut cams: Vec<(EntityId, bool)> = world
         .ecs()
         .query::<(&Uid, &Camera)>()
         .iter()
         .map(|(u, c)| (u.0, c.primary))
+        .filter(|(id, _)| world.is_active(*id))
         .collect();
     cams.sort_unstable_by_key(|(id, _)| *id);
     cams.iter()
         .find(|(_, p)| *p)
         .or_else(|| cams.first())
         .map(|(id, _)| *id)
+}
+
+/// Loads the input action map at `path`. An empty path or a missing file
+/// means "no actions"; a malformed file is an error naming the file, line
+/// and column.
+pub fn load_input_actions(assets: &dyn AssetSource, path: &str) -> Result<ActionMap, String> {
+    if path.is_empty() || !assets.exists(path) {
+        return Ok(ActionMap::new());
+    }
+    let text = assets
+        .read_string(path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    ActionMap::from_ron(&text).map_err(|e| format!("{path}:{e}"))
 }

@@ -87,6 +87,23 @@ mouse-look use `input.mouse_motion` (relative motion, like a locked cursor);
 changes a live exported field to stage a situation (give the player 1 HP,
 disable a spawner) without editing the scene.
 
+Gamepads are simulated the same way: `input.gamepad_connect` plugs in a
+virtual pad and returns its id, `input.gamepad_button` / `input.gamepad_axis`
+drive it and `input.gamepad_disconnect` unplugs it (held buttons are
+released, as with a real cable pull). `input.text` types text for name-entry
+fields, and `input.action` reports the state of an input action (from the
+project's `input.ron`) after the last frame, so a test can check bindings
+without a script.
+
+### Save games in play mode
+
+Play mode never touches the shipped game's save files by default: saves and
+preferences go to an in-memory store that lives as long as the editor (so
+"save, stop, play again, load" works). `save.mode` switches to
+`"project"` (`<project>/.ember/saves`, persistent) or `"user"` (the real
+per-user directory of the exported game) from the next `play.start`.
+`save.list`, `save.read` and `save.clear` inspect and reset whichever store
+is selected, with or without a running game.
 ## Animation
 
 `model.import` brings a glTF/GLB model into the scene; if it has animations its
@@ -102,6 +119,23 @@ reports layers, times and crossfade weights while playing.
 keep playing) and `play.stop` silences everything. `audio.state` shows every
 voice, bus and cached clip of the running game, so tests can check what is
 audible without a sound card; `audio.set_bus` drives the mixer.
+## Look development
+
+Material assets (`.material.ron`, every field of a mesh renderer's `material`) are
+created with `material.create`, read with `material.read` and patched with
+`material.write` (only the given fields change; unknown fields are rejected). A
+mesh renderer references one through its `material_asset` field (set it with
+`component.patch`); running editors and games hot-reload edited files.
+`material.extract_gltf` turns a glTF model's materials into material assets and
+its textures into PNG files next to it (or in `out_dir`).
+
+`render.screenshot` accepts `view` to capture a debug view (`unlit`, `normals`,
+`roughness`, `metallic`, `ambient_occlusion`, `lighting_only`, `wireframe`,
+`overdraw`, `light_complexity`; `render.debug_views` lists them), e.g.
+`ember-ctl -p my_game render.screenshot '{"camera": "editor", "view": "normals"}'`.
+Fog, color grading, eye adaptation and MSAA are scene settings
+(`scene.get` / `scene.set_settings`, `environment.fog`, `environment.grading`,
+...); spot lights are the `spot_light` component.
 
 ## Methods
 
@@ -145,8 +179,18 @@ audible without a sound card; `audio.set_bus` drives the mixer.
 | `component.set` | `id: int, component: string, value: object` | Replace a component (missing fields use defaults). |
 | `component.patch` | `id: int, component: string, value: object` | Merge fields into a component (adds it if absent). |
 | `component.remove` | `id: int, component: string` | Remove a component. |
-| `prefab.create` | `id: int, path: string` | Save an entity subtree as a prefab asset. |
-| `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a prefab. Returns {id}. |
+| `prefab.create` | `id: int, path: string` | Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. Undoable (the file too). Returns {path}. |
+| `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}. |
+| `prefab.info` | `id: int` | Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities). |
+| `prefab.overrides` | `id: int` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. |
+| `prefab.apply` | `id: int, key?: string, component?: string` | Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. Undoable (the prefab file too). Returns {applied}. |
+| `prefab.revert` | `id: int, key?: string, component?: string` | Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. Undoable. Returns {reverted}. |
+| `prefab.unpack` | `id: int, completely?: bool` | Break the link of an instance root. Nested prefabs stay linked unless `completely`. Undoable. Returns {nested}. |
+| `prefab.instances` | `path: string` | Instance roots in the edited world using the prefab: [{id, direct}] (`direct: false` = through a nested prefab). |
+| `prefab.edit` | `path: string` | Open a prefab for editing (the scene waits with its undo history); scene.save saves the prefab and updates the scene's instances. Returns {root}. |
+| `prefab.save` | — | Save the prefab open for editing and update the waiting scene's instances (undoable in the scene). Returns {path}. |
+| `prefab.close` | `save?: bool` | Leave prefab editing (saving first if `save`, otherwise discarding unsaved changes) and return to the scene. |
+| `asset.poll` | — | Hot reload now: reload changed scripts, sounds, models and prefabs (instances update). Returns {changed}. |
 | `script.read` | `path: string` | Read a Spark script. |
 | `script.write` | `path: string, source: string, force?: bool` | Compile and save a script (hot-reloads in play mode). Fails with diagnostics unless force. |
 | `script.check` | `path?: string, source?: string` | Compile without saving: one script, given source, or the whole project. Returns {diagnostics}. |
@@ -171,13 +215,28 @@ audible without a sound card; `audio.set_bus` drives the mixer.
 | `input.mouse_motion` | `dx: float, dy: float` | Relative mouse motion (as from a locked cursor) for mouse-look; the cursor stays put. |
 | `input.scroll` | `x?: float (0), y: float` | Scroll the mouse wheel (lines; positive y is away from the user). |
 | `input.mouse_scroll` | `dy: float, dx?: float (0)` | Scroll the mouse wheel (lines; positive `dy` scrolls up), seen by `input.scroll()` on the next frame. |
+| `input.gamepad_connect` | `name?: string ("Virtual Gamepad")` | Plug a simulated gamepad into the running game. Returns {pad} (the lowest free id, 0-7). |
+| `input.gamepad_disconnect` | `pad: int` | Unplug a gamepad; buttons it held are released (scripts see the release). |
+| `input.gamepad_button` | `pad: int, button: string, down: bool` | Press/release a gamepad button (`South`/`A`, `East`/`B`, `West`/`X`, `North`/`Y`, `LeftBumper`, `RightBumper`, `LeftTrigger`, `RightTrigger`, `Select`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`/`Down`/`Left`/`Right`). |
+| `input.gamepad_axis` | `pad: int, axis: string, value: float` | Set a gamepad axis (`LeftX`, `LeftY`, `RightX`, `RightY`: -1..1, +Y up; `LeftTrigger`, `RightTrigger`: 0..1). Values are clamped. |
+| `input.text` | `text: string` | Type text into the running game (seen by `input.text()` / `input.edit_text()` next frame; `"\b"` is Backspace). At most 4096 bytes. |
+| `input.action` | `name: string` | State of an input action at the last frame: {down, pressed, released, value, vector, bindings}. |
+| `save.mode` | `mode?: "memory"\|"project"\|"user"` | Where play mode keeps saves and prefs (see above). Sets it when given; applies from the next `play.start`. Returns {mode}. |
+| `save.list` | `store?: "saves"\|"prefs" (saves)` | Slot names in the play-mode store. Returns {slots}. |
+| `save.read` | `slot: string, store?: "saves"\|"prefs" (saves)` | Decoded contents of a slot: {exists, values: {key: {type, value}}}. Corrupt slots are an error. |
+| `save.clear` | `store?: "saves"\|"prefs" (both)` | Delete every slot of the play-mode store. Returns {deleted}. |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |
 | `history.undo` | — | Undo the last edit. |
 | `history.redo` | — | Redo. |
 | `selection.get` | — | The selection: {id: primary id or null, ids: [all selected ids]}. |
 | `selection.set` | `id?: int\|null, ids?: [int]` | Select one entity (`id`, null clears) or several (`ids`, the last is primary). |
-| `render.screenshot` | `path?: string, width?: int, height?: int, camera?: "game"\|"editor"` | Render the active world to a PNG (absolute or project-relative path). Returns {path}. |
+| `render.screenshot` | `path?: string, width?: int, height?: int, camera?: "game"\|"editor", view?: string` | Render the active world to a PNG (absolute or project-relative path), optionally in a debug view (see render.debug_views). Returns {path}. |
+| `render.debug_views` | — | Names of the debug views accepted by render.screenshot `view` (lit, unlit, normals, ...). |
+| `material.create` | `path: string, material?: object, overwrite?: bool` | Create a .material.ron asset (fields of a mesh renderer's material; missing ones use defaults). Returns {path}. |
+| `material.read` | `path: string` | Read a material asset. Returns {path, material}. |
+| `material.write` | `path: string, material: object` | Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}. |
+| `material.extract_gltf` | `path: string, out_dir?: string, overwrite?: bool` | Extract a glTF model's materials to .material.ron files and its textures to PNGs. Returns {materials, textures}. |
 | `export.game` | `out_dir: string, player?: string` | Export a standalone game (player executable + .pak bundle). |
 | `nav.bake` | `settings?: object` | Bake the scene's navmesh from its `nav_mesh_surface` (the lowest-id one) into `baked_path` (default `navmesh/<scene>.navmesh`, recorded in the component as an undoable edit). `settings` overrides surface fields for this bake only, e.g. `{"cell_size": 0.1}`; unknown fields are rejected. Returns `{surface, path, bytes, polys, tiles, grid_tiles, verts, detail_tris, input_triangles, entities, links, collect_ms, bake_ms, save_ms, total_ms, warnings}`. |
 | `nav.info` | — | `{surface, baked_path, asset_exists, loaded, source ("asset"\|"play"), status, polys, tiles, links, bounds, stale, bake_at_runtime, settings, agents}`; `stale` is true when the scene's geometry or settings changed since the bake (edit mode). |

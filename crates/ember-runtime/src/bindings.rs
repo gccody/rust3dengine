@@ -12,8 +12,8 @@ use ember_core::glam::{Quat, Vec2, Vec3, Vec4};
 use ember_core::input::{Key, MouseButton};
 use ember_core::{
     AlphaMode, BodyType, Collider, ColliderShape, ComponentKind, DirectionalLight, EntityId,
-    FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script, Tags,
-    Transform, Velocity,
+    FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script,
+    SpotLight, Tags, Transform, Velocity,
 };
 use spark::{HostRegistry, StandardHooks, Type, Value};
 
@@ -298,8 +298,12 @@ fn play_entity_sound(state: &mut GameState, id: EntityId) -> R {
 
 /// Loads an audio clip into the audio system if needed (streaming long
 /// clips, see [`crate::bindings_audio::ensure_clip_mode`]) and returns its
-/// cache key, the normalized asset path.
+/// cache key, the normalized asset path. The file is watched for hot reload
+/// even when loading fails, so fixing it retries the load.
 pub fn ensure_clip(state: &mut GameState, path: &str) -> Result<String, String> {
+    if let Ok(key) = ember_core::assets::normalize_path(path) {
+        state.watch_asset(&key);
+    }
     crate::bindings_audio::ensure_clip_mode(state, path, ember_audio::LoadMode::Auto)
 }
 
@@ -344,11 +348,16 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_camera_fov(&mut r)?;
     register_mesh_flags(&mut r)?;
     register_environment(&mut r)?;
+    crate::bindings_input::register(&mut r)?;
+    crate::bindings_save::register(&mut r)?;
+    crate::bindings_platform::register(&mut r)?;
     crate::bindings_physics::register(&mut r)?;
     crate::bindings_animation::register(&mut r)?;
+    crate::bindings_lookdev::register(&mut r)?;
     crate::bindings_audio::register(&mut r)?;
     crate::bindings_nav::register(&mut r)?;
     crate::messages::register(&mut r)?;
+    crate::bindings_scene::register(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -866,6 +875,9 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if let Some(l) = s.world.get::<PointLight>(id) {
                 return Ok(Value::Vec3(l.color));
             }
+            if let Some(l) = s.world.get::<SpotLight>(id) {
+                return Ok(Value::Vec3(l.color));
+            }
             if let Some(l) = s.world.get::<DirectionalLight>(id) {
                 return Ok(Value::Vec3(l.color));
             }
@@ -877,6 +889,10 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let c = finite3(vec3(a, 1)?, "light_color")?.max(Vec3::ZERO);
             let mut found = false;
             if let Some(mut l) = s.world.get_mut::<PointLight>(id) {
+                l.color = c;
+                found = true;
+            }
+            if let Some(mut l) = s.world.get_mut::<SpotLight>(id) {
                 l.color = c;
                 found = true;
             }
@@ -901,6 +917,9 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if let Some(l) = s.world.get::<PointLight>(id) {
                 return Ok(Value::Float(f64::from(l.intensity)));
             }
+            if let Some(l) = s.world.get::<SpotLight>(id) {
+                return Ok(Value::Float(f64::from(l.intensity)));
+            }
             if let Some(l) = s.world.get::<DirectionalLight>(id) {
                 return Ok(Value::Float(f64::from(l.intensity)));
             }
@@ -912,6 +931,10 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let v = finite_f32(float(a, 1)?, "intensity")?.max(0.0);
             let mut found = false;
             if let Some(mut l) = s.world.get_mut::<PointLight>(id) {
+                l.intensity = v;
+                found = true;
+            }
+            if let Some(mut l) = s.world.get_mut::<SpotLight>(id) {
                 l.intensity = v;
                 found = true;
             }
@@ -1196,17 +1219,7 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let path = string(a, 0)?.to_string();
             let pos = finite3(vec3(a, 1)?, "position")?;
-            let prefab = s.prefab(&path)?.clone();
-            let mut t = prefab
-                .entities
-                .iter()
-                .find(|r| r.id == prefab.root)
-                .and_then(|r| r.transform)
-                .unwrap_or_default();
-            t.translation = pos;
-            let id = prefab
-                .instantiate(&mut s.world, None, Some(t))
-                .map_err(|e| e.to_string())?;
+            let id = s.instantiate_prefab(&path, pos)?;
             Ok(ent_value(id))
         }
     ));
@@ -1219,6 +1232,7 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let path = string(a, 0)?.to_string();
             let pos = finite3(vec3(a, 1)?, "position")?;
             if !s.model_cache.contains_key(&path) {
+                s.watch_asset(&path);
                 let layout = crate::render::load_model_nodes(s.assets.as_ref(), &path)?;
                 s.model_cache.insert(path.clone(), layout);
             }
@@ -1583,6 +1597,7 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 .audio
                 .play(&path, PlayParams::default())
                 .map_err(|e| e.to_string())?;
+            s.track_voice(v);
             Ok(voice_value(v))
         }
     ));
@@ -1604,6 +1619,7 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     },
                 )
                 .map_err(|e| e.to_string())?;
+            s.track_voice(v);
             Ok(voice_value(v))
         }
     ));
@@ -1626,6 +1642,7 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     },
                 )
                 .map_err(|e| e.to_string())?;
+            s.track_voice(v);
             Ok(voice_value(v))
         }
     ));
@@ -1739,7 +1756,7 @@ fn register_misc(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     Ok(())
 }
 
-fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
+pub(crate) fn vec2(args: &[Value], i: usize) -> Result<Vec2, String> {
     let v = args
         .get(i)
         .and_then(Value::as_vec2)
@@ -2004,6 +2021,7 @@ fn register_voice_control(r: &mut HostRegistry<GameState>) -> Result<(), String>
                     },
                 )
                 .map_err(|e| e.to_string())?;
+            s.track_voice(v);
             Ok(voice_value(v))
         }
     ));
@@ -2077,17 +2095,23 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             alive(s, id)?;
             s.world
                 .get::<PointLight>(id)
-                .map(|l| Value::Float(f64::from(l.range)))
-                .ok_or_else(|| format!("entity {id} has no point_light"))
+                .map(|l| l.range)
+                .or_else(|| s.world.get::<SpotLight>(id).map(|l| l.range))
+                .map(|r| Value::Float(f64::from(r)))
+                .ok_or_else(|| format!("entity {id} has no point_light or spot_light"))
         },
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
             let v = finite_f32(float(a, 1)?, "light_range")?.max(0.0);
+            if let Some(mut light) = s.world.get_mut::<PointLight>(id) {
+                light.range = v;
+                return unit();
+            }
             let mut light = s
                 .world
-                .get_mut::<PointLight>(id)
-                .ok_or_else(|| format!("entity {id} has no point_light"))?;
+                .get_mut::<SpotLight>(id)
+                .ok_or_else(|| format!("entity {id} has no point_light or spot_light"))?;
             light.range = v;
             unit()
         }

@@ -146,7 +146,13 @@ pub fn export_game(
         path: manifest.startup_scene.clone(),
         message: e.to_string(),
     })?;
-    let problems = validate(&source);
+    let mut problems = validate(&source);
+    // A malformed action map would stop the shipped game at startup.
+    if let Err(e) =
+        crate::simulation::load_input_actions(&source, &manifest.simulation.input_actions)
+    {
+        problems.push(e);
+    }
     if !problems.is_empty() {
         return Err(ExportError::Validation(problems));
     }
@@ -293,6 +299,34 @@ mod tests {
             !tmp.path().join("out").exists(),
             "nothing written on failure"
         );
+    }
+
+    #[test]
+    fn export_fails_on_malformed_input_actions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "G").unwrap();
+        std::fs::write(
+            proj.join("input.ron"),
+            "(actions: {\"jump\": (bindings: [Key(Nope)])})",
+        )
+        .unwrap();
+        let err = export_game(
+            &ExportOptions {
+                project_dir: proj,
+                out_dir: tmp.path().join("out"),
+                player_binary: fake_player(tmp.path()),
+            },
+            |_| Vec::new(),
+        )
+        .unwrap_err();
+        match err {
+            ExportError::Validation(v) => {
+                assert!(v[0].starts_with("input.ron:1:"), "{v:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!tmp.path().join("out").exists());
     }
 
     #[test]

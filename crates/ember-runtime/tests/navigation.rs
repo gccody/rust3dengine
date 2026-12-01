@@ -426,6 +426,63 @@ fn baked_asset_loads_and_links_bridge_gaps() {
 }
 
 #[test]
+fn inactive_entities_are_not_baked_and_inactive_agents_pause() {
+    let mut w = World::new();
+    static_box(
+        &mut w,
+        "Floor",
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(10.0, 0.5, 4.0),
+    );
+    // An inactive wall across the floor: not baked, so the way is open.
+    let wall = static_box(
+        &mut w,
+        "Hidden Wall",
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.25, 1.0, 4.5),
+    );
+    w.set_active(wall, false).unwrap();
+    let s_id = w.spawn_named("NavMesh");
+    w.insert(s_id, Transform::default()).unwrap();
+    w.insert(s_id, NavMeshSurface::default()).unwrap();
+    let a = walker(
+        &mut w,
+        "Sleeper",
+        Vec3::new(-7.0, 0.0, 0.0),
+        Vec3::new(7.0, 0.0, 0.0),
+    );
+    let mut s = sim(&w, &[("scripts/walker.spk", WALKER.as_bytes().to_vec())]);
+    s.step_frames(30, 1.0 / 60.0);
+    let filter = ember_navigation::QueryFilter::default();
+    let mesh = s.state.navigation.mesh().unwrap();
+    let mut q = ember_navigation::NavQuery::default();
+    let p = q
+        .find_path(
+            mesh,
+            Vec3::new(-7.0, 0.0, 0.0),
+            Vec3::new(7.0, 0.0, 0.0),
+            Vec3::ONE,
+            &filter,
+        )
+        .unwrap();
+    assert!(!p.partial && p.points.len() == 2, "{:?}", p.points);
+    // Deactivate the agent mid-walk: it stops and leaves the crowd...
+    s.state.world.set_active(a, false).unwrap();
+    s.step_frames(2, 1.0 / 60.0);
+    let paused_at = s.state.world.global_transform(a).translation();
+    assert!(paused_at.x > -7.0, "it had started walking");
+    s.step_frames(60, 1.0 / 60.0);
+    assert_eq!(s.state.world.global_transform(a).translation(), paused_at);
+    assert!(s.state.navigation.agent(a).is_none());
+    // ...and resumes towards the same destination when reactivated.
+    s.state.world.set_active(a, true).unwrap();
+    s.step_frames(60 * 6, 1.0 / 60.0);
+    let end = s.state.world.global_transform(a).translation();
+    assert!(end.distance(Vec3::new(7.0, 0.0, 0.0)) < 0.6, "{end}");
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
 fn without_a_surface_navigation_is_inert() {
     let mut w = World::new();
     static_box(

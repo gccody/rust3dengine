@@ -1,0 +1,1148 @@
+//! GPU tests of the look-development features: spot lights and local-light shadows (budget
+//! included), multiple directional lights, fog against its analytic value, color grading and
+//! LUTs, eye adaptation, environment controls, debug views, MSAA, orthographic cameras and
+//! material samplers. They render headlessly and inspect pixels; every test skips without a
+//! GPU adapter.
+
+mod common;
+
+use common::{Image, draw, gray, ground, plain_settings, project, render, setup};
+use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ember_renderer::{
+    CameraDesc, ColorLut, DebugView, DirectionalLightDesc, FogMode, FrameDesc, MaterialParams,
+    MeshData, PointLightDesc, RenderSettings, SamplerOptions, SpotLightDesc, TextureFilter,
+    Tonemapper,
+};
+
+/// No sky, no image-based light, no tonemapping curve: pixel values are analytic.
+fn dark_settings() -> RenderSettings {
+    let mut s = plain_settings();
+    s.show_skybox = false;
+    s.clear_color = Vec3::ZERO;
+    s.ibl_intensity = 0.0;
+    s.tonemapper = Tonemapper::None;
+    s.fxaa = false;
+    s
+}
+
+fn srgb_encode(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        v * 12.92 * 255.0
+    } else {
+        (1.055 * v.powf(1.0 / 2.4) - 0.055) * 255.0
+    }
+}
+
+fn top_down_camera() -> CameraDesc {
+    CameraDesc::look_at(Vec3::new(0.0, 9.0, 0.01), Vec3::ZERO, 0.9, 0.1, 50.0)
+}
+
+/// A spot light straight down from 4 units above the origin.
+fn down_spot(cast_shadows: bool) -> SpotLightDesc {
+    SpotLightDesc {
+        position: Vec3::new(0.0, 4.0, 0.0),
+        direction: Vec3::NEG_Y,
+        color: Vec3::ONE,
+        intensity: 16.0,
+        range: 20.0,
+        inner_angle: 15f32.to_radians(),
+        outer_angle: 25f32.to_radians(),
+        cast_shadows,
+    }
+}
+
+#[test]
+fn spot_light_cone_falls_off_between_inner_and_outer_angle() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 30.0);
+    let settings = dark_settings();
+    let draws = [draw(floor, gray(1.0, 1.0), Mat4::IDENTITY, false)];
+    let spots = [down_spot(false)];
+    let camera = top_down_camera();
+    let frame = FrameDesc {
+        draws: &draws,
+        spot_lights: &spots,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (200, 200);
+    let img = render(&mut renderer, &ctx, &frame, w, h);
+    img.save("spot_cone");
+    let at = |deg: f32| {
+        let r = 4.0 * deg.to_radians().tan();
+        let (x, y) = project(&camera, w, h, Vec3::new(r, 0.0, 0.0));
+        img.mean_luma(x, y, 1)
+    };
+    let (center, inner, mid, outside) = (at(0.0), at(12.0), at(20.0), at(30.0));
+    // Inside the core: inverse-square and cosine only (Lambert: E/π at the center).
+    let expected = srgb_encode(16.0 / 16.0 / std::f32::consts::PI);
+    assert!(
+        (center - expected).abs() < 25.0,
+        "center {center} vs analytic {expected}"
+    );
+    assert!(inner > mid && mid > outside, "{inner} > {mid} > {outside}");
+    assert!(mid > 10.0 && mid < inner - 10.0, "smooth falloff: {mid}");
+    assert!(outside < 2.0, "no light outside the cone: {outside}");
+}
+
+/// Floor lit by a shadow-casting local light with a cube hovering between them. Returns the
+/// luminance in the cube's shadow (floor center) and on the open floor.
+fn local_shadow_scene(point: bool, cast_shadows: bool) -> Option<(f32, f32, Image)> {
+    let (ctx, mut renderer) = setup()?;
+    let floor = ground(&mut renderer, &ctx, 30.0);
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let settings = dark_settings();
+    let draws = [
+        draw(floor, gray(1.0, 1.0), Mat4::IDENTITY, true),
+        draw(
+            cube,
+            gray(1.0, 1.0),
+            Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+            true,
+        ),
+    ];
+    let spots = [SpotLightDesc {
+        outer_angle: 45f32.to_radians(),
+        inner_angle: 40f32.to_radians(),
+        ..down_spot(cast_shadows)
+    }];
+    let points = [PointLightDesc {
+        position: Vec3::new(0.0, 4.0, 0.0),
+        intensity: 16.0,
+        range: 20.0,
+        cast_shadows,
+        ..PointLightDesc::default()
+    }];
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 7.0, 7.0), Vec3::ZERO, 0.9, 0.1, 50.0);
+    let frame = FrameDesc {
+        draws: &draws,
+        spot_lights: if point { &[] } else { &spots },
+        point_lights: if point { &points } else { &[] },
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (200, 200);
+    let img = render(&mut renderer, &ctx, &frame, w, h);
+    let (sx, sy) = project(&camera, w, h, Vec3::new(0.0, 0.0, 0.0));
+    let (ox, oy) = project(&camera, w, h, Vec3::new(2.2, 0.0, 0.0));
+    Some((img.mean_luma(sx, sy, 2), img.mean_luma(ox, oy, 2), img))
+}
+
+#[test]
+fn spot_light_shadows_darken_occluded_floor() {
+    let Some((shadow, open, img)) = local_shadow_scene(false, true) else {
+        return;
+    };
+    img.save("spot_shadow_on");
+    let (unshadowed, _, img_off) = local_shadow_scene(false, false).expect("gpu");
+    img_off.save("spot_shadow_off");
+    assert!(open > 40.0, "lit floor {open}");
+    assert!(shadow < 8.0, "occluded floor {shadow}");
+    assert!(
+        unshadowed > 60.0,
+        "without shadows the floor is lit: {unshadowed}"
+    );
+}
+
+#[test]
+fn point_light_shadows_use_the_cube_faces() {
+    let Some((shadow, open, img)) = local_shadow_scene(true, true) else {
+        return;
+    };
+    img.save("point_shadow_on");
+    let (unshadowed, open_off, _) = local_shadow_scene(true, false).expect("gpu");
+    assert!(
+        open > 30.0 && (open - open_off).abs() < 6.0,
+        "{open} vs {open_off}"
+    );
+    assert!(shadow < 8.0, "occluded floor {shadow}");
+    assert!(unshadowed > 60.0, "{unshadowed}");
+}
+
+#[test]
+fn shadow_budget_limits_shadowed_lights() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 40.0);
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let mut settings = dark_settings();
+    settings.shadows.max_local_shadows = 1;
+    let mut draws = vec![draw(floor, gray(1.0, 1.0), Mat4::IDENTITY, true)];
+    let mut spots = Vec::new();
+    for x in [-4.0f32, 4.0] {
+        draws.push(draw(
+            cube,
+            gray(1.0, 1.0),
+            Mat4::from_translation(Vec3::new(x, 2.0, 0.0)),
+            true,
+        ));
+        spots.push(SpotLightDesc {
+            position: Vec3::new(x, 4.0, 0.0),
+            // The right light is brighter: it wins the single shadow slot.
+            intensity: if x > 0.0 { 20.0 } else { 16.0 },
+            outer_angle: 45f32.to_radians(),
+            inner_angle: 40f32.to_radians(),
+            ..down_spot(true)
+        });
+    }
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 12.0, 8.0), Vec3::ZERO, 0.9, 0.1, 80.0);
+    let frame = FrameDesc {
+        draws: &draws,
+        spot_lights: &spots,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (240, 160);
+    let img = render(&mut renderer, &ctx, &frame, w, h);
+    img.save("shadow_budget");
+    let luma = |x: f32| {
+        let (px, py) = project(&camera, w, h, Vec3::new(x, 0.0, 0.0));
+        img.mean_luma(px, py, 1)
+    };
+    assert!(
+        luma(4.0) < 10.0,
+        "budgeted light is shadowed: {}",
+        luma(4.0)
+    );
+    assert!(
+        luma(-4.0) > 50.0,
+        "over-budget light is unshadowed: {}",
+        luma(-4.0)
+    );
+}
+
+#[test]
+fn additional_directional_lights_are_shaded() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(2.0));
+    let settings = dark_settings();
+    let draws = [draw(cube, gray(0.8, 1.0), Mat4::IDENTITY, false)];
+    let camera = CameraDesc::look_at(Vec3::new(4.0, 3.0, 4.0), Vec3::ZERO, 0.8, 0.1, 50.0);
+    let (w, h) = (160, 160);
+    let (rx, ry) = project(&camera, w, h, Vec3::new(1.0, 0.0, 0.0));
+    let (fx, fy) = project(&camera, w, h, Vec3::new(0.0, 0.0, 1.0));
+    let sun = DirectionalLightDesc {
+        direction: Vec3::NEG_X,
+        ..DirectionalLightDesc::default()
+    };
+    let extra = [
+        DirectionalLightDesc {
+            direction: Vec3::NEG_Z,
+            cast_shadows: true,
+            ..DirectionalLightDesc::default()
+        },
+        // Invalid lights are ignored.
+        DirectionalLightDesc {
+            direction: Vec3::NAN,
+            ..DirectionalLightDesc::default()
+        },
+    ];
+    let only_sun = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            draws: &draws,
+            sun: Some(sun),
+            ..FrameDesc::new(camera, &settings)
+        },
+        w,
+        h,
+    );
+    let both = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            draws: &draws,
+            sun: Some(sun),
+            directional_lights: &extra,
+            ..FrameDesc::new(camera, &settings)
+        },
+        w,
+        h,
+    );
+    both.save("two_directional_lights");
+    only_sun.save("one_directional_light");
+    assert!(
+        only_sun.mean_luma(rx, ry, 2) > 60.0,
+        "+X face lit by the sun: {}",
+        only_sun.mean_luma(rx, ry, 2)
+    );
+    assert!(
+        // The 8-bit flat normal map (128, 128, 255) tilts normals by ~0.2°: a sliver of light.
+        only_sun.mean_luma(fx, fy, 2) < 15.0,
+        "+Z face dark with the sun only: {}",
+        only_sun.mean_luma(fx, fy, 2)
+    );
+    assert!(
+        both.mean_luma(fx, fy, 2) > 60.0,
+        "+Z face lit by the extra light"
+    );
+}
+
+/// A black wall `distance` units in front of the camera, fogged.
+fn fog_wall(settings: &RenderSettings, distance: f32) -> Option<f32> {
+    let (ctx, mut renderer) = setup()?;
+    let wall = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(400.0), 0));
+    let draws = [draw(
+        wall,
+        MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0),
+        Mat4::from_rotation_translation(
+            Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            Vec3::new(0.0, 0.0, -distance),
+        ),
+        false,
+    )];
+    let camera = CameraDesc::look_at(Vec3::ZERO, Vec3::NEG_Z, 0.5, 0.1, 1000.0);
+    let frame = FrameDesc {
+        draws: &draws,
+        ..FrameDesc::new(camera, settings)
+    };
+    let img = render(&mut renderer, &ctx, &frame, 64, 64);
+    // Center pixels lie on the view axis: distance is exact there.
+    Some(img.mean_rgb(32, 32, 0).x)
+}
+
+#[test]
+fn fog_at_known_distance_matches_the_analytic_value() {
+    let mut settings = dark_settings();
+    settings.fog.enabled = true;
+    settings.fog.color = Vec3::splat(0.5);
+    settings.fog.sky_amount = 0.0;
+    settings.fog.mode = FogMode::Exponential;
+    settings.fog.density = 0.1;
+    let Some(exp) = fog_wall(&settings, 10.0) else {
+        return;
+    };
+    let expected = srgb_encode(0.5 * (1.0 - (-1.0f32).exp()));
+    assert!(
+        (exp - expected).abs() <= 2.5,
+        "exponential {exp} vs {expected}"
+    );
+
+    settings.fog.mode = FogMode::ExponentialSquared;
+    settings.fog.density = 0.05;
+    let exp2 = fog_wall(&settings, 10.0).expect("gpu");
+    let expected = srgb_encode(0.5 * (1.0 - (-0.25f32).exp()));
+    assert!((exp2 - expected).abs() <= 2.5, "exp² {exp2} vs {expected}");
+
+    settings.fog.mode = FogMode::Linear;
+    settings.fog.start = 5.0;
+    settings.fog.end = 25.0;
+    let linear = fog_wall(&settings, 10.0).expect("gpu");
+    let expected = srgb_encode(0.5 * 0.25);
+    assert!(
+        (linear - expected).abs() <= 2.5,
+        "linear {linear} vs {expected}"
+    );
+
+    // Height fog alone along a horizontal ray at the reference height: τ = density · d.
+    settings.fog.mode = FogMode::Exponential;
+    settings.fog.density = 0.0;
+    settings.fog.start = 0.0;
+    settings.fog.height_fog = true;
+    settings.fog.height = 0.0;
+    settings.fog.height_density = 0.05;
+    let height = fog_wall(&settings, 10.0).expect("gpu");
+    let expected = srgb_encode(0.5 * (1.0 - (-0.5f32).exp()));
+    assert!(
+        (height - expected).abs() <= 2.5,
+        "height {height} vs {expected}"
+    );
+
+    // Max opacity caps the fog.
+    settings.fog.height_density = 10.0;
+    settings.fog.max_opacity = 0.5;
+    let capped = fog_wall(&settings, 10.0).expect("gpu");
+    let expected = srgb_encode(0.25);
+    assert!(
+        (capped - expected).abs() <= 2.5,
+        "capped {capped} vs {expected}"
+    );
+}
+
+#[test]
+fn fog_applies_to_the_sky_by_height() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = plain_settings();
+    settings.fxaa = false;
+    settings.fog.enabled = true;
+    settings.fog.color = Vec3::new(1.0, 0.0, 0.0);
+    settings.fog.density = 0.0;
+    settings.fog.sky_amount = 0.0;
+    settings.fog.height_fog = true;
+    settings.fog.height_density = 0.1;
+    settings.fog.height_falloff = 1.0;
+    let camera = CameraDesc::look_at(Vec3::ZERO, Vec3::new(0.0, 0.3, -1.0), 1.4, 0.1, 100.0);
+    let img = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc::new(camera, &settings),
+        64,
+        64,
+    );
+    img.save("sky_height_fog");
+    // Near the horizon (bottom) the sky is red fog; higher up it clears towards blue sky.
+    let low = img.mean_rgb(32, 62, 1);
+    let high = img.mean_rgb(32, 2, 1);
+    assert!(low.x > low.z * 1.5, "horizon fogged: {low}");
+    assert!(high.z > high.x, "zenith clear: {high}");
+}
+
+/// A colorful lit scene (spheres of several colors, HDRI sky) for grading comparisons.
+fn grading_scene(settings: &RenderSettings, lut: Option<&ColorLut>) -> Option<Image> {
+    let (ctx, mut renderer) = setup()?;
+    renderer
+        .set_environment_hdr(&ctx, Some(common::hdri()))
+        .expect("hdri");
+    renderer.set_color_lut(&ctx, lut);
+    let sphere = renderer.create_mesh(&ctx, &MeshData::uv_sphere(0.5, 32, 16));
+    let floor = ground(&mut renderer, &ctx, 20.0);
+    let colors = [
+        Vec4::new(0.9, 0.1, 0.1, 1.0),
+        Vec4::new(0.1, 0.8, 0.2, 1.0),
+        Vec4::new(0.1, 0.2, 0.9, 1.0),
+        Vec4::new(0.9, 0.9, 0.9, 1.0),
+    ];
+    let mut draws = vec![draw(floor, gray(0.5, 0.8), Mat4::IDENTITY, true)];
+    for (i, c) in colors.iter().enumerate() {
+        draws.push(draw(
+            sphere,
+            MaterialParams::color(*c, 0.0, 0.4),
+            Mat4::from_translation(Vec3::new(i as f32 * 1.2 - 1.8, 0.5, 0.0)),
+            true,
+        ));
+    }
+    let camera = CameraDesc::look_at(
+        Vec3::new(0.0, 1.5, 4.0),
+        Vec3::new(0.0, 0.4, 0.0),
+        0.9,
+        0.1,
+        100.0,
+    );
+    let frame = FrameDesc {
+        draws: &draws,
+        sun: Some(DirectionalLightDesc::default()),
+        ..FrameDesc::new(camera, settings)
+    };
+    Some(render(&mut renderer, &ctx, &frame, 160, 96))
+}
+
+fn max_channel_diff(a: &Image, b: &Image) -> u8 {
+    a.pixels
+        .iter()
+        .zip(&b.pixels)
+        .map(|(x, y)| x.abs_diff(*y))
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn identity_lut_is_a_no_op_and_other_luts_grade() {
+    let mut settings = plain_settings();
+    settings.fxaa = false;
+    let Some(reference) = grading_scene(&settings, None) else {
+        return;
+    };
+    for size in [2, 17, 33] {
+        let with_lut = grading_scene(&settings, Some(&ColorLut::identity(size))).expect("gpu");
+        let diff = max_channel_diff(&reference, &with_lut);
+        assert!(
+            diff <= 2,
+            "identity LUT of size {size} changed pixels by {diff}"
+        );
+    }
+    // An inverting LUT inverts; strength 0 turns it off.
+    let invert = ColorLut::from_entries(
+        2,
+        (0..8)
+            .map(|i| Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32))
+            .map(|c| Vec3::ONE - c)
+            .collect(),
+    )
+    .expect("lut");
+    let inverted = grading_scene(&settings, Some(&invert)).expect("gpu");
+    inverted.save("lut_inverted");
+    let p = reference.pixel(80, 10);
+    let q = inverted.pixel(80, 10);
+    for c in 0..3 {
+        assert!(
+            (i32::from(p[c]) + i32::from(q[c]) - 255).abs() <= 3,
+            "{p:?} vs {q:?}"
+        );
+    }
+    settings.grading.lut_strength = 0.0;
+    let off = grading_scene(&settings, Some(&invert)).expect("gpu");
+    assert!(max_channel_diff(&reference, &off) <= 2);
+}
+
+#[test]
+fn color_grading_controls_change_the_image_as_expected() {
+    let mut settings = plain_settings();
+    settings.fxaa = false;
+    let Some(reference) = grading_scene(&settings, None) else {
+        return;
+    };
+    let red_sphere = (39, 58);
+
+    let mut grey = settings.clone();
+    grey.grading.saturation = 0.0;
+    let img = grading_scene(&grey, None).expect("gpu");
+    let p = img.pixel(red_sphere.0, red_sphere.1);
+    assert!(
+        p[0].abs_diff(p[1]) <= 2 && p[1].abs_diff(p[2]) <= 2,
+        "greyscale {p:?}"
+    );
+
+    let mut brighter = settings.clone();
+    brighter.grading.exposure_compensation = 1.0;
+    let img = grading_scene(&brighter, None).expect("gpu");
+    assert!(img.total_luma() > reference.total_luma() * 1.15);
+
+    let mut warm = settings.clone();
+    warm.grading.temperature = 60.0;
+    let img = grading_scene(&warm, None).expect("gpu");
+    let (w, r) = (img.mean_rgb(80, 10, 3), reference.mean_rgb(80, 10, 3));
+    assert!(w.x / w.z > r.x / r.z * 1.1, "warmer sky: {w} vs {r}");
+
+    let mut vignette = settings.clone();
+    vignette.grading.vignette_intensity = 0.8;
+    vignette.grading.vignette_smoothness = 0.6;
+    let img = grading_scene(&vignette, None).expect("gpu");
+    img.save("vignette");
+    assert!(
+        img.mean_luma(2, 2, 1) < reference.mean_luma(2, 2, 1) * 0.6,
+        "corner darkened"
+    );
+    assert!(
+        (img.mean_luma(80, 48, 1) - reference.mean_luma(80, 48, 1)).abs() < 3.0,
+        "center kept"
+    );
+
+    let mut contrast = settings.clone();
+    contrast.grading.contrast = 1.6;
+    let img = grading_scene(&contrast, None).expect("gpu");
+    assert!(max_channel_diff(&reference, &img) > 10);
+
+    let mut lgg = settings.clone();
+    lgg.grading.gain = Vec3::new(1.0, 1.0, 0.5);
+    let img = grading_scene(&lgg, None).expect("gpu");
+    let (g, r) = (img.mean_rgb(80, 10, 3), reference.mean_rgb(80, 10, 3));
+    assert!(
+        g.z < r.z - 10.0 && (g.x - r.x).abs() < 3.0,
+        "blue gain halved: {g} vs {r}"
+    );
+
+    // Lens effects run without disturbing the rest of the frame.
+    let mut lens = settings.clone();
+    lens.grading.chromatic_aberration = 1.0;
+    lens.grading.grain_intensity = 0.5;
+    let img = grading_scene(&lens, None).expect("gpu");
+    assert!(max_channel_diff(&reference, &img) > 4);
+    assert!((img.total_luma() - reference.total_luma()).abs() < reference.total_luma() * 0.1);
+}
+
+#[test]
+fn per_camera_grading_overrides_the_settings() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = plain_settings();
+    settings.fxaa = false;
+    let mut camera = CameraDesc::look_at(Vec3::ZERO, Vec3::new(0.0, 0.4, -1.0), 1.0, 0.1, 100.0);
+    let base = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc::new(camera, &settings),
+        32,
+        32,
+    );
+    camera.exposure_compensation = -2.0;
+    let darker = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc::new(camera, &settings),
+        32,
+        32,
+    );
+    assert!(darker.total_luma() < base.total_luma() * 0.7);
+    camera.exposure_compensation = 0.0;
+    let mut grading = settings.grading;
+    grading.saturation = 0.0;
+    camera.grading = Some(grading);
+    let grey = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc::new(camera, &settings),
+        32,
+        32,
+    );
+    let p = grey.pixel(16, 16);
+    assert!(p[0].abs_diff(p[2]) <= 2, "camera grading applied: {p:?}");
+}
+
+/// An emissive wall filling the view.
+fn exposure_scene(
+    renderer: &mut ember_renderer::Renderer,
+    ctx: &ember_renderer::GpuContext,
+    radiance: f32,
+    settings: &RenderSettings,
+    delta_time: f32,
+) -> f32 {
+    let wall = renderer.create_mesh(ctx, &MeshData::plane(Vec2::splat(50.0), 0));
+    let material = MaterialParams {
+        emissive: Vec3::splat(radiance),
+        ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+    };
+    let draws = [draw(
+        wall,
+        material,
+        Mat4::from_rotation_translation(
+            Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            Vec3::new(0.0, 0.0, -5.0),
+        ),
+        false,
+    )];
+    let camera = CameraDesc::look_at(Vec3::ZERO, Vec3::NEG_Z, 0.8, 0.1, 100.0);
+    let frame = FrameDesc {
+        draws: &draws,
+        delta_time,
+        ..FrameDesc::new(camera, settings)
+    };
+    let img = render(renderer, ctx, &frame, 64, 64);
+    renderer.destroy_mesh(wall);
+    img.mean_luma(32, 32, 4)
+}
+
+#[test]
+fn eye_adaptation_meters_and_adapts_over_time() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = dark_settings();
+    settings.tonemapper = Tonemapper::Aces;
+    let dim_manual = exposure_scene(&mut renderer, &ctx, 0.05, &settings, 0.0);
+    let bright_manual = exposure_scene(&mut renderer, &ctx, 4.0, &settings, 0.0);
+    settings.auto_exposure.enabled = true;
+    settings.auto_exposure.min_ev = -8.0;
+    settings.auto_exposure.max_ev = 8.0;
+    let dim = exposure_scene(&mut renderer, &ctx, 0.05, &settings, 0.0);
+    let bright = exposure_scene(&mut renderer, &ctx, 4.0, &settings, 0.0);
+    assert!(
+        bright_manual - dim_manual > 100.0,
+        "{dim_manual} / {bright_manual}"
+    );
+    // Both are brought to middle grey (0.18 → ~95 after ACES and sRGB).
+    assert!((dim - bright).abs() < 12.0, "metered {dim} vs {bright}");
+    assert!(dim > 60.0 && dim < 140.0, "{dim}");
+    // Gradual adaptation: right after the switch to the bright scene, the image is brighter
+    // than once adapted.
+    let first = exposure_scene(&mut renderer, &ctx, 0.05, &settings, 0.0);
+    let step = exposure_scene(&mut renderer, &ctx, 4.0, &settings, 1.0 / 60.0);
+    assert!(step > first + 40.0, "still adapting: {step} vs {first}");
+    // EV limits clamp the adaptation.
+    settings.auto_exposure.min_ev = 0.0;
+    settings.auto_exposure.max_ev = 0.0;
+    let clamped = exposure_scene(&mut renderer, &ctx, 4.0, &settings, 0.0);
+    assert!(
+        (clamped - bright_manual).abs() < 3.0,
+        "{clamped} vs {bright_manual}"
+    );
+}
+
+#[test]
+fn environment_rotation_intensity_and_tint() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    renderer
+        .set_environment_hdr(&ctx, Some(common::hdri()))
+        .expect("hdri");
+    let sphere = renderer.create_mesh(&ctx, &MeshData::uv_sphere(0.5, 32, 16));
+    let draws = [draw(sphere, gray(0.8, 1.0), Mat4::IDENTITY, false)];
+    let mut settings = plain_settings();
+    settings.fxaa = false;
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 1.2, 0.1, 100.0);
+    fn frame<'a>(
+        draws: &'a [ember_renderer::DrawItem],
+        camera: CameraDesc,
+        s: &'a RenderSettings,
+    ) -> FrameDesc<'a> {
+        FrameDesc {
+            draws,
+            ..FrameDesc::new(camera, s)
+        }
+    }
+    let (w, h) = (96, 64);
+    let base = render(&mut renderer, &ctx, &frame(&draws, camera, &settings), w, h);
+    let mut rotated = settings.clone();
+    rotated.environment_rotation = 2.0;
+    let img = render(&mut renderer, &ctx, &frame(&draws, camera, &rotated), w, h);
+    assert!(max_channel_diff(&base, &img) > 20, "the sky moved");
+    let mut no_sky = settings.clone();
+    no_sky.sky_intensity = 0.0;
+    let img = render(&mut renderer, &ctx, &frame(&draws, camera, &no_sky), w, h);
+    assert!(img.mean_luma(2, 2, 1) < 1.0, "sky hidden");
+    assert!(
+        img.mean_luma(48, 32, 2) > 20.0,
+        "sphere still lit by the environment"
+    );
+    let mut tinted = settings.clone();
+    tinted.sky_tint = Vec3::new(1.0, 0.2, 0.2);
+    let img = render(&mut renderer, &ctx, &frame(&draws, camera, &tinted), w, h);
+    let ratio = |c: Vec3| c.x / c.z.max(1.0);
+    let (sky, base_sky) = (img.mean_rgb(2, 2, 1), base.mean_rgb(2, 2, 1));
+    let (lit, base_lit) = (img.mean_rgb(48, 32, 2), base.mean_rgb(48, 32, 2));
+    assert!(
+        ratio(sky) > ratio(base_sky) * 1.8,
+        "sky tinted: {sky} vs {base_sky}"
+    );
+    assert!(
+        ratio(lit) > ratio(base_lit) * 1.5,
+        "ambient tinted: {lit} vs {base_lit}"
+    );
+}
+
+/// A plane with a known material seen from above, in a debug view.
+fn debug_view_pixel(view: DebugView) -> Option<[u8; 4]> {
+    let (ctx, mut renderer) = setup()?;
+    let floor = ground(&mut renderer, &ctx, 20.0);
+    let material = MaterialParams::color(Vec4::new(0.8, 0.2, 0.1, 1.0), 0.7, 0.3);
+    let draws = [draw(floor, material, Mat4::IDENTITY, false)];
+    let mut settings = RenderSettings::default();
+    settings.ssao.enabled = false;
+    let points = [PointLightDesc {
+        position: Vec3::new(0.0, 1.0, 0.0),
+        range: 30.0,
+        ..PointLightDesc::default()
+    }];
+    let frame = FrameDesc {
+        draws: &draws,
+        point_lights: &points,
+        debug_view: view,
+        sun: Some(DirectionalLightDesc::default()),
+        ..FrameDesc::new(top_down_camera(), &settings)
+    };
+    let img = render(&mut renderer, &ctx, &frame, 32, 32);
+    Some(img.pixel(16, 16))
+}
+
+#[test]
+fn debug_views_produce_expected_channels() {
+    let Some(unlit) = debug_view_pixel(DebugView::Unlit) else {
+        return;
+    };
+    let close = |p: [u8; 4], e: [f32; 3], tol: f32| {
+        p.iter()
+            .zip(e)
+            .all(|(a, b)| (f32::from(*a) - b).abs() <= tol)
+    };
+    let albedo = [srgb_encode(0.8), srgb_encode(0.2), srgb_encode(0.1)];
+    assert!(close(unlit, albedo, 2.0), "unlit {unlit:?} vs {albedo:?}");
+    let normals = debug_view_pixel(DebugView::Normals).expect("gpu");
+    assert!(
+        close(normals, [127.5, 255.0, 127.5], 2.0),
+        "normals {normals:?}"
+    );
+    let rough = debug_view_pixel(DebugView::Roughness).expect("gpu");
+    assert!(close(rough, [76.5; 3], 2.0), "roughness {rough:?}");
+    let metal = debug_view_pixel(DebugView::Metallic).expect("gpu");
+    assert!(close(metal, [178.5; 3], 2.0), "metallic {metal:?}");
+    let ao = debug_view_pixel(DebugView::AmbientOcclusion).expect("gpu");
+    assert!(close(ao, [255.0; 3], 1.0), "unoccluded {ao:?}");
+    let lighting = debug_view_pixel(DebugView::LightingOnly).expect("gpu");
+    assert!(
+        lighting[0].abs_diff(lighting[2]) <= 3,
+        "lighting only ignores the red albedo: {lighting:?}"
+    );
+    let complexity = debug_view_pixel(DebugView::LightComplexity).expect("gpu");
+    assert!(
+        complexity[2] > 200 && complexity[0] < 60,
+        "one light: blue {complexity:?}"
+    );
+    let lit = debug_view_pixel(DebugView::Lit).expect("gpu");
+    assert!(lit[0] > lit[2], "lit keeps the albedo {lit:?}");
+}
+
+#[test]
+fn overdraw_counts_layers_and_wireframe_draws_edges() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let quad = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(2.0), 0));
+    let blend = MaterialParams {
+        alpha_mode: ember_renderer::AlphaMode::Blend,
+        ..MaterialParams::color(Vec4::new(1.0, 1.0, 1.0, 0.5), 0.0, 1.0)
+    };
+    // Three stacked layers in the center (two opaque, one blended), one at the edge.
+    let draws = [
+        draw(quad, gray(0.5, 1.0), Mat4::IDENTITY, false),
+        draw(
+            quad,
+            gray(0.5, 1.0),
+            Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+            false,
+        ),
+        draw(
+            quad,
+            blend,
+            Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            false,
+        ),
+    ];
+    let settings = plain_settings();
+    let camera = top_down_camera();
+    let frame = FrameDesc {
+        draws: &draws,
+        debug_view: DebugView::Overdraw,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let img = render(&mut renderer, &ctx, &frame, 64, 64);
+    img.save("overdraw");
+    let center = img.pixel(32, 32);
+    let empty = img.pixel(1, 1);
+    assert_eq!(&empty[..3], &[0, 0, 0], "nothing drawn");
+    // Three layers: between blue (1) and green (4).
+    assert!(
+        center[1] > 100 && center[2] > 60 && center[0] < 60,
+        "{center:?}"
+    );
+
+    let lit = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            draws: &draws[..1],
+            ..FrameDesc::new(camera, &settings)
+        },
+        64,
+        64,
+    );
+    let wire = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            draws: &draws[..1],
+            debug_view: DebugView::Wireframe,
+            ..FrameDesc::new(camera, &settings)
+        },
+        64,
+        64,
+    );
+    wire.save("wireframe");
+    // The quad's edges (outline and diagonal) are drawn in orange.
+    let orange = wire
+        .pixels
+        .chunks(4)
+        .filter(|p| p[0] > 200 && p[0] > p[2].saturating_add(60))
+        .count();
+    assert!(orange > 30, "edges drawn ({orange} pixels)");
+    assert!(max_channel_diff(&lit, &wire) > 50);
+}
+
+/// Ambient occlusion (debug view, 0-255) at a box/floor crease, on the box's base, on open
+/// floor and on the box's flat top.
+fn ao_values(radius: f32, intensity: f32) -> Option<[f32; 4]> {
+    let (ctx, mut renderer) = setup()?;
+    let floor = ground(&mut renderer, &ctx, 30.0);
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(2.0));
+    let mut settings = RenderSettings::default();
+    settings.ssao.radius = radius;
+    settings.ssao.intensity = intensity;
+    let draws = [
+        draw(floor, gray(0.8, 1.0), Mat4::IDENTITY, false),
+        draw(
+            cube,
+            gray(0.8, 1.0),
+            Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            false,
+        ),
+    ];
+    let camera = CameraDesc::look_at(
+        Vec3::new(3.0, 4.0, 6.0),
+        Vec3::new(0.0, 0.5, 0.0),
+        0.9,
+        0.1,
+        100.0,
+    );
+    let frame = FrameDesc {
+        draws: &draws,
+        debug_view: DebugView::AmbientOcclusion,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (320, 240);
+    let img = render(&mut renderer, &ctx, &frame, w, h);
+    img.save(&format!("ao_r{radius}_i{intensity}"));
+    let at = |p: Vec3| {
+        let (x, y) = project(&camera, w, h, p);
+        img.mean_luma(x, y, 1)
+    };
+    Some([
+        at(Vec3::new(0.0, 0.0, 1.06)),
+        at(Vec3::new(0.0, 0.06, 1.0)),
+        at(Vec3::new(4.0, 0.0, 3.0)),
+        at(Vec3::new(0.0, 2.0, 0.0)),
+    ])
+}
+
+#[test]
+fn ssao_is_strong_in_creases_and_absent_on_flat_surfaces() {
+    let Some([crease, base, open, top]) = ao_values(0.5, 1.0) else {
+        return;
+    };
+    // Display values: 255 is unoccluded.
+    assert!(crease < 150.0, "floor at the crease: {crease}");
+    assert!(base < 170.0, "box base at the crease: {base}");
+    assert!(open > 245.0, "open floor: {open}");
+    assert!(top > 245.0, "flat box top: {top}");
+    // Intensity is an exponent: higher values darken creases further, never flat areas.
+    let [crease_strong, _, open_strong, _] = ao_values(0.5, 3.0).expect("gpu");
+    assert!(crease_strong < crease * 0.7, "{crease_strong} vs {crease}");
+    assert!(open_strong > 240.0, "{open_strong}");
+    // A larger radius reaches further from the crease.
+    let far_point = |r: f32| ao_values(r, 1.0).map(|v| v[0]).expect("gpu");
+    assert!(far_point(1.5) <= far_point(0.5) + 1.0);
+}
+
+/// Counts pixels that are neither background nor fully covered.
+fn edge_pixels(img: &Image) -> usize {
+    img.pixels
+        .chunks(4)
+        .filter(|p| p[0] > 20 && p[0] < 200)
+        .count()
+}
+
+#[test]
+fn msaa_antialiases_edges() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let draws = [draw(
+        cube,
+        MaterialParams {
+            emissive: Vec3::ONE,
+            ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+        },
+        Mat4::from_rotation_z(0.3),
+        false,
+    )];
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.6, 0.1, 50.0);
+    let mut counts = Vec::new();
+    for samples in [1, 2, 4, 8] {
+        let mut settings = dark_settings();
+        settings.msaa_samples = samples;
+        settings.ssao.enabled = true;
+        let frame = FrameDesc {
+            draws: &draws,
+            ..FrameDesc::new(camera, &settings)
+        };
+        let img = render(&mut renderer, &ctx, &frame, 96, 96);
+        img.save(&format!("msaa_{samples}"));
+        // The cube interior is fully covered either way.
+        assert!(img.pixel(48, 48)[0] > 250, "{samples}x");
+        counts.push(edge_pixels(&img));
+    }
+    assert!(counts[0] < 10, "aliased edges without MSAA: {}", counts[0]);
+    assert!(
+        counts[2] > counts[0] + 40,
+        "4x MSAA smooths edges: {counts:?}"
+    );
+    // MSAA combines with transparency, debug lines and the wireframe overlay.
+    let mut settings = dark_settings();
+    settings.msaa_samples = 4;
+    let lines = [ember_renderer::DebugLine {
+        a: Vec3::new(-2.0, 0.0, 0.0),
+        b: Vec3::new(2.0, 0.0, 0.0),
+        color: Vec4::new(0.0, 1.0, 0.0, 1.0),
+        depth_test: true,
+    }];
+    let frame = FrameDesc {
+        draws: &draws,
+        debug_lines: &lines,
+        debug_view: DebugView::Wireframe,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let img = render(&mut renderer, &ctx, &frame, 96, 96);
+    img.save("msaa_lines");
+    let green = (45..52).map(|y| img.pixel(4, y)[1]).max().unwrap_or(0);
+    assert!(green > 200, "depth-tested line drawn with MSAA: {green}");
+}
+
+#[test]
+fn orthographic_camera_keeps_sizes_constant_with_depth() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let white = MaterialParams {
+        emissive: Vec3::ONE,
+        ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+    };
+    let draws = [
+        draw(
+            cube,
+            white,
+            Mat4::from_translation(Vec3::new(-2.0, 0.0, -2.0)),
+            false,
+        ),
+        draw(
+            cube,
+            white,
+            Mat4::from_translation(Vec3::new(2.0, 0.0, -20.0)),
+            false,
+        ),
+    ];
+    let settings = dark_settings();
+    let camera = CameraDesc::orthographic(
+        Vec3::new(0.0, 0.0, 5.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        4.0,
+        0.1,
+        100.0,
+    );
+    let frame = FrameDesc {
+        draws: &draws,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let img = render(&mut renderer, &ctx, &frame, 160, 80);
+    img.save("orthographic");
+    let width = |x0: u32, x1: u32| (x0..x1).filter(|&x| img.pixel(x, 40)[0] > 128).count();
+    let near = width(0, 80);
+    let far = width(80, 160);
+    // Half height 4 over 80 pixels: a unit cube spans 10 pixels at any depth.
+    assert!((9..=11).contains(&near) && near == far, "{near} vs {far}");
+}
+
+#[test]
+fn material_samplers_filter_and_wrap() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // 2x2 checker magnified across the quad.
+    let checker = [
+        255u8, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+    ];
+    let tex = renderer
+        .create_texture_rgba8(&ctx, 2, 2, &checker, true)
+        .expect("texture");
+    let quad = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(4.0), 0));
+    let settings = dark_settings();
+    let camera = top_down_camera();
+    let shot = |renderer: &mut ember_renderer::Renderer, sampler: SamplerOptions| {
+        let material = MaterialParams {
+            emissive: Vec3::ONE,
+            emissive_texture: Some(tex),
+            base_color: Vec4::new(0.0, 0.0, 0.0, 1.0),
+            sampler,
+            ..MaterialParams::default()
+        };
+        let draws = [draw(quad, material, Mat4::IDENTITY, false)];
+        render(
+            renderer,
+            &ctx,
+            &FrameDesc {
+                draws: &draws,
+                ..FrameDesc::new(camera, &settings)
+            },
+            64,
+            64,
+        )
+    };
+    let linear = shot(&mut renderer, SamplerOptions::default());
+    let nearest = shot(
+        &mut renderer,
+        SamplerOptions {
+            filter: TextureFilter::Nearest,
+            ..SamplerOptions::default()
+        },
+    );
+    let mid_tones = |img: &Image| {
+        img.pixels
+            .chunks(4)
+            .filter(|p| p[0] > 40 && p[0] < 215)
+            .count()
+    };
+    assert!(mid_tones(&linear) > 200, "bilinear blends texels");
+    assert!(
+        mid_tones(&nearest) < mid_tones(&linear) / 4,
+        "nearest keeps hard texels"
+    );
+}
+
+#[test]
+fn garbage_look_dev_settings_render_finite_images() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 10.0);
+    let mut s = RenderSettings {
+        sky_intensity: f32::NAN,
+        sky_tint: Vec3::new(f32::INFINITY, -1.0, f32::NAN),
+        environment_rotation: f32::INFINITY,
+        msaa_samples: 1000,
+        ..RenderSettings::default()
+    };
+    s.fog.enabled = true;
+    s.fog.density = f32::NAN;
+    s.fog.start = f32::INFINITY;
+    s.fog.end = -5.0;
+    s.fog.height_fog = true;
+    s.fog.height_falloff = 0.0;
+    s.fog.height_density = f32::INFINITY;
+    s.fog.color = Vec3::NAN;
+    s.grading.contrast = f32::NAN;
+    s.grading.gamma = Vec3::ZERO;
+    s.grading.temperature = f32::INFINITY;
+    s.grading.exposure_compensation = 1e9;
+    s.auto_exposure.enabled = true;
+    s.auto_exposure.min_ev = f32::NAN;
+    s.auto_exposure.max_ev = -100.0;
+    s.ssao.samples = 0;
+    s.ssao.direct_lighting_strength = f32::NAN;
+    s.shadows.local_atlas_resolution = 0;
+    s.shadows.local_tile_resolution = u32::MAX;
+    s.shadows.max_local_shadows = u32::MAX;
+    let spots = [
+        SpotLightDesc {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            inner_angle: f32::NAN,
+            outer_angle: f32::INFINITY,
+            ..SpotLightDesc::default()
+        },
+        SpotLightDesc {
+            direction: Vec3::ZERO,
+            ..SpotLightDesc::default()
+        },
+        SpotLightDesc {
+            intensity: f32::NAN,
+            ..SpotLightDesc::default()
+        },
+    ];
+    let points = [PointLightDesc {
+        position: Vec3::new(1.0, 1.0, 0.0),
+        range: f32::INFINITY,
+        cast_shadows: true,
+        ..PointLightDesc::default()
+    }];
+    let mut camera = top_down_camera();
+    camera.exposure_compensation = f32::NAN;
+    camera.ortho_half_height = Some(-3.0);
+    let draws = [draw(floor, gray(0.5, 0.5), Mat4::IDENTITY, true)];
+    for view in DebugView::ALL {
+        let frame = FrameDesc {
+            draws: &draws,
+            spot_lights: &spots,
+            point_lights: &points,
+            debug_view: view,
+            delta_time: f32::NAN,
+            ..FrameDesc::new(camera, &s)
+        };
+        let img = render(&mut renderer, &ctx, &frame, 48, 32);
+        assert_eq!(img.pixels.len(), 48 * 32 * 4, "{view:?}");
+    }
+}
