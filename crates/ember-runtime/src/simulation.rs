@@ -232,7 +232,14 @@ impl Simulation {
         self.state.rumble_requests.clear();
         self.state.time.advance(real_dt);
         self.state.input.set_fixed_context(false);
-        self.state.actions.update(&self.state.input);
+        // UI input first: clicks on UI are captured before gameplay (scripts and input
+        // actions) sees them, and the `on_ui_*` hooks run before this frame's updates.
+        crate::ui::begin_frame(&mut self.state);
+        self.update_actions();
+        if !self.state.ui_system.events().is_empty() {
+            self.dispatch_ui_events();
+            self.process_lifecycle();
+        }
         let steps = self.stepper.advance(self.state.time.delta);
         for _ in 0..steps {
             self.fixed_step();
@@ -268,6 +275,8 @@ impl Simulation {
         // a hitch): fades and menu sounds continue while the game is paused;
         // pausable buses freeze instead.
         self.sync_audio(real_dt);
+        // The UI is laid out and drawn from the frame's final state.
+        crate::ui::end_frame(&mut self.state);
         self.state.input.end_frame();
         if let Some(path) = self.state.requested_scene.take() {
             // A synchronous load wins over one in flight.
@@ -296,6 +305,55 @@ impl Simulation {
     pub fn step_frames(&mut self, frames: u32, dt: f64) {
         for _ in 0..frames {
             self.frame(dt);
+        }
+    }
+
+    /// Updates the input actions from the input the UI did not consume.
+    fn update_actions(&mut self) {
+        let state = &mut self.state;
+        match state.ui_system.unconsumed_input(&state.input) {
+            Some(view) => state.actions.update(&view),
+            None => state.actions.update(&state.input),
+        }
+    }
+
+    /// Delivers this frame's UI events to the `on_ui_*` hooks: each goes to the element's own
+    /// script if it defines the hook, otherwise to the nearest ancestor whose script does.
+    fn dispatch_ui_events(&mut self) {
+        use crate::ui::UiEvent;
+        let events = self.state.ui_system.events().to_vec();
+        for ev in events {
+            let (hook, args) = match &ev {
+                UiEvent::Click(e) => (Hook::UiClick, vec![Value::Entity(e.0)]),
+                UiEvent::Hover(e, on) => {
+                    (Hook::UiHover, vec![Value::Entity(e.0), Value::Bool(*on)])
+                }
+                UiEvent::ValueChanged(e, v) => (
+                    Hook::UiValueChanged,
+                    vec![Value::Entity(e.0), Value::Float(f64::from(*v))],
+                ),
+                UiEvent::TextChanged(e, t) => {
+                    (Hook::UiTextChanged, vec![Value::Entity(e.0), Value::str(t)])
+                }
+                UiEvent::Submit(e, t) => (Hook::UiSubmit, vec![Value::Entity(e.0), Value::str(t)]),
+                UiEvent::Focus(e, on) => {
+                    (Hook::UiFocus, vec![Value::Entity(e.0), Value::Bool(*on)])
+                }
+                UiEvent::Cancel(e) => (Hook::UiCancel, vec![Value::Entity(e.0)]),
+            };
+            let mut target = Some(ev.entity());
+            let mut depth = 0;
+            while let Some(t) = target {
+                if depth > 256 || !self.state.is_alive(t) {
+                    break;
+                }
+                if self.scripts.has_hook(&self.state, t, hook) {
+                    self.scripts.call(&mut self.state, t, hook, &args);
+                    break;
+                }
+                target = self.state.world.parent(t);
+                depth += 1;
+            }
         }
     }
 
@@ -331,7 +389,7 @@ impl Simulation {
         let fixed = self.stepper.step();
         // Everything in a fixed step reads the fixed-step input layer.
         self.state.input.set_fixed_context(true);
-        self.state.actions.update(&self.state.input);
+        self.update_actions();
         self.scripts
             .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
         let state = &mut self.state;
@@ -765,6 +823,8 @@ impl Simulation {
         }
         // Scene-specific state of everything that goes away.
         self.state.messages.clear();
+        // Focus, hover and layout refer to the old scene's ids.
+        self.state.ui_system.reset();
         self.state
             .animation
             .retain_players(|id| persistent.contains(&id));

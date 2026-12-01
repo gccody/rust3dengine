@@ -27,6 +27,19 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
 | `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
 | `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
+| `fn on_ui_click(e: entity)` | UI button or toggle `e` was clicked (or submitted with Enter/Space while focused). See [Retained UI](#retained-ui). |
+| `fn on_ui_hover(e: entity, entered: bool)` | The pointer entered or left interactive UI element `e`. |
+| `fn on_ui_value_changed(e: entity, value: float)` | The player moved slider `e` (its new value) or flipped toggle `e` (1 or 0). |
+| `fn on_ui_text_changed(e: entity, text: str)` | The player edited text field `e`. |
+| `fn on_ui_submit(e: entity, text: str)` | Enter was pressed in text field `e` (editing ends). |
+| `fn on_ui_focus(e: entity, focused: bool)` | UI element `e` gained or lost keyboard focus. |
+| `fn on_ui_cancel(e: entity)` | Escape was pressed while `e` had focus (a text field also stops editing). |
+
+UI hooks run at the start of the frame, before `on_fixed_update` and
+`on_update`, on the script of the element itself or, if it has none that
+defines the hook, of its nearest ancestor that does — so one script on a
+menu's canvas can handle every widget of the menu (compare `e` with the
+widgets it found in `on_start`).
 
 Script globals are per entity: each entity running the script has its own
 copy. `export var` globals appear in the editor inspector and can be
@@ -391,6 +404,14 @@ released and the sticks return to rest.
 Pad ids outside 0-7 and unknown button/axis names are script errors;
 querying a slot without a pad returns `false` / `0`.
 
+The UI consumes the input it uses: a mouse button pressed over a UI element
+that receives hits reads as up through `input.mouse_*` until it is released
+(clicking a button never also fires the weapon), the wheel reads as zero
+while it scrolls a UI scroll view, and every key reads as up while a UI text
+field is being edited (`input.text()` is then empty too). Input actions see
+the same filtered input. `ui.pointer_over_ui()` tells whether the pointer is
+over UI.
+
 ## `time`
 
 `time.delta()`, `time.elapsed()`, `time.frame() -> int`,
@@ -724,6 +745,60 @@ against them work at every scale.
 | `ui.line(a: vec2, b: vec2, width: float, color: vec3)` | Line segment. |
 | `ui.circle(center: vec2, radius: float, color: vec3, alpha: float)` | Filled circle. |
 | `ui.ring(center: vec2, radius: float, width: float, color: vec3)` | Circle outline. |
+| `ui.image(path: str, pos: vec2, size: vec2, tint: vec3, alpha: float)` | A PNG/JPEG image asset stretched over the rect (error if it cannot be loaded). |
+| `ui.text_font(text: str, font: str, pos: vec2, size: float, color: vec3)` | Text in a project `.ttf`/`.otf` font (empty `font`: built-in). Error if the font cannot be loaded. |
+| `ui.button(id: str, text: str, pos: vec2, size: vec2) -> bool` | A quick debug button; returns `true` in the frame it is clicked (pressed and released over it). `id` (1–256 bytes) identifies it across frames. It captures the click like retained UI. |
+
+Retained canvases (below) are drawn over this HUD, except canvases with a
+negative `sort_order`, which are drawn under it.
+
+### Retained UI
+
+Menus and HUDs are usually built from UI entities in the scene (`ui_canvas`,
+`ui_rect`, `ui_image`, `ui_text`, `ui_button`, `ui_toggle`, `ui_slider`,
+`ui_text_field`, `ui_scroll_view`, layout components) — see
+[ui.md](ui.md) — and scripts react to their [hooks](#lifecycle-hooks) and
+change them with these functions. `e` is any UI entity; every function fails
+with a clear error if `e` is destroyed or lacks the component it needs.
+Setters never trigger `on_ui_*` hooks (those report what the player did).
+
+| Function | Description |
+|----------|-------------|
+| `ui.get_text(e: entity) -> str` / `ui.set_text(e: entity, text: str)` | Text of a `ui_text`, or of a `ui_text_field` (truncated to its `max_length`). |
+| `ui.get_color(e: entity) -> vec3` / `ui.set_color(e: entity, c: vec3)` | Color of the element's `ui_image` (or of its `ui_text` without an image), display RGB 0..1. |
+| `ui.get_alpha(e: entity) -> float` / `ui.set_alpha(e: entity, a: float)` | Its opacity (clamped to 0..1). |
+| `ui.get_image(e: entity) -> str` / `ui.set_image(e: entity, path: str)` | Texture of a `ui_image` (validated project path; empty: solid color). |
+| `ui.get_fill(e: entity) -> float` / `ui.set_fill(e: entity, amount: float)` | Fill amount of a filled `ui_image` (0..1) — health bars, cooldowns. |
+| `ui.get_value(e: entity) -> float` / `ui.set_value(e: entity, v: float)` | Slider value (clamped to its range and snapped to its step). |
+| `ui.is_on(e: entity) -> bool` / `ui.set_on(e: entity, on: bool)` | Toggle state (turning a radio-group toggle on turns the others of its group off). |
+| `ui.is_interactable(e: entity) -> bool` / `ui.set_interactable(e: entity, b: bool)` | Whether a button, toggle, slider or text field reacts to input. |
+| `ui.is_visible(e: entity) -> bool` / `ui.set_visible(e: entity, b: bool)` | `ui_rect.visible`: hidden elements and their children are not drawn, hit, navigated or laid out. |
+| `ui.get_position(e: entity) -> vec2` / `ui.set_position(e: entity, p: vec2)` | `ui_rect.position` (canvas units, offset of the pivot from the anchors). |
+| `ui.get_size(e: entity) -> vec2` / `ui.set_size(e: entity, s: vec2)` | `ui_rect.size` (canvas units). |
+| `ui.rect_position(e: entity) -> vec2` / `ui.rect_size(e: entity) -> vec2` | The element's on-screen bounding rect in pixels as last laid out (zero until it was drawn once). |
+| `ui.get_scroll(e: entity) -> vec2` / `ui.set_scroll(e: entity, offset: vec2)` | Scroll offset of a `ui_scroll_view` (canvas units, clamped to the content). |
+| `ui.focus(e: entity)` / `ui.clear_focus()` / `ui.focused() -> entity` | Keyboard/gamepad focus. Focus a menu's first button in `on_start` so keyboard players can navigate; arrows do not take the focus by themselves (Tab does). Only buttons, toggles, sliders and text fields can be focused. |
+| `ui.clicked(e: entity) -> bool` / `ui.hovered(e: entity) -> bool` / `ui.pressed(e: entity) -> bool` | Polling alternative to the hooks: clicked this frame, under the pointer, held down. |
+| `ui.pointer_over_ui() -> bool` | The pointer is over UI that receives hits (or a `ui.button`). |
+| `ui.screen_to_canvas(e: entity, p: vec2) -> vec2` / `ui.canvas_to_screen(e: entity, p: vec2) -> vec2` | Convert between screen pixels and canvas units of `e`'s canvas (for world-space canvases, the point on the canvas plane). |
+| `ui.canvas_scale(e: entity) -> float` | Pixels per canvas unit of `e`'s canvas. |
+
+```spark
+// On the menu canvas: one script for every widget.
+var start: entity
+var volume: entity
+fn on_start() {
+    start = world.find("Start Button")
+    volume = world.find("Volume Slider")
+    ui.focus(start)
+}
+fn on_ui_click(e: entity) {
+    if e == start { scene.load("scenes/level1.scene.ron") }
+}
+fn on_ui_value_changed(e: entity, value: float) {
+    if e == volume { audio.set_master_volume(value) }
+}
+```
 
 ## `camera`
 

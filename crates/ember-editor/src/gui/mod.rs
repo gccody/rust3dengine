@@ -729,6 +729,9 @@ impl App {
         if let Some(g) = &self.gpu {
             self.ui.game_scale = (g.window.scale_factor() as f32).clamp(0.25, 8.0);
         }
+        // Game UI previews and layout queries use the window's scale factor (not egui's
+        // pixels per point, which includes the editor's own zoom).
+        self.core.ui_dpi_scale = self.ui.game_scale;
         if let Some(play) = &mut self.core.play {
             let (w, h) = self.ui.viewport_pixels;
             let scale = self.ui.game_scale;
@@ -883,6 +886,17 @@ impl App {
                         p.sim.state.screen_size,
                         Vec2::new(wanted.0 as f32, wanted.1 as f32),
                     )),
+                    // Edit mode through the game camera: the scene's retained UI as the
+                    // game will lay it out at this view's logical size.
+                    (None, true) => {
+                        let scale = self.ui.game_scale.max(0.25);
+                        let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
+                        std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
+                            &self.core.ui_preview_commands(view / scale, scale),
+                            view / scale,
+                            view,
+                        ))
+                    }
                     _ => std::borrow::Cow::Borrowed(&[][..]),
                 };
             // The game view always shows the final image.

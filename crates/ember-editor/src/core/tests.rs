@@ -618,6 +618,190 @@ fn animation_import_preview_and_state() {
 }
 
 #[test]
+fn every_ui_preset_builds_a_laid_out_element() {
+    use ember_runtime::core::glam::Vec2;
+    use ember_runtime::core::ui::{UiCanvas, UiRect, UiSlider, UiTextField, UiToggle};
+    let (_dir, mut core) = project();
+    let screen = Vec2::new(1920.0, 1080.0);
+    for preset in UiPreset::ALL {
+        assert_eq!(UiPreset::from_name(preset.name()), Some(preset));
+        assert_eq!(UiPreset::from_name(preset.label()), Some(preset));
+        let id = core.create_ui(preset, None).unwrap();
+        let label = format!("Create {}", preset.label());
+        assert_eq!(
+            core.history.undo_label(),
+            Some(label.as_str()),
+            "one undo step"
+        );
+        let layout = core.ui_layout(screen, 1.0);
+        match preset {
+            UiPreset::Canvas | UiPreset::WorldCanvas => {
+                assert!(core.world.has::<UiCanvas>(id));
+                assert!(core.world.parent(id).is_none());
+            }
+            _ => {
+                assert!(core.world.has::<UiRect>(id));
+                let n = layout
+                    .node(id)
+                    .unwrap_or_else(|| panic!("{preset:?} not laid out"));
+                assert!(n.rect.size().x > 0.0 && n.rect.size().y > 0.0, "{preset:?}");
+                assert!(
+                    core.world
+                        .get::<UiCanvas>(core.world.parent(id).unwrap())
+                        .is_some(),
+                    "{preset:?} goes on a canvas"
+                );
+            }
+        }
+    }
+    // Widget references point at the right children.
+    let slider = core.create_ui(UiPreset::Slider, None).unwrap();
+    let s = (*core.world.get::<UiSlider>(slider).unwrap()).clone();
+    assert_eq!(core.world.name(s.handle), "Handle");
+    assert_eq!(core.world.name(s.fill), "Fill");
+    let toggle = core.create_ui(UiPreset::Toggle, None).unwrap();
+    let t = (*core.world.get::<UiToggle>(toggle).unwrap()).clone();
+    assert_eq!(core.world.name(t.graphic), "Checkmark");
+    let field = core.create_ui(UiPreset::TextField, None).unwrap();
+    let f = (*core.world.get::<UiTextField>(field).unwrap()).clone();
+    assert_eq!(core.world.parent(f.text_entity), Some(field));
+    // Elements created into a layout are placed by it.
+    let column = core.create_ui(UiPreset::VerticalLayout, None).unwrap();
+    let b1 = core.create_ui(UiPreset::Button, Some(column)).unwrap();
+    let b2 = core.create_ui(UiPreset::Button, Some(column)).unwrap();
+    let layout = core.ui_layout(screen, 1.0);
+    let (r1, r2) = (layout.node(b1).unwrap(), layout.node(b2).unwrap());
+    assert!(r1.controlled && r2.controlled);
+    assert!(r2.rect.min.y > r1.rect.max.y);
+    assert!(
+        core.ui_set_rect(b1, r1.rect, screen, 1.0).is_err(),
+        "layout-controlled"
+    );
+    // A non-UI parent falls back to the canvas.
+    let cube = core.create_entity("Cube", None, None).unwrap();
+    let text = core.create_ui(UiPreset::Text, Some(cube)).unwrap();
+    assert_ne!(core.world.parent(text), Some(cube));
+    assert!(
+        core.create_ui(UiPreset::Text, Some(EntityId(999_999)))
+            .is_err()
+    );
+    // Undo removes a whole preset.
+    let n = core.world.len();
+    core.create_ui(UiPreset::Slider, None).unwrap();
+    assert!(core.world.len() > n + 3);
+    core.undo().unwrap();
+    assert_eq!(core.world.len(), n);
+}
+
+#[test]
+fn ui_rect_editing_and_anchor_presets() {
+    use ember_runtime::core::glam::Vec2;
+    use ember_runtime::core::ui::UiRect;
+    use ember_runtime::ui::layout::{AnchorPreset, Rect2};
+    let (_dir, mut core) = project();
+    let screen = Vec2::new(1920.0, 1080.0);
+    let panel = core.create_ui(UiPreset::Panel, None).unwrap();
+    let target = Rect2::from_min_size(Vec2::new(100.0, 50.0), Vec2::new(300.0, 200.0));
+    core.ui_set_rect(panel, target, screen, 1.0).unwrap();
+    let r = core.ui_layout(screen, 1.0).node(panel).unwrap().rect;
+    assert!((r.min - target.min).length() < 0.01 && (r.size() - target.size()).length() < 0.01);
+    // At half the resolution the canvas scales, so the screen rect halves.
+    let half = core.ui_layout(screen * 0.5, 1.0);
+    let sr = half.screen_rect(half.index_of(panel).unwrap());
+    assert!((sr.min - target.min * 0.5).length() < 0.01);
+    // Stretch preset keeps the rect; snapping fills the parent.
+    core.ui_anchor_preset(panel, AnchorPreset::StretchAll, false, false, screen, 1.0)
+        .unwrap();
+    let rect = (*core.world.get::<UiRect>(panel).unwrap()).clone();
+    assert_eq!((rect.anchor_min, rect.anchor_max), (Vec2::ZERO, Vec2::ONE));
+    let r = core.ui_layout(screen, 1.0).node(panel).unwrap().rect;
+    assert!((r.min - target.min).length() < 0.01);
+    core.ui_anchor_preset(panel, AnchorPreset::StretchAll, true, true, screen, 1.0)
+        .unwrap();
+    let r = core.ui_layout(screen, 1.0).node(panel).unwrap().rect;
+    assert_eq!(r, Rect2::from_min_size(Vec2::ZERO, screen));
+    // Hits: the panel, then nothing outside the screen.
+    assert_eq!(
+        core.ui_hit(Vec2::new(5.0, 5.0), screen, 1.0, false),
+        vec![panel]
+    );
+    assert!(
+        core.ui_hit(Vec2::new(-5.0, 5.0), screen, 1.0, false)
+            .is_empty()
+    );
+    // Invalid input.
+    assert!(
+        core.ui_set_rect(EntityId(4242), target, screen, 1.0)
+            .is_err()
+    );
+    assert!(
+        core.ui_set_rect(
+            panel,
+            Rect2 {
+                min: Vec2::NAN,
+                max: Vec2::ONE
+            },
+            screen,
+            1.0
+        )
+        .is_err()
+    );
+    // The JSON lists the element with its handles.
+    let json = core.ui_layout_json(screen, 1.0);
+    let el = &json["elements"][0];
+    assert_eq!(el["id"], panel.0);
+    assert_eq!(el["anchor_max"], serde_json::json!([1920.0, 1080.0]));
+    assert_eq!(el["corners"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn ui_native_size_and_preview() {
+    use ember_runtime::core::glam::Vec2;
+    use ember_runtime::core::ui::{UiImage, UiRect};
+    let (dir, mut core) = project();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([255, 255, 255, 255]))
+        .save(dir.path().join("icon.png"))
+        .unwrap();
+    let img = core.create_ui(UiPreset::Image, None).unwrap();
+    assert!(core.ui_native_size(img).is_err(), "no texture yet");
+    core.edit("texture", |w, _| {
+        w.get_mut::<UiImage>(img).unwrap().image = "icon.png".into();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(core.ui_native_size(img).unwrap(), Vec2::new(64.0, 32.0));
+    assert_eq!(
+        core.world.get::<UiRect>(img).unwrap().size,
+        Vec2::new(64.0, 32.0)
+    );
+    let cmds = core.ui_preview_commands(Vec2::new(1280.0, 720.0), 1.0);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, ember_runtime::hud::UiCommand::Mesh(m) if m.texture.is_some()))
+    );
+    assert!(core.ui_asset_errors().is_empty());
+    // A missing texture is reported, and the preview still draws a placeholder.
+    core.edit("texture", |w, _| {
+        w.get_mut::<UiImage>(img).unwrap().image = "missing.png".into();
+        Ok(())
+    })
+    .unwrap();
+    let cmds = core.ui_preview_commands(Vec2::new(1280.0, 720.0), 1.0);
+    assert!(!cmds.is_empty());
+    assert_eq!(core.ui_asset_errors().len(), 1);
+    // Play mode uses the viewport's DPI scale.
+    // Previews use the editor's scale factor; play mode the one the host gives the game.
+    core.ui_dpi_scale = 2.0;
+    assert_eq!(core.ui_default_dpi(), 2.0);
+    core.start_play().unwrap();
+    core.play.as_mut().unwrap().sim.state.scale_factor = 1.5;
+    core.step(1, 1.0 / 60.0).unwrap();
+    assert_eq!(core.ui_state().unwrap()["dpi"], 1.5);
+    assert_eq!(core.ui_default_dpi(), 1.5);
+    core.stop_play();
+}
+
+#[test]
 fn material_assets_create_read_write() {
     let (dir, mut core) = project();
     let path = core

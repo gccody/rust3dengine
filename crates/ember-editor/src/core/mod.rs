@@ -105,6 +105,13 @@ pub struct EditorCore {
     play_saves: PlaySaves,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
+    /// Fonts, images and text measurement for UI layout queries and previews.
+    ui_resources: std::cell::RefCell<ember_runtime::ui::layout::UiResources>,
+    /// Display scale factor of the game view (physical pixels per logical pixel), used
+    /// for edit-mode UI previews and as the default of UI layout queries. The GUI sets it
+    /// to the window's scale factor; headless and RPC use 1. (The running game reads its
+    /// own `GameState::scale_factor`, which the host sets.)
+    pub ui_dpi_scale: f32,
     /// Prefab documents and expansions (linked instances).
     prefabs: PrefabCache,
     /// The prefab open for editing (the scene waits inside).
@@ -165,6 +172,8 @@ impl EditorCore {
             play_saves: PlaySaves::default(),
             scene_mtime: None,
             animation_preview: animation::PreviewState::default(),
+            ui_resources: Default::default(),
+            ui_dpi_scale: 1.0,
             manifest,
             prefabs: PrefabCache::new(shared),
             prefab_mode: None,
@@ -1300,6 +1309,9 @@ mod prefab_regression_tests;
 mod prefab_tests;
 #[cfg(test)]
 mod tests;
+mod ui;
+
+pub use ui::UiPreset;
 
 /// Clipboard payload for copied entities.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

@@ -538,6 +538,180 @@ fn agent_organises_the_hierarchy_and_assets() {
 }
 
 #[test]
+fn agent_builds_and_plays_a_ui_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let presets = call(&mut c, "ui.presets", json!({}));
+        assert!(
+            presets
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["label"] == "Button")
+        );
+        // A button without a canvas creates the canvas too.
+        let button = call(&mut c, "ui.create", json!({"preset": "button"}))["id"]
+            .as_u64()
+            .unwrap();
+        let canvas = call(&mut c, "entity.get", json!({"id": button}))["parent"]
+            .as_u64()
+            .unwrap();
+        let canvas_info = call(&mut c, "entity.get", json!({"id": canvas}));
+        assert!(canvas_info["ui_canvas"].is_object(), "{canvas_info}");
+        let field = call(
+            &mut c,
+            "ui.create",
+            json!({"preset": "text_field", "parent": canvas}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        // Move the field with a screen rect, and pin the button to the top-left corner.
+        call(
+            &mut c,
+            "ui.set_rect",
+            json!({"id": field, "rect": [800.0, 700.0, 320.0, 52.0], "width": 1920, "height": 1080}),
+        );
+        call(
+            &mut c,
+            "ui.anchor_preset",
+            json!({"id": button, "preset": "top_left", "pivot": true, "snap": true, "width": 1920, "height": 1080}),
+        );
+        let layout = call(&mut c, "ui.layout", json!({"width": 1920, "height": 1080}));
+        assert_eq!(layout["canvases"][0]["id"], canvas);
+        let el = |layout: &Value, id: u64| {
+            layout["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        let rect = |layout: &Value, id: u64| -> Vec<f64> {
+            el(layout, id)["rect"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect()
+        };
+        let f = rect(&layout, field);
+        assert!(
+            (f[0] - 800.0).abs() < 0.01 && (f[1] - 700.0).abs() < 0.01,
+            "{f:?}"
+        );
+        assert_eq!(rect(&layout, button)[..2], [0.0, 0.0]);
+        assert_eq!(el(&layout, button)["anchor_min"], json!([0.0, 0.0]));
+        // Half the resolution: the reference-scaled canvas halves every rect.
+        let small = call(&mut c, "ui.layout", json!({"width": 960, "height": 540}));
+        assert!((rect(&small, field)[0] - 400.0).abs() < 0.01);
+        // Hit testing finds the button's label first, then the button.
+        let hit = call(
+            &mut c,
+            "ui.hit",
+            json!({"x": 20.0, "y": 20.0, "width": 1920, "height": 1080}),
+        );
+        assert_eq!(hit["chain"][1], button, "{hit}");
+        let hit = call(
+            &mut c,
+            "ui.hit",
+            json!({"x": 20.0, "y": 20.0, "width": 1920, "height": 1080, "interactive": true}),
+        );
+        assert_eq!(hit["id"], button, "labels do not receive hits");
+        let miss = call(
+            &mut c,
+            "ui.hit",
+            json!({"x": 1900.0, "y": 1000.0, "width": 1920, "height": 1080}),
+        );
+        assert!(miss["id"].is_null());
+        // Bad requests are errors.
+        assert!(
+            c.call("ui.create", json!({"preset": "spaceship"}))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            c.call(
+                "ui.anchor_preset",
+                json!({"id": button, "preset": "middle_earth"})
+            )
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            c.call(
+                "ui.set_rect",
+                json!({"id": button, "rect": [0.0, 0.0, -1.0, 1.0]})
+            )
+            .unwrap()
+            .is_err()
+        );
+        assert!(c.call("ui.layout", json!({"width": 0})).unwrap().is_err());
+        // Undo restores the anchors.
+        call(&mut c, "history.undo", json!({}));
+        let rect_c = call(
+            &mut c,
+            "component.get",
+            json!({"id": button, "component": "ui_rect"}),
+        );
+        assert_eq!(rect_c["anchor_min"], json!([0.5, 0.5]));
+
+        // Play: click the field with simulated input and type into it.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 2}));
+        let state = call(&mut c, "ui.state", json!({}));
+        assert!(state["focused"].is_null());
+        // The game view defaults to 1280×720: scale the 1920×1080 position.
+        let k = 1280.0 / 1920.0;
+        let (fx, fy) = ((f[0] + 100.0) * k, (f[1] + 20.0) * k);
+        call(&mut c, "input.mouse_move", json!({"x": fx, "y": fy}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let state = call(&mut c, "ui.state", json!({}));
+        assert_eq!(state["pointer_over_ui"], true, "{state}");
+        call(
+            &mut c,
+            "input.mouse_button",
+            json!({"button": 0, "down": true}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        call(
+            &mut c,
+            "input.mouse_button",
+            json!({"button": 0, "down": false}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let state = call(&mut c, "ui.state", json!({}));
+        assert_eq!(state["focused"], field, "{state}");
+        assert_eq!(state["keyboard_captured"], true);
+        call(&mut c, "input.text", json!({"text": "hello"}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let tf = call(
+            &mut c,
+            "component.get",
+            json!({"id": field, "component": "ui_text_field"}),
+        );
+        assert_eq!(tf["text"], "hello");
+        call(&mut c, "ui.focus", json!({"id": button}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        assert_eq!(call(&mut c, "ui.state", json!({}))["focused"], button);
+        assert!(
+            c.call("ui.focus", json!({"id": canvas})).unwrap().is_err(),
+            "a canvas cannot be focused"
+        );
+        call(&mut c, "play.stop", json!({}));
+        assert!(
+            c.call("ui.state", json!({})).unwrap().is_err(),
+            "needs play mode"
+        );
+        assert!(c.call("input.text", json!({"text": "x"})).unwrap().is_err());
+    });
+}
+
+#[test]
 fn agent_works_with_linked_prefabs() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = EditorCore::open(dir.path(), true).unwrap();

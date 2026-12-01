@@ -688,6 +688,35 @@ impl InputState {
 
     // ------------------------------------------------------------ lifecycle
 
+    /// A copy in which the given mouse buttons (and, with `keyboard`, every
+    /// key and the typed text; with `scroll`, the wheel) are neither held nor
+    /// pressed nor released in either edge layer. The game UI uses it to hide
+    /// input it consumed (a click on a button, typing in a text field) from
+    /// input actions.
+    pub fn without(&self, mouse: &[MouseButton], keyboard: bool, scroll: bool) -> InputState {
+        let mut out = self.clone();
+        for b in mouse {
+            let i = b.index();
+            out.mouse_down[i] = false;
+            out.both(|e| {
+                e.mouse_pressed[i] = false;
+                e.mouse_released[i] = false;
+            });
+        }
+        if keyboard {
+            out.down.clear();
+            out.both(|e| {
+                e.keys_pressed.clear();
+                e.keys_released.clear();
+            });
+            out.text.clear();
+        }
+        if scroll {
+            out.scroll = Vec2::ZERO;
+        }
+        out
+    }
+
     /// Clears the frame edge layer, mouse motion, scroll and typed text.
     /// Call once at the end of every frame.
     pub fn end_frame(&mut self) {
@@ -981,6 +1010,28 @@ mod tests {
         assert!(i.gamepad_button_released(pad, GamepadButton::Start));
         assert_eq!(i.gamepad_axis(pad, GamepadAxis::RightX), 0.0);
         assert!(i.gamepad_connected(pad), "focus loss keeps pads connected");
+    }
+
+    #[test]
+    fn without_hides_consumed_input() {
+        let mut i = InputState::new();
+        i.press_mouse(MouseButton::Left);
+        i.press_mouse(MouseButton::Right);
+        i.press_key(Key::A);
+        i.push_text("a");
+        i.add_scroll(Vec2::Y);
+        let v = i.without(&[MouseButton::Left], true, true);
+        assert!(!v.mouse_down(MouseButton::Left) && !v.mouse_pressed(MouseButton::Left));
+        assert!(v.mouse_down(MouseButton::Right) && v.mouse_pressed(MouseButton::Right));
+        assert!(!v.key_down(Key::A) && !v.key_pressed(Key::A));
+        assert_eq!((v.text(), v.scroll()), (String::new(), Vec2::ZERO));
+        let mut f = v.clone();
+        f.set_fixed_context(true);
+        assert!(!f.mouse_pressed(MouseButton::Left));
+        // The original is untouched.
+        assert!(i.mouse_down(MouseButton::Left) && i.key_down(Key::A));
+        let same = i.without(&[], false, false);
+        assert!(same.mouse_pressed(MouseButton::Left) && same.key_pressed(Key::A));
     }
 
     #[test]

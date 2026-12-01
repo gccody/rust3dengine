@@ -74,7 +74,7 @@ Status is tracked in `docs/architecture.md`; each item needs tests before it cou
 * **Physics:** rigid bodies, primitive + mesh/convex/heightfield colliders, collision layers and masks, ray/shape casts and overlaps, contact points/normals/impulses, joints, character controller, render interpolation; deterministic.
 * **Audio:** spatial voices, streaming, mixer buses and effects, voice priority/stealing, pause with the game.
 * **Input:** keyboard, mouse, gamepads, action mapping with rebinding, text input.
-* **Game UI:** text, images, buttons, layout and DPI-correct scaling, custom fonts.
+* **Game UI:** text, images, buttons, layout and DPI-correct scaling, custom fonts. *Status: retained UI entities (canvases with scale modes and world-space mode, anchored rects, 9-slice/filled images, rich text with custom fonts, buttons, toggles, sliders, text fields, scroll views, layout groups, content fitting, canvas groups), pointer capture, keyboard navigation, script hooks, editor presets and layout RPC — see `docs/ui.md`. Missing: dropdown, gamepad navigation (waits for input actions), RTL/complex text shaping.*
 * **Scenes & assets:** linked/nested prefabs, scene switching (sync/async) with persistent entities, asset hot reload and cache invalidation, import of external files.
 * **Scripting:** modules/imports, structs, enums/match, maps, typed messages between entities, actionable diagnostics, debugger.
 * **Gameplay services:** save games and settings (atomic, versioned), unscaled time, entity active flag, navigation/pathfinding.

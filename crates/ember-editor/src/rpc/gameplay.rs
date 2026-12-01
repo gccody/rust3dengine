@@ -36,7 +36,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "input.text",
         params: "text: string",
-        doc: "Type text into the running game (seen by input.text()/input.edit_text() next frame; \"\\b\" is Backspace). At most 4096 bytes.",
+        doc: "Type text into the running game (seen by input.text()/input.edit_text() next frame, or by the focused UI text field; \"\\b\" is Backspace). At most 4096 bytes.",
     },
     MethodDoc {
         name: "input.action",

@@ -32,13 +32,19 @@ dependencies. Lower layers never know about higher ones.
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
 | `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, debug views, GPU skinning and morph targets; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
-| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, `SceneRenderer`, gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
+| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), `SceneRenderer`, gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
 ## Data flow of one frame (`Simulation::frame`)
 
 1. `Time::advance(real_dt)` (clamped; scaled and unscaled clocks); input
-   actions are evaluated in the frame context (`ActionSet::update`).
+   actions are evaluated in the frame context (`ActionSet::update`), after
+   the UI took what it consumed (1b).
+1b. UI input (`ui::begin_frame`, before the actions): the pointer and keys
+   are hit-tested against the layout drawn last frame; widgets update their
+   components, input the UI consumed is hidden from `input.*` and from the
+   actions (`UiSystem::unconsumed_input`), and `on_ui_*` hooks run (then a
+   lifecycle pass).
 2. Fixed steps (`FixedStepper`, default 60 Hz): input switches to its
    fixed-step context and actions are re-evaluated → `on_fixed_update(dt)` →
    global transforms → `Physics::sync_from_world` (pose/velocity edits, then
@@ -69,6 +75,9 @@ dependencies. Lower layers never know about higher ones.
 6. Global transforms recomputed; audio listener and entity voices follow
    their entities, pausable buses pause when the time scale is 0 (or the
    host pauses), and the audio system advances by real time.
+6b. UI output (`ui::end_frame`): the layout is recomputed from the final
+   world and drawn into HUD commands around the frame's immediate-mode
+   `ui.*` commands (`GameState::ui`).
 7. Frame input edges, mouse motion and typed text are cleared; a requested
    scene change (or a finished asynchronous load) is applied (see *Scenes and
    prefabs*).
@@ -200,6 +209,39 @@ counting-allocator test enforces it). Known limits:
   the editor's preview cache reloads when the file changes. A model is parsed
   separately by the renderer, the clip library and model instantiation.
 
+## Game UI
+
+Retained UI is data: `ember_core::ui` components on ordinary entities, so
+scenes, prefabs (widget references are remapped like `Parent`), undo and RPC
+reflection need nothing special. `ember_runtime::ui` does the rest, in
+modules that can be tested without a GPU:
+
+* `layout` — a pure function from (world, screen size, DPI scale, camera) to
+  a `ComputedLayout`: canvas scale modes, anchors/pivots, `UiLayout`
+  min/preferred/flexible distribution (widths, then heights for those
+  widths), content fitting, rotation/scale transforms, clip rects, group
+  state, world-space projection, hit testing. Widget-driven values (slider
+  fill/handle anchors, toggle graphics, scroll offsets, text-field text) are
+  applied virtually, never written back.
+* `text` — fonts from project assets (validated with `ab_glyph` before egui
+  sees them), rich-text parsing and the egui `LayoutJob` shared by
+  measurement and drawing, so measured wrap points and ellipses are exactly
+  the drawn ones; `TextMeasurer` caches measurements per style.
+* `image` — bounded PNG/JPEG decoding and element geometry (9-slice, fills,
+  UV rects, rounded rects).
+* `interact` / `nav` / `text_edit` — the pointer state machine (hover,
+  press, drag, scroll, capture), geometric keyboard navigation with explicit
+  overrides, and char-indexed single-line editing.
+* `draw` — layout to `hud::UiCommand`s: textured meshes (batched by texture
+  and clip) and text boxes, with widget transition states, carets and scroll
+  bars.
+
+`hud::HudRenderer` draws every command through egui's tessellator and wgpu
+renderer, registering fonts and uploading images on demand, so the player,
+the editor viewport and headless screenshots all show the same UI without
+knowing about UI entities. The editor reuses the same layout for its `ui.*`
+RPC methods (rects, hits, anchor presets) for any view size. See
+[ui.md](ui.md).
 ## Scenes and prefabs
 
 **Files.** Scenes (`*.scene.ron`) and prefabs (`*.prefab.ron`) are lists of
