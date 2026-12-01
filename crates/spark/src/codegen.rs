@@ -747,25 +747,43 @@ impl FnGen {
         let mut targets: Vec<Option<u32>> = vec![None; n];
         let mut end_jumps = Vec::new();
         for arm in arms {
-            let start = self.here();
-            for &tag in &arm.tags {
+            // One register per bound name, shared by all alternatives.
+            let mut seen: Vec<LocalId> = Vec::new();
+            for binds in &arm.bindings {
+                for &(local, _) in binds {
+                    if !seen.contains(&local) {
+                        seen.push(local);
+                        let r = self.alloc();
+                        self.locals.insert(local, r);
+                    }
+                }
+            }
+            // Without bindings every tag enters the body directly; with
+            // them each tag gets a prologue loading its own payload fields
+            // (`A(x) | B(_, x)` read different fields) and jumping to it.
+            // The last prologue falls through into the body.
+            let has_bindings = arm.bindings.iter().any(|b| !b.is_empty());
+            let mut prologue_jumps = Vec::new();
+            for (k, &tag) in arm.tags.iter().enumerate() {
+                let start = self.here();
+                if has_bindings {
+                    for &(local, field) in arm.bindings.get(k).map_or(&[][..], Vec::as_slice) {
+                        let dst = self.local(local);
+                        self.emit(Instr::GetField { dst, src: v, field }, span);
+                    }
+                    if k + 1 < arm.tags.len() {
+                        prologue_jumps.push(self.emit(Instr::Jump { target: 0 }, span));
+                    }
+                }
                 if let Some(slot) = targets.get_mut(tag as usize)
                     && slot.is_none()
                 {
                     *slot = Some(start);
                 }
             }
-            for &(local, field) in &arm.bindings {
-                let r = self.alloc();
-                self.locals.insert(local, r);
-                self.emit(
-                    Instr::GetField {
-                        dst: r,
-                        src: v,
-                        field,
-                    },
-                    span,
-                );
+            let body = self.here();
+            for j in prologue_jumps {
+                self.patch(j, body);
             }
             self.stmts(&arm.body);
             self.next_reg = arms_mark;
@@ -1533,6 +1551,11 @@ impl FnGen {
             B::MulInt => Instr::MulInt { dst, a, b },
             B::DivInt => Instr::DivInt { dst, a, b },
             B::RemInt => Instr::RemInt { dst, a, b },
+            B::BitAndInt => Instr::BitAnd { dst, a, b },
+            B::BitOrInt => Instr::BitOr { dst, a, b },
+            B::BitXorInt => Instr::BitXor { dst, a, b },
+            B::ShlInt => Instr::Shl { dst, a, b },
+            B::ShrInt => Instr::Shr { dst, a, b },
             B::AddFloat => Instr::AddFloat { dst, a, b },
             B::SubFloat => Instr::SubFloat { dst, a, b },
             B::MulFloat => Instr::MulFloat { dst, a, b },

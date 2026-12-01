@@ -548,6 +548,32 @@ impl Type {
         }
     }
 
+    /// For a struct or enum that `==` cannot compare, the path to the first
+    /// part that prevents it and that part's type: `("items", [int])` or
+    /// `("inner.tags", {str: int})`, `("A.0", [int])` for a variant payload.
+    #[must_use]
+    pub(crate) fn incomparable_part(&self) -> Option<(String, Type)> {
+        let (name, ty) = match self {
+            Type::Struct(s) if !s.comparable => s
+                .fields
+                .iter()
+                .find(|f| !f.ty.is_comparable())
+                .map(|f| (f.name.to_string(), f.ty.clone()))?,
+            Type::Enum(e) if !e.comparable => e.variants.iter().find_map(|v| {
+                v.fields
+                    .iter()
+                    .position(|t| !t.is_comparable())
+                    .map(|i| (format!("{}.{i}", v.name), v.fields[i].clone()))
+            })?,
+            _ => return None,
+        };
+        // Nesting is bounded by the type depth limit.
+        match ty.incomparable_part() {
+            Some((inner, t)) => Some((format!("{name}.{inner}"), t)),
+            None => Some((name, ty)),
+        }
+    }
+
     /// Returns `true` if values of the type contain an array or map (so a
     /// copy that shares no mutable state needs a deep copy).
     #[must_use]
@@ -584,6 +610,42 @@ impl Type {
     }
 }
 
+/// `util.Point` for a type declared in `scripts/util.spk`.
+fn qualified_name(module: &str, name: &str) -> String {
+    let file = module.rsplit('/').next().unwrap_or(module);
+    let stem = file.split('.').next().unwrap_or(file);
+    if stem.is_empty() {
+        name.to_string()
+    } else {
+        format!("{stem}.{name}")
+    }
+}
+
+impl Type {
+    /// The type's name with script types qualified by their module
+    /// (`[util.Point]`), for messages where two types display alike.
+    pub(crate) fn qualified(&self) -> String {
+        match self {
+            Type::Array(e) => format!("[{}]", e.qualified()),
+            Type::Map(kv) => format!("{{{}: {}}}", kv.0.qualified(), kv.1.qualified()),
+            Type::Struct(s) => qualified_name(&s.module, &s.name),
+            Type::Enum(e) => qualified_name(&e.module, &e.name),
+            other => other.to_string(),
+        }
+    }
+
+    /// Names for two types in one message: qualified when they would
+    /// otherwise print the same (`expected util.P, found other.P`).
+    pub(crate) fn distinct_names(a: &Type, b: &Type) -> (String, String) {
+        let (x, y) = (a.to_string(), b.to_string());
+        if x == y && a != b {
+            (a.qualified(), b.qualified())
+        } else {
+            (x, y)
+        }
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -614,6 +676,16 @@ mod tests {
             assert_eq!(Type::from_name(name).unwrap().to_string(), *name);
         }
         assert_eq!(Type::from_name("nope"), None);
+        let a = Type::Struct(point("scripts/util.spk", &[("x", Type::Int)]));
+        let b = Type::Struct(point("scripts/other.spk", &[("x", Type::Int)]));
+        assert_eq!(
+            Type::distinct_names(&Type::array(a.clone()), &Type::array(b)),
+            ("[util.Point]".to_string(), "[other.Point]".to_string())
+        );
+        assert_eq!(
+            Type::distinct_names(&a, &Type::Int),
+            ("Point".to_string(), "int".to_string())
+        );
         assert_eq!(Type::array(Type::array(Type::Int)).to_string(), "[[int]]");
         assert_eq!(Type::map(Type::Str, Type::Int).to_string(), "{str: int}");
     }
@@ -633,6 +705,21 @@ mod tests {
         assert!(!Type::Unit.is_exportable());
         assert!(Type::Str.is_map_key() && !Type::Float.is_map_key());
         assert!(!Type::array(Type::Int).is_comparable());
+    }
+
+    #[test]
+    fn incomparable_parts_are_named() {
+        let inner = Type::Struct(point("s.spk", &[("tags", Type::map(Type::Str, Type::Int))]));
+        let outer = Type::Struct(point(
+            "s.spk",
+            &[("x", Type::Int), ("inner", inner.clone())],
+        ));
+        assert_eq!(
+            outer.incomparable_part(),
+            Some(("inner.tags".to_string(), Type::map(Type::Str, Type::Int)))
+        );
+        let ok = Type::Struct(point("s.spk", &[("x", Type::Int)]));
+        assert_eq!(ok.incomparable_part(), None);
     }
 
     fn point(module: &str, fields: &[(&str, Type)]) -> Rc<StructType> {

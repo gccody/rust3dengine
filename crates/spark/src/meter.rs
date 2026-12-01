@@ -113,6 +113,12 @@ impl Meter {
             ));
         }
         self.messages -= 1;
+        self.alloc_deep(value)
+    }
+
+    /// Charges a deep copy of `value`. The size walk stops at the
+    /// remaining allocation budget, so it is bounded too.
+    pub(crate) fn alloc_deep(&mut self, value: &Value) -> Result<(), String> {
         let limit = usize::try_from(self.heap).unwrap_or(usize::MAX);
         self.alloc(value.deep_size(limit))
     }

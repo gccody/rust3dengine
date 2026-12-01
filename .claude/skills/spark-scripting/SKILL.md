@@ -48,7 +48,9 @@ fn helper(a: float, b: float) -> float { return a * b }   // params need types
 * Builtins: `print`, `assert`, `math.*` (`sin cos sqrt abs floor clamp lerp
   pow min max random random_range pi …`), `vec3.up/forward/…`, vector methods
   `length normalized dot cross distance lerp`, quat `inverse slerp rotate
-  to_euler`, `quat.from_axis_angle`, `quat.look_rotation`.
+  to_euler`, `quat.from_axis_angle`, `quat.look_rotation`; strings `len
+  contains starts_with ends_with to_upper to_lower find substring replace
+  split`, `[str].join(sep)`, `a.copy()`/`m.copy()` (deep copies).
 
 ## Structured data, modules and messages
 
@@ -181,7 +183,13 @@ tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, 
   entity. Calling a `mut fn` needs a `var` (not `let`, a parameter or a
   temporary).
 * Structs are values: `let e = enemies[i]; e.hp -= 1` changes a copy — write
-  `enemies[i].hp -= 1`. Arrays and maps are references.
+  `enemies[i].hp -= 1`. Arrays and maps are references, also inside a
+  copied struct: take a snapshot with `saved = items.copy()`.
+* A `mut fn` works on a copy of its receiver that is written back when it
+  returns; a method that replaces the array or map holding its own receiver
+  (`arr.clear()` inside `arr[0].update()`) is a runtime error.
+* `A(x) | B(x) => use(x)` works when every alternative binds the same names
+  with the same types.
 * A struct or enum cannot contain itself (even through arrays); store an
   index or an entity instead.
 * `m[key]` on a missing key is a runtime error; use `m.get(key, default)`

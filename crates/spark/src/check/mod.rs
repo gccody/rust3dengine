@@ -134,13 +134,19 @@ struct UnitScope {
     types: HashMap<String, NamedType>,
     funcs: HashMap<String, u32>,
     consts: HashMap<String, ConstSym>,
+    /// Constants whose declaration failed (uses are not reported again).
+    failed_consts: HashSet<String>,
 }
 
 /// A function whose body is checked after all declarations of its unit.
 struct PendingFn<'a> {
     unit: usize,
     decl: &'a FnDecl,
+    /// The function's index, or `None` if its declaration had an error.
     idx: Option<u32>,
+    /// Its signature (declared even when `idx` is `None`, so that the
+    /// body is checked against the written parameter and return types).
+    sig: u32,
     /// `Some((receiver type, mutating))` for methods.
     method: Option<(Type, bool)>,
 }
@@ -197,6 +203,11 @@ struct Checker<'r, C> {
     fn_names_ahead: HashSet<String>,
     /// Same for the root's global variables.
     vars_ahead: HashSet<String>,
+    /// Same for the current unit's constants.
+    consts_ahead: HashSet<String>,
+    /// The function being checked had an error that makes control-flow
+    /// analysis meaningless (e.g. a broken `match`).
+    fn_poisoned: bool,
 
     // Per-function state.
     bindings: HashMap<String, Vec<Binding>>,
@@ -216,6 +227,15 @@ fn plural(n: usize, word: &str) -> String {
         format!("{n} {word}")
     } else {
         format!("{n} {word}s")
+    }
+}
+
+/// `[]` or `{}`: literals whose type comes only from an annotation.
+fn is_empty_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Array(items) => items.is_empty(),
+        ExprKind::Map(entries) => entries.is_empty(),
+        _ => false,
     }
 }
 
@@ -275,6 +295,8 @@ impl<'r, C> Checker<'r, C> {
             building: Vec::new(),
             fn_names_ahead: HashSet::new(),
             vars_ahead: HashSet::new(),
+            consts_ahead: HashSet::new(),
+            fn_poisoned: false,
             bindings: HashMap::new(),
             scopes: Vec::new(),
             next_local: 0,
@@ -361,8 +383,9 @@ impl<'r, C> Checker<'r, C> {
         if e.ty == Type::Int && *target == Type::Float {
             return int_to_float(e);
         }
+        let (want, found) = Type::distinct_names(target, &e.ty);
         let mut d = Diagnostic::error(
-            format!("mismatched types: expected `{target}`, found `{}`", e.ty),
+            format!("mismatched types: expected `{want}`, found `{found}`"),
             e.span,
         );
         d = match (&e.ty, target) {
@@ -493,9 +516,10 @@ impl<'r, C> Checker<'r, C> {
         });
     }
 
-    /// Declares a function (or method) signature. Returns its index, or
-    /// `None` if the name is invalid (the body is still checked).
-    fn declare_fn(&mut self, f: &FnDecl, method: Option<&(Type, bool)>) -> Option<u32> {
+    /// Declares a function (or method) signature. Returns the signature's
+    /// index and whether the name is valid (the body is checked either way,
+    /// against the signature as written).
+    fn declare_fn(&mut self, f: &FnDecl, method: Option<&(Type, bool)>) -> (u32, bool) {
         let name = &f.name.name;
         let mut ok = true;
         if method.is_none() {
@@ -548,9 +572,6 @@ impl<'r, C> Checker<'r, C> {
             Some(t) => self.resolve_type(t).unwrap_or(Type::Unit),
             None => Type::Unit,
         };
-        if !ok {
-            return None;
-        }
         let qualified = match method {
             Some((recv, _)) => format!("{}{recv}.{name}", self.unit().prefix),
             None => format!("{}{name}", self.unit().prefix),
@@ -561,11 +582,11 @@ impl<'r, C> Checker<'r, C> {
             ret,
             name: qualified,
         });
-        if method.is_none() {
+        if method.is_none() && ok {
             let cur = self.cur;
             self.units[cur].funcs.insert(name.clone(), idx);
         }
-        Some(idx)
+        (idx, ok)
     }
 
     fn check_hook(&mut self, f: &FnDecl, idx: u32) -> Option<u32> {
@@ -671,6 +692,9 @@ impl<'r, C> Checker<'r, C> {
         let mut init_expr = None;
         let mut ty = annotated.clone();
         match &g.init {
+            // A failed annotation was reported; `[]`/`{}` cannot be inferred
+            // without it, so say nothing more.
+            Some(e) if annotated.is_none() && g.ty.is_some() && is_empty_literal(e) => {}
             Some(e) => {
                 let t = self.check_expr(e, annotated.as_ref());
                 let t = match &annotated {
@@ -789,11 +813,12 @@ impl<'r, C> Checker<'r, C> {
         self.ret = ret;
         self.fn_name = name.to_string();
         self.in_method = None;
+        self.fn_poisoned = false;
     }
 
     fn check_fn(&mut self, p: &PendingFn<'_>) -> TFunction {
         let f = p.decl;
-        let (params, ret) = match p.idx.and_then(|i| self.funcs.get(i as usize)) {
+        let (params, ret) = match self.funcs.get(p.sig as usize) {
             Some(sig) => (sig.params.clone(), sig.ret.clone()),
             None => {
                 let mut params = vec![None; f.params.len()];
@@ -828,7 +853,7 @@ impl<'r, C> Checker<'r, C> {
             self.declare(&prm.name, ty.clone(), BindingKind::Param);
         }
         let (body, diverges) = self.check_stmts(&f.body.stmts);
-        if p.idx.is_some() && ret != Type::Unit && !diverges {
+        if p.idx.is_some() && ret != Type::Unit && !diverges && !self.fn_poisoned {
             self.error(
                 format!(
                     "function `{}` must return a value of type `{ret}` on all paths",
@@ -992,6 +1017,7 @@ impl<'r, C> Checker<'r, C> {
                 let annotation_failed = ty.is_some() && annotated.is_none();
                 let mut var_ty = annotated.clone();
                 let init_expr = match init {
+                    Some(e) if annotation_failed && is_empty_literal(e) => TExpr::error(e.span),
                     Some(e) => {
                         let t = self.check_expr(e, annotated.as_ref());
                         let t = match &annotated {
@@ -1923,6 +1949,16 @@ impl<'r, C> Checker<'r, C> {
             );
         } else if self.unit().types.contains_key(name) {
             self.error(format!("`{name}` is a type, not a value"), span);
+        } else if self.unit().failed_consts.contains(name) {
+            // Already reported at the constant's declaration.
+        } else if self.consts_ahead.contains(name) {
+            self.push_diag(
+                Diagnostic::error(
+                    format!("constant `{name}` is used before its declaration"),
+                    span,
+                )
+                .with_note("constants are evaluated in source order; move the declaration up"),
+            );
         } else {
             let mut d = Diagnostic::error(format!("unknown variable `{name}`"), span);
             let suggestion = match name {
@@ -1933,7 +1969,21 @@ impl<'r, C> Checker<'r, C> {
                     );
                     None
                 }
-                _ => did_you_mean(name, self.visible_value_names()),
+                _ => {
+                    if let Some(help) = self.missing_import_help(name) {
+                        d = d.with_note(help);
+                        None
+                    } else if let Some(q) = self.imported_member(name, decl::Member::Const) {
+                        d = d.with_note(format!(
+                            "help: did you mean `{q}`? Imported names need their module prefix"
+                        ));
+                        None
+                    } else if let Some(v) = self.variant_named(name) {
+                        Some(v)
+                    } else {
+                        did_you_mean(name, self.visible_value_names())
+                    }
+                }
             };
             self.push_diag(with_suggestion(d, suggestion));
         }
@@ -2135,6 +2185,16 @@ impl<'r, C> Checker<'r, C> {
             return TExpr::error(span);
         }
         let mut d = Diagnostic::error(format!("unknown function `{name}`"), callee.span);
+        if let Some(q) = self.imported_member(name, decl::Member::Func) {
+            d = d.with_note(format!(
+                "help: did you mean `{q}`? Imported names need their module prefix"
+            ));
+            self.push_diag(d);
+            for a in args {
+                let _ = self.check_expr(a, None);
+            }
+            return TExpr::error(span);
+        }
         let mut cands: Vec<&str> = self.unit().funcs.keys().map(String::as_str).collect();
         cands.extend(builtins::BUILTIN_FUNCTIONS);
         cands.extend(self.reg.global_names());
@@ -2280,13 +2340,20 @@ impl<'r, C> Checker<'r, C> {
                 cands.extend(self.unit().imports.keys().map(String::as_str));
                 cands.extend(self.unit().types.keys().map(String::as_str));
                 let suggestion = did_you_mean(module, cands);
-                self.push_diag(with_suggestion(
-                    Diagnostic::error(
-                        format!("unknown variable or module `{module}`"),
-                        receiver.span,
-                    ),
-                    suggestion,
-                ));
+                let d = Diagnostic::error(
+                    format!("unknown variable or module `{module}`"),
+                    receiver.span,
+                );
+                let d = if let Some(help) = self.missing_import_help(module) {
+                    d.with_note(help)
+                } else if suggestion.is_none() {
+                    d.with_note(format!(
+                        "help: if `{module}` is a script, import it with its path in the project: `import \"scripts/{module}.spk\"`"
+                    ))
+                } else {
+                    with_suggestion(d, suggestion)
+                };
+                self.push_diag(d);
                 for a in args {
                     let _ = self.check_expr(a, None);
                 }
@@ -2541,6 +2608,22 @@ fn binop_hint(d: Diagnostic, op: BinaryOp, l: &Type, r: &Type) -> Diagnostic {
         (BinaryOp::Eq | BinaryOp::Ne, Type::Array(_), _) | (BinaryOp::Eq | BinaryOp::Ne, Type::Map(..), _) => {
             d.with_note("arrays and maps cannot be compared with `==`; compare their elements")
         }
+        (BinaryOp::Eq | BinaryOp::Ne, Type::Struct(_) | Type::Enum(_), _) if l == r => {
+            match l.incomparable_part() {
+                Some((path, ty)) => d.with_note(format!(
+                    "`{l}` cannot be compared because `{path}` has type `{ty}`; arrays and maps cannot be compared with `==`, so compare the fields you need"
+                )),
+                None => d,
+            }
+        }
+        (BinaryOp::BitAnd | BinaryOp::BitOr, Type::Bool, Type::Bool) => d.with_note(format!(
+            "help: use `{}` for booleans; `{}` works on `int`s",
+            if op == BinaryOp::BitAnd { "and" } else { "or" },
+            op.symbol()
+        )),
+        (BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr, _, _) => {
+            d.with_note("bitwise operators work on `int`s only")
+        }
         (_, Type::Int, Type::Vec2 | Type::Vec3) | (_, Type::Vec2 | Type::Vec3, Type::Int)
             if op != BinaryOp::Mul && op != BinaryOp::Div =>
         {
@@ -2688,6 +2771,16 @@ pub(crate) fn binop_types(op: BinaryOp, l: &Type, r: &Type) -> Option<(BinOp, Ty
                 _ => None,
             }
         }
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
+            let o = match op {
+                BinaryOp::BitAnd => BinOp::BitAndInt,
+                BinaryOp::BitOr => BinOp::BitOrInt,
+                BinaryOp::BitXor => BinOp::BitXorInt,
+                BinaryOp::Shl => BinOp::ShlInt,
+                _ => BinOp::ShrInt,
+            };
+            (*l == Int && *r == Int).then_some((o, Int, Int, Int))
+        }
         BinaryOp::And | BinaryOp::Or => None,
     }
 }
@@ -2781,6 +2874,12 @@ fn const_binop(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
         (BinOp::MulInt, V::Int(x), V::Int(y)) => V::Int(x.wrapping_mul(*y)),
         (BinOp::DivInt, V::Int(x), V::Int(y)) if *y != 0 => V::Int(x.wrapping_div(*y)),
         (BinOp::RemInt, V::Int(x), V::Int(y)) if *y != 0 => V::Int(x.wrapping_rem(*y)),
+        (BinOp::BitAndInt, V::Int(x), V::Int(y)) => V::Int(x & y),
+        (BinOp::BitOrInt, V::Int(x), V::Int(y)) => V::Int(x | y),
+        (BinOp::BitXorInt, V::Int(x), V::Int(y)) => V::Int(x ^ y),
+        // Out-of-range shift counts are not folded: they fail at run time.
+        (BinOp::ShlInt, V::Int(x), V::Int(y)) if (0..64).contains(y) => V::Int(x << y),
+        (BinOp::ShrInt, V::Int(x), V::Int(y)) if (0..64).contains(y) => V::Int(x >> y),
         (BinOp::AddFloat, V::Float(x), V::Float(y)) => V::Float(x + y),
         (BinOp::SubFloat, V::Float(x), V::Float(y)) => V::Float(x - y),
         (BinOp::MulFloat, V::Float(x), V::Float(y)) => V::Float(x * y),

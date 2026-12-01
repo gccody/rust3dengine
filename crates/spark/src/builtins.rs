@@ -201,6 +201,10 @@ pub(crate) enum Builtin {
     StrEndsWith,
     StrToUpper,
     StrToLower,
+    StrFind,
+    StrSubstring,
+    StrReplace,
+    StrSplit,
     // array methods
     ArrayLen,
     ArrayPush,
@@ -209,6 +213,8 @@ pub(crate) enum Builtin {
     ArrayInsert,
     ArrayRemove,
     ArrayContains,
+    ArrayJoin,
+    ArrayCopy,
     // map methods
     MapLen,
     MapHas,
@@ -218,6 +224,7 @@ pub(crate) enum Builtin {
     MapKeys,
     MapValues,
     MapClear,
+    MapCopy,
     // entity methods
     EntityValid,
 }
@@ -359,6 +366,10 @@ pub(crate) fn method(receiver: &Type, name: &str) -> Option<Sig> {
         (Str, "ends_with") => call(Builtin::StrEndsWith, &[Str], Bool),
         (Str, "to_upper") => call(Builtin::StrToUpper, &[], Str),
         (Str, "to_lower") => call(Builtin::StrToLower, &[], Str),
+        (Str, "find") => call(Builtin::StrFind, &[Str], Int),
+        (Str, "substring") => call(Builtin::StrSubstring, &[Int, Int], Str),
+        (Str, "replace") => call(Builtin::StrReplace, &[Str, Str], Str),
+        (Str, "split") => call(Builtin::StrSplit, &[Str], Type::array(Str)),
         (Type::Array(_), "len") => call(Builtin::ArrayLen, &[], Int),
         (Type::Array(e), "push") => call(Builtin::ArrayPush, &[(**e).clone()], Type::Unit),
         (Type::Array(e), "pop") => call(Builtin::ArrayPop, &[], (**e).clone()),
@@ -366,6 +377,8 @@ pub(crate) fn method(receiver: &Type, name: &str) -> Option<Sig> {
         (Type::Array(e), "insert") => call(Builtin::ArrayInsert, &[Int, (**e).clone()], Type::Unit),
         (Type::Array(e), "remove") => call(Builtin::ArrayRemove, &[Int], (**e).clone()),
         (Type::Array(e), "contains") => call(Builtin::ArrayContains, &[(**e).clone()], Bool),
+        (Type::Array(e), "join") if **e == Str => call(Builtin::ArrayJoin, &[Str], Str),
+        (Type::Array(_), "copy") => call(Builtin::ArrayCopy, &[], receiver.clone()),
         (Type::Map(..), "len") => call(Builtin::MapLen, &[], Int),
         (Type::Map(kv), "has") => call(Builtin::MapHas, std::slice::from_ref(&kv.0), Bool),
         (Type::Map(kv), "get") => {
@@ -376,6 +389,7 @@ pub(crate) fn method(receiver: &Type, name: &str) -> Option<Sig> {
         (Type::Map(kv), "keys") => call(Builtin::MapKeys, &[], Type::array(kv.0.clone())),
         (Type::Map(kv), "values") => call(Builtin::MapValues, &[], Type::array(kv.1.clone())),
         (Type::Map(..), "clear") => call(Builtin::MapClear, &[], Type::Unit),
+        (Type::Map(..), "copy") => call(Builtin::MapCopy, &[], receiver.clone()),
         (Type::Entity, "valid") => call(Builtin::EntityValid, &[], Bool),
         _ => return None,
     })
@@ -465,6 +479,12 @@ impl Builtin {
             B::StrEndsWith => "ends_with",
             B::StrToUpper => "to_upper",
             B::StrToLower => "to_lower",
+            B::StrFind => "find",
+            B::StrSubstring => "substring",
+            B::StrReplace => "replace",
+            B::StrSplit => "split",
+            B::ArrayJoin => "join",
+            B::ArrayCopy | B::MapCopy => "copy",
             B::ArrayPush => "push",
             B::ArrayPop => "pop",
             B::ArrayClear => "clear",
@@ -928,6 +948,98 @@ pub(crate) fn exec(
             };
             meter.alloc(out.len().saturating_sub(text.len()))?;
             make_str(out)?
+        }
+        B::StrFind => {
+            let (hay, needle) = (s(args, 0)?, s(args, 1)?);
+            meter.charge_work(hay.len() + needle.len())?;
+            match hay.find(needle) {
+                Some(byte) => {
+                    Value::Int(i64::try_from(hay[..byte].chars().count()).unwrap_or(i64::MAX))
+                }
+                None => Value::Int(-1),
+            }
+        }
+        B::StrSubstring => {
+            let text = s(args, 0)?;
+            let (start, end) = (int(args, 1)?, int(args, 2)?);
+            meter.charge_work(text.len())?;
+            let count = text.chars().count();
+            let range = usize::try_from(start)
+                .ok()
+                .zip(usize::try_from(end).ok())
+                .filter(|(a, b)| a <= b && *b <= count);
+            let Some((a, b)) = range else {
+                return Err(format!(
+                    "substring range {start}..{end} out of bounds for a string of {count} characters"
+                ));
+            };
+            let out: String = text.chars().skip(a).take(b - a).collect();
+            meter.alloc(out.len())?;
+            make_str(out)?
+        }
+        B::StrReplace => {
+            let (text, from, to) = (s(args, 0)?, s(args, 1)?, s(args, 2)?);
+            if from.is_empty() {
+                return Err("replace: the text to replace must not be empty".to_string());
+            }
+            meter.charge_work(text.len() + from.len())?;
+            let hits = text.matches(from).count();
+            let len =
+                (text.len() - hits * from.len()).saturating_add(hits.saturating_mul(to.len()));
+            check_str_len(len)?;
+            meter.alloc(len)?;
+            make_str(text.replace(from, to))?
+        }
+        B::StrSplit => {
+            let (text, sep) = (s(args, 0)?, s(args, 1)?);
+            if sep.is_empty() {
+                return Err("split: the separator must not be empty".to_string());
+            }
+            meter.charge_work(text.len() + sep.len())?;
+            let parts = text.matches(sep).count() + 1;
+            if parts > MAX_ARRAY_LEN {
+                return Err(format!(
+                    "array too large (the limit is {MAX_ARRAY_LEN} elements)"
+                ));
+            }
+            meter.alloc(
+                parts
+                    .saturating_mul(size_of::<Value>())
+                    .saturating_add(text.len()),
+            )?;
+            Value::array(text.split(sep).map(Value::str).collect())
+        }
+        B::ArrayJoin => {
+            let a = arr(args, 0)?;
+            let sep = s(args, 1)?;
+            let items = a.try_borrow().map_err(|_| borrow_err())?;
+            let mut len = sep.len().saturating_mul(items.len().saturating_sub(1));
+            for v in items.iter() {
+                match v {
+                    Value::Str(p) => len = len.saturating_add(p.len()),
+                    _ => return fault(),
+                }
+            }
+            check_str_len(len)?;
+            meter.charge_work(items.len())?;
+            meter.alloc(len)?;
+            let mut out = String::with_capacity(len);
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(sep);
+                }
+                if let Value::Str(p) = v {
+                    out.push_str(p);
+                }
+            }
+            make_str(out)?
+        }
+        B::ArrayCopy | B::MapCopy => {
+            let v = args.first().ok_or_else(|| TYPE_FAULT.to_string())?;
+            // The copy shares nothing mutable with the original: nested
+            // arrays and maps (also inside structs and enums) are copied.
+            meter.alloc_deep(v)?;
+            v.deep_clone()
         }
         B::ArrayLen => {
             let a = arr(args, 0)?;

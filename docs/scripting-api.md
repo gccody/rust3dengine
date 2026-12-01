@@ -73,6 +73,33 @@ recompiles every script that imports it; running instances keep their state,
 and struct values whose layout changed keep the fields that still exist
 (new fields take their defaults; the log lists what changed).
 
+## Strings, arrays and maps
+
+The full list of builtin methods is in the
+[language reference](spark/spec.md#94-methods). Text and collection helpers
+that game code uses most:
+
+| Call | Result |
+|------|--------|
+| `s.find(sub)` | Character index of the first `sub` in `s`, or `-1`. |
+| `s.substring(start, end)` | Characters `start..end` (end excluded); error unless `0 <= start <= end <= s.len()`. |
+| `s.replace(from, to)` | `s` with every `from` replaced by `to`. |
+| `s.split(sep)` | `[str]` of the parts between the separators. |
+| `parts.join(sep)` | The `[str]` elements joined with `sep`. |
+| `a.copy()`, `m.copy()` | A deep copy of an array or map: changing it never changes the original (assignment shares arrays and maps). |
+| `a & b`, `a \| b`, `a ^ b`, `a << n`, `a >> n` | Bitwise operators on `int`s (layer masks, packed flags); `n` must be in `0..=63`. |
+
+```spark
+let fields = "name=Ada;level=3".split(";")
+var save: {str: str} = {}
+for f in fields {
+    let eq = f.find("=")
+    save[f.substring(0, eq)] = f.substring(eq + 1, f.len())
+}
+var inventory = ["sword", "rope"]
+let snapshot = inventory.copy()      // later pushes to `inventory` do not show up here
+```
+
 ## Messages between entities
 
 Scripts talk to each other with typed messages instead of reading and
@@ -109,7 +136,9 @@ fn on_message(msg: Alarm, from: entity) {
   were sent. Broadcasts reach scripts in ascending entity order. Messages
   sent by `on_message` handlers are delivered in the same frame.
 * Messages to destroyed entities are dropped silently. The value is copied
-  when it is sent, so later changes by the sender are not seen.
+  when it is sent, so later changes by the sender are not seen, and every
+  receiver of a broadcast gets its own copy (one receiver changing an array
+  in the message never affects another).
 * **Budgets:** every `on_message` call has the normal per-hook instruction
   budget; a script can send at most 1024 messages per hook call, and a frame
   processes at most 4096 messages and 16384 deliveries (the rest are dropped

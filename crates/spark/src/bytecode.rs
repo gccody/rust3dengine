@@ -102,6 +102,33 @@ pub(crate) enum Instr {
         a: Reg,
         b: Reg,
     },
+    BitAnd {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    BitOr {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    BitXor {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `a << b`; a runtime error unless `0 <= b <= 63`.
+    Shl {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `a >> b` (arithmetic); a runtime error unless `0 <= b <= 63`.
+    Shr {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
     AddFloat {
         dst: Reg,
         a: Reg,

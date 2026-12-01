@@ -127,6 +127,11 @@ impl OutputBuffer {
 }
 
 /// One entry of a runtime stack trace (innermost first).
+///
+/// Deep traces (a runaway recursion) keep their innermost
+/// [`TRACE_INNER_FRAMES`] and outermost [`TRACE_OUTER_FRAMES`] frames; one
+/// marker frame with an empty `path` and line 0 stands for the frames in
+/// between (`function` reads `"... 992 frames omitted ..."`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceFrame {
     /// Script function name (`util.lerp` for imported functions,
@@ -138,6 +143,33 @@ pub struct TraceFrame {
     pub line: u32,
     /// 1-based column of the active instruction in that function.
     pub col: u32,
+}
+
+/// Innermost frames kept in a [`RuntimeError`] trace.
+pub const TRACE_INNER_FRAMES: usize = 24;
+/// Outermost frames kept in a [`RuntimeError`] trace.
+pub const TRACE_OUTER_FRAMES: usize = 8;
+
+impl TraceFrame {
+    /// `true` for the marker that stands for omitted frames.
+    #[must_use]
+    pub fn is_omission(&self) -> bool {
+        self.path.is_empty() && self.line == 0
+    }
+}
+
+impl fmt::Display for TraceFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_omission() {
+            write!(f, "{}", self.function)
+        } else {
+            write!(
+                f,
+                "at {} ({}:{}:{})",
+                self.function, self.path, self.line, self.col
+            )
+        }
+    }
 }
 
 /// A runtime fault raised by a script (or by a host function it called).
@@ -194,10 +226,7 @@ impl RuntimeError {
             None => format!("runtime error: {}\n", self.message),
         };
         for frame in &self.trace {
-            out.push_str(&format!(
-                "    at {} ({}:{}:{})\n",
-                frame.function, frame.path, frame.line, frame.col
-            ));
+            out.push_str(&format!("    {frame}\n"));
         }
         out
     }
@@ -214,11 +243,7 @@ impl fmt::Display for RuntimeError {
             None => write!(f, "runtime error: {} in {}", self.message, self.path)?,
         }
         for frame in &self.trace {
-            write!(
-                f,
-                "\n    at {} ({}:{}:{})",
-                frame.function, frame.path, frame.line, frame.col
-            )?;
+            write!(f, "\n    {frame}")?;
         }
         Ok(())
     }
@@ -599,6 +624,28 @@ impl Vm {
                 }
                 Instr::MulInt { dst, a, b } => {
                     bin!(dst, a, b, Int, Int, |x, y| Value::Int(x.wrapping_mul(y)));
+                }
+                Instr::BitAnd { dst, a, b } => {
+                    bin!(dst, a, b, Int, Int, |x, y| Value::Int(x & y));
+                }
+                Instr::BitOr { dst, a, b } => {
+                    bin!(dst, a, b, Int, Int, |x, y| Value::Int(x | y));
+                }
+                Instr::BitXor { dst, a, b } => {
+                    bin!(dst, a, b, Int, Int, |x, y| Value::Int(x ^ y));
+                }
+                Instr::Shl { dst, a, b } | Instr::Shr { dst, a, b } => {
+                    let left = matches!(instr, Instr::Shl { .. });
+                    let (x, y) = match (&reg!(a), &reg!(b)) {
+                        (Value::Int(x), Value::Int(y)) => (*x, *y),
+                        _ => fault!(TYPE_FAULT),
+                    };
+                    let Some(n) = u32::try_from(y).ok().filter(|n| *n < 64) else {
+                        fault!(format!(
+                            "shift count {y} out of range (it must be between 0 and 63)"
+                        ));
+                    };
+                    reg!(dst) = Value::Int(if left { x << n } else { x >> n });
                 }
                 Instr::DivInt { dst, a, b } | Instr::RemInt { dst, a, b } => {
                     let is_div = matches!(instr, Instr::DivInt { .. });
@@ -1475,7 +1522,24 @@ fn build_error<C>(
         line: span.map_or(0, |s| s.line),
         col: span.map_or(0, |s| s.col),
     }];
-    for frame in frames.iter().rev() {
+    // Innermost first; the middle of a deep stack is replaced by a marker.
+    let total = frames.len() + 1;
+    let omit = total.saturating_sub(TRACE_INNER_FRAMES + TRACE_OUTER_FRAMES + 1);
+    let omit = if omit > 0 { omit + 1 } else { 0 };
+    for (i, frame) in frames.iter().rev().enumerate() {
+        // Frame `i` here is trace entry `i + 1`.
+        let entry = i + 1;
+        if omit > 0 && (TRACE_INNER_FRAMES..TRACE_INNER_FRAMES + omit).contains(&entry) {
+            if entry == TRACE_INNER_FRAMES {
+                trace.push(TraceFrame {
+                    function: format!("... {omit} frames omitted ..."),
+                    path: String::new(),
+                    line: 0,
+                    col: 0,
+                });
+            }
+            continue;
+        }
         // The saved pc points after the call instruction.
         let (name, fpath, span) = location(frame.func, (frame.pc as usize).saturating_sub(1));
         trace.push(TraceFrame {

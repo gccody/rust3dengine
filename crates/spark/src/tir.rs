@@ -34,6 +34,11 @@ pub(crate) enum BinOp {
     MulInt,
     DivInt,
     RemInt,
+    BitAndInt,
+    BitOrInt,
+    BitXorInt,
+    ShlInt,
+    ShrInt,
     AddFloat,
     SubFloat,
     MulFloat,
@@ -199,8 +204,8 @@ impl TPlace {
 pub(crate) struct TEnumArm {
     /// Variant tags this arm handles.
     pub(crate) tags: Vec<u32>,
-    /// `(local, payload index)` bindings.
-    pub(crate) bindings: Vec<(LocalId, u16)>,
+    /// `(local, payload index)` bindings, per tag (parallel to `tags`).
+    pub(crate) bindings: Vec<Vec<(LocalId, u16)>>,
     pub(crate) body: Vec<TStmt>,
 }
 
