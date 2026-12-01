@@ -4,9 +4,11 @@
 //! lighting, cascaded shadow maps, SSAO, bloom, ACES/AgX tonemapping and debug lines.
 //!
 //! The renderer is decoupled from the ECS. Every frame the runtime describes the scene with a
-//! [`FrameDesc`] (camera, lights, draw items with inline materials, debug lines and
-//! [`RenderSettings`]) and calls [`Renderer::render`] (any texture view of the renderer's
-//! output format) or [`Renderer::render_to_rgba`] (headless readback).
+//! [`FrameDesc`] (camera, lights, draw items with inline materials, debug lines, joint
+//! palettes and morph weights of deformed draws, and [`RenderSettings`]) and calls
+//! [`Renderer::render`] (any texture view of the renderer's output format) or
+//! [`Renderer::render_to_rgba`] (headless readback). Skinning and morph targets run in the
+//! vertex shader, so the renderer never needs to know about skeletons or animation clips.
 //!
 //! See `docs/renderer.md` in the repository for the render graph and pass descriptions.
 

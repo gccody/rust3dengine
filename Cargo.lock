@@ -995,6 +995,7 @@ dependencies = [
  "anyhow",
  "egui",
  "egui-wgpu",
+ "ember-animation",
  "ember-audio",
  "ember-core",
  "ember-physics",

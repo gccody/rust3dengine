@@ -329,3 +329,96 @@ fn hidden_asset_paths_are_refused() {
     assert!(core.write_asset_text("../outside.txt", "x").is_err());
     assert!(core.write_asset_text("data/ok.txt", "x").is_ok());
 }
+
+#[test]
+fn animation_import_preview_and_state() {
+    use ember_runtime::core::Animator;
+    use ember_runtime::core::glam::Quat;
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    core.write_asset_bytes("assets/models/arm.glb", &glb)
+        .unwrap();
+    let root = core
+        .import_model(
+            "assets/models/arm.glb",
+            None,
+            Some(Transform::from_translation(Vec3::X)),
+        )
+        .unwrap();
+    assert_eq!(core.history.undo_label(), Some("Import arm.glb"));
+    assert_eq!(
+        core.world.get::<Transform>(root).unwrap().translation,
+        Vec3::X
+    );
+    assert!(
+        core.import_model("assets/models/missing.glb", None, None)
+            .is_err()
+    );
+    assert!(
+        core.import_model("assets/models/arm.glb", Some(EntityId(9999)), None)
+            .is_err()
+    );
+
+    let clips = core.animation_clips(root).unwrap();
+    let names: Vec<&str> = clips["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["wave", "bend", "walk"]);
+    assert_eq!(clips["clips"][0]["duration"], 2.0);
+
+    // Edit mode: an undoable pose.
+    let bone1 = core.world.get::<Animator>(root).unwrap().nodes[1];
+    let rest = *core.world.get::<Transform>(bone1).unwrap();
+    let r = core.preview_animation(root, Some("wave"), 1.0).unwrap();
+    assert_eq!(r["playing"], false);
+    let posed = core.world.get::<Transform>(bone1).unwrap().rotation;
+    assert!(posed.dot(Quat::from_rotation_z(45f32.to_radians())).abs() > 0.9999);
+    assert!(core.dirty);
+    assert_eq!(
+        core.undo().unwrap().as_deref(),
+        Some("Preview wave at 1.00s")
+    );
+    assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);
+    core.preview_animation(root, Some("bend"), 0.5).unwrap();
+    core.preview_animation(root, None, 0.0).unwrap();
+    assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);
+
+    // Bad input is an error, never a panic.
+    assert!(core.preview_animation(root, Some("nope"), 0.0).is_err());
+    assert!(
+        core.preview_animation(root, Some("wave"), f32::NAN)
+            .is_err()
+    );
+    let plain = core.create_entity("Plain", None, None).unwrap();
+    assert!(core.animation_clips(plain).is_err());
+    assert!(core.animation_clips(EntityId(9999)).is_err());
+    assert!(matches!(
+        core.animation_state(root),
+        Err(EditorError::State(_))
+    ));
+
+    // Play mode: the running animator is seeked.
+    core.start_play().unwrap();
+    let state = core.animation_state(root).unwrap();
+    assert_eq!(state["playing"], false);
+    assert!(
+        core.preview_animation(root, None, 0.0).is_err(),
+        "clip required"
+    );
+    core.preview_animation(root, Some("bend"), 0.5).unwrap();
+    core.step(15, 1.0 / 60.0).unwrap();
+    let state = core.animation_state(root).unwrap();
+    let clip = &state["layers"][0]["clips"][0];
+    assert_eq!(clip["clip"], "bend");
+    assert!(
+        (clip["time"].as_f64().unwrap() - 0.75).abs() < 1e-3,
+        "{clip}"
+    );
+    assert_eq!(state["playing"], true);
+    assert_eq!(core.log.error_count(), 0, "{:?}", core.log.since(0));
+    core.stop_play();
+}

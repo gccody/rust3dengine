@@ -11,4 +11,12 @@ CrateSmall) are produced by `crates/ember-renderer/src/samples.rs`. A unit test
 (`samples::tests::shipped_sample_matches_generator`) verifies that this file is byte-identical
 to the generator output.
 
+rigged_arm.glb, morph_cube.glb
+==============================
+
+Provenance: generated procedurally by the Ember engine itself (same command). The skinned
+three-bone arm (with vertex colors and the clips "wave", "bend" and "walk") and the morph-target
+cube (targets "inflate" and "stretch", clip "pulse") come from `rigged_arm_glb` and
+`morph_cube_glb` in `crates/ember-renderer/src/samples.rs`; the same unit test checks them.
+
 License: same as the Ember engine (MIT OR Apache-2.0).

@@ -67,6 +67,9 @@ pub struct Playback {
     /// Signed clip-time advance of the last [`AnimationPlayer::advance`] (before wrapping;
     /// zero after a seek or once a non-looping clip has finished).
     pub last_delta: f32,
+    /// The clip runs backwards (its speed times the player's time step is negative), so a
+    /// non-looping clip finishes at its start.
+    pub reversed: bool,
 }
 
 impl Playback {
@@ -79,6 +82,7 @@ impl Playback {
             weight,
             prev_time: 0.0,
             last_delta: 0.0,
+            reversed: speed < 0.0,
         }
     }
 
@@ -87,14 +91,18 @@ impl Playback {
     #[must_use]
     pub fn finished(&self, duration: f32) -> bool {
         !self.looping
-            && ((self.speed >= 0.0 && self.time >= duration)
-                || (self.speed < 0.0 && self.time <= 0.0))
+            && ((!self.reversed && self.time >= duration) || (self.reversed && self.time <= 0.0))
     }
 
     fn advance(&mut self, dt: f32, duration: f32) {
         self.prev_time = self.time;
         let delta = dt * self.speed;
-        if !delta.is_finite() || delta == 0.0 || duration <= 0.0 || self.finished(duration) {
+        if !delta.is_finite() || delta == 0.0 || duration <= 0.0 {
+            self.last_delta = 0.0;
+            return;
+        }
+        self.reversed = delta < 0.0;
+        if self.finished(duration) {
             self.last_delta = 0.0;
             return;
         }
@@ -273,10 +281,11 @@ impl Layer {
         self.fade = None;
     }
 
-    /// Advances every playback by `dt` seconds (already scaled by any global speed) and the
-    /// crossfade by `dt`. Playbacks whose clip index is not in `clips` are dropped.
+    /// Advances every playback by `dt` seconds (already scaled by any global speed; negative
+    /// plays backwards) and the crossfade by `|dt|`. Playbacks whose clip index is not in
+    /// `clips` are dropped.
     pub fn advance(&mut self, dt: f32, clips: &[Clip]) {
-        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let dt = if dt.is_finite() { dt } else { 0.0 };
         let duration = |p: &Playback| clips.get(p.clip).map(Clip::duration);
         if self.current.as_ref().is_some_and(|p| duration(p).is_none()) {
             self.current = None;
@@ -293,7 +302,7 @@ impl Layer {
             }
         }
         if let Some(fade) = &mut self.fade {
-            fade.elapsed += dt;
+            fade.elapsed += dt.abs();
             let progress = (fade.elapsed / fade.duration).clamp(0.0, 1.0);
             if progress >= 1.0 {
                 self.fade = None;
@@ -424,6 +433,23 @@ mod tests {
         p.advance(3.0, &clips);
         assert_eq!(p.layer(0).unwrap().current().unwrap().time, 0.0);
         assert!(!p.is_playing(&clips));
+        // So does a forward clip advanced with a negative step (a negative global speed),
+        // and crossfades still progress.
+        p.layer_mut(0).unwrap().play(1, false, 1.0);
+        p.layer_mut(0).unwrap().current_mut().unwrap().time = 1.5;
+        p.layer_mut(0).unwrap().crossfade(0, 1.0, false, 1.0);
+        p.layer_mut(0).unwrap().current_mut().unwrap().time = 0.75;
+        p.advance(-0.5, &clips);
+        let layer = p.layer(0).unwrap();
+        assert_eq!(layer.current().unwrap().time, 0.25);
+        assert!(layer.current().unwrap().reversed);
+        assert!((layer.current().unwrap().weight - 0.5).abs() < 1e-6);
+        p.advance(-1.0, &clips);
+        let cur = p.layer(0).unwrap().current().unwrap();
+        assert_eq!(cur.time, 0.0);
+        assert!(cur.finished(1.0));
+        p.advance(-1.0, &clips);
+        assert_eq!(p.layer(0).unwrap().current().unwrap().last_delta, 0.0);
     }
 
     #[test]

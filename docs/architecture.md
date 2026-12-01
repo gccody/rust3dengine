@@ -9,15 +9,15 @@ dependencies. Lower layers never know about higher ones.
                 └──────┬───────┘
                        │
                 ┌──────▼────────┐
-                │ ember-runtime │  game loop, Spark bindings, scene renderer bridge,
-                └┬───┬───┬───┬──┘  player binary, game export
-                 │   │   │   │
-   ┌─────────────┘   │   │   └──────────────┐
-   │          ┌──────┘   └──────┐           │
-┌──▼─────┐ ┌──▼──────────┐ ┌────▼────────┐ ┌▼───────────┐
-│ spark  │ │ember-physics│ │ ember-audio │ │ember-render│
-│(script)│ │  (rapier3d) │ │   (kira)    │ │  (wgpu)    │
-└────────┘ └──────┬──────┘ └─────────────┘ └────────────┘
+                │ ember-runtime │  game loop, Spark bindings, animation system,
+                └┬───┬───┬───┬─┬┘  scene renderer bridge, player binary, export
+                 │   │   │   │ └───────────────────────┐
+   ┌─────────────┘   │   │   └──────────────┐          │
+   │          ┌──────┘   └──────┐           │          │
+┌──▼─────┐ ┌──▼──────────┐ ┌────▼────────┐ ┌▼───────────┐ ┌▼────────────────┐
+│ spark  │ │ember-physics│ │ ember-audio │ │ember-render│ │ ember-animation │
+│(script)│ │  (rapier3d) │ │   (kira)    │ │  (wgpu)    │ │  (clips, poses) │
+└────────┘ └──────┬──────┘ └─────────────┘ └────────────┘ └─────────────────┘
                   │
             ┌─────▼──────┐
             │ ember-core │  ECS world, components, scenes, prefabs, input,
@@ -30,7 +30,8 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders with rapier, events, queries. |
 | `ember-audio` | kira | Clips, voices, spatial tracks; silent fallback without a device. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL/CSM/SSAO/bloom/tonemap renderer. Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL/CSM/SSAO/bloom/tonemap renderer with GPU skinning and morph targets; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-runtime` | all of the above, winit | `Simulation` (the game loop), Spark bindings, `SceneRenderer`, `ember-player`, export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
@@ -44,14 +45,32 @@ dependencies. Lower layers never know about higher ones.
 3. `on_update(dt)` for every script instance (stable entity-id order).
 4. Lifecycle: instances are created (and `on_start` runs) for new `Script`
    components; entities destroyed via `world.destroy` run `on_destroy` and are
-   despawned; a requested scene change is applied.
-5. Global transforms recomputed; audio listener and spatial voices follow
+   despawned.
+5. Animation (`animation::update`): every `Animator` advances by `dt` (entity-id
+   order), crossed event markers call `on_animation_event(name)`, root motion
+   moves the animator entity and the blended pose is written into the bound
+   entities' `Transform`s and `MorphWeights` (a lifecycle pass follows when
+   events fired).
+6. Global transforms recomputed; audio listener and spatial voices follow
    their entities.
-6. Input edge state is cleared.
+7. Input edge state is cleared; a requested scene change is applied.
 
 The renderer is driven separately by whoever owns the window (player or
 editor): `SceneRenderer` extracts draws, lights and debug lines from the
-world and submits a `FrameDesc`.
+world and submits a `FrameDesc`. For skinned meshes (`Skin` component) it
+builds the joint palette from the joint entities' world transforms and the
+asset's inverse bind matrices; morphed meshes pass their `MorphWeights`.
+
+## Animation
+
+Clips stay in the glTF asset: an `Animator` references its `source` and binds
+each glTF node index to an entity (`nodes`), a `Skin` lists its joint
+entities. Model instantiation fills both in. Playback state (clip times,
+layers, crossfades) is owned by the running game (`GameState::animation`), so
+saving a scene never captures a half-played clip and script hot reload never
+resets one. Clip math lives in `ember-animation` and is unit-tested in
+isolation; `ember-renderer` imports raw keyframes and deforms vertices but
+never sees clips, and the runtime glues the two together.
 
 ## Ownership & borrowing model
 

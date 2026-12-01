@@ -44,6 +44,94 @@ fn call(c: &mut RpcClient, method: &str, params: Value) -> Value {
 }
 
 #[test]
+fn agent_imports_and_animates_a_rigged_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    let b64 = ember_runtime::renderer::glb::encode_base64(&glb);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "assets/models/arm.glb", "base64": b64}),
+        );
+        let root = call(
+            &mut c,
+            "model.import",
+            json!({"path": "assets/models/arm.glb", "position": [0.0, 0.0, -2.0]}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let clips = call(&mut c, "animation.clips", json!({"id": root}));
+        assert_eq!(clips["clips"].as_array().unwrap().len(), 3);
+        // Event markers and autoplay are plain component edits.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": root, "component": "animator", "value": {
+                "autoplay": "wave",
+                "events": [{"clip": "wave", "name": "peak", "time": 1.0}],
+            }}),
+        );
+        let clips = call(&mut c, "animation.clips", json!({"id": root}));
+        assert_eq!(clips["clips"][0]["events"][0]["name"], "peak");
+        // Edit-mode preview, undone.
+        let r = call(
+            &mut c,
+            "animation.preview",
+            json!({"id": root, "clip": "wave", "time": 1.0}),
+        );
+        assert_eq!(r["playing"], false);
+        assert!(
+            call(&mut c, "history.undo", json!({}))["undone"]
+                .as_str()
+                .unwrap()
+                .starts_with("Preview wave")
+        );
+        // Errors are reported as RPC errors.
+        let err = c
+            .call("animation.preview", json!({"id": root, "clip": "nope"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        assert!(
+            err.message.contains("available: wave, bend, walk"),
+            "{err:?}"
+        );
+        let err = c
+            .call("animation.preview", json!({"id": root, "time": "soon"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        let err = c
+            .call("animation.state", json!({"id": root}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR, "not playing yet");
+
+        // Play mode: autoplay runs, play.step advances deterministically.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 30}));
+        let state = call(&mut c, "animation.state", json!({"id": root}));
+        assert_eq!(state["playing"], true);
+        let clip = &state["layers"][0]["clips"][0];
+        assert_eq!(clip["clip"], "wave");
+        assert!((clip["time"].as_f64().unwrap() - 0.5).abs() < 1e-3);
+        call(
+            &mut c,
+            "animation.preview",
+            json!({"id": root, "clip": "walk", "time": 0.25}),
+        );
+        let state = call(&mut c, "animation.state", json!({"id": root}));
+        assert_eq!(state["layers"][0]["clips"][0]["clip"], "walk");
+        call(&mut c, "play.stop", json!({}));
+    });
+}
+
+#[test]
 fn agent_builds_and_plays_a_game() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = EditorCore::open(dir.path(), true).unwrap();

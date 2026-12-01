@@ -12,8 +12,9 @@ contributor. Read it before changing code.
 | `crates/spark` (package `spark-lang`, lib `spark`) | Spark lexer → parser → type checker → register bytecode → VM. Engine-agnostic |
 | `crates/ember-physics` | rapier3d integration (sync, step, write-back, events, queries) |
 | `crates/ember-audio` | kira playback + spatial voices, silent fallback |
-| `crates/ember-renderer` | wgpu PBR renderer (IBL, CSM+PCF, SSAO, bloom, ACES/AgX), glTF import. No ECS knowledge |
-| `crates/ember-runtime` | `Simulation` game loop, Spark bindings (`bindings.rs`), `SceneRenderer` bridge, `ember-player`, export |
+| `crates/ember-renderer` | wgpu PBR renderer (IBL, CSM+PCF, SSAO, bloom, ACES/AgX, GPU skinning and morph targets), glTF import. No ECS knowledge |
+| `crates/ember-animation` | Engine-agnostic animation: clips, sampling, layered players, crossfades, blending, events, root motion, joint palettes, easing. Depends only on glam |
+| `crates/ember-runtime` | `Simulation` game loop, Spark bindings (`bindings.rs`, `bindings_animation.rs`), animation system (`animation.rs`), `SceneRenderer` bridge, `ember-player`, export |
 | `crates/ember-editor` | `EditorCore`, undo history, gizmos, egui GUI, JSON-RPC server, headless mode, `ember-ctl` |
 | `projects/sandbox` | The test scene exercising every feature (`scripts/api_test.spk` checks the whole API) |
 | `projects/tetris` | Complete example game written in Spark (played headless by `crates/ember-runtime/tests/tetris.rs`) |
@@ -25,8 +26,8 @@ contributor. Read it before changing code.
 | `.claude/skills/` | Task-specific playbooks (development, Spark scripting, building games through the editor API) |
 
 Dependency direction is strictly downward (editor → runtime → {spark, physics,
-audio, renderer} → core). `ember-renderer` and `spark` must never depend on
-other Ember crates. See `docs/architecture.md`.
+audio, renderer, animation} → core). `ember-renderer`, `ember-animation` and
+`spark` must never depend on other Ember crates. See `docs/architecture.md`.
 
 ## Commands
 

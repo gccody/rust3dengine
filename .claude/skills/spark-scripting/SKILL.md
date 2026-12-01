@@ -20,7 +20,8 @@ var hits = 0                         // per-entity mutable state (type inferred)
 let MAX = 10                         // immutable
 
 fn on_update(dt: float) {            // hooks: on_start, on_update(dt), on_fixed_update(dt),
-    var dir = vec3(0, 0, 0)          //        on_collision(other), on_collision_end(other), on_destroy
+    var dir = vec3(0, 0, 0)          //        on_collision(other), on_collision_end(other), on_destroy,
+                                     //        on_animation_event(name)
     if input.key_down("W") { dir.z -= 1.0 } else if input.key_down("S") { dir.z += 1.0 }
     if dir.length() > 0.0 { self.position += dir.normalized() * speed * dt }
     for i in 0..MAX { }              // int range, end exclusive; also `for x in array`
@@ -64,6 +65,10 @@ physics.raycast(origin, dir, dist) -> bool, then hit_entity() hit_point() hit_no
 physics.raycast_from(self, ...)  physics.overlap_sphere(c, r)  physics.set_gravity(g)
 audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()
 scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  print(...)
+model.play_animation("walk")  crossfade_animation("run", 0.25)  play_animation_layer(1, "wave", false, 0.2)
+animation_time / animation_speed (properties)  animation_clip()  animation_playing()  animation_clips()
+add_animation_event("walk", "step", 0.4) -> fn on_animation_event(name: str)  set_morph_weight(i, w)
+tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, "sine_in_out")
 ```
 
 ## Patterns
@@ -110,3 +115,7 @@ scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  pri
   it in its own `on_update` (one place for armor, flashes and death).
 * `visible` and `emissive` affect only the entity's own mesh; loop over
   `children()` for multi-part models.
+* Animation methods go on the entity with the `animator` (the model's root
+  returned by `world.spawn_model`), not on a bone or mesh child. Clips
+  overwrite the bones they animate after `on_update`; drive other bones
+  yourself, or set a layer weight to blend.
