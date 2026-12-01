@@ -508,7 +508,8 @@ fn physics_lab_results() {
     check(lab_probe.get_float("last_impulse") > 0.0, "on_contact impulse")
     check(lab_probe.get_vec3("last_normal").y > 0.9, "on_contact normal points towards self")
     check(lab_probe.get_entity("last_other") == lab_floor, "on_contact other")
-    check(near(lab_probe.get_vec3("last_point").y, 0.0) or lab_probe.get_vec3("last_point").y < 0.1, "on_contact point")
+    check(math.abs(lab_probe.get_vec3("last_point").y) < 0.1, "on_contact point")
     check(lab_probe.render_position.distance(lab_probe.world_position) < 0.5, "render_position")
-    check(near(lab_probe.render_rotation.normalized().to_euler().length(), lab_probe.render_rotation.to_euler().length()), "render_rotation")
+    let drawn_fwd = lab_probe.render_rotation * vec3(0, 0, -1)
+    check(drawn_fwd.dot(lab_probe.rotation * vec3(0, 0, -1)) > 0.9, "render_rotation")
 }

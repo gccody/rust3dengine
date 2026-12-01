@@ -627,7 +627,8 @@ pub struct Collider {
     pub mask: u32,
     /// `on_contact` fires when the contact force between this collider and
     /// another rises above this value (N, the smaller threshold of the pair
-    /// wins); `0` reports every new impact.
+    /// wins); `0` reports every new impact. Raise it to ignore the light
+    /// touches of resting, jittering contacts.
     pub contact_force_threshold: f32,
 }
 

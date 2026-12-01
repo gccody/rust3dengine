@@ -11,7 +11,7 @@
 //! pose is read from the ECS, not from rapier, so several moves in one frame
 //! compose correctly.
 
-use ember_core::glam::{Quat, Vec3};
+use ember_core::glam::Vec3;
 use ember_core::{CharacterController, Collider, EntityId, MeshCollider, Transform, World};
 use rapier3d::control::{
     CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController,
@@ -20,9 +20,8 @@ use rapier3d::prelude as rp;
 
 use crate::convert::{from_rp, pose, to_rp};
 use crate::error::PhysicsError;
-use crate::queries::QueryOptions;
 use crate::shapes::primitive_shape;
-use crate::{Physics, body_entity_for};
+use crate::{Physics, body_entity_for, sanitized_rotation};
 
 /// The `dt` handed to rapier's `move_shape`. Rapier uses it only to drag
 /// the character along with kinematic bodies it bumps into during the
@@ -262,9 +261,13 @@ impl Physics {
         }
         let rotation = rotation.normalize();
         let shape = primitive_shape(&collider.shape, scale);
-        let shape_rotation = (rotation * collider.rotation.normalize()).normalize();
-        let offset = rotation * (collider.offset * scale);
-        let start = translation + offset;
+        let shape_rotation = (rotation * sanitized_rotation(collider.rotation)).normalize();
+        let offset = if collider.offset.is_finite() {
+            collider.offset
+        } else {
+            Vec3::ZERO
+        };
+        let start = translation + rotation * (offset * scale);
 
         // Ride the platform: add the motion of the ground point.
         let mut desired = velocity * dt;
@@ -371,20 +374,9 @@ impl Physics {
             contact: end,
         };
         let probe = settings.offset.max(1e-4) * 2.0 + settings.snap_to_ground.max(0.0) + 0.05;
-        let options = QueryOptions {
-            mask: collider.mask,
-            exclude: Some(id),
-            include_sensors: false,
-        };
-        if let Some(hit) = self.cast_query_shape(
-            &shape,
-            end,
-            shape_rotation,
-            -up,
-            probe,
-            &options,
-            own_body_handle,
-        ) {
+        if let Some(hit) =
+            self.cast_shared_shape(&shape, &pose(end, shape_rotation), -up, probe, filter)
+        {
             let slope = hit.normal.angle_between(up).to_degrees();
             state.sliding = slope > settings.min_slide_degrees.clamp(0.0, 90.0) && slope < 89.0;
             if movement.grounded
@@ -415,64 +407,5 @@ impl Physics {
     /// moving (non-fixed) body.
     pub fn character_platform(&self, id: EntityId) -> Option<EntityId> {
         self.characters.get(&id).and_then(|s| s.platform)
-    }
-
-    /// Sweeps an already built shape (used for the ground probe, which must
-    /// also skip the character's own body when its collider sits on a
-    /// child entity).
-    #[allow(clippy::too_many_arguments)]
-    fn cast_query_shape(
-        &self,
-        shape: &rp::SharedShape,
-        origin: Vec3,
-        rotation: Quat,
-        direction: Vec3,
-        max_distance: f32,
-        options: &QueryOptions,
-        exclude_body: Option<rp::RigidBodyHandle>,
-    ) -> Option<crate::RayHit> {
-        let mask = options.mask;
-        let layer_test = move |_: rp::ColliderHandle, c: &rp::Collider| {
-            c.collision_groups().memberships.bits() & mask != 0
-        };
-        let mut filter = rp::QueryFilter::default()
-            .exclude_sensors()
-            .predicate(&layer_test);
-        if let Some(h) = exclude_body {
-            filter = filter.exclude_rigid_body(h);
-        }
-        if let Some(h) = options
-            .exclude
-            .and_then(|e| self.colliders.get(&e))
-            .and_then(|c| c.handle)
-        {
-            filter = filter.exclude_collider(h);
-        }
-        let cast = rapier3d::parry::query::ShapeCastOptions {
-            max_time_of_impact: max_distance,
-            target_distance: 0.0,
-            stop_at_penetration: true,
-            compute_impact_geometry_on_penetration: true,
-        };
-        let (handle, hit) = self.world.cast_shape(
-            &pose(origin, rotation),
-            to_rp(direction),
-            &**shape,
-            cast,
-            filter,
-        )?;
-        let entity = *self.collider_entities.get(&handle)?;
-        let body = self
-            .colliders
-            .get(&entity)
-            .and_then(|c| c.body)
-            .unwrap_or(entity);
-        Some(crate::RayHit {
-            entity,
-            body,
-            point: from_rp(hit.witness1),
-            normal: from_rp(hit.normal1),
-            distance: hit.time_of_impact,
-        })
     }
 }

@@ -342,3 +342,99 @@ fn physics_problems_are_logged_once() {
     let hull = sim.state.world.find_by_name("Hull").unwrap();
     assert!(sim.state.physics.has_collider(hull));
 }
+
+/// Each case is one bad call; it must become a located script error (the
+/// game keeps running) rather than reaching the simulation.
+const BAD_CALLS: &str = r#"
+export var case: int = 0
+fn on_start() {
+    let none = world.find("nobody")
+    let all = physics.mask("all")
+    let down = vec3(0, -1, 0)
+    if case == 0 { physics.raycast_masked(vec3(0, 5, 0), down, 10.0, -1) }
+    if case == 1 { physics.raycast_masked(vec3(0, 5, 0), vec3(0, 0, 0), 10.0, all) }
+    if case == 2 { physics.sphere_cast(vec3(0, 5, 0), -1.0, down, 10.0, all) }
+    if case == 3 { physics.box_cast(vec3(0, 5, 0), vec3(1, 0, 1), quat.identity(), down, 10.0, all) }
+    if case == 4 { physics.hit_point_at(3) }
+    if case == 5 { physics.layer("nope") }
+    if case == 6 { self.add_ball_joint(self, vec3(0, 0, 0)) }
+    if case == 7 { self.add_mesh_collider("trimesh") }
+    if case == 8 { self.add_heightfield_collider(2, 2, [0.0, 1.0], vec3(1, 1, 1)) }
+    if case == 9 { self.move_and_slide(vec3(1, 0, 0), 0.016) }
+    if case == 10 { self.set_joint_limits(1.0, -1.0) }
+    if case == 11 { self.collision_layers = 2 }
+    if case == 12 { self.set_mass(-1.0) }
+    if case == 13 { physics.raycast_all(vec3(0, 5, 0), down, 1.0 / 0.0, all) }
+    if case == 14 { self.add_mesh_collider("sphere") }
+    if case == 15 { self.add_distance_joint(none, vec3(0, 0, 0), vec3(0, 1, 0), 2.0, 1.0) }
+    if case == 16 { physics.overlap_capsule(vec3(0, 0, 0), 1.0, 0.0, quat.identity(), all) }
+}
+"#;
+
+#[test]
+fn bad_physics_calls_are_script_errors() {
+    let expected = [
+        "layer mask must be between 0 and 4294967295",
+        "direction must not be zero",
+        "radius must be positive",
+        "half extents must be positive",
+        "hit index 3 is out of range",
+        "unknown collision layer `nope`",
+        "cannot connect an entity to itself",
+        "has no mesh to build a collider from",
+        "needs 4 heights, got 2",
+        "has no character_controller component",
+        "min limit 1 exceeds max limit -1",
+        "has no collider",
+        "mass must not be negative",
+        "max distance must be finite",
+        "unknown mesh collider kind `sphere`",
+        "min distance 2 exceeds max distance 1",
+        "radius must be positive",
+    ];
+    let mut sim = sim_with(
+        |w| {
+            for i in 0..expected.len() {
+                let e = w.spawn_named(format!("Case {i}"));
+                w.insert(e, Transform::default()).unwrap();
+                w.insert(e, RigidBody::default()).unwrap();
+                if i == 10 {
+                    // A hinge, so there is a joint to set limits on.
+                    w.insert(
+                        e,
+                        ember_runtime::core::Joint {
+                            kind: ember_runtime::core::JointKind::Hinge {
+                                axis: Vec3::Y,
+                                limits: None,
+                                motor: Default::default(),
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                }
+                let mut script = Script::new("scripts/bad.spk");
+                script.fields.insert(
+                    "case".into(),
+                    ember_runtime::core::FieldValue::Int(i as i64),
+                );
+                w.insert(e, script).unwrap();
+            }
+        },
+        &[("scripts/bad.spk", BAD_CALLS)],
+        &SimulationSettings::default(),
+    );
+    sim.start();
+    sim.step_frames(3, 1.0 / 60.0);
+    let errs = errors(&sim);
+    for (i, msg) in expected.iter().enumerate() {
+        let id = sim.state.world.find_by_name(&format!("Case {i}")).unwrap();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains(&format!("entity {id}:")) && e.contains(msg)),
+            "case {i}: no error containing `{msg}`:\n{errs:#?}"
+        );
+    }
+    let script_errors = errs.iter().filter(|e| e.contains("bad.spk")).count();
+    assert_eq!(script_errors, expected.len(), "{errs:#?}");
+}

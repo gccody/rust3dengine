@@ -272,16 +272,30 @@ impl Physics {
         }
         let shape = shape.build()?;
         let shape_pose = pose(origin, rotation.normalize());
+        self.with_filter(options, |filter| {
+            self.cast_shared_shape(&shape, &shape_pose, dir, max_distance, filter)
+        })
+    }
+
+    /// Sweeps a built shape with an already assembled filter. A shape that
+    /// starts overlapping a collider hits it at distance 0.
+    pub(crate) fn cast_shared_shape(
+        &self,
+        shape: &rp::SharedShape,
+        shape_pose: &rp::Pose,
+        direction: Vec3,
+        max_distance: f32,
+        filter: rp::QueryFilter<'_>,
+    ) -> Option<RayHit> {
         let cast_options = ShapeCastOptions {
             max_time_of_impact: max_distance,
             target_distance: 0.0,
             stop_at_penetration: true,
             compute_impact_geometry_on_penetration: true,
         };
-        let (handle, hit) = self.with_filter(options, |filter| {
+        let (handle, hit) =
             self.world
-                .cast_shape(&shape_pose, to_rp(dir), &*shape, cast_options, filter)
-        })?;
+                .cast_shape(shape_pose, to_rp(direction), &**shape, cast_options, filter)?;
         self.hit_from(
             handle,
             from_rp(hit.witness1),

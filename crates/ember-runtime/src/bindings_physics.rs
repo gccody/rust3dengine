@@ -742,7 +742,7 @@ fn register_joints(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let anchor = finite3(vec3(a, 2)?, "anchor")?;
             let target_anchor = finite3(vec3(a, 3)?, "target anchor")?;
             let min = non_negative(float(a, 4)?, "min distance")?;
-            let max = non_negative(float(a, 5)?, "max distance")?;
+            let max = positive(float(a, 5)?, "max distance")?;
             if min > max {
                 return Err(format!("min distance {min} exceeds max distance {max}"));
             }
@@ -805,8 +805,8 @@ fn register_joints(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     Ok(())
                 }
                 JointKind::Distance { min: lo, max: hi } => {
-                    if min < 0.0 {
-                        return Err("distance limits must not be negative".into());
+                    if min < 0.0 || max <= 0.0 {
+                        return Err("distance limits need min >= 0 and max > 0".into());
                     }
                     *lo = min;
                     *hi = max;
@@ -1038,19 +1038,24 @@ fn register_mesh_colliders(r: &mut HostRegistry<GameState>) -> Result<(), String
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
-            let mesh = s
-                .world
-                .get::<MeshRenderer>(id)
-                .map(|m| m.mesh.clone())
-                .ok_or_else(|| format!("entity {id} has no mesh to build a collider from"))?;
-            let shape = match string(a, 1)? {
-                "trimesh" => MeshColliderShape::TriMesh { mesh },
-                "convex" => MeshColliderShape::ConvexHull { mesh },
+            let convex = match string(a, 1)? {
+                "trimesh" => false,
+                "convex" => true,
                 other => {
                     return Err(format!(
                         "unknown mesh collider kind `{other}` (expected trimesh or convex)"
                     ));
                 }
+            };
+            let mesh = s
+                .world
+                .get::<MeshRenderer>(id)
+                .map(|m| m.mesh.clone())
+                .ok_or_else(|| format!("entity {id} has no mesh to build a collider from"))?;
+            let shape = if convex {
+                MeshColliderShape::ConvexHull { mesh }
+            } else {
+                MeshColliderShape::TriMesh { mesh }
             };
             s.world
                 .insert(id, MeshCollider { shape })

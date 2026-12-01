@@ -400,3 +400,18 @@ fn deterministic_with_every_feature() {
     assert_eq!(ia, ib);
     assert!(ia > 0);
 }
+
+#[test]
+fn nan_in_authored_data_is_not_an_edit_every_step() {
+    // NaN only comes from broken files; it must not make the body look
+    // edited on every sync (a rebuilt body never falls asleep).
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    let b = ball(&mut w, Vec3::new(0.0, 0.6, 0.0));
+    w.get_mut::<RigidBody>(b).unwrap().linear_damping = f32::NAN;
+    w.get_mut::<Collider>(b).unwrap().restitution = f32::NAN;
+    step(&mut p, &mut w, 600);
+    assert_eq!(p.is_sleeping(b), Some(true));
+    assert!((pos(&w, b).y - 0.5).abs() < 0.02);
+}

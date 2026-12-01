@@ -43,8 +43,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
-    BodyType, Collider, CombineRule, EntityId, InterpolatedPose, MeshCollider, MeshColliderShape,
-    RigidBody, Transform, Velocity, World, world::Uid,
+    BodyType, Collider, ColliderShape, CombineRule, EntityId, InterpolatedPose, MeshCollider,
+    MeshColliderShape, RigidBody, Transform, Velocity, World, world::Uid,
 };
 use rapier3d::prelude as rp;
 
@@ -164,16 +164,132 @@ fn collider_frame(
         None => world.global_transform(id).0 * offset,
     };
     let (scale, rotation, translation) = relative.to_scale_rotation_translation();
-    let extra = if collider.rotation.is_finite() && collider.rotation.length_squared() > 1e-12 {
-        collider.rotation.normalize()
-    } else {
-        Quat::IDENTITY
-    };
+    let extra = sanitized_rotation(collider.rotation);
     (
         scale,
         (rotation.normalize() * extra).normalize(),
         translation,
     )
+}
+
+/// A unit rotation from authored data (identity for NaN or zero
+/// quaternions, which only invalid files contain).
+pub(crate) fn sanitized_rotation(q: Quat) -> Quat {
+    if q.is_finite() && q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Bit-exact float equality. Authored data is compared with this so a NaN
+/// (which only invalid files can contain) equals itself; with `==` such an
+/// object would look edited, and be rebuilt, on every sync.
+fn same_f32(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits()
+}
+
+fn same_vec3(a: Vec3, b: Vec3) -> bool {
+    same_f32(a.x, b.x) && same_f32(a.y, b.y) && same_f32(a.z, b.z)
+}
+
+fn same_quat(a: Quat, b: Quat) -> bool {
+    same_f32(a.x, b.x) && same_f32(a.y, b.y) && same_f32(a.z, b.z) && same_f32(a.w, b.w)
+}
+
+/// Bit-exact equality of authored rigid bodies.
+fn same_body(a: &RigidBody, b: &RigidBody) -> bool {
+    a.body_type == b.body_type
+        && same_f32(a.additional_mass, b.additional_mass)
+        && same_f32(a.linear_damping, b.linear_damping)
+        && same_f32(a.angular_damping, b.angular_damping)
+        && same_f32(a.gravity_scale, b.gravity_scale)
+        && a.lock_rotations == b.lock_rotations
+        && a.ccd == b.ccd
+        && a.can_sleep == b.can_sleep
+        && a.lock_translation == b.lock_translation
+        && a.lock_rotation == b.lock_rotation
+        && same_f32(a.mass, b.mass)
+        && match (a.center_of_mass, b.center_of_mass) {
+            (Some(x), Some(y)) => same_vec3(x, y),
+            (None, None) => true,
+            _ => false,
+        }
+        && a.interpolate == b.interpolate
+}
+
+/// Bit-exact equality of authored colliders.
+fn same_collider(a: &Collider, b: &Collider) -> bool {
+    let shape = match (a.shape, b.shape) {
+        (ColliderShape::Box { half_extents: x }, ColliderShape::Box { half_extents: y }) => {
+            same_vec3(x, y)
+        }
+        (ColliderShape::Sphere { radius: x }, ColliderShape::Sphere { radius: y }) => {
+            same_f32(x, y)
+        }
+        (
+            ColliderShape::Capsule {
+                half_height: h1,
+                radius: r1,
+            },
+            ColliderShape::Capsule {
+                half_height: h2,
+                radius: r2,
+            },
+        )
+        | (
+            ColliderShape::Cylinder {
+                half_height: h1,
+                radius: r1,
+            },
+            ColliderShape::Cylinder {
+                half_height: h2,
+                radius: r2,
+            },
+        ) => same_f32(h1, h2) && same_f32(r1, r2),
+        _ => false,
+    };
+    shape
+        && same_vec3(a.offset, b.offset)
+        && same_quat(a.rotation, b.rotation)
+        && same_f32(a.friction, b.friction)
+        && a.friction_combine == b.friction_combine
+        && same_f32(a.restitution, b.restitution)
+        && same_f32(a.density, b.density)
+        && a.is_sensor == b.is_sensor
+        && a.layers == b.layers
+        && a.mask == b.mask
+        && same_f32(a.contact_force_threshold, b.contact_force_threshold)
+}
+
+/// Bit-exact equality of mesh collider shapes.
+fn same_mesh(a: Option<&MeshCollider>, b: Option<&MeshCollider>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return a.is_none() && b.is_none();
+    };
+    match (&a.shape, &b.shape) {
+        (
+            MeshColliderShape::Heightfield {
+                rows: r1,
+                cols: c1,
+                heights: h1,
+                size: s1,
+            },
+            MeshColliderShape::Heightfield {
+                rows: r2,
+                cols: c2,
+                heights: h2,
+                size: s2,
+            },
+        ) => {
+            r1 == r2
+                && c1 == c2
+                && same_vec3(*s1, *s2)
+                && h1.len() == h2.len()
+                && h1.iter().zip(h2).all(|(x, y)| same_f32(*x, *y))
+        }
+        (x, y) => x == y,
+    }
 }
 
 /// Returns `true` if two collider scales are equal up to decomposition noise.
@@ -647,7 +763,10 @@ impl Physics {
         for (id, authored) in body_entities {
             let global = world.global_transform(id).to_transform();
             let velocity = world.get::<Velocity>(id).map(|v| *v).unwrap_or_default();
-            let rebuild = self.bodies.get(&id).is_none_or(|s| s.authored != authored);
+            let rebuild = self
+                .bodies
+                .get(&id)
+                .is_none_or(|s| !same_body(&s.authored, &authored));
             if rebuild {
                 // Keep the simulated velocity across the rebuild unless the
                 // `Velocity` component was edited since the last sync.
@@ -757,8 +876,8 @@ impl Physics {
             let needs_rebuild = match self.colliders.get(&id) {
                 None => true,
                 Some(s) => {
-                    s.authored != authored
-                        || s.mesh.as_ref() != mesh
+                    !same_collider(&s.authored, &authored)
+                        || !same_mesh(s.mesh.as_ref(), mesh)
                         || s.body != body_entity
                         || s.massless != massless
                         || !scale_matches(s.scale, scale)

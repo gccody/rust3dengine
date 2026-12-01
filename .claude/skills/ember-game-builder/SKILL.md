@@ -41,6 +41,12 @@ ectl component.patch '{"id": 7, "component": "transform", "value": {"translation
 ectl component.list                 # defaults/shapes of every component
 ectl scene.set_settings '{"patch": {"gravity": [0, 0, 0]}}'
 ```
+Physics extras are plain components too: `joint` (Fixed/Hinge/Slider/Ball/
+Distance/Spring between two bodies), `character_controller` (kinematic
+walkers moved with `move_and_slide`) and `mesh_collider` (TriMesh/ConvexHull
+of a mesh, or a Heightfield). Name collision layers with
+`ectl physics.set_layers '{"layers": ["default", "player", "enemy"]}'` and set
+`collider.layers`/`collider.mask` bits.
 Reusable objects: build once, `prefab.create`, spawn from scripts with
 `world.instantiate("prefabs/x.prefab.ron", pos)`.
 

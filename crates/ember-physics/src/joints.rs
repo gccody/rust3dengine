@@ -91,11 +91,11 @@ fn validate(j: &Joint) -> Result<(), String> {
             check_motor(&motor)
         }
         JointKind::Distance { min, max } => {
-            if min.is_finite() && max.is_finite() && 0.0 <= min && min <= max {
+            if min.is_finite() && max.is_finite() && 0.0 <= min && min <= max && max > 0.0 {
                 Ok(())
             } else {
                 Err(format!(
-                    "distance limits must satisfy 0 <= min <= max, got [{min}, {max}]"
+                    "distance limits must satisfy 0 <= min <= max and max > 0, got [{min}, {max}]"
                 ))
             }
         }

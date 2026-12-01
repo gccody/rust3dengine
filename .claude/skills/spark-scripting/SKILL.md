@@ -20,7 +20,8 @@ var hits = 0                         // per-entity mutable state (type inferred)
 let MAX = 10                         // immutable
 
 fn on_update(dt: float) {            // hooks: on_start, on_update(dt), on_fixed_update(dt),
-    var dir = vec3(0, 0, 0)          //        on_collision(other), on_collision_end(other), on_destroy
+    var dir = vec3(0, 0, 0)          //        on_collision(other), on_collision_end(other), on_destroy,
+                                     //        on_contact(other, point, normal, impulse), on_joint_break(other)
     if input.key_down("W") { dir.z -= 1.0 } else if input.key_down("S") { dir.z += 1.0 }
     if dir.length() > 0.0 { self.position += dir.normalized() * speed * dt }
     for i in 0..MAX { }              // int range, end exclusive; also `for x in array`
@@ -62,6 +63,12 @@ input.key_down("Space") key_pressed key_released axis("A", "D") mouse_down(0) mo
 time.delta() elapsed() frame() set_scale(s)
 physics.raycast(origin, dir, dist) -> bool, then hit_entity() hit_point() hit_normal() hit_distance()
 physics.raycast_from(self, ...)  physics.overlap_sphere(c, r)  physics.set_gravity(g)
+physics.layer("enemy") mask("player|enemy")  self.collision_layers / collision_mask (ints)
+physics.raycast_masked/raycast_all(o, d, dist, mask) sphere_cast/box_cast/capsule_cast  overlap_box/overlap_capsule
+physics.hit_count() hit_entity_at(i) hit_point_at(i) ...   self.render_position (smooth follow cameras)
+self.add_hinge_joint(other, world_anchor, axis) add_ball/fixed/slider/distance/spring_joint  set_joint_limits/motor
+self.add_character_controller()  self.move_and_slide(velocity, dt) -> vec3  self.is_grounded
+self.add_mesh_collider("convex"|"trimesh")  self.lock_translation(x, y, z)  self.set_mass(kg)
 audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()
 scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  print(...)
 ```
@@ -78,6 +85,12 @@ scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  pri
   — readable with `ember-ctl script.fields '{"id": N}'`.
 * **Cross-entity data:** `world.find("GameManager").get_int("score")`.
 * **Ground check:** `physics.raycast_from(self, self.world_position, vec3(0, -1, 0), half_height + 0.1)`.
+* **Platformer / FPS character:** `add_character_controller()` once, then
+  every `on_fixed_update` call `self.move_and_slide(input_dir * speed + vec3(0, vy, 0), dt)`
+  and integrate gravity into `vy` yourself (reset it while `self.is_grounded`).
+* **Layers:** name them in `ember.project.ron` (`simulation.collision_layers`)
+  and use `physics.layer`/`physics.mask`; Spark has no bitwise operators,
+  but adding distinct layer bits works.
 * **Despawn safely:** `world.destroy(e)` is deferred; `e.valid()` is false right away.
 * **Hot loops (hundreds of entities per frame):** `let` constants are free
   (inlined at compile time), but every *global* access costs an instruction
