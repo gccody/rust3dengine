@@ -59,7 +59,7 @@ impl Player {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = Arc::new(event_loop.create_window(attrs).context("creating window")?);
-        let (ctx, surface) = create_window_gpu(event_loop, window.clone(), w.vsync, true)
+        let (ctx, surface) = create_window_gpu(event_loop, window.clone(), w.vsync, false)
             .context("initializing GPU")?;
         let renderer = SceneRenderer::new(&ctx, surface.format()).context("creating renderer")?;
         self.gfx = Some(Gfx {

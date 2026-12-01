@@ -7,8 +7,10 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 /// Creates a GPU context compatible with `window` and its presentation
-/// surface. `srgb` selects an sRGB surface format (games) or a gamma-space
-/// one (the egui editor).
+/// surface. `srgb` selects an sRGB surface format; `false` picks a
+/// gamma-space format, which the player and editor use because egui (HUD
+/// and editor UI) blends in gamma space; the renderer encodes sRGB itself
+/// for such targets, so the 3D image is identical either way.
 pub fn create_window_gpu(
     event_loop: &ActiveEventLoop,
     window: Arc<Window>,
