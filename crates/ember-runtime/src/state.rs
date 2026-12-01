@@ -10,7 +10,7 @@ use ember_core::glam::{Vec2, Vec3, Vec4};
 use ember_core::input::InputState;
 use ember_core::scene::{Prefab, SceneSettings};
 use ember_core::time::Time;
-use ember_core::{EntityId, World};
+use ember_core::{CollisionLayers, EntityId, World};
 use ember_physics::{Physics, RayHit};
 
 use crate::log::EngineLog;
@@ -68,6 +68,10 @@ pub struct GameState {
     pub(crate) pending_destroy: BTreeSet<EntityId>,
     pub(crate) prefab_cache: HashMap<String, Prefab>,
     pub(crate) last_hit: Option<RayHit>,
+    /// Every hit of the last query (`physics.hit_*_at`).
+    pub(crate) last_hits: Vec<RayHit>,
+    /// The project's named collision layers.
+    pub(crate) collision_layers: CollisionLayers,
     pub(crate) entity_voices: HashMap<EntityId, VoiceId>,
     pub(crate) model_cache: HashMap<String, Vec<crate::render::ModelNode>>,
 }
@@ -91,7 +95,10 @@ impl GameState {
         assets: Arc<dyn AssetSource>,
         audio: Audio,
     ) -> Self {
-        let physics = Physics::new(settings.gravity);
+        let mut physics = Physics::new(settings.gravity);
+        physics.set_mesh_provider(Box::new(crate::physics_meshes::AssetMeshProvider::new(
+            assets.clone(),
+        )));
         Self {
             world,
             settings,
@@ -111,6 +118,8 @@ impl GameState {
             pending_destroy: BTreeSet::new(),
             prefab_cache: HashMap::new(),
             last_hit: None,
+            last_hits: Vec::new(),
+            collision_layers: CollisionLayers::default(),
             entity_voices: HashMap::new(),
             model_cache: HashMap::new(),
         }
@@ -159,6 +168,25 @@ impl GameState {
         self.prefab_cache
             .get(path)
             .ok_or_else(|| format!("prefab `{path}` unavailable"))
+    }
+
+    /// The named collision layers scripts resolve with `physics.layer`.
+    pub fn collision_layers(&self) -> &CollisionLayers {
+        &self.collision_layers
+    }
+
+    /// Replaces the named collision layers (the project's
+    /// `simulation.collision_layers`).
+    pub fn set_collision_layers(&mut self, layers: CollisionLayers) {
+        self.collision_layers = layers;
+    }
+
+    /// Records the result of a single-hit query for the `physics.hit_*`
+    /// accessors.
+    pub(crate) fn set_hit(&mut self, hit: Option<RayHit>) {
+        self.last_hit = hit;
+        self.last_hits.clear();
+        self.last_hits.extend(hit);
     }
 
     /// Entities that currently run a script.

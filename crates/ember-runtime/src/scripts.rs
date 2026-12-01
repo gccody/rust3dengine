@@ -57,6 +57,10 @@ pub enum Hook {
     CollisionEnd,
     /// `on_destroy()`
     Destroy,
+    /// `on_contact(other, point, normal, impulse)`
+    Contact,
+    /// `on_joint_break(other)`
+    JointBreak,
 }
 
 /// Accumulated cost of one script's hooks, for profiling by measurement
@@ -81,6 +85,8 @@ struct CompiledScript {
 pub struct ScriptRuntime {
     registry: HostRegistry<GameState>,
     hooks: StandardHooks,
+    on_contact: HookId,
+    on_joint_break: HookId,
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     last_errors: HashMap<EntityId, String>,
@@ -113,6 +119,13 @@ impl ScriptRuntime {
     /// instruction budget per hook invocation.
     pub fn new(budget: u64) -> Result<Self, String> {
         let (registry, hooks) = build_registry()?;
+        let hook = |name: &str| {
+            registry
+                .hook_id(name)
+                .ok_or_else(|| format!("the `{name}` hook is not registered"))
+        };
+        let on_contact = hook("on_contact")?;
+        let on_joint_break = hook("on_joint_break")?;
         let vm = Vm::with_config(VmConfig {
             instruction_budget: Some(budget),
             ..VmConfig::default()
@@ -120,6 +133,8 @@ impl ScriptRuntime {
         Ok(Self {
             registry,
             hooks,
+            on_contact,
+            on_joint_break,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -221,6 +236,8 @@ impl ScriptRuntime {
             Hook::Collision => self.hooks.on_collision,
             Hook::CollisionEnd => self.hooks.on_collision_end,
             Hook::Destroy => self.hooks.on_destroy,
+            Hook::Contact => self.on_contact,
+            Hook::JointBreak => self.on_joint_break,
         }
     }
 

@@ -108,6 +108,8 @@ disable a spawner) without editing the scene.
 | `scene.save` | `path?: string` | Save the edited scene. Returns {path}. |
 | `scene.get` | `format?: "json"\|"ron"` | The whole active scene document. |
 | `scene.set_settings` | `patch: object` | Merge a partial SceneSettings object (gravity, environment...). |
+| `physics.layers` | | The project's named collision layers: {layers: [name], bits: {name: bit}}. |
+| `physics.set_layers` | `layers: [string]` | Replace the collision layer names (max 32, unique, [A-Za-z0-9_-]); saves the manifest. |
 | `entity.list` | `name?: string, tag?: string, component?: string` | Entities [{id,name,parent,components}] of the active world, optionally filtered. |
 | `entity.get` | `id: int` | Full record of an entity (all components) plus world transform and live script fields. |
 | `entity.create` | `name?: string, parent?: int, components?: object` | Create an entity; components maps component name -> value (partial objects allowed). Returns {id}. |

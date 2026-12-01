@@ -13,11 +13,11 @@ use std::collections::BTreeMap;
 
 use egui::{RichText, Ui};
 use ember_runtime::bindings::{field_value, value_to_field};
-use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::glam::{EulerRot, Quat, Vec3};
 use ember_runtime::core::scene::EntityRecord;
 use ember_runtime::core::{
     AlphaMode, BodyType, Camera, Collider, ColliderShape, CombineRule, ComponentKind, EntityId,
-    Material, MeshSource, Name, Primitive, Tags, Transform, World,
+    Joint, Material, MeshSource, Name, Primitive, Tags, Transform, World,
 };
 use serde_json::Value as Json;
 use spark::{Type, Value};
@@ -119,6 +119,24 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             icons::EAR,
             "Audio",
             "The ears of the scene (usually on the camera).",
+        ),
+        "joint" => (
+            "Joint",
+            icons::LINK,
+            "Physics",
+            "Connects this body to another: hinge, slider, ball, fixed, distance or spring.",
+        ),
+        "character_controller" => (
+            "Character Controller",
+            icons::PERSON_SIMPLE_RUN,
+            "Physics",
+            "Walks a character with move_and_slide: steps, slopes, ground snapping, moving platforms.",
+        ),
+        "mesh_collider" => (
+            "Mesh Collider",
+            icons::POLYGON,
+            "Physics",
+            "Collision from a model's triangles, its convex hull, or a heightfield.",
         ),
         _ => ("", icons::PUZZLE_PIECE, "Other", ""),
     };
@@ -510,6 +528,7 @@ fn rec_kind_known(k: ComponentKind) -> bool {
             | "script"
             | "audio_source"
             | "audio_listener"
+            | "joint"
     )
 }
 
@@ -753,6 +772,61 @@ fn component_body(
                     Some("Resting bodies stop simulating until something touches them."),
                     |u| u.checkbox(&mut rb.can_sleep, "").changed(),
                 );
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("{}  Constraints & mass", icons::LOCK))
+                        .color(PALETTE.text_dim),
+                )
+                .id_salt(("rb_more", id.0))
+                .show(u, |u| {
+                    for (label, tip, axes) in [
+                        (
+                            "Freeze position",
+                            "Stops movement along these world axes.",
+                            &mut rb.lock_translation,
+                        ),
+                        (
+                            "Freeze rotation",
+                            "Stops rotation around these axes.",
+                            &mut rb.lock_rotation,
+                        ),
+                    ] {
+                        c |= row_with_tip(u, label, Some(tip), |u| {
+                            let mut ch = false;
+                            for (i, a) in ["X", "Y", "Z"].iter().enumerate() {
+                                ch |= u.checkbox(&mut axes[i], *a).changed();
+                            }
+                            ch
+                        });
+                    }
+                    c |= row_with_tip(
+                        u,
+                        "Mass",
+                        Some("Explicit mass in kg. 0 = computed from the colliders' density."),
+                        |u| widgets::drag_f32(u, &mut rb.mass, 0.05, 0.0..=1e7).changed(),
+                    );
+                    let mut has_com = rb.center_of_mass.is_some();
+                    c |= row_with_tip(
+                        u,
+                        "Custom center of mass",
+                        Some("Off: computed from the colliders."),
+                        |u| {
+                            let ch = u.checkbox(&mut has_com, "").changed();
+                            if ch {
+                                rb.center_of_mass = has_com.then_some(Vec3::ZERO);
+                            }
+                            ch
+                        },
+                    );
+                    if let Some(com) = &mut rb.center_of_mass {
+                        c |= widgets::vec3_row(u, "Center of mass", com, 0.01);
+                    }
+                    c |= row_with_tip(
+                        u,
+                        "Interpolate",
+                        Some("Smooths motion between physics steps on high-refresh displays."),
+                        |u| u.checkbox(&mut rb.interpolate, "").changed(),
+                    );
+                });
                 if rec.collider.is_none() && !has_child_collider(core.active_world(), id) {
                     u.add_space(2.0);
                     egui::Frame::new()
@@ -784,7 +858,7 @@ fn component_body(
         }
         "collider" => {
             if let Some(col) = &mut rec.collider {
-                c |= collider_ui(u, id, col);
+                c |= collider_ui(u, id, col, &core.manifest.simulation.collision_layers);
                 if rec
                     .mesh_renderer
                     .as_ref()
@@ -837,12 +911,141 @@ fn component_body(
                 c |= widgets::slider_row(u, "Volume", &mut l.volume, 0.0..=2.0);
             }
         }
+        "joint" => {
+            if let Some(j) = &mut rec.joint {
+                c |= joint_ui(u, id, j, ctx);
+            }
+        }
         _ => {
             if let Some(j) = json.get_mut(&kind) {
                 c |= reflect::edit_object(u, kind.name(), j, ctx);
             }
         }
     }
+    c
+}
+
+fn joint_ui(u: &mut Ui, id: EntityId, j: &mut Joint, ctx: &mut FieldCtx<'_>) -> bool {
+    use ember_runtime::core::{JointKind, JointMotor};
+    let mut c = false;
+    let names = ["Fixed", "Hinge", "Slider", "Ball", "Distance", "Spring"];
+    let cur = match j.kind {
+        JointKind::Fixed => 0,
+        JointKind::Hinge { .. } => 1,
+        JointKind::Slider { .. } => 2,
+        JointKind::Ball => 3,
+        JointKind::Distance { .. } => 4,
+        JointKind::Spring { .. } => 5,
+    };
+    let mut sel = cur;
+    if widgets::combo_row(u, "Type", ("jointkind", id.0), &mut sel, &names) && sel != cur {
+        j.kind = match sel {
+            0 => JointKind::Fixed,
+            1 => JointKind::Hinge {
+                axis: Vec3::Y,
+                limits: None,
+                motor: JointMotor::default(),
+            },
+            2 => JointKind::Slider {
+                axis: Vec3::X,
+                limits: None,
+                motor: JointMotor::default(),
+            },
+            3 => JointKind::Ball,
+            4 => JointKind::Distance { min: 0.0, max: 1.0 },
+            _ => JointKind::Spring {
+                rest_length: 1.0,
+                stiffness: 50.0,
+                damping: 2.0,
+            },
+        };
+        c = true;
+    }
+    let mut target = j.target.is_valid().then_some(j.target);
+    if row_with_tip(
+        u,
+        "Connected to",
+        Some("The other entity's body. None = fixed to the world."),
+        |u| reflect::entity_field(u, ("jtarget", id.0), &mut target, ctx),
+    ) {
+        j.target = target.unwrap_or(EntityId::INVALID);
+        c = true;
+    }
+    c |= widgets::vec3_row(u, "Anchor", &mut j.anchor, 0.01);
+    c |= widgets::vec3_row(u, "Connected anchor", &mut j.target_anchor, 0.01);
+    match &mut j.kind {
+        JointKind::Hinge {
+            axis,
+            limits,
+            motor,
+        }
+        | JointKind::Slider {
+            axis,
+            limits,
+            motor,
+        } => {
+            c |= widgets::vec3_row(u, "Axis", axis, 0.01);
+            let mut has = limits.is_some();
+            c |= row_with_tip(
+                u,
+                "Limits",
+                Some("Hinge: angles in radians. Slider: distances in metres."),
+                |u| {
+                    let ch = u.checkbox(&mut has, "").changed();
+                    if ch {
+                        *limits = has.then_some([-1.0, 1.0]);
+                    }
+                    ch
+                },
+            );
+            if let Some(l) = limits {
+                c |= row(u, "Min / max", |u| {
+                    widgets::drag_f32(u, &mut l[0], 0.01, -1e6..=1e6).changed()
+                        | widgets::drag_f32(u, &mut l[1], 0.01, -1e6..=1e6).changed()
+                });
+            }
+            let mut json = serde_json::to_value(*motor).unwrap_or_default();
+            egui::CollapsingHeader::new(
+                RichText::new(format!("{}  Motor", icons::GAUGE)).color(PALETTE.text_dim),
+            )
+            .id_salt(("motor", id.0))
+            .show(u, |u| {
+                if reflect::edit_object(u, "motor", &mut json, ctx)
+                    && let Ok(m) = serde_json::from_value(json.clone())
+                {
+                    *motor = m;
+                    c = true;
+                }
+            });
+        }
+        JointKind::Distance { min, max } => {
+            c |= widgets::f32_row(u, "Min distance", min, 0.01, 0.0..=1e6);
+            c |= widgets::f32_row(u, "Max distance", max, 0.01, 0.0..=1e6);
+        }
+        JointKind::Spring {
+            rest_length,
+            stiffness,
+            damping,
+        } => {
+            c |= widgets::f32_row(u, "Rest length", rest_length, 0.01, 0.0..=1e6);
+            c |= widgets::f32_row(u, "Stiffness", stiffness, 0.5, 0.0..=1e9);
+            c |= widgets::f32_row(u, "Damping", damping, 0.05, 0.0..=1e9);
+        }
+        _ => {}
+    }
+    c |= widgets::bool_row(u, "Collide connected", &mut j.collide_connected);
+    c |= row_with_tip(
+        u,
+        "Break force",
+        Some("The joint breaks above this force (N). 0 = unbreakable."),
+        |u| widgets::drag_f32(u, &mut j.break_force, 1.0, 0.0..=1e12).changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Break torque",
+        Some("The joint breaks above this torque (N·m). 0 = unbreakable."),
+        |u| widgets::drag_f32(u, &mut j.break_torque, 1.0, 0.0..=1e12).changed(),
+    );
     c
 }
 
@@ -995,7 +1198,67 @@ fn material_ui(u: &mut Ui, id: EntityId, m: &mut Material, ctx: &mut FieldCtx<'_
     c
 }
 
-fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider) -> bool {
+/// A row of per-layer checkboxes editing a 32-bit layer mask.
+fn layer_mask_row(
+    u: &mut Ui,
+    label: &str,
+    tip: &str,
+    id: (u64, &str),
+    mask: &mut u32,
+    names: &[String],
+) -> bool {
+    let mut changed = false;
+    row_with_tip(u, label, Some(tip), |u| {
+        let shown: Vec<String> = names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *mask & (1u32 << i) != 0)
+            .map(|(_, n)| n.clone())
+            .collect();
+        let text = if *mask == u32::MAX {
+            "Everything".to_string()
+        } else if *mask == 0 {
+            "Nothing".to_string()
+        } else if shown.is_empty() {
+            format!("0x{:08X}", *mask)
+        } else {
+            shown.join(", ")
+        };
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(text)
+            .width((u.available_width() - 4.0).clamp(80.0, 240.0))
+            .show_ui(u, |u| {
+                if u.button("Everything").clicked() {
+                    *mask = u32::MAX;
+                    changed = true;
+                }
+                if u.button("Nothing").clicked() {
+                    *mask = 0;
+                    changed = true;
+                }
+                u.separator();
+                for (i, n) in names.iter().enumerate().take(32) {
+                    let bit = 1u32 << i;
+                    let mut on = *mask & bit != 0;
+                    if u.checkbox(&mut on, n.as_str()).changed() {
+                        if on {
+                            *mask |= bit;
+                        } else {
+                            *mask &= !bit;
+                        }
+                        changed = true;
+                    }
+                }
+                widgets::hint(
+                    u,
+                    "Name layers in the project's simulation settings (collision_layers).",
+                );
+            });
+    });
+    changed
+}
+
+fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[String]) -> bool {
     let mut c = false;
     let names = ["Box", "Sphere", "Capsule", "Cylinder"];
     let kind = match col.shape {
@@ -1058,6 +1321,22 @@ fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider) -> bool {
         _ => {}
     }
     c |= widgets::vec3_row(u, "Center offset", &mut col.offset, 0.01);
+    let mut e = {
+        let (x, y, z) = col.rotation.to_euler(EulerRot::YXZ);
+        Vec3::new(y.to_degrees(), x.to_degrees(), z.to_degrees())
+    };
+    clean_vec(&mut e);
+    let before = e;
+    if widgets::vec3_row(u, "Rotation", &mut e, 0.5) && e != before {
+        col.rotation = Quat::from_euler(
+            EulerRot::YXZ,
+            e.y.to_radians(),
+            e.x.to_radians(),
+            e.z.to_radians(),
+        )
+        .normalize();
+        c = true;
+    }
     c |= row_with_tip(
         u,
         "Is trigger",
@@ -1095,7 +1374,16 @@ fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider) -> bool {
             Some("Mass per cubic metre; with the size, determines the body's mass."),
             |u| widgets::drag_f32(u, &mut col.density, 0.01, 0.0..=1e5).changed(),
         );
+        c |= row_with_tip(u, "Contact threshold", Some("on_contact fires when the contact force rises above this (N). 0 reports every new impact."), |u| {
+            widgets::drag_f32(u, &mut col.contact_force_threshold, 0.1, 0.0..=1e9).changed()
+        });
     });
+    egui::CollapsingHeader::new(RichText::new(format!("{}  Layers", icons::STACK)).color(PALETTE.text_dim))
+        .id_salt(("layers", id.0))
+        .show(u, |u| {
+            c |= layer_mask_row(u, "Belongs to", "Layers this collider is on.", (id.0, "layers"), &mut col.layers, layer_names);
+            c |= layer_mask_row(u, "Collides with", "Layers this collider touches. Two colliders interact only if each one's layers are in the other's mask.", (id.0, "mask"), &mut col.mask, layer_names);
+        });
     c
 }
 

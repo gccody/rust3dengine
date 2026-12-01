@@ -136,6 +136,8 @@ def cmd_start(a):
         wm = shutil.which("xfwm4")
         if wm:
             launch(st, name, [wm, "--compositor=off", "--sm-client-disable"])
+            st["wm"] = True
+            save_state(name, st)
             time.sleep(0.8)
     if a.command:
         launch(st, name, a.command)
@@ -250,8 +252,10 @@ class X:
 
     def focus_under_pointer(self):
         """Click-to-focus, as a window manager would do: give keyboard focus
-        to the top-level window under the pointer (there is no window manager
-        on the virtual desktop)."""
+        to the top-level window under the pointer when there is no window
+        manager on the virtual desktop."""
+        if getattr(self, "has_wm", False):
+            return
         root = self.xlib.XDefaultRootWindow(self.d)
         r, child = ctypes.c_ulong(), ctypes.c_ulong()
         rx, ry, wx, wy = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
@@ -349,6 +353,10 @@ BUTTONS = {"left": 1, "middle": 2, "right": 3}
 def with_x(a, fn):
     st = load_state(a.name)
     x = X(st["display"])
+    # With a window manager running, it handles click-to-focus (and the
+    # window under the pointer is its frame, not the client): never steal
+    # focus ourselves.
+    x.has_wm = bool(st.get("wm"))
     try:
         fn(x)
     finally:

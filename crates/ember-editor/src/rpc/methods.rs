@@ -143,6 +143,16 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Merge a partial SceneSettings object (gravity, environment...).",
     },
     MethodDoc {
+        name: "physics.layers",
+        params: "",
+        doc: "The project's named collision layers: {layers: [name], bits: {name: bit}}.",
+    },
+    MethodDoc {
+        name: "physics.set_layers",
+        params: "layers: [string]",
+        doc: "Replace the collision layer names (max 32, unique, [A-Za-z0-9_-]); saves the manifest.",
+    },
+    MethodDoc {
         name: "entity.list",
         params: "name?: string, tag?: string, component?: string",
         doc: "Entities [{id,name,parent,components}] of the active world, optionally filtered.",
@@ -386,6 +396,16 @@ fn from_editor(e: EditorError) -> RpcError {
             .with_data(json!({"diagnostics": diags})),
         other => RpcError::app(other.to_string()),
     }
+}
+
+/// `{layers: [name], bits: {name: bit}}` for a layer table.
+fn layers_json(names: &[String]) -> Value {
+    let bits: Map<String, Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), json!(1u64 << i)))
+        .collect();
+    json!({"layers": names, "bits": bits})
 }
 
 fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
@@ -716,6 +736,21 @@ pub fn dispatch(
             })
             .map_err(from_editor)?;
             serde_json::to_value(&settings).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "physics.layers" => Ok(layers_json(core.collision_layers())),
+        "physics.set_layers" => {
+            let names = param(p, "layers")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::invalid_params("`layers` must be an array of strings"))?
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_string).ok_or_else(|| {
+                        RpcError::invalid_params("`layers` must be an array of strings")
+                    })
+                })
+                .collect::<Result<Vec<String>, RpcError>>()?;
+            core.set_collision_layers(names).map_err(from_editor)?;
+            Ok(layers_json(core.collision_layers()))
         }
         "entity.list" => {
             let world = core.active_world();
@@ -1411,6 +1446,107 @@ mod tests {
         assert!(stats["scripts/wheel.spk"]["instructions"].as_u64().unwrap() > 0);
         let stats = rpc(&mut core, "script.stats", json!({})).unwrap();
         assert_eq!(stats, json!({}), "reset");
+    }
+
+    #[test]
+    fn collision_layers_and_physics_components_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let layers = rpc(&mut core, "physics.layers", json!({})).unwrap();
+        assert_eq!(layers["layers"], json!(["default"]));
+        assert_eq!(layers["bits"]["default"], json!(1));
+        let set = rpc(
+            &mut core,
+            "physics.set_layers",
+            json!({"layers": ["default", "player", "enemy"]}),
+        )
+        .unwrap();
+        assert_eq!(set["bits"]["enemy"], json!(4));
+        // Persisted in the manifest.
+        let saved = ember_runtime::core::project::ProjectManifest::load(dir.path()).unwrap();
+        assert_eq!(saved.simulation.collision_layers.len(), 3);
+        for bad in [
+            json!({"layers": ["a", "a"]}),
+            json!({"layers": ["has space"]}),
+            json!({"layers": "default"}),
+            json!({"layers": [1, 2]}),
+            json!({}),
+        ] {
+            assert!(
+                rpc(&mut core, "physics.set_layers", bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        let too_many: Vec<String> = (0..33).map(|i| format!("l{i}")).collect();
+        assert!(
+            rpc(
+                &mut core,
+                "physics.set_layers",
+                json!({ "layers": too_many })
+            )
+            .is_err()
+        );
+        assert_eq!(
+            core.collision_layers().len(),
+            3,
+            "failed calls change nothing"
+        );
+
+        // The new physics components go through the generic reflection.
+        let cube = core.world.find_by_name("Cube").unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "rigid_body", "value": {"body_type": "Dynamic", "lock_translation": [false, true, false]}}),
+        )
+        .unwrap();
+        rpc(
+            &mut core,
+            "component.patch",
+            json!({"id": cube.0, "component": "collider", "value": {"layers": 4, "mask": 3}}),
+        )
+        .unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "joint", "value": {"kind": {"Hinge": {"axis": [0.0, 1.0, 0.0], "limits": [-0.5, 0.5]}}}}),
+        )
+        .unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "mesh_collider", "value": {"shape": {"ConvexHull": {"mesh": {"Primitive": "Cube"}}}}}),
+        )
+        .unwrap();
+        let joint = rpc(
+            &mut core,
+            "component.get",
+            json!({"id": cube.0, "component": "joint"}),
+        )
+        .unwrap();
+        assert_eq!(joint["kind"]["Hinge"]["limits"], json!([-0.5, 0.5]));
+        // A game started now sees the layers and builds the mesh collider.
+        rpc(&mut core, "play.start", json!({})).unwrap();
+        rpc(&mut core, "play.step", json!({"frames": 2})).unwrap();
+        let play = core.play.as_ref().unwrap();
+        assert_eq!(play.sim.state.collision_layers().bit("enemy"), Ok(4));
+        let id = play.sim.state.world.find_by_name("Cube").unwrap();
+        assert!(play.sim.state.physics.has_collider(id));
+        assert!(play.sim.state.physics.has_active_joint(id));
+        // Changing the layers while playing reaches the running game.
+        rpc(
+            &mut core,
+            "physics.set_layers",
+            json!({"layers": ["default", "enemy"]}),
+        )
+        .unwrap();
+        let play = core.play.as_ref().unwrap();
+        assert_eq!(play.sim.state.collision_layers().bit("enemy"), Ok(2));
     }
 
     #[test]

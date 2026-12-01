@@ -828,6 +828,30 @@ impl EditorCore {
         exports
     }
 
+    /// The project's named collision layers (bit `i` is the name at index
+    /// `i`).
+    pub fn collision_layers(&self) -> &[String] {
+        &self.manifest.simulation.collision_layers
+    }
+
+    /// Validates and stores the project's collision layer names in the
+    /// manifest (saved to disk). A running game picks them up immediately
+    /// for `physics.layer`; colliders keep their numeric layer bits.
+    pub fn set_collision_layers(&mut self, names: Vec<String>) -> EditorResult<()> {
+        let layers = ember_runtime::core::CollisionLayers::new(&names)
+            .map_err(|e| invalid(e.to_string()))?;
+        let mut manifest = self.manifest.clone();
+        manifest.simulation.collision_layers = names;
+        manifest
+            .save(&self.project_dir)
+            .map_err(|e| EditorError::Io(e.to_string()))?;
+        self.manifest = manifest;
+        if let Some(play) = &mut self.play {
+            play.sim.state.set_collision_layers(layers);
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------ play mode
 
     /// Enters play mode with a copy of the edited scene.

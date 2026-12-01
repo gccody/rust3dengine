@@ -16,3 +16,6 @@ ember-core.workspace = true
 rapier3d.workspace = true
 glam.workspace = true
 log.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]

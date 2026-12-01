@@ -1,0 +1,20 @@
+// Records contact impacts and broken joints so api_test.spk can check the
+// `on_contact` and `on_joint_break` hooks.
+export var contacts: int = 0
+export var last_impulse: float = -1.0
+export var last_normal: vec3 = vec3(0, 0, 0)
+export var last_point: vec3 = vec3(0, 0, 0)
+export var last_other: entity
+export var breaks: int = 0
+
+fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float) {
+    contacts += 1
+    last_impulse = impulse
+    last_normal = normal
+    last_point = point
+    last_other = other
+}
+
+fn on_joint_break(other: entity) {
+    breaks += 1
+}
