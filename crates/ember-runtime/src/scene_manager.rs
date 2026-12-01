@@ -10,8 +10,9 @@
 //!    this on a worker thread and also decode the scene's textures, glTF
 //!    models and sound clips there.
 //! 2. **Apply** (infallible): run `on_destroy` once for every script that is
-//!    going away, stop their sounds, carry over [`Persistent`] entities with
-//!    their ids, script instances and sounds, swap the world and start it.
+//!    going away, then carry over [`Persistent`] entities (as `on_destroy`
+//!    left them) with their ids, script instances and sounds, stop the
+//!    other sounds, swap the world and start it.
 //!
 //! If phase 1 fails the previous scene keeps running and the error is
 //! logged. When persistent entities exist, every entity of the incoming
@@ -27,7 +28,7 @@
 //! the switch happens as soon as the worker finishes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
@@ -37,10 +38,10 @@ use ember_core::prefab::PrefabCache;
 use ember_core::scene::{SceneFile, SceneSettings};
 use ember_core::{
     AudioSource, EntityId, GlobalTransform, MeshRenderer, MeshSource, OutsideRefs, Persistent,
-    PrefabInstance, Transform, World, world::Uid,
+    Transform, World, world::Uid,
 };
 use ember_renderer::gltf_import::GltfScene;
-use ember_renderer::image_data::Rgba8Image;
+use ember_renderer::image_data::{Rgba8Image, RgbaF32Image};
 
 use crate::state::GameState;
 
@@ -69,6 +70,15 @@ pub enum DecodedAsset {
         /// The parsed document (meshes and decoded textures).
         scene: Box<GltfScene>,
     },
+    /// The scene's environment HDRI, decoded (the renderer still filters it
+    /// for image-based lighting when the scene becomes visible, but the
+    /// expensive file decode happens on the loader thread).
+    Environment {
+        /// Asset path.
+        path: String,
+        /// Linear RGBA32F equirectangular image.
+        image: Box<RgbaF32Image>,
+    },
 }
 
 impl DecodedAsset {
@@ -76,6 +86,7 @@ impl DecodedAsset {
     pub fn size_bytes(&self) -> u64 {
         match self {
             DecodedAsset::Texture { image, .. } => image.pixels.len() as u64,
+            DecodedAsset::Environment { image, .. } => image.pixels.len() as u64 * 4,
             DecodedAsset::Model { scene, .. } => {
                 let textures: usize = scene.textures.iter().map(|t| t.image.pixels.len()).sum();
                 let meshes: usize = scene
@@ -92,7 +103,9 @@ impl DecodedAsset {
     /// Asset path.
     pub fn path(&self) -> &str {
         match self {
-            DecodedAsset::Texture { path, .. } | DecodedAsset::Model { path, .. } => path,
+            DecodedAsset::Texture { path, .. }
+            | DecodedAsset::Model { path, .. }
+            | DecodedAsset::Environment { path, .. } => path,
         }
     }
 }
@@ -230,14 +243,35 @@ pub fn prepare_scene(
     decode: Option<f64>,
     progress: &dyn Fn(f32),
 ) -> Result<PreparedScene, String> {
+    prepare_scene_cancellable(assets, path, decode, progress, &|| false)
+}
+
+/// [`prepare_scene`] that gives up (with an error) as soon as `cancelled`
+/// returns `true`, checked between steps and between decoded assets, so a
+/// cancelled asynchronous load stops its worker promptly.
+pub fn prepare_scene_cancellable(
+    assets: &Arc<dyn AssetSource>,
+    path: &str,
+    decode: Option<f64>,
+    progress: &dyn Fn(f32),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PreparedScene, String> {
     let path = normalize_path(path).map_err(|e| e.to_string())?;
-    let text = assets
-        .read_string(&path)
+    let stop = || -> Result<(), String> {
+        if cancelled() {
+            Err(format!("{path}: loading was cancelled"))
+        } else {
+            Ok(())
+        }
+    };
+    let text = ember_core::scene::read_scene_text(assets.as_ref(), &path)
         .map_err(|e| scene_error(&path, e))?;
     progress(0.1);
+    stop()?;
     let (scene, mut warnings) =
         SceneFile::from_ron_with_warnings(&text).map_err(|e| scene_error(&path, e))?;
     progress(0.2);
+    stop()?;
     let mut prefabs = PrefabCache::new(assets.clone());
     let mut prepared = build_scene(&scene, &path, &mut prefabs)?;
     warnings.append(&mut prepared.warnings);
@@ -246,11 +280,16 @@ pub fn prepare_scene(
         .map(|w| format!("{path}: {w}"))
         .collect();
     progress(0.35);
+    stop()?;
     if let Some(stream_min_seconds) = decode {
-        let (decoded, clips, errors) =
-            decode_assets(assets.as_ref(), &prepared, stream_min_seconds, &|f| {
-                progress(0.35 + 0.65 * f);
-            });
+        let (decoded, clips, errors) = decode_assets(
+            assets.as_ref(),
+            &prepared,
+            stream_min_seconds,
+            &|f| progress(0.35 + 0.65 * f),
+            cancelled,
+        );
+        stop()?;
         prepared.decoded = decoded;
         prepared.clips = clips;
         prepared.warnings.extend(errors);
@@ -313,17 +352,36 @@ fn decode_assets(
     scene: &PreparedScene,
     stream_min_seconds: f64,
     progress: &dyn Fn(f32),
+    cancelled: &dyn Fn() -> bool,
 ) -> Decoded {
     let used = scene_assets(&scene.world);
-    let total = (used.textures.len() + used.models.len() + used.clips.len()).max(1) as f32;
+    let hdri = scene.settings.environment.hdri.clone();
+    let total = (used.textures.len() + used.models.len() + used.clips.len() + 1) as f32;
     let mut step = 0.0;
     let mut tick = || {
         step += 1.0;
         progress(step / total);
+        cancelled()
     };
     let mut decoded = Vec::new();
     let mut clips = Vec::new();
     let mut errors = Vec::new();
+    if let Some(path) = hdri {
+        match assets
+            .read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| ember_renderer::image_data::decode_hdr(&b).map_err(|e| e.to_string()))
+        {
+            Ok(image) => decoded.push(DecodedAsset::Environment {
+                path,
+                image: Box::new(image),
+            }),
+            Err(e) => errors.push(format!("{path}: {e}")),
+        }
+    }
+    if tick() {
+        return (decoded, clips, errors);
+    }
     for (path, srgb) in used.textures {
         match assets
             .read(&path)
@@ -333,7 +391,9 @@ fn decode_assets(
             Ok(image) => decoded.push(DecodedAsset::Texture { path, srgb, image }),
             Err(e) => errors.push(format!("{path}: {e}")),
         }
-        tick();
+        if tick() {
+            return (decoded, clips, errors);
+        }
     }
     for path in used.models {
         let loader = |uri: &str| -> Option<Vec<u8>> {
@@ -349,7 +409,9 @@ fn decode_assets(
             }),
             Err(e) => errors.push(format!("{path}: {e}")),
         }
-        tick();
+        if tick() {
+            return (decoded, clips, errors);
+        }
     }
     for path in used.clips {
         match assets.read(&path).map_err(|e| e.to_string()).and_then(|b| {
@@ -358,7 +420,9 @@ fn decode_assets(
             Ok(clip) => clips.push((path, clip)),
             Err(e) => errors.push(format!("{path}: {e}")),
         }
-        tick();
+        if tick() {
+            return (decoded, clips, errors);
+        }
     }
     (decoded, clips, errors)
 }
@@ -464,6 +528,15 @@ pub(crate) struct SceneJob {
     /// processed by the poll.
     received: Option<Result<PreparedScene, String>>,
     reported: f32,
+    /// Set when the job is dropped (cancelled or replaced): the worker
+    /// stops at its next checkpoint instead of decoding the whole scene.
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for SceneJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl SceneJob {
@@ -475,6 +548,8 @@ impl SceneJob {
         let progress = Arc::new(AtomicU32::new(0f32.to_bits()));
         let (tx, rx) = mpsc::channel();
         let p = progress.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
         let job_path = path.clone();
         std::thread::Builder::new()
             .name(format!("scene-load {path}"))
@@ -489,7 +564,13 @@ impl SceneJob {
                     };
                     p.fetch_max(f.to_bits(), Ordering::Relaxed);
                 };
-                let result = prepare_scene(&assets, &job_path, Some(stream_min_seconds), &report);
+                let result = prepare_scene_cancellable(
+                    &assets,
+                    &job_path,
+                    Some(stream_min_seconds),
+                    &report,
+                    &|| stop.load(Ordering::Relaxed),
+                );
                 // The receiver is gone if the load was cancelled.
                 let _ = tx.send(result);
             })
@@ -501,6 +582,7 @@ impl SceneJob {
             ready: None,
             received: None,
             reported: 0.0,
+            cancelled,
         })
     }
 
@@ -615,16 +697,21 @@ impl GameState {
             ));
         }
         let path = normalize_path(path).map_err(|e| e.to_string())?;
-        let text = self
-            .assets
-            .read_string(&path)
+        let text = ember_core::scene::read_scene_text(self.assets.as_ref(), &path)
             .map_err(|e| scene_error(&path, e))?;
-        let (scene, warnings) =
+        let (scene, mut warnings) =
             SceneFile::from_ron_with_warnings(&text).map_err(|e| scene_error(&path, e))?;
+        // The scene is expanded in its own id space first (exactly as when
+        // it is the main scene), then copied with fresh ids: every member
+        // of every instance is part of the copy, so instance entity maps,
+        // children added under members, references into instances and
+        // entity references inside overrides are all remapped together.
+        let mut prepared = build_scene(&scene, &path, &mut self.prefabs)?;
+        warnings.append(&mut prepared.warnings);
         for w in warnings {
             self.log.warn("engine", format!("{path}: {w}"));
         }
-        let source = scene.to_world().map_err(|e| scene_error(&path, e))?;
+        let source = prepared.world;
         let records: Vec<_> = source
             .entities()
             .into_iter()
@@ -634,14 +721,6 @@ impl GameState {
             .world
             .instantiate_records(&records, OutsideRefs::Clear)
             .map_err(|e| scene_error(&path, e))?;
-        for &id in &ids {
-            if self.world.has::<PrefabInstance>(id)
-                && let Err(e) = self.prefabs.rebuild_instance(&mut self.world, id)
-            {
-                self.log
-                    .warn("engine", format!("{path}: prefab instance {id}: {e}"));
-            }
-        }
         let set: BTreeSet<EntityId> = ids.iter().copied().collect();
         let roots: Vec<EntityId> = ids
             .iter()
@@ -675,21 +754,31 @@ impl GameState {
     }
 
     /// Starts loading the scene at `path` on a worker thread; the running
-    /// scene is replaced when it is ready (see the module docs).
+    /// scene is replaced when it is ready (see the module docs). A load
+    /// already in flight for another scene is cancelled and replaced (the
+    /// latest request wins); requesting the scene that is already loading
+    /// keeps that load.
     pub fn load_scene_async(&mut self, path: &str) -> Result<(), String> {
-        if let Some(job) = &self.scenes.job {
-            return Err(format!("scene `{}` is already loading", job.path));
-        }
         let path = normalize_path(path).map_err(|e| e.to_string())?;
+        if self.scenes.job.as_ref().is_some_and(|j| j.path == path) {
+            return Ok(());
+        }
         if !self.assets.exists(&path) {
             return Err(format!("scene `{path}` does not exist"));
         }
-        self.scenes.job = Some(SceneJob::start(
-            self.assets.clone(),
-            path,
-            self.audio.stream_min_seconds(),
-        )?);
+        let job = SceneJob::start(self.assets.clone(), path, self.audio.stream_min_seconds())?;
+        self.cancel_scene_load();
+        self.scenes.job = Some(job);
         Ok(())
+    }
+
+    /// Cancels the asynchronous scene load in flight, if any: the running
+    /// scene stays, the worker stops at its next checkpoint and its result
+    /// is discarded. Returns `true` if a load was cancelled.
+    pub fn cancel_scene_load_request(&mut self) -> bool {
+        let had = self.scenes.job.is_some();
+        self.cancel_scene_load();
+        had
     }
 
     /// Is an asynchronous scene load in flight?
@@ -749,8 +838,8 @@ impl GameState {
         if self.asset_uploads.has_consumer() && !self.asset_uploads.is_empty() {
             return None;
         }
-        let job = self.scenes.job.take()?;
-        job.ready.map(Ok)
+        let mut job = self.scenes.job.take()?;
+        job.ready.take().map(Ok)
     }
 
     /// Blocks until the worker of the asynchronous load finished (the

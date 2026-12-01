@@ -48,6 +48,30 @@ use crate::{EntityId, Transform, World, WorldError};
 ///   outside themselves.
 pub const FORMAT_VERSION: u32 = 2;
 
+/// Largest scene document parsed, in bytes (a 100,000-entity scene is
+/// about 11 MB). Larger files are rejected before parsing, like prefabs
+/// above [`crate::prefab::MAX_PREFAB_BYTES`].
+pub const MAX_SCENE_BYTES: usize = 256 << 20;
+
+/// Reads a scene file's text from `assets`, refusing files larger than
+/// [`MAX_SCENE_BYTES`] (checked before reading when the source knows the
+/// size) and non-UTF-8 files.
+pub fn read_scene_text(
+    assets: &dyn crate::assets::AssetSource,
+    path: &str,
+) -> Result<String, String> {
+    if let Some(size) = assets.size(path)
+        && size > MAX_SCENE_BYTES as u64
+    {
+        return Err(SceneError::TooLarge(usize::try_from(size).unwrap_or(usize::MAX)).to_string());
+    }
+    let bytes = assets.read(path).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_SCENE_BYTES {
+        return Err(SceneError::TooLarge(bytes.len()).to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "the file is not UTF-8 text".to_string())
+}
+
 /// The lowest format version able to represent `records`: 2 if any record
 /// uses a component introduced in version 2, else 1.
 pub fn required_version(records: &[EntityRecord]) -> u32 {
@@ -236,6 +260,9 @@ pub enum SceneError {
     /// A world operation failed.
     #[error(transparent)]
     World(#[from] WorldError),
+    /// The document is larger than [`MAX_SCENE_BYTES`].
+    #[error("the document is {0} bytes; scenes are limited to {MAX_SCENE_BYTES} bytes")]
+    TooLarge(usize),
 }
 
 impl From<ron::error::SpannedError> for SceneError {
@@ -460,11 +487,22 @@ impl SceneFile {
         name: impl Into<String>,
         settings: SceneSettings,
     ) -> Self {
+        Self::from_records(name, settings, crate::prefab::document_records(world, None))
+    }
+
+    /// A scene document made of already captured records (see
+    /// [`crate::prefab::PrefabCache::document_records`], which also stores
+    /// instances whose prefab is missing as placeholders).
+    pub fn from_records(
+        name: impl Into<String>,
+        settings: SceneSettings,
+        entities: Vec<EntityRecord>,
+    ) -> Self {
         Self {
             version: FORMAT_VERSION,
             name: name.into(),
             settings,
-            entities: crate::prefab::document_records(world, None),
+            entities,
             header: String::new(),
         }
     }
@@ -483,6 +521,9 @@ impl SceneFile {
     /// Returns the scene and the warnings to show the user: unknown fields
     /// (ignored), migration notes, a newer format version.
     pub fn from_ron_with_warnings(text: &str) -> Result<(Self, Vec<String>), SceneError> {
+        if text.len() > MAX_SCENE_BYTES {
+            return Err(SceneError::TooLarge(text.len()));
+        }
         let (mut scene, mut warnings): (SceneFile, Vec<String>) = parse_with_warnings(text)?;
         let version = scene.version;
         check_version(&mut scene, version, SCENE_MIGRATIONS, &mut warnings)?;

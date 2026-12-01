@@ -135,13 +135,12 @@ pub fn export_game(
     let manifest = ProjectManifest::load(&options.project_dir)
         .map_err(|e| ExportError::Project(e.to_string()))?;
     let source = FsAssetSource::new(&options.project_dir);
-    let scene_text =
-        source
-            .read_string(&manifest.startup_scene)
-            .map_err(|e| ExportError::StartupScene {
-                path: manifest.startup_scene.clone(),
-                message: e.to_string(),
-            })?;
+    let scene_text = ember_core::scene::read_scene_text(&source, &manifest.startup_scene).map_err(
+        |message| ExportError::StartupScene {
+            path: manifest.startup_scene.clone(),
+            message,
+        },
+    )?;
     SceneFile::from_ron(&scene_text).map_err(|e| ExportError::StartupScene {
         path: manifest.startup_scene.clone(),
         message: e.to_string(),

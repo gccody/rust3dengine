@@ -18,18 +18,46 @@
 //!   `"material/base_color"`; `""` is the whole component) to the value the
 //!   instance uses, plus the prefab components the instance removed. Object
 //!   fields are only descended into when both sides have the same keys, so
-//!   an enum switching variant or a script field map gaining a key is stored
-//!   as one whole value and a patch can always be applied exactly. Numbers
-//!   that are `f32` in the engine are written in their shortest form.
+//!   an enum switching variant is stored as one whole value and a patch can
+//!   always be applied exactly. Script fields are the exception: they form
+//!   a map, so each field is its own entry (`"fields/speed"`) and an
+//!   instance adding a field does not hide later prefab changes to the
+//!   others. Arrays of the same length whose elements are objects or arrays
+//!   are compared per element (`"joints/2"`); arrays of numbers (vectors,
+//!   colors, quaternions) and arrays whose length changed are whole values.
+//!   Numbers that are `f32` in the engine are written in their shortest
+//!   form.
+//! * **Placement.** The instance root's `translation` and `rotation` belong
+//!   to the instance, not to the prefab: they are never overrides, applying
+//!   never writes them into the prefab, reverting keeps them, and a prefab
+//!   root without a transform does not make the placed root's transform an
+//!   override. The root's scale is an ordinary override. Documents store
+//!   the placement in the root's `transform`.
 //! * The entity state is the truth while editing: [`PrefabCache::sync_instance`]
 //!   recomputes the overrides from the instance's entities, and
 //!   [`PrefabCache::rebuild_instance`] rebuilds the entities from the
 //!   (possibly changed) prefab plus the overrides. Prefab entities added or
 //!   removed propagate; children an instance added under prefab entities
 //!   are kept.
+//! * **Baseline.** Overrides are always computed against the expansion the
+//!   instance was last built from ([`PrefabInstance::built`]), never against
+//!   whatever the file contains now. A prefab that is briefly half-written,
+//!   missing or broken therefore never turns into overrides: the instance
+//!   keeps syncing against its last good expansion until it is rebuilt from
+//!   a version that loads.
+//! * **Structure.** Prefab members keep the parent the prefab gives them.
+//!   The editor refuses to move them; a member that ends up under another
+//!   parent anyway (a raw world edit) is *detached* by the next sync: it
+//!   and the prefab entities below it count as removed from the instance
+//!   and stay where they are as plain entities, so nothing is lost.
 //! * Scene and prefab files store an instance compactly (the root with its
-//!   [`PrefabInstance`] only, see [`document_records`]) and
-//!   [`PrefabCache::materialize_instances`] expands them on load.
+//!   placement and [`PrefabInstance`] only, see [`document_records`]) and
+//!   [`PrefabCache::materialize_instances`] expands them on load, in time
+//!   linear in the number of instances and bounded in total by
+//!   [`MAX_DOCUMENT_EXPANSION`]. An instance whose prefab cannot be loaded
+//!   when the document is saved is stored as a *placeholder*: every member
+//!   as a full record, so nothing edited meanwhile is lost
+//!   ([`PrefabCache::document_records`]).
 //! * Nested prefabs are stored the same way inside prefab files and expanded
 //!   recursively, with cycle detection ([`PrefabError::Cycle`]) and depth
 //!   and size limits.
@@ -40,7 +68,10 @@
 //! document and is cleared (set to the invalid entity) when a prefab is
 //! created, expanded or instantiated; an instance that points such a field
 //! at an entity of its own scene keeps that as an override, which can never
-//! be applied back to the prefab (it is cleared there too).
+//! be applied back to the prefab (it is cleared there too). Override values
+//! holding entity references are remapped together with the entities
+//! whenever a world is renumbered, instantiated or duplicated
+//! ([`PrefabInstance::remap_override_refs`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -64,6 +95,12 @@ pub const MAX_EXPANDED_ENTITIES: usize = 1 << 18;
 /// Largest prefab file read, in bytes.
 pub const MAX_PREFAB_BYTES: usize = 64 << 20;
 
+/// Largest number of entities [`PrefabCache::materialize_instances`]
+/// creates for one document (a scene or prefab), all instances together.
+/// A tiny file can place a big prefab many times; instances beyond the
+/// budget stay unexpanded and are reported.
+pub const MAX_DOCUMENT_EXPANSION: usize = 1 << 19;
+
 /// Marks the root of a linked prefab instance (see the module docs).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -76,6 +113,126 @@ pub struct PrefabInstance {
     pub overrides: BTreeMap<String, EntityOverride>,
     /// Keys of prefab entities deleted from this instance.
     pub removed: BTreeSet<String>,
+    /// The expansion the instance's entities were last built from (never
+    /// saved). Overrides are computed against it (see the module docs).
+    #[serde(skip)]
+    pub built: BuiltFrom,
+}
+
+impl PrefabInstance {
+    /// Rewrites the entity references held by override values (joint
+    /// targets, entity script fields, skin joints, animator nodes) with
+    /// `f`, like [`EntityRecord::remap_entity_refs`] does for components:
+    /// `None` makes the reference invalid. The entity map is not touched.
+    pub fn remap_override_refs(&mut self, f: &mut dyn FnMut(EntityId) -> Option<EntityId>) {
+        for ov in self.overrides.values_mut() {
+            for (name, fields) in ov.set.iter_mut() {
+                let Some(kind) = ComponentKind::from_name(name) else {
+                    continue;
+                };
+                if !matches!(
+                    kind,
+                    ComponentKind::Joint
+                        | ComponentKind::Script
+                        | ComponentKind::Skin
+                        | ComponentKind::Animator
+                ) {
+                    continue;
+                }
+                for (path, value) in fields.iter_mut() {
+                    let mut segments = split_path(path);
+                    remap_json_refs(kind, &mut segments, value, f);
+                }
+            }
+        }
+    }
+}
+
+/// The expansion an instance was built from (see
+/// [`PrefabInstance::built`]). Runtime bookkeeping only: it is not saved
+/// and never makes two instances compare different.
+#[derive(Clone, Default)]
+pub struct BuiltFrom(Option<Arc<ExpandedPrefab>>);
+
+impl BuiltFrom {
+    /// The expansion, if the instance was built in this session.
+    pub fn get(&self) -> Option<&Arc<ExpandedPrefab>> {
+        self.0.as_ref()
+    }
+}
+
+impl PartialEq for BuiltFrom {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for BuiltFrom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(e) => write!(f, "BuiltFrom({})", e.path),
+            None => f.write_str("BuiltFrom(-)"),
+        }
+    }
+}
+
+/// Splits an override field path into its unescaped segments (`""` has
+/// none).
+fn split_path(path: &str) -> Vec<String> {
+    if path.is_empty() {
+        Vec::new()
+    } else {
+        path.split('/').map(unescape_segment).collect()
+    }
+}
+
+/// Is the JSON value at `segments` of a `kind` component an entity id?
+fn is_entity_position(kind: ComponentKind, segments: &[String]) -> bool {
+    match kind {
+        ComponentKind::Joint => segments.len() == 1 && segments[0] == "target",
+        ComponentKind::Script => {
+            segments.len() == 3 && segments[0] == "fields" && segments[2] == "Entity"
+        }
+        ComponentKind::Skin => segments.len() == 2 && segments[0] == "joints",
+        ComponentKind::Animator => segments.len() == 2 && segments[0] == "nodes",
+        _ => false,
+    }
+}
+
+/// Remaps every entity id inside `value`, which sits at `segments` of a
+/// `kind` component.
+fn remap_json_refs(
+    kind: ComponentKind,
+    segments: &mut Vec<String>,
+    value: &mut Value,
+    f: &mut dyn FnMut(EntityId) -> Option<EntityId>,
+) {
+    if is_entity_position(kind, segments) {
+        if let Some(n) = value.as_u64() {
+            let id = EntityId(n);
+            if id.is_valid() {
+                *value = Value::from(f(id).unwrap_or(EntityId::INVALID).0);
+            }
+        }
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                segments.push(k.clone());
+                remap_json_refs(kind, segments, v, f);
+                segments.pop();
+            }
+        }
+        Value::Array(items) => {
+            for (i, v) in items.iter_mut().enumerate() {
+                segments.push(i.to_string());
+                remap_json_refs(kind, segments, v, f);
+                segments.pop();
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The overrides of one prefab entity.
@@ -307,6 +464,8 @@ pub struct PrefabCache {
     /// [`PrefabCache::changed_paths`].
     failed: HashMap<String, Option<SystemTime>>,
     warnings: Vec<String>,
+    /// See [`PrefabCache::set_document_expansion_limit`].
+    document_limit: usize,
 }
 
 impl std::fmt::Debug for PrefabCache {
@@ -343,7 +502,15 @@ impl PrefabCache {
             overlay: HashMap::new(),
             failed: HashMap::new(),
             warnings: Vec::new(),
+            document_limit: MAX_DOCUMENT_EXPANSION,
         }
+    }
+
+    /// Changes the most entities [`PrefabCache::materialize_instances`]
+    /// creates for one document (default [`MAX_DOCUMENT_EXPANSION`]); hosts
+    /// with tighter memory budgets can lower it.
+    pub fn set_document_expansion_limit(&mut self, limit: usize) {
+        self.document_limit = limit;
     }
 
     /// The asset source.
@@ -545,11 +712,12 @@ impl PrefabCache {
         let mut warnings = Vec::new();
         let roots = instance_roots(&world);
         reserve_instance_ids(&mut world, &roots);
+        let mut claims = Claims::of(&world, &roots);
         for r in roots {
             if !world.has::<PrefabInstance>(r) {
                 continue;
             }
-            match self.rebuild_inner(&mut world, r, stack) {
+            match self.rebuild_with(&mut world, r, stack, &mut claims) {
                 Ok((exp, w)) => {
                     dependencies.extend(exp.dependencies.iter().cloned());
                     warnings.extend(w);
@@ -624,20 +792,69 @@ impl PrefabCache {
     // ------------------------------------------------------------ instances
 
     /// Expands every prefab instance root of `world` in place (ascending id
-    /// order), as done after loading a scene or prefab document. Instances
-    /// whose prefab cannot be expanded are left untouched and reported.
+    /// order), as done after loading a scene or prefab document, in time
+    /// linear in the number of instances. Instances whose prefab cannot be
+    /// expanded, or that would take the document past
+    /// [`MAX_DOCUMENT_EXPANSION`] entities, are left untouched and
+    /// reported. Problems with overrides (stale fields, overrides of prefab
+    /// entities the prefab deleted) and with nested prefabs are collected
+    /// for [`PrefabCache::take_warnings`].
     pub fn materialize_instances(&mut self, world: &mut World) -> Vec<(EntityId, PrefabError)> {
         let roots = instance_roots(world);
         reserve_instance_ids(world, &roots);
+        let mut claims = Claims::of(world, &roots);
         let mut errors = Vec::new();
+        let mut warnings = BTreeSet::new();
+        let limit = self.document_limit;
+        let mut budget = limit;
+        // A prefab that fails is tried once per pass, not once per instance.
+        let mut failed: HashMap<String, PrefabError> = HashMap::new();
         for r in roots {
-            if !world.has::<PrefabInstance>(r) {
+            let Some(path) = world.get::<PrefabInstance>(r).map(|i| i.path.clone()) else {
+                continue;
+            };
+            // The budget is checked before anything is spawned, so a hostile
+            // document never allocates past it.
+            if let Some(e) = failed.get(&path) {
+                errors.push((r, e.clone()));
                 continue;
             }
-            if let Err(e) = self.rebuild_instance(world, r) {
-                errors.push((r, e));
+            let size = match normalize_path(&path)
+                .map_err(|e| load_error(&path, e))
+                .and_then(|p| self.expand(&p))
+            {
+                Ok(exp) => exp.entities.len(),
+                Err(e) => {
+                    failed.insert(path, e.clone());
+                    errors.push((r, e));
+                    continue;
+                }
+            };
+            if size > budget {
+                errors.push((
+                    r,
+                    PrefabError::Invalid(format!(
+                        "instance of `{path}` left unexpanded: the document would expand to more than {limit} prefab entities in total"
+                    )),
+                ));
+                continue;
+            }
+            let mut stack = Vec::new();
+            match self.rebuild_with(world, r, &mut stack, &mut claims) {
+                Ok((exp, w)) => {
+                    budget -= size;
+                    let shared = exp.warnings.len().min(w.len());
+                    warnings.extend(w[..shared].iter().map(|w| format!("{}: {w}", exp.path)));
+                    warnings.extend(
+                        w[shared..]
+                            .iter()
+                            .map(|w| format!("prefab instance {r}: {w}")),
+                    );
+                }
+                Err(e) => errors.push((r, e)),
             }
         }
+        self.warnings.extend(warnings);
         world.update_global_transforms();
         errors
     }
@@ -651,21 +868,54 @@ impl PrefabCache {
         root: EntityId,
     ) -> Result<Vec<String>, PrefabError> {
         let mut stack = Vec::new();
-        self.rebuild_inner(world, root, &mut stack)
+        let mut claims = Claims::of(world, &instance_roots(world));
+        self.rebuild_with(world, root, &mut stack, &mut claims)
             .map(|(_, warnings)| warnings)
     }
 
-    fn rebuild_inner(
+    fn rebuild_with(
         &mut self,
         world: &mut World,
         root: EntityId,
         stack: &mut Vec<String>,
+        claims: &mut Claims,
     ) -> Result<(Arc<ExpandedPrefab>, Vec<String>), PrefabError> {
         let inst = instance(world, root)?;
         let path = normalize_path(&inst.path).map_err(|e| load_error(&inst.path, e))?;
         let exp = self.expand_with_stack(&path, stack)?;
-        let warnings = apply_expansion(world, root, &inst, &path, &exp)?;
+        let warnings = apply_expansion(world, root, &inst, &exp, claims)?;
         Ok((exp, warnings))
+    }
+
+    /// The expansion overrides of `inst` are computed against: the one it
+    /// was built from, else (never built in this session) the current one.
+    fn baseline(&mut self, inst: &PrefabInstance) -> Result<Arc<ExpandedPrefab>, PrefabError> {
+        let path = normalize_path(&inst.path).map_err(|e| load_error(&inst.path, e))?;
+        match inst.built.get() {
+            Some(exp) if exp.path == path => Ok(exp.clone()),
+            _ => self.expand(&path),
+        }
+    }
+
+    /// Rebuilds the instance from its current prefab or, while that cannot
+    /// be expanded (missing or broken file), from its baseline.
+    fn rebuild_current_or_baseline(
+        &mut self,
+        world: &mut World,
+        root: EntityId,
+    ) -> Result<Vec<String>, PrefabError> {
+        match self.rebuild_instance(world, root) {
+            Ok(w) => Ok(w),
+            Err(e @ PrefabError::Load { .. }) => {
+                let inst = instance(world, root)?;
+                let Some(exp) = inst.built.get().cloned() else {
+                    return Err(e);
+                };
+                let mut claims = Claims::of(world, &instance_roots(world));
+                apply_expansion(world, root, &inst, &exp, &mut claims)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Spawns an instance of the prefab at `path` under `parent`. With
@@ -719,7 +969,8 @@ impl PrefabCache {
             if let Some(p) = parent {
                 world.insert(root, Parent(p))?;
             }
-            apply_expansion(world, root, &inst, &path, &exp)?;
+            // A new instance claims no ids yet, so no other claims matter.
+            apply_expansion(world, root, &inst, &exp, &mut Claims::default())?;
             if let Some(t) = transform {
                 world.insert(root, t)?;
             }
@@ -734,21 +985,50 @@ impl PrefabCache {
     }
 
     /// Recomputes the overrides of the instance rooted at `root` from its
-    /// entities. Prefab entities the instance no longer has are recorded as
-    /// removed. Returns `true` if the stored instance data changed.
+    /// entities, against the expansion the instance was built from (see
+    /// [`PrefabInstance::built`]), so this works while the prefab file is
+    /// missing or broken. Prefab entities the instance no longer has are
+    /// recorded as removed; members moved to another parent are detached
+    /// (see the module docs). Returns `true` if the stored instance data
+    /// changed.
     pub fn sync_instance(
         &mut self,
         world: &mut World,
         root: EntityId,
     ) -> Result<bool, PrefabError> {
         let inst = instance(world, root)?;
-        let exp = self.expand(&inst.path)?;
+        let exp = self.baseline(&inst)?;
+        self.sync_against(world, root, inst, &exp)
+    }
+
+    /// [`PrefabCache::sync_instance`] against a given expansion of the
+    /// instance's prefab.
+    fn sync_against(
+        &mut self,
+        world: &mut World,
+        root: EntityId,
+        inst: PrefabInstance,
+        exp: &ExpandedPrefab,
+    ) -> Result<bool, PrefabError> {
         let mut new = inst.clone();
         new.overrides.clear();
         new.entities.retain(|k, _| exp.get(k).is_some());
         new.removed
             .retain(|k| exp.get(k).is_some() && *k != exp.root_key);
-        let assign = current_assignment(world, root, &new, &exp);
+        for e in &exp.entities {
+            if e.key != exp.root_key
+                && !new.removed.contains(&e.key)
+                && new
+                    .entities
+                    .get(&e.key)
+                    .is_some_and(|id| !world.contains(*id))
+            {
+                new.removed.insert(e.key.clone());
+                new.entities.remove(&e.key);
+            }
+        }
+        let detached = detach_moved_members(world, root, &mut new, exp);
+        let assign = current_assignment(world, root, &new, exp);
         for e in &exp.entities {
             if new.removed.contains(&e.key) {
                 continue;
@@ -762,11 +1042,6 @@ impl PrefabCache {
                     None => continue,
                 }
             };
-            if !world.contains(owner) {
-                new.removed.insert(e.key.clone());
-                new.entities.remove(&e.key);
-                continue;
-            }
             let expected = owner_record(e, owner, &assign, is_root, world, root);
             let actual = world.record(owner)?;
             let ov = diff_records(&expected, &actual, is_root)?;
@@ -775,6 +1050,12 @@ impl PrefabCache {
             }
         }
         new.entities.insert(exp.root_key.clone(), root);
+        for (key, id) in detached {
+            self.warnings.push(format!(
+                "entity {id} (prefab entity {key} of `{}`) was moved away from its place in instance {root}; it is no longer linked to the prefab and was kept as a plain entity",
+                inst.path
+            ));
+        }
         if new != inst {
             world.insert(root, new)?;
             Ok(true)
@@ -783,11 +1064,21 @@ impl PrefabCache {
         }
     }
 
-    /// Syncs every instance of `world` whose prefab can be expanded (see
+    /// Syncs every instance of `world` whose baseline is known (see
     /// [`PrefabCache::sync_instance`]). Returns the roots that changed.
     pub fn sync_all(&mut self, world: &mut World) -> Vec<EntityId> {
-        instance_roots(world)
-            .into_iter()
+        let roots = instance_roots(world);
+        self.sync_roots(world, &roots)
+    }
+
+    /// Syncs the given instance roots (those that are instances and whose
+    /// baseline is known). Returns the roots that changed. Editors use this
+    /// to sync only the instances an edit touched (see
+    /// [`instances_touching`]).
+    pub fn sync_roots(&mut self, world: &mut World, roots: &[EntityId]) -> Vec<EntityId> {
+        roots
+            .iter()
+            .copied()
             .filter(|&r| self.sync_instance(world, r).unwrap_or(false))
             .collect()
     }
@@ -801,7 +1092,7 @@ impl PrefabCache {
     ) -> Result<Vec<OverrideInfo>, PrefabError> {
         self.sync_instance(world, root)?;
         let inst = instance(world, root)?;
-        let exp = self.expand(&inst.path)?;
+        let exp = self.baseline(&inst)?;
         let mut out = Vec::new();
         for (key, ov) in &inst.overrides {
             let entity = entity_of(&inst, &exp, root, key);
@@ -890,7 +1181,7 @@ impl PrefabCache {
             }
         }
         world.insert(root, inst)?;
-        self.rebuild_instance(world, root)?;
+        self.rebuild_current_or_baseline(world, root)?;
         world.update_global_transforms();
         Ok(count)
     }
@@ -910,7 +1201,7 @@ impl PrefabCache {
         let nested_plan = if completely {
             Vec::new()
         } else {
-            match self.expand(&inst.path) {
+            match self.baseline(&inst) {
                 Ok(exp) => nested_instances_in_owner(&inst, &exp, root),
                 Err(_) => Vec::new(),
             }
@@ -982,13 +1273,7 @@ impl PrefabCache {
             }
             let mut rec = world.record(id)?;
             if rec.prefab_instance.is_some() {
-                rec = EntityRecord {
-                    id: rec.id,
-                    parent: rec.parent,
-                    sibling_order: rec.sibling_order,
-                    prefab_instance: rec.prefab_instance,
-                    ..EntityRecord::default()
-                };
+                rec = compact_instance_root(rec);
             }
             let name = world.name(id);
             let mut cleared = 0;
@@ -1077,9 +1362,17 @@ impl PrefabCache {
         filter: &OverrideFilter,
     ) -> Result<AppliedPrefab, PrefabError> {
         self.sync_instance(world, root)?;
-        let inst = instance(world, root)?;
+        let mut inst = instance(world, root)?;
         let path = normalize_path(&inst.path).map_err(|e| load_error(&inst.path, e))?;
         let exp = self.expand(&path)?;
+        if inst.built.get().is_some_and(|b| !Arc::ptr_eq(b, &exp)) {
+            // The prefab changed since the instance was built: bring the
+            // instance up to date first so that only its own overrides are
+            // applied.
+            self.rebuild_instance(world, root)?;
+            self.sync_instance(world, root)?;
+            inst = instance(world, root)?;
+        }
         let doc = self.load(&path)?;
         // The prefab as an editable world, built exactly like the expansion
         // so prefab ids agree with `exp`.
@@ -1131,7 +1424,16 @@ impl PrefabCache {
                 if !filter.component_matches(kind) || structural(kind, is_root) {
                     continue;
                 }
-                target.copy_component_from(&mapped, kind);
+                if is_root && kind == ComponentKind::Transform {
+                    // The placement stays the instance's: only the scale
+                    // goes into the prefab.
+                    target.transform = mapped.transform.map(|t| Transform {
+                        scale: t.scale,
+                        ..target.transform.unwrap_or_default()
+                    });
+                } else {
+                    target.copy_component_from(&mapped, kind);
+                }
                 applied += 1;
             }
             pw.set_record(&target)?;
@@ -1227,11 +1529,12 @@ impl PrefabCache {
         reserve_instance_ids(&mut world, &roots);
         let mut stack = vec![path.clone()];
         let mut warnings = Vec::new();
+        let mut claims = Claims::of(&world, &roots);
         for r in roots {
             if !world.has::<PrefabInstance>(r) {
                 continue;
             }
-            match self.rebuild_inner(&mut world, r, &mut stack) {
+            match self.rebuild_with(&mut world, r, &mut stack, &mut claims) {
                 Ok((_, w)) => warnings.extend(w),
                 Err(
                     e
@@ -1265,17 +1568,20 @@ impl PrefabCache {
         if world.has::<PrefabInstance>(root) {
             let _ = self.sync_instance(world, root);
         }
-        let mut subtree = world.descendants(root);
-        subtree.push(root);
+        let mut subtree: HashSet<EntityId> = world.descendants(root).into_iter().collect();
+        subtree.insert(root);
         for r in instance_roots(world) {
             if subtree.contains(&r) {
                 let _ = self.sync_instance(world, r);
             }
         }
+        let (entities, warnings) = self.document_records(world, Some(root));
+        self.warnings
+            .extend(warnings.into_iter().map(|w| format!("{path}: {w}")));
         let prefab = Prefab {
             version: crate::scene::FORMAT_VERSION,
             root,
-            entities: document_records(world, Some(root)),
+            entities,
             header: header.to_string(),
         };
         self.expand_candidate(&path, &prefab)?;
@@ -1317,8 +1623,10 @@ impl PrefabCache {
         }
         // The applying instance is now its prefab plus whatever was not
         // applied (filtered out, or references the prefab cannot hold):
-        // record exactly that before rebuilding from the new prefab.
-        self.sync_instance(world, root)?;
+        // record exactly that (against the new prefab) before rebuilding.
+        let exp = self.expand(&applied.path)?;
+        let inst = instance(world, root)?;
+        self.sync_against(world, root, inst, &exp)?;
         self.rebuild_dependents(world, &applied.path)
     }
 
@@ -1331,32 +1639,119 @@ impl PrefabCache {
         path: &str,
     ) -> Result<Vec<EntityId>, PrefabError> {
         let mut rebuilt = Vec::new();
-        for r in self.instances_depending_on(world, path) {
-            if self.rebuild_instance(world, r).is_ok() {
+        let roots = self.instances_depending_on(world, path);
+        let mut claims = Claims::of(world, &instance_roots(world));
+        let mut warnings = BTreeSet::new();
+        for r in roots {
+            let mut stack = Vec::new();
+            if let Ok((_, w)) = self.rebuild_with(world, r, &mut stack, &mut claims) {
+                warnings.extend(w.into_iter().map(|w| format!("prefab instance {r}: {w}")));
                 rebuilt.push(r);
             }
         }
+        self.warnings.extend(warnings);
         world.update_global_transforms();
         Ok(rebuilt)
     }
 
     /// Instance roots in `world` whose prefab is `path` or (transitively)
-    /// nests it. Instances whose prefab cannot be expanded are included if
-    /// their own path is `path`.
+    /// nests it, now or in the version they were built from. Instances
+    /// whose prefab cannot be expanded are included if their own path is
+    /// `path`.
     pub fn instances_depending_on(&mut self, world: &World, path: &str) -> Vec<EntityId> {
         instance_roots(world)
             .into_iter()
             .filter(|&r| {
-                let Some(inst_path) = world.get::<PrefabInstance>(r).map(|i| i.path.clone()) else {
+                let Some(inst) = world.get::<PrefabInstance>(r).map(|i| (*i).clone()) else {
                     return false;
                 };
-                if inst_path == path {
+                if inst.path == path
+                    || inst
+                        .built
+                        .get()
+                        .is_some_and(|b| b.dependencies.contains(path))
+                {
                     return true;
                 }
-                self.expand(&inst_path)
+                self.expand(&inst.path)
                     .is_ok_and(|e| e.dependencies.contains(path))
             })
             .collect()
+    }
+
+    /// Instance roots of `world` whose prefab cannot be expanded right now
+    /// (missing, unreadable or broken file). Documents store them as
+    /// placeholders (see [`document_records_with`]).
+    pub fn placeholder_roots(&mut self, world: &World) -> BTreeSet<EntityId> {
+        // One attempt per path, however many instances use it.
+        let mut broken: HashMap<String, bool> = HashMap::new();
+        instance_roots(world)
+            .into_iter()
+            .filter(|&r| {
+                let Some(path) = world.get::<PrefabInstance>(r).map(|i| i.path.clone()) else {
+                    return false;
+                };
+                if let Some(b) = broken.get(&path) {
+                    return *b;
+                }
+                let b = self.expand(&path).is_err();
+                broken.insert(path, b);
+                b
+            })
+            .collect()
+    }
+
+    /// The records of `world` as stored in a file (see
+    /// [`document_records`]); instances whose prefab cannot be loaded are
+    /// stored as placeholders, with a warning each, so that nothing edited
+    /// while the prefab is missing or broken is lost.
+    pub fn document_records(
+        &mut self,
+        world: &World,
+        root: Option<EntityId>,
+    ) -> (Vec<EntityRecord>, Vec<String>) {
+        let placeholders = self.placeholder_roots(world);
+        let warnings = placeholders
+            .iter()
+            .filter_map(|r| {
+                let path = world.get::<PrefabInstance>(*r)?.path.clone();
+                Some(format!(
+                    "prefab `{path}` cannot be loaded; instance {r} was saved in full as a placeholder until the prefab is back"
+                ))
+            })
+            .collect();
+        (document_records_with(world, root, &placeholders), warnings)
+    }
+
+    /// Points the instance rooted at `root` at another prefab file (a
+    /// renamed or moved prefab) and rebuilds it. The prefab must expand and
+    /// should have the same structure: entities are matched by key, so
+    /// overrides and removed entities carry over to keys that still exist.
+    /// On error nothing changes.
+    pub fn relink(
+        &mut self,
+        world: &mut World,
+        root: EntityId,
+        path: &str,
+    ) -> Result<Vec<String>, PrefabError> {
+        let path = normalize_path(path).map_err(|e| load_error(path, e))?;
+        let old = instance(world, root)?;
+        // Record edits made against the old baseline first, if known.
+        let _ = self.sync_instance(world, root);
+        let mut inst = instance(world, root)?;
+        let exp = self.expand(&path)?;
+        inst.path = path;
+        let mut claims = Claims::of(world, &instance_roots(world));
+        match apply_expansion(world, root, &inst, &exp, &mut claims) {
+            Ok(w) => {
+                world.update_global_transforms();
+                Ok(w)
+            }
+            Err(e) => {
+                world.insert(root, old)?;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1474,6 +1869,79 @@ fn reserve_instance_ids(world: &mut World, roots: &[EntityId]) {
     }
 }
 
+/// Which instance roots claim each entity id in their entity maps. Built
+/// once per pass over many instances (loading, rebuilding dependents) and
+/// kept up to date as instances are rebuilt, so the pass stays linear in
+/// the number of instances.
+#[derive(Debug, Default)]
+struct Claims {
+    owners: HashMap<EntityId, Vec<EntityId>>,
+}
+
+impl Claims {
+    fn of(world: &World, roots: &[EntityId]) -> Self {
+        let mut claims = Claims::default();
+        for &r in roots {
+            if let Some(inst) = world.get::<PrefabInstance>(r) {
+                for id in inst.entities.values() {
+                    claims.owners.entry(*id).or_default().push(r);
+                }
+            }
+        }
+        claims
+    }
+
+    /// Does an instance other than `root` claim `id`?
+    fn by_other(&self, id: EntityId, root: EntityId) -> bool {
+        self.owners
+            .get(&id)
+            .is_some_and(|owners| owners.iter().any(|o| *o != root))
+    }
+
+    /// Replaces the claims of `root` (`old` → `new`).
+    fn replace(
+        &mut self,
+        root: EntityId,
+        old: impl IntoIterator<Item = EntityId>,
+        new: impl IntoIterator<Item = EntityId>,
+    ) {
+        for id in old {
+            if let Some(owners) = self.owners.get_mut(&id) {
+                if let Some(i) = owners.iter().position(|o| *o == root) {
+                    owners.swap_remove(i);
+                }
+                if owners.is_empty() {
+                    self.owners.remove(&id);
+                }
+            }
+        }
+        for id in new {
+            self.owners.entry(id).or_default().push(root);
+        }
+    }
+}
+
+/// The instance roots whose overrides an edit of the entities `changed`
+/// may have changed: instances having one of them as root or member
+/// (including members that were deleted). Lets editors sync only those
+/// instances after an edit instead of every instance
+/// ([`PrefabCache::sync_roots`]). Ascending.
+pub fn instances_touching(world: &World, changed: &BTreeSet<EntityId>) -> Vec<EntityId> {
+    let mut out = BTreeSet::new();
+    for r in instance_roots(world) {
+        if changed.contains(&r) {
+            out.insert(r);
+            continue;
+        }
+        if let Some(inst) = world.get::<PrefabInstance>(r)
+            && inst.entities.values().any(|id| changed.contains(id))
+        {
+            out.insert(r);
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// A world containing `records` with their ids (no expansion).
 fn document_world(records: &[EntityRecord]) -> Result<World, PrefabError> {
     let mut world = World::new();
@@ -1486,13 +1954,40 @@ fn document_world(records: &[EntityRecord]) -> Result<World, PrefabError> {
     Ok(world)
 }
 
+/// The stored form of an instance root: its id, hierarchy link, sibling
+/// order, placement (`transform`) and [`PrefabInstance`].
+fn compact_instance_root(rec: EntityRecord) -> EntityRecord {
+    EntityRecord {
+        id: rec.id,
+        parent: rec.parent,
+        sibling_order: rec.sibling_order,
+        transform: rec.transform,
+        prefab_instance: rec.prefab_instance,
+        ..EntityRecord::default()
+    }
+}
+
 /// The records of `world` as stored in a scene or prefab file: members of
 /// linked instances are left out (they are rebuilt from the prefab) and
-/// instance roots keep only their id, parent, sibling order and
+/// instance roots keep only their id, parent, sibling order, placement and
 /// [`PrefabInstance`]. With `root`, only that entity and its descendants
-/// are included. Ascending id order.
+/// are included. Ascending id order. See also
+/// [`PrefabCache::document_records`], which stores instances whose prefab
+/// cannot be loaded as placeholders.
 pub fn document_records(world: &World, root: Option<EntityId>) -> Vec<EntityRecord> {
-    let members = membership(world);
+    document_records_with(world, root, &BTreeSet::new())
+}
+
+/// [`document_records`], storing the instances rooted at `placeholders`
+/// in full: the root and every member as complete records (their prefab
+/// cannot be loaded right now, so this is the only copy of their state).
+pub fn document_records_with(
+    world: &World,
+    root: Option<EntityId>,
+    placeholders: &BTreeSet<EntityId>,
+) -> Vec<EntityRecord> {
+    let mut members = membership(world);
+    members.retain(|_, (owner, _)| !placeholders.contains(owner));
     let ids: Vec<EntityId> = match root {
         Some(r) if world.contains(r) => {
             let mut v = vec![r];
@@ -1507,23 +2002,12 @@ pub fn document_records(world: &World, root: Option<EntityId>) -> Vec<EntityReco
         .filter(|id| !members.contains_key(id))
         .filter_map(|id| world.record(id).ok())
         .map(|rec| {
-            if rec.prefab_instance.is_some() {
-                EntityRecord {
-                    id: rec.id,
-                    parent: if Some(rec.id) == root {
-                        None
-                    } else {
-                        rec.parent
-                    },
-                    sibling_order: if Some(rec.id) == root {
-                        None
-                    } else {
-                        rec.sibling_order
-                    },
-                    prefab_instance: rec.prefab_instance,
-                    ..EntityRecord::default()
-                }
-            } else if Some(rec.id) == root {
+            let rec = if rec.prefab_instance.is_some() && !placeholders.contains(&rec.id) {
+                compact_instance_root(rec)
+            } else {
+                rec
+            };
+            if Some(rec.id) == root {
                 EntityRecord {
                     parent: None,
                     sibling_order: None,
@@ -1534,6 +2018,51 @@ pub fn document_records(world: &World, root: Option<EntityId>) -> Vec<EntityReco
             }
         })
         .collect()
+}
+
+/// Members of `new` whose parent is not the one the prefab gives them
+/// (moved by a raw world edit), and the prefab entities below them, are
+/// detached: recorded as removed and dropped from the entity map, so
+/// they stay where they are as plain entities. Returns the detached
+/// `(key, entity)` pairs whose parent changed.
+fn detach_moved_members(
+    world: &World,
+    root: EntityId,
+    new: &mut PrefabInstance,
+    exp: &ExpandedPrefab,
+) -> Vec<(String, EntityId)> {
+    let assign = current_assignment(world, root, new, exp);
+    let mut detached: HashSet<&str> = HashSet::new();
+    let mut moved = Vec::new();
+    // Parents come before their children in an expansion.
+    for e in &exp.entities {
+        if e.key == exp.root_key || new.removed.contains(&e.key) {
+            continue;
+        }
+        let Some(&owner) = new.entities.get(&e.key) else {
+            continue;
+        };
+        let prefab_parent = e.record.parent.map(|p| p.0);
+        if prefab_parent
+            .and_then(|p| exp.key_of(p))
+            .is_some_and(|k| detached.contains(k))
+        {
+            detached.insert(&e.key);
+            continue;
+        }
+        let expected = prefab_parent
+            .and_then(|p| assign.get(&p).copied())
+            .unwrap_or(root);
+        if world.get::<Parent>(owner).map(|p| p.0) != Some(expected) {
+            detached.insert(&e.key);
+            moved.push((e.key.clone(), owner));
+        }
+    }
+    for key in detached {
+        new.entities.remove(key);
+        new.removed.insert(key.to_string());
+    }
+    moved
 }
 
 /// The prefab key → instance entity map currently in effect (existing
@@ -1556,7 +2085,8 @@ fn current_assignment(
 }
 
 /// The record a prefab entity resolves to in the owner document, before
-/// overrides.
+/// overrides. The root keeps its hierarchy link, sibling order and
+/// placement (translation and rotation, see the module docs) from `world`.
 fn owner_record(
     e: &ExpandedEntity,
     owner: EntityId,
@@ -1572,31 +2102,57 @@ fn owner_record(
     if is_root {
         rec.parent = world.get::<Parent>(root).map(|p| *p);
         rec.sibling_order = world.get::<crate::SiblingOrder>(root).map(|s| *s);
+        if let Some(placed) = world.get::<Transform>(root).map(|t| *t) {
+            rec.transform = Some(Transform {
+                translation: placed.translation,
+                rotation: placed.rotation,
+                scale: rec.transform.unwrap_or_default().scale,
+            });
+        }
     } else if rec.parent.is_none() {
         rec.parent = Some(Parent(root));
     }
     rec
 }
 
-/// Rebuilds an instance's entities (see [`PrefabCache::rebuild_instance`]).
+/// Is `id` `root` or one of its descendants? Walks up the parent chain
+/// (cycle-safe), so it costs the depth, not the world size.
+fn is_under(world: &World, id: EntityId, root: EntityId) -> bool {
+    let mut cursor = Some(id);
+    let mut steps = 0usize;
+    while let Some(c) = cursor {
+        if c == root {
+            return true;
+        }
+        steps += 1;
+        if steps > world.len() {
+            return false;
+        }
+        cursor = world.get::<Parent>(c).map(|p| p.0);
+    }
+    false
+}
+
+/// Rebuilds an instance's entities from `exp` (see
+/// [`PrefabCache::rebuild_instance`]) and records `exp` as its baseline.
 fn apply_expansion(
     world: &mut World,
     root: EntityId,
     inst: &PrefabInstance,
-    path: &str,
-    exp: &ExpandedPrefab,
+    exp: &Arc<ExpandedPrefab>,
+    claims: &mut Claims,
 ) -> Result<Vec<String>, PrefabError> {
     let mut warnings = exp.warnings.clone();
+    let path = exp.path.as_str();
     // Which existing entities may be reused: members of this instance that
     // still sit under its root (anything else with a claimed id is foreign).
-    let mut under_root: HashSet<EntityId> = world.descendants(root).into_iter().collect();
-    under_root.insert(root);
-    let mut claims_elsewhere: HashSet<EntityId> = HashSet::new();
-    for r in instance_roots(world) {
-        if r != root
-            && let Some(other) = world.get::<PrefabInstance>(r)
-        {
-            claims_elsewhere.extend(other.entities.values().copied());
+    let under_root = |world: &World, id: EntityId| is_under(world, id, root);
+    let claims_elsewhere = |id: &EntityId| claims.by_other(*id, root);
+    for key in inst.overrides.keys() {
+        if exp.get(key).is_none() {
+            warnings.push(format!(
+                "the overrides of prefab entity {key} were dropped: `{path}` no longer has that entity"
+            ));
         }
     }
     let mut assign: Vec<(usize, EntityId)> = Vec::with_capacity(exp.entities.len());
@@ -1614,8 +2170,8 @@ fn apply_expansion(
             id.is_valid()
                 && *id <= EntityId::MAX
                 && !used.contains(id)
-                && !claims_elsewhere.contains(id)
-                && (!world.contains(*id) || under_root.contains(id))
+                && !claims_elsewhere(id)
+                && (!world.contains(*id) || under_root(world, *id))
         });
         match reusable {
             Some(id) => {
@@ -1649,7 +2205,7 @@ fn apply_expansion(
         if old == root || new_ids.contains(&old) || !world.contains(old) {
             continue;
         }
-        if !under_root.contains(&old) || claims_elsewhere.contains(&old) {
+        if !under_root(world, old) || claims_elsewhere(&old) {
             continue;
         }
         for c in world.children(old) {
@@ -1673,6 +2229,7 @@ fn apply_expansion(
             .filter(|k| exp.get(k).is_some() && **k != exp.root_key)
             .cloned()
             .collect(),
+        built: BuiltFrom(Some(exp.clone())),
     };
     let mut records = Vec::with_capacity(assign.len());
     for (i, owner) in &assign {
@@ -1698,6 +2255,7 @@ fn apply_expansion(
             return Err(e.into());
         }
     }
+    claims.replace(root, old_members, new_inst.entities.values().copied());
     Ok(warnings)
 }
 
@@ -1748,7 +2306,7 @@ fn apply_override(
             if path.is_empty() {
                 continue;
             }
-            if !set_at_path(&mut value, path, v.clone()) {
+            if !set_at_path(&mut value, path, v.clone(), is_keyed_map_entry(kind, path)) {
                 warnings.push(format!(
                     "prefab entity {key}: override `{name}.{path}` ignored (no such field)"
                 ));
@@ -1776,7 +2334,7 @@ fn diff_records(
                 let (e, a) = (e?, a?);
                 if e != a {
                     let mut leaves = BTreeMap::new();
-                    diff_json(&e, &a, String::new(), &mut leaves);
+                    diff_json(kind, &e, &a, String::new(), &mut leaves);
                     for (path, v) in leaves.iter_mut() {
                         normalize_floats(v, kind, last_segment(path));
                     }
@@ -1822,39 +2380,84 @@ fn join_path(base: &str, key: &str) -> String {
     }
 }
 
-/// Collects the leaves at which `target` differs from `base`. Objects are
-/// only descended into when both have the same keys.
-fn diff_json(base: &Value, target: &Value, path: String, out: &mut BTreeMap<String, Value>) {
+/// Is `path` of a `kind` component a map whose entries are overridden one
+/// by one, even when the instance added entries (script fields)?
+fn is_keyed_map(kind: ComponentKind, path: &str) -> bool {
+    kind == ComponentKind::Script && path == "fields"
+}
+
+/// Is `path` an entry of a keyed map (see [`is_keyed_map`]), which an
+/// override may add when the prefab lacks it?
+fn is_keyed_map_entry(kind: ComponentKind, path: &str) -> bool {
+    let segments = split_path(path);
+    segments.len() == 2 && is_keyed_map(kind, &escape_segment(&segments[0]))
+}
+
+/// Collects the leaves at which `target` differs from `base` (see the
+/// module docs for when objects and arrays are descended into).
+fn diff_json(
+    kind: ComponentKind,
+    base: &Value,
+    target: &Value,
+    path: String,
+    out: &mut BTreeMap<String, Value>,
+) {
     if base == target {
         return;
     }
-    if let (Value::Object(b), Value::Object(t)) = (base, target)
-        && b.len() == t.len()
-        && b.keys().all(|k| t.contains_key(k))
-    {
-        for (k, tv) in t {
-            if let Some(bv) = b.get(k) {
-                diff_json(bv, tv, join_path(&path, k), out);
+    match (base, target) {
+        (Value::Object(b), Value::Object(t))
+            if (b.len() == t.len() || is_keyed_map(kind, &path))
+                && b.keys().all(|k| t.contains_key(k)) =>
+        {
+            for (k, tv) in t {
+                match b.get(k) {
+                    Some(bv) => diff_json(kind, bv, tv, join_path(&path, k), out),
+                    None => {
+                        out.insert(join_path(&path, k), tv.clone());
+                    }
+                }
             }
         }
-        return;
+        (Value::Array(b), Value::Array(t))
+            if b.len() == t.len()
+                && b.iter()
+                    .chain(t.iter())
+                    .all(|v| v.is_object() || v.is_array()) =>
+        {
+            for (i, (bv, tv)) in b.iter().zip(t).enumerate() {
+                diff_json(kind, bv, tv, join_path(&path, &i.to_string()), out);
+            }
+        }
+        _ => {
+            out.insert(path, target.clone());
+        }
     }
-    out.insert(path, target.clone());
 }
 
-/// Sets the value at an existing field path. Returns `false` if the path
-/// does not exist.
-fn set_at_path(target: &mut Value, path: &str, value: Value) -> bool {
-    let segments: Vec<String> = path.split('/').map(unescape_segment).collect();
+/// Sets the value at an existing field path (object keys and array
+/// indices). With `create_last`, a missing last key of an object is added.
+/// Returns `false` if the path does not exist.
+fn set_at_path(target: &mut Value, path: &str, value: Value, create_last: bool) -> bool {
+    let segments = split_path(path);
     let mut cursor = target;
     for (i, seg) in segments.iter().enumerate() {
-        let Value::Object(map) = cursor else {
+        let last = i + 1 == segments.len();
+        let next = match cursor {
+            Value::Object(map) => {
+                if last && create_last && !map.contains_key(seg) {
+                    map.insert(seg.clone(), value);
+                    return true;
+                }
+                map.get_mut(seg)
+            }
+            Value::Array(items) => seg.parse::<usize>().ok().and_then(|i| items.get_mut(i)),
+            _ => None,
+        };
+        let Some(next) = next else {
             return false;
         };
-        let Some(next) = map.get_mut(seg) else {
-            return false;
-        };
-        if i + 1 == segments.len() {
+        if last {
             *next = value;
             return true;
         }
@@ -1958,6 +2561,7 @@ fn nested_instances_in_owner(
                 entities,
                 overrides: BTreeMap::new(),
                 removed,
+                built: BuiltFrom::default(),
             },
         ));
     }
