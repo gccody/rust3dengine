@@ -27,6 +27,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
 | `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
 | `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
+| `fn on_destination_reached()` | This entity's nav agent reached the end of its path (once per `set_destination`; see [Navigation](#navigation)). Runs in the fixed step, after `on_fixed_update`. |
 | `fn on_ui_click(e: entity)` | UI button or toggle `e` was clicked (or submitted with Enter/Space while focused). See [Retained UI](#retained-ui). |
 | `fn on_ui_hover(e: entity, entered: bool)` | The pointer entered or left interactive UI element `e`. |
 | `fn on_ui_value_changed(e: entity, value: float)` | The player moved slider `e` (its new value) or flipped toggle `e` (1 or 0). |
@@ -966,6 +967,86 @@ fn on_animation_event(name: str) {
 fn on_update(dt: float) {
     if input.key_pressed("Space") and self.animation_clip() == "walk" {
         self.play_animation_layer(1, "wave", false, 0.2)
+    }
+}
+```
+
+## Navigation
+
+A scene gets a navmesh from its `nav_mesh_surface` component (the lowest-id
+entity that has one): the editor bakes it into a `.navmesh` asset (`nav.bake`
+over RPC) and the game loads it at start; without a baked asset it is baked
+when play starts if `bake_at_runtime` is set (the default), and the console
+says so. Static, non-sensor colliders are baked by default (see
+[navigation.md](navigation.md) for the rules, the settings and the area
+types). Without a navmesh every query below returns an empty result (an empty
+path, `false`, the input point) instead of failing, so check `nav.has_mesh()`
+once if a script depends on it.
+
+Points passed to queries are snapped to the mesh within 2 m horizontally and
+4 m vertically. All floats must be finite.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `nav.has_mesh()` | `bool` | A navmesh is loaded. |
+| `nav.find_path(from: vec3, to: vec3)` | `[vec3]` | The smoothed path, start and end included (empty when `from` is off the mesh). An unreachable `to` gives a partial path to the closest reachable point. |
+| `nav.last_path_partial()` | `bool` | Whether the last `find_path` was partial. |
+| `nav.is_reachable(a: vec3, b: vec3)` | `bool` | A complete path exists. |
+| `nav.path_length(a: vec3, b: vec3)` | `float` | Length of the complete path, -1 when unreachable. |
+| `nav.closest_point(p: vec3)` | `vec3` | The nearest point on the mesh (`p` itself when none is near). |
+| `nav.is_on_mesh(p: vec3)` | `bool` | `p` is over the mesh (within 5 cm horizontally, 1 m vertically). |
+| `nav.raycast(a: vec3, b: vec3)` | `bool` | Walks the surface from `a` towards `b`; `true` when a wall (the mesh edge) blocks the way. `nav.hit_point()` / `nav.hit_normal()` give where it stopped (`b` when clear) and the wall's normal. |
+| `nav.random_point()` | `vec3` | A random point anywhere on the mesh (deterministic sequence per game). |
+| `nav.random_point_near(center: vec3, radius: float)` | `vec3` | A random point reachable from `center` within about `radius`. |
+| `nav.set_area_cost(area: int, cost: float)` / `nav.area_cost(area: int)` | / `float` | Cost multiplier of an area type (0–31) for every query and agent; agents re-plan. |
+
+Entities with a `nav_agent` component walk on the mesh. `set_destination`
+plans a path at the next fixed step and, with `auto_move` (default), the
+engine moves the entity along it, steering around other agents and
+non-carving obstacles: through its character controller when it has one,
+its velocity when it has a dynamic rigid body, and its transform otherwise.
+It turns to face its motion at `angular_speed`. Agents re-plan when the
+destination or the mesh (carving obstacles, links) changes, and traverse
+off-mesh links (`nav_link`) in a straight line or instantly for teleporters.
+These methods require a live entity with a `nav_agent`:
+
+| Method / property | Returns | Description |
+|-------------------|---------|-------------|
+| `set_destination(p: vec3)` | `bool` | Walk to `p` (`false` without a navmesh). An unreachable `p` makes the agent walk to the closest reachable point (`is_path_partial()`). |
+| `stop_navigation()` | | Stop and forget the destination. |
+| `has_path()` / `path_pending()` | `bool` | A path is being followed / the request waits for its search. |
+| `remaining_distance()` | `float` | Distance left along the path (0 without one). |
+| `nav_velocity()` | `vec3` | The agent's velocity; with `auto_move` off, move the entity with it yourself. |
+| `is_path_partial()` | `bool` | The destination is unreachable; the path ends at the closest reachable point. |
+| `destination()` | `vec3` | The current destination (the position when there is none). |
+| `nav_path()` | `[vec3]` | The remaining path points (empty when idle or arrived). |
+| `next_nav_corner()` | `vec3` | The next point the agent walks to. |
+| `nav_warp(p: vec3)` | `bool` | Teleport onto the mesh near `p` (re-plans). `false` when no mesh is near. |
+| `is_on_nav_link()` | `bool` | The agent is traversing an off-mesh link. |
+| `nav_speed` | `float` | Top speed (writes `nav_agent.speed`). |
+
+```spark
+var waypoints = [vec3(5, 0, 0), vec3(5, 0, 5), vec3(0, 0, 5)]
+var next = 0
+
+fn on_start() {
+    if nav.has_mesh() {
+        self.set_destination(waypoints[0])
+    }
+}
+
+fn on_destination_reached() {
+    next = (next + 1) % waypoints.len()
+    self.set_destination(waypoints[next])
+}
+
+fn on_update(dt: float) {
+    let path = self.nav_path()
+    for i in 1..path.len() {
+        debug.line(path[i - 1], path[i], vec3(0, 1, 0))
+    }
+    if not nav.raycast(self.position, vec3(0, 0, 0)) {
+        debug.line(self.position, vec3(0, 0, 0), vec3(1, 1, 0))
     }
 }
 ```

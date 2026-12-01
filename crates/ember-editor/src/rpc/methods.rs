@@ -564,6 +564,31 @@ pub const METHODS: &[MethodDoc] = &[
         params: "out_dir: string, player?: string",
         doc: "Export a standalone game (player executable + .pak bundle).",
     },
+    MethodDoc {
+        name: "nav.bake",
+        params: "settings?: object",
+        doc: "Bake the scene's navmesh (from its nav_mesh_surface; `settings` overrides surface fields for this bake) into baked_path (default navmesh/<scene>.navmesh). Returns {path, polys, tiles, verts, detail_tris, input_triangles, entities, links, bytes, collect_ms, bake_ms, save_ms, total_ms, warnings}.",
+    },
+    MethodDoc {
+        name: "nav.info",
+        params: "",
+        doc: "Navmesh status: surface, settings, baked_path, asset_exists, loaded, polys, tiles, links, bounds, stale (asset out of date with the scene), play-mode status and agent count.",
+    },
+    MethodDoc {
+        name: "nav.clear",
+        params: "",
+        doc: "Delete the baked navmesh asset (the surface and its settings stay). Returns {path, deleted}.",
+    },
+    MethodDoc {
+        name: "nav.path",
+        params: "from: [x,y,z], to: [x,y,z], agent?: id",
+        doc: "Debug path query on the baked navmesh (the running game's in play mode); `agent` applies its area mask. Returns {found, partial, length, points, kinds, polygons}.",
+    },
+    MethodDoc {
+        name: "nav.debug",
+        params: "max_lines?: int, max_triangles?: int",
+        doc: "Navmesh debug geometry in world space: {lines: [[ax,ay,az,bx,by,bz,r,g,b,a]], triangles: [[ax,ay,az,bx,by,bz,cx,cy,cz,r,g,b,a]], total_lines, total_triangles} (polygon edges, links, obstacles; detail triangles colored by area).",
+    },
 ];
 
 fn from_editor(e: EditorError) -> RpcError {
@@ -1799,6 +1824,54 @@ pub fn dispatch(
             };
             let report = core.export(&out, &player).map_err(from_editor)?;
             serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "nav.bake" => {
+            let report = core.nav_bake(param(p, "settings")).map_err(from_editor)?;
+            serde_json::to_value(report).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "nav.info" => core.nav_info().map_err(from_editor),
+        "nav.clear" => core.nav_clear().map_err(from_editor),
+        "nav.path" => {
+            let from = vec3_param(p, "from")?
+                .ok_or_else(|| RpcError::invalid_params("missing `from` ([x, y, z])"))?;
+            let to = vec3_param(p, "to")?
+                .ok_or_else(|| RpcError::invalid_params("missing `to` ([x, y, z])"))?;
+            core.nav_path(from, to, opt_id(p, "agent")?)
+                .map_err(from_editor)
+        }
+        "nav.debug" => {
+            let limit = |name: &str, default: u64| {
+                param(p, name)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default)
+                    .min(1_000_000) as usize
+            };
+            let max_lines = limit("max_lines", 50_000);
+            let max_tris = limit("max_triangles", 50_000);
+            let geo = core.nav_debug_geometry().unwrap_or_default();
+            let lines: Vec<Value> = geo
+                .lines
+                .iter()
+                .take(max_lines)
+                .map(|(a, b, c)| json!([a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, c.w]))
+                .collect();
+            let triangles: Vec<Value> = geo
+                .triangles
+                .iter()
+                .take(max_tris)
+                .map(|(t, c)| {
+                    json!([
+                        t[0].x, t[0].y, t[0].z, t[1].x, t[1].y, t[1].z, t[2].x, t[2].y, t[2].z,
+                        c.x, c.y, c.z, c.w
+                    ])
+                })
+                .collect();
+            Ok(json!({
+                "lines": lines,
+                "triangles": triangles,
+                "total_lines": geo.lines.len(),
+                "total_triangles": geo.triangles.len(),
+            }))
         }
         _ => super::gameplay::dispatch(core, method, p).unwrap_or_else(|| {
             Err(RpcError::new(

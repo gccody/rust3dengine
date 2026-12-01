@@ -1,0 +1,16 @@
+[package]
+name = "ember-navigation"
+description = "Ember engine navigation: Recast-style tiled navmesh baking, path queries, off-mesh links, obstacles and crowd steering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true

@@ -105,6 +105,8 @@ pub struct EditorCore {
     play_saves: PlaySaves,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
+    /// The cached navmesh of the edited scene.
+    navigation: navigation::NavEditorState,
     /// Fonts, images and text measurement for UI layout queries and previews.
     ui_resources: std::cell::RefCell<ember_runtime::ui::layout::UiResources>,
     /// Display scale factor of the game view (physical pixels per logical pixel), used
@@ -172,6 +174,7 @@ impl EditorCore {
             play_saves: PlaySaves::default(),
             scene_mtime: None,
             animation_preview: animation::PreviewState::default(),
+            navigation: navigation::NavEditorState::default(),
             ui_resources: Default::default(),
             ui_dpi_scale: 1.0,
             manifest,
@@ -1301,6 +1304,8 @@ impl EditorCore {
 }
 
 mod animation;
+mod navigation;
+pub use navigation::{NavBakeReport, default_navmesh_path};
 mod materials;
 pub use materials::ExtractedMaterials;
 #[cfg(test)]

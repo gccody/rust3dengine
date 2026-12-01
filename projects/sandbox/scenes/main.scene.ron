@@ -3,8 +3,10 @@
 // PBR materials, IBL, cascaded shadows, SSAO, bloom, tonemapping, point
 // and spot lights with shadows, fog, color grading with a LUT, MSAA, a
 // material asset, hierarchy, rigid bodies (dynamic, fixed, kinematic),
-// sensors, prefabs, spatial audio with a mixer demo (mixer_demo.spk), and
-// the full Spark scripting API (api_test.spk).
+// sensors, prefabs, spatial audio with a mixer demo (mixer_demo.spk), a
+// navigation lab around x = -50 (navmesh baked at play start, a patrolling
+// agent, a ladder link, a carving crate and a mud area), and the full Spark
+// scripting API (api_test.spk).
 (
   version: 1,
   name: "Sandbox",
@@ -288,6 +290,71 @@
       mesh_renderer: (mesh: Primitive(Sphere), material_asset: "assets/materials/brushed_copper.material.ron"),
       rigid_body: (body_type: Fixed),
       collider: (shape: Sphere(radius: 0.5)),
+    ),
+    (
+      id: 300,
+      name: "Nav Lab Floor",
+      transform: (translation: (-50.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (20.0, 1.0, 20.0)),
+      mesh_renderer: (mesh: Primitive(Plane), material: (base_color: (0.42, 0.5, 0.45, 1.0), roughness: 0.9)),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Box(half_extents: (0.5, 0.5, 0.5)), offset: (0.0, -0.5, 0.0), friction: 0.8),
+    ),
+    (
+      id: 301,
+      name: "Nav Lab Wall",
+      transform: (translation: (-50.0, 1.0, -2.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.4, 2.0, 12.0)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.7, 0.66, 0.6, 1.0), roughness: 0.8)),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Box(half_extents: (0.5, 0.5, 0.5))),
+    ),
+    (
+      id: 302,
+      name: "Nav Lab Platform",
+      transform: (translation: (-42.0, 0.75, -6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (4.0, 1.5, 4.0)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.55, 0.45, 0.35, 1.0), roughness: 0.7)),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Box(half_extents: (0.5, 0.5, 0.5))),
+    ),
+    (
+      id: 303,
+      name: "NavMesh",
+      transform: (translation: (-50.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      nav_mesh_surface: (bounds: (10.5, 4.0, 10.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
+    ),
+    (
+      id: 304,
+      name: "Nav Ladder",
+      transform: (translation: (-44.0, 0.0, -6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      nav_link: (start: (-0.6, 0.0, 0.0), end: (0.6, 1.5, 0.0), bidirectional: true, radius: 0.5),
+    ),
+    (
+      id: 305,
+      name: "Nav Crate",
+      transform: (translation: (-46.0, 0.75, 6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.8, 0.55, 0.25, 1.0), roughness: 0.6)),
+      nav_obstacle: (shape: Box(half_extents: (0.75, 0.75, 0.75)), carve: true),
+    ),
+    (
+      id: 306,
+      name: "Nav Mud",
+      transform: (translation: (-55.0, 0.0, -7.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      nav_area: (area: 2, volume: (2.5, 1.0, 2.5)),
+    ),
+    (
+      id: 307,
+      name: "Nav Walker",
+      transform: (translation: (-54.0, 1.0, 6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.95, 0.8, 0.2, 1.0), roughness: 0.4)),
+      nav_agent: (base_offset: 1.0, radius: 0.5),
+      script: (path: "scripts/nav_patrol.spk"),
+    ),
+    (
+      id: 308,
+      name: "Nav Probe",
+      transform: (translation: (-56.0, 1.0, -2.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.6, 0.6, 0.6)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.3, 0.9, 0.5, 1.0), roughness: 0.4)),
+      nav_agent: (base_offset: 0.6, radius: 0.3),
+      script: (path: "scripts/nav_probe.spk"),
     ),
   ],
 )

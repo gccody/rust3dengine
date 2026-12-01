@@ -75,6 +75,8 @@ pub enum Hook {
     AnimationEvent,
     /// `on_late_update(dt)`, after the animators posed their models
     LateUpdate,
+    /// `on_destination_reached()`, when a nav agent arrives
+    DestinationReached,
     /// `on_ui_click(e)`
     UiClick,
     /// `on_ui_hover(e, entered)`
@@ -172,6 +174,7 @@ pub struct ScriptRuntime {
     on_joint_break: HookId,
     on_animation_event: HookId,
     on_late_update: HookId,
+    on_destination_reached: HookId,
     /// UI hooks in [`Hook::UiClick`]..=[`Hook::UiCancel`] order.
     ui_hooks: [HookId; 7],
     vm: Vm,
@@ -219,6 +222,7 @@ impl ScriptRuntime {
         let on_late_update = registry
             .hook_id(crate::bindings_animation::LATE_UPDATE_HOOK)
             .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
+        let on_destination_reached = hook(crate::bindings_nav::DESTINATION_REACHED_HOOK)?;
         use crate::bindings_ui as ui;
         let ui_hooks = [
             hook(ui::CLICK_HOOK)?,
@@ -240,6 +244,7 @@ impl ScriptRuntime {
             on_joint_break,
             on_animation_event,
             on_late_update,
+            on_destination_reached,
             ui_hooks,
             vm,
             modules: HashMap::new(),
@@ -360,6 +365,7 @@ impl ScriptRuntime {
             Hook::JointBreak => self.on_joint_break,
             Hook::AnimationEvent => self.on_animation_event,
             Hook::LateUpdate => self.on_late_update,
+            Hook::DestinationReached => self.on_destination_reached,
             Hook::UiClick => self.ui_hooks[0],
             Hook::UiHover => self.ui_hooks[1],
             Hook::UiValueChanged => self.ui_hooks[2],

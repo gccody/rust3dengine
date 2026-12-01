@@ -14,6 +14,7 @@ use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::hierarchy::SiblingOrder;
 use crate::lookdev::SpotLight;
+use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle};
 use crate::persistent::Persistent;
 use crate::physics::{CharacterController, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
@@ -330,6 +331,11 @@ define_components! {
     Animator => animator: Animator,
     Skin => skin: Skin,
     MorphWeights => morph_weights: MorphWeights,
+    NavMeshSurface => nav_mesh_surface: NavMeshSurface,
+    NavAgent => nav_agent: NavAgent,
+    NavObstacle => nav_obstacle: NavObstacle,
+    NavLink => nav_link: NavLink,
+    NavArea => nav_area: NavArea,
     SpotLight => spot_light: SpotLight,
     PrefabInstance => prefab_instance: PrefabInstance,
     Persistent => persistent: Persistent,

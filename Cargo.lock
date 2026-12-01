@@ -996,6 +996,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ember-navigation"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ember-physics"
 version = "0.1.0"
 dependencies = [
@@ -1035,6 +1043,7 @@ dependencies = [
  "ember-animation",
  "ember-audio",
  "ember-core",
+ "ember-navigation",
  "ember-physics",
  "ember-renderer",
  "env_logger",
