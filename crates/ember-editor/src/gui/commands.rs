@@ -3,7 +3,7 @@
 //! has the same name, shortcut and behaviour wherever it is invoked.
 
 use egui::{Key, KeyboardShortcut, Modifiers, Ui};
-use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::glam::{Vec2, Vec3};
 use ember_runtime::core::{
     AudioSource, BodyType, Camera, Collider, ColliderShape, DirectionalLight, EntityId, Material,
     MeshRenderer, PointLight, Primitive, RigidBody, Script, Transform,
@@ -332,17 +332,22 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::SaveAs => ui.dialog = Some(Dialog::SaveAs(core.scene_path.clone())),
         Command::NewScene => request(core, ui, PendingAction::NewScene),
         Command::NewScript => {
+            // Like the inspector's button: attach to the selected entity.
+            let attach_to = core
+                .selection
+                .primary()
+                .filter(|_| core.selection.len() == 1);
+            let name = attach_to
+                .map(|id| script_name_for(&core.active_world().name(id)))
+                .filter(|n| n != "untitled")
+                .unwrap_or_else(|| "new_script".into());
             ui.dialog = Some(Dialog::NewScript {
-                name: "new_script".into(),
+                name,
                 template: 0,
-                attach_to: None,
+                attach_to,
             })
         }
-        Command::Export => {
-            ui.dialog = Some(Dialog::Export(
-                core.project_dir.join("build").display().to_string(),
-            ))
-        }
+        Command::Export => ui.dialog = Some(Dialog::Export(default_export_dir(core))),
         Command::Quit => ui.actions.push(Action::Quit),
         Command::Undo => {
             let r = core.undo();
@@ -483,6 +488,61 @@ pub fn handle_shortcuts(
 
 // ---------------------------------------------------------------- helpers
 
+/// Opens a documentation page: the local copy next to the editor when one
+/// exists (development builds and packaged editors ship `docs/`), else the
+/// online version.
+pub fn open_doc(file: &str) -> Result<(), String> {
+    let local = std::env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
+            .skip(1)
+            .take(5)
+            .map(|d| d.join("docs").join(file))
+            .find(|p| p.is_file())
+    });
+    let target = match local {
+        Some(p) => p.display().to_string(),
+        None => format!("https://github.com/gccody/rust3dengine/blob/main/docs/{file}"),
+    };
+    open_external(&target)
+}
+
+/// Opens a file or URL with the desktop's default application.
+pub fn open_external(target: &str) -> Result<(), String> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot open {target}: {e}"))
+}
+
+/// Default export folder: next to the project (`<project>-build`), so
+/// builds never end up inside the project or its version control.
+pub fn default_export_dir(core: &EditorCore) -> String {
+    let dir = core
+        .project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| core.project_dir.clone());
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "game".into());
+    match dir.parent() {
+        Some(parent) => parent.join(format!("{name}-build")).display().to_string(),
+        None => dir.join("build").display().to_string(),
+    }
+}
+
 /// Saves the scene, or the focused script document.
 pub fn save(core: &mut EditorCore, ui: &mut UiState) {
     if let Some((_, Tab::Script(path))) = ui.dock.find_active_focused().map(|(r, t)| (r, t.clone()))
@@ -500,7 +560,9 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
 
 /// Runs `action` now, or asks first when the scene has unsaved changes.
 pub fn request(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
-    if core.dirty {
+    let scripts_dirty = !super::script_editor::dirty_scripts(ui).is_empty();
+    let leaves_app = matches!(action, PendingAction::Quit | PendingAction::OpenProject(_));
+    if core.dirty || (leaves_app && scripts_dirty) {
         ui.dialog = Some(Dialog::UnsavedChanges(action));
     } else {
         perform(core, ui, action);
@@ -514,6 +576,29 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
         PendingAction::OpenScene(path) => {
             let r = core.open_scene(&path);
             ui.report(r, |_| format!("Opened {path}"));
+        }
+        PendingAction::OpenProject(dir) => {
+            let exe = std::env::current_exe()
+                .ok()
+                .filter(|p| p.exists())
+                .or_else(|| std::env::args_os().next().map(std::path::PathBuf::from));
+            let Some(exe) = exe else {
+                ui.error("cannot locate the editor executable");
+                return;
+            };
+            let mut cmd = std::process::Command::new(exe);
+            match &dir {
+                Some(d) => cmd.arg("--project").arg(d),
+                None => cmd.arg("--launcher"),
+            };
+            match cmd.spawn() {
+                // The new process takes over; this one closes.
+                Ok(_) => {
+                    core.dirty = false;
+                    ui.actions.push(Action::Quit);
+                }
+                Err(e) => ui.error(format!("cannot start the editor: {e}")),
+            }
         }
         PendingAction::NewScene => {
             ui.dialog = Some(Dialog::NewScene {
@@ -540,15 +625,19 @@ pub fn toggle_play(core: &mut EditorCore, ui: &mut UiState) {
         .filter(|s| !s.disabled && !s.path.is_empty())
         .map(|s| s.path.clone())
         .collect();
-    let errors: usize = used
-        .iter()
-        .map(|p| match core.assets.read_string(p) {
-            Ok(src) => core.check_script_source(p, &src).len(),
-            Err(_) => 1,
-        })
-        .sum();
-    if errors > 0 {
-        ui.dialog = Some(Dialog::PlayWithErrors(errors));
+    let mut problems: Vec<(String, usize, usize, String)> = Vec::new();
+    for p in &used {
+        match core.assets.read_string(p) {
+            Ok(src) => {
+                for d in core.check_script_source(p, &src) {
+                    problems.push((p.clone(), d.line as usize, d.col as usize, d.message));
+                }
+            }
+            Err(_) => problems.push((p.clone(), 0, 0, "file not found".into())),
+        }
+    }
+    if !problems.is_empty() {
+        ui.dialog = Some(Dialog::PlayWithErrors(problems));
         return;
     }
     start_play(core, ui);
@@ -695,14 +784,48 @@ pub fn spawn_point(core: &EditorCore) -> Vec3 {
     let cam = &core.editor_camera;
     let eye = cam.position();
     let fwd = cam.forward();
+    let mut p = eye + fwd * cam.distance.clamp(2.0, 12.0);
     if fwd.y < -0.05 {
         let t = -eye.y / fwd.y;
         if t > 0.0 && t < 60.0 {
-            return eye + fwd * t;
+            p = eye + fwd * t;
         }
     }
-    let d = cam.distance.clamp(2.0, 12.0);
-    eye + fwd * d
+    free_spot(core, p)
+}
+
+/// Nudges `p` sideways (along the camera's right, alternating sides) until
+/// no existing object's origin is within a metre, so new objects don't
+/// appear inside others.
+pub fn free_spot(core: &EditorCore, p: Vec3) -> Vec3 {
+    let world = core.active_world();
+    let occupied: Vec<Vec3> = world
+        .entities()
+        .into_iter()
+        .filter(|&e| world.has::<MeshRenderer>(e))
+        .filter(|&e| {
+            // Ignore large objects such as floors: compare horizontal size.
+            world.global_transform(e).to_transform().scale.max_element() < 4.0
+        })
+        .map(|e| world.global_transform(e).translation())
+        .collect();
+    let right = {
+        let r = core.editor_camera.right();
+        Vec3::new(r.x, 0.0, r.z).normalize_or(Vec3::X)
+    };
+    let clear = |q: Vec3| {
+        occupied
+            .iter()
+            .all(|o| Vec2::new(o.x - q.x, o.z - q.z).length() > 1.1)
+    };
+    for i in 0..16 {
+        let k = ((i + 1) / 2) as f32 * 1.5 * if i % 2 == 0 { 1.0 } else { -1.0 };
+        let q = p + right * k;
+        if clear(q) {
+            return q;
+        }
+    }
+    p
 }
 
 /// Preset entities offered by the create menus: (label, icon).
@@ -1181,6 +1304,43 @@ mod tests {
         let n = core.world.len();
         core.undo().unwrap();
         assert_eq!(core.world.len(), n - 1);
+    }
+
+    #[test]
+    fn new_objects_avoid_existing_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let mut placed = Vec::new();
+        for _ in 0..4 {
+            create_preset(&mut core, &mut ui, "Cube", None);
+            let id = core.selection.primary().unwrap();
+            placed.push(core.world.global_transform(id).translation());
+        }
+        for (i, a) in placed.iter().enumerate() {
+            for b in &placed[i + 1..] {
+                assert!(Vec2::new(a.x - b.x, a.z - b.z).length() > 1.0, "{a} vs {b}");
+            }
+        }
+        // The starter cube at the origin is avoided too.
+        let cube = core.world.find_by_name("Cube").unwrap();
+        let c = core.world.global_transform(cube).translation();
+        assert!(
+            placed
+                .iter()
+                .all(|p| Vec2::new(p.x - c.x, p.z - c.z).length() > 1.0)
+        );
+    }
+
+    #[test]
+    fn export_defaults_next_to_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("coinrun");
+        std::fs::create_dir(&proj).unwrap();
+        let core = EditorCore::open(&proj, true).unwrap();
+        let out = default_export_dir(&core);
+        assert!(out.ends_with("coinrun-build"), "{out}");
+        assert!(!std::path::Path::new(&out).starts_with(&proj));
     }
 
     #[test]

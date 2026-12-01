@@ -28,7 +28,7 @@ const USAGE: &str = "\
 Ember Editor
 
 usage:
-  ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
+  ember-editor [--project <dir>] [--new] [--headless] [--launcher] [--port <n>] [--no-auth] [--no-gpu]
   ember-editor new <dir> [--name <name>]
   ember-editor check [--project <dir>]
   ember-editor export [--project <dir>] --out <dir> [--player <path>]
@@ -38,6 +38,7 @@ options:
                    project there, the project launcher opens)
   --new            create a project in <dir> if it has none
   --headless       run without a window (JSON-RPC only)
+  --launcher       open the project launcher
   --port <n>       RPC port on 127.0.0.1 (default: 0 = any free port)
   --no-auth        do not require the session token
   --no-gpu         headless: disable GPU screenshots
@@ -54,6 +55,7 @@ struct Args {
     port: u16,
     new: bool,
     headless: bool,
+    launcher: bool,
     no_auth: bool,
     no_gpu: bool,
 }
@@ -74,6 +76,7 @@ fn parse() -> Result<Args, String> {
             }
             "--new" => a.new = true,
             "--headless" => a.headless = true,
+            "--launcher" => a.launcher = true,
             "--no-auth" => a.no_auth = true,
             "--no-gpu" => a.no_gpu = true,
             "--help" | "-h" => a.command = Some("help".into()),
@@ -139,7 +142,8 @@ fn run(a: Args) -> Result<(), String> {
         Some(other) => Err(format!("unknown command `{other}`")),
         None => {
             // No project given and none here: show the project launcher.
-            if a.project.is_none() && !a.new && !a.headless && !is_project(&project) {
+            if a.launcher || (a.project.is_none() && !a.new && !a.headless && !is_project(&project))
+            {
                 let start = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 return match run_launcher(start)? {
                     Some(dir) => {
@@ -195,7 +199,7 @@ fn main() -> ExitCode {
     ))
     .init();
     for (k, v) in &session_env {
-        log::info!("{k} was not set; using the desktop session's {k}={v}");
+        log::debug!("{k} was not set; using the desktop session's {k}={v}");
     }
     let args = match parse() {
         Ok(a) => a,

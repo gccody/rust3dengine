@@ -182,11 +182,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         })
         .response
         .on_hover_text("Create an entity");
-        widgets::search_field(
-            u,
-            &mut ui.hierarchy.filter,
-            "Search  (name, tag, t:component)",
-        );
+        widgets::search_field(u, &mut ui.hierarchy.filter, "Search");
     });
     if core.is_playing() {
         egui::Frame::new()

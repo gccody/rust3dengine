@@ -295,6 +295,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     {
         ui.hovered_axis = g.hit(&cam, size, to_local(p));
     }
+    // Remember the handle under the cursor at the moment the button went
+    // down: by the time egui reports a drag the cursor has moved a few
+    // pixels and may already be off a thin axis line.
+    let (press_origin, pressed_now) =
+        ctx.input(|i| (i.pointer.press_origin(), i.pointer.primary_pressed()));
+    if pressed_now && response.hovered() {
+        ui.press_axis = ui.hovered_axis;
+        // Clicking the scene takes keyboard focus away from text fields and
+        // the code editor, so shortcuts and fly keys reach the viewport.
+        if let Some(f) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(f));
+        }
+    }
     let snap = ui.snap || modifiers.command;
     let snap_cfg = Snap {
         translate: ui.prefs.snap_translate,
@@ -303,7 +316,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     };
     if response.drag_started_by(egui::PointerButton::Primary)
         && !modifiers.alt
-        && let (Some((pid, g)), Some(axis), Some(p)) = (gizmo, ui.hovered_axis, pointer)
+        && let (Some((pid, g)), Some(axis), Some(p)) = (
+            gizmo,
+            ui.press_axis.or(ui.hovered_axis),
+            press_origin.or(pointer),
+        )
     {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
@@ -324,7 +341,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 .unwrap_or(Affine3A::IDENTITY);
             let world_m = core.world.global_transform(id).0;
             if let Some(dr) = GizmoDrag::begin(g, axis, local, world_m, parent, ray, lp) {
-                drags.push((dr.with_snap(snap_cfg), id));
+                drags.push((dr.with_snap(snap_cfg).with_screen_axis(&cam, size), id));
             }
         }
         if !drags.is_empty() {
@@ -406,6 +423,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         ui.drag = None;
         core.end_edit();
     }
+    if !primary && ui.drag.is_none() {
+        ui.press_axis = None;
+    }
 
     // ---- Selection: icons, click, box.
     let icon_hits = if ui.view.icons && !playing {
@@ -441,8 +461,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if response.drag_started_by(egui::PointerButton::Primary)
         && ui.drag.is_none()
+        && ui.press_axis.is_none()
         && !modifiers.alt
-        && let Some(p) = pointer
+        && let Some(p) = press_origin.or(pointer)
     {
         ui.marquee = Some(Marquee {
             start: p,
@@ -720,7 +741,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
     }
     // Tools.
     egui::Area::new(egui::Id::unique("viewport_tools"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
         .show(&ctx, |a| {
             overlay_frame().show(a, |a| {
@@ -795,7 +816,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
         });
     // View options.
     egui::Area::new(egui::Id::unique("viewport_view"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .pivot(Align2::RIGHT_TOP)
         .fixed_pos(egui::pos2(rect.max.x - 8.0, rect.min.y + 8.0))
         .show(&ctx, |a| {
@@ -867,7 +888,7 @@ fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rec
             core.selection.len()
         );
         egui::Area::new(egui::Id::unique("viewport_stats"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .pivot(Align2::LEFT_BOTTOM)
             .fixed_pos(egui::pos2(rect.min.x + 8.0, rect.max.y - 8.0))
             .interactable(false)
@@ -896,7 +917,7 @@ fn orientation_widget(u: &mut Ui, core: &mut EditorCore, center: Pos2) {
     let radius = 30.0;
     let rot = core.editor_camera.rotation().inverse();
     let painter = u.ctx().layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
+        egui::Order::Middle,
         egui::Id::unique("orient"),
     ));
     painter.circle_filled(center, radius + 8.0, Color32::from_black_alpha(70));

@@ -106,8 +106,7 @@ pub fn drag_f32(
         DragValue::new(v)
             .speed(speed)
             .range(range)
-            .min_decimals(d)
-            .max_decimals(4)
+            .fixed_decimals(d)
             .update_while_editing(false),
     )
 }
@@ -161,7 +160,7 @@ fn axis_field(
     speed: f64,
     width: f32,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, ROW_HEIGHT - 2.0), Sense::drag());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, ROW_HEIGHT - 2.0), Sense::DRAG);
     ui.painter()
         .rect_filled(rect, CornerRadius::same(3), color.gamma_multiply(0.85));
     ui.painter().text(
@@ -188,8 +187,7 @@ fn axis_field(
             [width, ROW_HEIGHT - 2.0],
             DragValue::new(v)
                 .speed(speed)
-                .min_decimals(d)
-                .max_decimals(4)
+                .fixed_decimals(d)
                 .update_while_editing(false),
         )
         .changed();
@@ -225,16 +223,11 @@ pub fn vec3_row(ui: &mut Ui, label: &str, v: &mut Vec3, speed: f64) -> bool {
 pub fn color3_row(ui: &mut Ui, label: &str, c: &mut Vec3) -> bool {
     row(ui, label, |ui| {
         let mut rgb = [c.x, c.y, c.z];
-        let changed = egui::color_picker::color_edit_button_rgb(ui, &mut rgb).changed();
+        let mut changed = egui::color_picker::color_edit_button_rgb(ui, &mut rgb).changed();
         if changed {
             *c = Vec3::from_array(rgb);
         }
-        ui.label(
-            RichText::new(hex_of(*c))
-                .monospace()
-                .color(PALETTE.text_faint)
-                .size(11.5),
-        );
+        changed |= hex_edit(ui, label, c);
         changed
     })
 }
@@ -243,7 +236,7 @@ pub fn color3_row(ui: &mut Ui, label: &str, c: &mut Vec3) -> bool {
 pub fn color4_row(ui: &mut Ui, label: &str, c: &mut Vec4) -> bool {
     row(ui, label, |ui| {
         let mut rgba = egui::Rgba::from_rgba_unmultiplied(c.x, c.y, c.z, c.w);
-        let changed = egui::color_picker::color_edit_button_rgba(
+        let mut changed = egui::color_picker::color_edit_button_rgba(
             ui,
             &mut rgba,
             egui::color_picker::Alpha::OnlyBlend,
@@ -264,14 +257,56 @@ pub fn color4_row(ui: &mut Ui, label: &str, c: &mut Vec4) -> bool {
                 };
             }
         }
-        ui.label(
-            RichText::new(hex_of(c.truncate()))
-                .monospace()
-                .color(PALETTE.text_faint)
-                .size(11.5),
-        );
+        let mut rgb = c.truncate();
+        if hex_edit(ui, label, &mut rgb) {
+            *c = rgb.extend(c.w);
+            changed = true;
+        }
         changed
     })
+}
+
+/// An editable `#RRGGBB` (sRGB) field for a linear colour; applies on Enter
+/// or when focus leaves.
+fn hex_edit(ui: &mut Ui, salt: &str, c: &mut Vec3) -> bool {
+    let id = ui.make_persistent_id(("hex", salt));
+    let mut text: String = ui
+        .data_mut(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| hex_of(*c));
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut text)
+            .font(egui::TextStyle::Monospace)
+            .desired_width(64.0)
+            .text_color(PALETTE.text_dim),
+    );
+    let mut changed = false;
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+    } else {
+        if r.lost_focus()
+            && let Some(v) = parse_hex(&text)
+            && v != *c
+        {
+            *c = v;
+            changed = true;
+        }
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+    r.on_hover_text("Hex colour (sRGB). Type a value and press Enter.");
+    changed
+}
+
+/// Parses `#RRGGBB` / `RRGGBB` / `#RGB` (sRGB) into a linear colour.
+pub fn parse_hex(s: &str) -> Option<Vec3> {
+    let h = s.trim().trim_start_matches('#');
+    let expand: String = match h.len() {
+        3 => h.chars().flat_map(|c| [c, c]).collect(),
+        6 => h.to_string(),
+        _ => return None,
+    };
+    let v = u32::from_str_radix(&expand, 16).ok()?;
+    let to_lin = |b: u32| ((b & 0xff) as f32 / 255.0).powf(2.2);
+    Some(Vec3::new(to_lin(v >> 16), to_lin(v >> 8), to_lin(v)))
 }
 
 fn hex_of(c: Vec3) -> String {
@@ -577,6 +612,15 @@ mod tests {
         // The old code read premultiplied channels: 0.18 * 0.39.
         rgba = egui::Rgba::from_rgba_unmultiplied(0.18, 0.18, 0.18, 0.39);
         assert!(rgba.r() < 0.1);
+    }
+
+    #[test]
+    fn hex_parsing_round_trips() {
+        let c = parse_hex("#FF8000").unwrap();
+        assert_eq!(hex_of(c), "#FF8000");
+        assert_eq!(hex_of(parse_hex("fff").unwrap()), "#FFFFFF");
+        assert!(parse_hex("#12").is_none());
+        assert!(parse_hex("zzzzzz").is_none());
     }
 
     #[test]

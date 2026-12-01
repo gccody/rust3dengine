@@ -257,6 +257,61 @@ pub fn dirty_scripts(ui: &UiState) -> Vec<String> {
         .collect()
 }
 
+/// Toggles `// ` line comments on the lines touched by the char range
+/// `a..b`: comments them all unless they already all are. Returns the new
+/// text and the adjusted range.
+pub fn toggle_comment(text: &str, a: usize, b: usize) -> (String, usize, usize) {
+    let ba = byte_index(text, a);
+    let bb = byte_index(text, b);
+    let start = text[..ba].rfind('\n').map_or(0, |p| p + 1);
+    let end = text[bb..].find('\n').map_or(text.len(), |p| bb + p);
+    let block = &text[start..end];
+    let lines: Vec<&str> = block.split('\n').collect();
+    let all_commented = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.trim_start().starts_with("//"));
+    let indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let mut delta_first: isize = 0;
+    let mut delta_total: isize = 0;
+    let new_lines: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if l.trim().is_empty() {
+                return l.to_string();
+            }
+            let out = if all_commented {
+                let pos = l.find("//").unwrap_or(0);
+                let mut s = l.to_string();
+                let remove = if l[pos..].starts_with("// ") { 3 } else { 2 };
+                s.replace_range(pos..pos + remove, "");
+                s
+            } else {
+                let mut s = l.to_string();
+                s.insert_str(indent.min(l.len()), "// ");
+                s
+            };
+            let d = out.chars().count() as isize - l.chars().count() as isize;
+            if i == 0 {
+                delta_first = d;
+            }
+            delta_total += d;
+            out
+        })
+        .collect();
+    let new_block = new_lines.join("\n");
+    let new_text = format!("{}{}{}", &text[..start], new_block, &text[end..]);
+    let na = (a as isize + delta_first).max(char_index(text, start) as isize) as usize;
+    let nb = (b as isize + delta_total).max(na as isize) as usize;
+    (new_text, na, nb)
+}
+
 /// Byte offset of 1-based (line, col) in `text`.
 pub fn offset_of(text: &str, line: usize, col: usize) -> usize {
     let mut off = 0;
@@ -370,6 +425,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     doc.find = if doc.find.is_some() {
                         None
                     } else {
+                        doc.focus_find = true;
                         Some(String::new())
                     };
                 }
@@ -438,13 +494,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     let doc = ui.scripts.get_mut(path).expect("document loaded");
     if has_focus && ctrl_f {
         doc.find = Some(doc.find.take().unwrap_or_default());
+        doc.focus_find = true;
     }
     // Find bar.
     let mut marks: Vec<(usize, usize)> = Vec::new();
     let mut find_next = false;
+    let mut doc_focus_find = std::mem::take(&mut doc.focus_find);
     if let Some(q) = &mut doc.find {
         u.horizontal(|u| {
             let r = widgets::search_field(u, q, "Find in file");
+            if std::mem::take(&mut doc_focus_find) {
+                r.request_focus();
+            }
             if r.lost_focus() && u.input(|i| i.key_pressed(egui::Key::Enter)) {
                 find_next = true;
                 r.request_focus();
@@ -508,6 +569,55 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         }
     }
 
+    // Ctrl+/ toggles `//` comments on the selected lines.
+    if has_focus
+        && u.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::Slash,
+            ))
+        })
+        && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
+        && let Some(r) = state.cursor.char_range()
+    {
+        let (a, b) = (
+            r.primary.index.0.min(r.secondary.index.0),
+            r.primary.index.0.max(r.secondary.index.0),
+        );
+        let (text, na, nb) = toggle_comment(&doc.text, a, b);
+        doc.text = text;
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(na), CCursor::new(nb))));
+        state.store(u.ctx(), editor_id);
+    }
+    // Enter inserts a newline with the current line's indentation (one level
+    // more after `{`). Handled here, before the text widget sees the key, so
+    // it works however fast the keys arrive.
+    if has_focus
+        && u.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
+        && let Some(r) = state.cursor.char_range()
+    {
+        let (a, b) = (
+            r.primary.index.0.min(r.secondary.index.0),
+            r.primary.index.0.max(r.secondary.index.0),
+        );
+        let (ba, bb) = (byte_index(&doc.text, a), byte_index(&doc.text, b));
+        let line_start = doc.text[..ba].rfind('\n').map_or(0, |p| p + 1);
+        let prev = &doc.text[line_start..ba];
+        let mut indent: String = prev.chars().take_while(|c| *c == ' ').collect();
+        if prev.trim_end().ends_with('{') {
+            indent.push_str("    ");
+        }
+        let ins = format!("\n{indent}");
+        doc.text.replace_range(ba..bb, &ins);
+        let nc = a + ins.chars().count();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(nc))));
+        state.store(u.ctx(), editor_id);
+    }
     let before = doc.text.clone();
     let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _wrap: f32| -> Arc<egui::Galley> {
         let job = highlight(buf.as_str(), font.clone(), &marks);
@@ -792,6 +902,22 @@ mod tests {
         let mut t = "    x = 1\n".to_string();
         post_edit(before, &mut t, 10);
         assert_eq!(t, "    x = 1\n    ");
+    }
+
+    #[test]
+    fn toggle_comment_round_trips() {
+        let t = "fn f() {\n    x = 1\n\n    y = 2\n}\n";
+        let (c, a, b) = toggle_comment(t, t.find("x =").unwrap(), t.find("y =").unwrap());
+        assert!(
+            c.contains("    // x = 1") && c.contains("    // y = 2"),
+            "{c}"
+        );
+        assert!(!c.contains("// }"), "{c}");
+        let (u, _, _) = toggle_comment(&c, a, b);
+        assert_eq!(u, t);
+        let (one, a, b) = toggle_comment("abc", 1, 1);
+        assert_eq!(one, "// abc");
+        assert_eq!((a, b), (4, 4));
     }
 
     #[test]

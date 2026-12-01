@@ -347,9 +347,16 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         }
         Dialog::Export(mut out) => {
             let player = ember_runtime::export::default_player_binary();
-            let debug = player
+            // The player is built with the editor: a debug editor means a
+            // debug (huge, slow) player.
+            let debug = cfg!(debug_assertions)
+                || player
+                    .as_ref()
+                    .is_some_and(|p| p.components().any(|c| c.as_os_str() == "debug"));
+            let player_mb = player
                 .as_ref()
-                .is_some_and(|p| p.components().any(|c| c.as_os_str() == "debug"));
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len() as f64 / 1_048_576.0);
             let ((ok, cancel), esc) = modal(
                 ctx,
                 "export",
@@ -373,6 +380,15 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                                         .color(PALETTE.text_dim),
                                 )
                             });
+                            if let Some(mb) = player_mb {
+                                widgets::row(u, "Game size", |u| {
+                                    u.label(
+                                        RichText::new(format!("about {mb:.0} MB + assets"))
+                                            .small()
+                                            .color(PALETTE.text_dim),
+                                    )
+                                });
+                            }
                             if debug {
                                 u.label(
                                 RichText::new(format!(
@@ -472,9 +488,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = None;
                 let r = core.rename_asset(&from, &target);
                 if let Some(p) = ui.report(r, |p| format!("Renamed to {p}")) {
-                    if let Some(doc) = ui.scripts.remove(&from) {
-                        ui.scripts.insert(p.clone(), doc);
-                    }
+                    rename_open_documents(ui, &from, &p);
                     super::assets::refresh(core, ui, true);
                 }
             } else {
@@ -573,25 +587,47 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.tab_close_requests.push(super::state::Tab::Script(path));
             }
         }
-        Dialog::PlayWithErrors(n) => {
+        Dialog::PlayWithErrors(problems) => {
+            let mut open: Option<(String, usize, usize)> = None;
             let ((ok, cancel), esc) = modal(
                 ctx,
                 "playerrors",
-                "Scripts have errors",
+                "Scripts have problems",
                 icons::WARNING_CIRCLE,
-                420.0,
+                480.0,
                 |u| {
-                    u.label(format!(
-                        "{n} problem{} in scripts used by this scene. Those scripts will not run.",
-                        if n == 1 { "" } else { "s" }
-                    ));
-                    widgets::hint(u, "Open the Console or the script tab to see and fix them.");
+                    u.label("These scripts used by the scene have problems and will not run:");
+                    u.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(220.0).show(u, |u| {
+                        for (path, line, col, msg) in &problems {
+                            let text = if *line > 0 {
+                                format!("{}  {path}:{line}  {msg}", icons::WARNING_CIRCLE)
+                            } else {
+                                format!("{}  {path}  {msg}", icons::WARNING_CIRCLE)
+                            };
+                            if u.add(
+                                egui::Label::new(
+                                    RichText::new(text).color(PALETTE.error).monospace(),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Open at this line")
+                            .clicked()
+                            {
+                                open = Some((path.clone(), *line, *col));
+                            }
+                        }
+                    });
                     buttons(u, "Play anyway", true)
                 },
             );
-            if cancel || esc {
+            if let Some((p, l, c)) = open {
                 ui.dialog = None;
-                ui.focus_tab(super::state::Tab::Console);
+                if l > 0 {
+                    super::script_editor::open_at(core, ui, &p, Some((l, c)));
+                }
+            } else if cancel || esc {
+                ui.dialog = None;
             } else if ok {
                 ui.dialog = None;
                 commands::start_play(core, ui);
@@ -735,6 +771,33 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             if done || esc {
                 ui.dialog = None;
             }
+        }
+    }
+}
+
+/// Moves open script documents and their tabs after a file or folder rename.
+pub fn rename_open_documents(ui: &mut UiState, from: &str, to: &str) {
+    let remap = |p: &str| -> Option<String> {
+        if p == from {
+            Some(to.to_string())
+        } else {
+            p.strip_prefix(&format!("{from}/"))
+                .map(|rest| format!("{to}/{rest}"))
+        }
+    };
+    let keys: Vec<String> = ui.scripts.keys().cloned().collect();
+    for k in keys {
+        if let Some(n) = remap(&k)
+            && let Some(doc) = ui.scripts.remove(&k)
+        {
+            ui.scripts.insert(n, doc);
+        }
+    }
+    for (_, tab) in ui.dock.iter_all_tabs_mut() {
+        if let super::state::Tab::Script(p) = tab
+            && let Some(n) = remap(p)
+        {
+            *p = n;
         }
     }
 }
@@ -958,6 +1021,19 @@ mod tests {
                 d.iter().map(|d| d.to_string()).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn renaming_moves_open_script_tabs() {
+        let mut ui = UiState::default();
+        ui.scripts
+            .insert("scripts/a.spk".into(), Default::default());
+        ui.open_tab(super::super::state::Tab::Script("scripts/a.spk".into()));
+        ui.apply_tab_requests();
+        rename_open_documents(&mut ui, "scripts", "code");
+        assert!(ui.scripts.contains_key("code/a.spk"));
+        assert!(ui.has_tab(&super::super::state::Tab::Script("code/a.spk".into())));
+        assert!(!ui.has_tab(&super::super::state::Tab::Script("scripts/a.spk".into())));
     }
 
     #[test]

@@ -141,10 +141,23 @@ pub fn refresh(core: &EditorCore, ui: &mut UiState, force: bool) {
             .list()
             .into_iter()
             .filter(|f| !f.split('/').any(|s| s.starts_with('.')))
+            .filter(|f| !is_build_output(f))
             .collect();
-        ui.assets.dirs = core.asset_dirs();
+        ui.assets.dirs = core
+            .asset_dirs()
+            .into_iter()
+            .filter(|d| !is_build_output(d))
+            .collect();
         ui.assets.refreshed = Some(Instant::now());
     }
+}
+
+/// Build output folders (never part of the game, see `export::is_packable`).
+pub fn is_build_output(path: &str) -> bool {
+    matches!(
+        path.split('/').next(),
+        Some("target" | "dist" | "build" | "export")
+    )
 }
 
 /// Opens an asset the way double-clicking it does.

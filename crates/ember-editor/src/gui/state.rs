@@ -103,7 +103,7 @@ pub enum Dialog {
     /// About Ember.
     About,
     /// Starting play mode with script errors.
-    PlayWithErrors(usize),
+    PlayWithErrors(Vec<(String, usize, usize, String)>),
     /// Closing a script tab with unsaved edits.
     CloseScript(String),
 }
@@ -115,6 +115,8 @@ pub enum PendingAction {
     Quit,
     /// Open another scene.
     OpenScene(String),
+    /// Switch to another project (or the launcher when `None`).
+    OpenProject(Option<PathBuf>),
     /// Start a new scene.
     NewScene,
 }
@@ -163,6 +165,8 @@ pub struct ScriptDoc {
     pub goto: Option<(usize, usize)>,
     /// Find bar text (None when hidden).
     pub find: Option<String>,
+    /// Move keyboard focus to the find field on the next frame.
+    pub focus_find: bool,
 }
 
 impl ScriptDoc {
@@ -331,6 +335,8 @@ pub struct UiState {
     pub drag: Option<Vec<(GizmoDrag, EntityId)>>,
     /// Gizmo axis under the cursor.
     pub hovered_axis: Option<Axis>,
+    /// Gizmo axis that was under the cursor when the left button went down.
+    pub press_axis: Option<Axis>,
     /// Inspector state.
     pub inspector: InspectorState,
     /// Deferred actions.
@@ -389,6 +395,9 @@ pub struct ConsoleState {
     pub collapse: bool,
     /// Keep scrolled to the newest entry.
     pub follow: bool,
+    /// Log sequence number the user has seen (the tab badge counts newer
+    /// errors only).
+    pub seen_seq: u64,
 }
 
 impl Default for ConsoleState {
@@ -400,6 +409,7 @@ impl Default for ConsoleState {
             filter: String::new(),
             collapse: true,
             follow: true,
+            seen_seq: 0,
         }
     }
 }
@@ -468,6 +478,7 @@ impl Default for UiState {
             game_input: false,
             drag: None,
             hovered_axis: None,
+            press_axis: None,
             inspector: InspectorState::default(),
             actions: Vec::new(),
             console: ConsoleState::default(),
@@ -510,8 +521,18 @@ impl UiState {
 
     /// Shows a toast notification.
     pub fn toast(&mut self, level: LogLevel, msg: impl Into<String>) {
+        let msg = msg.into();
+        // Repeated identical messages refresh the existing toast.
+        if let Some(t) = self
+            .toasts
+            .iter_mut()
+            .find(|t| t.text == msg && t.level == level)
+        {
+            t.at = Instant::now();
+            return;
+        }
         self.toasts.push(Toast {
-            text: msg.into(),
+            text: msg,
             level,
             at: Instant::now(),
         });
@@ -610,7 +631,30 @@ impl UiState {
                 }
                 self.focus_tab_now(tab);
             }
-            None => self.dock.push_to_first_leaf(tab),
+            None => {
+                // No related panel is open: dock it on its usual side of the
+                // scene view (hierarchy left, inspector right, assets and
+                // console below) instead of in whatever leaf comes first.
+                let scene = self
+                    .dock
+                    .iter_all_tabs()
+                    .find(|(_, t)| matches!(t, Tab::Scene | Tab::Script(_)))
+                    .map(|(p, _)| p.node_path())
+                    .filter(|p| p.surface == egui_dock::SurfaceIndex::main());
+                match scene {
+                    Some(np) => {
+                        let tree = self.dock.main_surface_mut();
+                        let tabs = vec![tab.clone()];
+                        let _ = match &tab {
+                            Tab::Hierarchy => tree.split_left(np.node, 0.2, tabs),
+                            Tab::Inspector | Tab::World => tree.split_right(np.node, 0.75, tabs),
+                            _ => tree.split_below(np.node, 0.7, tabs),
+                        };
+                        self.focus_tab_now(tab);
+                    }
+                    None => self.dock.push_to_first_leaf(tab),
+                }
+            }
         }
     }
 
@@ -699,6 +743,34 @@ mod tests {
         ui.apply_tab_requests();
         ui.reset_layout();
         assert!(ui.has_tab(&Tab::Script("scripts/b.spk".into())));
+    }
+
+    #[test]
+    fn reopened_hierarchy_docks_left_of_the_scene() {
+        let mut ui = UiState::default();
+        let (path, _) = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == Tab::Hierarchy)
+            .unwrap();
+        ui.dock.remove_tab(path);
+        ui.focus_tab(Tab::Hierarchy);
+        ui.apply_tab_requests();
+        let h = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == Tab::Hierarchy)
+            .unwrap()
+            .0
+            .node_path();
+        let i = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == Tab::Inspector)
+            .unwrap()
+            .0
+            .node_path();
+        assert_ne!(h, i, "not stacked into the inspector panel");
     }
 
     #[test]

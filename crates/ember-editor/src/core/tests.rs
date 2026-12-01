@@ -439,3 +439,50 @@ fn readme_spark_example_compiles() {
         diags.iter().map(|d| d.to_string()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn renaming_an_asset_updates_prefabs_and_other_scenes_on_disk() {
+    let (dir, mut core) = project();
+    core.write_script("scripts/pickup.spk", "fn on_start() {\n}\n", false)
+        .unwrap();
+    let e = core.create_entity("Pickup", None, None).unwrap();
+    core.world
+        .insert(
+            e,
+            ember_runtime::core::Script {
+                path: "scripts/pickup.spk".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    core.create_prefab(e, "prefabs/pickup.prefab.ron").unwrap();
+    // Another scene and a script mentioning the path.
+    std::fs::write(dir.path().join("scenes/other.scene.ron"), "// keep me\n(version: 1, entities: [(id: 1, script: Some((path: \"scripts/pickup.spk\")))])\n").unwrap();
+    core.write_script(
+        "scripts/spawn.spk",
+        "fn on_start() {\n    print(\"scripts/pickup.spk\")\n}\n",
+        false,
+    )
+    .unwrap();
+    core.rename_asset("scripts/pickup.spk", "scripts/coin_pickup.spk")
+        .unwrap();
+    let prefab = std::fs::read_to_string(dir.path().join("prefabs/pickup.prefab.ron")).unwrap();
+    assert!(
+        prefab.contains("scripts/coin_pickup.spk") && !prefab.contains("\"scripts/pickup.spk\"")
+    );
+    let other = std::fs::read_to_string(dir.path().join("scenes/other.scene.ron")).unwrap();
+    assert!(
+        other.starts_with("// keep me"),
+        "comments and formatting are kept"
+    );
+    assert!(other.contains("scripts/coin_pickup.spk"));
+    let spawn = std::fs::read_to_string(dir.path().join("scripts/spawn.spk")).unwrap();
+    assert!(spawn.contains("scripts/coin_pickup.spk"));
+    assert_eq!(
+        core.world
+            .get::<ember_runtime::core::Script>(e)
+            .unwrap()
+            .path,
+        "scripts/coin_pickup.spk"
+    );
+}

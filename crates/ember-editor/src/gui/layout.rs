@@ -45,7 +45,13 @@ impl TabViewer for Tabs<'_> {
             Tab::World => format!("{}  Scene Settings", icons::GLOBE_HEMISPHERE_WEST).into(),
             Tab::Assets => format!("{}  Assets", icons::FOLDER_OPEN).into(),
             Tab::Console => {
-                let errors = self.core.log.error_count();
+                let seen = self.ui.console.seen_seq;
+                let errors = self
+                    .core
+                    .log
+                    .entries()
+                    .filter(|e| e.seq > seen && e.level == ember_runtime::LogLevel::Error)
+                    .count();
                 if errors > 0 {
                     RichText::new(format!("{}  Console  {}", icons::TERMINAL_WINDOW, errors))
                         .color(PALETTE.error)
@@ -178,6 +184,46 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     egui::MenuBar::new().ui(u, |m| {
         m.label(RichText::new(icons::FIRE).color(PALETTE.accent).size(16.0));
         m.menu_button("File", |m| {
+            if m.button(format!("{}  New / Open Project…", icons::HOUSE))
+                .on_hover_text("Opens the project launcher")
+                .clicked()
+            {
+                commands::request(core, ui, PendingAction::OpenProject(None));
+                m.close();
+            }
+            let current = core
+                .project_dir
+                .canonicalize()
+                .unwrap_or_else(|_| core.project_dir.clone());
+            let recent: Vec<std::path::PathBuf> = ui
+                .prefs
+                .recent_projects
+                .iter()
+                .filter(|p| **p != current)
+                .cloned()
+                .collect();
+            m.add_enabled_ui(!recent.is_empty(), |m| {
+                m.menu_button(format!("{}  Recent Projects", icons::CLOCK), |m| {
+                    for p in recent.iter().take(10) {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        if m.button(name)
+                            .on_hover_text(p.display().to_string())
+                            .clicked()
+                        {
+                            commands::request(
+                                core,
+                                ui,
+                                PendingAction::OpenProject(Some(p.clone())),
+                            );
+                            m.close();
+                        }
+                    }
+                });
+            });
+            m.separator();
             commands::menu_item(m, Command::NewScene, core, ui);
             m.menu_button(format!("{}  Open Scene", icons::FOLDER_OPEN), |m| {
                 let scenes: Vec<String> = ui
@@ -296,6 +342,21 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
         });
         m.menu_button("Help", |m| {
+            for (label, file) in [
+                ("Getting Started tutorial", "getting-started.md"),
+                ("Scripting API reference", "scripting-api.md"),
+                ("Spark language reference", "spark/spec.md"),
+                ("Editor automation (JSON-RPC)", "rpc.md"),
+            ] {
+                if m.button(format!("{}  {label}", icons::BOOK_OPEN)).clicked() {
+                    match commands::open_doc(file) {
+                        Ok(()) => ui.status(format!("Opened {label}")),
+                        Err(e) => ui.error(e),
+                    }
+                    m.close();
+                }
+            }
+            m.separator();
             commands::menu_item(m, Command::Shortcuts, core, ui);
             if m.button(format!("{}  About Ember", icons::INFO)).clicked() {
                 ui.dialog = Some(Dialog::About);

@@ -72,6 +72,7 @@ fn level_icon(level: LogLevel) -> &'static str {
 
 /// Draws the console.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    ui.console.seen_seq = core.log.last_seq();
     let (mut n_info, mut n_warn, mut n_err) = (0usize, 0usize, 0usize);
     for e in core.log.entries() {
         match e.level {

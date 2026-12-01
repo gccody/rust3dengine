@@ -722,9 +722,60 @@ impl EditorCore {
                 Ok(())
             });
         }
-        self.log
-            .info("editor", format!("renamed {from_n} to {to_n}"));
+        let updated = self.rewrite_references_on_disk(&from_n, &to_n);
+        self.log.info(
+            "editor",
+            if updated.is_empty() {
+                format!("renamed {from_n} to {to_n}")
+            } else {
+                format!(
+                    "renamed {from_n} to {to_n}; updated references in {}",
+                    updated.join(", ")
+                )
+            },
+        );
         Ok(to_n)
+    }
+
+    /// Replaces quoted references to `from` (a file, or a folder prefix) by
+    /// `to` in every scene, prefab and script file except the open scene
+    /// (which is updated in memory). Text-level replacement of the exact
+    /// quoted path keeps each file's formatting and comments. Returns the
+    /// files that changed.
+    fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<String> {
+        let mut changed = Vec::new();
+        let exact = (format!("\"{from}\""), format!("\"{to}\""));
+        let prefix = (format!("\"{from}/"), format!("\"{to}/"));
+        for file in self.assets.list() {
+            let is_ref_file = file.ends_with(".scene.ron")
+                || file.ends_with(".prefab.ron")
+                || file.ends_with(".spk");
+            if !is_ref_file
+                || file == self.scene_path
+                || file.split('/').any(|s| s.starts_with('.'))
+            {
+                continue;
+            }
+            let Ok(text) = self.assets.read_string(&file) else {
+                continue;
+            };
+            if !text.contains(&exact.0) && !text.contains(&prefix.0) {
+                continue;
+            }
+            let new = text
+                .replace(&exact.0, &exact.1)
+                .replace(&prefix.0, &prefix.1);
+            match self.write_asset_text(&file, &new) {
+                Ok(()) => changed.push(file),
+                Err(e) => {
+                    self.log.warn(
+                        "editor",
+                        format!("could not update references in {file}: {e}"),
+                    );
+                }
+            }
+        }
+        changed
     }
 
     /// Deletes an asset file (or a folder and everything in it).

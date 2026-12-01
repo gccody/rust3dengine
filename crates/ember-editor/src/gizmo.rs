@@ -386,6 +386,11 @@ pub struct GizmoDrag {
     start_param: f32,
     start_vec: Vec3,
     start_cursor: Vec2,
+    /// Screen pixels per world unit along the dragged axis (single-axis
+    /// translate/scale). When set, motion is measured along the axis's
+    /// on-screen direction, which stays well-behaved when the axis is
+    /// foreshortened (a ray/line intersection explodes near grazing angles).
+    screen_axis: Option<Vec2>,
 }
 
 impl GizmoDrag {
@@ -410,6 +415,7 @@ impl GizmoDrag {
             start_param: 0.0,
             start_vec: Vec3::ZERO,
             start_cursor: cursor,
+            screen_axis: None,
         };
         match (gizmo.mode, axis) {
             (GizmoMode::Translate, Axis::Center) => {
@@ -437,6 +443,36 @@ impl GizmoDrag {
     }
 
     /// Uses custom snap increments.
+    pub fn with_screen_axis(mut self, camera: &CameraDesc, viewport: Vec2) -> Self {
+        if self.axis.is_plane() || self.axis == Axis::Center || self.gizmo.mode == GizmoMode::Rotate
+        {
+            return self;
+        }
+        let g = &self.gizmo;
+        let dir = g.axis_dir(self.axis);
+        if let (Some(p0), Some(p1)) = (
+            world_to_screen(camera, g.origin, viewport),
+            world_to_screen(camera, g.origin + dir * g.length, viewport),
+        ) {
+            let s = (p1 - p0) / g.length.max(1e-6);
+            // Below ~4 px per handle length the axis points at the camera.
+            if (s * g.length).length() > 4.0 && s.is_finite() {
+                self.screen_axis = Some(s);
+            }
+        }
+        self
+    }
+
+    /// Axis displacement (world units) of the cursor since the drag began,
+    /// measured along the axis on screen; `None` without a screen axis.
+    fn screen_param_delta(&self, cursor: Vec2) -> Option<f32> {
+        let s = self.screen_axis?;
+        let d = cursor - self.start_cursor;
+        let len2 = s.length_squared();
+        (len2 > 1e-9).then(|| d.dot(s) / len2)
+    }
+
+    /// Uses custom snap increments.
     pub fn with_snap(mut self, snap: Snap) -> Self {
         self.snap = snap;
         self
@@ -444,7 +480,7 @@ impl GizmoDrag {
 
     /// The world-space translation delta of a translate drag (zero for
     /// other modes); used to move several selected entities together.
-    pub fn translation_delta(&self, ray: (Vec3, Vec3), snap: bool) -> Vec3 {
+    pub fn translation_delta(&self, ray: (Vec3, Vec3), cursor: Vec2, snap: bool) -> Vec3 {
         let g = &self.gizmo;
         let step = |v: Vec3| {
             if snap {
@@ -486,7 +522,11 @@ impl GizmoDrag {
                 }
             }
             (GizmoMode::Translate, a) => {
-                match closest_line_param(g.origin, g.axis_dir(a), ray.0, ray.1) {
+                let param = self
+                    .screen_param_delta(cursor)
+                    .map(|d| self.start_param + d)
+                    .or_else(|| closest_line_param(g.origin, g.axis_dir(a), ray.0, ray.1));
+                match param {
                     Some(t) => {
                         let mut delta = t - self.start_param;
                         if snap {
@@ -512,7 +552,7 @@ impl GizmoDrag {
                 // so a crate at 0.13 snaps to 0.25, not to 0.38); local-space
                 // snapping moves in whole increments along the local axes.
                 let world_snap = snap && g.space == GizmoSpace::World;
-                world.translation += self.translation_delta(ray, snap && !world_snap);
+                world.translation += self.translation_delta(ray, cursor, snap && !world_snap);
                 if world_snap {
                     let step = self.snap.translate;
                     let t = &mut world.translation;
@@ -563,7 +603,11 @@ impl GizmoDrag {
                 return local;
             }
             (GizmoMode::Scale, a) => {
-                if let Some(t) = closest_line_param(g.origin, g.axis_dir(a), ray.0, ray.1)
+                let param = self
+                    .screen_param_delta(cursor)
+                    .map(|d| self.start_param + d)
+                    .or_else(|| closest_line_param(g.origin, g.axis_dir(a), ray.0, ray.1));
+                if let Some(t) = param
                     && self.start_param.abs() > 1e-6
                 {
                     let mut ratio = (t / self.start_param).max(0.01);
@@ -884,6 +928,41 @@ mod tests {
             Axis::X
         };
         assert!(!axes.contains(&view_axis), "{axes:?}");
+    }
+
+    #[test]
+    fn screen_axis_drag_is_linear_and_bounded_at_grazing_angles() {
+        let (cam, size, g) = setup(GizmoMode::Translate);
+        let start = world_to_screen(&cam, Vec3::new(0.5, 0.0, 0.0) * g.length, size).unwrap();
+        let drag = GizmoDrag::begin(
+            g,
+            Axis::X,
+            Transform::IDENTITY,
+            Affine3A::IDENTITY,
+            Affine3A::IDENTITY,
+            screen_ray(&cam, start, size),
+            start,
+        )
+        .unwrap()
+        .with_screen_axis(&cam, size);
+        let p_axis =
+            world_to_screen(&cam, Vec3::new(0.5 * g.length + 1.0, 0.0, 0.0), size).unwrap();
+        let step = p_axis - start;
+        let a = drag.update(screen_ray(&cam, start + step, size), start + step, false);
+        let b = drag.update(
+            screen_ray(&cam, start + step * 2.0, size),
+            start + step * 2.0,
+            false,
+        );
+        assert!((a.translation.x - 1.0).abs() < 0.05, "{}", a.translation.x);
+        assert!(
+            (b.translation.x - 2.0 * a.translation.x).abs() < 1e-3,
+            "linear"
+        );
+        // Moving perpendicular to the on-screen axis does nothing.
+        let perp = Vec2::new(-step.y, step.x);
+        let c = drag.update(screen_ray(&cam, start + perp, size), start + perp, false);
+        assert!(c.translation.x.abs() < 1e-3);
     }
 
     #[test]

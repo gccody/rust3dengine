@@ -1105,7 +1105,7 @@ fn material_ui(u: &mut Ui, id: EntityId, m: &mut Material, ctx: &mut FieldCtx<'_
     c |= widgets::color3_row(u, "Emissive", &mut m.emissive);
     c |= row_with_tip(
         u,
-        "Emission strength",
+        "Glow strength",
         Some("Values above 1 glow and bloom."),
         |u| widgets::drag_f32(u, &mut m.emissive_strength, 0.05, 0.0..=1000.0).changed(),
     );
@@ -1133,14 +1133,25 @@ fn material_ui(u: &mut Ui, id: EntityId, m: &mut Material, ctx: &mut FieldCtx<'_
             "t_base",
             ctx,
         );
-        c |= tex(
+        let had_mr = m.metallic_roughness_texture.is_some();
+        let mr_changed = tex(
             u,
             "Metal / rough",
-            "glTF layout: roughness in G, metallic in B (linear).",
+            "glTF layout: roughness in G, metallic in B (linear). The Metallic and Roughness values above multiply the texture.",
             &mut m.metallic_roughness_texture,
             "t_mr",
             ctx,
         );
+        if mr_changed && !had_mr && m.metallic_roughness_texture.is_some() {
+            // Factors multiply the texture (glTF): start at 1 so the map
+            // shows as authored instead of being scaled to nothing.
+            m.metallic = 1.0;
+            m.roughness = 1.0;
+        }
+        c |= mr_changed;
+        if m.metallic_roughness_texture.is_some() && (m.metallic < 0.999 || m.roughness < 0.999) {
+            widgets::hint(u, "Metallic and Roughness multiply this texture; set both to 1 to use the map as authored.");
+        }
         c |= tex(
             u,
             "Normal",

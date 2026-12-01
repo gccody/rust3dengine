@@ -356,7 +356,11 @@ impl App {
     }
 
     fn title(&self) -> String {
-        let dirty = if self.core.dirty { "● " } else { "" };
+        let dirty = if self.core.dirty || !script_editor::dirty_scripts(&self.ui).is_empty() {
+            "● "
+        } else {
+            ""
+        };
         format!(
             "{dirty}{} — {} — Ember Editor",
             self.core.scene_name, self.core.manifest.name
@@ -369,6 +373,55 @@ impl App {
         gpu.scene
             .local_bounds(&gpu.ctx, self.core.assets.as_ref(), world, id)
             .map(|b| (b.min, b.max))
+    }
+
+    /// World-space bounds of an entity subtree (meshes only).
+    fn subtree_bounds(&mut self, root: EntityId) -> Option<(Vec3, Vec3)> {
+        let ids: Vec<EntityId> = {
+            let w = self.core.active_world();
+            std::iter::once(root).chain(w.descendants(root)).collect()
+        };
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for id in ids {
+            let Some((a, b)) = self.selection_bounds(id) else {
+                continue;
+            };
+            let m = self.core.active_world().global_transform(id).matrix();
+            for i in 0..8 {
+                let c = Vec3::new(
+                    if i & 1 == 0 { a.x } else { b.x },
+                    if i & 2 == 0 { a.y } else { b.y },
+                    if i & 4 == 0 { a.z } else { b.z },
+                );
+                let w = m.transform_point3(c);
+                min = min.min(w);
+                max = max.max(w);
+            }
+        }
+        (min.is_finite() && max.is_finite()).then_some((min, max))
+    }
+
+    /// Lifts a freshly placed object so its bottom rests at height `y`.
+    fn rest_on(&mut self, root: EntityId, y: f32) {
+        let Some((min, _)) = self.subtree_bounds(root) else {
+            return;
+        };
+        let lift = y - min.y;
+        if lift.abs() < 1e-4 || !lift.is_finite() {
+            return;
+        }
+        if let Some(mut t) = self
+            .core
+            .active_world()
+            .get::<ember_runtime::core::Transform>(root)
+            .map(|t| *t)
+        {
+            t.translation.y += lift;
+            let world = self.core.active_world_mut();
+            let _ = world.insert(root, t);
+            world.update_global_transforms();
+        }
     }
 
     fn handle_actions(&mut self) {
@@ -455,6 +508,8 @@ impl App {
                         Ok(root)
                     });
                     if let Some(root) = self.ui.report(r, |_| format!("Placed {path}")) {
+                        // Merge the lift into the placement's undo step.
+                        self.rest_on(root, pos.y);
                         self.core.selection.set(Some(root));
                         hierarchy::reveal(self.core.active_world(), &mut self.ui, root);
                     }
@@ -486,7 +541,14 @@ impl App {
                     } else {
                         None
                     };
+                    let before = self.core.selection.primary();
                     commands::drop_asset(&mut self.core, &mut self.ui, &path, Some(point), onto);
+                    if path.to_lowercase().ends_with(".prefab.ron")
+                        && let Some(root) = self.core.selection.primary()
+                        && Some(root) != before
+                    {
+                        self.rest_on(root, point.y);
+                    }
                 }
             }
         }

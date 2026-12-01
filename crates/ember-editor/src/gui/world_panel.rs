@@ -72,7 +72,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         let env = &mut s.environment;
         section(u, "sky", icons::SUN_HORIZON, "Sky & Ambient Light", |u| {
             let mut c = false;
-            c |= row_with_tip(u, "Environment map", Some("An equirectangular .hdr image used for the sky and image-based lighting. None = procedural sky."), |u| {
+            c |= row_with_tip(u, "Sky (HDRI)", Some("An equirectangular .hdr image used for the sky and image-based lighting. None = procedural sky."), |u| {
                 reflect::asset_field(u, "hdri", &mut env.hdri, &[".hdr"], &mut ctx)
             });
             c |= row_with_tip(u, "Ambient intensity", Some("Strength of the light and reflections from the environment."), |u| {
