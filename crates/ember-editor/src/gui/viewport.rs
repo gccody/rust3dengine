@@ -119,6 +119,23 @@ fn forward_game_input(
     });
 }
 
+/// Menu label of a render mode.
+pub fn debug_view_label(v: ember_runtime::renderer::DebugView) -> &'static str {
+    use ember_runtime::renderer::DebugView as D;
+    match v {
+        D::Lit => "Lit",
+        D::Unlit => "Unlit (base color)",
+        D::LightingOnly => "Lighting only",
+        D::Normals => "Normals",
+        D::Roughness => "Roughness",
+        D::Metallic => "Metallic",
+        D::AmbientOcclusion => "Ambient occlusion",
+        D::Wireframe => "Wireframe",
+        D::Overdraw => "Overdraw",
+        D::LightComplexity => "Light complexity",
+    }
+}
+
 /// Scene objects that have no mesh but need a clickable icon.
 fn icon_entities(world: &World) -> Vec<(EntityId, &'static str, Color32)> {
     let mut out = Vec::new();
@@ -882,6 +899,21 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                         m.checkbox(&mut ui.view.stats, "Statistics");
                         m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
                         m.separator();
+                        m.label(
+                            RichText::new("Render mode")
+                                .small()
+                                .color(PALETTE.text_faint),
+                        );
+                        for (i, v) in ember_runtime::renderer::DebugView::ALL.iter().enumerate() {
+                            let selected = usize::from(ui.view.debug_view) == i;
+                            if m.add(egui::Button::new(debug_view_label(*v)).selected(selected))
+                                .clicked()
+                            {
+                                ui.view.debug_view = i as u8;
+                                m.close();
+                            }
+                        }
+                        m.separator();
                         m.label(RichText::new("Camera").small().color(PALETTE.text_faint));
                         let mut changed = false;
                         changed |= widgets::f32_row(
@@ -1375,6 +1407,18 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_render_mode_has_a_distinct_label() {
+        let labels: Vec<&str> = ember_runtime::renderer::DebugView::ALL
+            .iter()
+            .map(|v| debug_view_label(*v))
+            .collect();
+        for (i, a) in labels.iter().enumerate() {
+            assert!(!labels[i + 1..].contains(a), "{a}");
+        }
+        assert!(ember_runtime::renderer::DebugView::ALL.len() <= u8::MAX as usize);
+    }
 
     #[test]
     fn icons_for_scene_objects() {

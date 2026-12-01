@@ -274,6 +274,9 @@ pub struct ViewOptions {
     pub game_camera: bool,
     /// Frame-time / entity statistics.
     pub stats: bool,
+    /// Render mode of the edit view: an index into
+    /// `ember_runtime::renderer::DebugView::ALL` (0 = lit).
+    pub debug_view: u8,
 }
 
 impl Default for ViewOptions {
@@ -284,6 +287,7 @@ impl Default for ViewOptions {
             icons: true,
             game_camera: true,
             stats: false,
+            debug_view: 0,
         }
     }
 }

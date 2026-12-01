@@ -871,6 +871,16 @@ impl App {
                     )),
                     _ => std::borrow::Cow::Borrowed(&[][..]),
                 };
+            // The game view always shows the final image.
+            let view = if game_view {
+                ember_runtime::renderer::DebugView::Lit
+            } else {
+                ember_runtime::renderer::DebugView::ALL
+                    .get(usize::from(self.ui.view.debug_view))
+                    .copied()
+                    .unwrap_or_default()
+            };
+            gpu.scene.set_debug_view(view);
             gpu.scene.render(
                 &gpu.ctx,
                 world,
