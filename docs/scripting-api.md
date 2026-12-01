@@ -23,6 +23,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_collision_end(other: entity)` | Contact with `other` ended. |
 | `fn on_destroy()` | Before the entity is destroyed (or the script is removed). |
 | `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
+| `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
 
 Script globals are per entity: each entity running the script has its own
 copy. `export var` globals appear in the editor inspector and can be
@@ -240,19 +241,31 @@ Imported glTF models with animations get an `animator` component on their
 root entity (`world.spawn_model`, the editor's model import or the RPC
 `model.import`). Its clips are the glTF animations (translation, rotation,
 scale and morph-target weight channels; STEP, LINEAR and CUBICSPLINE
-interpolation). Call the methods below on the entity with the animator. Each
-frame the animators advance after every script's `on_update` and before world
-transforms are recomputed, so poses are deterministic under fixed stepping
-(`play.step`); bones written by a clip override script changes to the same
-property, other bones stay script-controlled.
+interpolation; single-key clips are zero-length *poses*). Call the methods below
+on the entity with the animator. Each frame the animators advance after every
+script's `on_update`, then `on_late_update` runs, then world transforms are
+recomputed, so poses are deterministic under fixed stepping (`play.step`);
+bones written by a clip override `on_update` changes to the same property
+(write them in `on_late_update` to post-process the pose), other bones stay
+script-controlled.
+
+`play_animation` always restarts the clip, so call it once (on an event or a
+state change). `crossfade_animation` is idempotent and is the call to make
+every frame from input-driven logic: requesting the clip that is already
+playing changes nothing (a running fade continues), and requesting a clip that
+is fading out resumes it from its current time and weight.
 
 | Method / property | Returns | Description |
 |-------------------|---------|-------------|
-| `play_animation(clip: str)` | | Play a clip on the base layer from its start (hard cut). Loops according to the animator's `looping` (default true). |
-| `crossfade_animation(clip: str, duration: float)` | | Fade from whatever plays into `clip` over `duration` seconds (weights always sum to 1). Crossfading into the clip already playing keeps its time. |
-| `play_animation_layer(layer: int, clip: str, looping: bool, fade: float)` | | Play on layer 0–7 (`fade` 0 cuts). Higher layers blend over lower ones. |
+| `play_animation(clip: str)` | | Play a clip on the base layer from its start (hard cut; calling it again restarts). Loops according to the animator's `looping` (default true). |
+| `crossfade_animation(clip: str, duration: float)` | | Fade into `clip` over `duration` seconds (weights always sum to 1); idempotent, see above. |
+| `play_animation_layer(layer: int, clip: str, looping: bool, fade: float)` | | Play on layer 0–7 (`fade` 0 cuts, otherwise an idempotent crossfade). Higher layers blend over lower ones. |
 | `set_animation_layer(layer: int, weight: float, additive: bool)` | | Layer weight (0–1) and mode: override (blend towards the layer's pose) or additive (add the clip's motion relative to its first frame, e.g. breathing on top of walking). |
-| `stop_animation()` / `stop_animation_layer(layer: int)` | | Stop every layer / one layer (the pose stays where it is). |
+| `set_animation_layer_weight(layer: int, weight: float)` | | Layer weight only (0–1); animate it for smooth layer blends. |
+| `set_animation_layer_mask(layer: int, nodes: str)` | | Bone mask: the layer only animates the subtrees of the comma-separated node names (e.g. `"Spine"` for an upper-body attack over a walk); `""` removes the mask. Unknown names are errors. |
+| `set_animation_clip_speed(layer: int, speed: float)` | | Speed of the layer's current clip (negative plays backwards; the animator speed multiplies it). |
+| `stop_animation()` / `stop_animation_layer(layer: int, fade: float)` | | Stop every layer at once / fade one layer out over `fade` seconds (0 stops at once; the pose below shows through). |
+| `animation_layer_clip(layer: int)` / `animation_layer_time(layer: int)` / `animation_layer_playing(layer: int)` | `str` / `float` / `bool` | The layer's current clip (`""` when idle), its time, and whether it plays and has not finished. |
 | `animation_time` | `float` | Base-layer clip time in seconds; setting it seeks (no events fire for the skipped time). |
 | `animation_speed` | `float` | Speed multiplier for every layer (negative plays backwards); stored in the component. |
 | `animation_length()` | `float` | Length of the base layer's clip (0 when idle). |
@@ -261,14 +274,25 @@ property, other bones stay script-controlled.
 | `animation_clips()` | `[str]` | Every clip of the model. |
 | `clip_length(clip: str)` | `float` | Length of a clip. |
 | `add_animation_event(clip: str, name: str, time: float)` | | Add an event marker; crossing it calls `on_animation_event(name)` on this entity. Markers can also be authored in the scene (`animator.events`). |
-| `root_motion` | `bool` | When on, the root node's horizontal motion moves this entity instead of the bone (`animator.root_node` picks the node; default: the topmost translated node). |
+| `root_motion` | `bool` | When on, the root node's horizontal motion (and, with `animator.root_motion_yaw`, its turning) moves this entity instead of the bone (`animator.root_node` picks the node; default: the topmost translated node). With `animator.root_motion_manual` the motion is computed but not applied. |
+| `root_motion_delta()` / `root_motion_yaw()` | `vec3` / `float` | This frame's root motion: world-space displacement and yaw change in radians (read them in `on_late_update` and feed your own movement, e.g. a character controller, in manual mode). |
 | `set_morph_weight(index: int, weight: float)` / `morph_weight(index: int)` | `float` | Morph-target weights of a mesh entity (overridden by clips that animate them). |
 
 Events fire exactly once per crossing, in playback order, even when a long
 frame skips over several markers or loops; a marker at a frame boundary fires
-in one frame only. Only the current clip of each layer fires events (clips
-fading out do not). Unknown clips, layers outside 0–7 and non-finite numbers
-are errors that name the problem (unknown clips list the available ones).
+in one frame only. On each layer the *dominant* clip fires events: the
+heaviest playback (the current one on ties), as long as its weight times the
+layer weight is at least 0.1. During a crossfade the clip fading out keeps
+firing until the incoming one outweighs it, so footsteps are neither lost nor
+doubled, and layers with weight 0 are silent. Unknown clips, layers outside
+0–7 and non-finite numbers are errors that name the problem (unknown clips
+list the available ones).
+
+The `animator` component also has `unscaled_time` (advance with real time, so
+pause-menu animations keep playing while `time.set_scale(0.0)` freezes the
+game). Its node bindings are glTF node indices: when a re-exported model's
+hierarchy no longer matches (node count or names), the engine log says so and
+the animator rebinds by node name where names are unique.
 
 ```spark
 export var steps: int = 0

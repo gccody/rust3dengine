@@ -265,7 +265,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "animation.preview",
         params: "id: int, clip?: string, time?: float (0)",
-        doc: "Show a clip at a time. Edit mode: undoable pose of the edited scene (no clip: rest pose). Play mode: the animator plays the clip from that time.",
+        doc: "Show a clip at a time. Edit mode: undoable pose of the edited scene (no clip: rest pose; consecutive previews of one animator share one undo step). Play mode: the animator plays the clip from that time.",
     },
     MethodDoc {
         name: "animation.state",

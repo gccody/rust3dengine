@@ -470,3 +470,48 @@ fn vertex_colors_and_texture_transforms() {
         "offset swaps the halves: {left}"
     );
 }
+
+#[test]
+fn mirrored_joints_render_front_faces() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let arm = renderer.create_mesh(&ctx, &arm_mesh());
+    let settings = settings(false);
+    let camera = front_camera();
+    let flip = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    let mut shoot = |palette: &[Mat4]| {
+        let draws = [skinned(arm, Mat4::IDENTITY, (0, 3))];
+        let frame = FrameDesc {
+            sun: Some(sun()),
+            draws: &draws,
+            joint_matrices: palette,
+            ..FrameDesc::new(camera, &settings)
+        };
+        render(&mut renderer, &ctx, &frame, W, H)
+    };
+    let normal = arm_palette(Mat4::IDENTITY, 0.0);
+    // Every joint mirrored (the whole arm flipped about its own axis).
+    let all: Vec<Mat4> = normal.iter().map(|m| flip * *m).collect();
+    // Only the tip joint mirrored about its pivot: the winding flips for its vertices alone.
+    let mut mixed = normal.clone();
+    let tip = Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0));
+    mixed[2] = tip * flip * tip.inverse() * normal[2];
+    let reference = shoot(&normal);
+    let (x, y) = project(&camera, W, H, Vec3::new(0.0, 2.5, 0.2));
+    let lit = reference.mean_luma(x, y, 1);
+    // In the mixed case the joint ring, weighted half to a mirrored and half to an unmirrored
+    // joint, pinches to zero width (linear blend skinning), so a little area is lost.
+    for (name, palette, tolerance) in [("all", all, 0.05), ("mixed", mixed, 0.2)] {
+        let img = shoot(&palette);
+        img.save(&format!("skin_mirrored_{name}"));
+        let ratio = img.total_luma() / reference.total_luma();
+        assert!(
+            (ratio - 1.0).abs() < tolerance,
+            "{name}: luma ratio {ratio}"
+        );
+        // The front of the tip segment is lit, not culled or shaded as a back face.
+        let tip_luma = img.mean_luma(x, y, 1);
+        assert!(tip_luma > lit * 0.8, "{name}: {tip_luma} vs {lit}");
+    }
+}

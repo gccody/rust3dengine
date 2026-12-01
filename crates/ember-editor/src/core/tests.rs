@@ -383,6 +383,15 @@ fn animation_import_preview_and_state() {
         Some("Preview wave at 1.00s")
     );
     assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);
+    // Scrubbing: consecutive previews collapse into one undo step.
+    let depth = core.history.undo_len();
+    for i in 0..20 {
+        core.preview_animation(root, Some("wave"), i as f32 * 0.1)
+            .unwrap();
+    }
+    assert_eq!(core.history.undo_len(), depth + 1);
+    core.undo().unwrap();
+    assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);
     core.preview_animation(root, Some("bend"), 0.5).unwrap();
     core.preview_animation(root, None, 0.0).unwrap();
     assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);

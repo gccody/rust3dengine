@@ -21,6 +21,9 @@ use crate::state::GameState;
 
 /// Name of the script hook called when playback crosses an animation event.
 pub const ANIMATION_EVENT_HOOK: &str = "on_animation_event";
+/// Name of the script hook called every frame after the animators wrote their poses (look-at,
+/// aiming, IK, reading this frame's bones, applying manual root motion).
+pub const LATE_UPDATE_HOOK: &str = "on_late_update";
 /// Largest number of event markers an animator may hold.
 pub const MAX_ANIMATION_EVENTS: usize = 4096;
 
@@ -153,9 +156,9 @@ fn play(
     if fade < 0.0 {
         return Err(format!("fade must be >= 0, got {fade}"));
     }
-    with_runtime(state, id, |runtime, animator| {
+    with_runtime(state, id, |runtime, animator_looping| {
         let index = clip_index(runtime, clip)?;
-        let looping = looping.unwrap_or(animator.looping);
+        let looping = looping.unwrap_or(animator_looping);
         let layer = runtime
             .player
             .layer_mut(layer)
@@ -170,13 +173,48 @@ fn play(
     unit()
 }
 
-/// Registers the animation and tween bindings and the `on_animation_event` hook.
+/// Reads one layer of `id`'s animator.
+fn read_layer<T>(
+    state: &mut GameState,
+    id: EntityId,
+    layer: usize,
+    f: impl FnOnce(Option<&ember_animation::Layer>, &[ember_animation::Clip]) -> T,
+) -> Result<T, String> {
+    alive(state, id)?;
+    with_runtime(state, id, |runtime, _| {
+        Ok(f(runtime.player.layer(layer), runtime.library.clips()))
+    })
+}
+
+/// Changes one layer of `id`'s animator (created on demand).
+fn edit_layer(
+    state: &mut GameState,
+    id: EntityId,
+    layer: usize,
+    f: impl FnOnce(&mut ember_animation::Layer, &crate::animation::ClipLibrary) -> Result<(), String>,
+) -> R {
+    alive(state, id)?;
+    with_runtime(state, id, |runtime, _| {
+        let library = runtime.library.clone();
+        let l = runtime
+            .player
+            .layer_mut(layer)
+            .ok_or_else(|| format!("layer must be in 0..{MAX_LAYERS}"))?;
+        f(l, &library)
+    })?;
+    unit()
+}
+
+/// Registers the animation and tween bindings and the `on_animation_event` and
+/// `on_late_update` hooks.
 ///
 /// # Errors
 /// Only fails if the binding table itself is inconsistent.
 pub fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.hook(ANIMATION_EVENT_HOOK, &[Type::Str]));
+    reg!(r.hook(LATE_UPDATE_HOOK, &[Type::Float]));
     register_playback(r)?;
+    register_layers(r)?;
     register_queries(r)?;
     register_settings(r)?;
     register_tween(r)?;
@@ -232,19 +270,19 @@ fn register_playback(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.method(
         e.clone(),
         "stop_animation_layer",
-        &[Type::Int],
+        &[Type::Int, Type::Float],
         Type::Unit,
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             let layer = layer_index(a, 1)?;
-            alive(s, id)?;
-            with_runtime(s, id, |runtime, _| {
-                if let Some(l) = runtime.player.layer_mut(layer) {
-                    l.stop();
-                }
+            let fade = float(a, 2, "fade")?;
+            if fade < 0.0 {
+                return Err(format!("fade must be >= 0, got {fade}"));
+            }
+            edit_layer(s, id, layer, |l, _| {
+                l.fade_out(fade);
                 Ok(())
-            })?;
-            unit()
+            })
         }
     ));
     reg!(r.method(
@@ -307,6 +345,123 @@ fn register_playback(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 Ok(())
             })?;
             unit()
+        }
+    ));
+    Ok(())
+}
+
+fn register_layers(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    let e = Type::Entity;
+    reg!(r.method(
+        e.clone(),
+        "set_animation_layer_weight",
+        &[Type::Int, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let layer = layer_index(a, 1)?;
+            let weight = float(a, 2, "layer weight")?;
+            edit_layer(s, entity(a, 0)?, layer, |l, _| {
+                l.set_weight(weight);
+                Ok(())
+            })
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_animation_layer_mask",
+        &[Type::Int, Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let layer = layer_index(a, 1)?;
+            let roots = string(a, 2)?.to_owned();
+            edit_layer(s, entity(a, 0)?, layer, |l, library| {
+                l.set_mask(library.subtree_mask(&roots)?);
+                Ok(())
+            })
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_animation_clip_speed",
+        &[Type::Int, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let layer = layer_index(a, 1)?;
+            let speed = float(a, 2, "clip speed")?.clamp(-MAX_SPEED, MAX_SPEED);
+            edit_layer(s, entity(a, 0)?, layer, |l, _| {
+                let p = l
+                    .current_mut()
+                    .ok_or_else(|| format!("layer {layer} is not playing a clip"))?;
+                p.speed = speed;
+                Ok(())
+            })
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "animation_layer_clip",
+        &[Type::Int],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let layer = layer_index(a, 1)?;
+            let name = read_layer(s, entity(a, 0)?, layer, |l, clips| {
+                l.and_then(|l| l.current())
+                    .and_then(|p| clips.get(p.clip))
+                    .map(|c| c.name().to_owned())
+                    .unwrap_or_default()
+            })?;
+            Ok(Value::str(&name))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "animation_layer_time",
+        &[Type::Int],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let layer = layer_index(a, 1)?;
+            let time = read_layer(s, entity(a, 0)?, layer, |l, _| {
+                l.and_then(|l| l.current()).map_or(0.0, |p| p.time)
+            })?;
+            Ok(Value::Float(f64::from(time)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "animation_layer_playing",
+        &[Type::Int],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let layer = layer_index(a, 1)?;
+            let playing = read_layer(s, entity(a, 0)?, layer, |l, clips| {
+                l.and_then(|l| l.current())
+                    .is_some_and(|p| clips.get(p.clip).is_some_and(|c| !p.finished(c.duration())))
+            })?;
+            Ok(Value::Bool(playing))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "root_motion_delta",
+        &[],
+        Type::Vec3,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            Ok(Value::Vec3(crate::animation::root_motion(s, id).0))
+        }
+    ));
+    reg!(r.method(
+        e,
+        "root_motion_yaw",
+        &[],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            Ok(Value::Float(f64::from(
+                crate::animation::root_motion(s, id).1,
+            )))
         }
     ));
     Ok(())

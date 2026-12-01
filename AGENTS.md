@@ -58,7 +58,9 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   with a `// SAFETY:` comment explaining the invariants. The only current
   use: `ember_runtime::display::apply_env` (process-start environment setup
   so the editor/player find the desktop session without user-set variables),
-  called once as the first statement of each binary's `main`.
+  called once as the first statement of each binary's `main`. Test-only: the
+  counting global allocator of `crates/ember-runtime/tests/animation_alloc.rs`
+  (enforces the allocation-free animation update).
 * Libraries return typed errors (`thiserror`); `anyhow` only in binaries.
   Never `unwrap`/`expect`/`panic!` on data that comes from users, files,
   scripts or the network. Tests may unwrap.

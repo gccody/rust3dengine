@@ -48,9 +48,10 @@ dependencies. Lower layers never know about higher ones.
    despawned.
 5. Animation (`animation::update`): every `Animator` advances by `dt` (entity-id
    order), crossed event markers call `on_animation_event(name)`, root motion
-   moves the animator entity and the blended pose is written into the bound
-   entities' `Transform`s and `MorphWeights` (a lifecycle pass follows when
-   events fired).
+   moves the animator entity (unless manual) and the blended pose is written
+   into the bound entities' `Transform`s and `MorphWeights`; then
+   `on_late_update(dt)` runs for every script and a lifecycle pass settles
+   entities spawned or destroyed by those hooks.
 6. Global transforms recomputed; audio listener and spatial voices follow
    their entities.
 7. Input edge state is cleared; a requested scene change is applied.
@@ -71,6 +72,22 @@ saving a scene never captures a half-played clip and script hot reload never
 resets one. Clip math lives in `ember-animation` and is unit-tested in
 isolation; `ember-renderer` imports raw keyframes and deforms vertices but
 never sees clips, and the runtime glues the two together.
+
+The per-frame animation update does not allocate once warmed up (each
+animator keeps its pose buffer, prepared event markers and bindings; a
+counting-allocator test enforces it). Known limits:
+
+* Root-motion pinning and extraction use the base layer only; yaw extraction
+  wraps each sampled segment to ±180°, so a clip must not turn half a
+  revolution between two frames (or across its loop seam).
+* There are no blend trees: blend walk and run by crossfading or by layer
+  weights with `set_animation_clip_speed` for phase matching.
+* A channel whose first key is late holds that key's value from time 0 (glTF
+  clips start at 0 in Ember).
+* A running game loads each clip library once; edited models are picked up on
+  the next play session (`Animations::reload_assets` drops the cache), while
+  the editor's preview cache reloads when the file changes. A model is parsed
+  separately by the renderer, the clip library and model instantiation.
 
 ## Ownership & borrowing model
 

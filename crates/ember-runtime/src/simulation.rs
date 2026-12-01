@@ -129,6 +129,9 @@ impl Simulation {
             .call_all(&mut self.state, Hook::Update, &[Value::Float(dt)]);
         self.process_lifecycle();
         self.update_animation(dt);
+        self.scripts
+            .call_all(&mut self.state, Hook::LateUpdate, &[Value::Float(dt)]);
+        self.process_lifecycle();
         self.state.world.update_global_transforms();
         self.sync_audio(dt);
         self.state.input.end_frame();
@@ -162,8 +165,6 @@ impl Simulation {
                 );
             }
         }
-        // Entities spawned or destroyed by event handlers settle in the same frame.
-        self.process_lifecycle();
     }
 
     fn fixed_step(&mut self) {

@@ -78,7 +78,8 @@ pub(crate) struct GpuDraw {
     pub base_color: [f32; 4],
     pub emissive: [f32; 4],
     pub params: [f32; 4],
-    /// Alpha cutoff, alpha mode id.
+    /// Alpha cutoff, alpha mode id, per-vertex facing flag (deformed draws whose joints mix
+    /// mirrored and unmirrored transforms), unused.
     pub alpha: [f32; 4],
     /// First joint matrix, joint count, first morph weight, morph target count (all zero for
     /// rigid draws).

@@ -254,7 +254,11 @@ impl SceneRenderer {
                     .map_err(|e| e.to_string())
             });
         let entry = match result {
-            Ok(m) => Some(Arc::new(m)),
+            Ok(m) => {
+                self.errors
+                    .extend(m.warnings.iter().map(|w| format!("{path}: {w}")));
+                Some(Arc::new(m))
+            }
             Err(e) => {
                 self.errors.push(format!("{path}: {e}"));
                 None

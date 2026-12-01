@@ -20,9 +20,12 @@ pub mod skin;
 
 pub use clip::{Channel, Clip, ClipError, Interpolation, Property, slerp_shortest, wrap_time};
 pub use easing::Easing;
-pub use events::{EventMarker, MAX_EVENTS_PER_STEP, crossed_events};
-pub use player::{AnimationPlayer, BlendMode, Layer, MAX_LAYERS, Playback};
-pub use pose::{EvalOptions, NodePose, Pose, RestPose, displacement, evaluate, root_motion_delta};
+pub use events::{EventMarker, MAX_EVENTS_PER_STEP, crossed_events, crossed_ordered, marker_order};
+pub use player::{AnimationPlayer, BlendMode, EVENT_WEIGHT_THRESHOLD, Layer, MAX_LAYERS, Playback};
+pub use pose::{
+    EvalOptions, NodePose, NodeSlot, Pose, PoseBuffer, RestPose, displacement, evaluate,
+    evaluate_into, root_motion_delta, root_motion_yaw_delta, yaw_displacement, yaw_of,
+};
 pub use skin::{SkinError, joint_palette, validate_inverse_binds, validate_joint_indices};
 
 /// Re-export of the math library used in the public API.
