@@ -1221,15 +1221,20 @@ pub fn create_blockout(
                         ..RigidBody::default()
                     },
                 );
-                for i in 0..5 {
+                // Low, deep steps (15 cm rise, 30 cm run) that a capsule
+                // player can walk up; 8 steps reach 1.2 m.
+                const STEPS: usize = 8;
+                const RISE: f32 = 0.15;
+                const RUN: f32 = 0.3;
+                for i in 0..STEPS {
                     let step = w.spawn_named(format!("Step {}", i + 1));
-                    let h = 0.25 * (i + 1) as f32;
+                    let h = RISE * (i + 1) as f32;
                     let mut st = Transform::from_translation(Vec3::new(
                         0.0,
                         h * 0.5,
-                        -1.0 + 0.4 * i as f32 + 0.2,
+                        -(STEPS as f32 * RUN) * 0.5 + RUN * i as f32 + RUN * 0.5,
                     ));
-                    st.scale = Vec3::new(2.0, h, 0.4);
+                    st.scale = Vec3::new(2.0, h, RUN);
                     let _ = w.insert(step, st);
                     let _ = w.insert(step, MeshRenderer::primitive(Primitive::Cube, grey(0.6)));
                     let _ = w.insert(step, Collider::default());
@@ -1521,6 +1526,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blockout_stairs_are_walkable_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        create_preset(&mut core, &mut ui, "Stairs", None);
+        let root = core.selection.primary().unwrap();
+        let steps = core.world.children(root);
+        assert_eq!(steps.len(), 8);
+        let heights: Vec<f32> = steps
+            .iter()
+            .map(|s| core.world.get::<Transform>(*s).unwrap().scale.y)
+            .collect();
+        // Every step rises at most 15 cm above the previous one.
+        let mut prev = 0.0;
+        for h in heights {
+            assert!(h - prev <= 0.151, "rise {}", h - prev);
+            prev = h;
+        }
+    }
+
+    #[test]
     fn quit_command_asks_about_unsaved_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -1609,7 +1635,7 @@ mod tests {
             for (name, _) in *items {
                 let before = core.world.len();
                 create_preset(&mut core, &mut ui, name, None);
-                let expected = if *name == "Stairs" { 6 } else { 1 };
+                let expected = if *name == "Stairs" { 9 } else { 1 };
                 assert_eq!(core.world.len(), before + expected, "{name}");
                 let id = core.selection.primary().unwrap();
                 let t = core.world.get::<Transform>(id).unwrap().translation;
@@ -1678,7 +1704,7 @@ mod tests {
         );
         create_preset(&mut core, &mut ui, "Stairs", None);
         let stairs = core.selection.primary().unwrap();
-        assert_eq!(core.world.children(stairs).len(), 5);
+        assert_eq!(core.world.children(stairs).len(), 8);
     }
 
     #[test]

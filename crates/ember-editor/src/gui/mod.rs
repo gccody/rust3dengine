@@ -538,6 +538,20 @@ impl App {
                         hierarchy::reveal(self.core.active_world(), &mut self.ui, id);
                     }
                 }
+                Action::PickForMenu { pos } => {
+                    let Some(gpu) = &mut self.gpu else { continue };
+                    let rect = self.ui.viewport_rect;
+                    let size = Vec2::new(rect.width(), rect.height());
+                    let cam = self.core.editor_camera.desc();
+                    let (o, d) = screen_ray(&cam, pos, size);
+                    let hit = pick_hit(gpu, &self.core, o, d)
+                        .map(|(id, _)| self.prefab_root_for_pick(id));
+                    match hit {
+                        Some(id) if self.core.selection.contains(id) => {}
+                        Some(id) => self.core.selection.set(Some(id)),
+                        None => self.core.selection.clear(),
+                    }
+                }
                 Action::DropToFloor => self.drop_to_floor(),
                 Action::FrameSelection => {
                     let ids = self.core.selection.ids().to_vec();

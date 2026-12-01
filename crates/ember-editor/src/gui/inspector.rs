@@ -525,9 +525,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             }
             // Header edits: tags added or removed, and the active flag.
-            let tags_of = |r: &EntityRecord| {
-                r.tags.clone().map(|t| t.0).unwrap_or_default()
-            };
+            let tags_of = |r: &EntityRecord| r.tags.clone().map(|t| t.0).unwrap_or_default();
             let (old_tags, new_tags) = (tags_of(&original), tags_of(&rec));
             for &o in &others {
                 let current: Vec<String> = world

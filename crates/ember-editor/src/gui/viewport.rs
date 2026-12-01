@@ -584,7 +584,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
 
-    // ---- Context menu.
+    // ---- Context menu (on what was right-clicked).
+    if response.secondary_clicked()
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        match hovered_icon {
+            Some(id) if !core.selection.contains(id) => core.selection.set(Some(id)),
+            Some(_) => {}
+            None => ui.actions.push(Action::PickForMenu { pos: to_local(p) }),
+        }
+    }
     response.context_menu(|m| {
         if let Some(id) = core.selection.primary() {
             super::hierarchy::context_menu(m, core, ui, id);
@@ -856,6 +865,19 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                     snap_resp.context_menu(|m| {
                         m.label(RichText::new("Snap increments").strong());
                         let mut changed = false;
+                        m.horizontal(|m| {
+                            m.label(RichText::new("Move").small().color(PALETTE.text_dim));
+                            for v in [0.1f32, 0.25, 0.5, 1.0, 2.0] {
+                                let on = (ui.prefs.snap_translate - v).abs() < 1e-4;
+                                if m.add(egui::Button::new(format!("{v}")).selected(on))
+                                    .clicked()
+                                {
+                                    ui.prefs.snap_translate = v;
+                                    ui.snap = true;
+                                    changed = true;
+                                }
+                            }
+                        });
                         changed |= widgets::f32_row(
                             m,
                             "Move",

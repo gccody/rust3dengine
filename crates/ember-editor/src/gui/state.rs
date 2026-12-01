@@ -133,6 +133,13 @@ pub enum Action {
         /// Toggle into the selection instead of replacing it.
         add: bool,
     },
+    /// Right-click in the viewport: select what is under the cursor for
+    /// the context menu (keeping a multi-selection that contains it;
+    /// nothing under the cursor clears the selection).
+    PickForMenu {
+        /// Cursor position relative to the viewport.
+        pos: Vec2,
+    },
     /// Frame the selected entities.
     FrameSelection,
     /// Drop the selected entities onto the surface below them.
