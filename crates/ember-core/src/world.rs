@@ -548,27 +548,53 @@ impl World {
         }
     }
 
+    /// The entity's current world transform, computed from its parent chain
+    /// (O(depth), always up to date — unlike [`World::global_transform`],
+    /// which returns the value of the last [`World::update_global_transforms`]).
+    /// A corrupt parent cycle is cut where it repeats.
+    pub fn world_affine(&self, id: EntityId) -> Affine3A {
+        let mut chain: Vec<Affine3A> = Vec::new();
+        let mut cursor = Some(id);
+        let mut seen = HashSet::new();
+        while let Some(c) = cursor {
+            if !seen.insert(c) {
+                break;
+            }
+            chain.push(
+                self.get::<Transform>(c)
+                    .map(|t| t.to_affine())
+                    .unwrap_or(Affine3A::IDENTITY),
+            );
+            cursor = self.parent(c);
+        }
+        chain
+            .iter()
+            .rev()
+            .fold(Affine3A::IDENTITY, |acc, m| acc * *m)
+    }
+
     /// Sets the parent while preserving the entity's current world transform.
     pub fn set_parent_keep_world(
         &mut self,
         child: EntityId,
         parent: Option<EntityId>,
     ) -> Result<(), WorldError> {
-        self.update_global_transforms();
-        let child_world = self.global_transform(child).0;
+        let child_world = self.world_affine(child);
         self.set_parent(child, parent)?;
         let parent_world = parent
-            .map(|p| self.global_transform(p).0)
+            .map(|p| self.world_affine(p))
             .unwrap_or(Affine3A::IDENTITY);
         if parent_world.matrix3.determinant().abs() < 1e-12 {
             // A degenerate (zero-scale) parent has no inverse: keep the
             // local transform as-is rather than producing NaNs.
-            self.update_global_transforms();
             return Ok(());
         }
         let local = parent_world.inverse() * child_world;
         self.insert(child, Transform::from_affine(&local))?;
-        self.update_global_transforms();
+        // Refresh the child's cached world transform without rebuilding
+        // the whole world (descendants catch up on the next update).
+        let e = self.handle(child).ok_or(WorldError::NoSuchEntity(child))?;
+        let _ = self.ecs.insert_one(e, GlobalTransform(child_world));
         Ok(())
     }
 
@@ -1111,6 +1137,43 @@ mod tests {
         w.despawn(a).unwrap();
         w.set_record(&snapshot).unwrap();
         assert_eq!(w.record(a).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn world_affine_matches_full_update() {
+        let mut w = World::new();
+        let a = w.spawn();
+        let b = w.spawn();
+        let c = w.spawn();
+        w.insert(
+            a,
+            Transform::from_translation(Vec3::X).with_scale(Vec3::splat(2.0)),
+        )
+        .unwrap();
+        w.insert(
+            b,
+            Transform::from_translation(Vec3::Y).with_rotation(Quat::from_rotation_y(0.5)),
+        )
+        .unwrap();
+        w.insert(c, Transform::from_translation(Vec3::Z)).unwrap();
+        w.set_parent(b, Some(a)).unwrap();
+        w.set_parent(c, Some(b)).unwrap();
+        w.update_global_transforms();
+        for id in [a, b, c] {
+            let fresh = w.world_affine(id);
+            assert!(fresh.abs_diff_eq(w.global_transform(id).0, 1e-5));
+        }
+        // Fresh without an update after a local change.
+        w.get_mut::<Transform>(a).unwrap().translation = Vec3::new(5.0, 0.0, 0.0);
+        let expected = Transform::from_translation(Vec3::new(5.0, 0.0, 0.0))
+            .with_scale(Vec3::splat(2.0))
+            .to_affine()
+            * w.get::<Transform>(b).unwrap().to_affine()
+            * w.get::<Transform>(c).unwrap().to_affine();
+        assert!(w.world_affine(c).abs_diff_eq(expected, 1e-5));
+        // Cycles terminate.
+        w.insert(a, Parent(c)).unwrap();
+        let _ = w.world_affine(a);
     }
 
     #[test]

@@ -56,7 +56,8 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
 /// The camera description of a camera entity (using its world transform).
 pub fn camera_desc(world: &World, id: EntityId) -> Option<CameraDesc> {
     let cam = *world.get::<Camera>(id)?;
-    let g = world.global_transform(id).to_transform();
+    // Computed from the parent chain so it is current even mid-frame.
+    let g = Transform::from_affine(&world.world_affine(id));
     let view = Mat4::from_rotation_translation(g.rotation, g.translation).inverse();
     Some(CameraDesc {
         view,

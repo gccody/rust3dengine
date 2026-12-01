@@ -271,8 +271,7 @@ fn play_entity_sound(state: &mut GameState, id: EntityId) -> R {
         state.audio.stop(v);
     }
     ensure_clip(state, &source.path)?;
-    state.world.update_global_transforms();
-    let pos = state.world.global_transform(id).translation();
+    let pos: Vec3 = state.world.world_affine(id).translation.into();
     let voice = state
         .audio
         .play(
@@ -416,8 +415,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
-            s.world.update_global_transforms();
-            Ok(Value::Vec3(s.world.global_transform(id).translation()))
+            Ok(Value::Vec3(s.world.world_affine(id).translation.into()))
         }
     ));
     for (name, dir) in [
@@ -432,8 +430,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             move |s: &mut GameState, a: &[Value]| {
                 let id = entity(a, 0)?;
                 alive(s, id)?;
-                s.world.update_global_transforms();
-                let rot = s.world.global_transform(id).to_transform().rotation;
+                let (_, rot, _) = s.world.world_affine(id).to_scale_rotation_translation();
                 Ok(Value::Vec3((rot * dir).normalize_or_zero()))
             }
         ));
@@ -1814,10 +1811,7 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         "position",
         &[],
         Type::Vec3,
-        |s: &mut GameState, _a: &[Value]| {
-            s.world.update_global_transforms();
-            Ok(Value::Vec3(game_camera(&s.world).position))
-        }
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Vec3(game_camera(&s.world).position)) }
     ));
     reg!(r.function(
         "camera",
@@ -1825,7 +1819,6 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[],
         Type::Vec3,
         |s: &mut GameState, _a: &[Value]| {
-            s.world.update_global_transforms();
             let cam = game_camera(&s.world);
             Ok(Value::Vec3(
                 cam.view
@@ -1842,7 +1835,6 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Vec3,
         |s: &mut GameState, a: &[Value]| {
             let p = vec2(a, 0)?;
-            s.world.update_global_transforms();
             let (_, dir) = screen_ray(&game_camera(&s.world), p, s.screen_size);
             Ok(Value::Vec3(dir))
         }
@@ -1854,7 +1846,6 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Vec2,
         |s: &mut GameState, a: &[Value]| {
             let p = finite3(vec3(a, 0)?, "point")?;
-            s.world.update_global_transforms();
             let v = world_to_screen(&game_camera(&s.world), p, s.screen_size)
                 .unwrap_or(Vec2::splat(-1.0));
             Ok(Value::Vec2(v))
@@ -1867,7 +1858,6 @@ fn register_camera(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Bool,
         |s: &mut GameState, a: &[Value]| {
             let p = finite3(vec3(a, 0)?, "point")?;
-            s.world.update_global_transforms();
             let size = s.screen_size;
             let visible = world_to_screen(&game_camera(&s.world), p, size)
                 .is_some_and(|q| q.x >= 0.0 && q.y >= 0.0 && q.x <= size.x && q.y <= size.y);
