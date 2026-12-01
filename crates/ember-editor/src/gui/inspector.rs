@@ -10,9 +10,9 @@ use ember_runtime::bindings::{field_value, value_to_field};
 use ember_runtime::core::glam::{Vec3, Vec4};
 use ember_runtime::core::scene::EntityRecord;
 use ember_runtime::core::{
-    AudioListener, AudioSource, BodyType, Camera, Collider, ColliderShape, ComponentKind,
-    DirectionalLight, EntityId, Material, MeshRenderer, MeshSource, Name, PointLight, Primitive,
-    RigidBody, Script, Tags, Transform, Velocity, World,
+    AudioListener, AudioSource, BodyType, Camera, Collider, ColliderShape, CombineRule,
+    ComponentKind, DirectionalLight, EntityId, Material, MeshRenderer, MeshSource, Name,
+    PointLight, Primitive, RigidBody, Script, Tags, Transform, Velocity, World,
 };
 use spark::{Type, Value};
 
@@ -224,6 +224,15 @@ fn collider_ui(ui: &mut Ui, col: &mut Collider) -> bool {
     }
     c |= vec3_edit(ui, "Offset", &mut col.offset, 0.01);
     c |= f32_edit(ui, "Friction", &mut col.friction, 0.01, 0.0..=10.0);
+    egui::ComboBox::from_label("Friction combine")
+        .selected_text(format!("{:?}", col.friction_combine))
+        .show_ui(ui, |ui| {
+            for rule in CombineRule::ALL {
+                c |= ui
+                    .selectable_value(&mut col.friction_combine, rule, format!("{rule:?}"))
+                    .changed();
+            }
+        });
     c |= f32_edit(ui, "Restitution", &mut col.restitution, 0.01, 0.0..=1.0);
     c |= f32_edit(ui, "Density", &mut col.density, 0.01, 0.0..=1e5);
     c |= ui.checkbox(&mut col.is_sensor, "Sensor").changed();
