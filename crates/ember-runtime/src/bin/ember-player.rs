@@ -632,6 +632,7 @@ fn run(
     )
     .map_err(anyhow::Error::msg)
     .context("loading startup scene")?;
+    sim.configure_audio(&manifest.audio);
     match &game_dir {
         Some(dir) => {
             sim.set_save_backend(Arc::new(FsSaveBackend::new(userdata::saves_root(dir))));

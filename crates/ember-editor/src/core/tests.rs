@@ -1,4 +1,5 @@
 use super::*;
+use ember_runtime::core::glam::Quat;
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::{Camera, MeshRenderer};
 
@@ -84,16 +85,16 @@ fn delete_duplicate_and_reparent() {
     let (_dir, mut core) = project();
     let parent = core.create_entity("Parent", None, None).unwrap();
     let child = core.create_entity("Child", Some(parent), None).unwrap();
-    core.selection = Some(child);
+    core.selection.set(Some(child));
     let copy = core.duplicate_entity(parent).unwrap();
-    assert_eq!(core.world.name(copy), "Parent (copy)");
+    assert_eq!(core.world.name(copy), "Parent (2)");
     assert_eq!(core.world.children(copy).len(), 1);
     core.set_parent(child, None).unwrap();
     assert_eq!(core.world.parent(child), None);
     let removed = core.delete_entity(parent).unwrap();
     assert_eq!(removed, vec![parent]);
     core.delete_entity(child).unwrap();
-    assert_eq!(core.selection, None, "selection cleared when deleted");
+    assert!(core.selection.is_empty(), "selection cleared when deleted");
 }
 
 #[test]
@@ -102,11 +103,7 @@ fn prefabs_round_trip() {
     let cube = core.world.find_by_name("Cube").unwrap();
     let path = core.create_prefab(cube, "prefabs/cube.prefab.ron").unwrap();
     let inst = core
-        .instantiate_prefab(
-            &path,
-            None,
-            Some(Transform::from_translation(Vec3::new(3.0, 0.0, 0.0))),
-        )
+        .instantiate_prefab(&path, None, Some(Vec3::new(3.0, 0.0, 0.0)))
         .unwrap();
     assert!(core.world.has::<MeshRenderer>(inst));
     assert_eq!(
@@ -290,7 +287,7 @@ fn duplicate_name_survives_undo_redo() {
     let copy = core.duplicate_entity(cube).unwrap();
     core.undo().unwrap();
     core.redo().unwrap();
-    assert_eq!(core.world.name(copy), "Cube (copy)");
+    assert_eq!(core.world.name(copy), "Cube (2)");
 }
 
 #[test]
@@ -356,4 +353,266 @@ fn asset_writes_are_atomic_and_leave_no_temporaries() {
     )
     .unwrap();
     assert!(!core.assets.list().iter().any(|p| p.contains(TEMP_PREFIX)));
+}
+
+#[test]
+fn prefab_instantiation_keeps_rotation_and_scale() {
+    let (_dir, mut core) = project();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    let mut t = *core.world.get::<Transform>(cube).unwrap();
+    t.scale = Vec3::splat(0.5);
+    t.rotation = Quat::from_rotation_y(1.0);
+    core.world.insert(cube, t).unwrap();
+    let path = core.create_prefab(cube, "prefabs/cube.prefab.ron").unwrap();
+    let inst = core
+        .instantiate_prefab(&path, None, Some(Vec3::new(4.0, 1.0, 0.0)))
+        .unwrap();
+    let it = *core.world.get::<Transform>(inst).unwrap();
+    assert_eq!(it.translation, Vec3::new(4.0, 1.0, 0.0));
+    assert_eq!(it.scale, Vec3::splat(0.5));
+    assert!(it.rotation.abs_diff_eq(t.rotation, 1e-6));
+    assert!(
+        core.instantiate_prefab(&path, None, Some(Vec3::new(f32::NAN, 0.0, 0.0)))
+            .is_err()
+    );
+    assert!(
+        core.instantiate_prefab("../outside.prefab.ron", None, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn multi_delete_and_duplicate_are_single_undo_steps() {
+    let (_dir, mut core) = project();
+    let a = core.create_entity("A", None, None).unwrap();
+    let b = core.create_entity("B", None, None).unwrap();
+    let child = core.create_entity("Child", Some(a), None).unwrap();
+    let n = core.world.len();
+    core.selection.set_many([a, b, child]);
+    let roots = core.selection.roots(&core.world);
+    assert_eq!(roots, vec![a, b]);
+    let copies = core.duplicate_entities(&roots).unwrap();
+    assert_eq!(copies.len(), 2);
+    assert_eq!(core.world.len(), n + 3);
+    assert_eq!(core.world.name(copies[0]), "A (2)");
+    core.undo().unwrap();
+    assert_eq!(core.world.len(), n);
+    let removed = core.delete_entities(&roots).unwrap();
+    assert_eq!(removed.len(), 3);
+    assert!(core.selection.is_empty());
+    assert_eq!(core.history.undo_label(), Some("Delete 2 entities"));
+    core.undo().unwrap();
+    assert!(core.world.contains(child));
+    assert!(core.delete_entities(&[EntityId(999_999)]).is_err());
+}
+
+#[test]
+fn numbered_copy_names_skip_used_names() {
+    let (_dir, mut core) = project();
+    let a = core.create_entity("Crate", None, None).unwrap();
+    let c1 = core.duplicate_entity(a).unwrap();
+    let c2 = core.duplicate_entity(a).unwrap();
+    let c3 = core.duplicate_entity(c2).unwrap();
+    assert_eq!(core.world.name(c1), "Crate (2)");
+    assert_eq!(core.world.name(c2), "Crate (3)");
+    assert_eq!(core.world.name(c3), "Crate (4)");
+}
+
+#[test]
+fn copy_paste_and_rename() {
+    let (_dir, mut core) = project();
+    let a = core.create_entity("Lamp", None, None).unwrap();
+    let _child = core.create_entity("Bulb", Some(a), None).unwrap();
+    let text = core.copy_entities(&[a]).unwrap();
+    let n = core.world.len();
+    let pasted = core.paste_entities(&text, None).unwrap();
+    assert_eq!(pasted.len(), 1);
+    assert_eq!(core.world.len(), n + 2);
+    assert_eq!(core.world.children(pasted[0]).len(), 1);
+    assert!(core.paste_entities("not ron at all", None).is_err());
+    assert!(core.copy_entities(&[]).is_err());
+    core.rename_entity(a, "  Street Lamp ").unwrap();
+    assert_eq!(core.world.name(a), "Street Lamp");
+    core.undo().unwrap();
+    assert_eq!(core.world.name(a), "Lamp");
+}
+
+#[test]
+fn reparent_many_rejects_cycles() {
+    let (_dir, mut core) = project();
+    let a = core.create_entity("A", None, None).unwrap();
+    let b = core.create_entity("B", Some(a), None).unwrap();
+    let c = core.create_entity("C", None, None).unwrap();
+    core.set_parent_many(&[c], Some(b)).unwrap();
+    assert_eq!(core.world.parent(c), Some(b));
+    let before = core.world.len();
+    assert!(core.set_parent_many(&[a], Some(c)).is_err(), "cycle");
+    assert_eq!(core.world.parent(a), None, "failed edit is reverted");
+    assert_eq!(core.world.len(), before);
+}
+
+#[test]
+fn readme_spark_example_compiles() {
+    let readme = include_str!("../../../../README.md");
+    let start = readme
+        .find("```spark\n")
+        .expect("README has a Spark example")
+        + "```spark\n".len();
+    let end = start + readme[start..].find("```").expect("closed code block");
+    let (_dir, core) = project();
+    let diags = core.check_script_source("scripts/readme.spk", &readme[start..end]);
+    assert!(
+        diags.is_empty(),
+        "{:?}",
+        diags.iter().map(|d| d.to_string()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn renaming_an_asset_updates_prefabs_and_other_scenes_on_disk() {
+    let (dir, mut core) = project();
+    core.write_script("scripts/pickup.spk", "fn on_start() {\n}\n", false)
+        .unwrap();
+    let e = core.create_entity("Pickup", None, None).unwrap();
+    core.world
+        .insert(
+            e,
+            ember_runtime::core::Script {
+                path: "scripts/pickup.spk".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    core.create_prefab(e, "prefabs/pickup.prefab.ron").unwrap();
+    // Another scene and a script mentioning the path.
+    std::fs::write(dir.path().join("scenes/other.scene.ron"), "// keep me\n(version: 1, entities: [(id: 1, script: Some((path: \"scripts/pickup.spk\")))])\n").unwrap();
+    core.write_script(
+        "scripts/spawn.spk",
+        "fn on_start() {\n    print(\"scripts/pickup.spk\")\n}\n",
+        false,
+    )
+    .unwrap();
+    core.rename_asset("scripts/pickup.spk", "scripts/coin_pickup.spk")
+        .unwrap();
+    let prefab = std::fs::read_to_string(dir.path().join("prefabs/pickup.prefab.ron")).unwrap();
+    assert!(
+        prefab.contains("scripts/coin_pickup.spk") && !prefab.contains("\"scripts/pickup.spk\"")
+    );
+    let other = std::fs::read_to_string(dir.path().join("scenes/other.scene.ron")).unwrap();
+    assert!(
+        other.starts_with("// keep me"),
+        "comments and formatting are kept"
+    );
+    assert!(other.contains("scripts/coin_pickup.spk"));
+    let spawn = std::fs::read_to_string(dir.path().join("scripts/spawn.spk")).unwrap();
+    assert!(spawn.contains("scripts/coin_pickup.spk"));
+    assert_eq!(
+        core.world
+            .get::<ember_runtime::core::Script>(e)
+            .unwrap()
+            .path,
+        "scripts/coin_pickup.spk"
+    );
+}
+
+#[test]
+fn animation_import_preview_and_state() {
+    use ember_runtime::core::Animator;
+    use ember_runtime::core::glam::Quat;
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    core.write_asset_bytes("assets/models/arm.glb", &glb)
+        .unwrap();
+    let root = core
+        .import_model(
+            "assets/models/arm.glb",
+            None,
+            Some(Transform::from_translation(Vec3::X)),
+        )
+        .unwrap();
+    assert_eq!(core.history.undo_label(), Some("Import arm.glb"));
+    assert_eq!(
+        core.world.get::<Transform>(root).unwrap().translation,
+        Vec3::X
+    );
+    assert!(
+        core.import_model("assets/models/missing.glb", None, None)
+            .is_err()
+    );
+    assert!(
+        core.import_model("assets/models/arm.glb", Some(EntityId(9999)), None)
+            .is_err()
+    );
+
+    let clips = core.animation_clips(root).unwrap();
+    let names: Vec<&str> = clips["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["wave", "bend", "walk"]);
+    assert_eq!(clips["clips"][0]["duration"], 2.0);
+
+    // Edit mode: an undoable pose.
+    let bone1 = core.world.get::<Animator>(root).unwrap().nodes[1];
+    let rest = *core.world.get::<Transform>(bone1).unwrap();
+    let r = core.preview_animation(root, Some("wave"), 1.0).unwrap();
+    assert_eq!(r["playing"], false);
+    let posed = core.world.get::<Transform>(bone1).unwrap().rotation;
+    assert!(posed.dot(Quat::from_rotation_z(45f32.to_radians())).abs() > 0.9999);
+    assert!(core.dirty);
+    assert_eq!(
+        core.undo().unwrap().as_deref(),
+        Some("Preview wave at 1.00s")
+    );
+    assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);
+    // Scrubbing: consecutive previews collapse into one undo step.
+    let depth = core.history.undo_len();
+    for i in 0..20 {
+        core.preview_animation(root, Some("wave"), i as f32 * 0.1)
+            .unwrap();
+    }
+    assert_eq!(core.history.undo_len(), depth + 1);
+    core.undo().unwrap();
+    assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);
+    core.preview_animation(root, Some("bend"), 0.5).unwrap();
+    core.preview_animation(root, None, 0.0).unwrap();
+    assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);
+
+    // Bad input is an error, never a panic.
+    assert!(core.preview_animation(root, Some("nope"), 0.0).is_err());
+    assert!(
+        core.preview_animation(root, Some("wave"), f32::NAN)
+            .is_err()
+    );
+    let plain = core.create_entity("Plain", None, None).unwrap();
+    assert!(core.animation_clips(plain).is_err());
+    assert!(core.animation_clips(EntityId(9999)).is_err());
+    assert!(matches!(
+        core.animation_state(root),
+        Err(EditorError::State(_))
+    ));
+
+    // Play mode: the running animator is seeked.
+    core.start_play().unwrap();
+    let state = core.animation_state(root).unwrap();
+    assert_eq!(state["playing"], false);
+    assert!(
+        core.preview_animation(root, None, 0.0).is_err(),
+        "clip required"
+    );
+    core.preview_animation(root, Some("bend"), 0.5).unwrap();
+    core.step(15, 1.0 / 60.0).unwrap();
+    let state = core.animation_state(root).unwrap();
+    let clip = &state["layers"][0]["clips"][0];
+    assert_eq!(clip["clip"], "bend");
+    assert!(
+        (clip["time"].as_f64().unwrap() - 0.75).abs() < 1e-3,
+        "{clip}"
+    );
+    assert_eq!(state["playing"], true);
+    assert_eq!(core.log.error_count(), 0, "{:?}", core.log.since(0));
+    core.stop_play();
 }

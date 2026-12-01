@@ -3,56 +3,87 @@
 //! Rigid-body physics for Ember, built on `rapier3d`.
 //!
 //! The ECS is the source of truth for *authored* data ([`RigidBody`],
-//! [`Collider`], [`Transform`], [`Velocity`]); the physics world is the source
-//! of truth for *simulated* poses of dynamic bodies. Each fixed step the
-//! runtime calls:
+//! [`Collider`], [`MeshCollider`], [`Joint`], [`Transform`], [`Velocity`]);
+//! the physics world is the source of truth for *simulated* poses of dynamic
+//! bodies. Each fixed step the runtime calls:
 //!
 //! 1. [`World::update_global_transforms`]
-//! 2. [`Physics::sync_from_world`] — creates, updates and removes bodies and
-//!    colliders; detects transform/velocity edits made by scripts or the
-//!    editor and teleports bodies accordingly.
+//! 2. [`Physics::sync_from_world`] — creates, updates and removes bodies,
+//!    colliders and joints; detects transform/velocity edits made by scripts
+//!    or the editor and teleports bodies accordingly.
 //! 3. [`Physics::step`]
 //! 4. [`Physics::write_back`] — copies simulated poses and velocities into
-//!    the ECS.
-//! 5. [`Physics::drain_events`] — collision start/stop events for scripts.
+//!    the ECS (and removes broken joints).
+//! 5. [`Physics::drain_events`], [`Physics::drain_impacts`] and
+//!    [`Physics::drain_joint_breaks`] — events for scripts.
+//!
+//! Once per rendered frame, [`Physics::update_interpolation`] stores the
+//! pose each body should be *drawn* at (interpolated between the last two
+//! steps) without touching what scripts read.
 //!
 //! A [`Collider`] attaches to the nearest ancestor-or-self entity with a
 //! [`RigidBody`]; colliders without any body become static geometry.
 //!
+//! ## Detecting edits
+//!
+//! Scripts move bodies by writing their [`Transform`]. After every
+//! write-back the physics remembers the exact local pose (and parent frame)
+//! it stored, and the next sync treats *any* difference as an edit. There is
+//! deliberately no tolerance: a tolerance would silently drop slow scripted
+//! motions, and the snapshot comparison never sees rounding noise because it
+//! compares the ECS with itself.
+//!
+//! ## Problems in authored data
+//!
+//! Invalid mesh colliders, joints without bodies and similar problems never
+//! panic or stop the game: the object is left out and a message is queued
+//! for [`Physics::drain_diagnostics`] (once per problem, not every step).
 //! Entities that are not active in the hierarchy (see
 //! [`ember_core::activation`]) have no physics presence: their bodies and
 //! colliders are removed while inactive (no contacts, no query hits) and
 //! rebuilt from the current transform and [`Velocity`] when they become
 //! active again.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::mpsc::{Receiver, channel};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
-    BodyType, Collider, ColliderShape, CombineRule, EntityId, GlobalTransform, RigidBody,
-    Transform, Velocity, World, world::Uid,
+    BodyType, Collider, ColliderShape, CombineRule, EntityId, InterpolatedPose, MeshCollider,
+    MeshColliderShape, RigidBody, Transform, Velocity, World, world::Uid,
 };
 use rapier3d::prelude as rp;
 
-const POSE_EPSILON: f32 = 1e-4;
-const VELOCITY_EPSILON: f32 = 1e-4;
+mod character;
+mod convert;
+mod error;
+mod events;
+mod joints;
+mod queries;
+mod shapes;
 
-fn to_rp(v: Vec3) -> rp::Vector {
-    rp::Vector::new(v.x, v.y, v.z)
-}
+pub use character::{CharacterMove, MAX_CHARACTER_DT, MAX_CHARACTER_MOTION};
+pub use error::PhysicsError;
+pub use events::{ContactEvent, ContactImpact, JointBreak};
+pub use queries::{QueryOptions, QueryShape, RayHit};
+pub use shapes::{
+    MAX_CACHED_MESH_ELEMENTS, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, MESH_SCALE_STEP, MeshGeometry,
+    MeshProvider,
+};
 
-fn from_rp(v: rp::Vector) -> Vec3 {
-    Vec3::new(v.x, v.y, v.z)
-}
+use character::CharacterState;
+use convert::{from_rp, pose, quat_from_rp, rigid, to_rp};
+use events::EventCollector;
+use joints::JointState;
+use shapes::{MeshShapeKey, ShapeCache};
 
-fn quat_to_rp(q: Quat) -> rp::Rotation {
-    rp::Rotation::from_xyzw(q.x, q.y, q.z, q.w)
-}
+/// Relative tolerance for collider scale changes: global scales are
+/// decomposed from matrices, so a rotating parent adds rounding noise that
+/// must not rebuild the collider every step.
+const SCALE_EPSILON: f32 = 1e-5;
 
-fn quat_from_rp(q: &rp::Rotation) -> Quat {
-    Quat::from_xyzw(q.x, q.y, q.z, q.w).normalize()
-}
+/// Most diagnostics kept while nobody drains them.
+const MAX_PENDING_DIAGNOSTICS: usize = 256;
 
 fn combine_rule(rule: CombineRule) -> rp::CoefficientCombineRule {
     match rule {
@@ -63,58 +94,392 @@ fn combine_rule(rule: CombineRule) -> rp::CoefficientCombineRule {
     }
 }
 
-fn pose(translation: Vec3, rotation: Quat) -> rp::Pose {
-    rp::Pose::from_parts(to_rp(translation), quat_to_rp(rotation))
+/// The nearest ancestor-or-self entity with a [`RigidBody`].
+pub(crate) fn body_entity_for(world: &World, id: EntityId) -> Option<EntityId> {
+    let mut cursor = Some(id);
+    let mut guard = 0;
+    while let Some(c) = cursor {
+        if world.has::<RigidBody>(c) {
+            return Some(c);
+        }
+        guard += 1;
+        if guard > 1024 {
+            return None;
+        }
+        cursor = world.parent(c);
+    }
+    None
 }
 
-/// A collision start/stop event between two entities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContactEvent {
-    /// Entity owning the first collider.
-    pub collider_a: EntityId,
-    /// Entity owning the second collider.
-    pub collider_b: EntityId,
-    /// Body entity of the first collider (equals `collider_a` for static colliders).
-    pub body_a: EntityId,
-    /// Body entity of the second collider.
-    pub body_b: EntityId,
-    /// `true` when contact began, `false` when it ended.
-    pub started: bool,
-    /// At least one of the colliders is a sensor.
-    pub sensor: bool,
+/// World-space scale of a body's frame: its parent's world scale times its
+/// own local scale. Unlike decomposing the body's world matrix, this does
+/// not pick up rounding noise when the body rotates.
+fn body_scale(world: &World, body: EntityId) -> Vec3 {
+    let local = world
+        .get::<Transform>(body)
+        .map(|t| t.scale)
+        .unwrap_or(Vec3::ONE);
+    match world.parent(body) {
+        Some(p) => {
+            world
+                .global_transform(p)
+                .0
+                .to_scale_rotation_translation()
+                .0
+                * local
+        }
+        None => local,
+    }
 }
 
-/// Result of a ray cast.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RayHit {
-    /// Entity owning the hit collider.
-    pub entity: EntityId,
-    /// Body entity of the hit collider (or the collider entity if static).
-    pub body: EntityId,
-    /// World-space hit point.
-    pub point: Vec3,
-    /// Surface normal at the hit point.
-    pub normal: Vec3,
-    /// Distance along the (normalized) ray.
-    pub distance: f32,
+/// The frame of a collider's shape: `(scale, rotation, translation)` where
+/// the pose is relative to its body (or the world for static colliders) and
+/// `scale` is the collider entity's world scale.
+///
+/// For attached colliders the pose is composed from the *local* transforms
+/// between the body and the collider, so it stays bit-identical while the
+/// body moves; deriving it from world matrices would add rounding noise
+/// every step and re-upload unchanged colliders. A collider on the body
+/// entity itself (the common case) needs no matrix decomposition at all.
+fn collider_frame(
+    world: &World,
+    id: EntityId,
+    body: Option<EntityId>,
+    collider: &Collider,
+) -> (Vec3, Quat, Vec3) {
+    let offset = if collider.offset.is_finite() {
+        collider.offset
+    } else {
+        Vec3::ZERO
+    };
+    let extra = sanitized_rotation(collider.rotation);
+    if body == Some(id) {
+        let scale = body_scale(world, id);
+        return (scale, extra, scale * offset);
+    }
+    let offset_m = Affine3A::from_translation(offset);
+    let (relative, fallback) = match body {
+        Some(b) => {
+            let mut chain = Affine3A::IDENTITY;
+            let mut chain_rot = Quat::IDENTITY;
+            let mut cursor = Some(id);
+            let mut guard = 0;
+            while let Some(c) = cursor {
+                if c == b || guard > 1024 {
+                    break;
+                }
+                let local = world.get::<Transform>(c).map(|t| *t).unwrap_or_default();
+                chain = local.to_affine() * chain;
+                chain_rot = sanitized_rotation(local.rotation) * chain_rot;
+                cursor = world.parent(c);
+                guard += 1;
+            }
+            (
+                Affine3A::from_scale(body_scale(world, b)) * chain * offset_m,
+                chain_rot,
+            )
+        }
+        None => (
+            world.global_transform(id).0 * offset_m,
+            chain_rotation(world, id),
+        ),
+    };
+    let (scale, _, translation) = relative.to_scale_rotation_translation();
+    // A zero scale makes the matrix degenerate: take the rotation from the
+    // local rotations instead of producing NaN.
+    let rotation = rotation_of(&relative).unwrap_or(fallback.normalize());
+    let translation = if translation.is_finite() {
+        translation
+    } else {
+        Vec3::ZERO
+    };
+    (scale, (rotation * extra).normalize(), translation)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The rotation of a matrix, or `None` when it is degenerate (zero scale).
+fn rotation_of(m: &Affine3A) -> Option<Quat> {
+    let det = m.matrix3.determinant();
+    if det.is_nan() || det.abs() <= 1e-12 {
+        return None;
+    }
+    let (_, r, _) = m.to_scale_rotation_translation();
+    let r = r.normalize();
+    r.is_finite().then_some(r)
+}
+
+/// The product of the local rotations from the root down to `id` (its world
+/// rotation, ignoring scale and shear).
+fn chain_rotation(world: &World, id: EntityId) -> Quat {
+    let mut q = Quat::IDENTITY;
+    let mut cursor = Some(id);
+    let mut guard = 0;
+    while let Some(c) = cursor {
+        let local = world
+            .get::<Transform>(c)
+            .map(|t| t.rotation)
+            .unwrap_or(Quat::IDENTITY);
+        q = sanitized_rotation(local) * q;
+        guard += 1;
+        if guard > 1024 {
+            break;
+        }
+        cursor = world.parent(c);
+    }
+    q.normalize()
+}
+
+/// World rotation of an entity: decomposed from its world matrix, or
+/// composed from its ancestors' local rotations when that matrix is
+/// degenerate (a zero scale, e.g. during a pop-in animation). Never NaN.
+pub(crate) fn world_rotation(world: &World, id: EntityId) -> Quat {
+    rotation_of(&world.global_transform(id).0).unwrap_or_else(|| chain_rotation(world, id))
+}
+
+/// World pose (translation, rotation) of an entity; finite for finite input
+/// even with a zero scale.
+pub(crate) fn world_pose(world: &World, id: EntityId) -> (Vec3, Quat) {
+    let t = world.global_transform(id).translation();
+    (
+        if t.is_finite() { t } else { Vec3::ZERO },
+        world_rotation(world, id),
+    )
+}
+
+/// A unit rotation from authored data (identity for NaN or zero
+/// quaternions, which only invalid files contain).
+pub(crate) fn sanitized_rotation(q: Quat) -> Quat {
+    if q.is_finite() && q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Bit-exact float equality. Authored data is compared with this so a NaN
+/// (which only invalid files can contain) equals itself; with `==` such an
+/// object would look edited, and be rebuilt, on every sync.
+fn same_f32(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits()
+}
+
+fn same_vec3(a: Vec3, b: Vec3) -> bool {
+    same_f32(a.x, b.x) && same_f32(a.y, b.y) && same_f32(a.z, b.z)
+}
+
+fn same_quat(a: Quat, b: Quat) -> bool {
+    same_f32(a.x, b.x) && same_f32(a.y, b.y) && same_f32(a.z, b.z) && same_f32(a.w, b.w)
+}
+
+/// Bit-exact equality of authored rigid bodies.
+fn same_body(a: &RigidBody, b: &RigidBody) -> bool {
+    a.body_type == b.body_type
+        && same_f32(a.additional_mass, b.additional_mass)
+        && same_f32(a.linear_damping, b.linear_damping)
+        && same_f32(a.angular_damping, b.angular_damping)
+        && same_f32(a.gravity_scale, b.gravity_scale)
+        && a.lock_rotations == b.lock_rotations
+        && a.ccd == b.ccd
+        && a.can_sleep == b.can_sleep
+        && a.lock_translation == b.lock_translation
+        && a.lock_rotation == b.lock_rotation
+        && same_f32(a.mass, b.mass)
+        && match (a.center_of_mass, b.center_of_mass) {
+            (Some(x), Some(y)) => same_vec3(x, y),
+            (None, None) => true,
+            _ => false,
+        }
+        && a.interpolate == b.interpolate
+}
+
+/// Bit-exact equality of primitive collider shapes.
+fn same_shape(a: &ColliderShape, b: &ColliderShape) -> bool {
+    match (*a, *b) {
+        (ColliderShape::Box { half_extents: x }, ColliderShape::Box { half_extents: y }) => {
+            same_vec3(x, y)
+        }
+        (ColliderShape::Sphere { radius: x }, ColliderShape::Sphere { radius: y }) => {
+            same_f32(x, y)
+        }
+        (
+            ColliderShape::Capsule {
+                half_height: h1,
+                radius: r1,
+            },
+            ColliderShape::Capsule {
+                half_height: h2,
+                radius: r2,
+            },
+        )
+        | (
+            ColliderShape::Cylinder {
+                half_height: h1,
+                radius: r1,
+            },
+            ColliderShape::Cylinder {
+                half_height: h2,
+                radius: r2,
+            },
+        ) => same_f32(h1, h2) && same_f32(r1, r2),
+        _ => false,
+    }
+}
+
+/// Bit-exact equality of authored colliders.
+fn same_collider(a: &Collider, b: &Collider) -> bool {
+    same_shape(&a.shape, &b.shape)
+        && same_vec3(a.offset, b.offset)
+        && same_quat(a.rotation, b.rotation)
+        && same_f32(a.friction, b.friction)
+        && a.friction_combine == b.friction_combine
+        && same_f32(a.restitution, b.restitution)
+        && same_f32(a.density, b.density)
+        && a.is_sensor == b.is_sensor
+        && a.layers == b.layers
+        && a.mask == b.mask
+        && same_f32(a.contact_force_threshold, b.contact_force_threshold)
+}
+
+/// Bit-exact equality of mesh collider shapes.
+fn same_mesh(a: Option<&MeshCollider>, b: Option<&MeshCollider>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return a.is_none() && b.is_none();
+    };
+    match (&a.shape, &b.shape) {
+        (
+            MeshColliderShape::Heightfield {
+                rows: r1,
+                cols: c1,
+                heights: h1,
+                size: s1,
+            },
+            MeshColliderShape::Heightfield {
+                rows: r2,
+                cols: c2,
+                heights: h2,
+                size: s2,
+            },
+        ) => {
+            r1 == r2
+                && c1 == c2
+                && same_vec3(*s1, *s2)
+                // The samples are shared: an untouched terrain is the same
+                // allocation, so only a replaced one is compared in full.
+                && (Arc::ptr_eq(h1, h2)
+                    || (h1.len() == h2.len()
+                        && h1.iter().zip(h2.iter()).all(|(x, y)| same_f32(*x, *y))))
+        }
+        (x, y) => x == y,
+    }
+}
+
+/// Returns `true` if two collider scales are equal up to decomposition noise.
+fn scale_matches(a: Vec3, b: Vec3) -> bool {
+    (a - b).abs().max_element() <= SCALE_EPSILON * a.abs().max(b.abs()).max_element().max(1.0)
+}
+
+/// The ECS pose of a body as physics last read or wrote it.
+///
+/// External edits are detected by comparing the ECS against this snapshot
+/// *exactly*. Comparing against the simulated pose instead would need a
+/// tolerance (the ECS stores the pose in parent space, so the round trip
+/// through the parent matrix adds rounding noise), and any tolerance
+/// silently swallows script motions smaller than it.
+#[derive(Clone, Copy, Debug)]
+struct EcsPose {
+    /// Local translation.
+    translation: Vec3,
+    /// Local rotation.
+    rotation: Quat,
+    /// World transform of the parent (identity for roots): moving a parent
+    /// moves its child bodies.
+    parent: Affine3A,
+}
+
+/// Bit-exact: a NaN (from a broken file or a degenerate matrix) equals
+/// itself, so it can never make a body look edited on every sync.
+impl PartialEq for EcsPose {
+    fn eq(&self, other: &Self) -> bool {
+        same_vec3(self.translation, other.translation)
+            && same_quat(self.rotation, other.rotation)
+            && self
+                .parent
+                .to_cols_array()
+                .iter()
+                .zip(other.parent.to_cols_array().iter())
+                .all(|(a, b)| same_f32(*a, *b))
+    }
+}
+
+impl EcsPose {
+    fn read(world: &World, id: EntityId) -> Self {
+        let local = world.get::<Transform>(id).map(|t| *t).unwrap_or_default();
+        Self {
+            translation: local.translation,
+            rotation: local.rotation,
+            parent: world
+                .parent(id)
+                .map(|p| world.global_transform(p).0)
+                .unwrap_or(Affine3A::IDENTITY),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct BodyState {
     handle: rp::RigidBodyHandle,
     authored: RigidBody,
-    /// Last pose written to / read from the ECS, used to detect external edits.
-    synced_translation: Vec3,
-    synced_rotation: Quat,
+    /// ECS pose at the last sync or write-back, used to detect external edits.
+    synced_pose: EcsPose,
+    /// [`Velocity`] at the last sync or write-back.
     synced_velocity: Velocity,
+    /// World pose before the last step (for render interpolation).
+    previous: (Vec3, Quat),
+    /// World pose after the last step.
+    current: (Vec3, Quat),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `velocity` with the components along locked axes removed. Rapier stops
+/// forces from acting on a locked axis but keeps any velocity a body already
+/// has along it, so a locked body given an initial or scripted velocity
+/// would still drift.
+fn without_locked(rb: &RigidBody, velocity: Velocity) -> Velocity {
+    let keep = |locked: [bool; 3], all: bool| {
+        Vec3::new(
+            if all || locked[0] { 0.0 } else { 1.0 },
+            if all || locked[1] { 0.0 } else { 1.0 },
+            if all || locked[2] { 0.0 } else { 1.0 },
+        )
+    };
+    Velocity {
+        linear: velocity.linear * keep(rb.lock_translation, false),
+        angular: velocity.angular * keep(rb.lock_rotation, rb.lock_rotations),
+    }
+}
+
+/// `true` if the authored body overrides the mass properties its colliders
+/// would give it.
+fn explicit_mass(rb: &RigidBody) -> bool {
+    (rb.mass.is_finite() && rb.mass > 0.0) || rb.center_of_mass.is_some_and(|c| c.is_finite())
+}
+
+#[derive(Clone, Debug)]
 struct ColliderState {
-    handle: rp::ColliderHandle,
+    /// `None` when the shape could not be built (see the diagnostics).
+    handle: Option<rp::ColliderHandle>,
     authored: Collider,
+    /// The mesh shape replacing `authored.shape`, if any (heightfield
+    /// samples are shared, not copied).
+    mesh: Option<MeshCollider>,
+    /// World scale the primitive shape was built for.
     scale: Vec3,
+    /// Scale bucket a mesh shape was built for (see `shapes::scale_bucket`).
+    bucket: [i32; 3],
     body: Option<EntityId>,
+    /// Type of that body (decides kinematic collision types and whether
+    /// static-only mesh shapes are allowed).
+    body_type: Option<BodyType>,
+    /// Built without density because the body sets its mass explicitly.
+    massless: bool,
     /// Pose relative to the body (or world pose for static colliders).
     relative_translation: Vec3,
     relative_rotation: Quat,
@@ -130,19 +495,55 @@ enum Command {
     TorqueImpulse(Vec3),
 }
 
+/// Problems with authored data, reported once each.
+#[derive(Debug, Default)]
+struct Diagnostics {
+    reported: BTreeMap<(EntityId, &'static str), String>,
+    pending: Vec<String>,
+}
+
+impl Diagnostics {
+    /// Queues `message` unless the same message was already reported for
+    /// this entity and area.
+    fn report(&mut self, id: EntityId, area: &'static str, message: String) {
+        if self.reported.get(&(id, area)) == Some(&message) {
+            return;
+        }
+        log::warn!("{message}");
+        if self.pending.len() < MAX_PENDING_DIAGNOSTICS {
+            self.pending.push(message.clone());
+        }
+        self.reported.insert((id, area), message);
+    }
+
+    /// Forgets a resolved problem so it is reported again if it returns.
+    fn clear(&mut self, id: EntityId, area: &'static str) {
+        self.reported.remove(&(id, area));
+    }
+}
+
 /// The physics simulation for one world.
 pub struct Physics {
     world: rp::PhysicsWorld,
     bodies: BTreeMap<EntityId, BodyState>,
     colliders: BTreeMap<EntityId, ColliderState>,
     collider_entities: HashMap<rp::ColliderHandle, EntityId>,
+    joints: BTreeMap<EntityId, JointState>,
+    characters: BTreeMap<EntityId, CharacterState>,
+    world_anchor: Option<rp::RigidBodyHandle>,
     pending: Vec<(EntityId, Command)>,
-    collision_rx: Receiver<rp::CollisionEvent>,
-    collector: rp::ChannelEventCollector,
-    _force_rx: Receiver<rp::ContactForceEvent>,
-    _tear_rx: Receiver<rp::SoftBodyTearEvent>,
+    collector: EventCollector,
     events: Vec<ContactEvent>,
-    needs_query_update: bool,
+    impacts: Vec<ContactImpact>,
+    joint_breaks: Vec<JointBreak>,
+    broken_joints: Vec<EntityId>,
+    diagnostics: Diagnostics,
+    mesh_provider: Option<Box<dyn MeshProvider>>,
+    shape_cache: ShapeCache,
+    /// Bodies teleported or created since the last query refresh.
+    dirty_bodies: Vec<rp::RigidBodyHandle>,
+    /// Colliders created, reshaped or moved since the last query refresh.
+    dirty_colliders: Vec<rp::ColliderHandle>,
 }
 
 impl std::fmt::Debug for Physics {
@@ -150,8 +551,10 @@ impl std::fmt::Debug for Physics {
         f.debug_struct("Physics")
             .field("bodies", &self.bodies.len())
             .field("colliders", &self.colliders.len())
+            .field("joints", &self.joints.len())
             .field("gravity", &self.gravity())
-            .finish()
+            .field("mesh_shapes", &self.shape_cache.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -164,9 +567,6 @@ impl Default for Physics {
 impl Physics {
     /// An empty simulation with the given gravity.
     pub fn new(gravity: Vec3) -> Self {
-        let (ctx, collision_rx) = channel();
-        let (ftx, force_rx) = channel();
-        let (ttx, tear_rx) = channel();
         let mut world = rp::PhysicsWorld::new();
         world.gravity = to_rp(gravity);
         Self {
@@ -174,14 +574,50 @@ impl Physics {
             bodies: BTreeMap::new(),
             colliders: BTreeMap::new(),
             collider_entities: HashMap::new(),
+            joints: BTreeMap::new(),
+            characters: BTreeMap::new(),
+            world_anchor: None,
             pending: Vec::new(),
-            collision_rx,
-            collector: rp::ChannelEventCollector::new(ctx, ftx, ttx),
-            _force_rx: force_rx,
-            _tear_rx: tear_rx,
+            collector: EventCollector::default(),
             events: Vec::new(),
-            needs_query_update: false,
+            impacts: Vec::new(),
+            joint_breaks: Vec::new(),
+            broken_joints: Vec::new(),
+            diagnostics: Diagnostics::default(),
+            mesh_provider: None,
+            shape_cache: ShapeCache::default(),
+            dirty_bodies: Vec::new(),
+            dirty_colliders: Vec::new(),
         }
+    }
+
+    /// Sets the source of mesh geometry for [`MeshCollider`]s. Without one,
+    /// triangle-mesh and convex-hull colliders report an error (heightfields
+    /// carry their data and always work).
+    pub fn set_mesh_provider(&mut self, provider: Box<dyn MeshProvider>) {
+        self.mesh_provider = Some(provider);
+    }
+
+    /// Forgets cached mesh shapes and the provider's cached geometry (e.g.
+    /// after a mesh asset changed on disk). Colliders keep their current
+    /// shapes until rebuilt.
+    pub fn clear_mesh_cache(&mut self) {
+        self.shape_cache.clear();
+        if let Some(provider) = &self.mesh_provider {
+            provider.clear();
+        }
+    }
+
+    /// Number of cached mesh shapes (each shared by every collider using the
+    /// same mesh, kind and scale bucket).
+    pub fn mesh_shape_count(&self) -> usize {
+        self.shape_cache.len()
+    }
+
+    /// Triangles (and hull points) held by the mesh shape cache; bounded by
+    /// [`MAX_CACHED_MESH_ELEMENTS`] plus the shapes colliders still use.
+    pub fn mesh_cache_elements(&self) -> usize {
+        self.shape_cache.elements()
     }
 
     /// Gravity acceleration.
@@ -200,9 +636,18 @@ impl Physics {
         self.bodies.len()
     }
 
-    /// Number of colliders.
+    /// Number of colliders in the simulation (colliders whose shape could
+    /// not be built are not counted).
     pub fn collider_count(&self) -> usize {
-        self.colliders.len()
+        self.colliders
+            .values()
+            .filter(|c| c.handle.is_some())
+            .count()
+    }
+
+    /// Number of joints active in the simulation.
+    pub fn joint_count(&self) -> usize {
+        self.joints.values().filter(|j| j.handle.is_some()).count()
     }
 
     /// Returns `true` if the entity has a simulated body.
@@ -210,13 +655,22 @@ impl Physics {
         self.bodies.contains_key(&id)
     }
 
-    /// Removes every body and collider (gravity and solver substeps are
-    /// kept).
+    /// Returns `true` if the entity has a collider in the simulation.
+    pub fn has_collider(&self, id: EntityId) -> bool {
+        self.colliders.get(&id).is_some_and(|c| c.handle.is_some())
+    }
+
+    /// Removes every body, collider and joint and forgets cached mesh shapes
+    /// and geometry (a new scene starts clean, and picks up mesh files that
+    /// changed). Gravity, solver substeps and the mesh provider are kept.
     pub fn clear(&mut self) {
         let gravity = self.gravity();
         let substeps = self.solver_substeps();
+        let provider = self.mesh_provider.take();
         *self = Physics::new(gravity);
         self.set_solver_substeps(substeps);
+        self.mesh_provider = provider;
+        self.clear_mesh_cache();
     }
 
     /// Solver substeps per [`Physics::step`] (default 4).
@@ -236,25 +690,17 @@ impl Physics {
         self.world.integration_parameters.num_solver_iterations = substeps.clamp(1, 16) as usize;
     }
 
-    fn body_entity_for(world: &World, id: EntityId) -> Option<EntityId> {
-        let mut cursor = Some(id);
-        let mut guard = 0;
-        while let Some(c) = cursor {
-            if world.has::<RigidBody>(c) {
-                return Some(c);
-            }
-            guard += 1;
-            if guard > 1024 {
-                return None;
-            }
-            cursor = world.parent(c);
-        }
-        None
+    /// Problems found in authored physics data since the last call (each
+    /// reported once): invalid mesh colliders, joints without bodies, etc.
+    pub fn drain_diagnostics(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.diagnostics.pending)
     }
 
     fn remove_body(&mut self, id: EntityId) {
         if let Some(state) = self.bodies.remove(&id) {
-            // Keep attached colliders alive only long enough to be rebuilt.
+            // Rapier drops the body's joints with it; their states notice
+            // the missing handle on the next joint sync and re-create them
+            // with their stored frames.
             self.world.remove_body_with_colliders(state.handle, false);
             let attached: Vec<EntityId> = self
                 .colliders
@@ -269,10 +715,21 @@ impl Physics {
     }
 
     fn remove_collider(&mut self, id: EntityId) {
-        if let Some(state) = self.colliders.remove(&id) {
-            self.world.remove_collider(state.handle);
+        if let Some(state) = self.colliders.remove(&id)
+            && let Some(handle) = state.handle
+        {
+            self.world.remove_collider(handle);
             // Keep the handle mapping until pending events are drained so
             // "stopped" events for removed colliders can still be resolved.
+        }
+    }
+
+    fn rapier_body_type(ty: BodyType) -> rp::RigidBodyType {
+        match ty {
+            BodyType::Dynamic => rp::RigidBodyType::Dynamic,
+            BodyType::Fixed => rp::RigidBodyType::Fixed,
+            BodyType::KinematicPosition => rp::RigidBodyType::KinematicPositionBased,
+            BodyType::KinematicVelocity => rp::RigidBodyType::KinematicVelocityBased,
         }
     }
 
@@ -282,76 +739,260 @@ impl Physics {
         rotation: Quat,
         velocity: Velocity,
     ) -> rp::RigidBody {
-        let ty = match authored.body_type {
-            BodyType::Dynamic => rp::RigidBodyType::Dynamic,
-            BodyType::Fixed => rp::RigidBodyType::Fixed,
-            BodyType::KinematicPosition => rp::RigidBodyType::KinematicPositionBased,
-            BodyType::KinematicVelocity => rp::RigidBodyType::KinematicVelocityBased,
-        };
-        let mut b = rp::RigidBodyBuilder::new(ty)
+        let finite_vec = |v: Vec3| if v.is_finite() { v } else { Vec3::ZERO };
+        let mut body = rp::RigidBodyBuilder::new(Self::rapier_body_type(authored.body_type))
             .pose(pose(translation, rotation))
-            .linear_damping(authored.linear_damping.max(0.0))
-            .angular_damping(authored.angular_damping.max(0.0))
-            .gravity_scale(authored.gravity_scale)
-            .ccd_enabled(authored.ccd)
-            .can_sleep(authored.can_sleep)
-            .linvel(to_rp(velocity.linear))
-            .angvel(to_rp(velocity.angular));
-        if authored.additional_mass > 0.0 {
-            b = b.additional_mass(authored.additional_mass);
-        }
-        if authored.lock_rotations {
-            b = b.lock_rotations();
-        }
-        b.build()
+            .linvel(to_rp(finite_vec(velocity.linear)))
+            .angvel(to_rp(finite_vec(velocity.angular)))
+            .build();
+        Self::update_body(&mut body, None, authored);
+        body
     }
 
-    fn build_collider(authored: &Collider, scale: Vec3, id: EntityId) -> rp::Collider {
-        let s = scale.abs().max(Vec3::splat(1e-4));
-        let radial = s.x.max(s.z);
-        let builder = match authored.shape {
-            ColliderShape::Box { half_extents } => {
-                let h = (half_extents * s).max(Vec3::splat(1e-4));
-                rp::ColliderBuilder::cuboid(h.x, h.y, h.z)
+    /// Applies the authored settings that differ from `old` (all of them for
+    /// a new body) to a rapier body in place. Editing a body therefore never
+    /// re-creates it: contacts, sensor overlaps and joints carry on without
+    /// spurious exit/enter events.
+    fn update_body(body: &mut rp::RigidBody, old: Option<&RigidBody>, new: &RigidBody) {
+        let finite_or = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        let changed = |f: &dyn Fn(&RigidBody) -> bool| old.is_none_or(|o| f(o) != f(new));
+        let changed_f32 =
+            |f: &dyn Fn(&RigidBody) -> f32| old.is_none_or(|o| !same_f32(f(o), f(new)));
+        if old.is_some_and(|o| o.body_type != new.body_type) {
+            body.set_body_type(Self::rapier_body_type(new.body_type), true);
+        }
+        if changed_f32(&|b| b.linear_damping) {
+            body.set_linear_damping(finite_or(new.linear_damping, 0.0).max(0.0));
+        }
+        if changed_f32(&|b| b.angular_damping) {
+            body.set_angular_damping(finite_or(new.angular_damping, 0.0).max(0.0));
+        }
+        if changed_f32(&|b| b.gravity_scale) {
+            body.set_gravity_scale(finite_or(new.gravity_scale, 1.0), true);
+        }
+        if changed(&|b| b.ccd) {
+            body.enable_ccd(new.ccd);
+        }
+        if changed(&|b| b.can_sleep) {
+            let a = body.activation_mut();
+            if new.can_sleep {
+                a.normalized_linear_threshold =
+                    rp::RigidBodyActivation::default_normalized_linear_threshold();
+                a.angular_threshold = rp::RigidBodyActivation::default_angular_threshold();
+            } else {
+                a.normalized_linear_threshold = -1.0;
+                a.angular_threshold = -1.0;
             }
-            ColliderShape::Sphere { radius } => {
-                rp::ColliderBuilder::ball((radius * s.max_element()).max(1e-4))
+            if old.is_some() {
+                body.wake_up(true);
             }
-            ColliderShape::Capsule {
-                half_height,
-                radius,
-            } => rp::ColliderBuilder::capsule_y(
-                (half_height * s.y).max(0.0),
-                (radius * radial).max(1e-4),
-            ),
-            ColliderShape::Cylinder {
-                half_height,
-                radius,
-            } => rp::ColliderBuilder::cylinder(
-                (half_height * s.y).max(1e-4),
-                (radius * radial).max(1e-4),
-            ),
+        }
+        let locks = |b: &RigidBody| (b.lock_translation, b.lock_rotation, b.lock_rotations);
+        if old.is_none_or(|o| locks(o) != locks(new)) {
+            let rot_lock = |axis: usize| new.lock_rotations || new.lock_rotation[axis];
+            body.set_enabled_translations(
+                !new.lock_translation[0],
+                !new.lock_translation[1],
+                !new.lock_translation[2],
+                true,
+            );
+            body.set_enabled_rotations(!rot_lock(0), !rot_lock(1), !rot_lock(2), true);
+            // Locks stop forces, not existing motion along the axis.
+            let v = without_locked(
+                new,
+                Velocity {
+                    linear: from_rp(body.linvel()),
+                    angular: from_rp(body.angvel()),
+                },
+            );
+            body.set_linvel(to_rp(v.linear), false);
+            body.set_angvel(to_rp(v.angular), false);
+        }
+        if !explicit_mass(new)
+            && (old.is_none_or(explicit_mass) || changed_f32(&|b| b.additional_mass))
+        {
+            // Explicit mass properties are applied by
+            // `update_mass_properties`; otherwise only the extra mass.
+            let extra = finite_or(new.additional_mass, 0.0).max(0.0);
+            body.set_additional_mass(extra, old.is_some());
+        }
+    }
+
+    /// `true` if a change between two authored bodies affects the mass
+    /// properties `update_mass_properties` computes.
+    fn mass_changed(old: &RigidBody, new: &RigidBody) -> bool {
+        explicit_mass(old) != explicit_mass(new)
+            || !same_f32(old.mass, new.mass)
+            || !same_f32(old.additional_mass, new.additional_mass)
+            || match (old.center_of_mass, new.center_of_mass) {
+                (Some(a), Some(b)) => !same_vec3(a, b),
+                (None, None) => false,
+                _ => true,
+            }
+    }
+
+    /// Builds the shape of a collider: its mesh shape when it has a
+    /// [`MeshCollider`] (at the scale of `bucket`), else its primitive (at
+    /// `scale`).
+    fn collider_shape(
+        &mut self,
+        authored: &Collider,
+        mesh: Option<&MeshCollider>,
+        scale: Vec3,
+        bucket: [i32; 3],
+        body_type: Option<BodyType>,
+    ) -> Result<rp::SharedShape, String> {
+        let Some(mesh) = mesh else {
+            return Ok(shapes::primitive_shape(&authored.shape, scale));
         };
-        builder
-            .friction(authored.friction.max(0.0))
-            .friction_combine_rule(combine_rule(authored.friction_combine))
-            .restitution(authored.restitution.clamp(0.0, 1.0))
-            .density(authored.density.max(1e-6))
-            .sensor(authored.is_sensor)
-            .active_events(rp::ActiveEvents::COLLISION_EVENTS)
-            .active_collision_types(
-                rp::ActiveCollisionTypes::default() | rp::ActiveCollisionTypes::KINEMATIC_FIXED,
+        let needs_static = !matches!(mesh.shape, MeshColliderShape::ConvexHull { .. });
+        if needs_static && body_type == Some(BodyType::Dynamic) {
+            return Err(
+                "triangle-mesh and heightfield colliders only work on fixed or kinematic bodies \
+                 (use a convex hull for dynamic bodies)"
+                    .into(),
+            );
+        }
+        let scale = shapes::bucket_scale(bucket);
+        match &mesh.shape {
+            MeshColliderShape::Heightfield {
+                rows,
+                cols,
+                heights,
+                size,
+            } => shapes::heightfield_shape(*rows, *cols, heights, *size, scale),
+            MeshColliderShape::TriMesh { mesh: source }
+            | MeshColliderShape::ConvexHull { mesh: source } => {
+                let convex = matches!(mesh.shape, MeshColliderShape::ConvexHull { .. });
+                let key = MeshShapeKey::new(convex, source, bucket);
+                if let Some(shape) = self.shape_cache.get(&key) {
+                    return Ok(shape);
+                }
+                let provider = self
+                    .mesh_provider
+                    .as_ref()
+                    .ok_or_else(|| "no mesh source is available to load the mesh".to_string())?;
+                let geometry = provider.mesh(source)?;
+                let (shape, elements) = if convex {
+                    (
+                        shapes::convex_shape(&geometry, scale)?,
+                        geometry.vertices.len(),
+                    )
+                } else {
+                    (
+                        shapes::trimesh_shape(&geometry, scale)?,
+                        geometry.triangles.len(),
+                    )
+                };
+                self.shape_cache.insert(key, shape.clone(), elements);
+                Ok(shape)
+            }
+        }
+    }
+
+    /// A new rapier collider with every authored setting applied.
+    fn new_collider(
+        authored: &Collider,
+        shape: rp::SharedShape,
+        id: EntityId,
+        massless: bool,
+        kinematic: bool,
+    ) -> rp::Collider {
+        let mut c = rp::ColliderBuilder::new(shape)
+            .active_events(
+                rp::ActiveEvents::COLLISION_EVENTS | rp::ActiveEvents::CONTACT_FORCE_EVENTS,
             )
             .user_data(u128::from(id.0))
-            .build()
+            .build();
+        Self::update_collider_settings(&mut c, None, (authored, massless, kinematic));
+        c
+    }
+
+    /// Applies the material, layer, sensor and density settings that differ
+    /// from `old` (all of them for a new collider) in place. Calling a rapier
+    /// setter re-evaluates the collider's pairs, so unchanged values are
+    /// left alone: an edit that keeps two colliders touching produces no
+    /// collision events, and one that separates them produces exactly one
+    /// exit.
+    fn update_collider_settings(
+        c: &mut rp::Collider,
+        old: Option<(&Collider, bool, bool)>,
+        new: (&Collider, bool, bool),
+    ) {
+        let (a, massless, kinematic) = new;
+        let finite_or = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        let differs_f32 =
+            |f: &dyn Fn(&Collider) -> f32| old.is_none_or(|(o, _, _)| !same_f32(f(o), f(a)));
+        if differs_f32(&|c| c.friction) {
+            c.set_friction(finite_or(a.friction, 0.5).max(0.0));
+        }
+        if old.is_none_or(|(o, _, _)| o.friction_combine != a.friction_combine) {
+            c.set_friction_combine_rule(combine_rule(a.friction_combine));
+        }
+        if differs_f32(&|c| c.restitution) {
+            c.set_restitution(finite_or(a.restitution, 0.0).clamp(0.0, 1.0));
+        }
+        if differs_f32(&|c| c.density) || old.is_none_or(|(_, m, _)| m != massless) {
+            c.set_density(if massless {
+                0.0
+            } else {
+                finite_or(a.density, 1.0).max(1e-6)
+            });
+        }
+        if old.is_none_or(|(o, _, _)| o.is_sensor != a.is_sensor) {
+            c.set_sensor(a.is_sensor);
+        }
+        if old.is_none_or(|(o, _, _)| o.layers != a.layers || o.mask != a.mask) {
+            c.set_collision_groups(rp::InteractionGroups::new(
+                rp::Group::from(a.layers),
+                rp::Group::from(a.mask),
+                rp::InteractionTestMode::And,
+            ));
+        }
+        if differs_f32(&|c| c.contact_force_threshold) {
+            c.set_contact_force_event_threshold(finite_or(a.contact_force_threshold, 0.0).max(0.0));
+        }
+        if old.is_none_or(|(_, _, k)| k != kinematic) {
+            // Kinematic-vs-fixed contacts (characters and platforms against
+            // the level) are only computed for colliders of kinematic
+            // bodies; a pair is active if either collider enables it.
+            let mut types = rp::ActiveCollisionTypes::default();
+            if kinematic {
+                types |= rp::ActiveCollisionTypes::KINEMATIC_FIXED;
+            }
+            c.set_active_collision_types(types);
+        }
     }
 
     /// Creates, updates and removes physics objects to match the ECS. Expects
     /// global transforms to be up to date.
     pub fn sync_from_world(&mut self, world: &World) {
+        let mut mass_dirty: BTreeSet<EntityId> = BTreeSet::new();
         let inactive = world.inactive_entities();
-        // ---- Bodies ---------------------------------------------------------
-        let mut live_bodies = HashSet::new();
+        self.sync_bodies(world, &inactive, &mut mass_dirty);
+        self.sync_colliders(world, &inactive, &mut mass_dirty);
+        self.update_mass_properties(&mass_dirty);
+        self.sync_joints(world);
+        self.characters.retain(|id, _| world.contains(*id));
+        self.diagnostics
+            .reported
+            .retain(|(id, _), _| world.contains(*id));
+
+        // ---- Deferred commands ---------------------------------------------
+        // Commands for bodies that do not exist (yet) are dropped.
+        for (id, cmd) in std::mem::take(&mut self.pending) {
+            self.apply_command(id, cmd);
+        }
+
+        self.refresh_query_aabbs();
+    }
+
+    fn sync_bodies(
+        &mut self,
+        world: &World,
+        inactive: &HashSet<EntityId>,
+        mass_dirty: &mut BTreeSet<EntityId>,
+    ) {
         let mut body_entities: Vec<(EntityId, RigidBody)> = world
             .ecs()
             .query::<(&Uid, &RigidBody)>()
@@ -361,41 +1002,33 @@ impl Physics {
             .collect();
         // Deterministic insertion order keeps the simulation reproducible.
         body_entities.sort_unstable_by_key(|(id, _)| *id);
+        let live: BTreeSet<EntityId> = body_entities.iter().map(|(id, _)| *id).collect();
         for (id, authored) in body_entities {
-            live_bodies.insert(id);
-            let global = world
-                .get::<GlobalTransform>(id)
-                .map(|g| g.to_transform())
-                .unwrap_or_default();
             let velocity = world.get::<Velocity>(id).map(|v| *v).unwrap_or_default();
-            let rebuild = self.bodies.get(&id).is_none_or(|s| s.authored != authored);
-            if rebuild {
-                // Keep the simulated velocity across the rebuild unless the
-                // `Velocity` component was edited since the last sync.
-                let previous_velocity = self.bodies.get(&id).and_then(|s| {
-                    if velocity != s.synced_velocity {
-                        return None;
-                    }
-                    self.world.bodies.get(s.handle).map(|b| Velocity {
-                        linear: from_rp(b.linvel()),
-                        angular: from_rp(b.angvel()),
-                    })
-                });
+            let exists = self
+                .bodies
+                .get(&id)
+                .is_some_and(|s| self.world.bodies.get(s.handle).is_some());
+            if !exists {
                 self.remove_body(id);
-                let v = previous_velocity.unwrap_or(velocity);
-                let body = Self::build_body(&authored, global.translation, global.rotation, v);
+                let (translation, rotation) = world_pose(world, id);
+                let v = without_locked(&authored, velocity);
+                let body = Self::build_body(&authored, translation, rotation, v);
                 let handle = self.world.insert_body(body);
+                let at = (translation, rotation);
                 self.bodies.insert(
                     id,
                     BodyState {
                         handle,
                         authored,
-                        synced_translation: global.translation,
-                        synced_rotation: global.rotation,
-                        synced_velocity: v,
+                        synced_pose: EcsPose::read(world, id),
+                        synced_velocity: velocity,
+                        previous: at,
+                        current: at,
                     },
                 );
-                self.needs_query_update = true;
+                mass_dirty.insert(id);
+                self.dirty_bodies.push(handle);
                 continue;
             }
             let Some(state) = self.bodies.get_mut(&id) else {
@@ -404,129 +1037,269 @@ impl Physics {
             let Some(body) = self.world.bodies.get_mut(state.handle) else {
                 continue;
             };
-            let moved = !global
-                .translation
-                .abs_diff_eq(state.synced_translation, POSE_EPSILON)
-                || !global
-                    .rotation
-                    .abs_diff_eq(state.synced_rotation, POSE_EPSILON);
-            match authored.body_type {
-                BodyType::KinematicPosition => {
-                    if moved {
-                        body.set_next_kinematic_position(pose(global.translation, global.rotation));
-                        state.synced_translation = global.translation;
-                        state.synced_rotation = global.rotation;
-                    }
+            if !same_body(&state.authored, &authored) {
+                Self::update_body(body, Some(&state.authored), &authored);
+                if Self::mass_changed(&state.authored, &authored) {
+                    mass_dirty.insert(id);
                 }
-                _ => {
-                    if moved {
-                        body.set_position(pose(global.translation, global.rotation), true);
-                        state.synced_translation = global.translation;
-                        state.synced_rotation = global.rotation;
-                        self.needs_query_update = true;
-                    }
-                }
+                state.authored = authored;
             }
-            if !velocity
-                .linear
-                .abs_diff_eq(state.synced_velocity.linear, VELOCITY_EPSILON)
-                || !velocity
-                    .angular
-                    .abs_diff_eq(state.synced_velocity.angular, VELOCITY_EPSILON)
-            {
-                body.set_linvel(to_rp(velocity.linear), true);
-                body.set_angvel(to_rp(velocity.angular), true);
+            let ecs_pose = EcsPose::read(world, id);
+            if ecs_pose != state.synced_pose {
+                let (translation, rotation) = world_pose(world, id);
+                let target = pose(translation, rotation);
+                if authored.body_type == BodyType::KinematicPosition {
+                    body.set_next_kinematic_position(target);
+                } else {
+                    body.set_position(target, true);
+                    // A teleport is not motion: never interpolate across it.
+                    state.previous = (translation, rotation);
+                    state.current = state.previous;
+                    self.dirty_bodies.push(state.handle);
+                }
+                state.synced_pose = ecs_pose;
+            }
+            if velocity != state.synced_velocity {
+                let allowed = without_locked(&authored, velocity);
+                body.set_linvel(to_rp(allowed.linear), true);
+                body.set_angvel(to_rp(allowed.angular), true);
                 state.synced_velocity = velocity;
             }
         }
         let stale: Vec<EntityId> = self
             .bodies
             .keys()
-            .filter(|id| !live_bodies.contains(id))
+            .filter(|id| !live.contains(id))
             .copied()
             .collect();
         for id in stale {
             self.remove_body(id);
-            self.needs_query_update = true;
+        }
+    }
+
+    fn sync_colliders(
+        &mut self,
+        world: &World,
+        inactive: &HashSet<EntityId>,
+        mass_dirty: &mut BTreeSet<EntityId>,
+    ) {
+        let mut entities: Vec<(EntityId, Collider)> = world
+            .ecs()
+            .query::<(&Uid, Option<&Collider>, Option<&MeshCollider>)>()
+            .iter()
+            .filter(|(u, c, m)| (c.is_some() || m.is_some()) && !inactive.contains(&u.0))
+            .map(|(u, c, _)| (u.0, c.copied().unwrap_or_default()))
+            .collect();
+        entities.sort_unstable_by_key(|(id, _)| *id);
+        let live: BTreeSet<EntityId> = entities.iter().map(|(id, _)| *id).collect();
+        let stale: Vec<EntityId> = self
+            .colliders
+            .keys()
+            .filter(|id| !live.contains(id))
+            .copied()
+            .collect();
+        for id in stale {
+            if let Some(b) = self.colliders.get(&id).and_then(|c| c.body) {
+                mass_dirty.insert(b);
+            }
+            self.remove_collider(id);
+            self.diagnostics.clear(id, "collider");
         }
 
-        // ---- Colliders ------------------------------------------------------
-        let mut live_colliders = HashSet::new();
-        let mut collider_entities: Vec<(EntityId, Collider)> = world
-            .ecs()
-            .query::<(&Uid, &Collider)>()
-            .iter()
-            .filter(|(u, _)| !inactive.contains(&u.0))
-            .map(|(u, c)| (u.0, *c))
-            .collect();
-        collider_entities.sort_unstable_by_key(|(id, _)| *id);
-        for (id, authored) in collider_entities {
-            live_colliders.insert(id);
-            let global = world
-                .get::<GlobalTransform>(id)
-                .map(|g| g.0)
-                .unwrap_or(Affine3A::IDENTITY);
-            let (scale, rot, trans) = global.to_scale_rotation_translation();
-            let body_entity = Self::body_entity_for(world, id);
-            // Collider pose relative to its body (or the world).
-            let shape_world = Affine3A::from_rotation_translation(rot.normalize(), trans)
-                * Affine3A::from_translation(authored.offset * scale);
-            let relative = match body_entity {
-                Some(b) => {
-                    let bg = world
-                        .get::<GlobalTransform>(b)
-                        .map(|g| g.0)
-                        .unwrap_or(Affine3A::IDENTITY);
-                    let (_, br, bt) = bg.to_scale_rotation_translation();
-                    Affine3A::from_rotation_translation(br.normalize(), bt).inverse() * shape_world
-                }
-                None => shape_world,
-            };
-            let (_, rel_rot, rel_trans) = relative.to_scale_rotation_translation();
-            let rel_rot = rel_rot.normalize();
+        for (id, authored) in entities {
+            let body_entity = body_entity_for(world, id).filter(|b| self.bodies.contains_key(b));
+            let (scale, rel_rot, rel_trans) = collider_frame(world, id, body_entity, &authored);
+            let bucket = shapes::scale_bucket(scale);
+            let body_state = body_entity.and_then(|b| self.bodies.get(&b));
+            let body_handle = body_state.map(|s| s.handle);
+            let body_type = body_state.map(|s| s.authored.body_type);
+            let kinematic = matches!(
+                body_type,
+                Some(BodyType::KinematicPosition | BodyType::KinematicVelocity)
+            );
+            let massless = body_state.is_some_and(|s| explicit_mass(&s.authored));
+            let mesh_ref = world.get::<MeshCollider>(id);
+            let mesh = mesh_ref.as_deref();
+            let static_only =
+                mesh.is_some_and(|m| !matches!(m.shape, MeshColliderShape::ConvexHull { .. }));
 
-            let existing = self.colliders.get(&id).copied();
-            let body_handle = body_entity
-                .and_then(|b| self.bodies.get(&b))
-                .map(|s| s.handle);
-            let needs_rebuild = match existing {
-                None => true,
+            enum Action {
+                Create,
+                Update { reshape: bool, settings: bool },
+                Keep,
+            }
+            let action = match self.colliders.get(&id) {
+                None => Action::Create,
                 Some(s) => {
-                    s.authored != authored
-                        || s.body != body_entity
-                        || !s.scale.abs_diff_eq(scale, POSE_EPSILON)
-                        || self.world.colliders.get(s.handle).is_none()
-                }
-            };
-            if needs_rebuild {
-                self.remove_collider(id);
-                let mut collider = Self::build_collider(&authored, scale, id);
-                collider.set_position(pose(rel_trans, rel_rot));
-                let handle = self.world.insert_collider(collider, body_handle);
-                if let Some(c) = self.world.colliders.get_mut(handle) {
-                    if body_handle.is_some() {
-                        c.set_position_wrt_parent(pose(rel_trans, rel_rot));
+                    let reshape = !same_shape(&s.authored.shape, &authored.shape)
+                        || !same_mesh(s.mesh.as_ref(), mesh)
+                        || match mesh {
+                            Some(_) => s.bucket != bucket,
+                            None => !scale_matches(s.scale, scale),
+                        }
+                        || (static_only && s.body_type != body_type);
+                    let settings = !same_collider(&s.authored, &authored)
+                        || s.massless != massless
+                        || s.body_type != body_type;
+                    let detached = s.body != body_entity
+                        || s.handle
+                            .is_some_and(|h| self.world.colliders.get(h).is_none());
+                    if detached || (s.handle.is_none() && (reshape || settings)) {
+                        Action::Create
+                    } else if s.handle.is_some() && (reshape || settings) {
+                        Action::Update { reshape, settings }
                     } else {
-                        c.set_position(pose(rel_trans, rel_rot));
+                        Action::Keep
                     }
                 }
-                self.collider_entities.insert(handle, id);
-                self.colliders.insert(
-                    id,
-                    ColliderState {
-                        handle,
-                        authored,
+            };
+            let mesh_owned = mesh.cloned();
+            drop(mesh_ref);
+            match action {
+                Action::Create => {
+                    if let Some(b) = self.colliders.get(&id).and_then(|c| c.body) {
+                        mass_dirty.insert(b);
+                    }
+                    if let Some(b) = body_entity {
+                        mass_dirty.insert(b);
+                    }
+                    self.remove_collider(id);
+                    let handle = match self.collider_shape(
+                        &authored,
+                        mesh_owned.as_ref(),
                         scale,
-                        body: body_entity,
-                        relative_translation: rel_trans,
-                        relative_rotation: rel_rot,
-                    },
-                );
-                self.needs_query_update = true;
-            } else if let Some(state) = self.colliders.get_mut(&id) {
-                let moved = !rel_trans.abs_diff_eq(state.relative_translation, POSE_EPSILON)
-                    || !rel_rot.abs_diff_eq(state.relative_rotation, POSE_EPSILON);
-                if moved && let Some(c) = self.world.colliders.get_mut(state.handle) {
+                        bucket,
+                        body_type,
+                    ) {
+                        Ok(shape) => {
+                            self.diagnostics.clear(id, "collider");
+                            let mut collider =
+                                Self::new_collider(&authored, shape, id, massless, kinematic);
+                            collider.set_position(pose(rel_trans, rel_rot));
+                            let handle = self.world.insert_collider(collider, body_handle);
+                            if let Some(c) = self.world.colliders.get_mut(handle) {
+                                if body_handle.is_some() {
+                                    c.set_position_wrt_parent(pose(rel_trans, rel_rot));
+                                } else {
+                                    c.set_position(pose(rel_trans, rel_rot));
+                                }
+                            }
+                            self.collider_entities.insert(handle, id);
+                            self.dirty_colliders.push(handle);
+                            Some(handle)
+                        }
+                        Err(message) => {
+                            self.diagnostics.report(
+                                id,
+                                "collider",
+                                format!("entity {id}: collider not created: {message}"),
+                            );
+                            None
+                        }
+                    };
+                    self.colliders.insert(
+                        id,
+                        ColliderState {
+                            handle,
+                            authored,
+                            mesh: mesh_owned,
+                            scale,
+                            bucket,
+                            body: body_entity,
+                            body_type,
+                            massless,
+                            relative_translation: rel_trans,
+                            relative_rotation: rel_rot,
+                        },
+                    );
+                    continue;
+                }
+                Action::Update { reshape, settings } => {
+                    let Some(old) = self.colliders.get(&id).cloned() else {
+                        continue;
+                    };
+                    let Some(handle) = old.handle else {
+                        continue;
+                    };
+                    if reshape {
+                        match self.collider_shape(
+                            &authored,
+                            mesh_owned.as_ref(),
+                            scale,
+                            bucket,
+                            body_type,
+                        ) {
+                            Ok(shape) => {
+                                self.diagnostics.clear(id, "collider");
+                                if let Some(c) = self.world.colliders.get_mut(handle) {
+                                    c.set_shape(shape);
+                                }
+                                self.dirty_colliders.push(handle);
+                            }
+                            Err(message) => {
+                                self.diagnostics.report(
+                                    id,
+                                    "collider",
+                                    format!("entity {id}: collider removed: {message}"),
+                                );
+                                self.world.remove_collider(handle);
+                                if let Some(state) = self.colliders.get_mut(&id) {
+                                    state.handle = None;
+                                    state.authored = authored;
+                                    state.mesh = mesh_owned;
+                                    state.scale = scale;
+                                    state.bucket = bucket;
+                                    state.body_type = body_type;
+                                    state.massless = massless;
+                                }
+                                if let Some(b) = body_entity {
+                                    mass_dirty.insert(b);
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(b) = body_entity {
+                            mass_dirty.insert(b);
+                        }
+                    }
+                    if settings {
+                        if let Some(c) = self.world.colliders.get_mut(handle) {
+                            let old_kinematic = matches!(
+                                old.body_type,
+                                Some(BodyType::KinematicPosition | BodyType::KinematicVelocity)
+                            );
+                            Self::update_collider_settings(
+                                c,
+                                Some((&old.authored, old.massless, old_kinematic)),
+                                (&authored, massless, kinematic),
+                            );
+                        }
+                        if (!same_f32(old.authored.density, authored.density)
+                            || old.massless != massless)
+                            && let Some(b) = body_entity
+                        {
+                            mass_dirty.insert(b);
+                        }
+                    }
+                    if let Some(state) = self.colliders.get_mut(&id) {
+                        state.authored = authored;
+                        state.mesh = mesh_owned;
+                        state.scale = scale;
+                        state.bucket = bucket;
+                        state.body_type = body_type;
+                        state.massless = massless;
+                    }
+                }
+                Action::Keep => {}
+            }
+            // Pose relative to the body (or the world).
+            if let Some(state) = self.colliders.get_mut(&id) {
+                let moved =
+                    rel_trans != state.relative_translation || rel_rot != state.relative_rotation;
+                if moved
+                    && let Some(handle) = state.handle
+                    && let Some(c) = self.world.colliders.get_mut(handle)
+                {
                     if state.body.is_some() {
                         c.set_position_wrt_parent(pose(rel_trans, rel_rot));
                     } else {
@@ -534,59 +1307,104 @@ impl Physics {
                     }
                     state.relative_translation = rel_trans;
                     state.relative_rotation = rel_rot;
-                    self.needs_query_update = true;
+                    self.dirty_colliders.push(handle);
+                    if let Some(b) = state.body {
+                        mass_dirty.insert(b);
+                    }
                 }
             }
         }
-        let stale: Vec<EntityId> = self
-            .colliders
-            .keys()
-            .filter(|id| !live_colliders.contains(id))
-            .copied()
-            .collect();
-        for id in stale {
-            self.remove_collider(id);
-            self.needs_query_update = true;
-        }
+    }
 
-        // ---- Deferred commands ---------------------------------------------
-        for (id, cmd) in std::mem::take(&mut self.pending) {
-            self.apply_command(id, cmd);
-        }
-
-        if self.needs_query_update {
-            self.refresh_query_aabbs();
-            self.needs_query_update = false;
+    /// Applies explicit masses and centres of mass. Colliders of such bodies
+    /// are built without density; the body instead gets the mass properties
+    /// the colliders would have had (keeping their inertia shape), scaled to
+    /// the requested mass and moved to the requested centre.
+    fn update_mass_properties(&mut self, dirty: &BTreeSet<EntityId>) {
+        for id in dirty {
+            let Some(state) = self.bodies.get(id) else {
+                continue;
+            };
+            let authored = state.authored;
+            if !explicit_mass(&authored) {
+                continue;
+            }
+            let mut props = rp::MassProperties::default();
+            for c in self.colliders.values().filter(|c| c.body == Some(*id)) {
+                let Some(co) = c.handle.and_then(|h| self.world.colliders.get(h)) else {
+                    continue;
+                };
+                let density = if c.authored.density.is_finite() {
+                    c.authored.density.max(1e-6)
+                } else {
+                    1.0
+                };
+                let local = co
+                    .position_wrt_parent()
+                    .copied()
+                    .unwrap_or(rp::Pose::IDENTITY);
+                props += co.shape().mass_properties(density).transform_by(&local);
+            }
+            let derived = props.mass();
+            let target = if authored.mass.is_finite() && authored.mass > 0.0 {
+                authored.mass
+            } else {
+                derived + authored.additional_mass.max(0.0)
+            };
+            if !(derived > 0.0 && derived.is_finite()) {
+                // No collider mass to take the inertia shape from: use a
+                // solid sphere of radius 0.5.
+                props = rp::SharedShape::ball(0.5).mass_properties(1.0);
+            }
+            if target > 0.0 && target.is_finite() {
+                props.set_mass(target, true);
+            }
+            if let Some(com) = authored.center_of_mass.filter(|c| c.is_finite()) {
+                props.local_com = to_rp(com);
+            }
+            if let Some(body) = self.world.bodies.get_mut(state.handle) {
+                body.set_additional_mass_properties(props, true);
+            }
         }
     }
 
-    /// Pushes up-to-date AABBs of every collider into the broad-phase BVH so
-    /// that scene queries (ray casts, overlaps) see bodies created or
-    /// teleported since the last step. The next step's broad-phase update
-    /// accounts for these changes, so no contact events are lost.
+    /// Pushes up-to-date AABBs of the colliders created, reshaped, moved or
+    /// teleported since the last call into the broad-phase BVH, so scene
+    /// queries (ray casts, overlaps) see them before the next step. The next
+    /// step's broad-phase update accounts for these changes, so no contact
+    /// events are lost. Only dirty colliders are visited, so spawning one
+    /// body costs the same in a large scene as in a small one.
     fn refresh_query_aabbs(&mut self) {
-        for state in self.colliders.values() {
-            let world_pose = match state.body.and_then(|b| self.bodies.get(&b)) {
-                Some(body_state) => {
-                    let Some(body) = self.world.bodies.get(body_state.handle) else {
+        let mut handles = std::mem::take(&mut self.dirty_colliders);
+        for b in std::mem::take(&mut self.dirty_bodies) {
+            if let Some(body) = self.world.bodies.get(b) {
+                handles.extend_from_slice(body.colliders());
+            }
+        }
+        // Deterministic order (the BVH layout depends on it).
+        handles.sort_unstable_by_key(|h| h.into_raw_parts());
+        handles.dedup();
+        for handle in handles {
+            let Some(collider) = self.world.colliders.get(handle) else {
+                continue;
+            };
+            let world_pose = match collider.parent() {
+                Some(parent) => {
+                    let Some(body) = self.world.bodies.get(parent) else {
                         continue;
                     };
-                    let bt = from_rp(body.translation());
-                    let br = quat_from_rp(body.rotation());
-                    pose(
-                        bt + br * state.relative_translation,
-                        br * state.relative_rotation,
-                    )
+                    let local = collider
+                        .position_wrt_parent()
+                        .copied()
+                        .unwrap_or(rp::Pose::IDENTITY);
+                    *body.position() * local
                 }
-                None => pose(state.relative_translation, state.relative_rotation),
-            };
-            let Some(collider) = self.world.colliders.get(state.handle) else {
-                continue;
+                None => *collider.position(),
             };
             let aabb = collider.shape().compute_aabb(&world_pose);
             self.world
                 .broad_phase
-                .set_aabb(&self.world.integration_parameters, state.handle, aabb);
+                .set_aabb(&self.world.integration_parameters, handle, aabb);
         }
     }
 
@@ -608,14 +1426,20 @@ impl Physics {
         true
     }
 
+    /// Queues a force, torque or impulse for the next sync.
+    ///
+    /// Commands are applied in [`Physics::sync_from_world`], after the
+    /// bodies took the poses scripts gave them: a force *at a point* turns
+    /// into a torque around the body's centre of mass, so applying it before
+    /// a pending teleport is synced would use the old centre (a car moved
+    /// 100 m and pushed at its wheels would spin wildly). They act on the
+    /// next step either way.
     fn command(&mut self, id: EntityId, cmd: Command) {
-        if !self.apply_command(id, cmd) {
-            self.pending.push((id, cmd));
-        }
+        self.pending.push((id, cmd));
     }
 
-    /// Adds a continuous force (cleared after each step). Applied on the next
-    /// sync if the body does not exist yet.
+    /// Adds a continuous force for the next step (forces, torques and
+    /// impulses are applied at the next sync, see `command`).
     pub fn add_force(&mut self, id: EntityId, force: Vec3) {
         self.command(id, Command::Force(force));
     }
@@ -673,17 +1497,14 @@ impl Physics {
             vel.linear = from_rp(body.linvel());
             vel.angular = from_rp(body.angvel());
             if let Some(l) = linear {
-                body.set_linvel(to_rp(l), true);
-            }
-            if let Some(a) = angular {
-                body.set_angvel(to_rp(a), true);
-            }
-            if let Some(l) = linear {
                 vel.linear = l;
             }
             if let Some(a) = angular {
                 vel.angular = a;
             }
+            vel = without_locked(&state.authored, vel);
+            body.set_linvel(to_rp(vel.linear), true);
+            body.set_angvel(to_rp(vel.angular), true);
             state.synced_velocity = vel;
         } else {
             if let Some(l) = linear {
@@ -708,10 +1529,28 @@ impl Physics {
         self.world.bodies.get(s.handle).map(|b| from_rp(b.angvel()))
     }
 
+    /// Simulated world pose (translation, rotation) of a body.
+    pub fn body_pose(&self, id: EntityId) -> Option<(Vec3, Quat)> {
+        let s = self.bodies.get(&id)?;
+        self.world
+            .bodies
+            .get(s.handle)
+            .map(|b| (from_rp(b.translation()), quat_from_rp(b.rotation())))
+    }
+
     /// Mass of a body in kilograms.
     pub fn mass(&self, id: EntityId) -> Option<f32> {
         let s = self.bodies.get(&id)?;
         self.world.bodies.get(s.handle).map(|b| b.mass())
+    }
+
+    /// World-space centre of mass of a body.
+    pub fn center_of_mass(&self, id: EntityId) -> Option<Vec3> {
+        let s = self.bodies.get(&id)?;
+        self.world
+            .bodies
+            .get(s.handle)
+            .map(|b| from_rp(b.center_of_mass()))
     }
 
     /// Returns `true` if the body is asleep.
@@ -725,19 +1564,33 @@ impl Physics {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
+        for state in self.bodies.values_mut() {
+            if let Some(b) = self.world.bodies.get(state.handle) {
+                state.previous = (from_rp(b.translation()), quat_from_rp(b.rotation()));
+            }
+        }
         self.world.integration_parameters.dt = dt;
         self.world.step_with_events(&(), &self.collector);
         self.collect_events();
-        for state in self.bodies.values() {
+        self.check_joint_breaks(dt);
+        for state in self.bodies.values_mut() {
             if let Some(b) = self.world.bodies.get_mut(state.handle) {
                 b.reset_forces(false);
                 b.reset_torques(false);
+                state.current = (from_rp(b.translation()), quat_from_rp(b.rotation()));
             }
         }
     }
 
+    fn body_of(&self, collider: EntityId) -> EntityId {
+        self.colliders
+            .get(&collider)
+            .and_then(|c| c.body)
+            .unwrap_or(collider)
+    }
+
     fn collect_events(&mut self) {
-        while let Ok(ev) = self.collision_rx.try_recv() {
+        for ev in self.collector.take_collisions() {
             let (h1, h2, flags, started) = match ev {
                 rp::CollisionEvent::Started(a, b, f) => (a, b, f, true),
                 rp::CollisionEvent::Stopped(a, b, f) => (a, b, f, false),
@@ -748,16 +1601,30 @@ impl Physics {
             ) else {
                 continue;
             };
-            let body_of = |e: EntityId, colliders: &BTreeMap<EntityId, ColliderState>| {
-                colliders.get(&e).and_then(|c| c.body).unwrap_or(e)
-            };
             self.events.push(ContactEvent {
                 collider_a: a,
                 collider_b: b,
-                body_a: body_of(a, &self.colliders),
-                body_b: body_of(b, &self.colliders),
+                body_a: self.body_of(a),
+                body_b: self.body_of(b),
                 started,
                 sensor: flags.contains(rp::CollisionEventFlags::SENSOR),
+            });
+        }
+        for raw in self.collector.take_impacts() {
+            let (Some(&a), Some(&b)) = (
+                self.collider_entities.get(&raw.collider1),
+                self.collider_entities.get(&raw.collider2),
+            ) else {
+                continue;
+            };
+            self.impacts.push(ContactImpact {
+                collider_a: a,
+                collider_b: b,
+                body_a: self.body_of(a),
+                body_b: self.body_of(b),
+                point: raw.point,
+                normal: raw.normal,
+                impulse: raw.impulse,
             });
         }
         // Drop mappings of colliders that no longer exist.
@@ -771,9 +1638,25 @@ impl Physics {
         std::mem::take(&mut self.events)
     }
 
+    /// Takes the contact impacts (point, normal, impulse) produced since the
+    /// last call.
+    pub fn drain_impacts(&mut self) -> Vec<ContactImpact> {
+        std::mem::take(&mut self.impacts)
+    }
+
+    /// Takes the joints broken since the last call.
+    pub fn drain_joint_breaks(&mut self) -> Vec<JointBreak> {
+        std::mem::take(&mut self.joint_breaks)
+    }
+
     /// Writes simulated poses and velocities of dynamic and kinematic bodies
-    /// back into the ECS ([`Transform`] relative to the parent, [`Velocity`]).
+    /// back into the ECS ([`Transform`] relative to the parent, [`Velocity`])
+    /// and removes the [`Joint`](ember_core::Joint) component of broken
+    /// joints.
     pub fn write_back(&mut self, world: &mut World) {
+        for id in std::mem::take(&mut self.broken_joints) {
+            let _ = world.remove::<ember_core::Joint>(id);
+        }
         // Parents before children so each child is converted against its
         // parent's already-updated world transform.
         let mut ids: Vec<(usize, EntityId)> = self
@@ -793,6 +1676,7 @@ impl Physics {
             })
             .collect();
         ids.sort_unstable();
+        let mut written = Vec::with_capacity(ids.len());
         let mut synced_depth = 0;
         for (depth, id) in ids {
             if depth > synced_depth {
@@ -821,131 +1705,115 @@ impl Physics {
             // keep the authored local scale untouched.
             match world.parent(id) {
                 Some(p) => {
+                    // A zero-scale parent has no inverse: the body keeps
+                    // its local pose until the parent is visible again.
                     let parent = world.global_transform(p).0;
-                    if parent.matrix3.determinant().abs() < 1e-12 {
+                    let Some(parent_rot) = rotation_of(&parent) else {
                         continue;
-                    }
-                    let (_, parent_rot, _) = parent.to_scale_rotation_translation();
+                    };
                     t.translation = parent.inverse().transform_point3(translation);
-                    t.rotation = (parent_rot.normalize().inverse() * rotation).normalize();
+                    t.rotation = (parent_rot.inverse() * rotation).normalize();
                 }
                 None => {
                     t.translation = translation;
                     t.rotation = rotation;
                 }
             }
+            // Never write a non-finite pose into the ECS (it would stick).
+            if !(t.translation.is_finite() && t.rotation.is_finite()) {
+                continue;
+            }
             let _ = world.insert(id, t);
             let _ = world.insert(id, velocity);
             if let Some(s) = self.bodies.get_mut(&id) {
-                s.synced_translation = translation;
-                s.synced_rotation = rotation;
                 s.synced_velocity = velocity;
             }
+            written.push(id);
         }
         world.update_global_transforms();
-    }
-
-    fn hit_from(
-        &self,
-        handle: rp::ColliderHandle,
-        origin: Vec3,
-        dir: Vec3,
-        toi: f32,
-        normal: Vec3,
-    ) -> Option<RayHit> {
-        let entity = *self.collider_entities.get(&handle)?;
-        let body = self
-            .colliders
-            .get(&entity)
-            .and_then(|c| c.body)
-            .unwrap_or(entity);
-        Some(RayHit {
-            entity,
-            body,
-            point: origin + dir * toi,
-            normal,
-            distance: toi,
-        })
-    }
-
-    /// Casts a ray and returns the closest hit. `exclude` ignores one entity's
-    /// body (e.g. the caster itself). Sensors are ignored.
-    pub fn raycast(
-        &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        exclude: Option<EntityId>,
-    ) -> Option<RayHit> {
-        let dir = direction.normalize_or_zero();
-        if dir == Vec3::ZERO
-            || !max_distance.is_finite()
-            || max_distance <= 0.0
-            || !origin.is_finite()
-        {
-            return None;
-        }
-        let ray = rp::Ray::new(to_rp(origin), to_rp(dir));
-        let mut filter = rp::QueryFilter::default().exclude_sensors();
-        if let Some(ex) = exclude {
-            if let Some(b) = self.bodies.get(&ex) {
-                filter = filter.exclude_rigid_body(b.handle);
-            }
-            if let Some(c) = self.colliders.get(&ex) {
-                filter = filter.exclude_collider(c.handle);
+        // Snapshot the poses exactly as the ECS now stores them (after the
+        // parents were written too), so the next sync recognizes them as
+        // untouched.
+        for id in written {
+            let pose = EcsPose::read(world, id);
+            if let Some(s) = self.bodies.get_mut(&id) {
+                s.synced_pose = pose;
             }
         }
-        let (handle, hit) = self
-            .world
-            .cast_ray_and_get_normal(&ray, max_distance, true, filter)?;
-        self.hit_from(handle, origin, dir, hit.time_of_impact, from_rp(hit.normal))
     }
 
-    /// Casts a ray and returns every hit sorted by distance.
-    pub fn raycast_all(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Vec<RayHit> {
-        let dir = direction.normalize_or_zero();
-        if dir == Vec3::ZERO
-            || !max_distance.is_finite()
-            || max_distance <= 0.0
-            || !origin.is_finite()
-        {
-            return Vec::new();
-        }
-        let ray = rp::Ray::new(to_rp(origin), to_rp(dir));
-        let mut hits: Vec<RayHit> = self
-            .world
-            .intersect_ray(
-                ray,
-                max_distance,
-                true,
-                rp::QueryFilter::default().exclude_sensors(),
-            )
-            .filter_map(|(h, _, i)| {
-                self.hit_from(h, origin, dir, i.time_of_impact, from_rp(i.normal))
-            })
-            .collect();
-        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-        hits
+    /// The pose of a body interpolated between the last two steps: `alpha`
+    /// 0 is the pose before the last step, 1 the pose after it. A teleport
+    /// resets both, so it is never interpolated.
+    pub fn interpolated_pose(&self, id: EntityId, alpha: f32) -> Option<(Vec3, Quat)> {
+        let s = self.bodies.get(&id)?;
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let (p0, r0) = s.previous;
+        let (p1, r1) = s.current;
+        Some((p0.lerp(p1, a), r0.slerp(r1, a).normalize()))
     }
 
-    /// Entities whose colliders overlap a sphere.
-    pub fn overlap_sphere(&self, center: Vec3, radius: f32) -> Vec<EntityId> {
-        if !(radius.is_finite() && radius > 0.0 && center.is_finite()) {
-            return Vec::new();
+    /// Stores the render pose ([`InterpolatedPose`]) of every interpolated
+    /// dynamic or kinematic body, `alpha` of the way from the previous step
+    /// to the last one (the runtime passes the fixed-step accumulator
+    /// fraction). Call once per rendered frame with up-to-date global
+    /// transforms.
+    ///
+    /// Bodies whose transform was edited since the last write-back (a
+    /// teleport, or a kinematic body moved by a script) get no interpolated
+    /// pose and are drawn where the ECS has them. The [`Transform`] and
+    /// [`GlobalTransform`](ember_core::GlobalTransform) that scripts read
+    /// are never modified.
+    pub fn update_interpolation(&self, world: &mut World, alpha: f32) {
+        let mut wanted: Vec<(EntityId, InterpolatedPose)> = Vec::new();
+        for (id, state) in &self.bodies {
+            if !state.authored.interpolate || state.authored.body_type == BodyType::Fixed {
+                continue;
+            }
+            if EcsPose::read(world, *id) != state.synced_pose {
+                continue;
+            }
+            let Some((t, r)) = self.interpolated_pose(*id, alpha) else {
+                continue;
+            };
+            let simulated = world.global_transform(*id).0;
+            let (ct, cr) = state.current;
+            let correction = rigid(t, r) * rigid(ct, cr).inverse();
+            let rendered = correction * simulated;
+            if rendered.is_finite() {
+                wanted.push((
+                    *id,
+                    InterpolatedPose {
+                        simulated,
+                        rendered,
+                    },
+                ));
+            }
         }
-        let shape = rp::Ball::new(radius);
-        let mut out: Vec<EntityId> = self
-            .world
-            .intersect_shape(
-                pose(center, Quat::IDENTITY),
-                &shape,
-                rp::QueryFilter::default(),
-            )
-            .filter_map(|(h, _)| self.collider_entities.get(&h).copied())
+        let keep: BTreeSet<EntityId> = wanted.iter().map(|(id, _)| *id).collect();
+        let stale: Vec<EntityId> = world
+            .ecs()
+            .query::<(&Uid, &InterpolatedPose)>()
+            .iter()
+            .map(|(u, _)| u.0)
+            .filter(|id| !keep.contains(id))
             .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+        for id in stale {
+            let _ = world.remove::<InterpolatedPose>(id);
+        }
+        for (id, pose) in wanted {
+            // Update in place: inserting would move the entity between
+            // archetypes every frame.
+            if let Some(mut existing) = world.get_mut::<InterpolatedPose>(id) {
+                *existing = pose;
+                continue;
+            }
+            let _ = world.insert(id, pose);
+        }
     }
 }
 

@@ -2,16 +2,25 @@
 //!
 //! [`Value`] is the unit of data stored in VM registers, globals, arrays and
 //! passed across the host boundary. Scalars, vectors, quaternions and entity
-//! handles are stored inline (no heap allocation). Strings and arrays are
-//! reference counted (`Rc`), which gives deterministic, pause-free memory
-//! management: memory is released exactly when the last reference goes away.
-//! Spark's static types guarantee that an array can never (directly or
-//! indirectly) contain itself, so reference cycles — and therefore leaks —
-//! are impossible.
+//! handles are stored inline (no heap allocation). Strings, arrays, maps,
+//! structs and enums are reference counted (`Rc`), which gives
+//! deterministic, pause-free memory management: memory is released exactly
+//! when the last reference goes away.
+//!
+//! Structs and enums have *value semantics* implemented as copy-on-write:
+//! copying one only bumps a reference count, and the first write through a
+//! shared reference clones it (`Rc::make_mut`). Arrays and maps keep
+//! reference semantics.
+//!
+//! Spark's static types guarantee that no value can (directly or
+//! indirectly) contain itself: an array or map only holds values of a
+//! strictly smaller type, and the compiler rejects recursive struct and enum
+//! declarations. Reference cycles — and therefore leaks — are impossible.
 
-use crate::types::Type;
+use crate::types::{EnumType, StructType, Type};
 use glam::{Quat, Vec2, Vec3};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
@@ -22,6 +31,136 @@ pub const INVALID_ENTITY: u64 = 0;
 
 /// Shared, mutable array storage.
 pub type ArrayRef = Rc<RefCell<Vec<Value>>>;
+
+/// Shared, mutable map storage. Iteration is in ascending key order, which
+/// keeps every map operation deterministic.
+pub type MapRef = Rc<RefCell<BTreeMap<MapKey, Value>>>;
+
+/// A map key: an `int`, `str`, `bool` or `entity` value.
+///
+/// Keys of one map always have the same kind (the compiler enforces it);
+/// across kinds the order is bool < int < str < entity. Strings compare
+/// byte-wise.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapKey {
+    /// A `bool` key.
+    Bool(bool),
+    /// An `int` key.
+    Int(i64),
+    /// A `str` key.
+    Str(Rc<str>),
+    /// An `entity` key.
+    Entity(u64),
+}
+
+impl MapKey {
+    /// Converts a value usable as a key (`int`, `str`, `bool`, `entity`).
+    #[must_use]
+    pub fn new(value: Value) -> Option<MapKey> {
+        MapKey::from_value(&value)
+    }
+
+    /// Like [`MapKey::new`], without consuming the value.
+    #[must_use]
+    pub fn from_value(value: &Value) -> Option<MapKey> {
+        Some(match value {
+            Value::Bool(b) => MapKey::Bool(*b),
+            Value::Int(i) => MapKey::Int(*i),
+            Value::Str(s) => MapKey::Str(Rc::clone(s)),
+            Value::Entity(e) => MapKey::Entity(*e),
+            _ => return None,
+        })
+    }
+
+    /// The key as a value.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        match self {
+            MapKey::Bool(b) => Value::Bool(*b),
+            MapKey::Int(i) => Value::Int(*i),
+            MapKey::Str(s) => Value::Str(Rc::clone(s)),
+            MapKey::Entity(e) => Value::Entity(*e),
+        }
+    }
+}
+
+/// The payload of a struct value: its type and its fields in declaration
+/// order.
+#[derive(Clone)]
+pub struct StructValue {
+    pub(crate) ty: Rc<StructType>,
+    pub(crate) fields: Box<[Value]>,
+}
+
+impl StructValue {
+    /// The struct's type.
+    #[must_use]
+    pub fn ty(&self) -> &Rc<StructType> {
+        &self.ty
+    }
+
+    /// Field values in declaration order.
+    #[must_use]
+    pub fn fields(&self) -> &[Value] {
+        &self.fields
+    }
+
+    /// The value of the field called `name`.
+    #[must_use]
+    pub fn field(&self, name: &str) -> Option<&Value> {
+        self.fields.get(self.ty.field_index(name)?)
+    }
+}
+
+impl fmt::Debug for StructValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Value::Struct(Rc::new(self.clone())), f)
+    }
+}
+
+/// The payload of an enum value: its type, the variant's tag (index) and the
+/// variant's payload.
+#[derive(Clone)]
+pub struct EnumValue {
+    pub(crate) ty: Rc<EnumType>,
+    pub(crate) tag: u32,
+    pub(crate) payload: Box<[Value]>,
+}
+
+impl EnumValue {
+    /// The enum's type.
+    #[must_use]
+    pub fn ty(&self) -> &Rc<EnumType> {
+        &self.ty
+    }
+
+    /// Index of the variant in the enum declaration.
+    #[must_use]
+    pub fn tag(&self) -> u32 {
+        self.tag
+    }
+
+    /// Name of the variant.
+    #[must_use]
+    pub fn variant(&self) -> &str {
+        self.ty
+            .variants
+            .get(self.tag as usize)
+            .map_or("?", |v| &*v.name)
+    }
+
+    /// Payload values (empty for unit variants).
+    #[must_use]
+    pub fn payload(&self) -> &[Value] {
+        &self.payload
+    }
+}
+
+impl fmt::Debug for EnumValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Value::Enum(Rc::new(self.clone())), f)
+    }
+}
 
 /// A Spark runtime value.
 #[derive(Clone, Debug, Default)]
@@ -47,6 +186,12 @@ pub enum Value {
     Str(Rc<str>),
     /// `[T]` (mutable, shared by reference).
     Array(ArrayRef),
+    /// `{K: V}` (mutable, shared by reference).
+    Map(MapRef),
+    /// A struct (value semantics, copy on write).
+    Struct(Rc<StructValue>),
+    /// An enum variant (value semantics, copy on write).
+    Enum(Rc<EnumValue>),
 }
 
 impl Value {
@@ -60,6 +205,23 @@ impl Value {
     #[must_use]
     pub fn array(items: Vec<Value>) -> Value {
         Value::Array(Rc::new(RefCell::new(items)))
+    }
+
+    /// Creates an empty map value.
+    #[must_use]
+    pub fn empty_map() -> Value {
+        Value::Map(Rc::new(RefCell::new(BTreeMap::new())))
+    }
+
+    /// Creates a map value from `(key, value)` pairs. Pairs whose key is not
+    /// a valid [`MapKey`] are skipped; later duplicates replace earlier ones.
+    #[must_use]
+    pub fn map(entries: impl IntoIterator<Item = (Value, Value)>) -> Value {
+        let map = entries
+            .into_iter()
+            .filter_map(|(k, v)| Some((MapKey::new(k)?, v)))
+            .collect();
+        Value::Map(Rc::new(RefCell::new(map)))
     }
 
     /// Returns the `bool` payload.
@@ -143,6 +305,33 @@ impl Value {
         }
     }
 
+    /// Returns the shared map storage.
+    #[must_use]
+    pub fn as_map(&self) -> Option<&MapRef> {
+        match self {
+            Value::Map(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Returns the struct payload.
+    #[must_use]
+    pub fn as_struct(&self) -> Option<&StructValue> {
+        match self {
+            Value::Struct(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Returns the enum payload.
+    #[must_use]
+    pub fn as_enum(&self) -> Option<&EnumValue> {
+        match self {
+            Value::Enum(e) => Some(e),
+            _ => None,
+        }
+    }
+
     /// Returns `true` for [`Value::Unit`].
     #[must_use]
     pub fn is_unit(&self) -> bool {
@@ -163,29 +352,41 @@ impl Value {
             Value::Entity(_) => "entity",
             Value::Str(_) => "str",
             Value::Array(_) => "array",
+            Value::Map(_) => "map",
+            Value::Struct(_) => "struct",
+            Value::Enum(_) => "enum",
         }
     }
 
-    /// Checks the value's variant against `ty` without inspecting array
-    /// elements (O(1)).
+    /// Checks the value's variant against `ty` without inspecting array or
+    /// map elements. Struct and enum values are checked against the type
+    /// descriptor (a pointer comparison when both come from the same
+    /// compilation, otherwise a fingerprint and layout comparison).
     #[must_use]
     pub fn shallow_matches(&self, ty: &Type) -> bool {
-        matches!(
-            (self, ty),
-            (Value::Unit, Type::Unit)
-                | (Value::Bool(_), Type::Bool)
-                | (Value::Int(_), Type::Int)
-                | (Value::Float(_), Type::Float)
-                | (Value::Vec2(_), Type::Vec2)
-                | (Value::Vec3(_), Type::Vec3)
-                | (Value::Quat(_), Type::Quat)
-                | (Value::Entity(_), Type::Entity)
-                | (Value::Str(_), Type::Str)
-                | (Value::Array(_), Type::Array(_))
-        )
+        match (self, ty) {
+            (Value::Struct(s), Type::Struct(t)) => *s.ty == **t,
+            (Value::Enum(e), Type::Enum(t)) => *e.ty == **t,
+            _ => matches!(
+                (self, ty),
+                (Value::Unit, Type::Unit)
+                    | (Value::Bool(_), Type::Bool)
+                    | (Value::Int(_), Type::Int)
+                    | (Value::Float(_), Type::Float)
+                    | (Value::Vec2(_), Type::Vec2)
+                    | (Value::Vec3(_), Type::Vec3)
+                    | (Value::Quat(_), Type::Quat)
+                    | (Value::Entity(_), Type::Entity)
+                    | (Value::Str(_), Type::Str)
+                    | (Value::Array(_), Type::Array(_))
+                    | (Value::Map(_), Type::Map(..))
+            ),
+        }
     }
 
-    /// Checks the value against `ty`, recursively checking array elements.
+    /// Checks the value against `ty`, recursively checking array and map
+    /// elements. (The fields of struct and enum values were type checked
+    /// when the value was built, so only their type is compared.)
     #[must_use]
     pub fn matches_type(&self, ty: &Type) -> bool {
         match (self, ty) {
@@ -193,7 +394,63 @@ impl Value {
                 Ok(items) => items.iter().all(|v| v.matches_type(elem)),
                 Err(_) => false,
             },
+            (Value::Map(map), Type::Map(k, v)) => match map.try_borrow() {
+                Ok(map) => map
+                    .iter()
+                    .all(|(key, val)| key.to_value().shallow_matches(k) && val.matches_type(v)),
+                Err(_) => false,
+            },
             _ => self.shallow_matches(ty),
+        }
+    }
+
+    /// A copy that shares no mutable state with `self`: arrays and maps are
+    /// copied recursively (struct and enum payloads too, since they may hold
+    /// arrays). Used for hot-reload migration and cross-entity messages.
+    #[must_use]
+    pub fn deep_clone(&self) -> Value {
+        match self {
+            Value::Array(items) => match items.try_borrow() {
+                Ok(items) => Value::array(items.iter().map(Value::deep_clone).collect()),
+                Err(_) => self.clone(),
+            },
+            Value::Map(map) => match map.try_borrow() {
+                Ok(map) => Value::Map(Rc::new(RefCell::new(
+                    map.iter()
+                        .map(|(k, v)| (k.clone(), v.deep_clone()))
+                        .collect(),
+                ))),
+                Err(_) => self.clone(),
+            },
+            Value::Struct(s) => Value::Struct(Rc::new(StructValue {
+                ty: Rc::clone(&s.ty),
+                fields: s.fields.iter().map(Value::deep_clone).collect(),
+            })),
+            Value::Enum(e) if !e.payload.is_empty() => Value::Enum(Rc::new(EnumValue {
+                ty: Rc::clone(&e.ty),
+                tag: e.tag,
+                payload: e.payload.iter().map(Value::deep_clone).collect(),
+            })),
+            other => other.clone(),
+        }
+    }
+
+    /// Approximate number of bytes [`Value::deep_clone`] allocates (used to
+    /// charge allocation budgets).
+    pub(crate) fn deep_size(&self) -> usize {
+        let slot = size_of::<Value>();
+        let sum = |n: usize, v: &Value| n.saturating_add(v.deep_size());
+        match self {
+            Value::Array(items) => items
+                .try_borrow()
+                .map_or(0, |items| items.iter().fold(items.len() * slot, sum)),
+            Value::Map(map) => map
+                .try_borrow()
+                .map_or(0, |map| map.values().fold(map.len() * 2 * slot, sum)),
+            Value::Struct(s) => s.fields.iter().fold(s.fields.len() * slot, sum),
+            Value::Enum(e) => e.payload.iter().fold(e.payload.len() * slot, sum),
+            Value::Str(s) => s.len(),
+            _ => 0,
         }
     }
 
@@ -256,6 +513,51 @@ impl Value {
                 }
                 f.write_str("]")
             }
+            Value::Map(map) => {
+                let Ok(map) = map.try_borrow() else {
+                    return f.write_str("{<borrowed>}");
+                };
+                f.write_str("{")?;
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    k.to_value().fmt_inner(f, true)?;
+                    f.write_str(": ")?;
+                    v.fmt_inner(f, true)?;
+                }
+                f.write_str("}")
+            }
+            Value::Struct(s) => {
+                f.write_str(&s.ty.name)?;
+                if s.fields.is_empty() {
+                    return f.write_str(" {}");
+                }
+                f.write_str(" { ")?;
+                for (i, (def, v)) in s.ty.fields.iter().zip(s.fields.iter()).enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(&def.name)?;
+                    f.write_str(": ")?;
+                    v.fmt_inner(f, true)?;
+                }
+                f.write_str(" }")
+            }
+            Value::Enum(e) => {
+                write!(f, "{}.{}", e.ty.name, e.variant())?;
+                if e.payload.is_empty() {
+                    return Ok(());
+                }
+                f.write_str("(")?;
+                for (i, v) in e.payload.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    v.fmt_inner(f, true)?;
+                }
+                f.write_str(")")
+            }
         }
     }
 }
@@ -280,6 +582,21 @@ impl PartialEq for Value {
                     (Ok(a), Ok(b)) => *a == *b,
                     _ => false,
                 }
+            }
+            (Value::Map(a), Value::Map(b)) => {
+                if Rc::ptr_eq(a, b) {
+                    return true;
+                }
+                match (a.try_borrow(), b.try_borrow()) {
+                    (Ok(a), Ok(b)) => *a == *b,
+                    _ => false,
+                }
+            }
+            (Value::Struct(a), Value::Struct(b)) => {
+                Rc::ptr_eq(a, b) || (a.ty == b.ty && a.fields == b.fields)
+            }
+            (Value::Enum(a), Value::Enum(b)) => {
+                Rc::ptr_eq(a, b) || (a.ty == b.ty && a.tag == b.tag && a.payload == b.payload)
             }
             _ => false,
         }
@@ -414,5 +731,40 @@ mod tests {
         assert_eq!(Value::from(3i64), Value::Int(3));
         assert_eq!(Value::from("x"), Value::str("x"));
         assert_eq!(Value::from(String::from("y")), Value::str("y"));
+    }
+
+    #[test]
+    fn maps_are_ordered_and_typed() {
+        let m = Value::map([
+            (Value::str("b"), Value::Int(2)),
+            (Value::str("a"), Value::Int(1)),
+            (Value::Float(1.0), Value::Int(9)),
+        ]);
+        assert_eq!(m.to_string(), "{\"a\": 1, \"b\": 2}");
+        assert!(m.matches_type(&Type::map(Type::Str, Type::Int)));
+        assert!(!m.matches_type(&Type::map(Type::Int, Type::Int)));
+        assert!(!m.matches_type(&Type::map(Type::Str, Type::Float)));
+        assert_eq!(m.kind_name(), "map");
+        assert!(MapKey::new(Value::Float(1.0)).is_none());
+        assert!(MapKey::new(Value::Int(1)).unwrap() < MapKey::new(Value::Int(2)).unwrap());
+        assert!(MapKey::new(Value::Bool(true)).unwrap() < MapKey::new(Value::Int(0)).unwrap());
+        let copy = m.deep_clone();
+        assert_eq!(copy, m);
+        copy.as_map()
+            .unwrap()
+            .borrow_mut()
+            .insert(MapKey::new(Value::str("c")).unwrap(), Value::Int(3));
+        assert_ne!(copy, m, "deep clones share no storage");
+        assert!(copy.deep_size() > 0);
+    }
+
+    #[test]
+    fn deep_clone_copies_nested_arrays() {
+        let inner = Value::array(vec![Value::Int(1)]);
+        let outer = Value::array(vec![inner.clone()]);
+        let copy = outer.deep_clone();
+        inner.as_array().unwrap().borrow_mut().push(Value::Int(2));
+        assert_eq!(copy.to_string(), "[[1]]");
+        assert_eq!(outer.to_string(), "[[1, 2]]");
     }
 }

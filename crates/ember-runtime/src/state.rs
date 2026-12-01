@@ -1,7 +1,7 @@
 //! [`GameState`]: everything a running game owns, and the host context type
 //! passed to every Spark host function.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use ember_audio::{Audio, VoiceId};
@@ -12,11 +12,12 @@ use ember_core::input::InputState;
 use ember_core::save::SaveSystem;
 use ember_core::scene::{Prefab, SceneSettings};
 use ember_core::time::Time;
-use ember_core::{EntityId, World};
+use ember_core::{CollisionLayers, EntityId, World};
 use ember_physics::{Physics, RayHit};
 
 use crate::gamepad::RumbleRequest;
 use crate::log::EngineLog;
+use crate::messages::MessageStats;
 use crate::window_settings::WindowState;
 
 /// A world-space debug line requested by a script this frame.
@@ -87,8 +88,22 @@ pub struct GameState {
     pub(crate) pending_destroy: BTreeSet<EntityId>,
     pub(crate) prefab_cache: HashMap<String, Prefab>,
     pub(crate) last_hit: Option<RayHit>,
-    pub(crate) entity_voices: HashMap<EntityId, VoiceId>,
-    pub(crate) model_cache: HashMap<String, Vec<crate::render::ModelNode>>,
+    /// Every hit of the last query (`physics.hit_*_at`).
+    pub(crate) last_hits: Vec<RayHit>,
+    /// The project's named collision layers.
+    pub(crate) collision_layers: CollisionLayers,
+    /// Voices started by each entity (several may overlap).
+    pub(crate) entity_voices: BTreeMap<EntityId, Vec<VoiceId>>,
+    pub(crate) model_cache: HashMap<String, crate::render::ModelLayout>,
+    /// Animation clip libraries and the playback state of every animator.
+    pub animation: crate::animation::Animations,
+    /// Messages queued by scripts, delivered after the next `on_update`.
+    pub(crate) messages: VecDeque<spark::Message>,
+    pub(crate) message_stats: MessageStats,
+    /// `(script path, message type)` pairs already warned about.
+    pub(crate) message_warned: BTreeSet<(String, String)>,
+    /// The queue overflowed since the last delivery (warned once).
+    pub(crate) message_queue_overflowed: bool,
 }
 
 impl std::fmt::Debug for GameState {
@@ -110,7 +125,10 @@ impl GameState {
         assets: Arc<dyn AssetSource>,
         audio: Audio,
     ) -> Self {
-        let physics = Physics::new(settings.gravity);
+        let mut physics = Physics::new(settings.gravity);
+        physics.set_mesh_provider(Box::new(crate::physics_meshes::AssetMeshProvider::new(
+            assets.clone(),
+        )));
         Self {
             world,
             settings,
@@ -135,9 +153,26 @@ impl GameState {
             pending_destroy: BTreeSet::new(),
             prefab_cache: HashMap::new(),
             last_hit: None,
-            entity_voices: HashMap::new(),
+            last_hits: Vec::new(),
+            collision_layers: CollisionLayers::default(),
+            entity_voices: BTreeMap::new(),
             model_cache: HashMap::new(),
+            animation: crate::animation::Animations::default(),
+            messages: VecDeque::new(),
+            message_stats: MessageStats::default(),
+            message_warned: BTreeSet::new(),
+            message_queue_overflowed: false,
         }
+    }
+
+    /// Cumulative message counters (see [`crate::messages`]).
+    pub fn message_stats(&self) -> MessageStats {
+        self.message_stats
+    }
+
+    /// Number of messages waiting for delivery.
+    pub fn pending_messages(&self) -> usize {
+        self.messages.len()
     }
 
     /// Returns `true` if the entity exists and is not scheduled for
@@ -183,6 +218,25 @@ impl GameState {
         self.prefab_cache
             .get(path)
             .ok_or_else(|| format!("prefab `{path}` unavailable"))
+    }
+
+    /// The named collision layers scripts resolve with `physics.layer`.
+    pub fn collision_layers(&self) -> &CollisionLayers {
+        &self.collision_layers
+    }
+
+    /// Replaces the named collision layers (the project's
+    /// `simulation.collision_layers`).
+    pub fn set_collision_layers(&mut self, layers: CollisionLayers) {
+        self.collision_layers = layers;
+    }
+
+    /// Records the result of a single-hit query for the `physics.hit_*`
+    /// accessors.
+    pub(crate) fn set_hit(&mut self, hit: Option<RayHit>) {
+        self.last_hit = hit;
+        self.last_hits.clear();
+        self.last_hits.extend(hit);
     }
 
     /// Entities that currently run a script.

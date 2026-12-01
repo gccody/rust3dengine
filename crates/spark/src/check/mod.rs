@@ -3,31 +3,57 @@
 //! The checker reports every error it can find. Expressions that fail to
 //! check become [`TExprKind::Error`] nodes and variables with unknown types
 //! are "poisoned", which suppresses cascades of follow-up errors.
+//!
+//! A compilation may span several files (`import`): every file is a *unit*
+//! with its own namespace of functions, constants, types and import aliases.
+//! Units are checked in dependency order (imports first), all into one
+//! [`TProgram`], so imported functions become ordinary functions of the
+//! compiled module. Only the root unit has per-instance globals, hooks and
+//! the message handler; imported units may only declare functions,
+//! constants and types.
+//!
+//! The implementation is split by topic: this file holds the program,
+//! statement and core expression logic, [`decl`] the declarations (imports,
+//! types, constants, signatures), [`data`] structs, enums, maps, format
+//! strings and messages, and [`pattern`] the `match` statement.
+
+mod data;
+mod decl;
+mod pattern;
 
 use crate::ast::{
-    self, AssignOp, BinaryOp, Block, Expr, ExprKind, FnDecl, ForIter, GlobalDecl, Ident, Item,
-    Stmt, StmtKind, TypeExpr, TypeExprKind, UnaryOp,
+    AssignOp, BinaryOp, Block, Expr, ExprKind, FnDecl, ForIter, GlobalDecl, Ident, Item, Stmt,
+    StmtKind, UnaryOp,
 };
 use crate::builtins::{self, Builtin, Sig};
 use crate::diagnostic::Diagnostic;
 use crate::host::HostRegistry;
+use crate::modules::Graph;
 use crate::span::Span;
+use crate::suggest::did_you_mean;
 use crate::tir::{
-    BinOp, LocalId, TExpr, TExprKind, TFunction, TGlobal, TGlobalInit, TPlace, TProgram, TStmt,
-    UnOp,
+    BinOp, LocalId, TExpr, TExprKind, TFunction, TGlobal, TGlobalInit, TMessageHandler, TPlace,
+    TProgram, TStmt, UnOp,
 };
-use crate::types::Type;
+use crate::types::{EnumType, StructType, Type};
 use crate::value::Value;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-/// Type checks a parsed program against a host registry.
+/// Type checks every unit of `graph` against a host registry. Returns the
+/// typed program and the diagnostics of each unit (indexed like
+/// `graph.units`).
 pub(crate) fn check<C>(
-    program: &ast::Program,
+    graph: &Graph,
     registry: &HostRegistry<C>,
-) -> (TProgram, Vec<Diagnostic>) {
-    let mut checker = Checker::new(registry);
-    let tprogram = checker.run(program);
-    (tprogram, checker.diags)
+) -> (TProgram, Vec<Vec<Diagnostic>>) {
+    let mut checker = Checker::new(registry, graph);
+    let tprogram = checker.run(graph);
+    let mut diags = std::mem::take(&mut checker.unit_diags);
+    if let Some(slot) = diags.get_mut(checker.cur) {
+        slot.append(&mut checker.diags);
+    }
+    (tprogram, diags)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,18 +86,90 @@ struct GlobalSym {
 
 #[derive(Clone, Debug)]
 struct FuncSig {
+    /// Parameter types (for methods, `this` comes first).
     params: Vec<Option<Type>>,
     ret: Type,
+    /// Qualified display name (`util.lerp`, `Point.length`).
+    name: String,
+}
+
+/// A user-declared type visible in a unit.
+#[derive(Clone, Debug)]
+enum NamedType {
+    Struct(Rc<StructType>),
+    Enum(Rc<EnumType>),
+}
+
+impl NamedType {
+    fn ty(&self) -> Type {
+        match self {
+            NamedType::Struct(s) => Type::Struct(Rc::clone(s)),
+            NamedType::Enum(e) => Type::Enum(Rc::clone(e)),
+        }
+    }
+}
+
+/// A compile-time constant (`const`, or `let` in an imported module).
+#[derive(Clone, Debug)]
+struct ConstSym {
+    value: Value,
+    ty: Type,
+}
+
+/// A method of a struct or enum.
+#[derive(Clone, Copy, Debug)]
+struct MethodSym {
+    func: u32,
+    mutating: bool,
+}
+
+/// The namespace of one source file.
+#[derive(Debug, Default)]
+struct UnitScope {
+    path: Rc<str>,
+    /// Prefix of qualified names in traces (`util.`; empty for the root).
+    prefix: String,
+    /// Import alias → unit index.
+    imports: HashMap<String, usize>,
+    types: HashMap<String, NamedType>,
+    funcs: HashMap<String, u32>,
+    consts: HashMap<String, ConstSym>,
+}
+
+/// A function whose body is checked after all declarations of its unit.
+struct PendingFn<'a> {
+    unit: usize,
+    decl: &'a FnDecl,
+    idx: Option<u32>,
+    /// `Some((receiver type, mutating))` for methods.
+    method: Option<(Type, bool)>,
 }
 
 struct LoopInfo {
     has_break: bool,
 }
 
+/// How a place is used (for error wording).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaceUse<'a> {
+    Assign,
+    /// Receiver of the named `mut fn` method.
+    MutCall(&'a str),
+}
+
 struct Checker<'r, C> {
     reg: &'r HostRegistry<C>,
+    /// Diagnostics of the unit being checked.
     diags: Vec<Diagnostic>,
+    /// Diagnostics of every unit (the current unit's are in `diags`).
+    unit_diags: Vec<Vec<Diagnostic>>,
     host_modules: HashSet<String>,
+
+    units: Vec<UnitScope>,
+    cur: usize,
+    /// Units that had errors: missing members of these modules are not
+    /// reported again (they are a consequence of the module's own errors).
+    failed_units: Vec<bool>,
 
     globals: Vec<GlobalSym>,
     global_map: HashMap<String, u32>,
@@ -80,10 +178,25 @@ struct Checker<'r, C> {
     visible_globals: u32,
 
     funcs: Vec<FuncSig>,
-    func_map: HashMap<String, u32>,
 
     imports: Vec<u32>,
     import_map: HashMap<u32, u32>,
+
+    struct_types: Vec<Rc<StructType>>,
+    struct_index: HashMap<usize, u32>,
+    variant_ctors: Vec<(Rc<EnumType>, u32)>,
+    ctor_index: HashMap<(usize, u32), u32>,
+    /// Methods by type descriptor address.
+    methods: HashMap<usize, HashMap<String, MethodSym>>,
+    /// Types of the current unit that are declared but not built yet.
+    pending_types: HashMap<String, decl::PendingType>,
+    /// Types currently being built (recursion detection).
+    building: Vec<String>,
+    /// Names of the current unit's functions while its constants and types
+    /// are declared (before the functions themselves are).
+    fn_names_ahead: HashSet<String>,
+    /// Same for the root's global variables.
+    vars_ahead: HashSet<String>,
 
     // Per-function state.
     bindings: HashMap<String, Vec<Binding>>,
@@ -92,6 +205,10 @@ struct Checker<'r, C> {
     loops: Vec<LoopInfo>,
     ret: Type,
     fn_name: String,
+    /// Checking a `const` initializer or a field default.
+    const_context: bool,
+    /// Inside a method that is not `mut fn` (for the `this` hint).
+    in_method: Option<bool>,
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -102,25 +219,70 @@ fn plural(n: usize, word: &str) -> String {
     }
 }
 
+/// Adds a "did you mean" note when a suggestion exists.
+fn with_suggestion(d: Diagnostic, suggestion: Option<String>) -> Diagnostic {
+    match suggestion {
+        Some(s) => d.with_note(format!("help: did you mean `{s}`?")),
+        None => d,
+    }
+}
+
+/// Address of a type descriptor (key of per-type tables).
+fn type_key(ty: &Type) -> Option<usize> {
+    match ty {
+        Type::Struct(s) => Some(Rc::as_ptr(s).addr()),
+        Type::Enum(e) => Some(Rc::as_ptr(e).addr()),
+        _ => None,
+    }
+}
+
 impl<'r, C> Checker<'r, C> {
-    fn new(reg: &'r HostRegistry<C>) -> Self {
+    fn new(reg: &'r HostRegistry<C>, graph: &Graph) -> Self {
+        let units = graph
+            .units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| UnitScope {
+                path: Rc::clone(&u.path),
+                prefix: if i == 0 {
+                    String::new()
+                } else {
+                    format!("{}.", decl::unit_display_name(&u.path))
+                },
+                ..UnitScope::default()
+            })
+            .collect();
         Self {
             reg,
             diags: Vec::new(),
+            unit_diags: vec![Vec::new(); graph.units.len()],
             host_modules: reg.module_names().map(str::to_string).collect(),
+            failed_units: vec![false; graph.units.len()],
+            units,
+            cur: 0,
             globals: Vec::new(),
             global_map: HashMap::new(),
             visible_globals: 0,
             funcs: Vec::new(),
-            func_map: HashMap::new(),
             imports: Vec::new(),
             import_map: HashMap::new(),
+            struct_types: Vec::new(),
+            struct_index: HashMap::new(),
+            variant_ctors: Vec::new(),
+            ctor_index: HashMap::new(),
+            methods: HashMap::new(),
+            pending_types: HashMap::new(),
+            building: Vec::new(),
+            fn_names_ahead: HashSet::new(),
+            vars_ahead: HashSet::new(),
             bindings: HashMap::new(),
             scopes: Vec::new(),
             next_local: 0,
             loops: Vec::new(),
             ret: Type::Unit,
             fn_name: String::new(),
+            const_context: false,
+            in_method: None,
         }
     }
 
@@ -136,8 +298,35 @@ impl<'r, C> Checker<'r, C> {
         }
     }
 
+    /// Makes `unit` the current unit (its namespace and diagnostic list).
+    fn enter_unit(&mut self, unit: usize) {
+        if let Some(f) = self.failed_units.get_mut(self.cur) {
+            *f |= self.diags.iter().any(Diagnostic::is_error);
+        }
+        let mut current = std::mem::take(&mut self.diags);
+        if let Some(slot) = self.unit_diags.get_mut(self.cur) {
+            slot.append(&mut current);
+        }
+        self.cur = unit;
+        self.diags = self
+            .unit_diags
+            .get_mut(unit)
+            .map(std::mem::take)
+            .unwrap_or_default();
+    }
+
+    fn unit(&self) -> &UnitScope {
+        &self.units[self.cur]
+    }
+
+    fn is_root(&self) -> bool {
+        self.cur == 0
+    }
+
     fn is_module(&self, name: &str) -> bool {
-        builtins::BUILTIN_MODULES.contains(&name) || self.host_modules.contains(name)
+        builtins::BUILTIN_MODULES.contains(&name)
+            || self.host_modules.contains(name)
+            || self.unit().imports.contains_key(name)
     }
 
     /// Reports an error if `name` may not be used as a variable name.
@@ -165,40 +354,6 @@ impl<'r, C> Checker<'r, C> {
         i
     }
 
-    // ------------------------------------------------------------------
-    // Types
-    // ------------------------------------------------------------------
-
-    fn resolve_type(&mut self, t: &TypeExpr) -> Option<Type> {
-        match &t.kind {
-            TypeExprKind::Named(name) => match Type::from_name(name) {
-                Some(ty) => Some(ty),
-                None => {
-                    self.error(format!("unknown type `{name}`"), t.span);
-                    None
-                }
-            },
-            TypeExprKind::Array(inner) => {
-                let elem = self.resolve_type(inner)?;
-                if elem == Type::Unit {
-                    self.error("arrays cannot contain `unit`", inner.span);
-                    return None;
-                }
-                Some(Type::array(elem))
-            }
-        }
-    }
-
-    /// Resolves a type for a variable/parameter (which cannot be `unit`).
-    fn resolve_value_type(&mut self, t: &TypeExpr) -> Option<Type> {
-        let ty = self.resolve_type(t)?;
-        if ty == Type::Unit {
-            self.error("variables and parameters cannot have type `unit`", t.span);
-            return None;
-        }
-        Some(ty)
-    }
-
     fn coerce(&mut self, e: TExpr, target: &Type) -> TExpr {
         if e.is_error() || e.ty == *target {
             return e;
@@ -206,10 +361,23 @@ impl<'r, C> Checker<'r, C> {
         if e.ty == Type::Int && *target == Type::Float {
             return int_to_float(e);
         }
-        self.error(
+        let mut d = Diagnostic::error(
             format!("mismatched types: expected `{target}`, found `{}`", e.ty),
             e.span,
         );
+        d = match (&e.ty, target) {
+            (Type::Float, Type::Int) => {
+                d.with_note("help: convert with `int(x)` (truncates toward zero)")
+            }
+            (_, Type::Str) if e.ty.is_exportable() => {
+                d.with_note("help: convert with `str(x)` or use a format string `f\"{x}\"`")
+            }
+            (Type::Str, Type::Int | Type::Float) => {
+                d.with_note(format!("help: parse the text with `{target}(s)`"))
+            }
+            _ => d,
+        };
+        self.push_diag(d);
         TExpr::error(e.span)
     }
 
@@ -217,60 +385,83 @@ impl<'r, C> Checker<'r, C> {
     // Program
     // ------------------------------------------------------------------
 
-    fn run(&mut self, program: &ast::Program) -> TProgram {
-        let fns: Vec<&FnDecl> = program
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Fn(f) => Some(f),
-                Item::Global(_) => None,
-            })
-            .collect();
-        let globals: Vec<&GlobalDecl> = program
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Global(g) => Some(g),
-                Item::Fn(_) => None,
-            })
-            .collect();
-
-        // Pass 1: declare globals (types filled in when initializers are
-        // checked) and function signatures.
-        for g in &globals {
-            self.declare_global(g);
-        }
-        let mut fn_indices = Vec::with_capacity(fns.len());
-        for f in &fns {
-            fn_indices.push(self.declare_fn(f));
-        }
-
-        // Pass 2: global initializers, in declaration order.
-        let mut tglobals = Vec::with_capacity(globals.len());
-        for (i, g) in globals.iter().enumerate() {
-            self.visible_globals = u32::try_from(i).unwrap_or(u32::MAX);
-            tglobals.push(self.check_global(i, g));
-        }
-        self.visible_globals = u32::try_from(self.globals.len()).unwrap_or(u32::MAX);
-
-        // Pass 3: function bodies.
-        let mut functions = Vec::with_capacity(fns.len());
+    fn run(&mut self, graph: &Graph) -> TProgram {
+        let mut functions: Vec<Option<TFunction>> = Vec::new();
+        let mut root_functions = Vec::new();
+        let mut tglobals = Vec::new();
         let mut hooks = Vec::new();
-        for (f, idx) in fns.iter().zip(fn_indices) {
-            let tf = self.check_fn(f, idx);
-            if let Some(idx) = idx {
-                if let Some(hook) = self.check_hook(f, idx) {
-                    hooks.push((hook, idx));
+        let mut message_handler = None;
+
+        for &u in &graph.order {
+            self.enter_unit(u);
+            let unit = &graph.units[u];
+            self.declare_imports(&unit.imports);
+            self.declare_items(&unit.program);
+
+            let root_globals: Vec<&GlobalDecl> = if self.is_root() {
+                unit.program
+                    .items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Item::Global(g) if !g.constant => Some(g),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Root globals are declared before functions so that functions
+            // may not reuse their names.
+            for g in &root_globals {
+                self.declare_global(g);
+            }
+            let pending = self.declare_functions(&unit.program);
+            if self.is_root() {
+                root_functions = pending
+                    .iter()
+                    .filter(|p| p.method.is_none())
+                    .filter_map(|p| p.idx)
+                    .collect();
+            }
+
+            // Root global initializers, in declaration order.
+            for (i, g) in root_globals.iter().enumerate() {
+                self.visible_globals = u32::try_from(i).unwrap_or(u32::MAX);
+                tglobals.push(self.check_global(i, g));
+            }
+            self.visible_globals = u32::try_from(self.globals.len()).unwrap_or(u32::MAX);
+
+            for p in &pending {
+                let tf = self.check_fn(p);
+                if let Some(idx) = p.idx {
+                    if self.is_root() && p.method.is_none() {
+                        if let Some(hook) = self.check_hook(p.decl, idx) {
+                            hooks.push((hook, idx));
+                        }
+                        if let Some(h) = self.check_message_handler(p.decl, idx) {
+                            message_handler = Some(h);
+                        }
+                        self.check_hook_typo(p.decl);
+                    }
+                    let slot = idx as usize;
+                    if functions.len() <= slot {
+                        functions.resize_with(slot + 1, || None);
+                    }
+                    functions[slot] = Some(tf);
                 }
-                functions.push(tf);
             }
         }
+        self.enter_unit(0);
 
         TProgram {
             globals: tglobals,
-            functions,
+            functions: functions.into_iter().flatten().collect(),
+            root_functions,
             imports: std::mem::take(&mut self.imports),
             hooks,
+            struct_types: std::mem::take(&mut self.struct_types),
+            variant_ctors: std::mem::take(&mut self.variant_ctors),
+            message_handler,
         }
     }
 
@@ -279,7 +470,8 @@ impl<'r, C> Checker<'r, C> {
             Some(t) => self.resolve_value_type(t),
             None => None,
         };
-        let valid_name = self.check_var_name(&g.name);
+        let valid_name =
+            self.check_var_name(&g.name) && self.check_unique_name(&g.name, "global variable");
         if let Some(&prev) = self.global_map.get(&g.name.name) {
             let prev_line = self.globals[prev as usize].span.line;
             self.push_diag(
@@ -301,37 +493,52 @@ impl<'r, C> Checker<'r, C> {
         });
     }
 
-    fn declare_fn(&mut self, f: &FnDecl) -> Option<u32> {
+    /// Declares a function (or method) signature. Returns its index, or
+    /// `None` if the name is invalid (the body is still checked).
+    fn declare_fn(&mut self, f: &FnDecl, method: Option<&(Type, bool)>) -> Option<u32> {
         let name = &f.name.name;
         let mut ok = true;
-        if builtins::BUILTIN_FUNCTIONS.contains(&name.as_str()) {
-            self.error(
-                format!("`{name}` is a builtin function and cannot be redefined"),
-                f.name.span,
-            );
-            ok = false;
-        } else if self.reg.lookup_global(name).is_some() {
-            self.error(
-                format!("function `{name}` conflicts with a host function of the same name"),
-                f.name.span,
-            );
-            ok = false;
-        } else if self.func_map.contains_key(name) {
-            self.error(format!("duplicate function `{name}`"), f.name.span);
-            ok = false;
-        } else if self.global_map.contains_key(name) {
-            self.error(
-                format!("function `{name}` conflicts with a global variable of the same name"),
-                f.name.span,
-            );
-            ok = false;
+        if method.is_none() {
+            if builtins::BUILTIN_FUNCTIONS.contains(&name.as_str()) {
+                self.error(
+                    format!("`{name}` is a builtin function and cannot be redefined"),
+                    f.name.span,
+                );
+                ok = false;
+            } else if self.reg.lookup_global(name).is_some() {
+                self.error(
+                    format!("function `{name}` conflicts with a host function of the same name"),
+                    f.name.span,
+                );
+                ok = false;
+            } else if self.unit().funcs.contains_key(name) {
+                self.error(format!("duplicate function `{name}`"), f.name.span);
+                ok = false;
+            } else if self.is_root() && self.global_map.contains_key(name) {
+                self.error(
+                    format!("function `{name}` conflicts with a global variable of the same name"),
+                    f.name.span,
+                );
+                ok = false;
+            } else if !self.check_unique_name(&f.name, "function") {
+                ok = false;
+            }
         }
-        let mut params = Vec::with_capacity(f.params.len());
+        let mut params = Vec::with_capacity(f.params.len() + 1);
+        if let Some((recv, _)) = method {
+            params.push(Some(recv.clone()));
+        }
         let mut seen = HashSet::new();
         for p in &f.params {
             if !seen.insert(p.name.name.as_str()) {
                 self.error(
                     format!("duplicate parameter `{}`", p.name.name),
+                    p.name.span,
+                );
+            }
+            if method.is_some() && p.name.name == "this" {
+                self.error(
+                    "`this` is the implicit receiver of methods and cannot be a parameter name",
                     p.name.span,
                 );
             }
@@ -344,9 +551,20 @@ impl<'r, C> Checker<'r, C> {
         if !ok {
             return None;
         }
+        let qualified = match method {
+            Some((recv, _)) => format!("{}{recv}.{name}", self.unit().prefix),
+            None => format!("{}{name}", self.unit().prefix),
+        };
         let idx = u32::try_from(self.funcs.len()).unwrap_or(u32::MAX);
-        self.funcs.push(FuncSig { params, ret });
-        self.func_map.insert(name.clone(), idx);
+        self.funcs.push(FuncSig {
+            params,
+            ret,
+            name: qualified,
+        });
+        if method.is_none() {
+            let cur = self.cur;
+            self.units[cur].funcs.insert(name.clone(), idx);
+        }
         Some(idx)
     }
 
@@ -392,6 +610,60 @@ impl<'r, C> Checker<'r, C> {
         None
     }
 
+    /// Checks the message handler's signature: `(msg: T)` or
+    /// `(msg: T, from: entity)`, returning `unit`.
+    fn check_message_handler(&mut self, f: &FnDecl, idx: u32) -> Option<TMessageHandler> {
+        let hook = self.reg.message_hook()?;
+        if f.name.name != hook {
+            return None;
+        }
+        let sig = self.funcs[idx as usize].clone();
+        let shape_ok = matches!(sig.params.len(), 1 | 2)
+            && sig
+                .params
+                .get(1)
+                .is_none_or(|p| p.as_ref().is_none_or(|t| *t == Type::Entity))
+            && sig.ret == Type::Unit;
+        if !shape_ok {
+            self.push_diag(
+                Diagnostic::error(
+                    format!(
+                        "invalid signature for message handler `{hook}`: expected `fn {hook}(msg: T)` or `fn {hook}(msg: T, from: entity)`"
+                    ),
+                    f.name.span,
+                )
+                .with_note("`T` is the message type, usually an enum shared through an imported module"),
+            );
+            return None;
+        }
+        let ty = sig.params[0].clone()?;
+        Some(TMessageHandler {
+            func: idx,
+            ty,
+            with_sender: sig.params.len() == 2,
+        })
+    }
+
+    /// Warns about functions whose name is a near miss of a hook
+    /// (`on_udpate`), which would otherwise silently never run.
+    fn check_hook_typo(&mut self, f: &FnDecl) {
+        let name = f.name.name.as_str();
+        if !name.starts_with("on_") || self.reg.hook_decl(name).is_some() {
+            return;
+        }
+        if self.reg.message_hook() == Some(name) {
+            return;
+        }
+        let mut hooks: Vec<&str> = self.reg.hook_names().collect();
+        hooks.extend(self.reg.message_hook());
+        if let Some(s) = did_you_mean(name, hooks) {
+            self.push_diag(Diagnostic::warning(
+                format!("`{name}` is not a lifecycle hook, so the engine never calls it; did you mean `{s}`?"),
+                f.name.span,
+            ));
+        }
+    }
+
     fn check_global(&mut self, index: usize, g: &GlobalDecl) -> TGlobal {
         self.reset_fn_state(Type::Unit, "<global initializer>");
         let annotated = self.globals[index].ty.clone();
@@ -425,7 +697,8 @@ impl<'r, C> Checker<'r, C> {
                         format!("`let` binding `{name}` must be initialized"),
                         g.name.span,
                     );
-                } else if annotated.is_none() {
+                } else if annotated.is_none() && g.ty.is_none() {
+                    // (A failed annotation was already reported.)
                     self.error(
                         format!(
                             "cannot infer the type of `{name}`; add a type annotation or an initializer"
@@ -466,12 +739,8 @@ impl<'r, C> Checker<'r, C> {
         }
         if g.export
             && let Some(t) = &ty
-            && !t.is_exportable()
         {
-            self.error(
-                format!("values of type `{t}` cannot be exported"),
-                g.name.span,
-            );
+            self.check_exportable(t, g.name.span);
         }
         TGlobal {
             name,
@@ -479,6 +748,35 @@ impl<'r, C> Checker<'r, C> {
             mutable: g.mutable,
             exported: g.export,
             init,
+        }
+    }
+
+    /// Exported variables must be of an exportable type, or a struct whose
+    /// fields are (recursively) exportable — those are exported field by
+    /// field (`stats.hp`).
+    fn check_exportable(&mut self, t: &Type, span: Span) {
+        fn first_bad(t: &Type, path: &str) -> Option<(String, Type)> {
+            match t {
+                Type::Struct(s) => s
+                    .fields
+                    .iter()
+                    .find_map(|f| first_bad(&f.ty, &format!("{path}.{}", f.name))),
+                _ if t.is_exportable() => None,
+                _ => Some((path.to_string(), t.clone())),
+            }
+        }
+        if let Some((path, bad)) = first_bad(t, "") {
+            let msg = if path.is_empty() {
+                format!("values of type `{t}` cannot be exported")
+            } else {
+                format!(
+                    "values of type `{t}` cannot be exported: field `{}` has type `{bad}`",
+                    path.trim_start_matches('.')
+                )
+            };
+            self.push_diag(Diagnostic::error(msg, span).with_note(
+                "exported variables must be bool, int, float, str, vec2, vec3, quat, entity, or structs of these",
+            ));
         }
     }
 
@@ -490,20 +788,47 @@ impl<'r, C> Checker<'r, C> {
         self.loops.clear();
         self.ret = ret;
         self.fn_name = name.to_string();
+        self.in_method = None;
     }
 
-    fn check_fn(&mut self, f: &FnDecl, idx: Option<u32>) -> TFunction {
-        let (params, ret) = match idx.and_then(|i| self.funcs.get(i as usize)) {
+    fn check_fn(&mut self, p: &PendingFn<'_>) -> TFunction {
+        let f = p.decl;
+        let (params, ret) = match p.idx.and_then(|i| self.funcs.get(i as usize)) {
             Some(sig) => (sig.params.clone(), sig.ret.clone()),
-            None => (vec![None; f.params.len()], Type::Unit),
+            None => {
+                let mut params = vec![None; f.params.len()];
+                if let Some((recv, _)) = &p.method {
+                    params.insert(0, Some(recv.clone()));
+                }
+                (params, Type::Unit)
+            }
         };
+        let name = p
+            .idx
+            .and_then(|i| self.funcs.get(i as usize))
+            .map_or_else(|| f.name.name.clone(), |s| s.name.clone());
         self.reset_fn_state(ret.clone(), &f.name.name);
-        for (p, ty) in f.params.iter().zip(&params) {
-            self.check_var_name(&p.name);
-            self.declare(&p.name, ty.clone(), BindingKind::Param);
+        let mut param_iter = params.iter();
+        if let Some((_, mutating)) = &p.method {
+            let this = Ident {
+                name: "this".to_string(),
+                span: f.name.span,
+            };
+            let kind = if *mutating {
+                BindingKind::Var
+            } else {
+                BindingKind::Param
+            };
+            let ty = param_iter.next().cloned().flatten();
+            self.declare(&this, ty, kind);
+            self.in_method = Some(*mutating);
+        }
+        for (prm, ty) in f.params.iter().zip(param_iter) {
+            self.check_var_name(&prm.name);
+            self.declare(&prm.name, ty.clone(), BindingKind::Param);
         }
         let (body, diverges) = self.check_stmts(&f.body.stmts);
-        if idx.is_some() && ret != Type::Unit && !diverges {
+        if p.idx.is_some() && ret != Type::Unit && !diverges {
             self.error(
                 format!(
                     "function `{}` must return a value of type `{ret}` on all paths",
@@ -513,7 +838,8 @@ impl<'r, C> Checker<'r, C> {
             );
         }
         TFunction {
-            name: f.name.name.clone(),
+            name,
+            path: Rc::clone(&self.units[p.unit].path),
             params: params
                 .into_iter()
                 .map(|p| p.unwrap_or(Type::Unit))
@@ -521,6 +847,7 @@ impl<'r, C> Checker<'r, C> {
             ret,
             body,
             span: f.span,
+            keep_receiver: p.method.as_ref().is_some_and(|(_, m)| *m),
         }
     }
 
@@ -577,8 +904,31 @@ impl<'r, C> Checker<'r, C> {
     }
 
     fn lookup_global(&self, name: &str) -> Option<(u32, &GlobalSym)> {
+        if !self.is_root() {
+            return None;
+        }
         let &idx = self.global_map.get(name)?;
         self.globals.get(idx as usize).map(|g| (idx, g))
+    }
+
+    /// Names of the variables visible at this point (for suggestions).
+    fn visible_value_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .bindings
+            .iter()
+            .filter(|(_, stack)| !stack.is_empty())
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if self.is_root() {
+            names.extend(
+                self.global_map
+                    .iter()
+                    .filter(|&(_, &i)| i < self.visible_globals)
+                    .map(|(n, _)| n.as_str()),
+            );
+        }
+        names.extend(self.unit().consts.keys().map(String::as_str));
+        names
     }
 
     // ------------------------------------------------------------------
@@ -612,13 +962,18 @@ impl<'r, C> Checker<'r, C> {
     fn check_cond(&mut self, e: &Expr) -> TExpr {
         let t = self.check_expr(e, Some(&Type::Bool));
         if !t.is_error() && t.ty != Type::Bool {
-            self.push_diag(
-                Diagnostic::error(
-                    format!("mismatched types: expected `bool`, found `{}`", t.ty),
-                    t.span,
-                )
-                .with_note("conditions must have type `bool`"),
-            );
+            let mut d = Diagnostic::error(
+                format!("mismatched types: expected `bool`, found `{}`", t.ty),
+                t.span,
+            )
+            .with_note("conditions must have type `bool`");
+            d = match &t.ty {
+                Type::Int | Type::Float => d.with_note("help: compare explicitly, e.g. `x != 0`"),
+                Type::Entity => d.with_note("help: test an entity with `e.valid()`"),
+                Type::Str => d.with_note("help: test a string with `s.len() > 0`"),
+                _ => d,
+            };
+            self.push_diag(d);
             return TExpr::error(t.span);
         }
         t
@@ -674,7 +1029,7 @@ impl<'r, C> Checker<'r, C> {
                             );
                         }
                         match &annotated {
-                            Some(t) => default_expr(t, name.span),
+                            Some(t) => self.default_expr(t, name.span),
                             None => TExpr::error(name.span),
                         }
                     }
@@ -704,6 +1059,9 @@ impl<'r, C> Checker<'r, C> {
                     TExprKind::Call(..)
                         | TExprKind::CallHost(..)
                         | TExprKind::CallBuiltin(..)
+                        | TExprKind::CallMut { .. }
+                        | TExprKind::Send(..)
+                        | TExprKind::Broadcast(..)
                         | TExprKind::Print(..)
                         | TExprKind::Error
                 );
@@ -761,7 +1119,16 @@ impl<'r, C> Checker<'r, C> {
                     infinite && !has_break,
                 )
             }
-            StmtKind::For { var, iter, body } => (self.check_for(var, iter, body, s.span), false),
+            StmtKind::For {
+                var,
+                second,
+                iter,
+                body,
+            } => (
+                self.check_for(var, second.as_ref(), iter, body, s.span),
+                false,
+            ),
+            StmtKind::Match { value, arms } => self.check_match(value, arms, s.span),
             StmtKind::Return(value) => (self.check_return(value.as_ref(), s.span), true),
             StmtKind::Break => {
                 match self.loops.last_mut() {
@@ -783,68 +1150,147 @@ impl<'r, C> Checker<'r, C> {
         }
     }
 
-    fn check_for(&mut self, var: &Ident, iter: &ForIter, body: &Block, span: Span) -> TStmt {
+    fn int_bound(&mut self, e: &Expr, what: &str) -> TExpr {
+        let t = self.check_expr(e, Some(&Type::Int));
+        if !t.is_error() && t.ty != Type::Int {
+            self.push_diag(
+                Diagnostic::error(
+                    format!("mismatched types: expected `int`, found `{}`", t.ty),
+                    t.span,
+                )
+                .with_note(format!("{what} must have type `int`")),
+            );
+            return TExpr::error(t.span);
+        }
+        t
+    }
+
+    fn check_for(
+        &mut self,
+        var: &Ident,
+        second: Option<&Ident>,
+        iter: &ForIter,
+        body: &Block,
+        span: Span,
+    ) -> TStmt {
         match iter {
-            ForIter::Range(start, end) => {
-                let bound = |this: &mut Self, e: &Expr| {
-                    let t = this.check_expr(e, Some(&Type::Int));
-                    if !t.is_error() && t.ty != Type::Int {
-                        this.diags.push(
-                            Diagnostic::error(
-                                format!("mismatched types: expected `int`, found `{}`", t.ty),
-                                t.span,
-                            )
-                            .with_note("range bounds must have type `int`"),
-                        );
-                        return TExpr::error(t.span);
-                    }
-                    t
-                };
-                let start = bound(self, start);
-                let end = bound(self, end);
-                self.push_scope();
-                self.check_var_name(var);
-                let local = self.declare(var, Some(Type::Int), BindingKind::LoopVar);
-                self.loops.push(LoopInfo { has_break: false });
-                let (tbody, _) = self.check_block(body);
-                self.loops.pop();
-                self.pop_scope();
-                TStmt::ForRange {
-                    var: local,
-                    start,
-                    end,
-                    body: tbody,
+            ForIter::Range(start, end) => self.check_range_for(var, second, start, end, None, body),
+            ForIter::SteppedRange { start, end, step } => {
+                self.check_range_for(var, second, start, end, Some(step), body)
+            }
+            ForIter::Each(e) => self.check_each_for(var, second, e, body, span),
+        }
+    }
+
+    fn check_range_for(
+        &mut self,
+        var: &Ident,
+        second: Option<&Ident>,
+        start: &Expr,
+        end: &Expr,
+        step: Option<&Expr>,
+        body: &Block,
+    ) -> TStmt {
+        let start = self.int_bound(start, "range bounds");
+        let end = self.int_bound(end, "range bounds");
+        let step = step.map(|s| self.int_bound(s, "the step"));
+        if let Some(TExpr {
+            kind: TExprKind::Const(Value::Int(0)),
+            span,
+            ..
+        }) = &step
+        {
+            self.error("the step of a `for` loop must not be zero", *span);
+        }
+        if let Some(second) = second {
+            self.error(
+                "a range loop has one variable (`for i in a..b`)",
+                second.span,
+            );
+        }
+        // `step 1` is the plain loop.
+        let step = step.filter(|s| !matches!(s.kind, TExprKind::Const(Value::Int(1))));
+        self.push_scope();
+        self.check_var_name(var);
+        let local = self.declare(var, Some(Type::Int), BindingKind::LoopVar);
+        self.loops.push(LoopInfo { has_break: false });
+        let (tbody, _) = self.check_block(body);
+        self.loops.pop();
+        self.pop_scope();
+        TStmt::ForRange {
+            var: local,
+            start,
+            end,
+            step,
+            body: tbody,
+        }
+    }
+
+    fn check_each_for(
+        &mut self,
+        var: &Ident,
+        second: Option<&Ident>,
+        e: &Expr,
+        body: &Block,
+        span: Span,
+    ) -> TStmt {
+        let coll = self.check_expr(e, None);
+        let (first_ty, second_ty, is_map) = match &coll.ty {
+            _ if coll.is_error() => (None, None, false),
+            Type::Array(elem) => {
+                if second.is_some() {
+                    (Some(Type::Int), Some((**elem).clone()), false)
+                } else {
+                    (Some((**elem).clone()), None, false)
                 }
             }
-            ForIter::Each(e) => {
-                let arr = self.check_expr(e, None);
-                let elem = match &arr.ty {
-                    _ if arr.is_error() => None,
-                    Type::Array(elem) => Some((**elem).clone()),
-                    other => {
-                        self.push_diag(
-                            Diagnostic::error(
-                                format!("cannot iterate over a value of type `{other}`"),
-                                arr.span,
-                            )
-                            .with_note("use `for i in 0..n` to iterate over a range of integers"),
-                        );
-                        None
-                    }
-                };
-                self.push_scope();
-                self.check_var_name(var);
-                let local = self.declare(var, elem.clone(), BindingKind::LoopVar);
-                self.loops.push(LoopInfo { has_break: false });
-                let (tbody, _) = self.check_block(body);
-                self.loops.pop();
-                self.pop_scope();
-                TStmt::ForEach {
-                    var: local,
-                    array: arr,
+            Type::Map(k, v) => (Some((**k).clone()), Some((**v).clone()), true),
+            other => {
+                self.push_diag(
+                    Diagnostic::error(
+                        format!("cannot iterate over a value of type `{other}`"),
+                        coll.span,
+                    )
+                    .with_note("use `for i in 0..n` to iterate over a range of integers"),
+                );
+                (None, None, false)
+            }
+        };
+        self.push_scope();
+        self.check_var_name(var);
+        let first = self.declare(var, first_ty, BindingKind::LoopVar);
+        let second_local = second.map(|s| {
+            self.check_var_name(s);
+            self.declare(s, second_ty.clone(), BindingKind::LoopVar)
+        });
+        self.loops.push(LoopInfo { has_break: false });
+        let (tbody, _) = self.check_block(body);
+        self.loops.pop();
+        self.pop_scope();
+        if is_map {
+            TStmt::ForMap {
+                key: first,
+                value: second_local,
+                map: coll,
+                body: tbody,
+                span,
+            }
+        } else {
+            match second_local {
+                Some(elem) => TStmt::ForEach {
+                    var: elem,
+                    index: Some(first),
+                    array: coll,
                     body: tbody,
                     span,
-                }
+                },
+                None => TStmt::ForEach {
+                    var: first,
+                    index: None,
+                    array: coll,
+                    body: tbody,
+                    span,
+                },
             }
         }
     }
@@ -893,7 +1339,7 @@ impl<'r, C> Checker<'r, C> {
     }
 
     fn check_assign(&mut self, target: &Expr, op: AssignOp, value: &Expr, span: Span) -> TStmt {
-        let place = self.check_place(target);
+        let place = self.check_place(target, PlaceUse::Assign);
         let Some((place, pty)) = place else {
             // Still check the right-hand side for errors.
             let _ = self.check_expr(value, None);
@@ -915,7 +1361,7 @@ impl<'r, C> Checker<'r, C> {
                     return TStmt::Expr(TExpr::error(span));
                 }
                 let Some((spec, result, lt, rt)) = binop_types(bop, &pty, &rhs.ty) else {
-                    self.error(
+                    let d = Diagnostic::error(
                         format!(
                             "operator `{}` cannot be applied to types `{pty}` and `{}`",
                             op.symbol(),
@@ -923,6 +1369,8 @@ impl<'r, C> Checker<'r, C> {
                         ),
                         span,
                     );
+                    let d = binop_hint(d, bop, &pty, &rhs.ty);
+                    self.push_diag(d);
                     return TStmt::Expr(TExpr::error(span));
                 };
                 if result != pty || lt != pty {
@@ -949,7 +1397,22 @@ impl<'r, C> Checker<'r, C> {
         }
     }
 
-    fn check_place(&mut self, e: &Expr) -> Option<(TPlace, Type)> {
+    #[allow(clippy::too_many_lines)]
+    fn check_place(&mut self, e: &Expr, usage: PlaceUse<'_>) -> Option<(TPlace, Type)> {
+        let deny = |this: &mut Self, what: &str, name: &str, span: Span| -> Diagnostic {
+            match usage {
+                PlaceUse::Assign => {
+                    Diagnostic::error(format!("cannot assign to {what} `{name}`"), span)
+                }
+                PlaceUse::MutCall(m) => {
+                    let _ = this;
+                    Diagnostic::error(
+                        format!("cannot call mutating method `{m}` on {what} `{name}`"),
+                        span,
+                    )
+                }
+            }
+        };
         match &e.kind {
             ExprKind::Ident(name) => {
                 if let Some(b) = self.lookup_local(name).cloned() {
@@ -960,12 +1423,14 @@ impl<'r, C> Checker<'r, C> {
                         BindingKind::Param => "parameter",
                         BindingKind::LoopVar => "loop variable",
                     };
-                    let mut d =
-                        Diagnostic::error(format!("cannot assign to {what} `{name}`"), e.span);
+                    let mut d = deny(self, what, name, e.span);
                     if b.kind == BindingKind::Let {
                         d = d.with_note(format!(
                             "declare `{name}` with `var` instead of `let` to make it mutable"
                         ));
+                    }
+                    if name == "this" && self.in_method == Some(false) {
+                        d = d.with_note("declare the method with `mut fn` to modify `this`");
                     }
                     self.push_diag(d);
                     return None;
@@ -975,20 +1440,24 @@ impl<'r, C> Checker<'r, C> {
                 {
                     let (ty, mutable) = (g.ty.clone()?, g.mutable);
                     if !mutable {
-                        self.push_diag(
-                            Diagnostic::error(
-                                format!("cannot assign to immutable variable `{name}`"),
-                                e.span,
-                            )
-                            .with_note(format!(
-                                "declare `{name}` with `var` instead of `let` to make it mutable"
-                            )),
-                        );
+                        let d = deny(self, "immutable variable", name, e.span).with_note(format!(
+                            "declare `{name}` with `var` instead of `let` to make it mutable"
+                        ));
+                        self.push_diag(d);
                         return None;
                     }
                     return Some((TPlace::Global(idx), ty));
                 }
-                self.error(format!("unknown variable `{name}`"), e.span);
+                if self.unit().consts.contains_key(name) {
+                    let d = deny(self, "constant", name, e.span);
+                    self.push_diag(d);
+                    return None;
+                }
+                let suggestion = did_you_mean(name, self.visible_value_names());
+                self.push_diag(with_suggestion(
+                    Diagnostic::error(format!("unknown variable `{name}`"), e.span),
+                    suggestion,
+                ));
                 None
             }
             ExprKind::SelfRef => {
@@ -996,18 +1465,41 @@ impl<'r, C> Checker<'r, C> {
                 None
             }
             ExprKind::Field { object, field } => {
+                if self.static_path(object).is_some() {
+                    let _ = self.check_expr(e, None);
+                    self.error("invalid assignment target", e.span);
+                    return None;
+                }
                 let obj = self.check_expr(object, None);
                 if obj.is_error() {
                     return None;
                 }
                 if let Some(comp) = builtins::component_index(&obj.ty, &field.name) {
-                    let (inner, _) = self.check_place(object)?;
+                    let (inner, _) = self.check_place(object, usage)?;
                     return Some((
                         TPlace::Comp {
                             inner: Box::new(inner),
                             comp,
                         },
                         Type::Float,
+                    ));
+                }
+                if let Type::Struct(st) = &obj.ty {
+                    let Some(idx) = st.field_index(&field.name) else {
+                        self.unknown_field(&obj.ty, field);
+                        return None;
+                    };
+                    let fty = st.fields[idx].ty.clone();
+                    if fty == Type::Unit {
+                        return None;
+                    }
+                    let (inner, _) = self.check_place(object, usage)?;
+                    return Some((
+                        TPlace::Field {
+                            inner: Box::new(inner),
+                            field: u16::try_from(idx).unwrap_or(u16::MAX),
+                        },
+                        fty,
                     ));
                 }
                 if let Some(prop) = self.reg.lookup_property(&obj.ty, &field.name).cloned() {
@@ -1029,39 +1521,70 @@ impl<'r, C> Checker<'r, C> {
                         prop.ty,
                     ));
                 }
-                self.error(
-                    format!("unknown property `{}` on type `{}`", field.name, obj.ty),
-                    field.span,
-                );
+                self.unknown_property(&obj.ty, field);
                 None
             }
             ExprKind::Index { object, index } => {
-                let arr = self.check_expr(object, None);
+                let coll = self.check_expr(object, None);
+                if let Type::Map(k, v) = coll.ty.clone() {
+                    let key = self.check_expr(index, Some(&k));
+                    let key = self.coerce(key, &k);
+                    if key.is_error() {
+                        return None;
+                    }
+                    return Some((TPlace::MapEntry { map: coll, key }, *v));
+                }
                 let idx = self.check_expr(index, Some(&Type::Int));
                 let idx = self.coerce(idx, &Type::Int);
-                if arr.is_error() || idx.is_error() {
+                if coll.is_error() || idx.is_error() {
                     return None;
                 }
-                let Type::Array(elem) = arr.ty.clone() else {
+                let Type::Array(elem) = coll.ty.clone() else {
                     self.error(
-                        format!("cannot index into a value of type `{}`", arr.ty),
-                        arr.span,
+                        format!("cannot index into a value of type `{}`", coll.ty),
+                        coll.span,
                     );
                     return None;
                 };
                 Some((
                     TPlace::Index {
-                        array: arr,
+                        array: coll,
                         index: idx,
                     },
                     *elem,
                 ))
             }
             _ => {
-                self.error("invalid assignment target", e.span);
+                match usage {
+                    PlaceUse::Assign => self.error("invalid assignment target", e.span),
+                    PlaceUse::MutCall(m) => self.push_diag(
+                        Diagnostic::error(
+                            format!("cannot call mutating method `{m}` on a temporary value"),
+                            e.span,
+                        )
+                        .with_note("store the value in a `var` first"),
+                    ),
+                }
                 None
             }
         }
+    }
+
+    fn unknown_property(&mut self, ty: &Type, field: &Ident) {
+        let mut cands: Vec<&str> = self.reg.member_names(ty);
+        cands.extend(
+            ["x", "y", "z", "w"]
+                .into_iter()
+                .filter(|c| builtins::component_index(ty, c).is_some()),
+        );
+        let suggestion = did_you_mean(&field.name, cands);
+        self.push_diag(with_suggestion(
+            Diagnostic::error(
+                format!("unknown property `{}` on type `{ty}`", field.name),
+                field.span,
+            ),
+            suggestion,
+        ));
     }
 
     // ------------------------------------------------------------------
@@ -1077,7 +1600,13 @@ impl<'r, C> Checker<'r, C> {
             ExprKind::Float(v) => mk(TExprKind::Const(Value::Float(*v)), Type::Float),
             ExprKind::Str(s) => mk(TExprKind::Const(Value::str(s)), Type::Str),
             ExprKind::Bool(b) => mk(TExprKind::Const(Value::Bool(*b)), Type::Bool),
-            ExprKind::SelfRef => mk(TExprKind::SelfEntity, Type::Entity),
+            ExprKind::SelfRef => {
+                if self.const_context {
+                    self.error("constants cannot use `self`", span);
+                    return TExpr::error(span);
+                }
+                mk(TExprKind::SelfEntity, Type::Entity)
+            }
             ExprKind::Ident(name) => self.check_ident(name, span),
             ExprKind::Unary(UnaryOp::Neg, inner) => {
                 let t = self.check_expr(inner, expected);
@@ -1122,6 +1651,9 @@ impl<'r, C> Checker<'r, C> {
                     );
                     return TExpr::error(span);
                 }
+                if let TExprKind::Const(Value::Bool(b)) = t.kind {
+                    return mk(TExprKind::Const(Value::Bool(!b)), Type::Bool);
+                }
                 mk(TExprKind::Unary(UnOp::Not, Box::new(t)), Type::Bool)
             }
             ExprKind::Binary(op @ (BinaryOp::And | BinaryOp::Or), a, b) => {
@@ -1156,7 +1688,7 @@ impl<'r, C> Checker<'r, C> {
                     return TExpr::error(span);
                 }
                 let Some((bop, result, lt, rt)) = binop_types(*op, &l.ty, &r.ty) else {
-                    self.error(
+                    let d = Diagnostic::error(
                         format!(
                             "operator `{}` cannot be applied to types `{}` and `{}`",
                             op.symbol(),
@@ -1165,6 +1697,8 @@ impl<'r, C> Checker<'r, C> {
                         ),
                         span,
                     );
+                    let d = binop_hint(d, *op, &l.ty, &r.ty);
+                    self.push_diag(d);
                     return TExpr::error(span);
                 };
                 let l = self.coerce(l, &lt);
@@ -1174,7 +1708,7 @@ impl<'r, C> Checker<'r, C> {
                 // Faulting operations (integer division by zero) are not
                 // folded, so they still fail at run time.
                 match const_eval(&e) {
-                    Some(v) if !matches!(v, Value::Array(_)) => TExpr {
+                    Some(v) if !matches!(v, Value::Array(_) | Value::Map(_)) => TExpr {
                         kind: TExprKind::Const(v),
                         ..e
                     },
@@ -1187,71 +1721,119 @@ impl<'r, C> Checker<'r, C> {
                 method,
                 args,
             } => self.check_method_call(receiver, method, args, span),
-            ExprKind::Field { object, field } => {
-                if let ExprKind::Ident(name) = &object.kind
-                    && self.is_module(name)
-                    && !self.is_variable(name)
-                {
-                    self.error(
-                        format!(
-                            "`{name}` is a module; module members must be called, e.g. `{name}.{}()`",
-                            field.name
-                        ),
-                        span,
-                    );
-                    return TExpr::error(span);
-                }
-                let obj = self.check_expr(object, None);
-                if obj.is_error() {
-                    return obj;
-                }
-                if let Some(comp) = builtins::component_index(&obj.ty, &field.name) {
-                    return mk(TExprKind::Comp(Box::new(obj), comp), Type::Float);
-                }
-                if let Some(prop) = self.reg.lookup_property(&obj.ty, &field.name).cloned() {
-                    let getter = self.import(prop.getter);
-                    return mk(TExprKind::CallHost(getter, vec![obj]), prop.ty);
-                }
-                if builtins::has_method(&obj.ty, &field.name)
-                    || self.reg.lookup_method(&obj.ty, &field.name).is_some()
-                {
-                    self.error(
-                        format!(
-                            "`{}` is a method of `{}`; call it with `{}()`",
-                            field.name, obj.ty, field.name
-                        ),
-                        field.span,
-                    );
-                    return TExpr::error(span);
-                }
-                self.error(
-                    format!("unknown property `{}` on type `{}`", field.name, obj.ty),
-                    field.span,
-                );
-                TExpr::error(span)
-            }
+            ExprKind::Field { object, field } => self.check_field(object, field, span),
             ExprKind::Index { object, index } => {
-                let arr = self.check_expr(object, None);
+                let coll = self.check_expr(object, None);
+                if let Type::Map(k, v) = coll.ty.clone() {
+                    let key = self.check_expr(index, Some(&k));
+                    let key = self.coerce(key, &k);
+                    if key.is_error() {
+                        return TExpr::error(span);
+                    }
+                    return mk(TExprKind::MapGet(Box::new(coll), Box::new(key)), *v);
+                }
                 let idx = self.check_expr(index, Some(&Type::Int));
                 let idx = self.coerce(idx, &Type::Int);
-                if arr.is_error() || idx.is_error() {
+                if coll.is_error() || idx.is_error() {
                     return TExpr::error(span);
                 }
-                let Type::Array(elem) = arr.ty.clone() else {
+                let Type::Array(elem) = coll.ty.clone() else {
                     self.error(
-                        format!("cannot index into a value of type `{}`", arr.ty),
-                        arr.span,
+                        format!("cannot index into a value of type `{}`", coll.ty),
+                        coll.span,
                     );
                     return TExpr::error(span);
                 };
-                mk(TExprKind::Index(Box::new(arr), Box::new(idx)), *elem)
+                mk(TExprKind::Index(Box::new(coll), Box::new(idx)), *elem)
             }
             ExprKind::Array(elems) => self.check_array(elems, expected, span),
+            ExprKind::StructLit { path, fields } => self.check_struct_lit(path, fields, span),
+            ExprKind::Map(entries) => self.check_map_lit(entries, expected, span),
+            ExprKind::Format(parts) => self.check_format(parts, span),
         }
     }
 
+    /// `object.field`: struct fields, vector components, host properties,
+    /// enum variants (`State.Idle`) and imported constants (`util.MAX`).
+    fn check_field(&mut self, object: &Expr, field: &Ident, span: Span) -> TExpr {
+        if let Some(res) = self.static_path(object) {
+            return self.check_static_member(res, object, field, span);
+        }
+        if let ExprKind::Ident(name) = &object.kind
+            && self.is_module(name)
+            && !self.is_variable(name)
+        {
+            self.error(
+                format!(
+                    "`{name}` is a module; module members must be called, e.g. `{name}.{}()`",
+                    field.name
+                ),
+                span,
+            );
+            return TExpr::error(span);
+        }
+        let obj = self.check_expr(object, None);
+        if obj.is_error() {
+            return obj;
+        }
+        let mk = |kind, ty| TExpr { kind, ty, span };
+        if let Some(comp) = builtins::component_index(&obj.ty, &field.name) {
+            return mk(TExprKind::Comp(Box::new(obj), comp), Type::Float);
+        }
+        if let Type::Struct(st) = &obj.ty {
+            if let Some(idx) = st.field_index(&field.name) {
+                let fty = st.fields[idx].ty.clone();
+                if fty == Type::Unit {
+                    // A field poisoned by an earlier error.
+                    return TExpr::error(span);
+                }
+                let idx = u16::try_from(idx).unwrap_or(u16::MAX);
+                // Fields of constant structs fold.
+                if let TExprKind::Const(Value::Struct(s)) = &obj.kind
+                    && let Some(v) = s.fields.get(usize::from(idx))
+                {
+                    return mk(TExprKind::Const(v.clone()), fty);
+                }
+                return mk(TExprKind::Field(Box::new(obj), idx), fty);
+            }
+            if self.lookup_method(&obj.ty, &field.name).is_some() {
+                self.error(
+                    format!(
+                        "`{}` is a method of `{}`; call it with `{}()`",
+                        field.name, obj.ty, field.name
+                    ),
+                    field.span,
+                );
+                return TExpr::error(span);
+            }
+            self.unknown_field(&obj.ty, field);
+            return TExpr::error(span);
+        }
+        if let Some(prop) = self.reg.lookup_property(&obj.ty, &field.name).cloned() {
+            let getter = self.import(prop.getter);
+            return mk(TExprKind::CallHost(getter, vec![obj]), prop.ty);
+        }
+        if builtins::has_method(&obj.ty, &field.name)
+            || self.reg.lookup_method(&obj.ty, &field.name).is_some()
+            || self.lookup_method(&obj.ty, &field.name).is_some()
+        {
+            self.error(
+                format!(
+                    "`{}` is a method of `{}`; call it with `{}()`",
+                    field.name, obj.ty, field.name
+                ),
+                field.span,
+            );
+            return TExpr::error(span);
+        }
+        self.unknown_property(&obj.ty, field);
+        TExpr::error(span)
+    }
+
     fn is_variable(&self, name: &str) -> bool {
-        self.lookup_local(name).is_some() || self.global_map.contains_key(name)
+        self.lookup_local(name).is_some()
+            || (self.is_root() && self.global_map.contains_key(name))
+            || self.unit().consts.contains_key(name)
     }
 
     fn check_ident(&mut self, name: &str, span: Span) -> TExpr {
@@ -1284,6 +1866,18 @@ impl<'r, C> Checker<'r, C> {
                     span,
                 };
             }
+            if self.const_context {
+                self.push_diag(
+                    Diagnostic::error(
+                        format!("`{name}` is a variable and cannot be used in a constant"),
+                        span,
+                    )
+                    .with_note(
+                        "constants and field defaults may only use literals and other constants",
+                    ),
+                );
+                return TExpr::error(span);
+            }
             return match &g.ty {
                 Some(ty) => TExpr {
                     kind: TExprKind::Global(idx),
@@ -1293,15 +1887,47 @@ impl<'r, C> Checker<'r, C> {
                 None => TExpr::error(span),
             };
         }
+        if let Some(c) = self.unit().consts.get(name) {
+            return TExpr {
+                kind: TExprKind::Const(c.value.clone()),
+                ty: c.ty.clone(),
+                span,
+            };
+        }
+        if self.const_context && self.vars_ahead.contains(name) {
+            self.push_diag(
+                Diagnostic::error(
+                    format!("`{name}` is a variable and cannot be used in a constant"),
+                    span,
+                )
+                .with_note(
+                    "constants and field defaults may only use literals and other constants",
+                ),
+            );
+            return TExpr::error(span);
+        }
         if self.is_module(name) {
             self.error(format!("`{name}` is a module, not a value"), span);
-        } else if self.func_map.contains_key(name) {
+        } else if self.unit().funcs.contains_key(name) {
             self.error(
                 format!("`{name}` is a function; call it with `{name}(...)`"),
                 span,
             );
+        } else if self.unit().types.contains_key(name) {
+            self.error(format!("`{name}` is a type, not a value"), span);
         } else {
-            self.error(format!("unknown variable `{name}`"), span);
+            let mut d = Diagnostic::error(format!("unknown variable `{name}`"), span);
+            let suggestion = match name {
+                "this" if self.in_method.is_none() => Some("self".to_string()),
+                "null" | "nil" | "None" | "undefined" => {
+                    d = d.with_note(
+                        "Spark has no null value: test entities with `e.valid()` and use an enum for optional values",
+                    );
+                    None
+                }
+                _ => did_you_mean(name, self.visible_value_names()),
+            };
+            self.push_diag(with_suggestion(d, suggestion));
         }
         TExpr::error(span)
     }
@@ -1333,15 +1959,7 @@ impl<'r, C> Checker<'r, C> {
         }
         let elem_ty = match expected_elem {
             Some(t) => t,
-            None => {
-                let first = checked[0].ty.clone();
-                let all_numeric = checked.iter().all(|t| t.ty.is_numeric());
-                if all_numeric && checked.iter().any(|t| t.ty == Type::Float) {
-                    Type::Float
-                } else {
-                    first
-                }
-            }
+            None => unify_numeric(&checked),
         };
         if elem_ty == Type::Unit {
             self.error("arrays cannot contain `unit`", span);
@@ -1413,24 +2031,53 @@ impl<'r, C> Checker<'r, C> {
         }
     }
 
+    /// Calls script function `idx` (of any unit) with the given arguments.
+    fn call_script_fn(&mut self, idx: u32, name: &str, args: &[Expr], span: Span) -> TExpr {
+        let sig = self.funcs[idx as usize].clone();
+        let params: Vec<Type> = sig
+            .params
+            .iter()
+            .map(|p| p.clone().unwrap_or(Type::Unit))
+            .collect();
+        let targs = self.check_args(args, &params);
+        let poisoned = sig.params.iter().any(Option::is_none);
+        if !self.arity_ok("function", name, params.len(), args.len(), span) || poisoned {
+            return TExpr::error(span);
+        }
+        Self::finish_call(|a| TExprKind::Call(idx, a), targs, sig.ret, span)
+    }
+
+    /// Rejects calls in constants (only pure builtins fold).
+    fn const_call_error(&mut self, name: &str, span: Span) -> TExpr {
+        self.push_diag(
+            Diagnostic::error(
+                format!("`{name}` cannot be called in a constant"),
+                span,
+            )
+            .with_note("constants and field defaults may only use literals, operators, other constants and pure builtins such as `vec3(...)` or `math.sqrt(...)`"),
+        );
+        TExpr::error(span)
+    }
+
     fn check_call(&mut self, callee: &Ident, args: &[Expr], span: Span) -> TExpr {
         let name = callee.name.as_str();
-        if let Some(&idx) = self.func_map.get(name) {
-            let sig = self.funcs[idx as usize].clone();
-            let params: Vec<Type> = sig
-                .params
-                .iter()
-                .map(|p| p.clone().unwrap_or(Type::Unit))
-                .collect();
-            let targs = self.check_args(args, &params);
-            let poisoned = sig.params.iter().any(Option::is_none);
-            if !self.arity_ok("function", name, params.len(), args.len(), span) || poisoned {
-                return TExpr::error(span);
+        if let Some(&idx) = self.unit().funcs.get(name) {
+            if self.const_context {
+                return self.const_call_error(name, span);
             }
-            return Self::finish_call(|a| TExprKind::Call(idx, a), targs, sig.ret, span);
+            return self.call_script_fn(idx, name, args, span);
+        }
+        if self.const_context && self.fn_names_ahead.contains(name) {
+            for a in args {
+                let _ = self.check_expr(a, None);
+            }
+            return self.const_call_error(name, span);
         }
         match name {
             "print" => {
+                if self.const_context {
+                    return self.const_call_error(name, span);
+                }
                 let targs: Vec<TExpr> = args.iter().map(|a| self.check_expr(a, None)).collect();
                 for t in &targs {
                     if !t.is_error() && t.ty == Type::Unit {
@@ -1441,6 +2088,7 @@ impl<'r, C> Checker<'r, C> {
                 return Self::finish_call(TExprKind::Print, targs, Type::Unit, span);
             }
             "int" | "float" | "str" => return self.check_conversion(name, args, span),
+            "broadcast" => return self.check_broadcast(args, span),
             _ => {}
         }
         if let Some(Sig::Call {
@@ -1456,9 +2104,41 @@ impl<'r, C> Checker<'r, C> {
             return Self::finish_call(|a| TExprKind::CallBuiltin(builtin, a), targs, ret, span);
         }
         if let Some(id) = self.reg.lookup_global(name) {
+            if self.const_context {
+                return self.const_call_error(name, span);
+            }
             return self.check_host_call(id, None, args, span);
         }
-        self.error(format!("unknown function `{name}`"), callee.span);
+        if let Some(t) = self.unit().types.get(name).cloned() {
+            self.push_diag(
+                Diagnostic::error(format!("`{name}` is a type, not a function"), callee.span)
+                    .with_note(match t {
+                        NamedType::Struct(_) => {
+                            format!("help: create a value with `{name} {{ field: value }}`")
+                        }
+                        NamedType::Enum(_) => {
+                            format!("help: create a value with `{name}.Variant`")
+                        }
+                    }),
+            );
+            for a in args {
+                let _ = self.check_expr(a, None);
+            }
+            return TExpr::error(span);
+        }
+        let mut d = Diagnostic::error(format!("unknown function `{name}`"), callee.span);
+        let mut cands: Vec<&str> = self.unit().funcs.keys().map(String::as_str).collect();
+        cands.extend(builtins::BUILTIN_FUNCTIONS);
+        cands.extend(self.reg.global_names());
+        let suggestion = did_you_mean(name, cands);
+        if suggestion.is_none()
+            && let Some(hint) = crate::suggest::method_hint(name)
+        {
+            d = d.with_note(format!(
+                "help: this is a method or module function in Spark: `{hint}`"
+            ));
+        }
+        self.push_diag(with_suggestion(d, suggestion));
         for a in args {
             let _ = self.check_expr(a, None);
         }
@@ -1500,7 +2180,14 @@ impl<'r, C> Checker<'r, C> {
             }
         };
         let ty = Type::from_name(name).unwrap_or(Type::Unit);
-        mk(TExprKind::CallBuiltin(builtin, vec![arg]), ty)
+        let e = mk(TExprKind::CallBuiltin(builtin, vec![arg]), ty);
+        match const_eval(&e) {
+            Some(v) => TExpr {
+                kind: TExprKind::Const(v),
+                ..e
+            },
+            None => e,
+        }
     }
 
     fn check_host_call(
@@ -1539,6 +2226,7 @@ impl<'r, C> Checker<'r, C> {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn check_method_call(
         &mut self,
         receiver: &Expr,
@@ -1546,6 +2234,10 @@ impl<'r, C> Checker<'r, C> {
         args: &[Expr],
         span: Span,
     ) -> TExpr {
+        // `util.lerp(...)`, `State.Hit(...)`, `util.State.Hit(...)`.
+        if let Some(res) = self.static_path(receiver) {
+            return self.check_static_call(res, receiver, method, args, span);
+        }
         // Module calls: `math.sin(x)`, `input.key_down("W")`.
         if let ExprKind::Ident(module) = &receiver.kind
             && !self.is_variable(module)
@@ -1554,22 +2246,39 @@ impl<'r, C> Checker<'r, C> {
                 return self.check_builtin_module_call(module, method, args, span);
             }
             if self.host_modules.contains(module.as_str()) {
+                if self.const_context {
+                    return self.const_call_error(&format!("{module}.{}", method.name), span);
+                }
                 return match self.reg.lookup_module_fn(module, &method.name) {
                     Some(id) => self.check_host_call(id, None, args, span),
                     None => {
-                        self.error(
-                            format!("unknown function `{}` in module `{module}`", method.name),
-                            method.span,
-                        );
+                        let suggestion =
+                            did_you_mean(&method.name, self.reg.module_function_names(module));
+                        self.push_diag(with_suggestion(
+                            Diagnostic::error(
+                                format!("unknown function `{}` in module `{module}`", method.name),
+                                method.span,
+                            ),
+                            suggestion,
+                        ));
                         TExpr::error(span)
                     }
                 };
             }
-            if !self.func_map.contains_key(module.as_str()) {
-                self.error(
-                    format!("unknown variable or module `{module}`"),
-                    receiver.span,
-                );
+            if !self.unit().funcs.contains_key(module.as_str()) {
+                let mut cands = self.visible_value_names();
+                cands.extend(builtins::BUILTIN_MODULES);
+                cands.extend(self.host_modules.iter().map(String::as_str));
+                cands.extend(self.unit().imports.keys().map(String::as_str));
+                cands.extend(self.unit().types.keys().map(String::as_str));
+                let suggestion = did_you_mean(module, cands);
+                self.push_diag(with_suggestion(
+                    Diagnostic::error(
+                        format!("unknown variable or module `{module}`"),
+                        receiver.span,
+                    ),
+                    suggestion,
+                ));
                 for a in args {
                     let _ = self.check_expr(a, None);
                 }
@@ -1584,7 +2293,16 @@ impl<'r, C> Checker<'r, C> {
             }
             return TExpr::error(span);
         }
+        if let Some(m) = self.lookup_method(&recv.ty, &method.name) {
+            return self.check_user_method_call(m, recv, receiver, method, args, span);
+        }
+        if recv.ty == Type::Entity && method.name == "send" {
+            return self.check_send(recv, args, span);
+        }
         if let Some(id) = self.reg.lookup_method(&recv.ty, &method.name) {
+            if self.const_context {
+                return self.const_call_error(&method.name, span);
+            }
             return self.check_host_call(id, Some(recv), args, span);
         }
         if let Some(Sig::Call {
@@ -1598,11 +2316,19 @@ impl<'r, C> Checker<'r, C> {
             if !self.arity_ok("method", &method.name, params.len(), args.len(), span) {
                 return TExpr::error(span);
             }
-            return Self::finish_call(|a| TExprKind::CallBuiltin(builtin, a), targs, ret, span);
+            let e = Self::finish_call(|a| TExprKind::CallBuiltin(builtin, a), targs, ret, span);
+            return match const_eval(&e) {
+                Some(v) if !matches!(v, Value::Array(_) | Value::Map(_)) => TExpr {
+                    kind: TExprKind::Const(v),
+                    ..e
+                },
+                _ => e,
+            };
         }
-        if self.reg.lookup_property(&recv.ty, &method.name).is_some()
+        let is_field = self.reg.lookup_property(&recv.ty, &method.name).is_some()
             || builtins::component_index(&recv.ty, &method.name).is_some()
-        {
+            || matches!(&recv.ty, Type::Struct(s) if s.field_index(&method.name).is_some());
+        if is_field {
             self.error(
                 format!(
                     "`{}` is a property of `{}`, not a method; remove the parentheses",
@@ -1611,10 +2337,18 @@ impl<'r, C> Checker<'r, C> {
                 method.span,
             );
         } else {
-            self.error(
-                format!("unknown method `{}` on type `{}`", method.name, recv.ty),
-                method.span,
-            );
+            let mut cands: Vec<&str> = self.reg.member_names(&recv.ty);
+            cands.extend(builtins::method_names(&recv.ty));
+            let user = self.method_names(&recv.ty);
+            cands.extend(user.iter().map(String::as_str));
+            let suggestion = did_you_mean(&method.name, cands);
+            self.push_diag(with_suggestion(
+                Diagnostic::error(
+                    format!("unknown method `{}` on type `{}`", method.name, recv.ty),
+                    method.span,
+                ),
+                suggestion,
+            ));
         }
         for a in args {
             let _ = self.check_expr(a, None);
@@ -1634,10 +2368,17 @@ impl<'r, C> Checker<'r, C> {
         let qualified = format!("{module}.{}", method.name);
         match builtins::module_fn(module, &method.name, &arg_types) {
             None => {
-                self.error(
-                    format!("unknown function `{}` in module `{module}`", method.name),
-                    method.span,
+                let suggestion = did_you_mean(
+                    &method.name,
+                    builtins::module_fn_names(module).iter().copied(),
                 );
+                self.push_diag(with_suggestion(
+                    Diagnostic::error(
+                        format!("unknown function `{}` in module `{module}`", method.name),
+                        method.span,
+                    ),
+                    suggestion,
+                ));
                 TExpr::error(span)
             }
             Some(Sig::Const(value, ty)) => {
@@ -1655,6 +2396,9 @@ impl<'r, C> Checker<'r, C> {
                 params,
                 ret,
             }) => {
+                if self.const_context && !builtin.is_pure() {
+                    return self.const_call_error(&qualified, span);
+                }
                 if !self.arity_ok("function", &qualified, params.len(), args.len(), span) {
                     return TExpr::error(span);
                 }
@@ -1663,9 +2407,139 @@ impl<'r, C> Checker<'r, C> {
                     .zip(&params)
                     .map(|(t, p)| self.coerce(t, p))
                     .collect();
-                Self::finish_call(|a| TExprKind::CallBuiltin(builtin, a), targs, ret, span)
+                let e = Self::finish_call(|a| TExprKind::CallBuiltin(builtin, a), targs, ret, span);
+                if self.const_context {
+                    return match const_eval(&e) {
+                        Some(v) => TExpr {
+                            kind: TExprKind::Const(v),
+                            ..e
+                        },
+                        None => e,
+                    };
+                }
+                e
             }
         }
+    }
+
+    /// The expression for the default value of a `var x: T` without an
+    /// initializer. Arrays and maps (also inside structs and enums) are
+    /// created fresh on every evaluation; everything else is a constant.
+    fn default_expr(&mut self, ty: &Type, span: Span) -> TExpr {
+        let kind = match ty {
+            Type::Array(_) => TExprKind::Array(Vec::new()),
+            Type::Map(..) => TExprKind::NewMap(Vec::new()),
+            Type::Struct(s) if contains_container(ty) => {
+                let fields = s
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        if contains_container(&f.ty) {
+                            self.default_expr(&f.ty, span)
+                        } else {
+                            TExpr {
+                                kind: TExprKind::Const(f.default.clone()),
+                                ty: f.ty.clone(),
+                                span,
+                            }
+                        }
+                    })
+                    .collect();
+                TExprKind::NewStruct(self.struct_type_index(s), fields)
+            }
+            Type::Enum(e) if contains_container(ty) => {
+                let payload = e
+                    .variants
+                    .first()
+                    .map(|v| {
+                        v.fields
+                            .iter()
+                            .map(|t| self.default_expr(t, span))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                TExprKind::NewVariant(self.ctor_index(e, 0), 0, payload)
+            }
+            other => TExprKind::Const(other.default_value()),
+        };
+        TExpr {
+            kind,
+            ty: ty.clone(),
+            span,
+        }
+    }
+
+    /// Index of a struct type in the program's struct table.
+    fn struct_type_index(&mut self, s: &Rc<StructType>) -> u32 {
+        let key = Rc::as_ptr(s).addr();
+        if let Some(&i) = self.struct_index.get(&key) {
+            return i;
+        }
+        let i = u32::try_from(self.struct_types.len()).unwrap_or(u32::MAX);
+        self.struct_types.push(Rc::clone(s));
+        self.struct_index.insert(key, i);
+        i
+    }
+
+    /// Index of a variant constructor in the program's constructor table.
+    fn ctor_index(&mut self, e: &Rc<EnumType>, tag: u32) -> u32 {
+        let key = (Rc::as_ptr(e).addr(), tag);
+        if let Some(&i) = self.ctor_index.get(&key) {
+            return i;
+        }
+        let i = u32::try_from(self.variant_ctors.len()).unwrap_or(u32::MAX);
+        self.variant_ctors.push((Rc::clone(e), tag));
+        self.ctor_index.insert(key, i);
+        i
+    }
+}
+
+/// Returns `true` if values of `ty` contain an array or map (whose default
+/// must be created fresh for every value).
+fn contains_container(ty: &Type) -> bool {
+    match ty {
+        Type::Array(_) | Type::Map(..) => true,
+        Type::Struct(s) => s.fields.iter().any(|f| contains_container(&f.ty)),
+        Type::Enum(e) => e
+            .variants
+            .first()
+            .is_some_and(|v| v.fields.iter().any(contains_container)),
+        _ => false,
+    }
+}
+
+/// The element type of a literal without an expected type: the type of the
+/// first element, or `float` if all elements are numeric and one is a
+/// float.
+fn unify_numeric(items: &[TExpr]) -> Type {
+    let first = items.first().map_or(Type::Unit, |t| t.ty.clone());
+    let all_numeric = items.iter().all(|t| t.ty.is_numeric());
+    if all_numeric && items.iter().any(|t| t.ty == Type::Float) {
+        Type::Float
+    } else {
+        first
+    }
+}
+
+/// Adds hints to an "operator cannot be applied" error.
+fn binop_hint(d: Diagnostic, op: BinaryOp, l: &Type, r: &Type) -> Diagnostic {
+    match (op, l, r) {
+        (BinaryOp::Add, Type::Str, other) | (BinaryOp::Add, other, Type::Str)
+            if *other != Type::Str && *other != Type::Unit =>
+        {
+            d.with_note(
+                "help: convert the value with `str(...)`, e.g. `\"score: \" + str(score)`, or use a format string `f\"score: {score}\"`",
+            )
+        }
+        (BinaryOp::Eq | BinaryOp::Ne, Type::Array(_), _) | (BinaryOp::Eq | BinaryOp::Ne, Type::Map(..), _) => {
+            d.with_note("arrays and maps cannot be compared with `==`; compare their elements")
+        }
+        (_, Type::Int, Type::Vec2 | Type::Vec3) | (_, Type::Vec2 | Type::Vec3, Type::Int)
+            if op != BinaryOp::Mul && op != BinaryOp::Div =>
+        {
+            d.with_note("vectors can only be scaled (`*`, `/`) by numbers")
+        }
+        _ => d,
     }
 }
 
@@ -1682,20 +2556,6 @@ fn int_to_float(e: TExpr) -> TExpr {
     TExpr {
         kind: TExprKind::IntToFloat(Box::new(e)),
         ty: Type::Float,
-        span,
-    }
-}
-
-/// The default-value expression for an uninitialized `var x: T`.
-fn default_expr(ty: &Type, span: Span) -> TExpr {
-    let kind = match ty {
-        // Each evaluation must create a fresh array.
-        Type::Array(_) => TExprKind::Array(Vec::new()),
-        other => TExprKind::Const(other.default_value()),
-    };
-    TExpr {
-        kind,
-        ty: ty.clone(),
         span,
     }
 }
@@ -1805,7 +2665,12 @@ pub(crate) fn binop_types(op: BinaryOp, l: &Type, r: &Type) -> Option<(BinOp, Ty
                     Float,
                     Float,
                 )),
-                (a, b) if a == b && matches!(a, Bool | Str | Vec2 | Vec3 | Quat | Entity) => {
+                (a, b)
+                    if a == b
+                        && (matches!(a, Bool | Str | Vec2 | Vec3 | Quat | Entity)
+                            || (matches!(a, Type::Struct(_) | Type::Enum(_))
+                                && a.is_comparable())) =>
+                {
                     Some((
                         if eq { BinOp::Eq } else { BinOp::Ne },
                         Bool,
@@ -1847,6 +2712,54 @@ pub(crate) fn const_eval(e: &TExpr) -> Option<Value> {
             let vals: Option<Vec<Value>> = args.iter().map(const_eval).collect();
             let mut rng = crate::rng::Rng::new(0);
             builtins::exec(*b, &vals?, &mut rng, &mut crate::meter::Meter::unlimited()).ok()
+        }
+        TExprKind::NewStruct(_, fields) => {
+            // Struct values are only built from constants when the type is
+            // known; the type travels with the expression.
+            let Type::Struct(ty) = &e.ty else {
+                return None;
+            };
+            let fields: Option<Box<[Value]>> = fields.iter().map(const_eval).collect();
+            let fields = fields?;
+            if fields
+                .iter()
+                .any(|v| matches!(v, Value::Array(_) | Value::Map(_)))
+            {
+                return None;
+            }
+            Some(Value::Struct(Rc::new(crate::value::StructValue {
+                ty: Rc::clone(ty),
+                fields,
+            })))
+        }
+        TExprKind::NewVariant(_, tag, payload) => {
+            let Type::Enum(ty) = &e.ty else {
+                return None;
+            };
+            let tag = *tag;
+            let payload: Option<Box<[Value]>> = payload.iter().map(const_eval).collect();
+            let payload = payload?;
+            if payload
+                .iter()
+                .any(|v| matches!(v, Value::Array(_) | Value::Map(_)))
+            {
+                return None;
+            }
+            Some(ty.make(tag, payload))
+        }
+        TExprKind::Field(obj, idx) => match const_eval(obj)? {
+            Value::Struct(s) => s.fields.get(usize::from(*idx)).cloned(),
+            _ => None,
+        },
+        TExprKind::Format(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                match const_eval(p)? {
+                    Value::Str(s) => out.push_str(&s),
+                    _ => return None,
+                }
+            }
+            builtins::make_str(out).ok()
         }
         _ => None,
     }

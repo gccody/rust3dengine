@@ -1,0 +1,837 @@
+//! Persistent GUI state: dock layout, open documents, dialogs, preferences
+//! and the deferred actions panels hand to the windowed app.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use egui::{Pos2, Rect, Vec2 as EVec2};
+use egui_dock::DockState;
+use ember_runtime::core::EntityId;
+use ember_runtime::core::glam::{Vec2, Vec3};
+use ember_runtime::{LogLevel, ScriptDiagnostic};
+use serde::{Deserialize, Serialize};
+
+use super::inspector::InspectorState;
+use crate::core::EditorError;
+use crate::gizmo::{Axis, GizmoDrag, GizmoMode, GizmoSpace};
+
+/// A dockable editor panel.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Tab {
+    /// The 3D scene viewport.
+    Scene,
+    /// The entity tree.
+    Hierarchy,
+    /// Component editor for the selection.
+    Inspector,
+    /// Scene-wide settings: environment, lighting, physics.
+    World,
+    /// Project files.
+    Assets,
+    /// Log output.
+    Console,
+    /// A Spark script open in the code editor.
+    Script(String),
+}
+
+impl Tab {
+    /// Panels that cannot be closed (they can still be moved).
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, Tab::Scene)
+    }
+}
+
+/// The default dock layout: hierarchy left, scene centre, inspector and
+/// world settings right, assets and console at the bottom.
+pub fn default_layout() -> DockState<Tab> {
+    let mut dock = DockState::new(vec![Tab::Scene]);
+    let tree = dock.main_surface_mut();
+    let root = egui_dock::NodeIndex::root();
+    let [center, right] = tree.split_right(root, 0.76, vec![Tab::Inspector, Tab::World]);
+    let _ = right;
+    let [center, _left] = tree.split_left(center, 0.2, vec![Tab::Hierarchy]);
+    let [_scene, _bottom] = tree.split_below(center, 0.7, vec![Tab::Assets, Tab::Console]);
+    dock
+}
+
+/// Modal dialogs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Dialog {
+    /// Create a scene.
+    NewScene {
+        /// Scene name (the file name is derived from it).
+        name: String,
+    },
+    /// Save the scene under another path.
+    SaveAs(String),
+    /// Create a script (optionally attaching it to an entity).
+    NewScript {
+        /// Script name (file name derived from it).
+        name: String,
+        /// Template index.
+        template: usize,
+        /// Attach to this entity after creating.
+        attach_to: Option<EntityId>,
+    },
+    /// Export a standalone build.
+    Export(String),
+    /// Save an entity subtree as a prefab.
+    CreatePrefab(EntityId, String),
+    /// Ask before discarding unsaved scene changes.
+    UnsavedChanges(PendingAction),
+    /// Rename an asset file.
+    RenameAsset {
+        /// Current path.
+        from: String,
+        /// New file name.
+        to: String,
+    },
+    /// Confirm deleting an asset file.
+    DeleteAsset(String),
+    /// Create a folder under a directory.
+    NewFolder {
+        /// Parent directory (project-relative, "" for the root).
+        parent: String,
+        /// Folder name.
+        name: String,
+    },
+    /// Editor preferences.
+    Preferences,
+    /// Keyboard shortcut reference.
+    Shortcuts,
+    /// About Ember.
+    About,
+    /// Starting play mode with script errors.
+    PlayWithErrors(Vec<(String, usize, usize, String)>),
+    /// Closing a script tab with unsaved edits.
+    CloseScript(String),
+}
+
+/// What to do once the user resolved the unsaved-changes question.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingAction {
+    /// Quit the editor.
+    Quit,
+    /// Open another scene.
+    OpenScene(String),
+    /// Switch to another project (or the launcher when `None`).
+    OpenProject(Option<PathBuf>),
+    /// Start a new scene.
+    NewScene,
+}
+
+/// Deferred actions requiring GPU resources or whole-app state.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Pick the entity under a viewport pixel (`add` keeps the selection).
+    Pick {
+        /// Viewport-local position in points.
+        pos: Vec2,
+        /// Toggle into the selection instead of replacing it.
+        add: bool,
+    },
+    /// Frame the selected entities.
+    FrameSelection,
+    /// Drop the selected entities onto the surface below them.
+    DropToFloor,
+    /// Import a glTF model as an entity hierarchy at a position.
+    ImportModel(String, Option<Vec3>),
+    /// An asset was dropped on the viewport at a viewport-local position.
+    DropAsset {
+        /// Asset path.
+        path: String,
+        /// Viewport-local position in points.
+        pos: Vec2,
+    },
+    /// Quit the editor (after confirmation).
+    Quit,
+}
+
+/// One script document open in the code editor.
+#[derive(Debug, Default)]
+pub struct ScriptDoc {
+    /// Current text.
+    pub text: String,
+    /// Text as last loaded/saved.
+    pub saved: String,
+    /// Diagnostics of the last check.
+    pub diagnostics: Vec<ScriptDiagnostic>,
+    /// Text the diagnostics belong to.
+    pub last_checked: String,
+    /// Disk modification time when loaded/saved (external-change detection).
+    pub disk_mtime: Option<std::time::SystemTime>,
+    /// The file changed on disk while this document had unsaved edits.
+    pub conflict: bool,
+    /// Requested cursor position (line, column; 1-based) for the next frame.
+    pub goto: Option<(usize, usize)>,
+    /// Find bar text (None when hidden).
+    pub find: Option<String>,
+    /// Move keyboard focus to the find field on the next frame.
+    pub focus_find: bool,
+    /// Open completion list: candidates and the highlighted index.
+    pub completion: Option<(Vec<super::completion::Item>, usize)>,
+}
+
+impl ScriptDoc {
+    /// Unsaved edits?
+    pub fn dirty(&self) -> bool {
+        self.text != self.saved
+    }
+}
+
+/// User preferences (persisted per user).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    /// UI zoom factor.
+    pub ui_scale: f32,
+    /// Fly-camera speed multiplier.
+    pub camera_speed: f32,
+    /// Mouse-look sensitivity multiplier.
+    pub look_sensitivity: f32,
+    /// Invert vertical mouse-look.
+    pub invert_y: bool,
+    /// Translation snap increment (units).
+    pub snap_translate: f32,
+    /// Rotation snap increment (degrees).
+    pub snap_rotate: f32,
+    /// Scale snap increment.
+    pub snap_scale: f32,
+    /// Clear the console when entering play mode.
+    pub clear_console_on_play: bool,
+    /// Recently opened projects (most recent first).
+    pub recent_projects: Vec<PathBuf>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            ui_scale: 1.0,
+            camera_speed: 1.0,
+            look_sensitivity: 1.0,
+            invert_y: false,
+            snap_translate: 0.5,
+            snap_rotate: 15.0,
+            snap_scale: 0.1,
+            clear_console_on_play: false,
+            recent_projects: Vec::new(),
+        }
+    }
+}
+
+impl Prefs {
+    /// Clamps every value into a sane range (prefs files are user-editable).
+    pub fn sanitize(&mut self) {
+        let fix =
+            |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        self.ui_scale = fix(self.ui_scale, 0.6, 2.5, 1.0);
+        self.camera_speed = fix(self.camera_speed, 0.05, 50.0, 1.0);
+        self.look_sensitivity = fix(self.look_sensitivity, 0.1, 5.0, 1.0);
+        self.snap_translate = fix(self.snap_translate, 0.001, 1000.0, 0.5);
+        self.snap_rotate = fix(self.snap_rotate, 0.1, 180.0, 15.0);
+        self.snap_scale = fix(self.snap_scale, 0.001, 100.0, 0.1);
+        self.recent_projects.truncate(12);
+    }
+
+    /// Records a project as most recently used.
+    pub fn touch_recent(&mut self, dir: &Path) {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        self.recent_projects.retain(|p| p != &dir);
+        self.recent_projects.insert(0, dir);
+        self.recent_projects.truncate(12);
+    }
+}
+
+/// Per-project editor session state (persisted in `.ember/editor_ui.ron`;
+/// RON rather than JSON because the dock layout contains infinite floats).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectSession {
+    /// Dock layout.
+    pub layout: Option<DockState<Tab>>,
+    /// Editor camera.
+    pub camera: Option<[f32; 6]>,
+    /// Viewport overlay toggles.
+    pub view: ViewOptions,
+    /// Expanded asset folders.
+    pub asset_dir: String,
+}
+
+/// Viewport display options.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewOptions {
+    /// Ground grid.
+    pub grid: bool,
+    /// Collider wireframes of the selection.
+    pub colliders: bool,
+    /// Icons for lights, cameras and sounds.
+    pub icons: bool,
+    /// Show the game camera while playing.
+    pub game_camera: bool,
+    /// Frame-time / entity statistics.
+    pub stats: bool,
+}
+
+impl Default for ViewOptions {
+    fn default() -> Self {
+        Self {
+            grid: true,
+            colliders: true,
+            icons: true,
+            game_camera: true,
+            stats: false,
+        }
+    }
+}
+
+/// A transient notification ("toast") shown in the corner of the viewport.
+#[derive(Clone, Debug)]
+pub struct Toast {
+    /// Text.
+    pub text: String,
+    /// Severity.
+    pub level: LogLevel,
+    /// When it was created.
+    pub at: Instant,
+}
+
+/// A box-selection drag in the viewport.
+#[derive(Clone, Copy, Debug)]
+pub struct Marquee {
+    /// Start (screen points).
+    pub start: Pos2,
+    /// Current corner.
+    pub end: Pos2,
+    /// Add to the existing selection.
+    pub additive: bool,
+}
+
+/// All GUI state.
+#[derive(Debug)]
+pub struct UiState {
+    /// Dock layout.
+    pub dock: DockState<Tab>,
+    /// Active gizmo mode.
+    pub gizmo_mode: GizmoMode,
+    /// Gizmo orientation.
+    pub gizmo_space: GizmoSpace,
+    /// Always snap gizmo edits.
+    pub snap: bool,
+    /// Viewport overlays.
+    pub view: ViewOptions,
+    /// Open script documents by path.
+    pub scripts: BTreeMap<String, ScriptDoc>,
+    /// Status message: (text, is_error, when).
+    pub status: Option<(String, bool, Instant)>,
+    /// Toasts.
+    pub toasts: Vec<Toast>,
+    /// Open dialog.
+    pub dialog: Option<Dialog>,
+    /// Viewport rectangle in points.
+    pub viewport_rect: Rect,
+    /// Viewport size in physical pixels.
+    pub viewport_pixels: (u32, u32),
+    /// Keyboard/mouse go to the running game.
+    pub game_input: bool,
+    /// Active gizmo drag: (drag, entity) for each moved root.
+    pub drag: Option<Vec<(GizmoDrag, EntityId)>>,
+    /// Gizmo axis under the cursor.
+    pub hovered_axis: Option<Axis>,
+    /// Gizmo axis that was under the cursor when the left button went down.
+    pub press_axis: Option<Axis>,
+    /// Local (unscaled) bounds of the primary selection, refreshed each frame
+    /// by the app (needed by the resize tool).
+    pub primary_bounds: Option<(Vec3, Vec3)>,
+    /// Inspector state.
+    pub inspector: InspectorState,
+    /// Deferred actions.
+    pub actions: Vec<Action>,
+    /// Console filters.
+    pub console: ConsoleState,
+    /// Asset browser state.
+    pub assets: AssetBrowserState,
+    /// Hierarchy state.
+    pub hierarchy: HierarchyState,
+    /// Viewport texture to display.
+    pub viewport_texture: Option<egui::TextureId>,
+    /// Box selection in progress.
+    pub marquee: Option<Marquee>,
+    /// Preferences.
+    pub prefs: Prefs,
+    /// Preferences changed since the last save.
+    pub prefs_dirty: bool,
+    /// Command palette (Ctrl+P) state.
+    pub palette: Option<PaletteState>,
+    /// Smoothed frame time in milliseconds (viewport statistics).
+    pub frame_ms: f32,
+    /// Asset path being dragged (from the asset browser).
+    pub dragging_asset: Option<String>,
+    /// Last known pointer position over the viewport (drop target).
+    pub viewport_hover: Option<Pos2>,
+    /// Entity whose name is being edited inline in the hierarchy.
+    pub renaming: Option<(EntityId, String)>,
+    /// Copy buffer used when the system clipboard is unavailable.
+    pub clipboard: Option<String>,
+    /// Per-component value clipboard (component name, JSON).
+    pub component_clipboard: Option<(String, serde_json::Value)>,
+    /// Size of the egui screen in points (for dialogs).
+    pub screen: EVec2,
+    /// A scene-settings edit is in progress (one undo step per interaction).
+    pub inspector_world_editing: bool,
+    /// Tab focus/open requests, applied after the dock is drawn (panels
+    /// run while the dock is borrowed).
+    pub tab_requests: Vec<Tab>,
+    /// Tabs to close after the dock is drawn.
+    pub tab_close_requests: Vec<Tab>,
+    /// The full layout while the scene view is maximized.
+    pub maximized: Option<DockState<Tab>>,
+}
+
+/// Console filters.
+#[derive(Debug)]
+pub struct ConsoleState {
+    /// Show info messages.
+    pub info: bool,
+    /// Show warnings.
+    pub warn: bool,
+    /// Show errors.
+    pub error: bool,
+    /// Text filter.
+    pub filter: String,
+    /// Collapse identical consecutive messages.
+    pub collapse: bool,
+    /// Keep scrolled to the newest entry.
+    pub follow: bool,
+    /// Log sequence number the user has seen (the tab badge counts newer
+    /// errors only).
+    pub seen_seq: u64,
+}
+
+impl Default for ConsoleState {
+    fn default() -> Self {
+        Self {
+            info: true,
+            warn: true,
+            error: true,
+            filter: String::new(),
+            collapse: true,
+            follow: true,
+            seen_seq: 0,
+        }
+    }
+}
+
+/// Asset browser state.
+#[derive(Debug, Default)]
+pub struct AssetBrowserState {
+    /// Current folder ("" = project root).
+    pub dir: String,
+    /// Search text (searches the whole project when not empty).
+    pub filter: String,
+    /// Cached file list.
+    pub files: Vec<String>,
+    /// Cached folder list (including empty folders).
+    pub dirs: Vec<String>,
+    /// When the list was refreshed.
+    pub refreshed: Option<Instant>,
+    /// Selected file.
+    pub selected: Option<String>,
+    /// Tile size in points.
+    pub tile: f32,
+    /// List (true) or grid (false) view.
+    pub list_view: bool,
+}
+
+/// Hierarchy state.
+#[derive(Debug, Default)]
+pub struct HierarchyState {
+    /// Name/tag/component filter.
+    pub filter: String,
+    /// Anchor for Shift-click range selection.
+    pub anchor: Option<EntityId>,
+    /// Scroll the primary selection into view on the next frame.
+    pub reveal: bool,
+    /// Collapsed entities (everything else is expanded).
+    pub collapsed: std::collections::HashSet<EntityId>,
+    /// The hierarchy has keyboard focus (last clicked panel).
+    pub focused: bool,
+    /// Entities being dragged.
+    pub dragging: Option<Vec<EntityId>>,
+}
+
+/// Command palette state.
+#[derive(Debug, Default)]
+pub struct PaletteState {
+    /// Query text.
+    pub query: String,
+    /// Highlighted row.
+    pub index: usize,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            dock: default_layout(),
+            gizmo_mode: GizmoMode::Translate,
+            gizmo_space: GizmoSpace::World,
+            snap: false,
+            view: ViewOptions::default(),
+            scripts: BTreeMap::new(),
+            status: None,
+            toasts: Vec::new(),
+            dialog: None,
+            viewport_rect: Rect::from_min_size(Pos2::ZERO, EVec2::new(640.0, 480.0)),
+            viewport_pixels: (640, 480),
+            game_input: false,
+            drag: None,
+            hovered_axis: None,
+            press_axis: None,
+            primary_bounds: None,
+            inspector: InspectorState::default(),
+            actions: Vec::new(),
+            console: ConsoleState::default(),
+            assets: AssetBrowserState {
+                tile: 76.0,
+                ..Default::default()
+            },
+            hierarchy: HierarchyState::default(),
+            viewport_texture: None,
+            marquee: None,
+            prefs: Prefs::default(),
+            prefs_dirty: false,
+            palette: None,
+            frame_ms: 0.0,
+            dragging_asset: None,
+            viewport_hover: None,
+            renaming: None,
+            clipboard: None,
+            component_clipboard: None,
+            screen: EVec2::new(1280.0, 720.0),
+            inspector_world_editing: false,
+            tab_requests: Vec::new(),
+            tab_close_requests: Vec::new(),
+            maximized: None,
+        }
+    }
+}
+
+impl UiState {
+    /// Shows a status bar message.
+    pub fn status(&mut self, msg: impl Into<String>) {
+        self.status = Some((msg.into(), false, Instant::now()));
+    }
+
+    /// Shows an error in the status bar and as a toast.
+    pub fn error(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.toast(LogLevel::Error, msg.clone());
+        self.status = Some((msg, true, Instant::now()));
+    }
+
+    /// Shows a toast notification.
+    pub fn toast(&mut self, level: LogLevel, msg: impl Into<String>) {
+        let msg = msg.into();
+        // Repeated identical messages refresh the existing toast.
+        if let Some(t) = self
+            .toasts
+            .iter_mut()
+            .find(|t| t.text == msg && t.level == level)
+        {
+            t.at = Instant::now();
+            return;
+        }
+        self.toasts.push(Toast {
+            text: msg,
+            level,
+            at: Instant::now(),
+        });
+        if self.toasts.len() > 5 {
+            self.toasts.remove(0);
+        }
+    }
+
+    /// Reports an operation result: errors go to the status bar, successes
+    /// show `ok(&value)` when it is not empty.
+    pub fn report<T>(
+        &mut self,
+        r: Result<T, EditorError>,
+        ok: impl FnOnce(&T) -> String,
+    ) -> Option<T> {
+        match r {
+            Ok(v) => {
+                let msg = ok(&v);
+                if !msg.is_empty() {
+                    self.status(msg);
+                }
+                Some(v)
+            }
+            Err(e) => {
+                self.error(e.to_string());
+                None
+            }
+        }
+    }
+
+    /// Focuses (or opens) a dock tab once the current frame's dock has
+    /// been drawn.
+    pub fn focus_tab(&mut self, tab: Tab) {
+        self.tab_requests.push(tab);
+    }
+
+    /// Opens a tab (deferred like [`UiState::focus_tab`]).
+    pub fn open_tab(&mut self, tab: Tab) {
+        self.tab_requests.push(tab);
+    }
+
+    /// Applies deferred tab requests.
+    pub fn apply_tab_requests(&mut self) {
+        for t in std::mem::take(&mut self.tab_close_requests) {
+            let path = self
+                .dock
+                .iter_all_tabs()
+                .find(|(_, x)| **x == t)
+                .map(|(p, _)| p);
+            if let Some(path) = path {
+                self.dock.remove_tab(path);
+            }
+        }
+        for t in std::mem::take(&mut self.tab_requests) {
+            self.focus_tab_now(t);
+        }
+    }
+
+    fn focus_tab_now(&mut self, tab: Tab) {
+        let found = self
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == tab)
+            .map(|(p, _)| p);
+        if let Some(path) = found {
+            let _ = self.dock.set_active_tab(path);
+            self.dock.set_focused_node_and_surface(path.node_path());
+        } else {
+            self.open_tab_now(tab);
+        }
+    }
+
+    /// Opens a tab in a sensible place: scripts next to the scene view,
+    /// panels in the leaf that hosts the most similar panel.
+    fn open_tab_now(&mut self, tab: Tab) {
+        if self.dock.iter_all_tabs().any(|(_, t)| *t == tab) {
+            self.focus_tab_now(tab);
+            return;
+        }
+        let near = match &tab {
+            Tab::Script(_) | Tab::Scene => Some(Tab::Scene),
+            Tab::Inspector | Tab::World => Some(Tab::Inspector),
+            Tab::Assets | Tab::Console => Some(Tab::Console),
+            Tab::Hierarchy => None,
+        };
+        let target = near.and_then(|n| {
+            self.dock
+                .iter_all_tabs()
+                .find(|(_, t)| **t == n || matches!((&n, t), (Tab::Scene, Tab::Script(_))))
+                .map(|(p, _)| p.node_path())
+        });
+        match target {
+            Some(node) => {
+                if let Ok(leaf) = self.dock.leaf_mut(node) {
+                    leaf.append_tab(tab.clone());
+                }
+                self.focus_tab_now(tab);
+            }
+            None => {
+                // No related panel is open: dock it on its usual side of the
+                // scene view (hierarchy left, inspector right, assets and
+                // console below) instead of in whatever leaf comes first.
+                let scene = self
+                    .dock
+                    .iter_all_tabs()
+                    .find(|(_, t)| matches!(t, Tab::Scene | Tab::Script(_)))
+                    .map(|(p, _)| p.node_path())
+                    .filter(|p| p.surface == egui_dock::SurfaceIndex::main());
+                match scene {
+                    Some(np) => {
+                        let tree = self.dock.main_surface_mut();
+                        let tabs = vec![tab.clone()];
+                        let _ = match &tab {
+                            Tab::Hierarchy => tree.split_left(np.node, 0.2, tabs),
+                            Tab::Inspector | Tab::World => tree.split_right(np.node, 0.75, tabs),
+                            _ => tree.split_below(np.node, 0.7, tabs),
+                        };
+                        self.focus_tab_now(tab);
+                    }
+                    None => self.dock.push_to_first_leaf(tab),
+                }
+            }
+        }
+    }
+
+    /// Maximizes the scene view (hiding every other panel) or restores the
+    /// previous layout.
+    pub fn toggle_maximize(&mut self) {
+        match self.maximized.take() {
+            Some(layout) => self.dock = layout,
+            None => {
+                let full = std::mem::replace(&mut self.dock, DockState::new(vec![Tab::Scene]));
+                self.maximized = Some(full);
+            }
+        }
+    }
+
+    /// Resets the dock layout (keeping open script tabs).
+    pub fn reset_layout(&mut self) {
+        let scripts: Vec<Tab> = self
+            .dock
+            .iter_all_tabs()
+            .filter(|(_, t)| matches!(t, Tab::Script(_)))
+            .map(|(_, t)| t.clone())
+            .collect();
+        self.dock = default_layout();
+        for s in scripts {
+            self.open_tab_now(s);
+        }
+    }
+
+    /// Is any tab of this kind open?
+    pub fn has_tab(&self, tab: &Tab) -> bool {
+        self.dock.iter_all_tabs().any(|(_, t)| t == tab)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_layout_has_every_panel() {
+        let ui = UiState::default();
+        for t in [
+            Tab::Scene,
+            Tab::Hierarchy,
+            Tab::Inspector,
+            Tab::World,
+            Tab::Assets,
+            Tab::Console,
+        ] {
+            assert!(ui.has_tab(&t), "{t:?} in the default layout");
+        }
+    }
+
+    #[test]
+    fn open_tab_puts_scripts_next_to_scene_and_dedups() {
+        let mut ui = UiState::default();
+        ui.open_tab(Tab::Script("scripts/a.spk".into()));
+        ui.open_tab(Tab::Script("scripts/a.spk".into()));
+        ui.apply_tab_requests();
+        let count = ui
+            .dock
+            .iter_all_tabs()
+            .filter(|(_, t)| matches!(t, Tab::Script(_)))
+            .count();
+        assert_eq!(count, 1);
+        let scene_node = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == Tab::Scene)
+            .unwrap()
+            .0
+            .node_path();
+        let script_node = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| matches!(t, Tab::Script(_)))
+            .unwrap()
+            .0
+            .node_path();
+        assert_eq!(scene_node, script_node);
+    }
+
+    #[test]
+    fn closed_panels_reopen_and_layout_resets() {
+        let mut ui = UiState::default();
+        let (path, _) = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == Tab::Console)
+            .unwrap();
+        ui.dock.remove_tab(path);
+        assert!(!ui.has_tab(&Tab::Console));
+        ui.focus_tab(Tab::Console);
+        ui.apply_tab_requests();
+        assert!(ui.has_tab(&Tab::Console));
+        ui.open_tab(Tab::Script("scripts/b.spk".into()));
+        ui.apply_tab_requests();
+        ui.reset_layout();
+        assert!(ui.has_tab(&Tab::Script("scripts/b.spk".into())));
+    }
+
+    #[test]
+    fn reopened_hierarchy_docks_left_of_the_scene() {
+        let mut ui = UiState::default();
+        let (path, _) = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == Tab::Hierarchy)
+            .unwrap();
+        ui.dock.remove_tab(path);
+        ui.focus_tab(Tab::Hierarchy);
+        ui.apply_tab_requests();
+        let h = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == Tab::Hierarchy)
+            .unwrap()
+            .0
+            .node_path();
+        let i = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == Tab::Inspector)
+            .unwrap()
+            .0
+            .node_path();
+        assert_ne!(h, i, "not stacked into the inspector panel");
+    }
+
+    #[test]
+    fn maximize_round_trips_the_layout() {
+        let mut ui = UiState::default();
+        ui.toggle_maximize();
+        assert!(ui.has_tab(&Tab::Scene) && !ui.has_tab(&Tab::Inspector));
+        ui.toggle_maximize();
+        assert!(ui.has_tab(&Tab::Inspector) && ui.maximized.is_none());
+    }
+
+    #[test]
+    fn prefs_sanitize_and_recent() {
+        let mut p = Prefs {
+            ui_scale: f32::NAN,
+            camera_speed: 1e9,
+            ..Default::default()
+        };
+        p.sanitize();
+        assert_eq!(p.ui_scale, 1.0);
+        assert_eq!(p.camera_speed, 50.0);
+        let dir = tempfile::tempdir().unwrap();
+        p.touch_recent(dir.path());
+        p.touch_recent(dir.path());
+        assert_eq!(p.recent_projects.len(), 1);
+    }
+
+    #[test]
+    fn session_round_trips_through_json() {
+        let s = ProjectSession {
+            layout: Some(default_layout()),
+            camera: Some([1.0, 2.0, 3.0, 0.5, 0.2, 10.0]),
+            view: ViewOptions::default(),
+            asset_dir: "scripts".into(),
+        };
+        let text = ron::to_string(&s).unwrap();
+        let back: ProjectSession = ron::from_str(&text).unwrap();
+        assert_eq!(back.asset_dir, "scripts");
+        assert!(back.layout.is_some());
+    }
+}

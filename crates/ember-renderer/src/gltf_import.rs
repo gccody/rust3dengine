@@ -4,15 +4,24 @@
 //! caller-supplied loader so shipped games can read them from a packed asset bundle. Data URIs
 //! (`data:...;base64,`) are decoded internally. All malformed input is reported as
 //! [`RenderError::Gltf`] (or [`RenderError::ImageDecode`] for broken textures); nothing panics.
+//!
+//! Besides geometry and materials the importer reads vertex colors (`COLOR_0`),
+//! `KHR_texture_transform`, skins (joints, inverse bind matrices and up to eight weighted
+//! influences per vertex, reduced to the four strongest), morph targets and animation
+//! channels. Animation data is returned raw ([`GltfAnimation`]): the renderer does not play
+//! animations, and keeping the decoded keyframes plain lets the runtime validate and sample them
+//! with its own animation library. A skin that cannot be used (non-finite or singular inverse
+//! bind matrices, vertices referencing joints the skin does not have) is reported and ignored,
+//! so the mesh still renders, in its bind pose.
 
 use std::collections::HashMap;
 
-use glam::{Quat, Vec2, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::error::RenderError;
-use crate::frame::AlphaMode;
+use crate::frame::{AlphaMode, UvTransform};
 use crate::image_data::{Rgba8Image, decode_base64, decode_rgba8_limited};
-use crate::mesh::{MeshData, Vertex};
+use crate::mesh::{MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
 
 /// Upper bound (1 GiB) on the memory a single import may allocate: external/data-URI buffers, decoded
 /// textures and mesh data together. Imports that would exceed it fail with
@@ -76,6 +85,9 @@ pub struct GltfMaterial {
     pub double_sided: bool,
     /// `alphaMode` (`MASK` keeps `alphaCutoff`, default 0.5).
     pub alpha_mode: AlphaMode,
+    /// `KHR_texture_transform` of each texture slot (base color, metallic-roughness, normal,
+    /// occlusion, emissive).
+    pub uv_transforms: [UvTransform; 5],
 }
 
 impl Default for GltfMaterial {
@@ -97,6 +109,7 @@ impl Default for GltfMaterial {
             emissive_texture: None,
             double_sided: false,
             alpha_mode: AlphaMode::Opaque,
+            uv_transforms: [UvTransform::IDENTITY; 5],
         }
     }
 }
@@ -134,6 +147,72 @@ pub struct GltfNode {
     pub scale: Vec3,
     /// Index into [`GltfScene::meshes`].
     pub mesh: Option<usize>,
+    /// Index into [`GltfScene::skins`] when the node's mesh is skinned with a usable skin.
+    pub skin: Option<usize>,
+    /// Default morph-target weights of the node's mesh (node `weights`, else mesh
+    /// `weights`, else zeros; empty without morph targets).
+    pub weights: Vec<f32>,
+}
+
+/// A skin: the joint nodes and their inverse bind matrices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfSkin {
+    /// Skin name (may be empty).
+    pub name: String,
+    /// Joint node indices; vertex `JOINTS` index into this list.
+    pub joints: Vec<usize>,
+    /// One inverse bind matrix per joint (identity when the file has none).
+    pub inverse_bind_matrices: Vec<Mat4>,
+    /// Optional skeleton root node.
+    pub skeleton: Option<usize>,
+}
+
+/// The node property an animation channel targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GltfAnimationPath {
+    /// `translation` (3 floats per element).
+    Translation,
+    /// `rotation` (4 floats per element, x y z w).
+    Rotation,
+    /// `scale` (3 floats per element).
+    Scale,
+    /// `weights` (one float per morph target per element).
+    Weights,
+}
+
+/// Keyframe interpolation of an animation sampler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GltfInterpolation {
+    /// `STEP`.
+    Step,
+    /// `LINEAR`.
+    Linear,
+    /// `CUBICSPLINE` (in-tangent, value, out-tangent per keyframe).
+    CubicSpline,
+}
+
+/// One animation channel with its decoded sampler data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfChannel {
+    /// Target node index.
+    pub node: usize,
+    /// Animated property.
+    pub path: GltfAnimationPath,
+    /// Interpolation mode.
+    pub interpolation: GltfInterpolation,
+    /// Keyframe times in seconds.
+    pub times: Vec<f32>,
+    /// Output values, flattened (normalized integer outputs are converted to floats).
+    pub values: Vec<f32>,
+}
+
+/// A glTF animation (one clip).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfAnimation {
+    /// Animation name (falls back to `animation{index}`).
+    pub name: String,
+    /// Channels in document order.
+    pub channels: Vec<GltfChannel>,
 }
 
 /// Fully parsed glTF document.
@@ -148,6 +227,28 @@ pub struct GltfScene {
     /// Decoded textures referenced by materials. A glTF image used both as color and as data
     /// appears twice (once per color space).
     pub textures: Vec<GltfTexture>,
+    /// Skins in document order.
+    pub skins: Vec<GltfSkin>,
+    /// Animations in document order.
+    pub animations: Vec<GltfAnimation>,
+    /// Problems that did not fail the import (ignored skins, ...), for user-facing logs.
+    pub warnings: Vec<String>,
+}
+
+/// What [`parse_gltf_with_options`] decodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// Decode texture images. CPU-only consumers (node structure, animation clips) skip
+    /// this, the most expensive part of an import; materials then reference no textures.
+    pub decode_textures: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            decode_textures: true,
+        }
+    }
 }
 
 /// Parses a `.gltf` (JSON) or `.glb` document.
@@ -161,7 +262,16 @@ pub fn parse_gltf(
     bytes: &[u8],
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<GltfScene, RenderError> {
-    parse_gltf_with_budget(bytes, loader, MAX_IMPORT_BYTES)
+    parse_gltf_with_budget(bytes, loader, MAX_IMPORT_BYTES, ParseOptions::default())
+}
+
+/// [`parse_gltf`] with [`ParseOptions`] (e.g. without decoding textures).
+pub fn parse_gltf_with_options(
+    bytes: &[u8],
+    loader: &dyn Fn(&str) -> Option<Vec<u8>>,
+    options: ParseOptions,
+) -> Result<GltfScene, RenderError> {
+    parse_gltf_with_budget(bytes, loader, MAX_IMPORT_BYTES, options)
 }
 
 /// [`parse_gltf`] with an explicit memory budget in bytes.
@@ -169,6 +279,7 @@ pub(crate) fn parse_gltf_with_budget(
     bytes: &[u8],
     loader: &dyn Fn(&str) -> Option<Vec<u8>>,
     budget_bytes: u64,
+    options: ParseOptions,
 ) -> Result<GltfScene, RenderError> {
     let gltf = gltf::Gltf::from_slice(bytes)?;
     let document = &gltf.document;
@@ -195,6 +306,9 @@ pub(crate) fn parse_gltf_with_budget(
      -> Result<Option<usize>, RenderError> {
         if tex_coord != 0 {
             log::warn!("glTF texture uses TEXCOORD_{tex_coord}; only set 0 is supported");
+        }
+        if !options.decode_textures {
+            return Ok(None);
         }
         let image = texture.source();
         let key = (image.index(), srgb);
@@ -239,9 +353,11 @@ pub(crate) fn parse_gltf_with_budget(
         };
         if let Some(info) = pbr.base_color_texture() {
             m.base_color_texture = texture_index(info.texture(), true, info.tex_coord())?;
+            m.uv_transforms[0] = info_transform(&info);
         }
         if let Some(info) = pbr.metallic_roughness_texture() {
             m.metallic_roughness_texture = texture_index(info.texture(), false, info.tex_coord())?;
+            m.uv_transforms[1] = info_transform(&info);
         }
         if let Some(normal) = material.normal_texture() {
             m.normal_scale = if normal.scale().is_finite() {
@@ -250,13 +366,24 @@ pub(crate) fn parse_gltf_with_budget(
                 1.0
             };
             m.normal_texture = texture_index(normal.texture(), false, normal.tex_coord())?;
+            m.uv_transforms[2] = extension_transform(
+                normal
+                    .extensions()
+                    .and_then(|e| e.get("KHR_texture_transform")),
+            );
         }
         if let Some(occlusion) = material.occlusion_texture() {
             m.occlusion_strength = finite_unit(occlusion.strength(), 1.0);
             m.occlusion_texture = texture_index(occlusion.texture(), false, occlusion.tex_coord())?;
+            m.uv_transforms[3] = extension_transform(
+                occlusion
+                    .extensions()
+                    .and_then(|e| e.get("KHR_texture_transform")),
+            );
         }
         if let Some(info) = material.emissive_texture() {
             m.emissive_texture = texture_index(info.texture(), true, info.tex_coord())?;
+            m.uv_transforms[4] = info_transform(&info);
         }
         materials.push(m);
     }
@@ -279,13 +406,332 @@ pub(crate) fn parse_gltf_with_budget(
         meshes.push(primitives);
     }
 
-    let nodes = read_nodes(document)?;
+    let skins = read_skins(document, &buffer_data, &mut budget)?;
+    let animations = read_animations(document, &buffer_data, &mut budget)?;
+    let mut nodes = read_nodes(document)?;
+    let mut warnings = Vec::new();
+    resolve_skins_and_weights(document, &mut nodes, &meshes, &skins, &mut warnings);
     Ok(GltfScene {
         nodes,
         meshes,
         materials,
         textures,
+        skins,
+        animations,
+        warnings,
     })
+}
+
+/// Builds a [`UvTransform`] from `KHR_texture_transform` values, replacing non-finite
+/// components with the identity's.
+fn uv_transform(
+    offset: [f32; 2],
+    rotation: f32,
+    scale: [f32; 2],
+    tex_coord: Option<u32>,
+) -> UvTransform {
+    if let Some(set) = tex_coord.filter(|&s| s != 0) {
+        log::warn!("KHR_texture_transform selects TEXCOORD_{set}; only set 0 is supported");
+    }
+    let finite2 = |v: [f32; 2], fallback: Vec2| {
+        let v = Vec2::from(v);
+        if v.is_finite() { v } else { fallback }
+    };
+    UvTransform {
+        offset: finite2(offset, Vec2::ZERO),
+        rotation: if rotation.is_finite() { rotation } else { 0.0 },
+        scale: finite2(scale, Vec2::ONE),
+    }
+}
+
+/// The `KHR_texture_transform` of a standard texture info (identity when absent).
+fn info_transform(info: &gltf::texture::Info<'_>) -> UvTransform {
+    info.texture_transform().map_or(UvTransform::IDENTITY, |t| {
+        uv_transform(t.offset(), t.rotation(), t.scale(), t.tex_coord())
+    })
+}
+
+/// The `KHR_texture_transform` of a normal or occlusion texture, read from its raw extension
+/// map (the `gltf` crate only exposes the typed extension on standard texture infos).
+fn extension_transform(ext: Option<&gltf::json::Value>) -> UvTransform {
+    let Some(ext) = ext else {
+        return UvTransform::IDENTITY;
+    };
+    let pair = |key: &str, fallback: [f32; 2]| -> [f32; 2] {
+        ext.get(key)
+            .and_then(gltf::json::Value::as_array)
+            .filter(|a| a.len() == 2)
+            .and_then(|a| Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32]))
+            .unwrap_or(fallback)
+    };
+    let rotation = ext
+        .get("rotation")
+        .and_then(gltf::json::Value::as_f64)
+        .map_or(0.0, |r| r as f32);
+    let tex_coord = ext
+        .get("texCoord")
+        .and_then(gltf::json::Value::as_u64)
+        .map(|t| u32::try_from(t).unwrap_or(u32::MAX));
+    uv_transform(
+        pair("offset", [0.0, 0.0]),
+        rotation,
+        pair("scale", [1.0, 1.0]),
+        tex_coord,
+    )
+}
+
+/// Reduces a vertex's joint influences to the four strongest and normalizes their weights to
+/// sum to one. Non-finite and negative weights count as zero and repeated joints are merged.
+/// A vertex without any positive weight gets all-zero weights (it stays in its bind pose).
+pub(crate) fn normalize_influences(influences: &mut Vec<(u16, f32)>) -> SkinVertex {
+    for (_, w) in influences.iter_mut() {
+        if !w.is_finite() || *w < 0.0 {
+            *w = 0.0;
+        }
+    }
+    influences.sort_by_key(|(j, _)| *j);
+    influences.dedup_by(|b, a| {
+        if a.0 == b.0 {
+            a.1 += b.1;
+            true
+        } else {
+            false
+        }
+    });
+    // Strongest first; ties keep the lower joint index (deterministic).
+    influences.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    influences.truncate(4);
+    let total: f32 = influences.iter().map(|(_, w)| w).sum();
+    let mut out = SkinVertex::default();
+    if !(total > 1e-8 && total.is_finite()) {
+        return out;
+    }
+    for (slot, (j, w)) in influences.iter().enumerate() {
+        out.joints[slot] = *j;
+        out.weights[slot] = w / total;
+    }
+    out
+}
+
+/// Reads every skin. Inverse bind matrices are checked for count; their values are checked
+/// by [`skin_problem`] when nodes are resolved.
+fn read_skins<'a, 's, F>(
+    document: &'a gltf::Document,
+    buffer_data: &F,
+    budget: &mut Budget,
+) -> Result<Vec<GltfSkin>, RenderError>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    let mut skins = Vec::new();
+    for skin in document.skins() {
+        let what = format!("skin {}", skin.index());
+        let joints: Vec<usize> = skin.joints().map(|n| n.index()).collect();
+        budget.charge(joints.len() as u64 * (8 + 64), &what)?;
+        let inverse_bind_matrices = match skin.inverse_bind_matrices() {
+            None => vec![Mat4::IDENTITY; joints.len()],
+            // A count mismatch makes the skin unusable (see `skin_problem`) without failing
+            // the import: the meshes still render, unskinned.
+            Some(accessor) if accessor.count() != joints.len() => {
+                budget.charge(accessor.count() as u64 * 64, &what)?;
+                gltf::accessor::Iter::<[[f32; 4]; 4]>::new(accessor, buffer_data.clone())
+                    .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+                    .unwrap_or_default()
+            }
+            Some(accessor) => {
+                let matrices: Vec<Mat4> =
+                    gltf::accessor::Iter::<[[f32; 4]; 4]>::new(accessor, buffer_data.clone())
+                        .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+                        .unwrap_or_default();
+                if matrices.len() != joints.len() {
+                    return Err(RenderError::Gltf(format!(
+                        "{what}: inverse bind matrix data is truncated"
+                    )));
+                }
+                matrices
+            }
+        };
+        skins.push(GltfSkin {
+            name: skin.name().unwrap_or_default().to_owned(),
+            joints,
+            inverse_bind_matrices,
+            skeleton: skin.skeleton().map(|n| n.index()),
+        });
+    }
+    Ok(skins)
+}
+
+/// Why a skin cannot be used, if it cannot: no joints, too many joints, or an inverse bind
+/// matrix that is not finite or not invertible.
+pub fn skin_problem(skin: &GltfSkin) -> Option<String> {
+    if skin.joints.is_empty() {
+        return Some("it has no joints".into());
+    }
+    if skin.joints.len() > usize::from(u16::MAX) + 1 {
+        return Some(format!("it has {} joints (limit 65536)", skin.joints.len()));
+    }
+    if skin.inverse_bind_matrices.len() != skin.joints.len() {
+        return Some(format!(
+            "it has {} inverse bind matrices for {} joints",
+            skin.inverse_bind_matrices.len(),
+            skin.joints.len()
+        ));
+    }
+    for (i, m) in skin.inverse_bind_matrices.iter().enumerate() {
+        if !m.is_finite() {
+            return Some(format!("inverse bind matrix {i} is not finite"));
+        }
+        let det = m.determinant();
+        if !(det.is_finite() && det.abs() > 1e-12) {
+            return Some(format!("inverse bind matrix {i} is not invertible"));
+        }
+    }
+    None
+}
+
+/// Assigns usable skins and default morph weights to nodes. Skins that fail
+/// [`skin_problem`], or whose joint list is shorter than the joint indices used by the
+/// node's mesh, are reported and left unassigned (the mesh renders in its bind pose).
+fn resolve_skins_and_weights(
+    document: &gltf::Document,
+    nodes: &mut [GltfNode],
+    meshes: &[Vec<GltfPrimitive>],
+    skins: &[GltfSkin],
+    warnings: &mut Vec<String>,
+) {
+    for gnode in document.nodes() {
+        let Some(node) = nodes.get_mut(gnode.index()) else {
+            continue;
+        };
+        let primitives = node.mesh.and_then(|m| meshes.get(m));
+        // Morph weights: node > mesh > zeros, sized to the target count.
+        let targets = primitives
+            .and_then(|p| p.iter().map(|p| p.mesh.morph_targets.len()).max())
+            .unwrap_or(0);
+        if targets > 0 {
+            let defaults = gnode
+                .weights()
+                .or_else(|| gnode.mesh().and_then(|m| m.weights()))
+                .unwrap_or(&[]);
+            let mut weights: Vec<f32> = defaults
+                .iter()
+                .map(|w| if w.is_finite() { *w } else { 0.0 })
+                .collect();
+            weights.resize(targets, 0.0);
+            node.weights = weights;
+        }
+        let (Some(skin_index), Some(primitives)) = (gnode.skin().map(|s| s.index()), primitives)
+        else {
+            continue;
+        };
+        let Some(skin) = skins.get(skin_index) else {
+            continue;
+        };
+        if let Some(problem) = skin_problem(skin) {
+            let message = format!(
+                "node '{}': skin {skin_index} ignored because {problem}; the mesh renders unskinned",
+                node.name
+            );
+            log::warn!("glTF {message}");
+            warnings.push(message);
+            continue;
+        }
+        let max_joint = primitives
+            .iter()
+            .filter_map(|p| p.mesh.skin.as_ref())
+            .flat_map(|s| s.iter())
+            .flat_map(|v| {
+                v.joints
+                    .iter()
+                    .zip(v.weights)
+                    .filter(|(_, w)| *w > 0.0)
+                    .map(|(j, _)| usize::from(*j))
+            })
+            .max();
+        if let Some(max) = max_joint
+            && max >= skin.joints.len()
+        {
+            let message = format!(
+                "node '{}': vertices use joint {max} but skin {skin_index} has {} joints; the mesh renders unskinned",
+                node.name,
+                skin.joints.len()
+            );
+            log::warn!("glTF {message}");
+            warnings.push(message);
+            continue;
+        }
+        node.skin = Some(skin_index);
+    }
+}
+
+/// Reads every animation channel's keyframes.
+fn read_animations<'a, 's, F>(
+    document: &'a gltf::Document,
+    buffer_data: &F,
+    budget: &mut Budget,
+) -> Result<Vec<GltfAnimation>, RenderError>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    use gltf::animation::util::ReadOutputs;
+    let mut animations = Vec::new();
+    for animation in document.animations() {
+        let name = animation
+            .name()
+            .map_or_else(|| format!("animation{}", animation.index()), str::to_owned);
+        let mut channels = Vec::new();
+        for channel in animation.channels() {
+            let what = format!("animation '{name}' channel {}", channel.index());
+            let sampler = channel.sampler();
+            let input = sampler.input();
+            let output = sampler.output();
+            let floats = input.count() as u64
+                + output.count() as u64 * output.dimensions().multiplicity() as u64;
+            budget.charge(floats * 4, &what)?;
+            let reader = channel.reader(buffer_data.clone());
+            let times: Vec<f32> = reader
+                .read_inputs()
+                .ok_or_else(|| RenderError::Gltf(format!("{what}: missing keyframe times")))?
+                .collect();
+            let (path, values): (GltfAnimationPath, Vec<f32>) = match reader.read_outputs() {
+                Some(ReadOutputs::Translations(it)) => {
+                    (GltfAnimationPath::Translation, it.flatten().collect())
+                }
+                Some(ReadOutputs::Rotations(it)) => (
+                    GltfAnimationPath::Rotation,
+                    it.into_f32().flatten().collect(),
+                ),
+                Some(ReadOutputs::Scales(it)) => (GltfAnimationPath::Scale, it.flatten().collect()),
+                Some(ReadOutputs::MorphTargetWeights(it)) => {
+                    (GltfAnimationPath::Weights, it.into_f32().collect())
+                }
+                None => {
+                    return Err(RenderError::Gltf(format!(
+                        "{what}: missing keyframe values"
+                    )));
+                }
+            };
+            if times.len() != input.count() {
+                return Err(RenderError::Gltf(format!(
+                    "{what}: keyframe time data is truncated"
+                )));
+            }
+            let interpolation = match sampler.interpolation() {
+                gltf::animation::Interpolation::Step => GltfInterpolation::Step,
+                gltf::animation::Interpolation::Linear => GltfInterpolation::Linear,
+                gltf::animation::Interpolation::CubicSpline => GltfInterpolation::CubicSpline,
+            };
+            channels.push(GltfChannel {
+                node: channel.target().node().index(),
+                path,
+                interpolation,
+                times,
+                values,
+            });
+        }
+        animations.push(GltfAnimation { name, channels });
+    }
+    Ok(animations)
 }
 
 fn finite_unit(v: f32, fallback: f32) -> f32 {
@@ -482,6 +928,11 @@ where
         (gltf::Semantic::Normals, "NORMAL"),
         (gltf::Semantic::TexCoords(0), "TEXCOORD_0"),
         (gltf::Semantic::Tangents, "TANGENT"),
+        (gltf::Semantic::Colors(0), "COLOR_0"),
+        (gltf::Semantic::Joints(0), "JOINTS_0"),
+        (gltf::Semantic::Weights(0), "WEIGHTS_0"),
+        (gltf::Semantic::Joints(1), "JOINTS_1"),
+        (gltf::Semantic::Weights(1), "WEIGHTS_1"),
     ] {
         if let Some(accessor) = primitive.get(&semantic)
             && accessor.count() != count
@@ -496,9 +947,31 @@ where
     let vertex_size = size_of::<Vertex>() as u64;
     // Raw attribute arrays + interleaved vertices, raw + triangulated indices, and the
     // unwelded copy made when flat normals must be generated.
-    let mut needed = count as u64 * (12 + 12 + 8 + 16 + vertex_size) + index_count * 4 * 4;
+    let targets = primitive.morph_targets().len();
+    if targets > MAX_MORPH_TARGETS {
+        return Err(RenderError::Gltf(format!(
+            "{label}: {targets} morph targets (limit {MAX_MORPH_TARGETS})"
+        )));
+    }
+    for (i, target) in primitive.morph_targets().enumerate() {
+        for accessor in [target.positions(), target.normals(), target.tangents()]
+            .into_iter()
+            .flatten()
+        {
+            if accessor.count() != count {
+                return Err(RenderError::Gltf(format!(
+                    "{label}: morph target {i} has {} elements but POSITION has {count}",
+                    accessor.count()
+                )));
+            }
+        }
+    }
+    // Raw colors, joints and weights (two sets) plus the skin stream, and per morph target
+    // raw + stored position and normal deltas.
+    let extra = 16 + 2 * (8 + 16) + 24 + targets as u64 * 4 * 12;
+    let mut needed = count as u64 * (12 + 12 + 8 + 16 + vertex_size + extra) + index_count * 4 * 4;
     if primitive.get(&gltf::Semantic::Normals).is_none() {
-        needed += index_count * 3 * vertex_size;
+        needed += index_count * 3 * (vertex_size + 24 + targets as u64 * 12);
     }
     budget.charge(needed, label)?;
 
@@ -540,6 +1013,12 @@ where
     if let Some(t) = &tangents {
         check_len("TANGENT", t.len())?;
     }
+    let colors: Option<Vec<[f32; 4]>> = reader.read_colors(0).map(|c| c.into_rgba_f32().collect());
+    if let Some(c) = &colors {
+        check_len("COLOR_0", c.len())?;
+    }
+    let skin = read_skin_attributes(&reader, count, label)?;
+    let morph_targets = read_morph_targets(&reader, count, label)?;
 
     let raw_indices: Vec<u32> = match reader.read_indices() {
         Some(indices) => {
@@ -571,10 +1050,22 @@ where
                 .map_or(Vec3::Y, |n| Vec3::from(n[i]).normalize_or(Vec3::Y));
             let uv = uvs.as_ref().map_or(Vec2::ZERO, |t| Vec2::from(t[i]));
             let uv = if uv.is_finite() { uv } else { Vec2::ZERO };
-            Vertex::new(Vec3::from(positions[i]), normal, uv)
+            let mut v = Vertex::new(Vec3::from(positions[i]), normal, uv);
+            if let Some(c) = &colors {
+                v.color = c[i].map(|c| {
+                    if c.is_finite() {
+                        c.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    }
+                });
+            }
+            v
         })
         .collect();
     let mut mesh = MeshData::new(vertices, indices);
+    mesh.skin = skin;
+    mesh.morph_targets = morph_targets;
     let tangents_valid = tangents.as_ref().is_some_and(|t| {
         t.iter()
             .all(|t| t.iter().all(|c| c.is_finite()) && Vec3::from_slice(&t[..3]).length() > 1e-6)
@@ -602,6 +1093,102 @@ where
     mesh.validate()
         .map_err(|e| RenderError::Gltf(format!("{label}: {e}")))?;
     Ok(Some(mesh))
+}
+
+/// Reads `JOINTS_n` / `WEIGHTS_n` (sets 0 and 1) and reduces them to four normalized
+/// influences per vertex. `None` when the primitive is not skinned.
+fn read_skin_attributes<'a, 's, F>(
+    reader: &gltf::mesh::Reader<'a, 's, F>,
+    count: usize,
+    label: &str,
+) -> Result<Option<Vec<SkinVertex>>, RenderError>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    let mut sets: Vec<(Vec<[u16; 4]>, Vec<[f32; 4]>)> = Vec::new();
+    for set in 0..2 {
+        match (reader.read_joints(set), reader.read_weights(set)) {
+            (Some(joints), Some(weights)) => {
+                let joints: Vec<[u16; 4]> = joints.into_u16().collect();
+                let weights: Vec<[f32; 4]> = weights.into_f32().collect();
+                if joints.len() != count || weights.len() != count {
+                    return Err(RenderError::Gltf(format!(
+                        "{label}: JOINTS_{set}/WEIGHTS_{set} have {}/{} elements but POSITION has {count}",
+                        joints.len(),
+                        weights.len()
+                    )));
+                }
+                sets.push((joints, weights));
+            }
+            (None, None) => break,
+            _ => {
+                log::warn!(
+                    "{label}: JOINTS_{set} without WEIGHTS_{set} (or the reverse) is ignored"
+                );
+                break;
+            }
+        }
+    }
+    if sets.is_empty() {
+        return Ok(None);
+    }
+    let mut influences = Vec::with_capacity(8);
+    let mut unbound = 0usize;
+    let skin = (0..count)
+        .map(|i| {
+            influences.clear();
+            for (joints, weights) in &sets {
+                influences.extend(joints[i].iter().copied().zip(weights[i]));
+            }
+            let v = normalize_influences(&mut influences);
+            if v.weights == [0.0; 4] {
+                unbound += 1;
+            }
+            v
+        })
+        .collect();
+    if unbound > 0 {
+        log::warn!("{label}: {unbound} vertices have no joint weight and stay in the bind pose");
+    }
+    Ok(Some(skin))
+}
+
+/// Reads the position and normal deltas of every morph target.
+fn read_morph_targets<'a, 's, F>(
+    reader: &gltf::mesh::Reader<'a, 's, F>,
+    count: usize,
+    label: &str,
+) -> Result<Vec<MorphTarget>, RenderError>
+where
+    F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
+{
+    let mut targets = Vec::new();
+    for (i, (positions, normals, _tangents)) in reader.read_morph_targets().enumerate() {
+        let positions: Vec<[f32; 3]> = positions.map(Iterator::collect).unwrap_or_default();
+        let positions = if positions.is_empty() {
+            vec![[0.0; 3]; count]
+        } else {
+            positions
+        };
+        let normals: Vec<[f32; 3]> = normals.map(Iterator::collect).unwrap_or_default();
+        if positions.len() != count || !(normals.is_empty() || normals.len() == count) {
+            return Err(RenderError::Gltf(format!(
+                "{label}: morph target {i} does not have one delta per vertex"
+            )));
+        }
+        if positions
+            .iter()
+            .chain(&normals)
+            .flatten()
+            .any(|c| !c.is_finite())
+        {
+            return Err(RenderError::Gltf(format!(
+                "{label}: morph target {i} contains non-finite values"
+            )));
+        }
+        targets.push(MorphTarget { positions, normals });
+    }
+    Ok(targets)
 }
 
 /// Converts strips and fans into triangle lists.
@@ -706,6 +1293,8 @@ fn read_nodes(document: &gltf::Document) -> Result<Vec<GltfNode>, RenderError> {
             rotation,
             scale: if scale.is_finite() { scale } else { Vec3::ONE },
             mesh: node.mesh().map(|m| m.index()),
+            skin: None,
+            weights: Vec::new(),
         });
     }
     Ok(nodes)
@@ -783,6 +1372,7 @@ mod tests {
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: [2.0, 2.0, 2.0],
             children: vec![],
+            ..GlbNode::default()
         });
         let root = b.add_node(GlbNode {
             name: "Root".into(),
@@ -1200,10 +1790,11 @@ mod tests {
         }
         let glb = b.to_glb().unwrap();
         // 4 MiB per decoded texture: 10 MiB fits two, the third fails.
-        let err = parse_gltf_with_budget(&glb, &no_loader, 10 << 20).unwrap_err();
+        let err = parse_gltf_with_budget(&glb, &no_loader, 10 << 20, ParseOptions::default())
+            .unwrap_err();
         assert!(matches!(err, RenderError::LimitExceeded(_)), "{err}");
         assert_eq!(
-            parse_gltf_with_budget(&glb, &no_loader, 64 << 20)
+            parse_gltf_with_budget(&glb, &no_loader, 64 << 20, ParseOptions::default())
                 .unwrap()
                 .textures
                 .len(),
@@ -1337,5 +1928,326 @@ mod tests {
         let scene = parse_gltf(json.as_bytes(), &no_loader).unwrap();
         assert_eq!(scene.materials[0].alpha_mode, AlphaMode::Mask(0.5));
         assert_eq!(scene.materials[1].alpha_mode, AlphaMode::Mask(1.0));
+    }
+
+    #[test]
+    fn rigged_model_imports_skin_colors_and_animations() {
+        use crate::samples::{ARM_NODES, rigged_arm_glb};
+        let scene = parse_gltf(&rigged_arm_glb().unwrap(), &no_loader).unwrap();
+        let (bones, mesh_node, root) = ARM_NODES;
+        assert_eq!(scene.skins.len(), 1);
+        let skin = &scene.skins[0];
+        assert_eq!(skin.joints, bones.to_vec());
+        assert!(
+            skin.inverse_bind_matrices[1]
+                .abs_diff_eq(Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)), 1e-6)
+        );
+        assert_eq!(scene.nodes[mesh_node].skin, Some(0));
+        assert_eq!(scene.nodes[mesh_node].parent, Some(root));
+        assert_eq!(scene.nodes[bones[1]].parent, Some(bones[0]));
+        let mesh = &scene.meshes[0][0].mesh;
+        let weights = mesh.skin.as_ref().unwrap();
+        assert_eq!(weights.len(), mesh.vertices.len());
+        assert!(
+            weights
+                .iter()
+                .all(|w| (w.weights.iter().sum::<f32>() - 1.0).abs() < 1e-5)
+        );
+        // Vertex colors: orange base, blue tip.
+        let low = mesh.vertices.iter().find(|v| v.position[1] == 0.0).unwrap();
+        let high = mesh.vertices.iter().find(|v| v.position[1] == 3.0).unwrap();
+        assert!(
+            low.color[0] > 0.9 && high.color[2] > 0.9,
+            "{low:?} {high:?}"
+        );
+
+        let names: Vec<&str> = scene.animations.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["wave", "bend", "walk"]);
+        let wave = &scene.animations[0];
+        assert_eq!(wave.channels.len(), 3);
+        assert_eq!(wave.channels[0].node, bones[1]);
+        assert_eq!(wave.channels[0].path, GltfAnimationPath::Rotation);
+        assert_eq!(wave.channels[0].interpolation, GltfInterpolation::Linear);
+        assert_eq!(wave.channels[0].times, vec![0.0, 1.0, 2.0]);
+        assert_eq!(wave.channels[0].values.len(), 12);
+        assert_eq!(wave.channels[2].path, GltfAnimationPath::Scale);
+        assert_eq!(wave.channels[2].interpolation, GltfInterpolation::Step);
+        let bend = &scene.animations[1].channels[0];
+        assert_eq!(bend.interpolation, GltfInterpolation::CubicSpline);
+        assert_eq!(bend.values.len(), 3 * 3 * 4);
+        assert_eq!(
+            scene.animations[2].channels[0].path,
+            GltfAnimationPath::Translation
+        );
+    }
+
+    #[test]
+    fn morph_targets_and_default_weights_are_imported() {
+        let scene = parse_gltf(&crate::samples::morph_cube_glb().unwrap(), &no_loader).unwrap();
+        let mesh = &scene.meshes[0][0].mesh;
+        assert_eq!(mesh.morph_targets.len(), 2);
+        assert_eq!(mesh.morph_targets[0].positions.len(), mesh.vertices.len());
+        assert_eq!(scene.nodes[0].weights, vec![0.0, 0.0]);
+        let pulse = &scene.animations[0].channels[0];
+        assert_eq!(pulse.path, GltfAnimationPath::Weights);
+        assert_eq!(pulse.values, vec![0.0, 0.0, 1.0, 0.5, 0.0, 0.0]);
+        // A mesh without morph targets has no default weights.
+        let crate_scene = parse_gltf(&crate::samples::crate_glb().unwrap(), &no_loader).unwrap();
+        assert!(crate_scene.nodes.iter().all(|n| n.weights.is_empty()));
+    }
+
+    /// A one-node scene with the arm mesh, skinned by `binds.len()` joints.
+    fn skinned_scene(binds: &[Mat4], mesh: &MeshData) -> Vec<u8> {
+        let mut b = GlbBuilder::new();
+        let m = b.add_mesh("M", &[(mesh, None, PrimitiveAttributes::default())]);
+        let joints: Vec<usize> = (0..binds.len())
+            .map(|i| {
+                b.add_node(GlbNode {
+                    name: format!("J{i}"),
+                    ..GlbNode::default()
+                })
+            })
+            .collect();
+        let skin = b.add_skin(&joints, binds);
+        b.add_node(GlbNode {
+            name: "Skinned".into(),
+            mesh: Some(m),
+            skin: Some(skin),
+            ..GlbNode::default()
+        });
+        b.to_glb().unwrap()
+    }
+
+    #[test]
+    fn invalid_skins_are_reported_and_ignored() {
+        let mesh = crate::samples::arm_mesh();
+        let good = [Mat4::IDENTITY; 3];
+        let scene = parse_gltf(&skinned_scene(&good, &mesh), &no_loader).unwrap();
+        assert_eq!(scene.nodes[3].skin, Some(0));
+        // A singular inverse bind matrix: the mesh renders unskinned.
+        let mut singular = good;
+        singular[1] = Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0));
+        let scene = parse_gltf(&skinned_scene(&singular, &mesh), &no_loader).unwrap();
+        assert_eq!(scene.nodes[3].skin, None);
+        assert!(
+            skin_problem(&scene.skins[0])
+                .unwrap()
+                .contains("not invertible")
+        );
+        // Joint indices beyond the skin's joint list.
+        let scene = parse_gltf(&skinned_scene(&good[..2], &mesh), &no_loader).unwrap();
+        assert_eq!(scene.nodes[2].skin, None);
+        // Non-finite matrices and empty skins are problems too.
+        let mut skin = scene.skins[0].clone();
+        skin.inverse_bind_matrices[0] = Mat4::NAN;
+        assert!(skin_problem(&skin).unwrap().contains("not finite"));
+        skin.joints.clear();
+        assert!(skin_problem(&skin).is_some());
+    }
+
+    #[test]
+    fn influences_are_reduced_to_four_and_normalized() {
+        let mut list = vec![
+            (3, 0.1),
+            (1, 0.4),
+            (2, f32::NAN),
+            (7, -1.0),
+            (5, 0.2),
+            (1, 0.1),
+            (6, 0.15),
+            (9, 0.05),
+        ];
+        let v = normalize_influences(&mut list);
+        // Joint 1 (merged 0.5), 5 (0.2), 6 (0.15), 3 (0.1); renormalized over 0.95.
+        assert_eq!(v.joints, [1, 5, 6, 3]);
+        let total: f32 = v.weights.iter().sum();
+        assert!((total - 1.0).abs() < 1e-6);
+        assert!((v.weights[0] - 0.5 / 0.95).abs() < 1e-6);
+        let v = normalize_influences(&mut vec![(4, 0.0), (2, f32::INFINITY)]);
+        assert_eq!(v.weights, [0.0; 4], "no usable weight: bind pose");
+        assert_eq!(normalize_influences(&mut Vec::new()).weights, [0.0; 4]);
+    }
+
+    #[test]
+    fn eight_influences_from_two_joint_sets() {
+        // One triangle; JOINTS_0/WEIGHTS_0 and JOINTS_1/WEIGHTS_1 give eight influences.
+        let mut bin: Vec<u8> = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let j0: [u8; 4] = [0, 1, 2, 3];
+        let j1: [u8; 4] = [4, 5, 6, 7];
+        let w0 = [0.05f32, 0.1, 0.05, 0.1];
+        let w1 = [0.3f32, 0.2, 0.1, 0.1];
+        for _ in 0..3 {
+            bin.extend_from_slice(&j0);
+        }
+        for _ in 0..3 {
+            for w in w0 {
+                bin.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        for _ in 0..3 {
+            bin.extend_from_slice(&j1);
+        }
+        for _ in 0..3 {
+            for w in w1 {
+                bin.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"byteLength":{len},"uri":"data:application/octet-stream;base64,{b64}"}}],
+            "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}},
+                {{"buffer":0,"byteOffset":48,"byteLength":48}},{{"buffer":0,"byteOffset":96,"byteLength":12}},
+                {{"buffer":0,"byteOffset":108,"byteLength":48}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+                {{"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"}},
+                {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"}},
+                {{"bufferView":3,"componentType":5121,"count":3,"type":"VEC4"}},
+                {{"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}}}}]}}]}}"#,
+            len = bin.len(),
+            b64 = crate::glb::encode_base64(&bin)
+        );
+        let scene = parse_gltf(json.as_bytes(), &no_loader).unwrap();
+        let skin = scene.meshes[0][0].mesh.skin.as_ref().unwrap();
+        // Strongest four: joints 4 (0.3), 5 (0.2), then 1/3/6/7 tie at 0.1 (lowest index wins).
+        assert_eq!(skin[0].joints, [4, 5, 1, 3]);
+        let total: f32 = skin[0].weights.iter().sum();
+        assert!((total - 1.0).abs() < 1e-6);
+        assert!((skin[0].weights[0] - 0.3 / 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn texture_transforms_are_imported_per_slot() {
+        let mut b = GlbBuilder::new();
+        let tex = b.add_png_image(checker_png(2));
+        let transform = UvTransform {
+            offset: Vec2::new(0.5, 0.25),
+            rotation: 0.5,
+            scale: Vec2::new(2.0, 3.0),
+        };
+        let mat = b.add_material(GlbMaterial {
+            base_color_texture: Some(tex),
+            normal_texture: Some(tex),
+            occlusion_texture: Some(tex),
+            texture_transform: Some(transform),
+            ..GlbMaterial::default()
+        });
+        let mesh = b.add_mesh(
+            "M",
+            &[(
+                &MeshData::cube(1.0),
+                Some(mat),
+                PrimitiveAttributes::default(),
+            )],
+        );
+        b.add_node(GlbNode {
+            mesh: Some(mesh),
+            ..GlbNode::default()
+        });
+        let scene = parse_gltf(&b.to_glb().unwrap(), &no_loader).unwrap();
+        let m = &scene.materials[0];
+        assert_eq!(
+            m.uv_transforms[0], transform,
+            "base color (typed extension)"
+        );
+        assert_eq!(m.uv_transforms[2], transform, "normal (raw extension)");
+        assert_eq!(m.uv_transforms[3], transform, "occlusion (raw extension)");
+        assert!(m.uv_transforms[1].is_identity() && m.uv_transforms[4].is_identity());
+        // Without decoding textures the transforms are still read.
+        let lean = parse_gltf_with_options(
+            &b.to_glb().unwrap(),
+            &no_loader,
+            ParseOptions {
+                decode_textures: false,
+            },
+        )
+        .unwrap();
+        assert!(lean.textures.is_empty());
+        assert_eq!(lean.materials[0].base_color_texture, None);
+        assert_eq!(lean.materials[0].uv_transforms[0], transform);
+        // Garbage values fall back to the identity's components.
+        let json = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_texture_transform"],
+            "images":[{"uri":"data:image/png;base64,AAAA"}],"textures":[{"source":0}],
+            "materials":[{"normalTexture":{"index":0,"extensions":{"KHR_texture_transform":{"offset":"x","scale":[1e40,2],"rotation":1}}}}]}"#;
+        let t = extension_transform(
+            gltf::json::deserialize::from_str::<gltf::json::Value>(json)
+                .unwrap()
+                .pointer("/materials/0/normalTexture/extensions/KHR_texture_transform"),
+        );
+        assert_eq!(t.offset, Vec2::ZERO);
+        assert_eq!(t.rotation, 1.0);
+        assert_eq!(t.scale, Vec2::ONE);
+    }
+
+    #[test]
+    fn oversized_morph_target_accessors_are_rejected_before_reading() {
+        // POSITION has 3 elements; the morph target claims a billion (sparse, no data).
+        let mut bin: Vec<u8> = Vec::new();
+        for c in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        for c in [0.0f32; 3] {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"byteLength":{len},"uri":"data:application/octet-stream;base64,{b64}"}}],
+            "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":4}},
+                {{"buffer":0,"byteOffset":40,"byteLength":12}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+                {{"componentType":5126,"count":1000000000,"type":"VEC3","min":[0,0,0],"max":[0,0,0],
+                  "sparse":{{"count":1,"indices":{{"bufferView":1,"componentType":5125}},"values":{{"bufferView":2}}}}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":1}}]}}]}}]}}"#,
+            len = bin.len(),
+            b64 = crate::glb::encode_base64(&bin)
+        );
+        let start = std::time::Instant::now();
+        let err = parse_gltf(json.as_bytes(), &no_loader).unwrap_err();
+        assert!(err.to_string().contains("morph target 0"), "{err}");
+        assert!(start.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn broken_animation_and_skin_data_are_errors() {
+        // An inverse bind matrix count that differs from the joint count makes the skin
+        // unusable without failing the import.
+        let mut b = GlbBuilder::new();
+        let m = b.add_mesh(
+            "M",
+            &[(
+                &crate::samples::arm_mesh(),
+                None,
+                PrimitiveAttributes::default(),
+            )],
+        );
+        let joints: Vec<usize> = (0..3).map(|_| b.add_node(GlbNode::default())).collect();
+        let skin = b.add_skin(&joints, &[Mat4::IDENTITY; 2]);
+        b.add_node(GlbNode {
+            mesh: Some(m),
+            skin: Some(skin),
+            ..GlbNode::default()
+        });
+        let scene = parse_gltf(&b.to_glb().unwrap(), &no_loader).unwrap();
+        assert_eq!(scene.nodes[3].skin, None);
+        assert!(
+            scene.warnings[0].contains("2 inverse bind matrices for 3 joints"),
+            "{:?}",
+            scene.warnings
+        );
+        // A channel whose sampler output accessor points past the buffer fails validation.
+        let json = r#"{"asset":{"version":"2.0"},"nodes":[{}],
+            "buffers":[{"byteLength":8,"uri":"data:application/octet-stream;base64,AAAAAAAAgD8="}],
+            "bufferViews":[{"buffer":0,"byteLength":8}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+                         {"bufferView":7,"componentType":5126,"count":2,"type":"VEC3"}],
+            "animations":[{"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],
+                           "samplers":[{"input":0,"output":1}]}]}"#;
+        assert!(parse_gltf(json.as_bytes(), &no_loader).is_err());
     }
 }

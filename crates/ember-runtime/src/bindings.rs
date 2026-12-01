@@ -62,7 +62,7 @@ pub(crate) fn vec3(args: &[Value], i: usize) -> Result<Vec3, String> {
         .ok_or_else(|| format!("argument {i} must be a vec3"))
 }
 
-fn quat(args: &[Value], i: usize) -> Result<Quat, String> {
+pub(crate) fn quat(args: &[Value], i: usize) -> Result<Quat, String> {
     args.get(i)
         .and_then(Value::as_quat)
         .ok_or_else(|| format!("argument {i} must be a quat"))
@@ -85,7 +85,7 @@ pub(crate) fn finite_f32(v: f64, what: &str) -> Result<f32, String> {
     }
 }
 
-fn finite_quat(q: Quat, what: &str) -> Result<Quat, String> {
+pub(crate) fn finite_quat(q: Quat, what: &str) -> Result<Quat, String> {
     if q.is_finite() && q.length_squared() > 1e-12 {
         Ok(q.normalize())
     } else {
@@ -93,7 +93,7 @@ fn finite_quat(q: Quat, what: &str) -> Result<Quat, String> {
     }
 }
 
-fn ent_value(id: EntityId) -> Value {
+pub(crate) fn ent_value(id: EntityId) -> Value {
     Value::Entity(id.0)
 }
 
@@ -234,7 +234,9 @@ pub fn value_to_field(v: &Value) -> Option<FieldValue> {
         Value::Vec3(v) => FieldValue::Vec3(*v),
         Value::Quat(q) => FieldValue::Quat(*q),
         Value::Entity(e) => FieldValue::Entity(EntityId(*e)),
-        Value::Unit | Value::Array(_) => return None,
+        Value::Unit | Value::Array(_) | Value::Map(_) | Value::Struct(_) | Value::Enum(_) => {
+            return None;
+        }
     })
 }
 
@@ -286,50 +288,26 @@ fn set_field(state: &mut GameState, id: EntityId, name: &str, value: Value) -> R
 
 fn play_entity_sound(state: &mut GameState, id: EntityId) -> R {
     alive(state, id)?;
-    let source = state
-        .world
-        .get::<ember_core::AudioSource>(id)
-        .map(|s| (*s).clone())
-        .ok_or_else(|| format!("entity {id} has no audio_source"))?;
-    if let Some(v) = state.entity_voices.remove(&id) {
-        state.audio.stop(v);
-    }
-    ensure_clip(state, &source.path)?;
-    let pos = world_pos(state, id);
-    let voice = state
-        .audio
-        .play(
-            &source.path,
-            PlayParams {
-                volume: source.volume,
-                pitch: source.pitch,
-                looping: source.looping,
-                position: source.spatial.then_some(pos),
-                max_distance: source.max_distance,
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    state.entity_voices.insert(id, voice);
-    unit()
+    let voice = crate::bindings_audio::play_from_entity(
+        state,
+        id,
+        crate::bindings_audio::EntitySound::Source,
+    )?;
+    Ok(voice_value(voice))
 }
 
-/// Loads an audio clip into the audio system if needed.
-pub fn ensure_clip(state: &mut GameState, path: &str) -> Result<(), String> {
-    if !state.audio.has_clip(path) {
-        let bytes = state.assets.read(path).map_err(|e| e.to_string())?;
-        state
-            .audio
-            .load_clip(path, bytes)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+/// Loads an audio clip into the audio system if needed (streaming long
+/// clips, see [`crate::bindings_audio::ensure_clip_mode`]) and returns its
+/// cache key, the normalized asset path.
+pub fn ensure_clip(state: &mut GameState, path: &str) -> Result<String, String> {
+    crate::bindings_audio::ensure_clip_mode(state, path, ember_audio::LoadMode::Auto)
 }
 
-fn voice_value(v: VoiceId) -> Value {
+pub(crate) fn voice_value(v: VoiceId) -> Value {
     Value::Int(v.0 as i64)
 }
 
-fn voice(args: &[Value], i: usize) -> Result<VoiceId, String> {
+pub(crate) fn voice(args: &[Value], i: usize) -> Result<VoiceId, String> {
     let raw = int(args, i)?;
     u64::try_from(raw)
         .map(VoiceId)
@@ -369,6 +347,10 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_input::register(&mut r)?;
     crate::bindings_save::register(&mut r)?;
     crate::bindings_platform::register(&mut r)?;
+    crate::bindings_physics::register(&mut r)?;
+    crate::bindings_animation::register(&mut r)?;
+    crate::bindings_audio::register(&mut r)?;
+    crate::messages::register(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -1150,7 +1132,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         e.clone(),
         "play_sound",
         &[],
-        Type::Unit,
+        Type::Int,
         |s: &mut GameState, a: &[Value]| { play_entity_sound(s, entity(a, 0)?) }
     ));
     reg!(r.method(
@@ -1160,9 +1142,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Unit,
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
-            if let Some(v) = s.entity_voices.remove(&id) {
-                s.audio.stop(v);
-            }
+            crate::bindings_audio::stop_entity_voices(s, id, 0.0);
             unit()
         }
     ));
@@ -1174,9 +1154,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             Ok(Value::Bool(
-                s.entity_voices
-                    .get(&id)
-                    .is_some_and(|v| s.audio.is_playing(*v)),
+                !crate::bindings_audio::entity_voices(s, id).is_empty(),
             ))
         }
     ));
@@ -1243,8 +1221,8 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let path = string(a, 0)?.to_string();
             let pos = finite3(vec3(a, 1)?, "position")?;
             if !s.model_cache.contains_key(&path) {
-                let nodes = crate::render::load_model_nodes(s.assets.as_ref(), &path)?;
-                s.model_cache.insert(path.clone(), nodes);
+                let layout = crate::render::load_model_nodes(s.assets.as_ref(), &path)?;
+                s.model_cache.insert(path.clone(), layout);
             }
             let nodes = s.model_cache.get(&path).cloned().unwrap_or_default();
             let name = path.rsplit('/').next().unwrap_or(&path).to_string();
@@ -1486,7 +1464,7 @@ fn register_physics(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let hit = s
                 .physics
                 .raycast(vec3(a, 0)?, vec3(a, 1)?, float(a, 2)? as f32, None);
-            s.last_hit = hit;
+            s.set_hit(hit);
             Ok(Value::Bool(hit.is_some()))
         }
     ));
@@ -1500,7 +1478,7 @@ fn register_physics(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let hit =
                 s.physics
                     .raycast(vec3(a, 1)?, vec3(a, 2)?, float(a, 3)? as f32, Some(ignore));
-            s.last_hit = hit;
+            s.set_hit(hit);
             Ok(Value::Bool(hit.is_some()))
         }
     ));
@@ -1602,8 +1580,7 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Str],
         Type::Int,
         |s: &mut GameState, a: &[Value]| {
-            let path = string(a, 0)?.to_string();
-            ensure_clip(s, &path)?;
+            let path = ensure_clip(s, string(a, 0)?)?;
             let v = s
                 .audio
                 .play(&path, PlayParams::default())
@@ -1617,9 +1594,8 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Str, Type::Vec3],
         Type::Int,
         |s: &mut GameState, a: &[Value]| {
-            let path = string(a, 0)?.to_string();
             let pos = finite3(vec3(a, 1)?, "position")?;
-            ensure_clip(s, &path)?;
+            let path = ensure_clip(s, string(a, 0)?)?;
             let v = s
                 .audio
                 .play(
@@ -1639,9 +1615,8 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Str, Type::Float],
         Type::Int,
         |s: &mut GameState, a: &[Value]| {
-            let path = string(a, 0)?.to_string();
-            ensure_clip(s, &path)?;
-            let volume = float(a, 1)? as f32;
+            let volume = finite_f32(float(a, 1)?, "volume")?.max(0.0);
+            let path = ensure_clip(s, string(a, 0)?)?;
             let v = s
                 .audio
                 .play(
@@ -1684,7 +1659,11 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Unit,
         |s: &mut GameState, a: &[Value]| {
             let v = voice(a, 0)?;
-            s.audio.set_voice_volume(v, float(a, 1)? as f32);
+            let volume = finite_f32(float(a, 1)?, "volume")?;
+            if volume < 0.0 {
+                return Err(format!("volume must be >= 0, got {volume}"));
+            }
+            s.audio.set_voice_volume(v, volume);
             unit()
         }
     ));
@@ -1694,7 +1673,11 @@ fn register_audio(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Float],
         Type::Unit,
         |s: &mut GameState, a: &[Value]| {
-            s.audio.set_master_volume(float(a, 0)? as f32);
+            let volume = finite_f32(float(a, 0)?, "master volume")?;
+            if volume < 0.0 {
+                return Err(format!("volume must be >= 0, got {volume}"));
+            }
+            s.audio.set_master_volume(volume);
             unit()
         }
     ));
@@ -2008,10 +1991,9 @@ fn register_voice_control(r: &mut HostRegistry<GameState>) -> Result<(), String>
         &[Type::Str, Type::Vec3, Type::Float],
         Type::Int,
         |s: &mut GameState, a: &[Value]| {
-            let path = string(a, 0)?.to_string();
             let pos = finite3(vec3(a, 1)?, "position")?;
             let volume = finite_f32(float(a, 2)?, "volume")?.max(0.0);
-            ensure_clip(s, &path)?;
+            let path = ensure_clip(s, string(a, 0)?)?;
             let v = s
                 .audio
                 .play(

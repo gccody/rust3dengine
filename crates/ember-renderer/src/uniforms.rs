@@ -78,8 +78,12 @@ pub(crate) struct GpuDraw {
     pub base_color: [f32; 4],
     pub emissive: [f32; 4],
     pub params: [f32; 4],
-    /// Alpha cutoff, alpha mode id.
+    /// Alpha cutoff, alpha mode id, per-vertex facing flag (deformed draws whose joints mix
+    /// mirrored and unmirrored transforms), unused.
     pub alpha: [f32; 4],
+    /// First joint matrix, joint count, first morph weight, morph target count (all zero for
+    /// rigid draws).
+    pub deform: [u32; 4],
 }
 
 impl GpuDraw {
@@ -123,7 +127,27 @@ impl GpuDraw {
                 sanitize(m.occlusion_strength, 0.0, 1.0, 1.0),
             ],
             alpha: [m.alpha_mode.cutoff(), m.alpha_mode.shader_id(), 0.0, 0.0],
+            deform: [0; 4],
         }
+    }
+}
+
+/// Per-frame UV transform rows of one material bind group (5 textures × 2 rows).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct UvTransformUniform {
+    pub rows: [[f32; 4]; 10],
+}
+
+impl UvTransformUniform {
+    pub(crate) fn new(transforms: &[crate::frame::UvTransform; 5]) -> Self {
+        let mut rows = [[0.0; 4]; 10];
+        for (i, t) in transforms.iter().enumerate() {
+            let [r0, r1] = t.rows();
+            rows[i * 2] = [r0[0], r0[1], r0[2], 0.0];
+            rows[i * 2 + 1] = [r1[0], r1[1], r1[2], 0.0];
+        }
+        Self { rows }
     }
 }
 
@@ -275,6 +299,8 @@ pub(crate) struct Batch {
     pub mirrored: bool,
     /// Alpha-tested material (needs the material bind group in depth-only passes).
     pub masked: bool,
+    /// Skinned / morphed draws (deformed pipelines, second vertex stream, group 3).
+    pub deformed: bool,
     pub first: u32,
     pub count: u32,
 }
@@ -292,6 +318,7 @@ pub(crate) struct SortItem {
     pub double_sided: bool,
     pub mirrored: bool,
     pub masked: bool,
+    pub deformed: bool,
     pub material: usize,
     pub mesh: usize,
     pub draw: u32,
@@ -305,6 +332,7 @@ pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) ->
             i.double_sided,
             i.mirrored,
             i.masked,
+            i.deformed,
             i.material,
             i.mesh,
             i.draw,
@@ -327,7 +355,8 @@ pub(crate) fn merge_batches(items: &[SortItem], instances: &mut Vec<u32>) -> Vec
                     && b.material == item.material
                     && b.double_sided == item.double_sided
                     && b.mirrored == item.mirrored
-                    && b.masked == item.masked =>
+                    && b.masked == item.masked
+                    && b.deformed == item.deformed =>
             {
                 b.count += 1;
             }
@@ -337,6 +366,7 @@ pub(crate) fn merge_batches(items: &[SortItem], instances: &mut Vec<u32>) -> Vec
                 double_sided: item.double_sided,
                 mirrored: item.mirrored,
                 masked: item.masked,
+                deformed: item.deformed,
                 first: index,
                 count: 1,
             }),
@@ -371,7 +401,8 @@ mod tests {
     #[test]
     fn layouts_match_wgsl() {
         assert_eq!(size_of::<ViewUniform>(), 352);
-        assert_eq!(size_of::<GpuDraw>(), 192);
+        assert_eq!(size_of::<GpuDraw>(), 208);
+        assert_eq!(size_of::<UvTransformUniform>(), 160);
         assert_eq!(size_of::<GpuPointLight>(), 32);
         assert_eq!(size_of::<LightsUniform>(), 32 + 256 + 6 * 16 + 16 + 64 * 32);
         assert_eq!(size_of::<SsaoUniform>(), 128 + 32 * 16 + 16);
@@ -388,6 +419,7 @@ mod tests {
             material: MaterialParams::default(),
             transform: Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
             cast_shadows: true,
+            deform: None,
         };
         let d = GpuDraw::new(&item);
         let n = Mat4::from_cols_array_2d(&d.normal_matrix);
@@ -420,6 +452,7 @@ mod tests {
             material,
             transform: Mat4::IDENTITY,
             cast_shadows: false,
+            deform: None,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.params[0], 0.0);
@@ -443,6 +476,7 @@ mod tests {
             material,
             transform: Mat4::IDENTITY,
             cast_shadows: false,
+            deform: None,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.base_color, [1.0, 1.0, 0.0, 1.0]);
@@ -467,6 +501,7 @@ mod tests {
                 double_sided: false,
                 mirrored: false,
                 masked: false,
+                deformed: false,
                 material: 1,
                 mesh: 5,
                 draw: 0,
@@ -475,6 +510,7 @@ mod tests {
                 double_sided: false,
                 mirrored: false,
                 masked: false,
+                deformed: false,
                 material: 0,
                 mesh: 5,
                 draw: 1,
@@ -483,6 +519,7 @@ mod tests {
                 double_sided: false,
                 mirrored: false,
                 masked: false,
+                deformed: false,
                 material: 1,
                 mesh: 5,
                 draw: 2,
@@ -491,6 +528,7 @@ mod tests {
                 double_sided: true,
                 mirrored: false,
                 masked: false,
+                deformed: false,
                 material: 1,
                 mesh: 5,
                 draw: 3,
@@ -499,6 +537,7 @@ mod tests {
                 double_sided: false,
                 mirrored: false,
                 masked: false,
+                deformed: false,
                 material: 1,
                 mesh: 2,
                 draw: 4,
@@ -602,6 +641,7 @@ mod tests {
             },
             transform: Mat4::IDENTITY,
             cast_shadows: true,
+            deform: None,
         };
         assert_eq!(
             GpuDraw::new(&item(AlphaMode::Opaque)).alpha[..2],
@@ -622,6 +662,7 @@ mod tests {
             double_sided: false,
             mirrored: false,
             masked: false,
+            deformed: false,
             material: 0,
             mesh,
             draw,

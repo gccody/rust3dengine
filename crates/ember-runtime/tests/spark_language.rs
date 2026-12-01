@@ -1,0 +1,436 @@
+//! The Spark language features inside the running engine: imported modules
+//! resolved against project assets, typed messages between entities
+//! (ordering, destroyed targets, budgets) and hot reload of imported
+//! modules with changed struct layouts.
+
+use std::sync::Arc;
+
+use ember_runtime::audio::Audio;
+use ember_runtime::core::assets::{AssetSource, FsAssetSource};
+use ember_runtime::core::pak::{PakAssetSource, PakWriter};
+use ember_runtime::core::project::SimulationSettings;
+use ember_runtime::core::scene::{SceneFile, SceneSettings};
+use ember_runtime::core::{EntityId, Script, World};
+use ember_runtime::messages::{MAX_MESSAGES_PER_FRAME, MessageStats};
+use ember_runtime::spark::Value;
+use ember_runtime::{LogLevel, ScriptRuntime, Simulation};
+
+const DT: f64 = 1.0 / 60.0;
+
+const COMBAT: &str = "\
+enum Hit { Damage(int), Heal(int), Kill }
+struct Health {
+    hp: int = 10
+    fn dead() -> bool { return this.hp <= 0 }
+    mut fn apply(h: Hit) {
+        match h {
+            Damage(n) => this.hp -= n
+            Heal(n) => this.hp += n
+            Kill => this.hp = 0
+        }
+    }
+}
+";
+
+const ENEMY: &str = "\
+import \"scripts/lib/combat.spk\"
+var health = combat.Health { }
+export var hp: int = 10
+export var hits: int = 0
+export var last_from: entity
+fn on_message(h: combat.Hit, from: entity) {
+    health.apply(h)
+    hp = health.hp
+    hits += 1
+    last_from = from
+    if health.dead() { world.destroy(self) }
+}
+";
+
+const PLAYER: &str = "\
+import \"scripts/lib/combat.spk\"
+export var frame: int = 0
+fn on_update(dt: float) {
+    frame += 1
+    let enemy = world.find(\"Enemy\")
+    if frame == 1 {
+        enemy.send(combat.Hit.Damage(3))
+        enemy.send(combat.Hit.Heal(1))
+        world.find(\"Listener\").send(7)
+    }
+    if frame == 2 { enemy.send(combat.Hit.Damage(20)) }
+    if frame == 3 { broadcast(combat.Hit.Kill) }
+}
+";
+
+const LISTENER: &str = "\
+export var total: int = 0
+fn on_message(n: int) { total += n }
+";
+
+fn assets(files: &[(&str, &str)]) -> Arc<dyn AssetSource> {
+    let mut w = PakWriter::new();
+    for (p, text) in files {
+        w.add(p, text.as_bytes().to_vec()).unwrap();
+    }
+    Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap())
+}
+
+fn scene(scripts: &[(&str, &str)]) -> SceneFile {
+    let mut w = World::new();
+    for (name, path) in scripts {
+        let id = w.spawn_named(*name);
+        w.insert(id, Script::new(*path)).unwrap();
+    }
+    SceneFile::from_world(&w, "Test", SceneSettings::default())
+}
+
+fn sim_with(scene: &SceneFile, assets: Arc<dyn AssetSource>) -> Simulation {
+    let mut s = Simulation::new(
+        scene,
+        assets,
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    s.start();
+    s
+}
+
+fn id(sim: &Simulation, name: &str) -> EntityId {
+    sim.state.world.find_by_name(name).unwrap()
+}
+
+fn export(sim: &Simulation, entity: EntityId, name: &str) -> Value {
+    sim.state
+        .script_export(entity, name)
+        .unwrap_or_else(|| panic!("no export {name}"))
+}
+
+fn log_lines(sim: &Simulation, level: LogLevel) -> Vec<String> {
+    sim.state
+        .log
+        .entries()
+        .filter(|e| e.level == level)
+        .map(|e| e.message.clone())
+        .collect()
+}
+
+fn game() -> Simulation {
+    let scene = scene(&[
+        ("Player", "scripts/player.spk"),
+        ("Enemy", "scripts/enemy.spk"),
+        ("Listener", "scripts/listener.spk"),
+    ]);
+    sim_with(
+        &scene,
+        assets(&[
+            ("scripts/lib/combat.spk", COMBAT),
+            ("scripts/enemy.spk", ENEMY),
+            ("scripts/player.spk", PLAYER),
+            ("scripts/listener.spk", LISTENER),
+        ]),
+    )
+}
+
+#[test]
+fn messages_are_delivered_in_order_after_update() {
+    let mut s = game();
+    let enemy = id(&s, "Enemy");
+    let player = id(&s, "Player");
+    let listener = id(&s, "Listener");
+    assert!(
+        log_lines(&s, LogLevel::Error).is_empty(),
+        "{:?}",
+        log_lines(&s, LogLevel::Error)
+    );
+
+    s.step_frames(1, DT);
+    // Damage(3) then Heal(1), in send order, within the same frame.
+    assert_eq!(export(&s, enemy, "hp"), Value::Int(8));
+    assert_eq!(export(&s, enemy, "hits"), Value::Int(2));
+    assert_eq!(export(&s, enemy, "last_from"), Value::Entity(player.0));
+    assert_eq!(export(&s, listener, "total"), Value::Int(7));
+
+    // The enemy destroys itself from its handler; the second lifecycle pass
+    // of the frame removes it.
+    s.step_frames(1, DT);
+    assert!(!s.state.world.contains(enemy));
+
+    // A broadcast reaches only handlers that accept its type.
+    s.step_frames(1, DT);
+    assert_eq!(export(&s, listener, "total"), Value::Int(7));
+    assert_eq!(
+        s.state.message_stats(),
+        MessageStats {
+            sent: 5,
+            delivered: 4,
+            dropped_dead: 0,
+            dropped_unhandled: 0,
+            dropped_budget: 0,
+        }
+    );
+    assert!(
+        log_lines(&s, LogLevel::Error).is_empty(),
+        "{:?}",
+        log_lines(&s, LogLevel::Error)
+    );
+}
+
+#[test]
+fn messages_to_destroyed_entities_are_dropped() {
+    let sender = "\
+export var sent = false
+fn on_update(dt: float) {
+    let t = world.find(\"Target\")
+    if not sent {
+        world.destroy(t)
+        t.send(1)
+        sent = true
+    }
+}";
+    let scene = scene(&[("Sender", "s.spk"), ("Target", "t.spk")]);
+    let mut s = sim_with(
+        &scene,
+        assets(&[
+            ("s.spk", sender),
+            ("t.spk", "fn on_message(n: int) { print(\"got\") }"),
+        ]),
+    );
+    s.step_frames(2, DT);
+    let stats = s.state.message_stats();
+    assert_eq!(stats.dropped_dead, 1, "{stats:?}");
+    assert_eq!(stats.delivered, 0);
+    assert!(!log_lines(&s, LogLevel::Info).iter().any(|l| l == "got"));
+    assert!(log_lines(&s, LogLevel::Error).is_empty());
+}
+
+#[test]
+fn unhandled_messages_warn_once() {
+    let sender = "fn on_update(dt: float) { world.find(\"Target\").send(\"text\") }";
+    let scene = scene(&[("Sender", "s.spk"), ("Target", "t.spk")]);
+    let mut s = sim_with(
+        &scene,
+        assets(&[("s.spk", sender), ("t.spk", "fn on_message(n: int) { }")]),
+    );
+    s.step_frames(5, DT);
+    let warnings: Vec<String> = log_lines(&s, LogLevel::Warn)
+        .into_iter()
+        .filter(|w| w.contains("message was dropped"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("a `str` message was dropped because its `on_message` accepts `int`")
+    );
+    assert_eq!(s.state.message_stats().dropped_unhandled, 5);
+}
+
+#[test]
+fn budgets_apply_inside_message_handlers() {
+    let looping = "fn on_message(n: int) { while true { } }";
+    let counter = "export var got: int = 0\nfn on_message(n: int) { got += n }";
+    let sender = "fn on_update(dt: float) { broadcast(1) }";
+    let scene = scene(&[
+        ("Sender", "s.spk"),
+        ("Loop", "loop.spk"),
+        ("Counter", "c.spk"),
+    ]);
+    let mut s = sim_with(
+        &scene,
+        assets(&[("s.spk", sender), ("loop.spk", looping), ("c.spk", counter)]),
+    );
+    s.step_frames(3, DT);
+    let counter = id(&s, "Counter");
+    // The looping handler is aborted every frame; everyone else still gets
+    // their messages.
+    assert_eq!(export(&s, counter, "got"), Value::Int(3));
+    let errors = log_lines(&s, LogLevel::Error);
+    assert_eq!(
+        errors.len(),
+        1,
+        "identical errors are reported once: {errors:?}"
+    );
+    assert!(
+        errors[0].contains("instruction budget exceeded"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[0].contains("at on_message (loop.spk:1:"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn message_feedback_loops_are_cut_by_the_frame_budget() {
+    // Two entities that answer every message with another message.
+    let ping = "\
+export var got: int = 0
+fn on_start() { world.find(\"B\").send(1) }
+fn on_message(n: int, from: entity) { got += 1\n from.send(n + 1) }";
+    let pong = "export var got: int = 0\nfn on_message(n: int, from: entity) { got += 1\n from.send(n + 1) }";
+    let scene = scene(&[("A", "a.spk"), ("B", "b.spk")]);
+    let mut s = sim_with(&scene, assets(&[("a.spk", ping), ("b.spk", pong)]));
+    s.step_frames(1, DT);
+    let a = export(&s, id(&s, "A"), "got").as_int().unwrap();
+    let b = export(&s, id(&s, "B"), "got").as_int().unwrap();
+    assert_eq!(usize::try_from(a + b).unwrap(), MAX_MESSAGES_PER_FRAME);
+    assert_eq!(s.state.message_stats().dropped_budget, 1);
+    assert!(
+        log_lines(&s, LogLevel::Warn)
+            .iter()
+            .any(|w| w.contains("message budget exceeded")),
+        "{:?}",
+        log_lines(&s, LogLevel::Warn)
+    );
+    // The game keeps running; the loop restarts next frame from scratch.
+    s.step_frames(1, DT);
+    assert_eq!(s.state.pending_messages(), 0);
+}
+
+#[test]
+fn the_message_queue_is_bounded() {
+    let spammer = "fn on_update(dt: float) { for i in 0..1024 { broadcast(i) } }";
+    let names: Vec<String> = (0..70).map(|i| format!("S{i}")).collect();
+    let entries: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "s.spk")).collect();
+    let mut s = sim_with(&scene(&entries), assets(&[("s.spk", spammer)]));
+    s.step_frames(1, DT);
+    let stats = s.state.message_stats();
+    assert_eq!(stats.sent, 70 * 1024);
+    // 70 * 1024 - 65536 never entered the queue, and everything past the
+    // per-frame budget was dropped at delivery.
+    assert_eq!(
+        stats.dropped_budget,
+        70 * 1024 - MAX_MESSAGES_PER_FRAME as u64
+    );
+    let warnings = log_lines(&s, LogLevel::Warn);
+    assert!(
+        warnings.iter().any(|w| w.contains("message queue full")),
+        "{warnings:?}"
+    );
+    assert_eq!(s.state.pending_messages(), 0);
+}
+
+#[test]
+fn hot_reload_of_an_imported_module_migrates_dependents() {
+    let mut s = game();
+    let enemy = id(&s, "Enemy");
+    s.step_frames(1, DT);
+    assert_eq!(export(&s, enemy, "hp"), Value::Int(8));
+
+    // `Health` gains a field: the enemy's `health` keeps its hp.
+    let v2 = COMBAT.replace(
+        "    hp: int = 10\n",
+        "    hp: int = 10\n    armor: int = 4\n",
+    );
+    let migrated = s.hot_reload("scripts/lib/combat.spk", &v2).unwrap();
+    assert_eq!(migrated, 2, "player and enemy import the module");
+    let infos = log_lines(&s, LogLevel::Info);
+    assert!(
+        infos
+            .iter()
+            .any(|l| l.contains("hot reload migrated `health` to its new type")),
+        "{infos:?}"
+    );
+    assert!(
+        infos.iter().any(|l| l.contains("`health.armor` was added")),
+        "{infos:?}"
+    );
+
+    // A broken module keeps the old code running and reports the error at
+    // the import.
+    let err = s
+        .hot_reload("scripts/lib/combat.spk", "struct Health { hp: nope }")
+        .unwrap_err();
+    assert!(
+        err.iter().any(|d| d
+            .message
+            .contains("imported module `scripts/lib/combat.spk` has")),
+        "{err:?}"
+    );
+    s.step_frames(1, DT);
+    assert!(!s.state.world.contains(enemy), "the old code still runs");
+}
+
+#[test]
+fn changed_imports_on_disk_are_hot_reloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("scripts/lib")).unwrap();
+    let lib = dir.path().join("scripts/lib/num.spk");
+    std::fs::write(&lib, "const STEP = 1").unwrap();
+    std::fs::write(
+        dir.path().join("scripts/count.spk"),
+        "import \"scripts/lib/num.spk\"\nexport var n: int = 0\nfn on_update(dt: float) { n += num.STEP }",
+    )
+    .unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(dir.path()));
+    let scene = scene(&[("Counter", "scripts/count.spk")]);
+    let mut s = sim_with(&scene, assets);
+    let counter = id(&s, "Counter");
+    s.step_frames(2, DT);
+    assert_eq!(export(&s, counter, "n"), Value::Int(2));
+    assert!(s.reload_changed_scripts().is_empty(), "nothing changed yet");
+
+    std::fs::write(&lib, "const STEP = 100").unwrap();
+    assert_eq!(
+        s.reload_changed_scripts(),
+        vec!["scripts/count.spk".to_string()]
+    );
+    s.step_frames(1, DT);
+    assert_eq!(export(&s, counter, "n"), Value::Int(102));
+
+    // A broken import is reported once, not on every poll.
+    std::fs::write(&lib, "const STEP = nope").unwrap();
+    assert!(s.reload_changed_scripts().is_empty());
+    assert!(s.reload_changed_scripts().is_empty());
+    let errors = log_lines(&s, LogLevel::Error);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn import_paths_follow_the_asset_rules() {
+    let runtime = ScriptRuntime::new(1_000_000).unwrap();
+    let files = assets(&[("scripts/lib/a.spk", "fn f() { }"), ("data/notes.txt", "x")]);
+    let check = |src: &str| -> Vec<String> {
+        runtime
+            .compile_in(files.as_ref(), "scripts/main.spk", src)
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.message)
+            .collect()
+    };
+    assert!(check("import \"scripts/lib/a.spk\"\nfn g() { a.f() }").is_empty());
+    assert!(check("import \"./scripts/lib/a.spk\"\nfn g() { a.f() }").is_empty());
+    let e = check("import \"../secret.spk\"");
+    assert!(e[0].starts_with("cannot import `../secret.spk`:"), "{e:?}");
+    let e = check("import \"/etc/passwd.spk\"");
+    assert!(
+        e[0].starts_with("cannot import `/etc/passwd.spk`:"),
+        "{e:?}"
+    );
+    let e = check("import \"data/notes.txt\" as notes");
+    assert!(e[0].contains("must have the `.spk` extension"), "{e:?}");
+    let e = check("import \"scripts/lib/missing.spk\"");
+    assert!(
+        e[0].starts_with("cannot import `scripts/lib/missing.spk`:"),
+        "{e:?}"
+    );
+    // Without assets, imports are not available.
+    let e = runtime
+        .compile("scripts/main.spk", "import \"scripts/lib/a.spk\"")
+        .unwrap_err();
+    assert!(e[0].message.contains("does not support imports"), "{e:?}");
+}
+
+#[test]
+fn check_all_resolves_imports() {
+    let runtime = ScriptRuntime::new(1_000_000).unwrap();
+    let files = assets(&[
+        ("scripts/lib/combat.spk", COMBAT),
+        ("scripts/enemy.spk", ENEMY),
+        ("scripts/bad.spk", "import \"scripts/lib/none.spk\""),
+    ]);
+    let diags = runtime.check_all(files.as_ref());
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].path, "scripts/bad.spk");
+}

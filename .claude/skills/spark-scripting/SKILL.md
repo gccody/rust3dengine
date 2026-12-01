@@ -20,7 +20,9 @@ var hits = 0                         // per-entity mutable state (type inferred)
 let MAX = 10                         // immutable
 
 fn on_update(dt: float) {            // hooks: on_start, on_update(dt), on_fixed_update(dt),
-    var dir = vec3(0, 0, 0)          //        on_collision(other), on_collision_end(other), on_destroy
+    var dir = vec3(0, 0, 0)          //        on_collision(other), on_collision_end(other), on_destroy,
+                                     //        on_contact(other, point, normal, impulse), on_joint_break(other)
+                                     //        on_animation_event(name)
     if input.key_down("W") { dir.z -= 1.0 } else if input.key_down("S") { dir.z += 1.0 }
     if dir.length() > 0.0 { self.position += dir.normalized() * speed * dt }
     for i in 0..MAX { }              // int range, end exclusive; also `for x in array`
@@ -48,6 +50,49 @@ fn helper(a: float, b: float) -> float { return a * b }   // params need types
   `length normalized dot cross distance lerp`, quat `inverse slerp rotate
   to_euler`, `quat.from_axis_angle`, `quat.look_rotation`.
 
+## Structured data, modules and messages
+
+```spark
+const MAX_HP = 100                       // compile-time constant (no global slot)
+
+struct Stats {                           // value type: copies are independent
+    hp: int = MAX_HP                     // defaults must be constants
+    speed: float = 4.0
+    fn alive() -> bool { return this.hp > 0 }           // `this` = receiver
+    mut fn damage(n: int) { this.hp = math.max(this.hp - n, 0) }
+}
+
+enum State { Idle, Chase(entity), Flee(vec3, float) }
+
+var stats = Stats { speed: 6.0 }         // omitted fields take defaults
+var state = State.Idle
+var loot: {str: int}                     // map: keys int/str/bool/entity, sorted
+
+fn on_update(dt: float) {
+    stats.damage(1)                      // mut fn on a `var` place
+    match state {                        // must cover every variant (or `_`)
+        Idle => { }
+        Chase(t) => self.look_at(t.position)
+        Flee(dir, _) => self.position += dir * dt
+    }
+    loot["gold"] = loot.get("gold", 0) + 1
+    for k, v in loot { ui.text(f"{k}: {v}", vec2(10, 10), 18.0, vec3(1, 1, 1)) }
+    for i in 0..10 step 2 { }
+}
+```
+
+* Imports: `import "scripts/lib/combat.spk"` (project asset path) gives
+  `combat.fn(...)`, `combat.CONST`, `combat.Type { }`, `combat.Enum.Variant`;
+  `import "..." as c` renames. Imported modules may only contain functions,
+  constants and types (no `var`). Cycles are errors.
+* Messages: `target.send(value)` / `broadcast(value)`; receive with
+  `fn on_message(msg: T[, from: entity])` for one type `T` — put a shared
+  `enum` in an imported module and `match` on it. Delivered after this
+  frame's `on_update` + lifecycle, in send order; messages to destroyed
+  entities are dropped.
+* Format strings: `f"hp {hp} speed {v:.1}"` (`{{`/`}}` for braces).
+* `export var s: Stats` is exported field by field (`s.hp`, `s.speed`).
+
 ## Engine API essentials
 
 ```text
@@ -68,8 +113,20 @@ display.set_fullscreen("borderless") set_size(1920, 1080) set_vsync(b) resolutio
 e.active = false   (whole subtree: not drawn, no physics, no hooks)   e.active_in_hierarchy
 physics.raycast(origin, dir, dist) -> bool, then hit_entity() hit_point() hit_normal() hit_distance()
 physics.raycast_from(self, ...)  physics.overlap_sphere(c, r)  physics.set_gravity(g)
-audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()
+physics.layer("enemy") mask("player|enemy")  self.collision_layers / collision_mask (ints)
+physics.raycast_masked/raycast_all(o, d, dist, mask) sphere_cast/box_cast/capsule_cast  overlap_box/overlap_capsule
+physics.hit_count() hit_entity_at(i) hit_point_at(i) ...   self.render_position (smooth follow cameras)
+self.add_hinge_joint(other, world_anchor, axis) add_ball/fixed/slider/distance/spring_joint  set_joint_limits/motor
+self.add_character_controller()  self.move_and_slide(velocity, dt) -> vec3  self.is_grounded
+self.add_mesh_collider("convex"|"trimesh")  self.lock_translation(x, y, z)  self.set_mass(kg)
+audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()  self.play_clip(path)
+audio.play_on(path, "ui")  audio.play_music(path)  audio.crossfade_music(path, 2.0)  audio.stop_fade(v, 0.5)
+audio.set_bus_volume("music", 0.5)  audio.fade_bus("music", 0.1, 0.3)  audio.add_effect("music", "low_pass")
 scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  print(...)
+model.play_animation("walk")  crossfade_animation("run", 0.25)  play_animation_layer(1, "wave", false, 0.2)
+animation_time / animation_speed (properties)  animation_clip()  animation_playing()  animation_clips()
+add_animation_event("walk", "step", 0.4) -> fn on_animation_event(name: str)  set_morph_weight(i, w)
+tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, "sine_in_out")
 ```
 
 ## Patterns
@@ -88,8 +145,19 @@ scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  pri
   and spawn/destroy cube entities to display it.
 * **Game state for tests/AI:** expose `export var score`, `game_over`, etc.
   — readable with `ember-ctl script.fields '{"id": N}'`.
-* **Cross-entity data:** `world.find("GameManager").get_int("score")`.
+* **Cross-entity data:** `world.find("GameManager").get_int("score")` to
+  read; to *tell* another entity something, send a message
+  (`manager.send(Event.Scored(10))`).
+* **Shared code:** put structs, enums, constants and helper functions in
+  `scripts/lib/*.spk` and `import` them; never copy-paste helpers between
+  scripts.
 * **Ground check:** `physics.raycast_from(self, self.world_position, vec3(0, -1, 0), half_height + 0.1)`.
+* **Platformer / FPS character:** `add_character_controller()` once, then
+  every `on_fixed_update` call `self.move_and_slide(input_dir * speed + vec3(0, vy, 0), dt)`
+  and integrate gravity into `vy` yourself (reset it while `self.is_grounded`).
+* **Layers:** name them in `ember.project.ron` (`simulation.collision_layers`)
+  and use `physics.layer`/`physics.mask`; Spark has no bitwise operators,
+  but adding distinct layer bits works.
 * **Despawn safely:** `world.destroy(e)` is deferred; `e.valid()` is false right away.
 * **Hot loops (hundreds of entities per frame):** `let` constants are free
   (inlined at compile time), but every *global* access costs an instruction
@@ -121,8 +189,24 @@ scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  pri
   the rest.
 * There is no literal for the invalid entity; keep a `var nobody: entity`
   global (it defaults to invalid) to clear entity variables.
-* Scripts cannot call each other's functions. Use exported fields as
-  mailboxes: the attacker adds to `target.pending_damage`, the target applies
-  it in its own `on_update` (one place for armor, flashes and death).
+* Scripts cannot call each other's functions. Send a message instead: the
+  attacker does `target.send(combat.Hit.Damage(10))`, the target handles it
+  in `on_message` (one place for armor, flashes and death). The handler only
+  receives its declared type; a mismatch is logged once as a dropped message.
+* `this` is the struct/enum receiver inside methods; `self` is always the
+  entity. Calling a `mut fn` needs a `var` (not `let`, a parameter or a
+  temporary).
+* Structs are values: `let e = enemies[i]; e.hp -= 1` changes a copy — write
+  `enemies[i].hp -= 1`. Arrays and maps are references.
+* A struct or enum cannot contain itself (even through arrays); store an
+  index or an entity instead.
+* `m[key]` on a missing key is a runtime error; use `m.get(key, default)`
+  or `m.has(key)`.
+* In `if`/`while`/`for`/`match` headers, `Name {` starts the body, not a
+  struct literal — parenthesize: `if (p == Point { x: 0 }) { }`.
 * `visible` and `emissive` affect only the entity's own mesh; loop over
   `children()` for multi-part models.
+* Animation methods go on the entity with the `animator` (the model's root
+  returned by `world.spawn_model`), not on a bone or mesh child. Clips
+  overwrite the bones they animate after `on_update`; drive other bones
+  yourself, or set a layer weight to blend.

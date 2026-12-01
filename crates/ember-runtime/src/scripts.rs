@@ -2,15 +2,25 @@
 //!
 //! This module is the only place that talks to the Spark compiler/VM API;
 //! the rest of the runtime works in terms of entity ids and hook kinds.
+//!
+//! Scripts may `import` other scripts. Imports are resolved against the
+//! project's assets (paths validated by [`normalize_path`], `.spk` only) and
+//! compiled into each importing module, so the runtime records every
+//! module's dependencies: when an imported file changes, every script that
+//! (directly or indirectly) imports it is recompiled and its running
+//! instances are migrated.
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ember_core::assets::AssetSource;
+use ember_core::assets::{AssetSource, normalize_path};
 use ember_core::{EntityId, Script};
 use serde::Serialize;
-use spark::{HookId, HostRegistry, StandardHooks, Value, Vm, VmConfig};
+use spark::{
+    Delivery, HookId, HostRegistry, ImportResolver, Message, ResolvedImport, StandardHooks, Value,
+    Vm, VmConfig,
+};
 
 type Module = spark::Module<GameState>;
 
@@ -57,6 +67,14 @@ pub enum Hook {
     CollisionEnd,
     /// `on_destroy()`
     Destroy,
+    /// `on_contact(other, point, normal, impulse)`
+    Contact,
+    /// `on_joint_break(other)`
+    JointBreak,
+    /// `on_animation_event(name)`
+    AnimationEvent,
+    /// `on_late_update(dt)`, after the animators posed their models
+    LateUpdate,
 }
 
 /// Accumulated cost of one script's hooks, for profiling by measurement
@@ -75,12 +93,71 @@ struct CompiledScript {
     module: Option<Rc<Module>>,
     source: String,
     diagnostics: Vec<ScriptDiagnostic>,
+    /// `(path, source hash)` of every imported module as last compiled (or
+    /// as last attempted, after a failed reload), for change detection.
+    deps: Vec<(String, u64)>,
+}
+
+impl CompiledScript {
+    fn new(module: Option<Rc<Module>>, source: String, diagnostics: Vec<ScriptDiagnostic>) -> Self {
+        let deps = module
+            .as_ref()
+            .map(|m| {
+                m.dependencies()
+                    .iter()
+                    .map(|d| (d.path.clone(), d.hash))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            module,
+            source,
+            diagnostics,
+            deps,
+        }
+    }
+}
+
+/// Resolves `import` paths against the project's assets. `overrides`
+/// supplies unsaved source text (hot reload from the editor).
+struct AssetResolver<'a> {
+    assets: &'a dyn AssetSource,
+    overrides: &'a HashMap<String, String>,
+}
+
+impl ImportResolver for AssetResolver<'_> {
+    fn resolve(&mut self, _from: &str, path: &str) -> Result<ResolvedImport, String> {
+        let path = normalize_path(path).map_err(|e| e.to_string())?;
+        if !path.ends_with(".spk") {
+            return Err("imported scripts must have the `.spk` extension".to_string());
+        }
+        if let Some(source) = self.overrides.get(&path) {
+            return Ok(ResolvedImport {
+                path,
+                source: source.clone(),
+            });
+        }
+        let source = self.assets.read_string(&path).map_err(|e| e.to_string())?;
+        Ok(ResolvedImport { path, source })
+    }
+}
+
+/// The hash of an asset's current text (0 if it cannot be read), compared
+/// with [`spark::Dependency::hash`].
+fn asset_hash(assets: &dyn AssetSource, path: &str) -> u64 {
+    assets
+        .read_string(path)
+        .map_or(0, |text| spark::source_hash(&text))
 }
 
 /// Compiler, VM and module cache for one running game.
 pub struct ScriptRuntime {
     registry: HostRegistry<GameState>,
     hooks: StandardHooks,
+    on_contact: HookId,
+    on_joint_break: HookId,
+    on_animation_event: HookId,
+    on_late_update: HookId,
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     last_errors: HashMap<EntityId, String>,
@@ -113,6 +190,19 @@ impl ScriptRuntime {
     /// instruction budget per hook invocation.
     pub fn new(budget: u64) -> Result<Self, String> {
         let (registry, hooks) = build_registry()?;
+        let hook = |name: &str| {
+            registry
+                .hook_id(name)
+                .ok_or_else(|| format!("the `{name}` hook is not registered"))
+        };
+        let on_contact = hook("on_contact")?;
+        let on_joint_break = hook("on_joint_break")?;
+        let on_animation_event = registry
+            .hook_id(crate::bindings_animation::ANIMATION_EVENT_HOOK)
+            .ok_or_else(|| "the on_animation_event hook is not registered".to_string())?;
+        let on_late_update = registry
+            .hook_id(crate::bindings_animation::LATE_UPDATE_HOOK)
+            .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
         let vm = Vm::with_config(VmConfig {
             instruction_budget: Some(budget),
             ..VmConfig::default()
@@ -120,6 +210,10 @@ impl ScriptRuntime {
         Ok(Self {
             registry,
             hooks,
+            on_contact,
+            on_joint_break,
+            on_animation_event,
+            on_late_update,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -132,9 +226,34 @@ impl ScriptRuntime {
         &self.registry
     }
 
-    /// Compiles source text without caching.
+    /// Compiles source text without caching. The script cannot `import`
+    /// other scripts (use [`ScriptRuntime::compile_in`]).
     pub fn compile(&self, path: &str, source: &str) -> Result<Rc<Module>, Vec<ScriptDiagnostic>> {
         spark::compile(source, path, &self.registry)
+            .map(Rc::new)
+            .map_err(|d| diagnostics_of(path, source, &d))
+    }
+
+    /// Compiles source text without caching, resolving `import`s against
+    /// `assets`.
+    pub fn compile_in(
+        &self,
+        assets: &dyn AssetSource,
+        path: &str,
+        source: &str,
+    ) -> Result<Rc<Module>, Vec<ScriptDiagnostic>> {
+        self.compile_with(assets, &HashMap::new(), path, source)
+    }
+
+    fn compile_with(
+        &self,
+        assets: &dyn AssetSource,
+        overrides: &HashMap<String, String>,
+        path: &str,
+        source: &str,
+    ) -> Result<Rc<Module>, Vec<ScriptDiagnostic>> {
+        let mut resolver = AssetResolver { assets, overrides };
+        spark::compile_with_imports(source, path, &self.registry, &mut resolver)
             .map(Rc::new)
             .map_err(|d| diagnostics_of(path, source, &d))
     }
@@ -148,7 +267,7 @@ impl ScriptRuntime {
             }
             match assets.read_string(&path) {
                 Ok(src) => {
-                    if let Err(d) = self.compile(&path, &src) {
+                    if let Err(d) = self.compile_in(assets, &path, &src) {
                         out.extend(d);
                     }
                 }
@@ -174,30 +293,19 @@ impl ScriptRuntime {
                     state.log.error(path, format!("cannot load script: {e}"));
                     self.modules.insert(
                         path.to_string(),
-                        CompiledScript {
-                            module: None,
-                            source: String::new(),
-                            diagnostics: Vec::new(),
-                        },
+                        CompiledScript::new(None, String::new(), Vec::new()),
                     );
                     return None;
                 }
             };
-            let compiled = match self.compile(path, &source) {
-                Ok(m) => CompiledScript {
-                    module: Some(m),
-                    source,
-                    diagnostics: Vec::new(),
-                },
+            let assets = std::sync::Arc::clone(&state.assets);
+            let compiled = match self.compile_in(assets.as_ref(), path, &source) {
+                Ok(m) => CompiledScript::new(Some(m), source, Vec::new()),
                 Err(diags) => {
                     for d in &diags {
                         state.log.error(path, d.rendered.clone());
                     }
-                    CompiledScript {
-                        module: None,
-                        source,
-                        diagnostics: diags,
-                    }
+                    CompiledScript::new(None, source, diags)
                 }
             };
             self.modules.insert(path.to_string(), compiled);
@@ -221,12 +329,52 @@ impl ScriptRuntime {
             Hook::Collision => self.hooks.on_collision,
             Hook::CollisionEnd => self.hooks.on_collision_end,
             Hook::Destroy => self.hooks.on_destroy,
+            Hook::Contact => self.on_contact,
+            Hook::JointBreak => self.on_joint_break,
+            Hook::AnimationEvent => self.on_animation_event,
+            Hook::LateUpdate => self.on_late_update,
         }
     }
 
+    /// Forwards buffered `print` output to the log and collects the
+    /// messages the last call queued.
     fn flush_prints(&mut self, state: &mut GameState, path: &str) {
         for line in self.vm.take_output() {
             state.log.info(path, line);
+        }
+        self.collect_messages(state);
+    }
+
+    pub(crate) fn vm_mut(&mut self) -> &mut Vm {
+        &mut self.vm
+    }
+
+    /// Delivers one message to an entity's instance. `None` if the entity
+    /// runs no (working) script.
+    pub(crate) fn deliver_to(
+        &mut self,
+        state: &mut GameState,
+        id: EntityId,
+        msg: &Message,
+    ) -> Option<Delivery> {
+        let slot = state.instances.get_mut(&id)?;
+        let mut instance = slot.instance.take()?;
+        let path = slot.path.clone();
+        let started = Instant::now();
+        let result = instance.deliver_message(&mut self.vm, msg, state);
+        if let Ok(Delivery::Delivered) | Err(_) = &result {
+            self.record(&path, started.elapsed());
+        }
+        self.flush_prints(state, &path);
+        if let Some(slot) = state.instances.get_mut(&id) {
+            slot.instance = Some(instance);
+        }
+        match result {
+            Ok(d) => Some(d),
+            Err(e) => {
+                self.report(state, id, &path, &e);
+                Some(Delivery::Delivered)
+            }
         }
     }
 
@@ -326,36 +474,92 @@ impl ScriptRuntime {
     }
 
     /// Recompiles `path` from `source` and migrates every running instance of
-    /// it, preserving globals whose name and type are unchanged. On compile
-    /// errors nothing changes and the diagnostics are returned.
+    /// it, preserving globals whose name and type are unchanged (struct
+    /// values whose layout changed are migrated field by field). Every loaded
+    /// script that imports `path` (directly or indirectly) is recompiled and
+    /// migrated as well. On compile errors the affected scripts keep running
+    /// their previous code and the diagnostics are returned.
     pub fn hot_reload(
         &mut self,
         state: &mut GameState,
         path: &str,
         source: &str,
     ) -> Result<usize, Vec<ScriptDiagnostic>> {
-        let module = match self.compile(path, source) {
+        let overrides = HashMap::from([(path.to_string(), source.to_string())]);
+        let mut dependents: Vec<String> = self
+            .modules
+            .iter()
+            .filter(|(p, c)| p.as_str() != path && c.deps.iter().any(|(d, _)| d == path))
+            .map(|(p, _)| p.clone())
+            .collect();
+        dependents.sort();
+        let mut migrated = 0;
+        let mut errors = Vec::new();
+        if self.modules.contains_key(path) || dependents.is_empty() {
+            match self.reload_script(state, path, source, &overrides) {
+                Ok(n) => migrated += n,
+                Err(d) => errors.extend(d),
+            }
+        }
+        for dep in dependents {
+            let text = self
+                .modules
+                .get(&dep)
+                .map(|c| c.source.clone())
+                .unwrap_or_default();
+            match self.reload_script(state, &dep, &text, &overrides) {
+                Ok(n) => migrated += n,
+                Err(d) => errors.extend(d),
+            }
+        }
+        if errors.is_empty() {
+            Ok(migrated)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Recompiles one script and migrates its instances (see
+    /// [`ScriptRuntime::hot_reload`]).
+    fn reload_script(
+        &mut self,
+        state: &mut GameState,
+        path: &str,
+        source: &str,
+        overrides: &HashMap<String, String>,
+    ) -> Result<usize, Vec<ScriptDiagnostic>> {
+        let assets = std::sync::Arc::clone(&state.assets);
+        let module = match self.compile_with(assets.as_ref(), overrides, path, source) {
             Ok(m) => m,
             Err(diags) => {
                 for d in &diags {
                     state.log.error(path, d.rendered.clone());
                 }
-                // Remember the failing text so change polling does not retry
-                // (and re-log) it until the file changes again. The previous
+                // Remember the failing text (and the current state of the
+                // imports it had) so change polling does not retry (and
+                // re-log) it until something changes again. The previous
                 // module keeps running.
+                let deps_now = |old: &[(String, u64)]| -> Vec<(String, u64)> {
+                    old.iter()
+                        .map(|(p, _)| {
+                            let hash = overrides.get(p).map_or_else(
+                                || asset_hash(assets.as_ref(), p),
+                                |s| spark::source_hash(s),
+                            );
+                            (p.clone(), hash)
+                        })
+                        .collect()
+                };
                 match self.modules.get_mut(path) {
                     Some(c) => {
                         c.diagnostics = diags.clone();
                         c.source = source.to_string();
+                        c.deps = deps_now(&c.deps);
                     }
                     None => {
                         self.modules.insert(
                             path.to_string(),
-                            CompiledScript {
-                                module: None,
-                                source: source.to_string(),
-                                diagnostics: diags.clone(),
-                            },
+                            CompiledScript::new(None, source.to_string(), diags.clone()),
                         );
                     }
                 }
@@ -364,11 +568,7 @@ impl ScriptRuntime {
         };
         self.modules.insert(
             path.to_string(),
-            CompiledScript {
-                module: Some(module.clone()),
-                source: source.to_string(),
-                diagnostics: Vec::new(),
-            },
+            CompiledScript::new(Some(module.clone()), source.to_string(), Vec::new()),
         );
         let ids: Vec<EntityId> = state
             .instances
@@ -398,6 +598,17 @@ impl ScriptRuntime {
                             .log
                             .info(path, format!("entity {id}: hot reload reset `{reset}`"));
                     }
+                    for name in &report.migrated {
+                        state.log.info(
+                            path,
+                            format!("entity {id}: hot reload migrated `{name}` to its new type"),
+                        );
+                    }
+                    for note in &report.notes {
+                        state
+                            .log
+                            .info(path, format!("entity {id}: hot reload: {note}"));
+                    }
                     inst
                 }
                 Err(e) => {
@@ -418,6 +629,29 @@ impl ScriptRuntime {
             .log
             .info(path, format!("hot reloaded ({migrated} instance(s))"));
         Ok(migrated)
+    }
+
+    /// Loaded scripts whose source or whose imported modules changed in
+    /// `assets` since they were last compiled, with their current text.
+    pub fn changed_scripts(&self, assets: &dyn AssetSource) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for path in self.loaded_paths() {
+            let Some(compiled) = self.modules.get(&path) else {
+                continue;
+            };
+            let Ok(text) = assets.read_string(&path) else {
+                continue;
+            };
+            let own = compiled.source != text;
+            let deps = compiled
+                .deps
+                .iter()
+                .any(|(p, h)| asset_hash(assets, p) != *h);
+            if own || deps {
+                out.push((path, text));
+            }
+        }
+        out
     }
 
     /// Source text of a loaded script (for change detection).

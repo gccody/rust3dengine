@@ -1,0 +1,841 @@
+//! Pose evaluation: blending the clips of every layer into one pose per node.
+//!
+//! Only animated properties appear in a pose; everything else is left to whoever owns the
+//! nodes (scripts, physics), so gameplay code can drive bones a clip does not touch.
+//!
+//! Within a layer, the playbacks' samples are averaged by their weights. A property whose
+//! summed weight is below one (a clip fading in from nothing, or animated by only some of the
+//! blended clips) is mixed with the value below it, starting from the node's rest pose, so
+//! fades are smooth and frame-rate independent. Rotations are accumulated on one quaternion
+//! hemisphere and normalized (normalized-lerp blending), which is order independent. Layers
+//! with a bone mask only touch the nodes it includes.
+//!
+//! [`evaluate_into`] writes into a reusable [`PoseBuffer`] (indexed by node, no allocation
+//! once warmed up), which is what the runtime uses every frame for every character;
+//! [`evaluate`] returns an owned [`Pose`] map for tools and tests.
+
+use std::collections::BTreeMap;
+
+use glam::{Quat, Vec3, Vec4};
+
+use crate::clip::{Channel, Clip, Property, slerp_shortest, wrap_time};
+use crate::player::{AnimationPlayer, BlendMode, Playback};
+
+/// The rest (bind) transform of a node, the starting point of blending.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestPose {
+    /// Local translation.
+    pub translation: Vec3,
+    /// Local rotation.
+    pub rotation: Quat,
+    /// Local scale.
+    pub scale: Vec3,
+    /// Default morph-target weights of the node's mesh (empty without morph targets).
+    pub weights: Vec<f32>,
+}
+
+impl Default for RestPose {
+    fn default() -> Self {
+        Self {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            weights: Vec::new(),
+        }
+    }
+}
+
+/// The animated properties of one node. `None` means "not animated".
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NodePose {
+    /// Local translation.
+    pub translation: Option<Vec3>,
+    /// Local rotation.
+    pub rotation: Option<Quat>,
+    /// Local scale.
+    pub scale: Option<Vec3>,
+    /// Morph-target weights.
+    pub weights: Option<Vec<f32>>,
+}
+
+/// Animated node poses, keyed by node index (ascending, for deterministic application).
+pub type Pose = BTreeMap<usize, NodePose>;
+
+/// Evaluation options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvalOptions {
+    /// Root-motion node: on the base layer, the horizontal (X/Z) translation of this node is
+    /// held at each clip's first frame, so that the motion can be applied to the animated
+    /// object instead (see [`root_motion_delta`]). Other layers are not pinned.
+    pub root_motion_node: Option<usize>,
+    /// Also hold the root-motion node's rotation about +Y (yaw) at each clip's first frame
+    /// (see [`root_motion_yaw_delta`]).
+    pub root_motion_yaw: bool,
+}
+
+/// The pose of one node in a [`PoseBuffer`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NodeSlot {
+    /// Local translation, if animated.
+    pub translation: Option<Vec3>,
+    /// Local rotation, if animated.
+    pub rotation: Option<Quat>,
+    /// Local scale, if animated.
+    pub scale: Option<Vec3>,
+    /// Morph-target weights (meaningful when [`Self::has_weights`]).
+    pub weights: Vec<f32>,
+    /// The weights are animated.
+    pub has_weights: bool,
+}
+
+impl NodeSlot {
+    fn clear(&mut self) {
+        self.translation = None;
+        self.rotation = None;
+        self.scale = None;
+        self.has_weights = false;
+    }
+
+    /// Returns `true` when any property of the node is animated.
+    #[must_use]
+    pub fn is_animated(&self) -> bool {
+        self.translation.is_some()
+            || self.rotation.is_some()
+            || self.scale.is_some()
+            || self.has_weights
+    }
+}
+
+/// Weighted sums of one node's samples within a layer.
+#[derive(Clone, Debug, Default)]
+struct NodeAccum {
+    t: Vec3,
+    t_w: f32,
+    r: Vec4,
+    r_w: f32,
+    r_ref: Option<Quat>,
+    s: Vec3,
+    s_w: f32,
+    w: Vec<f32>,
+    w_w: f32,
+    active: bool,
+}
+
+impl NodeAccum {
+    fn clear(&mut self) {
+        self.t = Vec3::ZERO;
+        self.t_w = 0.0;
+        self.r = Vec4::ZERO;
+        self.r_w = 0.0;
+        self.r_ref = None;
+        self.s = Vec3::ZERO;
+        self.s_w = 0.0;
+        self.w.clear();
+        self.w_w = 0.0;
+        self.active = false;
+    }
+
+    fn add(&mut self, property: Property, value: &[f32], weight: f32) {
+        self.active = true;
+        match property {
+            Property::Translation => {
+                self.t += Vec3::from_slice(value) * weight;
+                self.t_w += weight;
+            }
+            Property::Scale => {
+                self.s += Vec3::from_slice(value) * weight;
+                self.s_w += weight;
+            }
+            Property::Rotation => {
+                let mut q = Quat::from_slice(value);
+                match self.r_ref {
+                    Some(r) if r.dot(q) < 0.0 => q = -q,
+                    Some(_) => {}
+                    None => self.r_ref = Some(q),
+                }
+                self.r += Vec4::from(q) * weight;
+                self.r_w += weight;
+            }
+            Property::Weights => {
+                if self.w.len() < value.len() {
+                    self.w.resize(value.len(), 0.0);
+                }
+                for (s, v) in self.w.iter_mut().zip(value) {
+                    *s += v * weight;
+                }
+                self.w_w += weight;
+            }
+        }
+    }
+}
+
+/// Reusable output and scratch storage of [`evaluate_into`], indexed by node.
+#[derive(Clone, Debug, Default)]
+pub struct PoseBuffer {
+    nodes: Vec<NodeSlot>,
+    accums: Vec<NodeAccum>,
+    sample: Vec<f32>,
+    reference: Vec<f32>,
+}
+
+impl PoseBuffer {
+    /// An empty buffer (it grows to the node count on first use).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The pose of every node (index = node); check [`NodeSlot::is_animated`].
+    #[must_use]
+    pub fn nodes(&self) -> &[NodeSlot] {
+        &self.nodes
+    }
+
+    /// Converts the buffer into an owned [`Pose`] map of the animated nodes.
+    #[must_use]
+    pub fn to_pose(&self) -> Pose {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.is_animated())
+            .map(|(i, n)| {
+                (
+                    i,
+                    NodePose {
+                        translation: n.translation,
+                        rotation: n.rotation,
+                        scale: n.scale,
+                        weights: n.has_weights.then(|| n.weights.clone()),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn reset(&mut self, node_count: usize) {
+        if self.nodes.len() != node_count {
+            self.nodes.resize_with(node_count, NodeSlot::default);
+            self.accums.resize_with(node_count, NodeAccum::default);
+        }
+        for n in &mut self.nodes {
+            n.clear();
+        }
+    }
+}
+
+/// The yaw (rotation about +Y) of a rotation, in radians.
+#[must_use]
+pub fn yaw_of(q: Quat) -> f32 {
+    let twist = Vec4::new(0.0, q.y, 0.0, q.w);
+    if twist.length_squared() < 1e-12 {
+        0.0
+    } else {
+        2.0 * q.y.atan2(q.w)
+    }
+}
+
+/// `q` with its yaw replaced by `yaw`.
+fn with_yaw(q: Quat, yaw: f32) -> Quat {
+    let twist = Quat::from_rotation_y(yaw_of(q));
+    (Quat::from_rotation_y(yaw) * twist.inverse() * q).normalize()
+}
+
+/// Samples `channel` at `time` into `out`, holding the root-motion node's X/Z (and optionally
+/// its yaw) at the first frame when `pin` is set.
+fn sample(channel: &Channel, time: f32, pin: Option<bool>, out: &mut [f32]) {
+    channel.sample_into(time, out);
+    let Some(pin_yaw) = pin else {
+        return;
+    };
+    match channel.property() {
+        Property::Translation if out.len() >= 3 => {
+            let start = channel.sample_vec3(0.0);
+            out[0] = start.x;
+            out[2] = start.z;
+        }
+        Property::Rotation if pin_yaw && out.len() >= 4 => {
+            let start = yaw_of(channel.sample_quat(0.0));
+            let q = with_yaw(Quat::from_slice(out), start);
+            out[..4].copy_from_slice(&q.to_array());
+        }
+        _ => {}
+    }
+}
+
+/// Additive delta of a sample relative to the clip's first frame (`reference` is scratch).
+fn additive_delta(channel: &Channel, value: &mut [f32], reference: &mut Vec<f32>) {
+    reference.clear();
+    reference.resize(channel.width(), 0.0);
+    channel.sample_into(0.0, reference);
+    match channel.property() {
+        Property::Rotation => {
+            let q = Quat::from_slice(value) * Quat::from_slice(reference).inverse();
+            let q = if q.w < 0.0 { -q } else { q };
+            value[..4].copy_from_slice(&q.normalize().to_array());
+        }
+        Property::Scale => {
+            for (v, r) in value.iter_mut().zip(reference.iter()) {
+                *v = if r.abs() > 1e-6 { *v / *r - 1.0 } else { 0.0 };
+            }
+        }
+        Property::Translation | Property::Weights => {
+            for (v, r) in value.iter_mut().zip(reference.iter()) {
+                *v -= r;
+            }
+        }
+    }
+}
+
+/// Evaluates the pose of `player` for a model whose nodes rest at `rest` (indexed by node).
+/// Channels targeting nodes outside `rest` are ignored. Missing clips are skipped.
+#[must_use]
+pub fn evaluate(
+    player: &AnimationPlayer,
+    clips: &[Clip],
+    rest: &[RestPose],
+    options: EvalOptions,
+) -> Pose {
+    let mut buffer = PoseBuffer::new();
+    evaluate_into(player, clips, rest, options, &mut buffer);
+    buffer.to_pose()
+}
+
+/// [`evaluate`] into a reusable buffer: no allocation once the buffer has grown to the
+/// model's node count and morph-target count.
+pub fn evaluate_into(
+    player: &AnimationPlayer,
+    clips: &[Clip],
+    rest: &[RestPose],
+    options: EvalOptions,
+    buffer: &mut PoseBuffer,
+) {
+    buffer.reset(rest.len());
+    let PoseBuffer {
+        nodes,
+        accums,
+        sample: scratch,
+        reference,
+    } = buffer;
+    for (layer_index, layer) in player.layers().iter().enumerate() {
+        if layer.weight() <= 0.0 {
+            continue;
+        }
+        for a in accums.iter_mut() {
+            a.clear();
+        }
+        let additive = layer.mode() == BlendMode::Additive;
+        let pin_layer = layer_index == 0 && !additive;
+        for playback in layer.playbacks() {
+            if playback.weight <= 0.0 {
+                continue;
+            }
+            let Some(clip) = clips.get(playback.clip) else {
+                continue;
+            };
+            for channel in clip.channels() {
+                let node = channel.target();
+                if node >= rest.len() || !layer.includes(node) {
+                    continue;
+                }
+                scratch.clear();
+                scratch.resize(channel.width(), 0.0);
+                let pin = (pin_layer && options.root_motion_node == Some(node))
+                    .then_some(options.root_motion_yaw);
+                sample(channel, playback.time, pin, scratch);
+                if additive {
+                    additive_delta(channel, scratch, reference);
+                }
+                accums[node].add(channel.property(), scratch, playback.weight);
+            }
+        }
+        for (node, acc) in accums.iter().enumerate() {
+            if !acc.active {
+                continue;
+            }
+            let slot = &mut nodes[node];
+            if additive {
+                apply_additive(slot, &rest[node], acc, layer.weight());
+            } else {
+                apply_override(slot, &rest[node], acc, layer.weight());
+            }
+        }
+    }
+}
+
+fn normalized_quat(v: Vec4, fallback: Quat) -> Quat {
+    let q = Quat::from_vec4(v);
+    if q.is_finite() && q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        fallback
+    }
+}
+
+fn base_weights<'a>(slot: &'a mut NodeSlot, rest: &RestPose, len: usize) -> &'a mut Vec<f32> {
+    if !slot.has_weights {
+        slot.weights.clear();
+        slot.weights.extend_from_slice(&rest.weights);
+        slot.has_weights = true;
+    }
+    if slot.weights.len() < len {
+        slot.weights.resize(len, 0.0);
+    }
+    &mut slot.weights
+}
+
+fn apply_override(slot: &mut NodeSlot, rest: &RestPose, acc: &NodeAccum, layer_weight: f32) {
+    let coverage = |w: f32| w.min(1.0) * layer_weight;
+    if acc.t_w > 0.0 {
+        let base = slot.translation.unwrap_or(rest.translation);
+        slot.translation = Some(base.lerp(acc.t / acc.t_w, coverage(acc.t_w)));
+    }
+    if acc.s_w > 0.0 {
+        let base = slot.scale.unwrap_or(rest.scale);
+        slot.scale = Some(base.lerp(acc.s / acc.s_w, coverage(acc.s_w)));
+    }
+    if acc.r_w > 0.0 {
+        let base = slot.rotation.unwrap_or(rest.rotation);
+        let target = normalized_quat(acc.r / acc.r_w, base);
+        let c = coverage(acc.r_w);
+        slot.rotation = Some(if c >= 1.0 {
+            target
+        } else {
+            slerp_shortest(base, target, c)
+        });
+    }
+    if acc.w_w > 0.0 {
+        let c = coverage(acc.w_w);
+        let weights = base_weights(slot, rest, acc.w.len());
+        for (b, v) in weights.iter_mut().zip(&acc.w) {
+            *b += (v / acc.w_w - *b) * c;
+        }
+    }
+}
+
+fn apply_additive(slot: &mut NodeSlot, rest: &RestPose, acc: &NodeAccum, layer_weight: f32) {
+    // Deltas are summed with the playback weights (they already sum to at most one).
+    if acc.t_w > 0.0 {
+        let base = slot.translation.unwrap_or(rest.translation);
+        slot.translation = Some(base + acc.t * layer_weight);
+    }
+    if acc.s_w > 0.0 {
+        let base = slot.scale.unwrap_or(rest.scale);
+        slot.scale = Some(base * (Vec3::ONE + acc.s * layer_weight));
+    }
+    if acc.r_w > 0.0 {
+        let base = slot.rotation.unwrap_or(rest.rotation);
+        // Weighted deltas plus the identity for the missing weight, normalized.
+        let missing = (1.0 - acc.r_w).max(0.0);
+        let d = normalized_quat(acc.r + Vec4::new(0.0, 0.0, 0.0, missing), Quat::IDENTITY);
+        let d = slerp_shortest(Quat::IDENTITY, d, layer_weight);
+        slot.rotation = Some((d * base).normalize());
+    }
+    if acc.w_w > 0.0 {
+        let weights = base_weights(slot, rest, acc.w.len());
+        for (b, d) in weights.iter_mut().zip(&acc.w) {
+            *b += d * layer_weight;
+        }
+    }
+}
+
+/// The displacement of `channel` (a translation channel) when playback moves from clip time
+/// `from` by `delta` seconds, following loop wraps (each full lap adds the clip's start-to-end
+/// displacement) or clamping for non-looping clips.
+#[must_use]
+pub fn displacement(
+    channel: &Channel,
+    from: f32,
+    delta: f32,
+    duration: f32,
+    looping: bool,
+) -> Vec3 {
+    if delta == 0.0 || !delta.is_finite() || duration <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let at = |t: f32| channel.sample_vec3(t);
+    let from = from.clamp(0.0, duration);
+    if !looping {
+        return at((from + delta).clamp(0.0, duration)) - at(from);
+    }
+    let lap = at(duration) - at(0.0);
+    let end = from + delta;
+    if (0.0..duration).contains(&end) {
+        return at(end) - at(from);
+    }
+    if delta > 0.0 {
+        let rest = delta - (duration - from);
+        let laps = (rest / duration).floor();
+        let partial = rest - laps * duration;
+        (at(duration) - at(from)) + lap * laps + (at(partial) - at(0.0))
+    } else {
+        let rest = -delta - from;
+        let laps = (rest / duration).floor();
+        let partial = rest - laps * duration;
+        (at(0.0) - at(from)) - lap * laps + (at(duration - partial) - at(duration))
+    }
+}
+
+/// Signed yaw difference `b - a`, wrapped into `(-π, π]`.
+fn yaw_diff(a: f32, b: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let d = (b - a).rem_euclid(tau);
+    if d > std::f32::consts::PI { d - tau } else { d }
+}
+
+/// The yaw change of `channel` (a rotation channel) for a playback step, like
+/// [`displacement`]. Each segment is wrapped into `(-π, π]`, so a clip must not turn by half a
+/// revolution or more between two samples of one step (or across its loop seam).
+#[must_use]
+pub fn yaw_displacement(
+    channel: &Channel,
+    from: f32,
+    delta: f32,
+    duration: f32,
+    looping: bool,
+) -> f32 {
+    if delta == 0.0 || !delta.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    let at = |t: f32| yaw_of(channel.sample_quat(t));
+    let from = from.clamp(0.0, duration);
+    if !looping {
+        return yaw_diff(at(from), at((from + delta).clamp(0.0, duration)));
+    }
+    let lap = yaw_diff(at(0.0), at(duration));
+    let end = from + delta;
+    if (0.0..duration).contains(&end) {
+        return yaw_diff(at(from), at(end));
+    }
+    if delta > 0.0 {
+        let rest = delta - (duration - from);
+        let laps = (rest / duration).floor();
+        let partial = rest - laps * duration;
+        yaw_diff(at(from), at(duration)) + lap * laps + yaw_diff(at(0.0), at(partial))
+    } else {
+        let rest = -delta - from;
+        let laps = (rest / duration).floor();
+        let partial = rest - laps * duration;
+        yaw_diff(at(from), at(0.0)) - lap * laps + yaw_diff(at(duration), at(duration - partial))
+    }
+}
+
+/// The weighted X/Z root-motion displacement of the base layer for the last
+/// [`AnimationPlayer::advance`], in the root node's parent space.
+#[must_use]
+pub fn root_motion_delta(player: &AnimationPlayer, clips: &[Clip], node: usize) -> Vec3 {
+    let mut total = Vec3::ZERO;
+    for_base_playbacks(player, clips, node, Property::Translation, |p, c, d, w| {
+        let from = wrap_time(p.prev_time, d, p.looping);
+        total += displacement(c, from, p.last_delta, d, p.looping) * w;
+    });
+    Vec3::new(total.x, 0.0, total.z)
+}
+
+/// The weighted root-motion yaw change (radians about +Y) of the base layer for the last
+/// [`AnimationPlayer::advance`].
+#[must_use]
+pub fn root_motion_yaw_delta(player: &AnimationPlayer, clips: &[Clip], node: usize) -> f32 {
+    let mut total = 0.0;
+    for_base_playbacks(player, clips, node, Property::Rotation, |p, c, d, w| {
+        let from = wrap_time(p.prev_time, d, p.looping);
+        total += yaw_displacement(c, from, p.last_delta, d, p.looping) * w;
+    });
+    total
+}
+
+/// Calls `f(playback, channel, duration, effective weight)` for every base-layer playback whose
+/// clip animates `property` of `node`.
+fn for_base_playbacks(
+    player: &AnimationPlayer,
+    clips: &[Clip],
+    node: usize,
+    property: Property,
+    mut f: impl FnMut(&Playback, &Channel, f32, f32),
+) {
+    let Some(layer) = player.layer(0) else {
+        return;
+    };
+    if layer.mode() != BlendMode::Override || layer.weight() <= 0.0 || !layer.includes(node) {
+        return;
+    }
+    for playback in layer.playbacks() {
+        let Some(clip) = clips.get(playback.clip) else {
+            continue;
+        };
+        if let Some(channel) = clip.channel(node, property) {
+            f(
+                playback,
+                channel,
+                clip.duration(),
+                playback.weight * layer.weight(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::Interpolation;
+
+    fn walk() -> Clip {
+        // Node 0 walks +Z by 2 units per 1 s loop, bobbing in Y; node 1 swings its rotation.
+        let t = Channel::translation(
+            0,
+            Interpolation::Linear,
+            vec![0.0, 0.5, 1.0],
+            &[
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.2, 1.0),
+                Vec3::new(0.0, 0.0, 2.0),
+            ],
+        )
+        .unwrap();
+        let r = Channel::rotation(
+            1,
+            Interpolation::Linear,
+            vec![0.0, 1.0],
+            &[Quat::IDENTITY, Quat::from_rotation_x(1.0)],
+        )
+        .unwrap();
+        Clip::new("walk", vec![t, r], 3).unwrap()
+    }
+
+    fn wave() -> Clip {
+        let r = Channel::rotation(
+            1,
+            Interpolation::Linear,
+            vec![0.0, 1.0],
+            &[Quat::from_rotation_y(1.0), Quat::from_rotation_y(1.0)],
+        )
+        .unwrap();
+        let w = Channel::weights(
+            2,
+            Interpolation::Step,
+            vec![0.0, 0.5],
+            2,
+            vec![0.0, 0.0, 1.0, 0.5],
+        )
+        .unwrap();
+        Clip::new("wave", vec![r, w], 3).unwrap()
+    }
+
+    fn rest() -> Vec<RestPose> {
+        vec![
+            RestPose::default(),
+            RestPose::default(),
+            RestPose {
+                weights: vec![0.0, 0.0],
+                ..RestPose::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn single_clip_pose_matches_the_samples() {
+        let clips = vec![walk()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        p.advance(0.5, &clips);
+        let pose = evaluate(&p, &clips, &rest(), EvalOptions::default());
+        assert_eq!(pose[&0].translation, Some(Vec3::new(0.0, 0.2, 1.0)));
+        assert!(pose[&0].rotation.is_none(), "only animated properties");
+        assert!(
+            pose[&1]
+                .rotation
+                .unwrap()
+                .abs_diff_eq(Quat::from_rotation_x(0.5), 1e-5)
+        );
+        assert!(!pose.contains_key(&2));
+    }
+
+    #[test]
+    fn crossfade_blends_and_fades_from_rest() {
+        let clips = vec![walk(), wave()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        p.layer_mut(0).unwrap().crossfade(1, 1.0, true, 1.0);
+        p.advance(0.5, &clips);
+        let pose = evaluate(&p, &clips, &rest(), EvalOptions::default());
+        // Node 1 is animated by both clips: halfway between the two rotations.
+        let expected = slerp_shortest(Quat::from_rotation_x(0.5), Quat::from_rotation_y(1.0), 0.5);
+        assert!(pose[&1].rotation.unwrap().dot(expected).abs() > 0.999);
+        // Node 0 is only animated by the clip fading out: half way back to rest.
+        let t = pose[&0].translation.unwrap();
+        assert!(t.abs_diff_eq(Vec3::new(0.0, 0.1, 0.5), 1e-5), "{t}");
+        // Node 2 only by the clip fading in: half of its weights.
+        let w = pose[&2].weights.as_ref().unwrap();
+        assert!(
+            (w[0] - 0.5).abs() < 1e-6 && (w[1] - 0.25).abs() < 1e-6,
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn override_and_additive_layers() {
+        let clips = vec![walk(), wave()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        let upper = p.layer_mut(1).unwrap();
+        upper.play(1, true, 1.0);
+        upper.set_weight(0.5);
+        p.advance(0.5, &clips);
+        let pose = evaluate(&p, &clips, &rest(), EvalOptions::default());
+        let expected = slerp_shortest(Quat::from_rotation_x(0.5), Quat::from_rotation_y(1.0), 0.5);
+        assert!(pose[&1].rotation.unwrap().dot(expected).abs() > 0.9999);
+
+        // Additive: the walk's motion relative to its first frame added on top of the wave.
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(1, true, 1.0);
+        let add = p.layer_mut(1).unwrap();
+        add.set_mode(BlendMode::Additive);
+        add.play(0, true, 1.0);
+        p.advance(0.5, &clips);
+        let pose = evaluate(&p, &clips, &rest(), EvalOptions::default());
+        let expected = Quat::from_rotation_x(0.5) * Quat::from_rotation_y(1.0);
+        assert!(pose[&1].rotation.unwrap().dot(expected).abs() > 0.9999);
+        assert!(
+            pose[&0]
+                .translation
+                .unwrap()
+                .abs_diff_eq(Vec3::new(0.0, 0.2, 1.0), 1e-5)
+        );
+        // A zero-weight layer contributes nothing.
+        p.layer_mut(1).unwrap().set_weight(0.0);
+        let pose = evaluate(&p, &clips, &rest(), EvalOptions::default());
+        assert!(
+            pose[&1]
+                .rotation
+                .unwrap()
+                .abs_diff_eq(Quat::from_rotation_y(1.0), 1e-5)
+        );
+        assert!(!pose.contains_key(&0));
+    }
+
+    #[test]
+    fn channels_beyond_the_rest_pose_are_ignored() {
+        let clips = vec![walk()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        let pose = evaluate(&p, &clips, &rest()[..1], EvalOptions::default());
+        assert_eq!(pose.keys().copied().collect::<Vec<_>>(), vec![0]);
+        assert!(evaluate(&p, &[], &rest(), EvalOptions::default()).is_empty());
+    }
+
+    #[test]
+    fn root_motion_pins_the_root_and_reports_the_displacement() {
+        let clips = vec![walk()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        let opts = EvalOptions {
+            root_motion_node: Some(0),
+            root_motion_yaw: false,
+        };
+        let mut travelled = Vec3::ZERO;
+        for _ in 0..30 {
+            p.advance(0.1, &clips);
+            travelled += root_motion_delta(&p, &clips, 0);
+            let pose = evaluate(&p, &clips, &rest(), opts);
+            let t = pose[&0].translation.unwrap();
+            assert_eq!((t.x, t.z), (0.0, 0.0), "X/Z pinned, Y still animated");
+        }
+        // Three loops of 2 units each, regardless of the wraps.
+        assert!(
+            travelled.abs_diff_eq(Vec3::new(0.0, 0.0, 6.0), 1e-3),
+            "{travelled}"
+        );
+        // One giant step covering 2.5 loops.
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        p.advance(2.5, &clips);
+        assert!(root_motion_delta(&p, &clips, 0).abs_diff_eq(Vec3::new(0.0, 0.0, 5.0), 1e-4));
+        // A node without a translation channel moves nothing.
+        assert_eq!(root_motion_delta(&p, &clips, 1), Vec3::ZERO);
+    }
+
+    #[test]
+    fn layer_masks_restrict_nodes() {
+        let clips = vec![walk(), wave()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        let upper = p.layer_mut(1).unwrap();
+        upper.play(1, true, 1.0);
+        // Only node 2 may be animated by the upper layer: node 1 keeps the base clip.
+        upper.set_mask(Some(vec![false, false, true]));
+        p.advance(0.5, &clips);
+        let pose = evaluate(&p, &clips, &rest(), EvalOptions::default());
+        assert!(
+            pose[&1]
+                .rotation
+                .unwrap()
+                .abs_diff_eq(Quat::from_rotation_x(0.5), 1e-5)
+        );
+        assert!(pose[&2].weights.is_some());
+        // The buffer API gives the same result and can be reused.
+        let mut buffer = PoseBuffer::new();
+        evaluate_into(&p, &clips, &rest(), EvalOptions::default(), &mut buffer);
+        assert_eq!(buffer.to_pose(), pose);
+        evaluate_into(&p, &clips, &rest(), EvalOptions::default(), &mut buffer);
+        assert_eq!(buffer.to_pose(), pose);
+        assert!(!buffer.nodes()[0].scale.is_some());
+    }
+
+    #[test]
+    fn root_yaw_is_extracted_and_pinned() {
+        // Node 0 turns 90° about +Y per 1 s loop.
+        let r = Channel::rotation(
+            0,
+            Interpolation::Linear,
+            vec![0.0, 0.5, 1.0],
+            &[
+                Quat::IDENTITY,
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            ],
+        )
+        .unwrap();
+        let clips = vec![Clip::new("turn", vec![r], 1).unwrap()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        let mut turned = 0.0;
+        for _ in 0..25 {
+            p.advance(0.1, &clips);
+            turned += root_motion_yaw_delta(&p, &clips, 0);
+        }
+        // 2.5 loops of a quarter turn each.
+        assert!(
+            (turned - 2.5 * std::f32::consts::FRAC_PI_2).abs() < 1e-3,
+            "{turned}"
+        );
+        let opts = EvalOptions {
+            root_motion_node: Some(0),
+            root_motion_yaw: true,
+        };
+        let pose = evaluate(&p, &clips, &[RestPose::default()], opts);
+        assert!(
+            yaw_of(pose[&0].rotation.unwrap()).abs() < 1e-5,
+            "yaw pinned"
+        );
+        assert!((yaw_of(Quat::from_rotation_y(0.7)) - 0.7).abs() < 1e-6);
+        assert!((yaw_diff(3.0, -3.0) - (std::f32::consts::TAU - 6.0)).abs() < 1e-5);
+        // Masked-out or missing root nodes produce no motion.
+        p.layer_mut(0).unwrap().set_mask(Some(vec![false]));
+        assert_eq!(root_motion_yaw_delta(&p, &clips, 0), 0.0);
+        assert_eq!(root_motion_delta(&p, &clips, 3), Vec3::ZERO);
+    }
+
+    #[test]
+    fn displacement_handles_reverse_and_clamping() {
+        let clip = walk();
+        let ch = clip.channel(0, Property::Translation).unwrap();
+        let d = displacement(ch, 0.5, -1.0, 1.0, true);
+        // Back from 0.5 to 0 (-1), then from 1 to 0.5 (-1).
+        assert!(d.abs_diff_eq(Vec3::new(0.0, 0.0, -2.0), 1e-5), "{d}");
+        let d = displacement(ch, 0.5, -3.0, 1.0, true);
+        assert!(d.abs_diff_eq(Vec3::new(0.0, 0.0, -6.0), 1e-4), "{d}");
+        let d = displacement(ch, 0.5, 10.0, 1.0, false);
+        assert!(d.abs_diff_eq(Vec3::new(0.0, -0.2, 1.0), 1e-5), "{d}");
+        assert_eq!(displacement(ch, 0.5, 0.0, 1.0, true), Vec3::ZERO);
+        assert_eq!(displacement(ch, 0.5, f32::NAN, 1.0, true), Vec3::ZERO);
+    }
+}

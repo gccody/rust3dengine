@@ -1,10 +1,12 @@
-// Mesh pipelines: depth/normal prepass, shadow casters and PBR forward shading.
+// Mesh pipelines: depth/normal prepass, shadow casters and PBR forward shading, for rigid
+// meshes (`vs_main`, `vs_shadow`) and skinned / morphed ones (`*_deformed`).
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) tangent: vec4<f32>,
+    @location(4) color: vec4<f32>,
     @builtin(instance_index) instance: u32,
 };
 
@@ -15,25 +17,45 @@ struct VertexOut {
     @location(2) uv: vec2<f32>,
     @location(3) tangent: vec4<f32>,
     @location(4) @interpolate(flat) draw: u32,
+    @location(5) color: vec4<f32>,
+    // Sign of the determinant of the vertex's object-to-world transform (skinning included).
+    @location(6) mirror: f32,
 };
 
-@vertex
-fn vs_main(in: VertexIn) -> VertexOut {
-    let draw_index = instance_indices[in.instance];
+// Shared tail of the vertex shaders: object space to world and clip space. `skin_mirror` is
+// -1 when the skinning matrix mirrors the vertex.
+fn finish_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, tangent: vec4<f32>, color: vec4<f32>, skin_mirror: f32) -> VertexOut {
     let d = draws[draw_index];
-    let world = d.model * vec4<f32>(in.position, 1.0);
+    let world = d.model * vec4<f32>(position, 1.0);
     let nm = mat3x3<f32>(d.normal_matrix[0].xyz, d.normal_matrix[1].xyz, d.normal_matrix[2].xyz);
     let mm = mat3x3<f32>(d.model[0].xyz, d.model[1].xyz, d.model[2].xyz);
     var out: VertexOut;
     out.clip = view.view_proj * world;
     out.world_pos = world.xyz;
-    out.normal = nm * in.normal;
-    out.uv = in.uv;
+    out.normal = nm * normal;
+    out.uv = uv;
     // Mirrored transforms flip the bitangent handedness.
-    let mirror = select(1.0, -1.0, determinant(mm) < 0.0);
-    out.tangent = vec4<f32>(mm * in.tangent.xyz, in.tangent.w * mirror);
+    let mirror = select(1.0, -1.0, determinant(mm) < 0.0) * skin_mirror;
+    out.tangent = vec4<f32>(mm * tangent.xyz, tangent.w * mirror);
     out.draw = draw_index;
+    out.color = color;
+    out.mirror = skin_mirror;
     return out;
+}
+
+// Whether the fragment shows the front of its surface. For draws flagged in `alpha.z`
+// (culling disabled because their joints mix mirrored and unmirrored transforms) the
+// rasterizer's winding is corrected by the vertex's mirror sign.
+fn facing(in: VertexOut, front: bool) -> bool {
+    if draws[in.draw].alpha.z > 0.5 && in.mirror < 0.0 {
+        return !front;
+    }
+    return front;
+}
+
+@vertex
+fn vs_main(in: VertexIn) -> VertexOut {
+    return finish_vertex(instance_indices[in.instance], in.position, in.normal, in.uv, in.tangent, in.color, 1.0);
 }
 
 // Shadow casters: position only, depth-only pipeline.
@@ -41,6 +63,89 @@ fn vs_main(in: VertexIn) -> VertexOut {
 fn vs_shadow(in: VertexIn) -> @builtin(position) vec4<f32> {
     let d = draws[instance_indices[in.instance]];
     return view.view_proj * (d.model * vec4<f32>(in.position, 1.0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Skinning and morph targets.
+
+// Morph-target deltas of the mesh, [vertex][target][position, normal] (w unused).
+@group(3) @binding(0) var<storage, read> morph_deltas: array<vec4<f32>>;
+
+struct DeformedIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
+    @location(4) color: vec4<f32>,
+    @location(5) joints: vec4<u32>,
+    @location(6) weights: vec4<f32>,
+    @builtin(instance_index) instance: u32,
+    @builtin(vertex_index) vertex: u32,
+};
+
+struct Deformed {
+    position: vec3<f32>,
+    normal: vec3<f32>,
+    tangent: vec3<f32>,
+    // -1 when the skinning matrix mirrors the vertex.
+    mirror: f32,
+};
+
+// Applies the draw's morph weights, then its joint palette (relative to the mesh, so the
+// bind pose is the identity). Joint indices are clamped to the palette and weights are
+// renormalized; a vertex without weight keeps its bind pose.
+fn deform_vertex(in: DeformedIn, d: DrawData) -> Deformed {
+    var p = in.position;
+    var n = in.normal;
+    var t = in.tangent.xyz;
+    let targets = d.deform.w;
+    if targets > 0u {
+        let base = in.vertex * targets;
+        for (var i = 0u; i < targets; i++) {
+            let w = morph_weights[d.deform.z + i];
+            if w != 0.0 {
+                let o = (base + i) * 2u;
+                p += w * morph_deltas[o].xyz;
+                n += w * morph_deltas[o + 1u].xyz;
+            }
+        }
+    }
+    let count = d.deform.y;
+    let total = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
+    var mirror = 1.0;
+    if count > 0u && total > 1e-6 {
+        let w = in.weights / total;
+        let last = count - 1u;
+        let o = d.deform.x;
+        let m = joint_matrices[o + min(in.joints.x, last)] * w.x
+            + joint_matrices[o + min(in.joints.y, last)] * w.y
+            + joint_matrices[o + min(in.joints.z, last)] * w.z
+            + joint_matrices[o + min(in.joints.w, last)] * w.w;
+        p = (m * vec4<f32>(p, 1.0)).xyz;
+        let m3 = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
+        // Normals use the inverse transpose (the cofactor matrix, sign-corrected), exact
+        // under non-uniform and mirrored joint scale.
+        let det = determinant(m3);
+        mirror = select(1.0, -1.0, det < 0.0);
+        let cofactor = mat3x3<f32>(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
+        n = cofactor * n * mirror;
+        t = m3 * t;
+    }
+    return Deformed(p, n, t, mirror);
+}
+
+@vertex
+fn vs_main_deformed(in: DeformedIn) -> VertexOut {
+    let draw_index = instance_indices[in.instance];
+    let v = deform_vertex(in, draws[draw_index]);
+    return finish_vertex(draw_index, v.position, v.normal, in.uv, vec4<f32>(v.tangent, in.tangent.w), in.color, v.mirror);
+}
+
+@vertex
+fn vs_shadow_deformed(in: DeformedIn) -> @builtin(position) vec4<f32> {
+    let d = draws[instance_indices[in.instance]];
+    let v = deform_vertex(in, d);
+    return view.view_proj * (d.model * vec4<f32>(v.position, 1.0));
 }
 
 // Depth + view-space normal prepass (feeds SSAO).
@@ -55,7 +160,7 @@ fn prepass_normal(in: VertexOut, front: bool) -> vec4<f32> {
 
 @fragment
 fn fs_prepass(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return prepass_normal(in, front);
+    return prepass_normal(in, facing(in, front));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -67,6 +172,14 @@ fn fs_prepass(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0)
 @group(1) @binding(3) var t_occlusion: texture_2d<f32>;
 @group(1) @binding(4) var t_emissive: texture_2d<f32>;
 @group(1) @binding(5) var s_material: sampler;
+// KHR_texture_transform rows per texture (base color, metallic-roughness, normal, occlusion,
+// emissive): uv' = (dot(row0.xyz, (uv, 1)), dot(row1.xyz, (uv, 1))).
+@group(1) @binding(6) var<uniform> uv_transforms: array<vec4<f32>, 10>;
+
+fn material_uv(slot: u32, uv: vec2<f32>) -> vec2<f32> {
+    let h = vec3<f32>(uv, 1.0);
+    return vec2<f32>(dot(uv_transforms[slot * 2u].xyz, h), dot(uv_transforms[slot * 2u + 1u].xyz, h));
+}
 
 const MAX_POINT_LIGHTS: u32 = 64u;
 // Slightly below the largest half float (65504).
@@ -215,7 +328,7 @@ fn range_attenuation(distance: f32, range: f32) -> f32 {
 // Alpha of a masked (alpha-tested) material at this fragment.
 fn coverage(in: VertexOut) -> f32 {
     let d = draws[in.draw];
-    return d.base_color.a * textureSample(t_base_color, s_material, in.uv).a;
+    return d.base_color.a * in.color.a * textureSample(t_base_color, s_material, material_uv(0u, in.uv)).a;
 }
 
 // Prepass for alpha-masked materials: discards fragments below the cutoff.
@@ -224,7 +337,7 @@ fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @locati
     if coverage(in) < draws[in.draw].alpha.x {
         discard;
     }
-    return prepass_normal(in, front);
+    return prepass_normal(in, facing(in, front));
 }
 
 // Shadow casters with alpha-masked materials (depth only, cut-out texels cast no shadow).
@@ -238,7 +351,7 @@ fn fs_shadow_mask(in: VertexOut) {
 // Opaque and masked materials.
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shade(in, front, true);
+    let c = shade(in, facing(in, front), true);
     let d = draws[in.draw];
     if d.alpha.y > 0.5 && c.a < d.alpha.x {
         discard;
@@ -250,20 +363,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 // is skipped because the AO target describes the opaque surface behind the fragment.
 @fragment
 fn fs_blend(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shade(in, front, false);
+    let c = shade(in, facing(in, front), false);
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 
 // Full PBR shading. Returns linear HDR radiance and the material alpha.
 fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let d = draws[in.draw];
-    let base_tex = textureSample(t_base_color, s_material, in.uv);
-    let mr_tex = textureSample(t_metallic_roughness, s_material, in.uv);
-    let normal_tex = textureSample(t_normal, s_material, in.uv).xyz;
-    let occlusion_tex = textureSample(t_occlusion, s_material, in.uv).r;
-    let emissive_tex = textureSample(t_emissive, s_material, in.uv).rgb;
+    let base_tex = textureSample(t_base_color, s_material, material_uv(0u, in.uv));
+    let mr_tex = textureSample(t_metallic_roughness, s_material, material_uv(1u, in.uv));
+    let normal_tex = textureSample(t_normal, s_material, material_uv(2u, in.uv)).xyz;
+    let occlusion_tex = textureSample(t_occlusion, s_material, material_uv(3u, in.uv)).r;
+    let emissive_tex = textureSample(t_emissive, s_material, material_uv(4u, in.uv)).rgb;
 
-    let base_color = d.base_color.rgb * base_tex.rgb;
+    let base_color = d.base_color.rgb * in.color.rgb * base_tex.rgb;
     let metallic = clamp(d.params.x * mr_tex.b, 0.0, 1.0);
     let perceptual_roughness = clamp(d.params.y * mr_tex.g, 0.045, 1.0);
     let a = perceptual_roughness * perceptual_roughness;
@@ -346,6 +459,6 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
 
     color += d.emissive.rgb * emissive_tex;
     // Keep the HDR target (half float) finite: inf would poison bloom and tonemapping.
-    let alpha = clamp(d.base_color.a * base_tex.a, 0.0, 1.0);
+    let alpha = clamp(d.base_color.a * in.color.a * base_tex.a, 0.0, 1.0);
     return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
 }

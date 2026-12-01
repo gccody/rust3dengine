@@ -1,0 +1,1405 @@
+//! The scene viewport: camera navigation, selection (click and box),
+//! transform gizmos, scene-object icons, overlays and asset drops.
+//!
+//! Navigation follows the conventions people bring from other editors:
+//! hold the right mouse button to look around and fly with WASD/QE (scroll
+//! while flying changes speed), middle-drag to pan, Alt+left-drag to orbit,
+//! scroll to zoom, F to frame.
+
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2 as EVec2,
+};
+use ember_runtime::core::glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
+use ember_runtime::core::input::{Key, MouseButton};
+use ember_runtime::core::{
+    AudioSource, Camera, Collider, ColliderShape, DirectionalLight, EntityId, PointLight,
+    Transform, World,
+};
+use ember_runtime::renderer::{CameraDesc, DebugLine};
+
+use super::commands::{self, Command};
+use super::icons;
+use super::state::{Action, Marquee, UiState};
+use super::theme::{self, PALETTE};
+use super::widgets;
+use crate::camera::{screen_ray, world_to_screen};
+use crate::core::EditorCore;
+use crate::gizmo::{Axis, Gizmo, GizmoBounds, GizmoDrag, GizmoMode, GizmoSpace, Snap};
+
+fn map_egui_key(k: egui::Key) -> Option<Key> {
+    use egui::Key as E;
+    match k {
+        E::OpenBracket => Some(Key::LeftBracket),
+        E::CloseBracket => Some(Key::RightBracket),
+        E::Backtick => Some(Key::Grave),
+        E::Equals | E::Plus => Some(Key::Equals),
+        other => Key::from_name(other.name()),
+    }
+}
+
+fn forward_game_input(
+    ctx: &egui::Context,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    viewport: Rect,
+) {
+    let Some(play) = &mut core.play else { return };
+    let locked = play.sim.state.cursor_locked;
+    let input = &mut play.sim.state.input;
+    ctx.input(|i| {
+        for e in &i.events {
+            match e {
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    ..
+                } if !repeat => {
+                    if *key == egui::Key::Escape && i.modifiers.shift {
+                        ui.game_input = false;
+                        input.reset();
+                        continue;
+                    }
+                    if let Some(k) = map_egui_key(*key) {
+                        if *pressed {
+                            input.press_key(k);
+                        } else {
+                            input.release_key(k);
+                        }
+                    }
+                }
+                egui::Event::PointerButton {
+                    button, pressed, ..
+                } => {
+                    let b = match button {
+                        egui::PointerButton::Primary => MouseButton::Left,
+                        egui::PointerButton::Secondary => MouseButton::Right,
+                        egui::PointerButton::Middle => MouseButton::Middle,
+                        egui::PointerButton::Extra1 => MouseButton::Back,
+                        egui::PointerButton::Extra2 => MouseButton::Forward,
+                    };
+                    if *pressed {
+                        input.press_mouse(b);
+                    } else {
+                        input.release_mouse(b);
+                    }
+                }
+                egui::Event::MouseWheel { delta, .. } => {
+                    input.add_scroll(Vec2::new(delta.x, delta.y))
+                }
+                _ => {}
+            }
+        }
+        for (flag, k) in [
+            (i.modifiers.shift, Key::Shift),
+            (i.modifiers.ctrl, Key::Control),
+            (i.modifiers.alt, Key::Alt),
+        ] {
+            if flag {
+                input.press_key(k);
+            } else {
+                input.release_key(k);
+            }
+        }
+        if let Some(p) = i.pointer.latest_pos() {
+            let ppp = i.pixels_per_point;
+            let pos = Vec2::new((p.x - viewport.min.x) * ppp, (p.y - viewport.min.y) * ppp);
+            if locked {
+                input.set_mouse_position_only(pos);
+            } else {
+                input.set_mouse_position(pos);
+            }
+        }
+    });
+}
+
+/// Scene objects that have no mesh but need a clickable icon.
+fn icon_entities(world: &World) -> Vec<(EntityId, &'static str, Color32)> {
+    let mut out = Vec::new();
+    for id in world.entities() {
+        let icon = if world.has::<Camera>(id) {
+            (icons::VIDEO_CAMERA, Color32::from_rgb(0x8f, 0xb8, 0xf0))
+        } else if world.has::<DirectionalLight>(id) {
+            (icons::SUN, Color32::from_rgb(0xf0, 0xcf, 0x6a))
+        } else if world.has::<PointLight>(id) {
+            (icons::LIGHTBULB, Color32::from_rgb(0xf0, 0xcf, 0x6a))
+        } else if world.has::<AudioSource>(id) {
+            (icons::SPEAKER_HIGH, Color32::from_rgb(0xc9, 0x9c, 0xe8))
+        } else {
+            continue;
+        };
+        out.push((id, icon.0, icon.1));
+    }
+    out
+}
+
+/// Draws the viewport tab. `texture` is the rendered scene.
+pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let avail = u.available_size().max(EVec2::splat(16.0));
+    let ppp = u.ctx().pixels_per_point();
+    ui.viewport_pixels = (
+        (avail.x * ppp).round().max(1.0) as u32,
+        (avail.y * ppp).round().max(1.0) as u32,
+    );
+    let response = match ui.viewport_texture {
+        Some(tex) => u.add(egui::Image::new((tex, avail)).sense(Sense::click_and_drag())),
+        None => u.allocate_response(avail, Sense::click_and_drag()),
+    };
+    let rect = response.rect;
+    ui.viewport_rect = rect;
+    let ctx = u.ctx().clone();
+    let size = Vec2::new(rect.width(), rect.height());
+    let to_local = |p: Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
+    let playing = core.is_playing();
+    let painter = u.painter_at(rect);
+    ui.viewport_hover = response.hover_pos();
+
+    // Play-mode frame and input capture.
+    if playing {
+        let color = if ui.game_input {
+            PALETTE.success
+        } else {
+            PALETTE.accent
+        };
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::ZERO,
+            Stroke::new(2.0, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if playing && ui.game_input {
+        forward_game_input(&ctx, core, ui, rect);
+        if response.clicked_elsewhere() {
+            ui.game_input = false;
+        }
+        badge(
+            &painter,
+            rect,
+            &format!(
+                "{}  Game has input — Shift+Esc to release",
+                icons::GAME_CONTROLLER
+            ),
+            PALETTE.success,
+        );
+        overlays(u, core, ui, rect);
+        return;
+    }
+    if playing && ui.view.game_camera && response.clicked_by(egui::PointerButton::Primary) {
+        ui.game_input = true;
+        return;
+    }
+
+    // ---- Camera navigation.
+    let (dt, scroll, modifiers, delta, secondary, middle, primary) = ctx.input(|i| {
+        (
+            i.stable_dt.min(0.1),
+            i.smooth_scroll_delta.y,
+            i.modifiers,
+            i.pointer.delta(),
+            i.pointer.secondary_down(),
+            i.pointer.middle_down(),
+            i.pointer.primary_down(),
+        )
+    });
+    let d = Vec2::new(delta.x, delta.y);
+    let navigating_here = response.dragged() || response.hovered();
+    let flying = secondary && navigating_here && !modifiers.alt;
+    if flying {
+        core.editor_camera
+            .look(d, ui.prefs.look_sensitivity, ui.prefs.invert_y);
+        if scroll != 0.0 {
+            let f = if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 };
+            ui.prefs.camera_speed = (ui.prefs.camera_speed * f).clamp(0.05, 50.0);
+            ui.prefs_dirty = true;
+        }
+        let mut fly = Vec3::ZERO;
+        ctx.input(|i| {
+            for (k, v) in [
+                (egui::Key::W, Vec3::NEG_Z),
+                (egui::Key::S, Vec3::Z),
+                (egui::Key::A, Vec3::NEG_X),
+                (egui::Key::D, Vec3::X),
+                (egui::Key::E, Vec3::Y),
+                (egui::Key::Q, Vec3::NEG_Y),
+            ] {
+                if i.key_down(k) {
+                    fly += v;
+                }
+            }
+        });
+        if fly != Vec3::ZERO {
+            let speed = 6.0 * ui.prefs.camera_speed * dt * if modifiers.shift { 3.0 } else { 1.0 };
+            core.editor_camera.fly(fly.normalize(), speed);
+        }
+        u.ctx().request_repaint();
+    } else if modifiers.alt && primary && navigating_here {
+        core.editor_camera.orbit(d);
+    } else if modifiers.alt && secondary && navigating_here {
+        core.editor_camera.zoom(-d.y / 40.0);
+    } else if middle && navigating_here {
+        core.editor_camera.pan(d, rect.height());
+    } else if response.hovered() && scroll != 0.0 {
+        core.editor_camera.zoom(scroll / 50.0);
+    }
+    if flying {
+        badge(
+            &painter,
+            rect,
+            &format!(
+                "{}  Fly: WASD · Q/E down/up · Shift fast · scroll speed ×{:.2}",
+                icons::MOUSE,
+                ui.prefs.camera_speed
+            ),
+            PALETTE.text_dim,
+        );
+    }
+
+    // ---- Gizmo (edit mode only).
+    let cam = core.editor_camera.desc();
+    let roots = if playing {
+        Vec::new()
+    } else {
+        core.selection.roots(&core.world)
+    };
+    let primary_id = core
+        .selection
+        .primary()
+        .filter(|id| roots.contains(id) || core.selection.len() == 1);
+    let gizmo = if playing {
+        None
+    } else {
+        primary_id.filter(|id| core.world.contains(*id)).map(|id| {
+            let g = core.world.global_transform(id).to_transform();
+            (
+                id,
+                Gizmo::with_space(
+                    ui.gizmo_mode,
+                    ui.gizmo_space,
+                    g.translation,
+                    g.rotation,
+                    &cam,
+                    size,
+                )
+                .with_bounds(ui.primary_bounds.map(|(min, max)| GizmoBounds {
+                    min,
+                    max,
+                    scale: g.scale,
+                })),
+            )
+        })
+    };
+    let pointer = response
+        .hover_pos()
+        .or_else(|| response.interact_pointer_pos());
+    ui.hovered_axis = None;
+    if let (Some((_, g)), Some(p)) = (&gizmo, pointer)
+        && ui.drag.is_none()
+        && ui.marquee.is_none()
+        && !modifiers.alt
+    {
+        ui.hovered_axis = g.hit(&cam, size, to_local(p));
+    }
+    // Remember the handle under the cursor at the moment the button went
+    // down: by the time egui reports a drag the cursor has moved a few
+    // pixels and may already be off a thin axis line.
+    let (press_origin, pressed_now) =
+        ctx.input(|i| (i.pointer.press_origin(), i.pointer.primary_pressed()));
+    if pressed_now && response.hovered() {
+        ui.press_axis = ui.hovered_axis;
+        // Clicking the scene takes keyboard focus away from text fields and
+        // the code editor, so shortcuts and fly keys reach the viewport.
+        if let Some(f) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(f));
+        }
+    }
+    let snap = ui.snap || modifiers.command;
+    let snap_cfg = Snap {
+        translate: ui.prefs.snap_translate,
+        rotate_degrees: ui.prefs.snap_rotate,
+        scale: ui.prefs.snap_scale,
+    };
+    if response.drag_started_by(egui::PointerButton::Primary)
+        && !modifiers.alt
+        && let (Some((pid, g)), Some(axis), Some(p)) = (
+            gizmo,
+            ui.press_axis.or(ui.hovered_axis),
+            press_origin.or(pointer),
+        )
+    {
+        let lp = to_local(p);
+        let ray = screen_ray(&cam, lp, size);
+        let mut drags = Vec::new();
+        // The primary first: its drag drives everyone else.
+        let mut ids = vec![pid];
+        ids.extend(roots.iter().copied().filter(|&r| r != pid));
+        // Shift+drag duplicates the selection and drags the copies (like
+        // Alt-drag in Unreal or Ctrl-drag in Blender).
+        if modifiers.shift && ui.gizmo_mode == GizmoMode::Translate {
+            match core.duplicate_entities(&ids) {
+                Ok(copies) => {
+                    core.selection.set_many(copies.iter().rev().copied());
+                    ids = copies;
+                    ui.status(format!(
+                        "Duplicated {} — drag to place",
+                        if ids.len() == 1 {
+                            "1 object".to_string()
+                        } else {
+                            format!("{} objects", ids.len())
+                        }
+                    ));
+                }
+                Err(e) => ui.error(e.to_string()),
+            }
+        }
+        for id in ids {
+            let local = core
+                .world
+                .get::<Transform>(id)
+                .map(|t| *t)
+                .unwrap_or_default();
+            let parent = core
+                .world
+                .parent(id)
+                .map(|p| core.world.global_transform(p).0)
+                .unwrap_or(Affine3A::IDENTITY);
+            let world_m = core.world.global_transform(id).0;
+            if let Some(dr) = GizmoDrag::begin(g, axis, local, world_m, parent, ray, lp) {
+                drags.push((dr.with_snap(snap_cfg).with_screen_axis(&cam, size), id));
+            }
+        }
+        if !drags.is_empty() {
+            let label = match ui.gizmo_mode {
+                GizmoMode::Translate => "Move",
+                GizmoMode::Rotate => "Rotate",
+                GizmoMode::Scale => "Scale",
+                GizmoMode::Resize => "Resize",
+            };
+            core.begin_edit(label);
+            ui.drag = Some(drags);
+        }
+    }
+    if ui.drag.is_some() && (playing || !core.is_editing()) {
+        ui.drag = None;
+        core.end_edit();
+    }
+    // Apply only while the button is down: on the release frame modifiers
+    // (Ctrl for snapping) may already be up, which would un-snap the result.
+    if primary && let (Some(drags), Some(p)) = (&ui.drag, pointer) {
+        let lp = to_local(p);
+        let ray = screen_ray(&cam, lp, size);
+        if let Some((first, pid)) = drags.first()
+            && core.world.contains(*pid)
+        {
+            let new_primary = first.update(ray, lp, snap);
+            let start_world = Transform::from_affine(&first.start_world);
+            // World-space change of the primary, applied to the others.
+            let new_world = Transform::from_affine(&(first.parent_world * new_primary.to_affine()));
+            let dpos = new_world.translation - start_world.translation;
+            let drot = (new_world.rotation * start_world.rotation.inverse()).normalize();
+            let dscale = new_primary.scale / first.start_local.scale.max(Vec3::splat(1e-6));
+            let _ = core.world.insert(*pid, new_primary);
+            for (dr, id) in drags.iter().skip(1) {
+                if !core.world.contains(*id) {
+                    continue;
+                }
+                let mut t = dr.start_local;
+                match ui.gizmo_mode {
+                    GizmoMode::Translate => {
+                        let w = Transform::from_affine(&dr.start_world);
+                        let target = w.translation + dpos;
+                        let local_pos = dr.parent_world.inverse().transform_point3(target);
+                        t.translation = local_pos;
+                    }
+                    GizmoMode::Rotate => {
+                        let w = Transform::from_affine(&dr.start_world);
+                        let parent_rot = Transform::from_affine(&dr.parent_world).rotation;
+                        t.rotation = (parent_rot.inverse() * drot * w.rotation).normalize();
+                    }
+                    GizmoMode::Scale => {
+                        t.scale = dr.start_local.scale * dscale;
+                    }
+                    // Resize edits only the primary (its own bounds).
+                    GizmoMode::Resize => continue,
+                }
+                if t.translation.is_finite() && t.rotation.is_finite() && t.scale.is_finite() {
+                    let _ = core.world.insert(*id, t);
+                }
+            }
+            core.world.update_global_transforms();
+            // Readout next to the cursor.
+            let text = match ui.gizmo_mode {
+                GizmoMode::Translate => format!("Δ {:.2}, {:.2}, {:.2}", dpos.x, dpos.y, dpos.z),
+                GizmoMode::Rotate => {
+                    let (_, a) = drot.to_axis_angle();
+                    format!("{:.1}°", a.to_degrees())
+                }
+                GizmoMode::Scale => format!(
+                    "× {:.2}, {:.2}, {:.2}",
+                    new_primary.scale.x, new_primary.scale.y, new_primary.scale.z
+                ),
+                GizmoMode::Resize => match (ui.primary_bounds, first.axis) {
+                    (Some((min, max)), Axis::Face(f)) => {
+                        let ax = (f / 2) as usize;
+                        format!("size {:.2}", (max - min)[ax] * new_primary.scale[ax].abs())
+                    }
+                    _ => String::new(),
+                },
+            };
+            painter.text(
+                p + egui::vec2(16.0, 16.0),
+                Align2::LEFT_TOP,
+                text,
+                FontId::monospace(12.0),
+                Color32::WHITE,
+            );
+        }
+    }
+    if ui.drag.is_some() && !primary {
+        ui.drag = None;
+        core.end_edit();
+    }
+    if !primary && ui.drag.is_none() {
+        ui.press_axis = None;
+    }
+
+    // ---- Selection: icons, click, box.
+    let icon_hits = if ui.view.icons && !playing {
+        draw_icons(&painter, core, &cam, rect, size)
+    } else {
+        Vec::new()
+    };
+    let hovered_icon = pointer.and_then(|p| {
+        icon_hits
+            .iter()
+            .find(|(_, r)| r.contains(p))
+            .map(|(id, _)| *id)
+    });
+    if response.clicked_by(egui::PointerButton::Primary)
+        && ui.hovered_axis.is_none()
+        && !modifiers.alt
+        && let Some(p) = pointer
+    {
+        if let Some(id) = hovered_icon {
+            if modifiers.command || modifiers.shift {
+                core.selection.toggle(id);
+            } else {
+                core.selection.set(Some(id));
+            }
+            super::hierarchy::reveal(core.active_world(), ui, id);
+        } else {
+            ui.actions.push(Action::Pick {
+                pos: to_local(p),
+                add: modifiers.command || modifiers.shift,
+            });
+        }
+        ui.hierarchy.focused = false;
+    }
+    if response.drag_started_by(egui::PointerButton::Primary)
+        && ui.drag.is_none()
+        && ui.press_axis.is_none()
+        && !modifiers.alt
+        && let Some(p) = press_origin.or(pointer)
+    {
+        ui.marquee = Some(Marquee {
+            start: p,
+            end: p,
+            additive: modifiers.shift || modifiers.command,
+        });
+    }
+    if let Some(m) = &mut ui.marquee {
+        if let Some(p) = pointer {
+            m.end = p;
+        }
+        let r = Rect::from_two_pos(m.start, m.end);
+        painter.rect(
+            r,
+            CornerRadius::same(2),
+            PALETTE.accent.gamma_multiply(0.12),
+            Stroke::new(1.0, PALETTE.accent),
+            egui::StrokeKind::Inside,
+        );
+        if !primary {
+            let m = *m;
+            ui.marquee = None;
+            box_select(core, &cam, rect, size, m);
+        }
+    }
+
+    // ---- Gizmo drawing.
+    if let Some((_, g)) = &gizmo {
+        draw_gizmo(&painter, ui, g, &cam, size, rect);
+    }
+
+    // ---- Asset drop target.
+    if let Some(path) = ui.dragging_asset.clone()
+        && let Some(p) = pointer.or(ui.viewport_hover)
+        && rect.contains(p)
+    {
+        painter.rect_stroke(
+            rect.shrink(2.0),
+            CornerRadius::same(2),
+            Stroke::new(2.0, PALETTE.accent),
+            egui::StrokeKind::Inside,
+        );
+        badge(
+            &painter,
+            rect,
+            &format!(
+                "{}  Drop to place {}",
+                icons::DOWNLOAD_SIMPLE,
+                path.rsplit('/').next().unwrap_or(&path)
+            ),
+            PALETTE.accent,
+        );
+        if ctx.input(|i| i.pointer.any_released()) {
+            ui.dragging_asset = None;
+            ui.actions.push(Action::DropAsset {
+                path,
+                pos: to_local(p),
+            });
+        }
+    }
+
+    // ---- Context menu.
+    response.context_menu(|m| {
+        if let Some(id) = core.selection.primary() {
+            super::hierarchy::context_menu(m, core, ui, id);
+        } else {
+            m.menu_button(format!("{}  Create", icons::PLUS), |m| {
+                commands::create_menu(m, core, ui, None)
+            });
+        }
+    });
+
+    if playing && !ui.game_input && ui.view.game_camera {
+        badge(
+            &painter,
+            rect,
+            &format!("{}  Click to control the game", icons::CURSOR_CLICK),
+            PALETTE.accent,
+        );
+    }
+    overlays(u, core, ui, rect);
+    let _ = flying;
+}
+
+fn badge(painter: &egui::Painter, rect: Rect, text: &str, color: Color32) {
+    let galley =
+        painter.layout_no_wrap(text.to_string(), FontId::proportional(12.5), Color32::WHITE);
+    let size = galley.size() + egui::vec2(16.0, 8.0);
+    let r = Rect::from_center_size(egui::pos2(rect.center().x, rect.max.y - 24.0), size);
+    painter.rect(
+        r,
+        CornerRadius::same(12),
+        Color32::from_black_alpha(170),
+        Stroke::new(1.0, color),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(r.min + egui::vec2(8.0, 4.0), galley, Color32::WHITE);
+}
+
+fn draw_gizmo(
+    painter: &egui::Painter,
+    ui: &UiState,
+    g: &Gizmo,
+    cam: &CameraDesc,
+    size: Vec2,
+    rect: Rect,
+) {
+    for h in g.handles(cam, size) {
+        let [r, gg, b] = h.axis.color();
+        let hot = ui.hovered_axis == Some(h.axis)
+            || ui
+                .drag
+                .as_ref()
+                .is_some_and(|d| d.first().is_some_and(|(dr, _)| dr.axis == h.axis));
+        let base = Color32::from_rgb((r * 255.0) as u8, (gg * 255.0) as u8, (b * 255.0) as u8);
+        let color = if hot {
+            Color32::from_rgb(255, 225, 90)
+        } else {
+            base
+        };
+        let pts: Vec<Pos2> = h
+            .points
+            .iter()
+            .map(|p| Pos2::new(p.x + rect.min.x, p.y + rect.min.y))
+            .collect();
+        if matches!(h.axis, Axis::Face(_)) {
+            painter.rect(
+                Rect::from_center_size(pts[0], EVec2::splat(if hot { 12.0 } else { 9.0 })),
+                2.0,
+                color,
+                Stroke::new(1.0, Color32::BLACK),
+                egui::StrokeKind::Outside,
+            );
+            continue;
+        }
+        if h.axis == Axis::Center {
+            if g.mode == GizmoMode::Translate {
+                painter.circle(
+                    pts[0],
+                    6.0,
+                    color.gamma_multiply(if hot { 0.9 } else { 0.35 }),
+                    Stroke::new(1.5, color),
+                );
+            } else {
+                painter.rect_filled(
+                    Rect::from_center_size(pts[0], EVec2::splat(11.0)),
+                    2.0,
+                    color,
+                );
+            }
+            continue;
+        }
+        if h.axis.is_plane() {
+            painter.add(egui::Shape::convex_polygon(
+                pts.clone(),
+                color.gamma_multiply(if hot { 0.75 } else { 0.35 }),
+                Stroke::new(1.0, color),
+            ));
+            continue;
+        }
+        painter.add(egui::Shape::line(
+            pts.clone(),
+            (if hot { 3.5 } else { 2.5 }, color),
+        ));
+        if g.mode != GizmoMode::Rotate && pts.len() == 2 {
+            let tip = pts[1];
+            let dir = (pts[1] - pts[0]).normalized();
+            match g.mode {
+                GizmoMode::Translate => {
+                    let side = EVec2::new(-dir.y, dir.x) * 5.5;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![tip + dir * 12.0, tip + side, tip - side],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
+                _ => {
+                    painter.rect_filled(Rect::from_center_size(tip, EVec2::splat(9.0)), 1.5, color);
+                }
+            }
+        }
+    }
+    // Space indicator next to the gizmo.
+    if let Some(c) = world_to_screen(cam, g.origin, size) {
+        let label = match g.space {
+            GizmoSpace::World => "",
+            GizmoSpace::Local => "local",
+        };
+        if !label.is_empty() {
+            painter.text(
+                Pos2::new(c.x + rect.min.x + 10.0, c.y + rect.min.y + 10.0),
+                Align2::LEFT_TOP,
+                label,
+                FontId::proportional(10.5),
+                PALETTE.text_dim,
+            );
+        }
+    }
+}
+
+fn draw_icons(
+    painter: &egui::Painter,
+    core: &EditorCore,
+    cam: &CameraDesc,
+    rect: Rect,
+    size: Vec2,
+) -> Vec<(EntityId, Rect)> {
+    let world = core.active_world();
+    let mut hits = Vec::new();
+    for (id, icon, color) in icon_entities(world) {
+        let p = world.global_transform(id).translation();
+        let Some(s) = world_to_screen(cam, p, size) else {
+            continue;
+        };
+        let center = Pos2::new(s.x + rect.min.x, s.y + rect.min.y);
+        if !rect.contains(center) {
+            continue;
+        }
+        let selected = core.selection.contains(id);
+        let r = Rect::from_center_size(center, EVec2::splat(26.0));
+        painter.circle(
+            center,
+            12.0,
+            Color32::from_black_alpha(if selected { 200 } else { 120 }),
+            Stroke::new(
+                if selected { 2.0 } else { 1.0 },
+                if selected {
+                    PALETTE.accent
+                } else {
+                    color.gamma_multiply(0.6)
+                },
+            ),
+        );
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(14.0),
+            color,
+        );
+        hits.push((id, r));
+    }
+    hits
+}
+
+fn box_select(core: &mut EditorCore, cam: &CameraDesc, rect: Rect, size: Vec2, m: Marquee) {
+    let r = Rect::from_two_pos(m.start, m.end);
+    if r.width() < 4.0 && r.height() < 4.0 {
+        return;
+    }
+    let world = core.active_world();
+    let mut hits = Vec::new();
+    for id in world.entities() {
+        let has_visual = world.has::<ember_runtime::core::MeshRenderer>(id)
+            || world.has::<Camera>(id)
+            || world.has::<DirectionalLight>(id)
+            || world.has::<PointLight>(id)
+            || world.has::<AudioSource>(id);
+        if !has_visual {
+            continue;
+        }
+        let p = world.global_transform(id).translation();
+        if let Some(s) = world_to_screen(cam, p, size)
+            && r.contains(Pos2::new(s.x + rect.min.x, s.y + rect.min.y))
+        {
+            hits.push(id);
+        }
+    }
+    if !m.additive {
+        core.selection.clear();
+    }
+    for h in hits {
+        core.selection.add(h);
+    }
+}
+
+/// Viewport overlay toolbars: tools (top-left), view options (top-right),
+/// orientation widget and statistics.
+fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
+    let ctx = u.ctx().clone();
+    // Looking through the game camera: the game's own HUD owns the view.
+    if core.is_playing() && ui.view.game_camera {
+        stats_overlay(&ctx, core, ui, rect);
+        return;
+    }
+    // Tools.
+    egui::Area::new(egui::Id::unique("viewport_tools"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
+        .show(&ctx, |a| {
+            overlay_frame().show(a, |a| {
+                a.horizontal(|a| {
+                    for (mode, icon, cmd) in [
+                        (
+                            GizmoMode::Translate,
+                            icons::ARROWS_OUT_CARDINAL,
+                            Command::ToolMove,
+                        ),
+                        (
+                            GizmoMode::Rotate,
+                            icons::ARROWS_CLOCKWISE,
+                            Command::ToolRotate,
+                        ),
+                        (GizmoMode::Scale, icons::CORNERS_OUT, Command::ToolScale),
+                        (GizmoMode::Resize, icons::BOUNDING_BOX, Command::ToolResize),
+                    ] {
+                        let tip = format!("{} ({})", cmd.label(), cmd.shortcut_text(&ctx));
+                        if widgets::icon_toggle(a, ui.gizmo_mode == mode, icon, &tip).clicked() {
+                            ui.gizmo_mode = mode;
+                        }
+                    }
+                    a.separator();
+                    let (icon, tip) = match ui.gizmo_space {
+                        GizmoSpace::World => (icons::GLOBE, "World space (X to toggle)"),
+                        GizmoSpace::Local => (icons::CUBE, "Local space (X to toggle)"),
+                    };
+                    if widgets::icon_toggle(a, ui.gizmo_space == GizmoSpace::Local, icon, tip)
+                        .clicked()
+                    {
+                        commands::run(Command::ToggleSpace, &ctx, core, ui);
+                    }
+                    let snap_resp = widgets::icon_toggle(
+                        a,
+                        ui.snap,
+                        icons::MAGNET,
+                        "Snap (hold Ctrl to snap temporarily). Right-click for increments.",
+                    );
+                    if snap_resp.clicked() {
+                        ui.snap = !ui.snap;
+                    }
+                    snap_resp.context_menu(|m| {
+                        m.label(RichText::new("Snap increments").strong());
+                        let mut changed = false;
+                        changed |= widgets::f32_row(
+                            m,
+                            "Move",
+                            &mut ui.prefs.snap_translate,
+                            0.01,
+                            0.001..=1000.0,
+                        );
+                        changed |= widgets::f32_row(
+                            m,
+                            "Rotate (°)",
+                            &mut ui.prefs.snap_rotate,
+                            0.5,
+                            0.1..=180.0,
+                        );
+                        changed |= widgets::f32_row(
+                            m,
+                            "Scale",
+                            &mut ui.prefs.snap_scale,
+                            0.01,
+                            0.001..=100.0,
+                        );
+                        if changed {
+                            ui.prefs_dirty = true;
+                        }
+                    });
+                });
+            });
+        });
+    // View options.
+    egui::Area::new(egui::Id::unique("viewport_view"))
+        .order(egui::Order::Middle)
+        .pivot(Align2::RIGHT_TOP)
+        .fixed_pos(egui::pos2(rect.max.x - 8.0, rect.min.y + 8.0))
+        .show(&ctx, |a| {
+            overlay_frame().show(a, |a| {
+                a.horizontal(|a| {
+                    a.menu_button(RichText::new(format!("{}  View", icons::EYE)), |m| {
+                        m.checkbox(&mut ui.view.grid, "Grid");
+                        m.checkbox(&mut ui.view.icons, "Light, camera and sound icons");
+                        m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
+                        m.checkbox(&mut ui.view.stats, "Statistics");
+                        m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
+                        m.separator();
+                        m.label(RichText::new("Camera").small().color(PALETTE.text_faint));
+                        let mut changed = false;
+                        changed |= widgets::f32_row(
+                            m,
+                            "Fly speed",
+                            &mut ui.prefs.camera_speed,
+                            0.05,
+                            0.05..=50.0,
+                        );
+                        changed |= widgets::f32_row(
+                            m,
+                            "Look sensitivity",
+                            &mut ui.prefs.look_sensitivity,
+                            0.05,
+                            0.1..=5.0,
+                        );
+                        changed |= widgets::bool_row(m, "Invert Y", &mut ui.prefs.invert_y);
+                        changed |= widgets::f32_row(
+                            m,
+                            "Field of view",
+                            &mut core.editor_camera.fov_y_degrees,
+                            0.5,
+                            20.0..=120.0,
+                        );
+                        if changed {
+                            ui.prefs_dirty = true;
+                        }
+                    });
+                    if widgets::icon_toggle(a, ui.view.grid, icons::GRID_FOUR, "Grid").clicked() {
+                        ui.view.grid = !ui.view.grid;
+                    }
+                    if widgets::icon_toggle(a, ui.view.stats, icons::GAUGE, "Statistics").clicked()
+                    {
+                        ui.view.stats = !ui.view.stats;
+                    }
+                });
+            });
+        });
+    // Orientation widget (click an axis to look along it).
+    let center = egui::pos2(rect.max.x - 52.0, rect.min.y + 92.0);
+    orientation_widget(u, core, center);
+    stats_overlay(&ctx, core, ui, rect);
+}
+
+fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rect) {
+    if ui.view.stats {
+        let world = core.active_world();
+        let text = format!(
+            "{:.1} ms  ({:.0} fps)\n{} entities\n{} selected",
+            ui.frame_ms,
+            if ui.frame_ms > 0.0 {
+                1000.0 / ui.frame_ms
+            } else {
+                0.0
+            },
+            world.len(),
+            core.selection.len()
+        );
+        egui::Area::new(egui::Id::unique("viewport_stats"))
+            .order(egui::Order::Middle)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(egui::pos2(rect.min.x + 8.0, rect.max.y - 8.0))
+            .interactable(false)
+            .show(ctx, |a| {
+                overlay_frame().show(a, |a| {
+                    a.label(
+                        RichText::new(text)
+                            .monospace()
+                            .size(11.5)
+                            .color(PALETTE.text),
+                    );
+                });
+            });
+    }
+}
+
+fn overlay_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(0x1f, 0x20, 0x24, 225))
+        .stroke(Stroke::new(1.0, PALETTE.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(4, 2))
+}
+
+fn orientation_widget(u: &mut Ui, core: &mut EditorCore, center: Pos2) {
+    let radius = 30.0;
+    let rot = core.editor_camera.rotation().inverse();
+    let painter = u.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::unique("orient"),
+    ));
+    painter.circle_filled(center, radius + 8.0, Color32::from_black_alpha(70));
+    let mut axes: Vec<(Vec3, &str, Color32, f32, f32)> = vec![
+        (
+            Vec3::X,
+            "X",
+            PALETTE.axis_x,
+            -std::f32::consts::FRAC_PI_2,
+            0.0,
+        ),
+        (Vec3::Y, "Y", PALETTE.axis_y, core.editor_camera.yaw, 1.55),
+        (Vec3::Z, "Z", PALETTE.axis_z, 0.0, 0.0),
+        (
+            Vec3::NEG_X,
+            "",
+            PALETTE.axis_x,
+            std::f32::consts::FRAC_PI_2,
+            0.0,
+        ),
+        (
+            Vec3::NEG_Y,
+            "",
+            PALETTE.axis_y,
+            core.editor_camera.yaw,
+            -1.55,
+        ),
+        (Vec3::NEG_Z, "", PALETTE.axis_z, std::f32::consts::PI, 0.0),
+    ];
+    // Draw back-to-front.
+    axes.sort_by(|a, b| (rot * a.0).z.total_cmp(&(rot * b.0).z));
+    let mut clicked: Option<(f32, f32)> = None;
+    for (dir, label, color, yaw, pitch) in axes {
+        let v = rot * dir;
+        let p = center + egui::vec2(v.x, -v.y) * radius;
+        let positive = !label.is_empty();
+        if positive {
+            painter.line_segment([center, p], Stroke::new(2.0, color));
+        }
+        let r = if positive { 8.0 } else { 6.0 };
+        let hit = Rect::from_center_size(p, EVec2::splat(r * 2.0));
+        let resp = u.interact(
+            hit,
+            u.scope_id()
+                .with(("orient", label, dir.x as i32, dir.y as i32, dir.z as i32)),
+            Sense::click(),
+        );
+        let fill = if resp.hovered() {
+            Color32::WHITE
+        } else if positive {
+            color
+        } else {
+            color.gamma_multiply(0.45)
+        };
+        painter.circle(p, r, fill, Stroke::new(1.0, color));
+        if positive {
+            painter.text(
+                p,
+                Align2::CENTER_CENTER,
+                label,
+                FontId::new(10.0, theme::bold_family()),
+                Color32::BLACK,
+            );
+        }
+        let name = match (dir.x as i32, dir.y as i32, dir.z as i32) {
+            (1, 0, 0) => "Right view (looking along -X)",
+            (-1, 0, 0) => "Left view",
+            (0, 1, 0) => "Top view",
+            (0, -1, 0) => "Bottom view",
+            (0, 0, 1) => "Front view",
+            _ => "Back view",
+        };
+        if resp.on_hover_text(name).clicked() {
+            clicked = Some((yaw, pitch));
+        }
+    }
+    if let Some((yaw, pitch)) = clicked {
+        core.editor_camera.set_view(yaw, pitch);
+    }
+}
+
+/// Builds the 3D overlay lines: grid, selection bounds, colliders, light
+/// and camera helpers.
+pub fn overlay_lines(
+    core: &EditorCore,
+    ui: &UiState,
+    bounds: &dyn Fn(EntityId) -> Option<(Vec3, Vec3)>,
+) -> Vec<DebugLine> {
+    let mut lines = Vec::new();
+    let playing = core.is_playing();
+    let game_view = playing && ui.view.game_camera;
+    if ui.view.grid && !game_view {
+        grid_lines(&mut lines, core);
+    }
+    if game_view {
+        return lines;
+    }
+    let world = core.active_world();
+    for &id in core.selection.ids() {
+        if !world.contains(id) {
+            continue;
+        }
+        let m = world.global_transform(id).matrix();
+        let primary = core.selection.primary() == Some(id);
+        let color = if primary {
+            Vec4::new(1.0, 0.6, 0.15, 1.0)
+        } else {
+            Vec4::new(1.0, 0.6, 0.15, 0.55)
+        };
+        if let Some((min, max)) = bounds(id) {
+            box_lines(&mut lines, m, min, max, color);
+        }
+        if ui.view.colliders {
+            for c_id in std::iter::once(id).chain(world.descendants(id)) {
+                if let Some(c) = world.get::<Collider>(c_id).map(|c| *c) {
+                    let cm = world.global_transform(c_id).matrix();
+                    let col = if c.is_sensor {
+                        Vec4::new(0.3, 0.8, 1.0, 0.9)
+                    } else {
+                        Vec4::new(0.25, 1.0, 0.45, 0.9)
+                    };
+                    collider_lines(&mut lines, cm, &c, col);
+                }
+            }
+        }
+        // Light and camera helpers.
+        let g = world.global_transform(id);
+        let pos = g.translation();
+        let fwd = g.to_transform().rotation * Vec3::NEG_Z;
+        if world.has::<DirectionalLight>(id) {
+            let c = Vec4::new(1.0, 0.85, 0.3, 1.0);
+            let (u, v) = fwd.any_orthonormal_pair();
+            for k in 0..4 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_2;
+                let o = pos + (u * a.cos() + v * a.sin()) * 0.4;
+                lines.push(line(o, o + fwd * 2.5, c));
+            }
+            lines.push(line(pos, pos + fwd * 3.0, c));
+        }
+        if let Some(pl) = world.get::<PointLight>(id).map(|p| *p) {
+            let c = Vec4::new(1.0, 0.85, 0.3, 0.8);
+            circle_lines(
+                &mut lines,
+                Mat4::IDENTITY,
+                pos,
+                Vec3::X,
+                Vec3::Y,
+                pl.range,
+                c,
+            );
+            circle_lines(
+                &mut lines,
+                Mat4::IDENTITY,
+                pos,
+                Vec3::X,
+                Vec3::Z,
+                pl.range,
+                c,
+            );
+            circle_lines(
+                &mut lines,
+                Mat4::IDENTITY,
+                pos,
+                Vec3::Y,
+                Vec3::Z,
+                pl.range,
+                c,
+            );
+        }
+        if let Some(cam) = world.get::<Camera>(id).map(|c| *c) {
+            let rot = g.to_transform().rotation;
+            frustum_lines(
+                &mut lines,
+                pos,
+                rot,
+                cam.fov_y_degrees.to_radians(),
+                16.0 / 9.0,
+                0.3,
+                3.0,
+                Vec4::new(0.6, 0.8, 1.0, 1.0),
+            );
+        }
+        if let Some(a) = world.get::<AudioSource>(id).map(|a| (*a).clone())
+            && a.spatial
+        {
+            circle_lines(
+                &mut lines,
+                Mat4::IDENTITY,
+                pos,
+                Vec3::X,
+                Vec3::Z,
+                a.max_distance,
+                Vec4::new(0.8, 0.6, 1.0, 0.7),
+            );
+        }
+    }
+    lines
+}
+
+fn line(a: Vec3, b: Vec3, color: Vec4) -> DebugLine {
+    ember_runtime::render::line(a, b, color)
+}
+
+fn grid_lines(lines: &mut Vec<DebugLine>, core: &EditorCore) {
+    // The grid follows the camera focus with a spacing that matches the
+    // zoom level, fading out towards its edges.
+    let dist = core.editor_camera.distance.max(1.0);
+    let step = 10f32.powf((dist / 10.0).log10().floor()).max(0.1);
+    let n: i32 = 40;
+    let focus = core.editor_camera.focus;
+    let cx = (focus.x / (step * 10.0)).round() * step * 10.0;
+    let cz = (focus.z / (step * 10.0)).round() * step * 10.0;
+    let half = n as f32 * step;
+    for i in -n..=n {
+        let f = i as f32 * step;
+        let major = i % 10 == 0;
+        let fade = 1.0 - (i.unsigned_abs() as f32 / n as f32).powi(2);
+        let base = Vec4::new(0.42, 0.43, 0.47, if major { 0.55 } else { 0.28 } * fade);
+        let x = cx + f;
+        let z = cz + f;
+        // A line of constant x runs along Z: it is the Z axis when x = 0.
+        let along_z = if x.abs() < step * 0.01 {
+            Vec4::new(0.3, 0.45, 0.9, 0.85)
+        } else {
+            base
+        };
+        let along_x = if z.abs() < step * 0.01 {
+            Vec4::new(0.85, 0.3, 0.3, 0.85)
+        } else {
+            base
+        };
+        lines.push(DebugLine {
+            a: Vec3::new(x, 0.0, cz - half),
+            b: Vec3::new(x, 0.0, cz + half),
+            color: along_z,
+            depth_test: true,
+        });
+        lines.push(DebugLine {
+            a: Vec3::new(cx - half, 0.0, z),
+            b: Vec3::new(cx + half, 0.0, z),
+            color: along_x,
+            depth_test: true,
+        });
+    }
+}
+
+fn box_lines(out: &mut Vec<DebugLine>, m: Mat4, min: Vec3, max: Vec3, color: Vec4) {
+    let c = |x: bool, y: bool, z: bool| {
+        m.transform_point3(Vec3::new(
+            if x { max.x } else { min.x },
+            if y { max.y } else { min.y },
+            if z { max.z } else { min.z },
+        ))
+    };
+    let edges = [
+        ((false, false, false), (true, false, false)),
+        ((false, true, false), (true, true, false)),
+        ((false, false, true), (true, false, true)),
+        ((false, true, true), (true, true, true)),
+        ((false, false, false), (false, true, false)),
+        ((true, false, false), (true, true, false)),
+        ((false, false, true), (false, true, true)),
+        ((true, false, true), (true, true, true)),
+        ((false, false, false), (false, false, true)),
+        ((true, false, false), (true, false, true)),
+        ((false, true, false), (false, true, true)),
+        ((true, true, false), (true, true, true)),
+    ];
+    for (a, b) in edges {
+        out.push(line(c(a.0, a.1, a.2), c(b.0, b.1, b.2), color));
+    }
+}
+
+fn circle_lines(
+    out: &mut Vec<DebugLine>,
+    m: Mat4,
+    center: Vec3,
+    u: Vec3,
+    v: Vec3,
+    r: f32,
+    color: Vec4,
+) {
+    let n = 40;
+    for i in 0..n {
+        let a0 = i as f32 / n as f32 * std::f32::consts::TAU;
+        let a1 = (i + 1) as f32 / n as f32 * std::f32::consts::TAU;
+        let p0 = center + (u * a0.cos() + v * a0.sin()) * r;
+        let p1 = center + (u * a1.cos() + v * a1.sin()) * r;
+        out.push(line(m.transform_point3(p0), m.transform_point3(p1), color));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frustum_lines(
+    out: &mut Vec<DebugLine>,
+    pos: Vec3,
+    rot: Quat,
+    fov_y: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+    color: Vec4,
+) {
+    let corners = |d: f32| {
+        let h = (fov_y * 0.5).tan() * d;
+        let w = h * aspect;
+        [
+            Vec3::new(-w, -h, -d),
+            Vec3::new(w, -h, -d),
+            Vec3::new(w, h, -d),
+            Vec3::new(-w, h, -d),
+        ]
+        .map(|c| pos + rot * c)
+    };
+    let n = corners(near);
+    let f = corners(far);
+    for i in 0..4 {
+        out.push(line(n[i], n[(i + 1) % 4], color));
+        out.push(line(f[i], f[(i + 1) % 4], color));
+        out.push(line(n[i], f[i], color));
+    }
+    // "Up" marker.
+    let up = rot * Vec3::Y;
+    let top = (f[2] + f[3]) * 0.5;
+    out.push(line(f[2], top + up * 0.4, color));
+    out.push(line(f[3], top + up * 0.4, color));
+}
+
+fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) {
+    let o = c.offset;
+    match c.shape {
+        ColliderShape::Box { half_extents } => {
+            box_lines(out, m, o - half_extents, o + half_extents, color)
+        }
+        ColliderShape::Sphere { radius } => {
+            circle_lines(out, m, o, Vec3::X, Vec3::Y, radius, color);
+            circle_lines(out, m, o, Vec3::X, Vec3::Z, radius, color);
+            circle_lines(out, m, o, Vec3::Y, Vec3::Z, radius, color);
+        }
+        ColliderShape::Capsule {
+            half_height,
+            radius,
+        }
+        | ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => {
+            for y in [-half_height, half_height] {
+                circle_lines(out, m, o + Vec3::Y * y, Vec3::X, Vec3::Z, radius, color);
+            }
+            for d in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+                out.push(line(
+                    m.transform_point3(o + d * radius - Vec3::Y * half_height),
+                    m.transform_point3(o + d * radius + Vec3::Y * half_height),
+                    color,
+                ));
+            }
+            if matches!(c.shape, ColliderShape::Capsule { .. }) {
+                circle_lines(
+                    out,
+                    m,
+                    o + Vec3::Y * half_height,
+                    Vec3::X,
+                    Vec3::Y,
+                    radius,
+                    color,
+                );
+                circle_lines(
+                    out,
+                    m,
+                    o - Vec3::Y * half_height,
+                    Vec3::X,
+                    Vec3::Y,
+                    radius,
+                    color,
+                );
+                circle_lines(
+                    out,
+                    m,
+                    o + Vec3::Y * half_height,
+                    Vec3::Z,
+                    Vec3::Y,
+                    radius,
+                    color,
+                );
+                circle_lines(
+                    out,
+                    m,
+                    o - Vec3::Y * half_height,
+                    Vec3::Z,
+                    Vec3::Y,
+                    radius,
+                    color,
+                );
+            }
+        }
+        #[allow(unreachable_patterns)]
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_for_scene_objects() {
+        let mut w = World::new();
+        let c = w.spawn_named("cam");
+        w.insert(c, Camera::default()).unwrap();
+        let l = w.spawn_named("sun");
+        w.insert(l, DirectionalLight::default()).unwrap();
+        let e = w.spawn_named("empty");
+        let ids: Vec<EntityId> = icon_entities(&w).into_iter().map(|(i, _, _)| i).collect();
+        assert_eq!(ids, vec![c, l]);
+        assert!(!ids.contains(&e));
+    }
+
+    #[test]
+    fn overlay_lines_cover_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let sun = core.world.find_by_name("Sun").unwrap();
+        core.selection.set(Some(sun));
+        let n_sel = overlay_lines(&core, &ui, &|_| None).len();
+        ui.view.grid = false;
+        let n_no_grid = overlay_lines(&core, &ui, &|_| None).len();
+        assert!(n_no_grid > 0, "sun helper drawn");
+        assert!(n_sel > n_no_grid, "grid adds lines");
+        let cam = core.world.find_by_name("Main Camera").unwrap();
+        core.selection.set(Some(cam));
+        assert!(
+            overlay_lines(&core, &ui, &|_| None).len() >= 12,
+            "frustum drawn"
+        );
+    }
+}

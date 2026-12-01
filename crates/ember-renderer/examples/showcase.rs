@@ -56,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             material,
             transform,
             cast_shadows,
+            deform: None,
         });
     };
     add(
@@ -257,6 +258,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         draws: &draws,
         debug_lines: &lines,
         settings: &settings,
+        joint_matrices: &[],
+        morph_weights: &[],
     };
     let start = std::time::Instant::now();
     let pixels = renderer.render_to_rgba(&ctx, &frame, width, height)?;

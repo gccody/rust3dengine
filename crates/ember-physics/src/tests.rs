@@ -1,6 +1,6 @@
 use super::*;
 use ember_core::glam::Vec3;
-use ember_core::{Name, Parent};
+use ember_core::{ColliderShape, Name, Parent};
 
 const DT: f32 = 1.0 / 60.0;
 

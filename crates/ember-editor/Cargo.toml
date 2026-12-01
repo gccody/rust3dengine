@@ -24,6 +24,7 @@ winit.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
+egui_dock.workspace = true
 wgpu.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -14,5 +14,24 @@
     fixed_hz: 60.0,
     max_steps_per_frame: 8,
     script_instruction_budget: 10000000,
+    collision_layers: ["default", "player", "enemy", "debris"],
+  ),
+  // Mixer layout: built-in buses (master, music, sfx, voice, ui) plus a
+  // project bus. `scripts/mixer_demo.spk` plays through it.
+  audio: (
+    max_voices: 128,
+    stream_min_seconds: 10.0,
+    buses: [
+      (
+        name: "ambience",
+        parent: "sfx",
+        volume_db: Some(-3.0),
+        effects: [
+          (kind: "low_pass", params: {"cutoff": 2500.0}),
+          (kind: "reverb", params: {"mix": 0.2, "feedback": 0.8}),
+        ],
+      ),
+      (name: "ui", pausable: Some(false)),
+    ],
   ),
 )

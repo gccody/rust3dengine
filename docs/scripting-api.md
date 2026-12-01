@@ -18,10 +18,15 @@ entity the script is attached to (in ascending entity-id order).
 |------|------|
 | `fn on_start()` | Once, before the entity's first update (also for entities spawned at runtime). |
 | `fn on_update(dt: float)` | Every rendered frame. `dt` is the scaled frame time in seconds. |
-| `fn on_fixed_update(dt: float)` | Every fixed physics step (default 60 Hz). Apply forces here. |
+| `fn on_fixed_update(dt: float)` | Before every fixed physics step (default 60 Hz). Forces, kinematic moves and `move_and_slide` here are simulated in that step, and the bodies are then drawn smoothly between steps. Collision hooks of the step follow it. |
 | `fn on_collision(other: entity)` | A collider of this entity started touching `other` (also sensors). |
 | `fn on_collision_end(other: entity)` | Contact with `other` ended. |
+| `fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float)` | An impact: the contact force between a collider of this entity and `other` rose above the pair's `contact_force_threshold` (default 0: every new impact). `point` is the world-space contact point, `normal` the unit contact normal pointing from `other` towards this entity (the direction this entity is pushed), `impulse` the total impulse of the contact during that step (N·s, ≥ 0) — use it to scale impact sounds or damage. A steady resting contact does not repeat it, but a contact whose force drops to zero and rises again (a jittering stack) reports again — raise the collider's `contact_force_threshold` (`set_contact_threshold`) to hear only real impacts. Sensors never produce it. |
+| `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
 | `fn on_destroy()` | Before the entity is destroyed (or the script is removed). |
+| `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
+| `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
+| `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
 
 Script globals are per entity: each entity running the script has its own
 copy. `export var` globals appear in the editor inspector and can be
@@ -47,6 +52,79 @@ variables) while the entity is inactive and resumes where it stopped.
 
 Module names (`input`, `time`, `save`, `display`, ...) cannot be used as
 variable names.
+
+## Sharing code: imports
+
+A script can import another script's functions, constants, structs and
+enums (see the [language reference](spark/spec.md#58-modules-and-imports)).
+Import paths are project asset paths of `.spk` files (`..` and absolute
+paths are rejected):
+
+```text
+// scripts/lib/combat.spk — a module: functions, constants and types only
+enum Hit { Damage(int), Heal(int) }
+struct Health { hp: int = 100 }
+const MAX_HP = 100
+
+// scripts/enemy.spk
+import "scripts/lib/combat.spk"           // used as `combat.*`
+var health = combat.Health { }
+fn on_message(hit: combat.Hit) {
+    match hit {
+        Damage(n) => health.hp -= n
+        Heal(n) => health.hp = math.min(health.hp + n, combat.MAX_HP)
+    }
+}
+```
+
+Modules are compiled into every script that imports them. Saving an
+imported file in the editor (or changing it on disk while playing)
+recompiles every script that imports it; running instances keep their state,
+and struct values whose layout changed keep the fields that still exist
+(new fields take their defaults; the log lists what changed).
+
+## Messages between entities
+
+Scripts talk to each other with typed messages instead of reading and
+writing each other's fields:
+
+| Call | Description |
+|------|-------------|
+| `target.send(value)` | Queue `value` for `target`'s `on_message`. Any value type except `unit`. |
+| `broadcast(value)` | Queue `value` for every script whose `on_message` accepts its type. |
+
+```spark
+enum Alarm { Raised(vec3), Cleared }
+
+fn on_collision(other: entity) {
+    if other.has_tag("player") { broadcast(Alarm.Raised(self.position)) }
+}
+
+fn on_message(msg: Alarm, from: entity) {
+    match msg {
+        Raised(where) => self.look_at(where)
+        Cleared => { }
+    }
+}
+```
+
+* A script declares the type it receives with its `on_message` parameter
+  (one type per script; use an enum, shared through an imported module, for
+  several kinds of messages). A message is delivered only to handlers of
+  exactly its type; unicast messages that no handler accepts are dropped
+  with a warning in the log.
+* **When:** messages are delivered once per frame, after every `on_update`
+  and the end-of-frame lifecycle pass (entities spawned this frame have run
+  `on_start`; entities destroyed this frame are gone), in the order they
+  were sent. Broadcasts reach scripts in ascending entity order. Messages
+  sent by `on_message` handlers are delivered in the same frame.
+* Messages to destroyed entities are dropped silently. The value is copied
+  when it is sent, so later changes by the sender are not seen.
+* **Budgets:** every `on_message` call has the normal per-hook instruction
+  budget; a script can send at most 1024 messages per hook call, and a frame
+  processes at most 4096 messages and 16384 deliveries (the rest are dropped
+  with a warning, so message loops cannot hang the game); at most 65536
+  messages wait for delivery at a time.
 
 ## Entities
 
@@ -79,8 +157,14 @@ nothing matches; check with `e.valid()`.
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
 | `light_range` | `float` | Point light range (distance at which it fades to zero). |
-| `active` | `bool` | The entity's own activation flag (the `inactive` component). `false` switches the entity *and its whole subtree* off: not drawn, no physics body or collider (no contacts, no ray hits), no script hooks. Setting it back to `true` resumes everything: bodies are rebuilt at the current transform with the stored `velocity`, scripts continue without a second `on_start`. Sounds already playing are not stopped. Inactive entities can still be found with `world.find`. |
+| `active` | `bool` | The entity's own activation flag (the `inactive` component). `false` switches the entity *and its whole subtree* off: not drawn, no physics body or collider (no contacts, no ray hits), no script hooks. Setting it back to `true` resumes everything: bodies are rebuilt at the current transform with the stored `velocity`, scripts continue without a second `on_start`; animators pause. Sounds already playing are not stopped. Inactive entities can still be found with `world.find`. |
 | `active_in_hierarchy` | `bool` | Read-only: the entity and all its ancestors are active. |
+| `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
+| `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
+| `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
+| `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `move_and_slide`. |
+| `touching_wall` / `touching_ceiling` | `bool` | Read-only: the last `move_and_slide` touched a wall (steeper than the climbable slope) / a ceiling. |
+| `render_position` / `render_rotation` | `vec3` / `quat` | Read-only pose the entity is *drawn* at this frame: physics bodies (and their children) are drawn interpolated between the last two physics steps. Follow cameras that track a body should aim at `render_position` to stay perfectly smooth. Equals the world transform for everything else. |
 
 ### Methods
 
@@ -93,7 +177,7 @@ nothing matches; check with `e.valid()`.
 | `rotate(q: quat)` | | Apply a rotation. |
 | `children()` | `[entity]` | Direct children. |
 | `has_tag(tag: str)` / `add_tag(tag)` / `remove_tag(tag)` | | Tags. |
-| `apply_force(f: vec3)` | | Continuous force for the next physics step. |
+| `apply_force(f: vec3)` | | Continuous force for the next physics step. Forces, torques and impulses all act at the next step (reading `velocity` right after an impulse still shows the old value). |
 | `apply_impulse(i: vec3)` | | Instant velocity change × mass. |
 | `apply_torque(t: vec3)` / `apply_torque_impulse(t: vec3)` | | Rotational equivalents. |
 | `set_mesh(shape: str)` | | Primitive mesh: `cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`. |
@@ -106,10 +190,40 @@ nothing matches; check with `e.valid()`.
 | `has_component(name: str)` | `bool` | Component names as in scene files (`rigid_body`, `mesh_renderer`, ...). |
 | `remove_component(name: str)` | | |
 | `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field. Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. |
-| `play_sound()` / `stop_sound()` / `is_playing_sound()` | | Play the entity's `audio_source`. |
+| `play_sound()` | `int` | Play the entity's `audio_source` and return its voice. Restarts the source's clip if the entity is already playing it (calling it every frame never stacks voices). |
+| `stop_sound()` / `is_playing_sound()` | / `bool` | Stop every sound the entity started, or check whether any still plays. |
+| `play_clip(path: str)` | `int` | Play another clip from the entity as a one-shot with its `audio_source` settings (bus, attenuation, priority; defaults without one); overlaps freely, follows the entity. |
+| `play_clip_looped(path: str, volume: float)` | `int` | Same, looping (an entity's own engine or hum, controllable through the returned voice). |
+| `stop_sound_fade(seconds: float)` | | Fade out every sound the entity started. |
+| `sound_count()` | `int` | Sounds the entity started that are still playing. When an entity is destroyed its loops fade out and its one-shots finish where they are. |
 | `apply_force_at_point(force: vec3, point: vec3)` | | Force at a world point (adds torque), e.g. wheel suspension. |
 | `apply_impulse_at_point(impulse: vec3, point: vec3)` | | Instant version. |
 | `velocity_at_point(point: vec3)` | `vec3` | Velocity of the body at a world point. |
+| `lock_translation(x: bool, y: bool, z: bool)` | | Prevent the body from moving along world axes (e.g. a 2.5D game locks Z). |
+| `lock_rotation(x: bool, y: bool, z: bool)` | | Prevent rotation about individual axes (replaces `lock_rotations`). |
+| `set_mass(kg: float)` | | Explicit total mass (0 = from collider densities); the inertia keeps the colliders' shape. |
+| `set_center_of_mass(local: vec3)` / `reset_center_of_mass()` | | Override the centre of mass (body-local), e.g. low for a stable car. |
+| `set_collider_rotation(q: quat)` | | Rotate the collider shape relative to the entity (a capsule lying on its side). |
+| `set_contact_threshold(force: float)` | | Minimum contact force (N) for `on_contact` (0 = every impact). |
+| `add_mesh_collider(kind: str)` | | Collider from the entity's own mesh: `"convex"` (convex hull, any body) or `"trimesh"` (exact triangles; fixed, kinematic or static only). Problems with the mesh are logged and leave the entity without a collider. Mesh shapes follow the entity's scale in 1% steps (a negative scale does not mirror them). |
+| `add_heightfield_collider(rows: int, cols: int, heights: [float], size: vec3)` | | Terrain: `rows` × `cols` heights (row-major, rows along Z), `size` = (X extent, height scale, Z extent), centred on the entity. Fixed, kinematic or static (no body) only. 2..4096 samples per side. |
+| `add_fixed_joint(target: entity, anchor: vec3)` | | Weld this entity's body to `target`'s at the world point `anchor` (pass `physics.world_anchor()` to pin it to the world). |
+| `add_hinge_joint(target: entity, anchor: vec3, axis: vec3)` | | Hinge about a world-space `axis` through `anchor` (doors, wheels, pendulums). |
+| `add_slider_joint(target: entity, anchor: vec3, axis: vec3)` | | Slide along a world-space `axis` only (pistons, elevators). |
+| `add_ball_joint(target: entity, anchor: vec3)` | | Ball-and-socket at `anchor` (ragdoll shoulders, chains). |
+| `add_distance_joint(target: entity, anchor: vec3, target_anchor: vec3, max: float)` | | A rope: keep the two world anchor points at most `max` apart. (There is no minimum distance — use a spring or a limited slider to keep bodies apart.) |
+| `add_spring_joint(target: entity, anchor: vec3, target_anchor: vec3, rest_length: float, stiffness: float, damping: float)` | | Damped spring between two world anchor points. |
+| `set_joint_limits(min: float, max: float)` / `clear_joint_limits()` | | Hinge angle (radians) or slider travel (m) limits relative to the pose at creation; distance joints take `(0, max)`. |
+| `set_joint_motor(target_velocity: float, damping: float, max_force: float)` | | Velocity motor on a hinge or slider (`max_force` 0 = unlimited). |
+| `set_joint_motor_position(target: float, stiffness: float, damping: float, max_force: float)` | | Spring motor towards a hinge angle or slider position (servo). |
+| `disable_joint_motor()` | | |
+| `set_joint_break_force(force: float, torque: float)` | | Break the joint above this force (N) or torque (N·m); 0 = unbreakable. |
+| `joint_position()` | `float` | Hinge angle (rad), slider offset (m) or anchor distance; errors until the joint is active (the next physics step). |
+| `has_joint()` | `bool` | The joint is active in the simulation (both bodies exist, not broken). |
+| `joint_force()` | `float` | Force (N) the joint transmitted during the last step — use it to choose a break force. |
+| `add_character_controller()` | | Make the entity a kinematic character (adds a `KinematicPosition` body if it has none). Give it a collider (a capsule works best). |
+| `move_and_slide(velocity: vec3, dt: float)` | `vec3` | Move the character by `velocity * dt`, sliding along walls, climbing steps and slopes, snapping to the ground and riding the platform it stands on (moving and turning platforms carry its position; its facing is left to the script), and pressing dynamic bodies it stands on with its weight. Returns the motion actually made; the transform is updated immediately. Add gravity to `velocity` yourself. NaN, a `dt` outside (0, 1], more than 1000 m in one call or a zero scale is an error. |
+| `set_step_height(h: float)` / `set_max_slope(degrees: float)` / `set_snap_to_ground(distance: float)` | | Character tuning (defaults 0.3 m, 45°, 0.2 m). |
 
 ## `world`
 
@@ -118,7 +232,7 @@ nothing matches; check with `e.valid()`.
 | `world.spawn(name: str)` | `entity` | Empty entity with a transform. |
 | `world.spawn_primitive(shape: str, position: vec3)` | `entity` | Entity with a primitive mesh. |
 | `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`). |
-| `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). |
+| `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). Skinned meshes get a `skin`; an animated model's root gets an `animator` (see [Animation](#animation)). |
 | `world.destroy(e: entity)` | | Destroy at the end of the frame (`on_destroy` runs; children too). `e.valid()` is false immediately. |
 | `world.find(name: str)` | `entity` | First entity with that name (invalid if none). |
 | `world.find_all(tag: str)` | `[entity]` | All entities with a tag. |
@@ -295,10 +409,12 @@ fn on_update(dt: float) {
 ```
 
 `time.fixed_alpha() -> float` is the fraction (0..1) of a fixed step that
-has passed since the last physics step. Rendered frames usually fall between
-steps, so a camera attached to a physics body judders on displays faster
-than the physics rate; offset it by `velocity * time.fixed_alpha() *
-time.fixed_delta()` to extrapolate to the rendered moment.
+has passed since the last physics step. Physics bodies are drawn
+interpolated by this fraction between the last two steps (opt out per body
+with `rigid_body.interpolate: false`), so entities attached to them as
+children move smoothly; a script-driven follow camera should track the
+target's `render_position` (not `world_position`, which is the latest
+simulated pose) to move in step with what is drawn.
 
 ## `physics`
 
@@ -306,29 +422,247 @@ time.fixed_delta()` to extrapolate to the rendered moment.
 |----------|---------|-------------|
 | `physics.raycast(origin: vec3, dir: vec3, max_dist: float)` | `bool` | Closest hit (sensors ignored). Details via `hit_*`. |
 | `physics.raycast_from(ignore: entity, origin, dir, max_dist)` | `bool` | Same, ignoring one entity's body/collider. |
+| `physics.raycast_masked(origin, dir, max_dist, mask: int)` | `bool` | Closest hit among colliders whose layers intersect `mask`. |
+| `physics.raycast_all(origin, dir, max_dist, mask: int)` | `int` | Every hit along the ray, sorted by distance; returns the count. Read them with `hit_*_at(i)`. |
+| `physics.sphere_cast(origin: vec3, radius: float, dir: vec3, max_dist: float, mask: int)` | `bool` | Sweep a sphere; `hit_distance()` is how far it travelled before touching (0 if it starts overlapping). |
+| `physics.box_cast(origin: vec3, half_extents: vec3, rotation: quat, dir: vec3, max_dist: float, mask: int)` | `bool` | Sweep a box. |
+| `physics.capsule_cast(origin: vec3, half_height: float, radius: float, rotation: quat, dir: vec3, max_dist: float, mask: int)` | `bool` | Sweep a capsule (Y-aligned before `rotation`). |
 | `physics.hit_entity()` | `entity` | Body entity of the last hit. |
-| `physics.hit_point()` / `hit_normal()` | `vec3` | |
-| `physics.hit_distance()` | `float` | -1 when the last ray missed. |
+| `physics.hit_point()` / `hit_normal()` | `vec3` | Point on the hit surface and its normal. |
+| `physics.hit_distance()` | `float` | -1 when the last query missed. |
+| `physics.hit_count()` | `int` | Hits of the last query (0 or 1 for single-hit queries). |
+| `physics.hit_entity_at(i: int)` / `hit_collider_at(i)` | `entity` | Body (or collider) entity of hit `i`. |
+| `physics.hit_point_at(i)` / `hit_normal_at(i)` | `vec3` | |
+| `physics.hit_distance_at(i)` | `float` | An index outside `0..hit_count()` is an error. |
 | `physics.overlap_sphere(center: vec3, radius: float)` | `[entity]` | Colliders overlapping a sphere. |
+| `physics.overlap_sphere_masked(center, radius, mask: int)` | `[entity]` | Same, filtered by layers. |
+| `physics.overlap_box(center: vec3, half_extents: vec3, rotation: quat, mask: int)` | `[entity]` | Colliders overlapping a box (sensors included). |
+| `physics.world_anchor()` | `entity` | The "world" joint target: pass it to `add_*_joint` to pin a body to a fixed point. |
+| `physics.overlap_capsule(center: vec3, half_height: float, radius: float, rotation: quat, mask: int)` | `[entity]` | Colliders overlapping a capsule. |
+| `physics.layer(name: str)` | `int` | Bit of a named collision layer (project setting `simulation.collision_layers`; default `["default"]`). Unknown names are an error. |
+| `physics.mask(names: str)` | `int` | Mask of several layers: `"player\|enemy"` (also `,`), `"all"`, `"none"`. Masks are plain ints: `physics.layer("a") + physics.layer("b")` works too. |
 | `physics.gravity()` / `physics.set_gravity(g: vec3)` | | |
 | `physics.substeps()` | `int` | Solver substeps per physics step (project setting `simulation.physics_substeps`, default 4). A constant force `f` on mass `m` moves a body by `v*dt + (f/m)*dt*dt*(n+1)/(2n)` per step, so trajectory previews can integrate exactly like the engine. With 1 substep the step is symplectic Euler, which keeps orbits under script gravity from gaining energy. |
 
+Query masks select colliders by their *layers* only; a collider's own mask
+only decides what it touches. Overlaps return *collider* entities (the
+`hit_*` functions return the body, `hit_collider_at` the collider).
+Editing a collider or body (material, layers, mass, damping...) never
+re-creates it: touching colliders stay touching without new
+`on_collision` / `on_collision_end` events, a layer change that separates
+them reports one end, and switching a collider between solid and sensor
+reports one end and one start. Casts and rays ignore sensors, overlaps
+include them. Sizes must be positive and finite, directions non-zero and
+masks between 0 and 4294967295 — anything else is a script error.
+
+### Collision layers
+
+Name up to 32 layers in the project manifest:
+
+```ron
+simulation: (collision_layers: ["default", "player", "enemy", "debris"]),
+```
+
+Every collider starts on `default` (bit 0) and interacts with everything.
+Give enemies their own layer and let their bullets ignore each other:
+
+```spark
+fn on_start() {
+    self.collision_layers = physics.layer("enemy")
+    self.collision_mask = physics.mask("default|player")
+}
+
+fn on_update(dt: float) {
+    if physics.raycast_masked(self.world_position, self.forward, 50.0, physics.mask("player")) {
+        debug.line(self.world_position, physics.hit_point(), vec3(1, 0, 0))
+    }
+}
+```
+
+### Joints
+
+Joints connect the entity's body to another entity's body (or to the world
+with `physics.world_anchor()`). Anchors and axes are given in world space
+when the joint is added; limits and positions are measured from that pose
+for the joint's whole life — changing motors, limits or break forces later
+(even every frame) never moves that zero. If either body is destroyed the
+joint simply stops acting.
+
+* **Mass ratios.** The solver cannot hold a heavy body with a chain of very
+  light ones: keep connected bodies within about 1:10 of each other (a
+  0.1 m sphere at the default density weighs 4 g — give links `set_mass`)
+  and raise `simulation.physics_substeps` for long chains.
+* **Break forces** compare with the instantaneous force (`joint_force()`),
+  which includes dynamic peaks: a load that drops onto a rope pulls up to
+  about twice its weight. Leave a margin.
+
+```spark
+fn on_start() {
+    let frame = world.find("Door Frame")
+    self.add_hinge_joint(frame, self.world_position - self.right * 0.5, vec3(0, 1, 0))
+    self.set_joint_limits(-1.5, 1.5)
+    self.set_joint_break_force(5000.0, 0.0)
+}
+
+fn on_joint_break(other: entity) {
+    audio.play_at("assets/audio/crack.wav", self.world_position)
+}
+```
+
+### Character controller
+
+```spark
+var fall = 0.0
+
+fn on_start() {
+    self.add_character_controller()
+}
+
+fn on_fixed_update(dt: float) {
+    let input_dir = vec3(input.axis("A", "D"), 0, input.axis("W", "S"))
+    if self.is_grounded {
+        fall = 0.0
+        if input.key_down("Space") {
+            fall = 6.0
+        }
+    }
+    fall -= 9.81 * dt
+    self.move_and_slide(input_dir * 5.0 + vec3(0, fall, 0), dt)
+}
+```
+
+### Contacts
+
+```spark
+fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float) {
+    if impulse > 2.0 {
+        audio.play_at("assets/audio/thud.wav", point)
+    }
+}
+```
+
 ## `audio`
 
-Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids.
+Paths are project asset paths (wav, ogg, mp3, flac). Voices are `int` ids;
+calls on a voice that already finished are ignored (getters return 0 /
+`false`), a negative id is an error. Non-finite numbers, negative volumes or
+times, unknown buses, effects and parameters, and missing files raise a
+script error. The subsystem (streaming, mixer, voice limits, 3D model) is
+described in [audio.md](audio.md).
 
-`audio.play(path) -> int`, `audio.play_at(path, position: vec3) -> int`
-(spatial), `audio.play_looped(path, volume: float) -> int`,
-`audio.stop(voice)`, `audio.is_playing(voice) -> bool`,
-`audio.set_volume(voice, volume)`, `audio.set_master_volume(volume)`.
+### Playing sounds
 
-Continuous sounds that follow gameplay (engine loops, tire screech):
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.play(path)` | `int` | One-shot on the `sfx` bus. |
+| `audio.play_at(path, position: vec3)` | `int` | Spatial one-shot on `sfx`. |
+| `audio.play_looped(path, volume: float)` | `int` | Looping voice on `sfx`. |
+| `audio.play_looped_at(path, position: vec3, volume: float)` | `int` | Spatial looping voice (engine loops). |
+| `audio.play_on(path, bus: str)` | `int` | One-shot on a bus (`"ui"` for menu clicks). |
+| `audio.play_at_on(path, position: vec3, bus: str)` | `int` | Spatial one-shot on a bus. |
+| `audio.play_looped_on(path, bus: str, volume: float)` | `int` | Looping voice on a bus. |
+| `audio.play_fade(path, bus: str, seconds: float)` | `int` | One-shot on a bus that fades in from silence. |
+| `audio.stop(voice)` | | Stop now (a 10 ms declick fade). |
+| `audio.stop_fade(voice, seconds: float)` | | Fade out, then stop. `is_playing` is `false` immediately. |
+| `audio.is_playing(voice)` | `bool` | |
+| `audio.pause(voice)` / `audio.resume(voice)` / `audio.is_paused(voice)` | / / `bool` | Pause one voice in place. |
+| `audio.set_volume(voice, volume: float)` | | Linear volume (1 = clip level, clamped to 4). |
+| `audio.fade_to(voice, volume: float, seconds: float)` | | Fade the voice's volume. |
+| `audio.volume(voice)` | `float` | Current volume (follows fades). |
+| `audio.set_pitch(voice, pitch: float)` | | Playback rate (1 = original; clamped to 0.05..8, must be > 0), e.g. engine RPM. Doppler multiplies it. |
+| `audio.position(voice)` | `float` | Playback position in seconds. |
+| `audio.set_priority(voice, priority: int)` / `audio.priority(voice)` | / `int` | -1000..1000 (default 0, music 900). Past the voice limit the lowest-priority, oldest voice is stolen. |
+| `audio.set_persistent(voice, on: bool)` / `audio.is_persistent(voice)` | / `bool` | Persistent voices keep playing across `scene.load`. |
+| `audio.voice_count()` | `int` | Live voices (including silent virtual ones and voices fading out). At most 4 × `max_voices` exist; starting more raises an error (a script starting sounds every frame). |
+| `audio.set_max_instances(path, n: int)` | | At most `n` voices of a clip (0 = unlimited); one more recycles the oldest (one-shot pooling for rapid fire). |
+| `audio.limit_instances(path, n: int, refuse: bool)` | | Same with a choice: `refuse = true` skips the new sound instead (it returns voice 0, which never plays) — footsteps that should not pile up. |
+
+### Music
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.play_music(path)` | `int` | Streams the clip from disk (unless it is already decoded and playing elsewhere), looping, on the `music` bus, persistent across scene loads. Replaces the current music; requesting the track that is already playing keeps it going. |
+| `audio.crossfade_music(path, seconds: float)` | `int` | Same, fading the old music out while the new one fades in. |
+| `audio.stop_music(seconds: float)` | | Fade the music out. |
+| `audio.music()` | `int` | Current music voice, -1 if none. |
+
+### Mixer buses
+
+Every voice plays on a bus: `master` (everything), `music`, `sfx` (the
+default), `voice`, `ui`, plus buses declared in the project manifest
+(`audio.buses`, see [audio.md](audio.md)). A bus multiplies the volume of
+everything routed through it and its child buses.
+
+Volumes are **linear** (`1` = unchanged, `0.5` ≈ -6 dB, `0` = silent, at
+most `4` ≈ +12 dB) or, in the `_db` variants, **decibels** (`0` = unchanged,
+`-6` = half amplitude, `-60` or lower = silent, at most `+12`).
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.has_bus(name)` | `bool` | |
+| `audio.set_bus_volume(bus, volume: float)` / `audio.bus_volume(bus)` | / `float` | Linear volume. |
+| `audio.set_bus_volume_db(bus, db: float)` / `audio.bus_volume_db(bus)` | / `float` | Volume in decibels. |
+| `audio.fade_bus(bus, volume: float, seconds: float)` | | Fade to a linear volume (real time: also while paused), e.g. ducking music under dialogue. |
+| `audio.set_bus_muted(bus, muted: bool)` / `audio.bus_muted(bus)` | / `bool` | Mute keeps the volume setting. |
+| `audio.set_bus_pausable(bus, on: bool)` / `audio.bus_pausable(bus)` | / `bool` | Pausable buses freeze while the game is paused (default: all but `master` and `ui`). |
+| `audio.bus_paused(bus)` | `bool` | Paused now (itself or through its parent). |
+| `audio.set_master_volume(volume: float)` / `audio.master_volume()` | / `float` | The `master` bus volume. |
+| `audio.game_paused()` | `bool` | `true` while the time scale is 0 or the editor pauses play mode. Paused voices resume where they stopped. |
+
+### Bus effects
+
+Each bus has a fixed chain `high_pass → low_pass → compressor → delay →
+reverb`; adding an effect blends it in, removing it fades it out (no
+clicks, sounds keep playing). Out-of-range values are clamped.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.add_effect(bus, kind: str)` / `audio.remove_effect(bus, kind)` | | `kind`: `low_pass`, `high_pass`, `compressor`, `delay`, `reverb`. |
+| `audio.has_effect(bus, kind)` | `bool` | |
+| `audio.set_effect_param(bus, kind, param: str, value: float)` / `audio.effect_param(bus, kind, param)` | / `float` | Parameters below. Kept while the effect is removed. |
+
+| Effect | Parameters (range, default) |
+|--------|-----------------------------|
+| `low_pass` / `high_pass` | `cutoff` Hz (20–20000; 1500 / 200), `resonance` (0–1, 0), `mix` (0–1, 1) |
+| `compressor` | `threshold` dB (-60–0, -18), `ratio` (1–20, 4), `attack` s (0.0001–1, 0.01), `release` s (0.001–5, 0.15), `makeup_gain` dB (-24–24, 0), `mix` (0–1, 1) |
+| `delay` | `feedback` dB (-60–0, -6), `mix` (0–1, 0.35); the echo time is the bus's `delay_time` from the manifest |
+| `reverb` | `feedback` (0–0.99, 0.85), `damping` (0–1, 0.3), `stereo_width` (0–1, 1), `mix` (0–1, 0.3) |
+
+### Memory
+
+Short clips are decoded into memory the first time they play; clips at
+least `audio.stream_min_seconds` long (manifest, default 10) are streamed.
+Loading a scene unloads every clip that is not playing or pinned.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `audio.preload(path)` | | Load now (avoids a hitch on first play). |
+| `audio.unload(path)` | `bool` | Unload; `false` if not loaded or still playing. |
+| `audio.is_loaded(path)` / `audio.is_streamed(path)` | `bool` | |
+| `audio.keep_loaded(path, on: bool)` | | Pin (loading it if needed) so scene changes keep it. |
+
+### 3D
+
+Spatial voices are attenuated by distance, panned by direction and,
+optionally, pitch-shifted by doppler. Doppler uses the physics velocity of
+emitters and of the listener entity (the first `audio_listener` or the
+active camera) when they ride a dynamic or velocity-driven body, and
+otherwise their measured motion. The default attenuation (`audio.play_at`,
+`audio_source` without a `rolloff`) is `linear_db` from 1 m to 50 m (or the
+source's `max_distance`): about -11 dB at 10 m, silent at the maximum.
 
 | Function | Description |
 |----------|-------------|
-| `audio.play_looped_at(path, position: vec3, volume: float) -> int` | Spatial looping voice. |
-| `audio.set_pitch(voice, pitch: float)` | Playback rate while playing (1 = original; clamped to 0.05..8, must be > 0), e.g. engine RPM. |
-| `audio.set_position(voice, position: vec3)` | Move a spatial voice (call every frame to follow a vehicle). |
+| `audio.set_position(voice, position: vec3)` | Move a spatial voice (voices started by an entity follow it automatically). |
+| `audio.set_direction(voice, dir: vec3)` | Facing of a directional voice. |
+| `audio.set_attenuation(voice, model: str, min: float, max: float)` | `linear_db` (default), `linear`, `inverse` or `exponential`; full volume within `min`, silent beyond `max`. |
+| `audio.set_rolloff_factor(voice, factor: float)` | Steepness of the curve (0–10, 1 = nominal; `exponential` with 2 is inverse-square). |
+| `audio.set_cone(voice, inner_deg: float, outer_deg: float, outer_volume: float)` | Directional emitter: full volume inside the inner cone, `outer_volume` outside the outer one. |
+| `audio.set_doppler(voice, factor: float)` | 0 = off (default), 1 = physical. |
+| `audio.spatial_gain(voice) -> float` | Distance × cone gain applied last frame. |
+
+Non-spatial voices reject the direction, cone, attenuation and doppler calls
+with an error.
 
 ```spark
 var engine = -1
@@ -338,9 +672,26 @@ fn on_update(dt: float) {
     audio.set_position(engine, self.position)
 }
 ```
-At most 256 voices are audible at once. Sounds started beyond that play
-silently (they still get a voice id and report `is_playing` for their
-duration), so a busy scene never turns a sound into a script error.
+
+```spark
+fn on_start() {
+    audio.crossfade_music("assets/audio/theme.ogg", 2.0)
+}
+fn on_update(dt: float) {
+    if input.key_pressed("Escape") {
+        time.set_scale(0.0)                       // game audio pauses in place
+        audio.play_on("assets/audio/click.wav", "ui")  // ui keeps playing
+        audio.add_effect("music", "low_pass")     // muffle the music in the menu
+    }
+}
+```
+
+At most `audio.max_voices` (manifest, default 256) voices are audible and
+`audio.max_streams` (default 16) of them stream. Past the limit the least
+important voice — lowest priority, then quietest, then oldest — becomes
+*virtual*: it keeps its id, position and timing and reports `is_playing`,
+but is silent until a slot frees up, when it resumes where it is. Sounds
+beyond their maximum distance or on a muted bus are virtual too.
 
 ## `ui` (HUD)
 
@@ -393,6 +744,113 @@ any reload cost.
 | `env.bloom_intensity()` / `env.set_bloom_intensity(v: float)` | `float` | Bloom strength. |
 
 Values must be finite; negative values are clamped to 0.
+
+## Animation
+
+Imported glTF models with animations get an `animator` component on their
+root entity (`world.spawn_model`, the editor's model import or the RPC
+`model.import`). Its clips are the glTF animations (translation, rotation,
+scale and morph-target weight channels; STEP, LINEAR and CUBICSPLINE
+interpolation; single-key clips are zero-length *poses*). Call the methods below
+on the entity with the animator. Each frame the animators advance after every
+script's `on_update`, then `on_late_update` runs, then world transforms are
+recomputed, so poses are deterministic under fixed stepping (`play.step`);
+bones written by a clip override `on_update` changes to the same property
+(write them in `on_late_update` to post-process the pose), other bones stay
+script-controlled.
+
+`play_animation` always restarts the clip, so call it once (on an event or a
+state change). `crossfade_animation` is idempotent and is the call to make
+every frame from input-driven logic: requesting the clip that is already
+playing changes nothing (a running fade continues), and requesting a clip that
+is fading out resumes it from its current time and weight.
+
+| Method / property | Returns | Description |
+|-------------------|---------|-------------|
+| `play_animation(clip: str)` | | Play a clip on the base layer from its start (hard cut; calling it again restarts). Loops according to the animator's `looping` (default true). |
+| `crossfade_animation(clip: str, duration: float)` | | Fade into `clip` over `duration` seconds (weights always sum to 1); idempotent, see above. |
+| `play_animation_layer(layer: int, clip: str, looping: bool, fade: float)` | | Play on layer 0–7 (`fade` 0 cuts, otherwise an idempotent crossfade). Higher layers blend over lower ones. |
+| `set_animation_layer(layer: int, weight: float, additive: bool)` | | Layer weight (0–1) and mode: override (blend towards the layer's pose) or additive (add the clip's motion relative to its first frame, e.g. breathing on top of walking). |
+| `set_animation_layer_weight(layer: int, weight: float)` | | Layer weight only (0–1); animate it for smooth layer blends. |
+| `set_animation_layer_mask(layer: int, nodes: str)` | | Bone mask: the layer only animates the subtrees of the comma-separated node names (e.g. `"Spine"` for an upper-body attack over a walk); `""` removes the mask. Unknown names are errors. |
+| `set_animation_clip_speed(layer: int, speed: float)` | | Speed of the layer's current clip (negative plays backwards; the animator speed multiplies it). |
+| `stop_animation()` / `stop_animation_layer(layer: int, fade: float)` | | Stop every layer at once / fade one layer out over `fade` seconds (0 stops at once; the pose below shows through). |
+| `animation_layer_clip(layer: int)` / `animation_layer_time(layer: int)` / `animation_layer_playing(layer: int)` | `str` / `float` / `bool` | The layer's current clip (`""` when idle), its time, and whether it plays and has not finished. |
+| `animation_time` | `float` | Base-layer clip time in seconds; setting it seeks (no events fire for the skipped time). |
+| `animation_speed` | `float` | Speed multiplier for every layer (negative plays backwards); stored in the component. |
+| `animation_length()` | `float` | Length of the base layer's clip (0 when idle). |
+| `animation_playing()` | `bool` | A layer plays a clip that has not finished (non-looping clips finish at their end and hold the last frame). |
+| `animation_clip()` | `str` | Name of the base layer's clip (`""` when idle). |
+| `animation_clips()` | `[str]` | Every clip of the model. |
+| `clip_length(clip: str)` | `float` | Length of a clip. |
+| `add_animation_event(clip: str, name: str, time: float)` | | Add an event marker; crossing it calls `on_animation_event(name)` on this entity. Markers can also be authored in the scene (`animator.events`). |
+| `root_motion` | `bool` | When on, the root node's horizontal motion (and, with `animator.root_motion_yaw`, its turning) moves this entity instead of the bone (`animator.root_node` picks the node; default: the topmost translated node). With `animator.root_motion_manual` the motion is computed but not applied. |
+| `root_motion_delta()` / `root_motion_yaw()` | `vec3` / `float` | This frame's root motion: world-space displacement and yaw change in radians (read them in `on_late_update` and feed your own movement, e.g. a character controller, in manual mode). |
+| `set_morph_weight(index: int, weight: float)` / `morph_weight(index: int)` | `float` | Morph-target weights of a mesh entity (overridden by clips that animate them). |
+
+Events fire exactly once per crossing, in playback order, even when a long
+frame skips over several markers or loops; a marker at a frame boundary fires
+in one frame only. On each layer the *dominant* clip fires events: the
+heaviest playback (the current one on ties), as long as its weight times the
+layer weight is at least 0.1. During a crossfade the clip fading out keeps
+firing until the incoming one outweighs it, so footsteps are neither lost nor
+doubled, and layers with weight 0 are silent. Unknown clips, layers outside
+0–7 and non-finite numbers are errors that name the problem (unknown clips
+list the available ones).
+
+The `animator` component also has `unscaled_time` (advance with real time, so
+pause-menu animations keep playing while `time.set_scale(0.0)` freezes the
+game). Its node bindings are glTF node indices: when a re-exported model's
+hierarchy no longer matches (node count or names), the engine log says so and
+the animator rebinds by node name where names are unique.
+
+```spark
+export var steps: int = 0
+
+fn on_start() {
+    self.add_animation_event("walk", "step", 0.4)
+    self.crossfade_animation("walk", 0.25)
+}
+
+fn on_animation_event(name: str) {
+    if name == "step" {
+        steps += 1
+    }
+}
+
+fn on_update(dt: float) {
+    if input.key_pressed("Space") and self.animation_clip() == "walk" {
+        self.play_animation_layer(1, "wave", false, 0.2)
+    }
+}
+```
+
+## `tween`
+
+Easing curves for script-driven motion (UI, doors, cameras). `t` is clamped
+to 0–1; every curve starts at 0 and ends at 1 (`back` and `elastic`
+overshoot in between).
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `tween.ease(curve: str, t: float)` | `float` | Eased progress. |
+| `tween.float(a: float, b: float, t: float, curve: str)` | `float` | `a + (b - a) * ease(t)`. |
+| `tween.vec3(a: vec3, b: vec3, t: float, curve: str)` | `vec3` | Eased vector interpolation. |
+| `tween.quat(a: quat, b: quat, t: float, curve: str)` | `quat` | Eased shortest-path rotation (extrapolates for overshooting curves). |
+| `tween.easings()` | `[str]` | Every curve name. |
+
+Curves: `linear`, `smoothstep`, and `quad`, `cubic`, `quart`, `quint`,
+`sine`, `expo`, `circ`, `back`, `elastic`, `bounce`, each as `_in`, `_out`
+and `_in_out` (e.g. `quad_out`, `bounce_in_out`).
+
+```spark
+var t = 0.0
+
+fn on_update(dt: float) {
+    t += dt / 0.8
+    self.position = tween.vec3(vec3(0, 0, 0), vec3(0, 3, 0), t, "back_out")
+}
+```
 
 ## `save` and `prefs`
 

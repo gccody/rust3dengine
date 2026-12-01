@@ -1,0 +1,627 @@
+//! Generic property editing driven by the components' JSON form, plus the
+//! asset and entity reference pickers shared by every inspector.
+//!
+//! Hand-written inspectors give the best experience for the core
+//! components, but every component (including ones added later) must be
+//! editable without editor changes. The JSON reflection that already powers
+//! scene files and the RPC server gives us the structure; this module turns
+//! it into aligned property rows with sensible widgets (vectors, colours,
+//! enums, asset paths, nested sections).
+
+use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Ui};
+use ember_runtime::core::EntityId;
+use ember_runtime::core::glam::{Vec3, Vec4};
+use serde_json::Value;
+
+use super::icons;
+use super::theme::{PALETTE, ROW_HEIGHT};
+use super::widgets;
+
+/// What a reference field may need from the rest of the editor.
+#[derive(Debug)]
+pub struct FieldCtx<'a> {
+    /// Project files (for asset pickers).
+    pub files: &'a [String],
+    /// Asset currently dragged from the asset browser (consumed on drop).
+    pub dragging_asset: &'a mut Option<String>,
+    /// Entities currently dragged from the hierarchy (consumed on drop).
+    pub dragging_entities: &'a mut Option<Vec<EntityId>>,
+    /// Every entity with its display label (for entity pickers).
+    pub entities: &'a [(EntityId, String)],
+}
+
+/// "emissive_strength" → "Emissive strength".
+pub fn pretty(key: &str) -> String {
+    let mut s = key.replace('_', " ");
+    if let Some(first) = s.get(0..1) {
+        let up = first.to_uppercase();
+        s.replace_range(0..1, &up);
+    }
+    s
+}
+
+/// Known enum variants for string-valued fields, keyed by field name.
+pub fn enum_variants(key: &str) -> Option<&'static [&'static str]> {
+    Some(match key {
+        "tonemapping" | "tonemapper" => &["Aces", "AgX", "None"],
+        "body_type" => &["Dynamic", "Fixed", "KinematicPosition", "KinematicVelocity"],
+        "friction_combine" | "restitution_combine" => &["Average", "Min", "Multiply", "Max"],
+        _ => return None,
+    })
+}
+
+/// File extensions accepted by an asset field, inferred from its name.
+pub fn asset_kinds(key: &str) -> Option<&'static [&'static str]> {
+    let k = key.to_lowercase();
+    if k.contains("texture") || k == "image" || k.ends_with("_image") {
+        Some(&[".png", ".jpg", ".jpeg"])
+    } else if k == "hdri" || k.contains("environment_map") {
+        Some(&[".hdr"])
+    } else if k.contains("clip") || k.contains("sound") || k.contains("audio") || k == "music" {
+        Some(&[".wav", ".ogg", ".mp3", ".flac"])
+    } else if k.contains("script") {
+        Some(&[".spk"])
+    } else if k.contains("prefab") {
+        Some(&[".prefab.ron"])
+    } else if k.contains("scene") {
+        Some(&[".scene.ron"])
+    } else if k.contains("model") || k.contains("mesh_path") || k == "gltf" {
+        Some(&[".glb", ".gltf"])
+    } else if k == "path" || k.ends_with("_path") || k.ends_with("_asset") {
+        Some(&[""])
+    } else {
+        None
+    }
+}
+
+fn asset_icon(path: &str) -> &'static str {
+    let p = path.to_lowercase();
+    if p.ends_with(".spk") {
+        icons::FILE_CODE
+    } else if p.ends_with(".png")
+        || p.ends_with(".jpg")
+        || p.ends_with(".jpeg")
+        || p.ends_with(".hdr")
+    {
+        icons::IMAGE
+    } else if p.ends_with(".wav")
+        || p.ends_with(".ogg")
+        || p.ends_with(".mp3")
+        || p.ends_with(".flac")
+    {
+        icons::MUSIC_NOTES
+    } else if p.ends_with(".glb") || p.ends_with(".gltf") {
+        icons::CUBE_TRANSPARENT
+    } else if p.ends_with(".prefab.ron") {
+        icons::PACKAGE
+    } else if p.ends_with(".scene.ron") {
+        icons::GLOBE_HEMISPHERE_WEST
+    } else {
+        icons::FILE
+    }
+}
+
+fn ext_ok(path: &str, exts: &[&str]) -> bool {
+    let p = path.to_lowercase();
+    exts.iter().any(|e| e.is_empty() || p.ends_with(e))
+}
+
+/// A reference field showing an asset path, with a searchable picker and
+/// drag-and-drop from the asset browser. Changes apply only when a value is
+/// picked (never per keystroke). Returns true when the value changed.
+pub fn asset_field(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut Option<String>,
+    exts: &[&str],
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let id = ui.make_persistent_id(id);
+    let mut changed = false;
+    let width = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), Sense::click());
+    let drop_ok = ctx
+        .dragging_asset
+        .as_deref()
+        .is_some_and(|p| ext_ok(p, exts));
+    let hovering_drop = drop_ok && ui.rect_contains_pointer(rect);
+    let fill = if hovering_drop {
+        PALETTE.accent_bg
+    } else if resp.hovered() {
+        PALETTE.bg_hover
+    } else {
+        PALETTE.bg_deep
+    };
+    let stroke = if hovering_drop {
+        Stroke::new(1.5, PALETTE.accent)
+    } else if drop_ok {
+        Stroke::new(1.0, PALETTE.accent.gamma_multiply(0.6))
+    } else {
+        Stroke::new(1.0, PALETTE.border)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let (icon, text, color) = match value.as_deref() {
+        Some(p) if !p.is_empty() => (
+            asset_icon(p),
+            p.rsplit('/').next().unwrap_or(p).to_string(),
+            PALETTE.text,
+        ),
+        _ => (icons::CIRCLE, "None".to_string(), PALETTE.text_faint),
+    };
+    let painter = ui.painter_at(rect.shrink(1.0));
+    painter.text(
+        rect.left_center() + egui::vec2(8.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        format!("{icon}  {text}"),
+        egui::FontId::proportional(12.5),
+        color,
+    );
+    painter.text(
+        rect.right_center() - egui::vec2(8.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        icons::CARET_DOWN,
+        egui::FontId::proportional(11.0),
+        PALETTE.text_faint,
+    );
+    let resp = resp.on_hover_text(match value.as_deref() {
+        Some(p) if !p.is_empty() => {
+            format!("{p}\n\nClick to choose another file, or drag one here from Assets.")
+        }
+        _ => "Click to choose a file, or drag one here from Assets.".to_string(),
+    });
+    if hovering_drop
+        && ui.input(|i| i.pointer.any_released())
+        && let Some(p) = ctx.dragging_asset.take()
+    {
+        *value = Some(p);
+        changed = true;
+    }
+    let popup_id = id.with("popup");
+    egui::Popup::from_toggle_button_response(&resp)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(width.max(240.0))
+        .show(|u| {
+            let search_id = id.with("search");
+            let mut q: String = u.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+            let r = widgets::search_field(u, &mut q, "Search files");
+            r.request_focus();
+            u.data_mut(|d| d.insert_temp(search_id, q.clone()));
+            u.separator();
+            egui::ScrollArea::vertical().max_height(260.0).show(u, |u| {
+                if u.selectable_label(
+                    value.is_none(),
+                    RichText::new(format!("{}  None", icons::CIRCLE)).color(PALETTE.text_dim),
+                )
+                .clicked()
+                {
+                    *value = None;
+                    changed = true;
+                    egui::Popup::close_id(u.ctx(), popup_id);
+                }
+                let ql = q.to_lowercase();
+                let mut n = 0;
+                for f in ctx.files.iter().filter(|f| ext_ok(f, exts)) {
+                    if !ql.is_empty() && !f.to_lowercase().contains(&ql) {
+                        continue;
+                    }
+                    n += 1;
+                    if n > 400 {
+                        u.label(RichText::new("…refine the search to see more").small());
+                        break;
+                    }
+                    let sel = value.as_deref() == Some(f.as_str());
+                    if u.selectable_label(sel, format!("{}  {f}", asset_icon(f)))
+                        .clicked()
+                    {
+                        *value = Some(f.clone());
+                        changed = true;
+                        egui::Popup::close_id(u.ctx(), popup_id);
+                    }
+                }
+                if n == 0 {
+                    u.label(
+                        RichText::new("No matching files in the project").color(PALETTE.text_faint),
+                    );
+                }
+            });
+        });
+    changed
+}
+
+/// A reference field naming an entity, with a searchable picker and
+/// drag-and-drop from the hierarchy.
+pub fn entity_field(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut Option<EntityId>,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let id = ui.make_persistent_id(id);
+    let mut changed = false;
+    let width = ui.available_width().max(80.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), Sense::click());
+    let dragging = ctx.dragging_entities.as_ref().is_some_and(|v| v.len() == 1);
+    let hovering_drop = dragging && ui.rect_contains_pointer(rect);
+    let fill = if hovering_drop {
+        PALETTE.accent_bg
+    } else if resp.hovered() {
+        PALETTE.bg_hover
+    } else {
+        PALETTE.bg_deep
+    };
+    let stroke = if hovering_drop {
+        Stroke::new(1.5, PALETTE.accent)
+    } else if dragging {
+        Stroke::new(1.0, PALETTE.accent.gamma_multiply(0.6))
+    } else {
+        Stroke::new(1.0, PALETTE.border)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let label = value.and_then(|e| {
+        ctx.entities
+            .iter()
+            .find(|(x, _)| *x == e)
+            .map(|(_, l)| l.clone())
+    });
+    let (text, color) = match (*value, label) {
+        (Some(_), Some(l)) => (format!("{}  {l}", icons::CROSSHAIR), PALETTE.text),
+        (Some(e), None) => (
+            format!("{}  missing #{}", icons::WARNING, e.0),
+            PALETTE.warning,
+        ),
+        (None, _) => (format!("{}  None", icons::CIRCLE), PALETTE.text_faint),
+    };
+    ui.painter_at(rect.shrink(1.0)).text(
+        rect.left_center() + egui::vec2(8.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(12.5),
+        color,
+    );
+    let resp = resp.on_hover_text("Click to pick an entity, or drag one here from the Hierarchy.");
+    if hovering_drop
+        && ui.input(|i| i.pointer.any_released())
+        && let Some(ids) = ctx.dragging_entities.take()
+    {
+        *value = ids.first().copied();
+        changed = true;
+    }
+    let popup_id = id.with("popup");
+    egui::Popup::from_toggle_button_response(&resp)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(width.max(220.0))
+        .show(|u| {
+            let search_id = id.with("search");
+            let mut q: String = u.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+            widgets::search_field(u, &mut q, "Search entities").request_focus();
+            u.data_mut(|d| d.insert_temp(search_id, q.clone()));
+            u.separator();
+            egui::ScrollArea::vertical().max_height(260.0).show(u, |u| {
+                if u.selectable_label(value.is_none(), format!("{}  None", icons::CIRCLE))
+                    .clicked()
+                {
+                    *value = None;
+                    changed = true;
+                    egui::Popup::close_id(u.ctx(), popup_id);
+                }
+                let ql = q.to_lowercase();
+                for (e, l) in ctx
+                    .entities
+                    .iter()
+                    .filter(|(_, l)| ql.is_empty() || l.to_lowercase().contains(&ql))
+                    .take(400)
+                {
+                    if u.selectable_label(*value == Some(*e), format!("{}  #{}", l, e.0))
+                        .clicked()
+                    {
+                        *value = Some(*e);
+                        changed = true;
+                        egui::Popup::close_id(u.ctx(), popup_id);
+                    }
+                }
+            });
+        });
+    changed
+}
+
+fn as_f32s<const N: usize>(v: &Value) -> Option<[f32; N]> {
+    let a = v.as_array()?;
+    if a.len() != N || !a.iter().all(Value::is_number) {
+        return None;
+    }
+    let mut out = [0.0f32; N];
+    for (o, x) in out.iter_mut().zip(a) {
+        *o = x.as_f64()? as f32;
+    }
+    Some(out)
+}
+
+fn set_f32s(v: &mut Value, xs: &[f32]) {
+    *v = Value::Array(xs.iter().map(|x| Value::from(*x as f64)).collect());
+}
+
+/// Edits a JSON value in place. Returns true when it changed.
+pub fn edit_value(
+    ui: &mut Ui,
+    path: &str,
+    key: &str,
+    v: &mut Value,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let label = pretty(key);
+    let id = format!("{path}.{key}");
+    match v {
+        Value::Bool(b) => widgets::bool_row(ui, &label, b),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                let mut i = n.as_i64().unwrap_or(0);
+                let changed = widgets::row(ui, &label, |ui| {
+                    ui.add(egui::DragValue::new(&mut i)).changed()
+                });
+                if changed {
+                    *v = Value::from(i);
+                }
+                changed
+            } else {
+                let mut f = n.as_f64().unwrap_or(0.0) as f32;
+                let changed = widgets::f32_row(ui, &label, &mut f, 0.01, f32::MIN..=f32::MAX);
+                if changed && f.is_finite() {
+                    *v = Value::from(f as f64);
+                }
+                changed
+            }
+        }
+        Value::String(s) => {
+            if let Some(vars) = enum_variants(key) {
+                let mut idx = vars.iter().position(|x| x == s).unwrap_or(usize::MAX);
+                let mut opts: Vec<&str> = vars.to_vec();
+                if idx == usize::MAX {
+                    opts.push(s.as_str());
+                    idx = opts.len() - 1;
+                }
+                let opts_owned: Vec<String> = opts.iter().map(|o| o.to_string()).collect();
+                let refs: Vec<&str> = opts_owned.iter().map(String::as_str).collect();
+                let changed = widgets::combo_row(ui, &label, &id, &mut idx, &refs);
+                if changed {
+                    *s = opts_owned[idx].clone();
+                }
+                changed
+            } else if let Some(exts) = asset_kinds(key) {
+                let mut val = (!s.is_empty()).then(|| s.clone());
+                let changed =
+                    widgets::row(ui, &label, |ui| asset_field(ui, &id, &mut val, exts, ctx));
+                if changed {
+                    *s = val.unwrap_or_default();
+                }
+                changed
+            } else {
+                // Apply text on Enter / focus loss, not per keystroke.
+                widgets::row(ui, &label, |ui| commit_text(ui, &id, s))
+            }
+        }
+        Value::Null => {
+            if let Some(exts) = asset_kinds(key) {
+                let mut val = None;
+                let changed =
+                    widgets::row(ui, &label, |ui| asset_field(ui, &id, &mut val, exts, ctx));
+                if changed && let Some(p) = val {
+                    *v = Value::String(p);
+                }
+                changed
+            } else {
+                widgets::row(ui, &label, |ui| {
+                    ui.label(RichText::new("None").color(PALETTE.text_faint));
+                    false
+                })
+            }
+        }
+        Value::Array(_) => {
+            let lower = key.to_lowercase();
+            if let Some(xs) = as_f32s::<3>(v) {
+                let mut vec = Vec3::from_array(xs);
+                let changed = if lower.contains("color")
+                    || lower.contains("colour")
+                    || lower.contains("emissive")
+                {
+                    widgets::color3_row(ui, &label, &mut vec)
+                } else {
+                    widgets::vec3_row(ui, &label, &mut vec, 0.01)
+                };
+                if changed {
+                    set_f32s(v, &vec.to_array());
+                }
+                changed
+            } else if let Some(xs) = as_f32s::<4>(v) {
+                let mut c = Vec4::from_array(xs);
+                let changed = if lower.contains("color")
+                    || lower.contains("colour")
+                    || lower.contains("tint")
+                {
+                    widgets::color4_row(ui, &label, &mut c)
+                } else {
+                    widgets::row(ui, &label, |ui| {
+                        let mut arr = c.to_array();
+                        let mut ch = false;
+                        for x in arr.iter_mut() {
+                            ch |= widgets::drag_f32(ui, x, 0.01, f32::MIN..=f32::MAX).changed();
+                        }
+                        c = Vec4::from_array(arr);
+                        ch
+                    })
+                };
+                if changed && c.is_finite() {
+                    set_f32s(v, &c.to_array());
+                }
+                changed
+            } else if let Some(xs) = as_f32s::<2>(v) {
+                let mut a = xs;
+                let changed = widgets::row(ui, &label, |ui| {
+                    widgets::drag_f32(ui, &mut a[0], 0.01, f32::MIN..=f32::MAX).changed()
+                        | widgets::drag_f32(ui, &mut a[1], 0.01, f32::MIN..=f32::MAX).changed()
+                });
+                if changed {
+                    set_f32s(v, &a);
+                }
+                changed
+            } else {
+                let mut changed = false;
+                let Value::Array(items) = v else { return false };
+                egui::CollapsingHeader::new(format!("{label}  ({})", items.len()))
+                    .id_salt(&id)
+                    .show(ui, |ui| {
+                        for (i, item) in items.iter_mut().enumerate() {
+                            changed |= edit_value(ui, &id, &format!("{key} {i}"), item, ctx);
+                        }
+                    });
+                changed
+            }
+        }
+        Value::Object(map) => {
+            // Externally tagged enum with data: {"Variant": {...}}.
+            if map.len() == 1 {
+                let (variant, inner) = map.iter_mut().next().expect("one entry");
+                let mut changed = false;
+                widgets::row(ui, &label, |ui| {
+                    ui.label(RichText::new(variant.as_str()).color(PALETTE.text));
+                });
+                if inner.is_object() {
+                    ui.indent(&id, |ui| changed |= edit_object(ui, &id, inner, ctx));
+                } else {
+                    changed |= edit_value(ui, &id, variant, inner, ctx);
+                }
+                return changed;
+            }
+            let mut changed = false;
+            egui::CollapsingHeader::new(RichText::new(&label).color(PALETTE.text_dim))
+                .id_salt(&id)
+                .default_open(true)
+                .show(ui, |ui| {
+                    changed = edit_object(ui, &id, v, ctx);
+                });
+            changed
+        }
+    }
+}
+
+/// Edits every field of a JSON object.
+pub fn edit_object(ui: &mut Ui, path: &str, v: &mut Value, ctx: &mut FieldCtx<'_>) -> bool {
+    let Value::Object(map) = v else {
+        return edit_value(ui, path, "value", v, ctx);
+    };
+    let mut changed = false;
+    for (k, val) in map.iter_mut() {
+        changed |= edit_value(ui, path, k, val, ctx);
+    }
+    changed
+}
+
+/// A single-line text edit that applies on Enter or when it loses focus.
+pub fn commit_text(ui: &mut Ui, id: &str, value: &mut String) -> bool {
+    let buf_id = ui.make_persistent_id(("commit", id));
+    let mut buf: String = ui
+        .data_mut(|d| d.get_temp::<String>(buf_id))
+        .unwrap_or_else(|| value.clone());
+    let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(f32::INFINITY));
+    let mut changed = false;
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+    } else {
+        if r.lost_focus() && buf != *value && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            *value = buf;
+            changed = true;
+        }
+        ui.data_mut(|d| d.remove::<String>(buf_id));
+    }
+    changed
+}
+
+/// Minimal JSON patch from `before` to `after`: only changed object keys
+/// (recursively). `None` when equal.
+pub fn diff_patch(before: &Value, after: &Value) -> Option<Value> {
+    if before == after {
+        return None;
+    }
+    match (before, after) {
+        (Value::Object(b), Value::Object(a)) => {
+            let mut out = serde_json::Map::new();
+            for (k, av) in a {
+                match b.get(k) {
+                    Some(bv) => {
+                        if let Some(p) = diff_patch(bv, av) {
+                            out.insert(k.clone(), p);
+                        }
+                    }
+                    None => {
+                        out.insert(k.clone(), av.clone());
+                    }
+                }
+            }
+            Some(Value::Object(out))
+        }
+        _ => Some(after.clone()),
+    }
+}
+
+/// Colour used to flag a value that differs between selected entities.
+pub const MIXED: Color32 = Color32::from_rgb(0x9a, 0x9e, 0xa8);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pretty_labels() {
+        assert_eq!(pretty("emissive_strength"), "Emissive strength");
+        assert_eq!(pretty("x"), "X");
+        assert_eq!(pretty(""), "");
+    }
+
+    #[test]
+    fn asset_kinds_from_names() {
+        assert!(asset_kinds("base_color_texture").unwrap().contains(&".png"));
+        assert_eq!(asset_kinds("hdri"), Some(&[".hdr"][..]));
+        assert!(asset_kinds("clip").unwrap().contains(&".ogg"));
+        assert!(asset_kinds("speed").is_none());
+        assert!(ext_ok("a/B.PNG", &[".png"]));
+        assert!(!ext_ok("a/b.wav", &[".png"]));
+        assert!(ext_ok("anything", &[""]));
+    }
+
+    #[test]
+    fn diff_patch_keeps_only_changes() {
+        let b = json!({"a": 1, "m": {"x": 1, "y": 2}, "c": [1, 2]});
+        let a = json!({"a": 1, "m": {"x": 5, "y": 2}, "c": [1, 3]});
+        assert_eq!(
+            diff_patch(&b, &a),
+            Some(json!({"m": {"x": 5}, "c": [1, 3]}))
+        );
+        assert_eq!(diff_patch(&b, &b), None);
+        assert_eq!(diff_patch(&json!(1), &json!(2)), Some(json!(2)));
+    }
+
+    #[test]
+    fn float_arrays() {
+        let v = json!([1.0, 2, 3.5]);
+        assert_eq!(as_f32s::<3>(&v), Some([1.0, 2.0, 3.5]));
+        assert_eq!(as_f32s::<4>(&v), None);
+        assert_eq!(as_f32s::<3>(&json!([1, "x", 2])), None);
+        let mut w = json!(null);
+        set_f32s(&mut w, &[1.0, 2.0]);
+        assert_eq!(w, json!([1.0, 2.0]));
+    }
+}

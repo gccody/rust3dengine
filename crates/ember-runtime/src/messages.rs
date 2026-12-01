@@ -1,0 +1,188 @@
+//! Typed messages between scripted entities.
+//!
+//! Scripts send values with `target.send(value)` and `broadcast(value)`;
+//! a script receives them by defining `fn on_message(msg: T)` (optionally
+//! `fn on_message(msg: T, from: entity)`) for one message type `T`, usually
+//! an enum declared in a module that sender and receiver both import. The
+//! compiler checks both ends against `T`; the engine checks the value's type
+//! once more at delivery, so a message only ever reaches a handler that
+//! accepts exactly its type.
+//!
+//! Why a queue instead of direct calls: a script cannot re-enter the VM
+//! while it is running, and delivering at one well-defined point keeps the
+//! frame deterministic. Messages are delivered **once per frame, after
+//! `on_update` and the lifecycle pass** (entities spawned this frame have
+//! run `on_start`; entities destroyed this frame are gone), in the order
+//! they were sent. Messages sent by handlers are delivered in the same
+//! phase, up to a per-frame budget; the rest are dropped with a warning so a
+//! feedback loop of messages can never hang a frame. Messages to destroyed
+//! entities are dropped silently and counted.
+
+use serde::Serialize;
+use spark::{Delivery, HostRegistry, Message, MessageTarget};
+
+use crate::scripts::ScriptRuntime;
+use crate::state::GameState;
+use ember_core::EntityId;
+
+/// Name of the message handler hook.
+pub const MESSAGE_HOOK: &str = "on_message";
+
+/// Maximum number of messages processed in one frame (including messages
+/// sent by message handlers during delivery).
+pub const MAX_MESSAGES_PER_FRAME: usize = 4096;
+
+/// Maximum number of messages waiting for delivery; further messages are
+/// dropped (and counted in [`MessageStats::dropped_budget`]).
+pub const MAX_QUEUED_MESSAGES: usize = 65_536;
+
+/// Maximum number of `on_message` calls in one frame (a broadcast reaches
+/// every script whose handler accepts it).
+pub const MAX_DELIVERIES_PER_FRAME: usize = 16_384;
+
+/// Cumulative message counters of a running game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MessageStats {
+    /// Messages queued by scripts.
+    pub sent: u64,
+    /// `on_message` calls made.
+    pub delivered: u64,
+    /// Messages whose target entity no longer existed.
+    pub dropped_dead: u64,
+    /// Messages to an entity whose script has no handler for their type.
+    pub dropped_unhandled: u64,
+    /// Messages dropped because a frame's message budget was used up.
+    pub dropped_budget: u64,
+}
+
+/// Enables messages in the engine's script registry.
+pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    r.enable_messages(MESSAGE_HOOK)
+        .map_err(|e| format!("{MESSAGE_HOOK}: {e}"))
+}
+
+impl ScriptRuntime {
+    /// Moves the messages queued on the VM by the last script call into the
+    /// game's message queue.
+    pub(crate) fn collect_messages(&mut self, state: &mut GameState) {
+        let msgs = self.vm_mut().take_messages();
+        if msgs.is_empty() {
+            return;
+        }
+        state.message_stats.sent += msgs.len() as u64;
+        let room = MAX_QUEUED_MESSAGES.saturating_sub(state.messages.len());
+        let dropped = msgs.len().saturating_sub(room);
+        state.messages.extend(msgs.into_iter().take(room));
+        if dropped > 0 {
+            state.message_stats.dropped_budget += dropped as u64;
+            // Warn once per delivery phase.
+            if !std::mem::replace(&mut state.message_queue_overflowed, true) {
+                state.log.warn(
+                    "engine",
+                    format!(
+                        "message queue full: messages beyond {MAX_QUEUED_MESSAGES} waiting for delivery are dropped"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Delivers the queued messages (see the module docs). Returns the
+    /// number of `on_message` calls made.
+    pub fn deliver_messages(&mut self, state: &mut GameState) -> usize {
+        state.message_queue_overflowed = false;
+        let mut processed = 0usize;
+        let mut deliveries = 0usize;
+        while let Some(msg) = state.messages.pop_front() {
+            if processed >= MAX_MESSAGES_PER_FRAME || deliveries >= MAX_DELIVERIES_PER_FRAME {
+                let dropped = 1 + state.messages.len();
+                state.messages.clear();
+                state.message_stats.dropped_budget += dropped as u64;
+                state.log.warn(
+                    "engine",
+                    format!(
+                        "message budget exceeded: {dropped} message(s) dropped this frame (at most {MAX_MESSAGES_PER_FRAME} messages and {MAX_DELIVERIES_PER_FRAME} deliveries per frame)"
+                    ),
+                );
+                break;
+            }
+            processed += 1;
+            match msg.target {
+                MessageTarget::Entity(raw) => {
+                    let id = EntityId(raw);
+                    if !state.is_alive(id) {
+                        state.message_stats.dropped_dead += 1;
+                        continue;
+                    }
+                    match self.deliver_to(state, id, &msg) {
+                        Some(Delivery::Delivered) => deliveries += 1,
+                        other => {
+                            state.message_stats.dropped_unhandled += 1;
+                            self.warn_unhandled(state, id, &msg, other);
+                        }
+                    }
+                }
+                MessageTarget::Broadcast => {
+                    let targets: Vec<EntityId> = state.instances.keys().copied().collect();
+                    for id in targets {
+                        if deliveries >= MAX_DELIVERIES_PER_FRAME {
+                            break;
+                        }
+                        if state.is_alive(id)
+                            && self.deliver_to(state, id, &msg) == Some(Delivery::Delivered)
+                        {
+                            deliveries += 1;
+                        }
+                    }
+                }
+            }
+        }
+        state.message_stats.delivered += deliveries as u64;
+        deliveries
+    }
+
+    /// Logs (once per receiving script and message type) a message that
+    /// reached an entity without a matching handler.
+    fn warn_unhandled(
+        &mut self,
+        state: &mut GameState,
+        id: EntityId,
+        msg: &Message,
+        outcome: Option<Delivery>,
+    ) {
+        let path = state.script_path(id).unwrap_or("").to_string();
+        let ty = msg.value.kind_name();
+        let type_name = match &msg.value {
+            spark::Value::Struct(s) => s.ty().name().to_string(),
+            spark::Value::Enum(e) => e.ty().name().to_string(),
+            _ => ty.to_string(),
+        };
+        if !state
+            .message_warned
+            .insert((path.clone(), type_name.clone()))
+        {
+            return;
+        }
+        let reason = match outcome {
+            Some(Delivery::TypeMismatch) => {
+                let accepted = state
+                    .instances
+                    .get(&id)
+                    .and_then(|s| s.instance.as_ref())
+                    .and_then(|i| i.message_type().map(ToString::to_string))
+                    .unwrap_or_default();
+                format!("its `{MESSAGE_HOOK}` accepts `{accepted}`")
+            }
+            Some(Delivery::NoHandler) => format!("its script defines no `{MESSAGE_HOOK}`"),
+            _ => "it runs no script".to_string(),
+        };
+        state.log.warn(
+            if path.is_empty() {
+                "engine"
+            } else {
+                path.as_str()
+            },
+            format!("entity {id}: a `{type_name}` message was dropped because {reason}"),
+        );
+    }
+}

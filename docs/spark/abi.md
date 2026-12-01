@@ -59,6 +59,9 @@ the thread that created them (one `Vm` per scripting thread).
 | `entity` | `Type::Entity` | `Value::Entity` | `u64` (opaque) |
 | `str` | `Type::Str` | `Value::Str` | `Rc<str>` |
 | `[T]` | `Type::Array(Box<T>)` / `Type::array(T)` | `Value::Array` | `Rc<RefCell<Vec<Value>>>` (`ArrayRef`) |
+| `{K: V}` | `Type::Map(K, V)` / `Type::map(K, V)` | `Value::Map` | `Rc<RefCell<BTreeMap<MapKey, Value>>>` (`MapRef`) |
+| struct | `Type::Struct(Rc<StructType>)` | `Value::Struct` | `Rc<StructValue>` |
+| enum | `Type::Enum(Rc<EnumType>)` | `Value::Enum` | `Rc<EnumValue>` |
 
 * `Value` implements `Debug`, `Clone`, `PartialEq`, `Display` and `Default`
   (`Unit`). Accessors return `Option`: `as_bool`, `as_int`, `as_float`
@@ -75,9 +78,25 @@ the thread that created them (one `Vm` per scripting thread).
   array the script sees: the host may read it (`borrow()`) or modify it
   (`borrow_mut()`), but must not keep a `RefCell` borrow alive after the host
   function returns.
-* `Value::shallow_matches(&Type)` checks the variant (O(1));
-  `Value::matches_type(&Type)` also checks array elements recursively;
-  `Value::coerce_to(&Type)` additionally widens `Int` to `Float`.
+* **Maps**: `MapKey` is an enum of the key kinds (`Bool`, `Int`, `Str`,
+  `Entity`; `MapKey::from_value`, `to_value`); entries are ordered by key.
+  Build maps with `Value::map(pairs)` / `Value::empty_map()`, read them with
+  `as_map()`. Like arrays, a map passed across the boundary is shared.
+* **Structs and enums** are declared by scripts, so hosts cannot name their
+  types in signatures, but they can inspect values: `as_struct()` gives a
+  `StructValue` (`ty()`, `fields()`, `field(name)`), `as_enum()` an
+  `EnumValue` (`ty()`, `tag()`, `variant()`, `payload()`). `StructType` and
+  `EnumType` describe the declaration (`name()`, `module()`, `fields()` /
+  `variants()`). Type identity is structural: two descriptors are equal when
+  they name the same declaration (module path and name) with the same field
+  (variant) names and types, so values from two modules that import the same
+  file have the same type, while a changed layout is a different type.
+* `Value::shallow_matches(&Type)` checks the variant (O(1); for structs and
+  enums it compares the type descriptor); `Value::matches_type(&Type)` also
+  checks array and map elements recursively; `Value::coerce_to(&Type)`
+  additionally widens `Int` to `Float`. `Value::deep_clone()` copies arrays
+  and maps recursively (struct and enum payloads too), producing a value
+  that shares no mutable state.
 
 ---
 
@@ -99,7 +118,7 @@ Registration methods accept any `F: Fn(&mut C, &[Value]) -> Result<Value, String
 | `InvalidName(name)` | not an ASCII identifier, or a Spark keyword |
 | `Reserved(name)` | collides with a builtin module (`math`, `vec2`, `vec3`, `quat`), builtin function (`print`, `vec2`, `vec3`, `quat`, `int`, `float`, `str`, `assert`), builtin method or component field of the receiver type |
 | `Duplicate(name)` | already registered (functions per module; methods and properties share one namespace per receiver type; hooks) |
-| `InvalidType(msg)` | a parameter, property or array element of type `unit` |
+| `InvalidType(msg)` | a parameter, property or array element of type `unit`; a map key that is not `int`/`str`/`bool`/`entity`; a struct or enum type |
 
 ### 3.1 Module functions
 
@@ -210,6 +229,54 @@ declared parameter types and return `unit`, otherwise compilation fails.
 compiled against the same registry uses the same ids**, so the engine resolves
 hook names once and calls hooks by id every frame.
 
+A function whose name is a near miss of a declared hook (`on_udpate`)
+produces a compile warning.
+
+### 3.6 Messages
+
+```rust
+fn enable_messages(&mut self, hook: &str) -> Result<(), RegistryError>;
+fn message_hook(&self) -> Option<&str>;
+```
+
+`enable_messages("on_message")` turns on typed messages between instances:
+
+* Scripts get `target.send(value)` (a builtin method of `entity`) and
+  `broadcast(value)` for any non-`unit` value. Each call deep-copies the
+  value and queues a `Message { sender, target, value }` on the `Vm`
+  (`sender` is the calling instance's `self`; `target` is
+  `MessageTarget::Entity(id)` or `MessageTarget::Broadcast`).
+* A script may define the handler `fn on_message(msg: T)` or
+  `fn on_message(msg: T, from: entity)` for **one** type `T` (checked at
+  compile time; `Module::message_type()` reports it). Scripts share message
+  types by importing the module that declares them (usually an enum).
+* Without `enable_messages`, `send` and `broadcast` are compile errors and a
+  function named `on_message` is an ordinary function. `send` on `entity`
+  and the function name `broadcast` are reserved either way.
+
+Delivery is the host's job, so it can pick a deterministic point in its
+frame:
+
+```rust
+for msg in vm.take_messages() {           // in send order
+    match &msg.target {
+        MessageTarget::Entity(id) => { /* look up the instance, check liveness */ }
+        MessageTarget::Broadcast => { /* every instance, in a stable order */ }
+    }
+    let outcome = instance.deliver_message(&mut vm, &msg, &mut ctx)?; // Delivery
+}
+```
+
+`Instance::deliver_message` runs the handler only if the value has exactly
+the handler's type (`Int` is widened for a `float` handler) and returns
+`Delivery::Delivered`, `Delivery::NoHandler` or `Delivery::TypeMismatch`.
+The handler call is an ordinary top-level call with the usual budgets.
+`Vm::set_message_limit(n)` bounds the messages one top-level call may send
+(default `DEFAULT_MESSAGE_LIMIT` = 1024; exceeding it is a runtime error),
+and a VM holds at most `MAX_PENDING_MESSAGES` (65 536) undelivered messages,
+so a host that never drains them gets errors instead of unbounded memory
+use.
+
 ---
 
 ## 4. Calling convention
@@ -245,10 +312,37 @@ hook names once and calls hooks by id every frame.
 ```rust
 pub fn compile<C>(source: &str, path: &str, registry: &HostRegistry<C>)
     -> Result<Module<C>, Vec<Diagnostic>>;
+pub fn compile_with_imports<C>(source: &str, path: &str, registry: &HostRegistry<C>,
+    resolver: &mut dyn ImportResolver) -> Result<Module<C>, Vec<Diagnostic>>;
+
+pub trait ImportResolver {
+    fn resolve(&mut self, from: &str, path: &str) -> Result<ResolvedImport, String>;
+}
+pub struct ResolvedImport { pub path: String, pub source: String }
 ```
 
 * `path` is used in messages only. Sources larger than `MAX_SOURCE_LEN`
   (8 MiB) are rejected with a single diagnostic.
+* **Imports.** `compile` rejects `import`; `compile_with_imports` asks the
+  resolver for every imported module. `from` is the canonical path of the
+  importing module and `path` the string written in the script; the
+  resolver validates it with the host's rules, returns the canonical path
+  (modules with the same canonical path are loaded once, and cycles are
+  detected on it) and the source, or `Err(reason)`, which is reported at the
+  import as ``cannot import `path`: reason``. Spark itself rejects empty
+  paths, paths longer than 1024 bytes and control characters, and bounds the
+  graph (`MAX_MODULES` = 256 modules, `MAX_IMPORT_DEPTH` = 32,
+  `MAX_TOTAL_SOURCE` = 64 MiB). `SourceMap` is an in-memory resolver for
+  tests and tools. The Ember runtime resolves imports as project asset paths
+  (`normalize_path`, `.spk` only).
+* Imported functions are compiled into the module (static linking);
+  `Module::dependencies()` lists every imported module (transitively) with
+  the FNV-1a hash of the compiled source (`spark::source_hash`), so a host
+  can recompile dependents when a dependency changes.
+* Errors inside imported modules are reported at the importing `import`
+  declaration of the root script, with `path:line:col: message` notes.
+  Warnings of imported modules are not reported (they appear when the module
+  itself is compiled).
 * On failure, the returned list contains every error found (plus warnings),
   sorted by position and capped at `MAX_DIAGNOSTICS` (200). Syntax errors are
   all reported; if the file has none, all type errors are reported.
@@ -268,7 +362,9 @@ pub fn compile<C>(source: &str, path: &str, registry: &HostRegistry<C>)
 | `exports() -> &[ExportInfo]` | `ExportInfo { name: String, ty: Type, default: Value }` for every `export var`, in declaration order |
 | `globals() -> &[GlobalInfo]` | `GlobalInfo { name, ty, mutable, exported }` for every global |
 | `warnings() -> &[Diagnostic]` | compile warnings |
-| `function_names()`, `has_function(name)` | script functions |
+| `function_names()`, `has_function(name)` | the script's own top-level functions (not imported functions or methods) |
+| `dependencies() -> &[Dependency]` | imported modules: `Dependency { path, hash }`, sorted by path |
+| `message_type() -> Option<&Type>` | the type the message handler accepts |
 | `has_hook(name)`, `has_hook_id(HookId)`, `hook_id(name)` | hook lookup |
 | `instruction_count()`, `disassemble()` | introspection / debugging |
 
@@ -326,6 +422,13 @@ Calls:
   conversion is needed the slice is used directly (no allocation).
 * `set_global` edits any mutable global (e.g. from an inspector);
   `let` constants return `ExportError::Immutable`.
+* **Struct exports** are flattened: `export var stats: Stats` appears in
+  `Module::exports()` as one `ExportInfo` per (nested) field, named
+  `stats.hp`, `stats.pos`, ..., each with an exportable type, and
+  `get_export`/`set_export`/`exports()` use those names, so editors and
+  scene files only ever see the basic exportable types.
+* `deliver_message(&mut vm, &Message, &mut ctx) -> Result<Delivery, RuntimeError>`
+  and `message_type()` — see §3.6.
 
 ---
 
@@ -395,11 +498,15 @@ impl Vm {
 ```rust
 pub struct RuntimeError {
     pub message: String,
-    pub path: String,              // module path
+    pub path: String,              // file the span refers to
     pub span: Option<Span>,        // faulting instruction (None for argument validation errors)
-    pub trace: Vec<TraceFrame>,    // innermost first: TraceFrame { function, line, col }
+    pub trace: Vec<TraceFrame>,    // innermost first: TraceFrame { function, path, line, col }
 }
 ```
+
+A fault inside an imported function reports the imported file in `path`
+(the span is in that file) and in the frame's `path`; imported functions are
+named `module.function` (methods `Type.method`) in traces.
 
 `RuntimeError` implements `Display` (one line plus `at function (path:line:col)`
 frames) and `render(&self, source) -> String` (rustc-style snippet plus the
@@ -429,9 +536,18 @@ new module for the same `self` entity and carries state over:
 
 1. A global is **preserved** if the old and the new module both declare it as
    a `var` with the **same name and identical type**. Its current value is
-   copied (arrays are deep-copied, so the old and new instance share no
-   mutable state). This includes exported variables: values edited in the
+   copied (arrays and maps are deep-copied, so the old and new instance share
+   no mutable state). This includes exported variables: values edited in the
    editor survive a reload even if the default in the source changed.
+1. A `var` whose type changed **compatibly** is **migrated** (`migrated`):
+   a struct with the same name keeps every field that still exists with a
+   compatible type (recursively), new fields take their defaults and removed
+   fields are dropped; an enum keeps its variant if a variant of that name
+   still exists with the same number of payload values; arrays and maps of
+   such values are migrated element by element; `int` widens to `float`.
+   `notes` describe what changed (``"`stats.armor` was added"``,
+   ``"`stats.name` was reset (its type changed to `[int]`)"``). Values that
+   cannot be migrated are reset.
 2. Every other global of the new module is initialized as in
    `init_globals`, in declaration order, **after** the preserved values are in
    place, so new initializers can read preserved state. This covers:
@@ -447,8 +563,15 @@ pub struct MigrationReport {
     pub reset: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
+    pub migrated: Vec<String>,
+    pub notes: Vec<String>,
 }
 ```
+
+When an imported module changes, every module that depends on it (see
+`Module::dependencies`) must be recompiled and its instances migrated; the
+Ember runtime does this in `ScriptRuntime::hot_reload` and
+`Simulation::reload_changed_scripts`.
 
 If a re-run initializer faults, `migrate` returns the `RuntimeError` and the
 old instance is untouched. The new module must be compiled against a registry

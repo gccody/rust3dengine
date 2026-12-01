@@ -11,7 +11,10 @@
 //!   every built-in component (used by the editor inspector and the JSON-RPC
 //!   control server).
 //! * [`components`] — the closed set of built-in components (transform,
-//!   camera, mesh renderer, lights, rigid bodies, colliders, scripts, audio).
+//!   camera, mesh renderer, lights, rigid bodies, colliders, scripts, audio),
+//!   plus the [`animation`] components (animator, skin, morph weights).
+//! * [`physics`] — joints, character controllers, mesh colliders, named
+//!   collision layers and the render interpolation pose.
 //! * [`scene`] — RON scene and prefab documents with versioning.
 //! * [`input`] and [`time`] — per-frame input snapshots and timing.
 //! * [`project`] — the `ember.project.ron` project manifest.
@@ -23,15 +26,21 @@
 //!   per-user data directory.
 //! * [`fsutil`] — crash-safe (atomic) file writes used for every file the
 //!   engine saves.
+//! * [`audio`] — audio data shared by scenes and the manifest (attenuation
+//!   models, mixer bus declarations).
 
 pub mod actions;
 pub mod activation;
+pub mod animation;
 pub mod assets;
+pub mod audio;
 pub mod components;
 pub mod fsutil;
+pub mod hierarchy;
 pub mod id;
 pub mod input;
 pub mod pak;
+pub mod physics;
 pub mod project;
 pub mod save;
 pub mod scene;
@@ -40,8 +49,15 @@ pub mod userdata;
 pub mod world;
 
 pub use activation::Inactive;
+pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
+pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, AudioRolloff};
 pub use components::*;
+pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
+pub use physics::{
+    CharacterController, CollisionLayers, InterpolatedPose, Joint, JointKind, JointMotor,
+    MeshCollider, MeshColliderShape,
+};
 pub use world::{ComponentKind, World, WorldError};
 
 /// Re-export of the math library used throughout the engine.

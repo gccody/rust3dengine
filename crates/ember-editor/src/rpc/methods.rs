@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use ember_runtime::bindings::field_value;
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::scene::SceneSettings;
-use ember_runtime::core::{ComponentKind, EntityId, Transform, World};
+use ember_runtime::core::{ComponentKind, EntityId, World};
 use serde_json::{Map, Value, json};
 
 use super::server::{RpcError, codes};
@@ -93,6 +93,26 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Write a text or binary asset inside the project.",
     },
     MethodDoc {
+        name: "asset.rename",
+        params: "from: string, to: string",
+        doc: "Rename/move an asset file or folder and update references to it in the open scene. Returns {path}.",
+    },
+    MethodDoc {
+        name: "asset.delete",
+        params: "path: string",
+        doc: "Delete an asset file or folder (recursively).",
+    },
+    MethodDoc {
+        name: "asset.mkdir",
+        params: "path: string",
+        doc: "Create a folder in the project. Returns {path}.",
+    },
+    MethodDoc {
+        name: "asset.dirs",
+        params: "",
+        doc: "All project folders (including empty ones). Returns {dirs}.",
+    },
+    MethodDoc {
         name: "scene.info",
         params: "",
         doc: "Scene path, name, settings and entity count.",
@@ -121,6 +141,16 @@ pub const METHODS: &[MethodDoc] = &[
         name: "scene.set_settings",
         params: "patch: object",
         doc: "Merge a partial SceneSettings object (gravity, environment...).",
+    },
+    MethodDoc {
+        name: "physics.layers",
+        params: "",
+        doc: "The project's named collision layers: {layers: [name], bits: {name: bit}}.",
+    },
+    MethodDoc {
+        name: "physics.set_layers",
+        params: "layers: [string]",
+        doc: "Replace the collision layer names (max 32, unique, [A-Za-z0-9_-]); saves the manifest.",
     },
     MethodDoc {
         name: "entity.list",
@@ -253,6 +283,36 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "{playing, paused, frame, elapsed, entities}.",
     },
     MethodDoc {
+        name: "model.import",
+        params: "path: string, parent?: int, position?: [x,y,z]",
+        doc: "Instantiate a glTF/GLB model's node hierarchy (skins and animator included). Returns {id} of the root.",
+    },
+    MethodDoc {
+        name: "animation.clips",
+        params: "id: int",
+        doc: "Clips of an entity's animator: {source, clips: [{name, duration, channels, events}], warnings}.",
+    },
+    MethodDoc {
+        name: "animation.preview",
+        params: "id: int, clip?: string, time?: float (0)",
+        doc: "Show a clip at a time. Edit mode: undoable pose of the edited scene (no clip: rest pose; consecutive previews of one animator share one undo step). Play mode: the animator plays the clip from that time.",
+    },
+    MethodDoc {
+        name: "animation.state",
+        params: "id: int",
+        doc: "Play mode: the animator's layers with their clips, times, speeds and weights.",
+    },
+    MethodDoc {
+        name: "audio.state",
+        params: "",
+        doc: "Play mode audio snapshot: {device, game_paused, max_voices, audible_voices, music, listener_volume, listener_position, listener_velocity, stats {stolen, dropped, recycled, virtualized, promoted, refused, streams, max_streams, clip_cache_bytes, resident_bytes}, buses [{name, parent, builtin, volume, volume_db, muted, pausable, paused, output_gain, delay_time, running_effects, effects}], voices [{id, clip, bus, state, virtual, priority, volume, output_gain, pitch, rate, position, duration, looping, streamed, persistent, owner, world_position, spatial_gain, doppler_ratio, attenuation}], clips [{path, streamed, format, duration, resident_bytes, voices, keep_loaded}]}.",
+    },
+    MethodDoc {
+        name: "audio.set_bus",
+        params: "bus: string, volume?: float (linear), volume_db?: float, muted?: bool, fade?: float (s, 0)",
+        doc: "Change a mixer bus of the running game (volume or volume_db, optionally faded; mute). Returns the bus entry of audio.state.",
+    },
+    MethodDoc {
         name: "input.key",
         params: "key: string, down: bool",
         doc: "Press/release a key in the running game (e.g. \"W\", \"Space\").",
@@ -305,12 +365,47 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "selection.get",
         params: "",
-        doc: "Selected entity id or null.",
+        doc: "The selection: {id: primary id or null, ids: [all selected ids]}.",
     },
     MethodDoc {
         name: "selection.set",
-        params: "id: int|null",
-        doc: "Select an entity.",
+        params: "id?: int|null, ids?: [int]",
+        doc: "Select one entity (`id`, null clears) or several (`ids`, the last is primary).",
+    },
+    MethodDoc {
+        name: "entity.rename",
+        params: "id: int, name: string",
+        doc: "Rename an entity (undoable).",
+    },
+    MethodDoc {
+        name: "entity.delete_many",
+        params: "ids: [int]",
+        doc: "Delete several entities and their children as one undo step. Returns {removed}.",
+    },
+    MethodDoc {
+        name: "entity.duplicate_many",
+        params: "ids: [int]",
+        doc: "Duplicate several entity subtrees as one undo step. Returns {ids}.",
+    },
+    MethodDoc {
+        name: "entity.move",
+        params: "ids: [int], parent?: int|null, index?: int",
+        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step.",
+    },
+    MethodDoc {
+        name: "entity.children",
+        params: "id?: int",
+        doc: "Children of an entity (roots when omitted) in hierarchy display order. Returns {ids}.",
+    },
+    MethodDoc {
+        name: "entity.copy",
+        params: "ids: [int]",
+        doc: "Serialize entity subtrees for the clipboard. Returns {text}.",
+    },
+    MethodDoc {
+        name: "entity.paste",
+        params: "text: string, parent?: int",
+        doc: "Paste entities from `entity.copy` text as one undo step. Returns {ids}.",
     },
     MethodDoc {
         name: "render.screenshot",
@@ -331,6 +426,16 @@ fn from_editor(e: EditorError) -> RpcError {
             .with_data(json!({"diagnostics": diags})),
         other => RpcError::app(other.to_string()),
     }
+}
+
+/// `{layers: [name], bits: {name: bit}}` for a layer table.
+fn layers_json(names: &[String]) -> Value {
+    let bits: Map<String, Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), json!(1u64 << i)))
+        .collect();
+    json!({"layers": names, "bits": bits})
 }
 
 fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
@@ -374,6 +479,34 @@ fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
             .map(|i| Some(EntityId(i)))
             .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be an entity id"))),
     }
+}
+
+/// A required array of entity ids (at most 100k, no duplicates).
+fn id_list(params: &Value, name: &str) -> Result<Vec<EntityId>, RpcError> {
+    let arr = param(params, name)
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be an array of ids")))?;
+    if arr.len() > 100_000 {
+        return Err(RpcError::invalid_params(format!("`{name}` is too long")));
+    }
+    let mut out: Vec<EntityId> = Vec::with_capacity(arr.len());
+    for v in arr {
+        let id = v
+            .as_u64()
+            .map(EntityId)
+            .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must contain entity ids")))?;
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+fn selection_json(core: &EditorCore) -> Value {
+    json!({
+        "id": core.selection.primary().map(|s| s.0),
+        "ids": core.selection.ids().iter().map(|s| s.0).collect::<Vec<_>>(),
+    })
 }
 
 fn component_kind(params: &Value) -> Result<ComponentKind, RpcError> {
@@ -428,6 +561,32 @@ fn script_value_json(v: &spark::Value) -> Value {
         V::Entity(e) => json!({"entity": e}),
         V::Str(s) => json!(s.as_ref()),
         V::Array(a) => Value::Array(a.borrow().iter().map(script_value_json).collect()),
+        // Map keys become object keys in their printed form (`"3"`,
+        // `"name"`, `"entity(4)"`), in the map's (sorted) order.
+        V::Map(m) => Value::Object(
+            m.borrow()
+                .iter()
+                .map(|(k, v)| {
+                    let key = match k {
+                        spark::MapKey::Str(s) => s.to_string(),
+                        other => other.to_value().to_string(),
+                    };
+                    (key, script_value_json(v))
+                })
+                .collect(),
+        ),
+        V::Struct(s) => Value::Object(
+            s.ty()
+                .fields()
+                .iter()
+                .zip(s.fields())
+                .map(|(f, v)| (f.name().to_string(), script_value_json(v)))
+                .collect(),
+        ),
+        V::Enum(e) => json!({
+            "variant": e.variant(),
+            "values": e.payload().iter().map(script_value_json).collect::<Vec<_>>(),
+        }),
     }
 }
 
@@ -462,7 +621,7 @@ fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
             V::Quat(glam::Quat::from_xyzw(f[0], f[1], f[2], f[3]))
         }
         V::Entity(_) => V::Entity(v.get("entity").unwrap_or(v).as_u64()?),
-        V::Unit | V::Array(_) => return None,
+        V::Unit | V::Array(_) | V::Map(_) | V::Struct(_) | V::Enum(_) => return None,
     })
 }
 
@@ -522,7 +681,8 @@ pub fn dispatch(
             "playing": core.is_playing(),
             "paused": core.play.as_ref().is_some_and(|p| p.paused),
             "dirty": core.dirty,
-            "selection": core.selection.map(|s| s.0),
+            "selection": core.selection.primary().map(|s| s.0),
+            "selected": core.selection.ids().iter().map(|s| s.0).collect::<Vec<_>>(),
             "entities": core.active_world().len(),
             "undo": core.history.undo_label(),
             "redo": core.history.redo_label(),
@@ -631,6 +791,21 @@ pub fn dispatch(
             })
             .map_err(from_editor)?;
             serde_json::to_value(&settings).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "physics.layers" => Ok(layers_json(core.collision_layers())),
+        "physics.set_layers" => {
+            let names = param(p, "layers")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::invalid_params("`layers` must be an array of strings"))?
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_string).ok_or_else(|| {
+                        RpcError::invalid_params("`layers` must be an array of strings")
+                    })
+                })
+                .collect::<Result<Vec<String>, RpcError>>()?;
+            core.set_collision_layers(names).map_err(from_editor)?;
+            Ok(layers_json(core.collision_layers()))
         }
         "entity.list" => {
             let world = core.active_world();
@@ -807,9 +982,9 @@ pub fn dispatch(
         "prefab.instantiate" => {
             let path = req_str(p, "path")?;
             let parent = opt_id(p, "parent")?;
-            let transform = vec3_param(p, "position")?.map(Transform::from_translation);
+            let position = vec3_param(p, "position")?;
             let id = core
-                .instantiate_prefab(path, parent, transform)
+                .instantiate_prefab(path, parent, position)
                 .map_err(from_editor)?;
             Ok(json!({"id": id.0}))
         }
@@ -936,6 +1111,63 @@ pub fn dispatch(
             Ok(play_state(core))
         }
         "play.state" => Ok(play_state(core)),
+        "model.import" => {
+            let path = req_str(p, "path")?.to_owned();
+            let parent = opt_id(p, "parent")?;
+            let transform =
+                vec3_param(p, "position")?.map(ember_runtime::core::Transform::from_translation);
+            let id = core
+                .import_model(&path, parent, transform)
+                .map_err(from_editor)?;
+            Ok(json!({"id": id.0}))
+        }
+        "animation.clips" => core.animation_clips(req_id(p, "id")?).map_err(from_editor),
+        "animation.preview" => {
+            let id = req_id(p, "id")?;
+            let clip = opt_str(p, "clip")?.map(str::to_owned);
+            let time = match param(p, "time") {
+                None => 0.0,
+                Some(v) => v
+                    .as_f64()
+                    .map(|t| t as f32)
+                    .filter(|t| t.is_finite())
+                    .ok_or_else(|| RpcError::invalid_params("`time` must be a finite number"))?,
+            };
+            core.preview_animation(id, clip.as_deref(), time)
+                .map_err(from_editor)
+        }
+        "animation.state" => core.animation_state(req_id(p, "id")?).map_err(from_editor),
+        "audio.state" => {
+            let state = core.audio_state().map_err(from_editor)?;
+            serde_json::to_value(state).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "audio.set_bus" => {
+            let bus = req_str(p, "bus")?;
+            let num = |name: &str| -> Result<Option<f32>, RpcError> {
+                match param(p, name) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => v.as_f64().map(|f| Some(f as f32)).ok_or_else(|| {
+                        RpcError::invalid_params(format!("`{name}` must be a number"))
+                    }),
+                }
+            };
+            let muted = match param(p, "muted") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_bool()
+                        .ok_or_else(|| RpcError::invalid_params("`muted` must be a bool"))?,
+                ),
+            };
+            core.set_audio_bus(bus, num("volume")?, num("volume_db")?, muted, num("fade")?)
+                .map_err(from_editor)?;
+            let state = core.audio_state().map_err(from_editor)?;
+            let entry = state
+                .buses
+                .into_iter()
+                .find(|b| b.name == bus)
+                .ok_or_else(|| RpcError::app(format!("bus `{bus}` disappeared")))?;
+            serde_json::to_value(entry).map_err(|e| RpcError::app(e.to_string()))
+        }
         "input.key" => {
             let name = req_str(p, "key")?;
             let key = Key::from_name(name)
@@ -1047,14 +1279,111 @@ pub fn dispatch(
         }
         "history.undo" => Ok(json!({"undone": core.undo().map_err(from_editor)?})),
         "history.redo" => Ok(json!({"redone": core.redo().map_err(from_editor)?})),
-        "selection.get" => Ok(json!({"id": core.selection.map(|s| s.0)})),
+        "selection.get" => Ok(selection_json(core)),
         "selection.set" => {
-            let id = opt_id(p, "id")?;
-            if let Some(id) = id {
+            if param(p, "ids").is_some() {
+                let ids = id_list(p, "ids")?;
+                for &id in &ids {
+                    require_entity(core.active_world(), id)?;
+                }
+                core.selection.set_many(ids);
+            } else {
+                let id = opt_id(p, "id")?;
+                if let Some(id) = id {
+                    require_entity(core.active_world(), id)?;
+                }
+                core.selection.set(id);
+            }
+            Ok(selection_json(core))
+        }
+        "entity.rename" => {
+            let id = req_id(p, "id")?;
+            let name = req_str(p, "name")?;
+            require_entity(core.active_world(), id)?;
+            core.rename_entity(id, name).map_err(from_editor)?;
+            Ok(json!({"id": id.0, "name": core.active_world().name(id)}))
+        }
+        "entity.delete_many" => {
+            let ids = id_list(p, "ids")?;
+            for &id in &ids {
                 require_entity(core.active_world(), id)?;
             }
-            core.selection = id;
-            Ok(json!({"id": id.map(|i| i.0)}))
+            let removed = core.delete_entities(&ids).map_err(from_editor)?;
+            Ok(json!({"removed": removed.iter().map(|r| r.0).collect::<Vec<_>>()}))
+        }
+        "entity.duplicate_many" => {
+            let ids = id_list(p, "ids")?;
+            for &id in &ids {
+                require_entity(core.active_world(), id)?;
+            }
+            let copies = core.duplicate_entities(&ids).map_err(from_editor)?;
+            Ok(json!({"ids": copies.iter().map(|r| r.0).collect::<Vec<_>>()}))
+        }
+        "asset.rename" => {
+            let from = req_str(p, "from")?;
+            let to = req_str(p, "to")?;
+            let path = core.rename_asset(from, to).map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "asset.delete" => {
+            let path = req_str(p, "path")?;
+            core.delete_asset(path).map_err(from_editor)?;
+            Ok(json!({"deleted": path}))
+        }
+        "asset.mkdir" => {
+            let path = req_str(p, "path")?;
+            Ok(json!({"path": core.create_folder(path).map_err(from_editor)?}))
+        }
+        "asset.dirs" => Ok(json!({"dirs": core.asset_dirs()})),
+        "entity.move" => {
+            let ids = id_list(p, "ids")?;
+            for &id in &ids {
+                require_entity(core.active_world(), id)?;
+            }
+            let parent = opt_id(p, "parent")?;
+            if let Some(pid) = parent {
+                require_entity(core.active_world(), pid)?;
+            }
+            let index = match param(p, "index") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or_else(|| {
+                            RpcError::invalid_params("`index` must be a non-negative integer")
+                        })?,
+                ),
+            };
+            core.move_entities(&ids, parent, index)
+                .map_err(from_editor)?;
+            Ok(json!({"moved": ids.len()}))
+        }
+        "entity.children" => {
+            let world = core.active_world();
+            let ids = match opt_id(p, "id")? {
+                Some(id) => {
+                    require_entity(world, id)?;
+                    world.children_ordered(id)
+                }
+                None => world.roots_ordered(),
+            };
+            Ok(json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
+        }
+        "entity.copy" => {
+            let ids = id_list(p, "ids")?;
+            for &id in &ids {
+                require_entity(core.active_world(), id)?;
+            }
+            Ok(json!({"text": core.copy_entities(&ids).map_err(from_editor)?}))
+        }
+        "entity.paste" => {
+            let text = req_str(p, "text")?;
+            let parent = opt_id(p, "parent")?;
+            if let Some(pid) = parent {
+                require_entity(core.active_world(), pid)?;
+            }
+            let ids = core.paste_entities(text, parent).map_err(from_editor)?;
+            Ok(json!({"ids": ids.iter().map(|r| r.0).collect::<Vec<_>>()}))
         }
         "render.screenshot" => {
             let capture = capture
@@ -1199,6 +1528,143 @@ mod tests {
         }
     }
 
+    /// A mono 16-bit PCM WAV of `seconds` of silence.
+    fn silent_wav(seconds: f32) -> Vec<u8> {
+        let rate = 8000u32;
+        let samples = (seconds * rate as f32) as u32;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(samples * 2).to_le_bytes());
+        b.resize(b.len() + samples as usize * 2, 0);
+        b
+    }
+
+    #[test]
+    fn audio_state_pause_and_bus_control_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sfx")).unwrap();
+        std::fs::write(dir.path().join("sfx/hum.wav"), silent_wav(2.0)).unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        core.manifest
+            .audio
+            .buses
+            .push(ember_runtime::core::AudioBusSettings {
+                name: "ambience".into(),
+                parent: "sfx".into(),
+                volume: 0.5,
+                ..Default::default()
+            });
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let cube = core.world.find_by_name("Cube").unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "audio_source", "value": {
+                "path": "sfx/hum.wav", "looping": true, "play_on_start": true,
+                "bus": "ambience", "priority": 3}}),
+        )
+        .unwrap();
+        assert!(
+            rpc(&mut core, "audio.state", json!({})).is_err(),
+            "needs play mode"
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "audio.set_bus",
+                json!({"bus": "sfx", "volume": 1.0})
+            )
+            .is_err()
+        );
+
+        rpc(&mut core, "play.start", json!({})).unwrap();
+        rpc(&mut core, "play.step", json!({"frames": 6})).unwrap();
+        let state = rpc(&mut core, "audio.state", json!({})).unwrap();
+        assert_eq!(state["device"], json!(false));
+        let voice = &state["voices"][0];
+        assert_eq!(voice["clip"], json!("sfx/hum.wav"));
+        assert_eq!(voice["bus"], json!("ambience"));
+        assert_eq!(voice["priority"], json!(3));
+        assert_eq!(voice["owner"], json!(cube.0));
+        assert_eq!(voice["state"], json!("playing"));
+        let ambience = state["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == json!("ambience"))
+            .unwrap();
+        assert_eq!(ambience["parent"], json!("sfx"));
+        assert_eq!(ambience["volume"], json!(0.5));
+
+        // The editor's pause freezes game audio in place.
+        let position = voice["position"].as_f64().unwrap();
+        rpc(&mut core, "play.pause", json!({"paused": true})).unwrap();
+        rpc(&mut core, "play.step", json!({"frames": 10})).unwrap();
+        let paused = rpc(&mut core, "audio.state", json!({})).unwrap();
+        assert_eq!(paused["game_paused"], json!(true));
+        assert_eq!(paused["voices"][0]["state"], json!("bus_paused"));
+        assert_eq!(paused["voices"][0]["position"].as_f64().unwrap(), position);
+        rpc(&mut core, "play.pause", json!({"paused": false})).unwrap();
+        rpc(&mut core, "play.step", json!({"frames": 1})).unwrap();
+        let resumed = rpc(&mut core, "audio.state", json!({})).unwrap();
+        assert!(resumed["voices"][0]["position"].as_f64().unwrap() > position);
+
+        // Bus control.
+        let bus = rpc(
+            &mut core,
+            "audio.set_bus",
+            json!({"bus": "sfx", "volume_db": -6.0206, "muted": true}),
+        )
+        .unwrap();
+        assert!((bus["volume"].as_f64().unwrap() - 0.5).abs() < 1e-3);
+        assert_eq!(bus["muted"], json!(true));
+        assert_eq!(bus["output_gain"], json!(0.0));
+        let bus = rpc(
+            &mut core,
+            "audio.set_bus",
+            json!({"bus": "music", "volume": 0.0, "fade": 1.0}),
+        )
+        .unwrap();
+        assert_eq!(
+            bus["volume"],
+            json!(1.0),
+            "fade starts at the current volume"
+        );
+        rpc(&mut core, "play.step", json!({"frames": 70})).unwrap();
+        let state = rpc(&mut core, "audio.state", json!({})).unwrap();
+        assert_eq!(state["buses"][1]["volume"], json!(0.0), "music faded out");
+        for bad in [
+            json!({"bus": "nope", "volume": 1.0}),
+            json!({"bus": "sfx", "volume": -1.0}),
+            json!({"bus": "sfx", "volume": 1.0, "volume_db": 0.0}),
+            json!({"bus": "sfx", "volume": "loud"}),
+            json!({"bus": "sfx", "muted": 3}),
+            json!({"bus": "sfx", "volume": 1.0, "fade": -2.0}),
+            json!({"volume": 1.0}),
+        ] {
+            let err = rpc(&mut core, "audio.set_bus", bad.clone()).unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+        }
+
+        // Stopping play mode silences everything.
+        rpc(&mut core, "play.stop", json!({})).unwrap();
+        assert!(rpc(&mut core, "audio.state", json!({})).is_err());
+    }
+
     #[test]
     fn mouse_scroll_reaches_scripts() {
         let dir = tempfile::tempdir().unwrap();
@@ -1240,9 +1706,137 @@ mod tests {
     }
 
     #[test]
+    fn collision_layers_and_physics_components_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let layers = rpc(&mut core, "physics.layers", json!({})).unwrap();
+        assert_eq!(layers["layers"], json!(["default"]));
+        assert_eq!(layers["bits"]["default"], json!(1));
+        let set = rpc(
+            &mut core,
+            "physics.set_layers",
+            json!({"layers": ["default", "player", "enemy"]}),
+        )
+        .unwrap();
+        assert_eq!(set["bits"]["enemy"], json!(4));
+        // Persisted in the manifest.
+        let saved = ember_runtime::core::project::ProjectManifest::load(dir.path()).unwrap();
+        assert_eq!(saved.simulation.collision_layers.len(), 3);
+        for bad in [
+            json!({"layers": ["a", "a"]}),
+            json!({"layers": ["has space"]}),
+            json!({"layers": "default"}),
+            json!({"layers": [1, 2]}),
+            json!({}),
+        ] {
+            assert!(
+                rpc(&mut core, "physics.set_layers", bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        let too_many: Vec<String> = (0..33).map(|i| format!("l{i}")).collect();
+        assert!(
+            rpc(
+                &mut core,
+                "physics.set_layers",
+                json!({ "layers": too_many })
+            )
+            .is_err()
+        );
+        assert_eq!(
+            core.collision_layers().len(),
+            3,
+            "failed calls change nothing"
+        );
+
+        // The new physics components go through the generic reflection.
+        let cube = core.world.find_by_name("Cube").unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "rigid_body", "value": {"body_type": "Dynamic", "lock_translation": [false, true, false]}}),
+        )
+        .unwrap();
+        rpc(
+            &mut core,
+            "component.patch",
+            json!({"id": cube.0, "component": "collider", "value": {"layers": 4, "mask": 3}}),
+        )
+        .unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "joint", "value": {"kind": {"Hinge": {"axis": [0.0, 1.0, 0.0], "limits": [-0.5, 0.5]}}}}),
+        )
+        .unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "mesh_collider", "value": {"shape": {"ConvexHull": {"mesh": {"Primitive": "Cube"}}}}}),
+        )
+        .unwrap();
+        let joint = rpc(
+            &mut core,
+            "component.get",
+            json!({"id": cube.0, "component": "joint"}),
+        )
+        .unwrap();
+        assert_eq!(joint["kind"]["Hinge"]["limits"], json!([-0.5, 0.5]));
+        // A game started now sees the layers and builds the mesh collider.
+        rpc(&mut core, "play.start", json!({})).unwrap();
+        rpc(&mut core, "play.step", json!({"frames": 2})).unwrap();
+        let play = core.play.as_ref().unwrap();
+        assert_eq!(play.sim.state.collision_layers().bit("enemy"), Ok(4));
+        let id = play.sim.state.world.find_by_name("Cube").unwrap();
+        assert!(play.sim.state.physics.has_collider(id));
+        assert!(play.sim.state.physics.has_active_joint(id));
+        // Changing the layers while playing reaches the running game.
+        rpc(
+            &mut core,
+            "physics.set_layers",
+            json!({"layers": ["default", "enemy"]}),
+        )
+        .unwrap();
+        let play = core.play.as_ref().unwrap();
+        assert_eq!(play.sim.state.collision_layers().bit("enemy"), Ok(2));
+    }
+
+    #[test]
     fn merge_json_objects() {
         let mut a = json!({"x": 1, "o": {"a": 1, "b": 2}});
         merge(&mut a, json!({"o": {"b": 3}, "y": 2}));
         assert_eq!(a, json!({"x": 1, "y": 2, "o": {"a": 1, "b": 3}}));
+    }
+
+    #[test]
+    fn structured_script_values_to_json() {
+        let src = "struct P { x: int\n tags: {str: int} }\nenum E { A, B(int, str) }\n\
+                   fn p() -> P { return P { x: 1, tags: {\"b\": 2, \"a\": 1} } }\n\
+                   fn e() -> E { return E.B(3, \"s\") }\nfn m() -> {int: bool} { return {2: true, 1: false} }";
+        let reg: spark::HostRegistry<()> = spark::HostRegistry::new();
+        let module = std::rc::Rc::new(spark::compile(src, "t.spk", &reg).unwrap());
+        let mut vm = spark::Vm::new();
+        let mut inst = spark::Instance::new(module, 1);
+        let mut call = |f: &str| inst.call(&mut vm, f, &[], &mut ()).unwrap();
+        let p = call("p");
+        assert_eq!(
+            script_value_json(&p),
+            json!({"x": 1, "tags": {"a": 1, "b": 2}})
+        );
+        assert_eq!(
+            script_value_json(&call("e")),
+            json!({"variant": "B", "values": [3, "s"]})
+        );
+        assert_eq!(
+            script_value_json(&call("m")),
+            json!({"1": false, "2": true})
+        );
+        // Structured values are not editable through JSON.
+        assert_eq!(json_script_value(&json!({"x": 2}), &p), None);
     }
 }

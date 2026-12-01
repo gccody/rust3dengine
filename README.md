@@ -10,18 +10,21 @@ without a human at the keyboard.
 
 | | |
 |---|---|
-| **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from HDRIs, cascaded shadow maps with PCF, SSAO, HDR pipeline with bloom and ACES/AgX tonemapping, glTF/GLB import |
-| **Physics** | rapier3d rigid bodies (dynamic, fixed, kinematic), box/sphere/capsule/cylinder colliders, sensors, collision events, ray casts and overlap queries; deterministic |
-| **Audio** | kira playback with spatial voices that follow entities |
-| **Scripting** | Spark: a statically typed language compiled to a register bytecode VM, with `vec2`/`vec3`/`quat`/`entity` as first-class types, lifecycle hooks, reference counting instead of a GC, and hot reload that keeps scene state |
+| **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from HDRIs, cascaded shadow maps with PCF, SSAO, HDR pipeline with bloom and ACES/AgX tonemapping, glTF/GLB import with vertex colors and texture transforms |
+| **Animation** | glTF clips (translation/rotation/scale and morph weights; step, linear, cubic spline), GPU skinning and morph targets in every pass, layered animators with crossfades and additive blending, exactly-once animation events, root motion, easing curves for tweening |
+| **Physics** | rapier3d rigid bodies (dynamic, fixed, kinematic) with per-axis locks and explicit mass/centre of mass; box/sphere/capsule/cylinder, convex-hull, triangle-mesh and heightfield colliders; named collision layers and masks; sensors; collision and contact-impact events (point, normal, impulse); ray, ray-all, shape-cast and overlap queries; fixed/hinge/slider/ball/distance/spring joints with limits, motors and break force; kinematic character controller; render interpolation; deterministic |
+| **Audio** | kira playback: music streaming, mixer buses with effects, voice priorities and stealing, pause-aware buses, 3D attenuation/cones/doppler ([docs](docs/audio.md)) |
+| **Scripting** | Spark: a statically typed language compiled to a register bytecode VM, with `vec2`/`vec3`/`quat`/`entity` as first-class types, modules (`import`), structs, enums with exhaustive `match`, maps, format strings, typed messages between entities, "did you mean" diagnostics, lifecycle hooks, reference counting instead of a GC, and hot reload that keeps scene state (and migrates changed struct layouts) |
 | **ECS** | Archetype ECS (hecs) with stable entity ids, RON scenes and prefabs, subtree activation (inactive entities are not drawn, simulated or scripted) |
 | **Input** | Keyboard, mouse and hot-pluggable gamepads (gilrs, rumble); rebindable input actions from `input.ron` with radial/axial deadzones and 2D composites; typed text for name entry; exact press/release edges in both `on_update` and `on_fixed_update` |
 | **Saves** | Typed save slots and player preferences in the per-user data directory: atomic writes, checksummed versioned format, validated slot names; in-memory while playing in the editor |
 | **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
-| **Automation** | Localhost JSON-RPC server (63 methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
+| **Automation** | Localhost JSON-RPC server (82 methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
 | **Shipping** | `ember-editor export` produces a standalone executable and a checksummed `.pak` asset bundle; the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
 
 ## Quick start
+
+New to Ember? Follow **[docs/getting-started.md](docs/getting-started.md)** — your first game in 20 minutes.
 
 ```sh
 # Requirements: Rust (stable), a Vulkan/Metal/DX12 GPU.
@@ -31,7 +34,10 @@ cargo build --release
 # Open the feature showcase / test scene in the editor
 cargo run --release -p ember-editor -- --project projects/sandbox
 
-# New project
+# Project launcher (recent projects, new project from a template, open folder)
+cargo run --release -p ember-editor
+
+# Or from the command line
 cargo run --release -p ember-editor -- new games/my_game --name "My Game"
 cargo run --release -p ember-editor -- --project games/my_game
 
@@ -57,20 +63,31 @@ the game and press Shift+Esc to release it.
 ## A Spark script
 
 ```spark
-export var speed: float = 6.0
-export var jump: float = 5.0
+// Attach to an entity with a Rigid Body (lock rotation) and a Collider.
+export var speed: float = 5.0
+export var jump_speed: float = 5.0
 
 fn on_fixed_update(dt: float) {
+    // WASD moves at a fixed speed; gravity keeps the vertical velocity.
     let dir = vec3(input.axis("A", "D"), 0, input.axis("W", "S"))
+    var v = self.velocity
     if dir.length() > 0.0 {
-        self.apply_force(dir.normalized() * speed * 4.0)
+        let d = dir.normalized() * speed
+        v.x = d.x
+        v.z = d.z
+    } else {
+        v.x = v.x * 0.8
+        v.z = v.z * 0.8
     }
+    self.velocity = v
 }
 
 fn on_update(dt: float) {
     let grounded = physics.raycast_from(self, self.world_position, vec3(0, -1, 0), 1.1)
     if grounded and input.key_pressed("Space") {
-        self.apply_impulse(vec3(0, jump, 0))
+        var v = self.velocity
+        v.y = jump_speed
+        self.velocity = v
     }
 }
 
@@ -123,14 +140,13 @@ it through simulated input until game over. `projects/orbit` (Seedfall
 Orbit) is an orbital-mechanics puzzle: script-driven N-body gravity, a
 trajectory predictor that integrates exactly like the physics step, and
 procedurally grown trees; `--test orbit` beats every level with aims found
-by the game's own predictor.
-it through simulated input until game over. `projects/arena` (Cinderfall
+by the game's own predictor. `projects/arena` (Cinderfall
 Arena) is a fast first-person arena shooter: Quake-style movement, hitscan
 and rocket weapons, two enemy types plus a heavy variant, waves, pickups,
 jump pads and a lava pit; `crates/ember-runtime/tests/arena.rs` plays it
 headless, including an aim-bot that clears waves. Its level, prefabs and
 sounds are generated by the scripts in `projects/arena/tools/`.
-it through simulated input until game over. `projects/swarm` (*Lumen Swarm*) is a
+`projects/swarm` (*Lumen Swarm*) is a
 real-time swarm-defense game: one script flocks up to 400 fireflies through a
 spatial hash, fights waves of shadow creatures on a flow field and drives a
 day/night cycle; `tests/swarm.rs` plays it with simulated mouse input.

@@ -7,6 +7,7 @@ use ron::ser::PrettyConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::World;
+use crate::audio::AudioProjectSettings;
 use crate::components::*;
 use crate::scene::{SceneError, SceneFile, SceneSettings};
 
@@ -86,6 +87,9 @@ pub struct SimulationSettings {
     /// Input action map asset (see [`crate::actions`]). A missing file means
     /// the game defines no actions; a malformed one fails to start.
     pub input_actions: String,
+    /// Named collision layers: the name at index `i` is layer bit `i`
+    /// (see [`CollisionLayers`](crate::CollisionLayers)). At most 32.
+    pub collision_layers: Vec<String>,
 }
 
 impl Default for SimulationSettings {
@@ -96,6 +100,7 @@ impl Default for SimulationSettings {
             script_instruction_budget: 10_000_000,
             physics_substeps: 4,
             input_actions: crate::actions::DEFAULT_ACTIONS_PATH.into(),
+            collision_layers: crate::physics::default_layer_names(),
         }
     }
 }
@@ -119,6 +124,8 @@ pub struct ProjectManifest {
     /// derives it from `name` (see [`ProjectManifest::data_identity`]).
     /// Changing it after release orphans the players' existing saves.
     pub identifier: String,
+    /// Audio mixer and streaming configuration.
+    pub audio: AudioProjectSettings,
 }
 
 impl Default for ProjectManifest {
@@ -130,6 +137,7 @@ impl Default for ProjectManifest {
             window: WindowSettings::default(),
             simulation: SimulationSettings::default(),
             identifier: String::new(),
+            audio: AudioProjectSettings::default(),
         }
     }
 }
@@ -260,6 +268,9 @@ pub fn starter_scene() -> SceneFile {
         MeshRenderer::primitive(Primitive::Cube, Material::color(Vec3::new(0.9, 0.3, 0.2))),
     )
     .ok();
+    // Solid by default: a static box collider matching the mesh, so a new
+    // player object collides with it instead of falling through.
+    w.insert(cube, Collider::default()).ok();
     SceneFile::from_world(&w, "Main", SceneSettings::default())
 }
 
@@ -365,6 +376,13 @@ mod tests {
             ProjectManifest::load(dir.path()),
             Err(ProjectError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn starter_cube_is_solid() {
+        let w = starter_scene().to_world().unwrap();
+        let cube = w.find_by_name("Cube").unwrap();
+        assert!(w.has::<Collider>(cube));
     }
 
     #[test]

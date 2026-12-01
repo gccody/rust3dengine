@@ -10,8 +10,9 @@
 use crate::builtins::Builtin;
 use crate::diagnostic::Diagnostic;
 use crate::host::{HookId, HostFn};
+use crate::modules::Dependency;
 use crate::span::Span;
-use crate::types::Type;
+use crate::types::{EnumType, StructType, Type};
 use crate::value::Value;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
@@ -435,12 +436,134 @@ pub(crate) enum Instr {
         src: Reg,
     },
     ReturnUnit,
+
+    /// `dst = mem::take(src)` — moves a value out of a register (used to
+    /// give a `mut fn` receiver a unique reference).
+    Take {
+        dst: Reg,
+        src: Reg,
+    },
+    /// `globals[idx] = unit` (drops the global's reference before an
+    /// in-place update of a value loaded from it).
+    ClearGlobal {
+        idx: u16,
+    },
+    /// `arr[idx] = unit`, same purpose as `ClearGlobal`.
+    ClearIndex {
+        arr: Reg,
+        idx: Reg,
+    },
+
+    /// Builds a struct of type `ty` (module struct table) from the
+    /// registers `start..start + field count`.
+    NewStruct {
+        dst: Reg,
+        start: Reg,
+        ty: u16,
+    },
+    /// `dst = src.fields[field]` (struct field or enum payload value).
+    GetField {
+        dst: Reg,
+        src: Reg,
+        field: u16,
+    },
+    /// `dst.fields[field] = src` for a struct held in `dst` (copy on write:
+    /// clones the struct only if it is shared).
+    SetField {
+        dst: Reg,
+        field: u16,
+        src: Reg,
+    },
+    /// `dst.fields[field] = unit` (drops the struct's reference to a field
+    /// value before an in-place update of it).
+    ClearField {
+        dst: Reg,
+        field: u16,
+    },
+    /// Builds enum variant `ctor` (module constructor table) from the
+    /// registers `start..start + payload count`.
+    NewVariant {
+        dst: Reg,
+        start: Reg,
+        ctor: u16,
+    },
+    /// `dst = src.tag` (int) for an enum value.
+    GetTag {
+        dst: Reg,
+        src: Reg,
+    },
+    /// Jumps to `jump_tables[table][r[src]]` (an int tag).
+    Switch {
+        src: Reg,
+        table: u16,
+    },
+
+    /// Builds a map from `count` key/value register pairs at `start`.
+    NewMap {
+        dst: Reg,
+        start: Reg,
+        count: u16,
+    },
+    /// `dst = map[key]`; faults if the key is missing.
+    GetMap {
+        dst: Reg,
+        map: Reg,
+        key: Reg,
+    },
+    /// `map[key] = src` (inserts or replaces).
+    SetMap {
+        map: Reg,
+        key: Reg,
+        src: Reg,
+    },
+    /// `map[key] = unit` if the key exists (same purpose as
+    /// `ClearGlobal`).
+    ClearMapValue {
+        map: Reg,
+        key: Reg,
+    },
+    /// Map `for` loop step. `r[base]` = map, `r[base+1]` = cursor (the last
+    /// key, or `false` before the first step), `r[base+2]` = key,
+    /// `r[base+3]` = value. Loads the next entry in key order or jumps to
+    /// `target`.
+    ForMap {
+        base: Reg,
+        target: u32,
+    },
+    /// Stepped integer `for` loop entry: `r[counter]`, end, step. Faults if
+    /// the step is zero; jumps to `target` if the range is empty.
+    ForPrepStep {
+        counter: Reg,
+        target: u32,
+    },
+    /// Stepped integer `for` loop back-edge.
+    ForLoopStep {
+        counter: Reg,
+        target: u32,
+    },
+    /// Concatenates `count` strings at `start` (format strings).
+    ConcatN {
+        dst: Reg,
+        start: Reg,
+        count: u16,
+    },
+    /// Queues a message: `r[args]` = target entity, `r[args+1]` = value.
+    Send {
+        args: Reg,
+    },
+    /// Queues a broadcast message: `r[src]` = value.
+    Broadcast {
+        src: Reg,
+    },
 }
 
 /// A compiled function.
 #[derive(Clone, Debug)]
 pub(crate) struct Function {
     pub(crate) name: Rc<str>,
+    /// Path of the source file the function was compiled from (imported
+    /// functions keep their own file for error locations).
+    pub(crate) path: Rc<str>,
     pub(crate) params: Vec<Type>,
     pub(crate) ret: Type,
     /// Number of registers the frame needs.
@@ -454,6 +577,27 @@ pub(crate) struct Function {
     /// Whether the frame may hold reference-counted values and must be
     /// cleared on return (so memory is released deterministically).
     pub(crate) clear_on_return: bool,
+    /// `mut fn` method: register 0 is not cleared on return, so the caller
+    /// can write the (modified) receiver back.
+    pub(crate) keep_receiver: bool,
+    /// Jump tables of `Switch` instructions (absolute pcs, indexed by tag).
+    pub(crate) jump_tables: Vec<Box<[u32]>>,
+}
+
+/// Where an exported value lives: a global, and for fields of exported
+/// structs the path of field indices inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExportSlot {
+    pub(crate) global: u32,
+    pub(crate) path: Box<[u16]>,
+}
+
+/// The script's message handler.
+#[derive(Clone, Debug)]
+pub(crate) struct MessageHandler {
+    pub(crate) func: u32,
+    pub(crate) ty: Type,
+    pub(crate) with_sender: bool,
 }
 
 /// A host function imported by a module.
@@ -507,14 +651,20 @@ pub struct ExportInfo {
 pub struct Module<C> {
     pub(crate) path: Rc<str>,
     pub(crate) functions: Vec<Function>,
-    /// Number of user functions (initializer functions follow them).
-    pub(crate) num_user_functions: usize,
+    /// Indices of the script's own top-level functions (declaration order).
+    pub(crate) root_functions: Vec<u32>,
     pub(crate) imports: Vec<HostImport<C>>,
     pub(crate) globals: Vec<GlobalInfo>,
     pub(crate) global_inits: Vec<GlobalInit>,
     pub(crate) exports: Vec<ExportInfo>,
-    /// Global index of each export (parallel to `exports`).
-    pub(crate) export_globals: Vec<u32>,
+    /// Location of each export (parallel to `exports`).
+    pub(crate) export_slots: Vec<ExportSlot>,
+    /// Struct types built by `NewStruct`.
+    pub(crate) struct_types: Vec<Rc<StructType>>,
+    /// Enum constructors used by `NewVariant`: type and tag.
+    pub(crate) variant_ctors: Vec<(Rc<EnumType>, u32)>,
+    pub(crate) message_handler: Option<MessageHandler>,
+    pub(crate) dependencies: Vec<Dependency>,
     pub(crate) fn_map: HashMap<String, u32>,
     /// Script function implementing each registry hook (by hook id).
     pub(crate) hook_table: Vec<Option<u32>>,
@@ -562,11 +712,27 @@ impl<C> Module<C> {
         &self.warnings
     }
 
-    /// Names of the script's functions in declaration order.
+    /// Names of the script's own top-level functions in declaration order
+    /// (imported functions and methods are not listed).
     pub fn function_names(&self) -> impl Iterator<Item = &str> {
-        self.functions[..self.num_user_functions]
+        self.root_functions
             .iter()
+            .filter_map(|&i| self.functions.get(i as usize))
             .map(|f| &*f.name)
+    }
+
+    /// Modules imported (directly or indirectly) by this script, sorted by
+    /// path. Recompile the script when one of them changes.
+    #[must_use]
+    pub fn dependencies(&self) -> &[Dependency] {
+        &self.dependencies
+    }
+
+    /// The type of message the script's message handler accepts, if it
+    /// defines one (see [`HostRegistry::enable_messages`](crate::HostRegistry::enable_messages)).
+    #[must_use]
+    pub fn message_type(&self) -> Option<&Type> {
+        self.message_handler.as_ref().map(|h| &h.ty)
     }
 
     /// Returns `true` if the script defines a function with this name.

@@ -23,17 +23,20 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use ember_audio::{Audio, PlayParams};
+use ember_audio::Audio;
 use ember_core::actions::{ActionMap, ActionSet};
 use ember_core::assets::AssetSource;
 use ember_core::project::SimulationSettings;
 use ember_core::save::{SaveBackend, SaveSystem};
 use ember_core::scene::SceneFile;
 use ember_core::time::FixedStepper;
-use ember_core::{AudioListener, AudioSource, Camera, EntityId, Script, World, world::Uid};
+use ember_core::{
+    AudioListener, AudioProjectSettings, AudioSource, Camera, CollisionLayers, EntityId, Script,
+    World, world::Uid,
+};
 use spark::Value;
 
-use crate::bindings::ensure_clip;
+use crate::bindings_audio;
 use crate::scripts::{Hook, ScriptDiagnostic, ScriptRuntime};
 use crate::state::GameState;
 
@@ -51,6 +54,8 @@ pub struct Simulation {
     started: bool,
     audio_started: BTreeSet<EntityId>,
     scene_name: String,
+    /// Paused by the host (the editor's pause button).
+    host_paused: bool,
 }
 
 impl std::fmt::Debug for Simulation {
@@ -78,6 +83,15 @@ impl Simulation {
         let fixed = 1.0 / settings.fixed_hz.clamp(1.0, 1000.0);
         state.time.fixed_delta = fixed;
         state.physics.set_solver_substeps(settings.physics_substeps);
+        match CollisionLayers::new(&settings.collision_layers) {
+            Ok(layers) => state.set_collision_layers(layers),
+            Err(e) => {
+                state.log.error(
+                    "engine",
+                    format!("simulation.collision_layers: {e}; using the default layers"),
+                );
+            }
+        }
         let scripts = ScriptRuntime::new(settings.script_instruction_budget.max(1000))?;
         Ok(Self {
             state,
@@ -87,6 +101,7 @@ impl Simulation {
             started: false,
             audio_started: BTreeSet::new(),
             scene_name: scene.name.clone(),
+            host_paused: false,
         })
     }
 
@@ -115,6 +130,39 @@ impl Simulation {
                 format!("preferences in {location} could not be loaded ({e}); using defaults"),
             );
         }
+    }
+
+    /// Applies the project's audio configuration (voice limit, streaming
+    /// threshold, mixer buses). Call before [`Simulation::start`]; problems
+    /// in the configuration are reported in the engine log.
+    pub fn configure_audio(&mut self, settings: &AudioProjectSettings) {
+        let config = bindings_audio::audio_config(settings);
+        for warning in self.state.audio.configure(&config) {
+            self.state.log.warn("audio", warning);
+        }
+    }
+
+    /// Pauses or resumes the game from the host (the editor's pause). Game
+    /// audio on pausable buses pauses immediately and resumes where it
+    /// stopped; time scale 0 has the same effect on audio.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.host_paused = paused;
+        self.apply_audio_pause();
+    }
+
+    /// Paused by the host?
+    pub fn is_paused(&self) -> bool {
+        self.host_paused
+    }
+
+    fn apply_audio_pause(&mut self) {
+        let paused = self.host_paused || self.state.time.time_scale <= 0.0;
+        self.state.audio.set_game_paused(paused);
+    }
+
+    /// A snapshot of the audio system (voices, buses, clips).
+    pub fn audio_state(&self) -> ember_audio::AudioState {
+        self.state.audio.state()
     }
 
     /// Has [`Simulation::start`] run?
@@ -171,12 +219,31 @@ impl Simulation {
             self.state.input.end_fixed_step();
         }
         self.state.time.fixed_alpha = self.stepper.alpha().clamp(0.0, 1.0);
+        // Render poses between the last two steps; scripts can read them
+        // (`render_position`) in `on_update`, e.g. for follow cameras.
+        self.state.world.update_global_transforms();
+        self.state
+            .physics
+            .update_interpolation(&mut self.state.world, self.state.time.fixed_alpha as f32);
         let dt = self.state.time.delta;
         self.scripts
             .call_all(&mut self.state, Hook::Update, &[Value::Float(dt)]);
         self.process_lifecycle();
+        // Messages are delivered after the lifecycle pass (new entities have
+        // run `on_start`, destroyed ones are gone); handlers may spawn or
+        // destroy entities, which a second pass takes care of.
+        if !self.state.messages.is_empty() && self.scripts.deliver_messages(&mut self.state) > 0 {
+            self.process_lifecycle();
+        }
+        self.update_animation(dt);
+        self.scripts
+            .call_all(&mut self.state, Hook::LateUpdate, &[Value::Float(dt)]);
+        self.process_lifecycle();
         self.state.world.update_global_transforms();
-        self.sync_audio(dt);
+        // Audio runs on real time, unclamped (a device kept playing through
+        // a hitch): fades and menu sounds continue while the game is paused;
+        // pausable buses freeze instead.
+        self.sync_audio(real_dt);
         self.state.input.end_frame();
         if let Some(path) = self.state.requested_scene.take() {
             self.switch_scene(&path);
@@ -191,16 +258,52 @@ impl Simulation {
         }
     }
 
+    /// Advances the animators (after `on_update`, before global transforms are refreshed)
+    /// and delivers the animation events they crossed to `on_animation_event`.
+    fn update_animation(&mut self, dt: f64) {
+        let events = crate::animation::update(&mut self.state, dt);
+        if events.is_empty() {
+            return;
+        }
+        for (id, name) in events {
+            if self.state.is_alive(id) && self.state.world.is_active(id) {
+                self.scripts.call(
+                    &mut self.state,
+                    id,
+                    Hook::AnimationEvent,
+                    &[Value::str(&name)],
+                );
+            }
+        }
+    }
+
+    /// One fixed step, in the order (like Unity's): `on_fixed_update` →
+    /// physics sync → step → write-back → `on_collision` /
+    /// `on_collision_end` / `on_contact` / `on_joint_break`.
+    ///
+    /// Scripts drive the step they precede: forces, kinematic targets and
+    /// character moves set in `on_fixed_update` are simulated right away,
+    /// and the write-back after the step is the last word on every body's
+    /// pose, so all of them (kinematic platforms and characters too) are
+    /// drawn interpolated between steps.
     fn fixed_step(&mut self) {
         let fixed = self.stepper.step();
+        // Everything in a fixed step reads the fixed-step input layer.
+        self.state.input.set_fixed_context(true);
+        self.state.actions.update(&self.state.input);
+        self.scripts
+            .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
         let state = &mut self.state;
         state.world.update_global_transforms();
         state.physics.sync_from_world(&state.world);
         state.physics.step(fixed as f32);
         state.physics.write_back(&mut state.world);
-        state.input.set_fixed_context(true);
-        state.actions.update(&state.input);
         let events = state.physics.drain_events();
+        let impacts = state.physics.drain_impacts();
+        let breaks = state.physics.drain_joint_breaks();
+        for message in state.physics.drain_diagnostics() {
+            state.log.error("physics", message);
+        }
         for ev in events {
             let hook = if ev.started {
                 Hook::Collision
@@ -222,8 +325,57 @@ impl Simulation {
                 }
             }
         }
-        self.scripts
-            .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
+        for impact in impacts {
+            // The normal points from a to b: b is pushed along it, a against.
+            let sides = [
+                (
+                    impact.collider_a,
+                    impact.body_a,
+                    impact.body_b,
+                    -impact.normal,
+                ),
+                (
+                    impact.collider_b,
+                    impact.body_b,
+                    impact.body_a,
+                    impact.normal,
+                ),
+            ];
+            for (collider, body, other, normal) in sides {
+                let mut targets = vec![collider];
+                if body != collider {
+                    targets.push(body);
+                }
+                for target in targets {
+                    if self.state.is_alive(target) && self.state.world.is_active(target) {
+                        let args = [
+                            Value::Entity(other.0),
+                            Value::Vec3(impact.point),
+                            Value::Vec3(normal),
+                            Value::Float(f64::from(impact.impulse)),
+                        ];
+                        self.scripts
+                            .call(&mut self.state, target, Hook::Contact, &args);
+                    }
+                }
+            }
+        }
+        for b in breaks {
+            let mut targets = vec![b.joint];
+            if b.body != b.joint {
+                targets.push(b.body);
+            }
+            for target in targets {
+                if self.state.is_alive(target) && self.state.world.is_active(target) {
+                    self.scripts.call(
+                        &mut self.state,
+                        target,
+                        Hook::JointBreak,
+                        &[Value::Entity(b.other.0)],
+                    );
+                }
+            }
+        }
         self.state.input.end_fixed_step();
         self.state.input.set_fixed_context(false);
     }
@@ -334,9 +486,7 @@ impl Simulation {
                 for &id in &doomed {
                     self.state.instances.remove(&id);
                     self.scripts.forget(id);
-                    if let Some(v) = self.state.entity_voices.remove(&id) {
-                        self.state.audio.stop(v);
-                    }
+                    bindings_audio::release_entity_voices(&mut self.state, id);
                     self.audio_started.remove(&id);
                     let _ = self.state.world.despawn_one(id);
                 }
@@ -356,32 +506,16 @@ impl Simulation {
         if source.path.is_empty() {
             return;
         }
-        if let Err(e) = ensure_clip(&mut self.state, &source.path) {
+        // The voice starts at the entity's current world transform
+        // (computed from its ancestors).
+        if let Err(e) = bindings_audio::play_from_entity(
+            &mut self.state,
+            id,
+            bindings_audio::EntitySound::Source,
+        ) {
             self.state
                 .log
                 .error(&source.path, format!("entity {id}: {e}"));
-            return;
-        }
-        self.state.world.update_global_transforms();
-        let pos = self.state.world.global_transform(id).translation();
-        match self.state.audio.play(
-            &source.path,
-            PlayParams {
-                volume: source.volume,
-                pitch: source.pitch,
-                looping: source.looping,
-                position: source.spatial.then_some(pos),
-                max_distance: source.max_distance,
-            },
-        ) {
-            Ok(v) => {
-                self.state.entity_voices.insert(id, v);
-            }
-            Err(e) => {
-                self.state
-                    .log
-                    .error(&source.path, format!("entity {id}: {e}"));
-            }
         }
     }
 
@@ -399,11 +533,22 @@ impl Simulation {
         listeners.first().copied().or_else(|| active_camera(world))
     }
 
+    /// Keeps audio running while the host does not advance the game (the
+    /// editor's pause): unpausable buses such as `ui` keep playing and
+    /// finished sounds are reclaimed; game audio stays frozen.
+    pub fn idle_audio(&mut self, real_dt: f64) {
+        self.sync_audio(real_dt);
+    }
+
     fn sync_audio(&mut self, dt: f64) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.apply_audio_pause();
         let state = &mut self.state;
         if let Some(l) = Self::listener_entity(&state.world) {
             let t = state.world.global_transform(l).to_transform();
             state.audio.set_listener(t.translation, t.rotation);
+            let velocity = bindings_audio::body_velocity(state, l);
+            state.audio.set_listener_velocity(velocity);
             // The listener volume is a separate factor from the
             // script-controlled master volume (`audio.set_master_volume`).
             let volume = state
@@ -413,17 +558,11 @@ impl Simulation {
                 .unwrap_or(1.0);
             state.audio.set_listener_volume(volume);
         }
-        let voices: Vec<(EntityId, ember_audio::VoiceId)> =
-            state.entity_voices.iter().map(|(e, v)| (*e, *v)).collect();
-        for (id, voice) in voices {
-            if !state.audio.is_playing(voice) {
-                state.entity_voices.remove(&id);
-            } else if state.world.contains(id) {
-                let pos = state.world.global_transform(id).translation();
-                state.audio.set_voice_position(voice, pos);
-            }
-        }
+        bindings_audio::follow_entities(state);
         state.audio.update(dt);
+        for error in state.audio.take_errors() {
+            state.log.error("audio", error);
+        }
     }
 
     fn switch_scene(&mut self, path: &str) {
@@ -454,10 +593,21 @@ impl Simulation {
     /// Replaces the running scene (instances are dropped without
     /// `on_destroy`, as when a game changes level).
     pub fn load_scene(&mut self, scene: &SceneFile) {
-        self.state.audio.stop_all();
+        // Persistent voices (music) carry over; the clip cache keeps only
+        // what they still play and what scripts pinned.
+        self.state.audio.stop_scene_voices();
         self.state.entity_voices.clear();
+        let unloaded = self.state.audio.unload_unused_clips();
+        if !unloaded.is_empty() {
+            log::debug!(
+                "unloaded {} audio clip(s) from the previous scene",
+                unloaded.len()
+            );
+        }
         self.state.instances.clear();
         self.state.pending_destroy.clear();
+        self.state.messages.clear();
+        self.state.animation.clear_players();
         self.audio_started.clear();
         if let Err(e) = scene.load_into(&mut self.state.world) {
             self.state
@@ -494,19 +644,17 @@ impl Simulation {
         self.scripts.hot_reload(&mut self.state, path, source)
     }
 
-    /// Re-reads every loaded script from the asset source and hot-reloads
-    /// the ones whose text changed. Returns the reloaded paths.
+    /// Re-reads every loaded script (and every script it imports) from the
+    /// asset source and hot-reloads the scripts whose text or imports
+    /// changed. Returns the reloaded paths.
     pub fn reload_changed_scripts(&mut self) -> Vec<String> {
         let mut reloaded = Vec::new();
-        for path in self.scripts.loaded_paths() {
-            let Ok(text) = self.state.assets.read_string(&path) else {
-                continue;
-            };
-            if self.scripts.cached_source(&path) != Some(text.as_str())
-                && self
-                    .scripts
-                    .hot_reload(&mut self.state, &path, &text)
-                    .is_ok()
+        let assets = Arc::clone(&self.state.assets);
+        for (path, text) in self.scripts.changed_scripts(assets.as_ref()) {
+            if self
+                .scripts
+                .hot_reload(&mut self.state, &path, &text)
+                .is_ok()
             {
                 reloaded.push(path);
             }

@@ -104,6 +104,21 @@ preferences go to an in-memory store that lives as long as the editor (so
 per-user directory of the exported game) from the next `play.start`.
 `save.list`, `save.read` and `save.clear` inspect and reset whichever store
 is selected, with or without a running game.
+## Animation
+
+`model.import` brings a glTF/GLB model into the scene; if it has animations its
+root gets an `animator` component (`source`, `nodes`, `autoplay`, `speed`,
+`looping`, `root_motion`, `events`), editable with `component.patch` like any
+other component (e.g. `{"autoplay": "walk"}` or an event marker
+`{"events": [{"clip": "walk", "name": "step", "time": 0.4}]}`).
+`animation.clips` lists the clips, `animation.preview` poses the model at a
+clip time (undoable in edit mode, a seek in play mode) and `animation.state`
+reports layers, times and crossfade weights while playing.
+
+`play.pause` also pauses game audio (sounds on unpausable buses such as `ui`
+keep playing) and `play.stop` silences everything. `audio.state` shows every
+voice, bus and cached clip of the running game, so tests can check what is
+audible without a sound card; `audio.set_bus` drives the mixer.
 
 ## Methods
 
@@ -116,18 +131,31 @@ is selected, with or without a running game.
 | `project.files` | `prefix?: string` | List project asset paths. |
 | `asset.read` | `path: string` | Read a text asset. Returns {text}. |
 | `asset.write` | `path: string, text?: string, base64?: string` | Write a text or binary asset inside the project. |
+| `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene. Returns {path}. |
+| `asset.delete` | `path: string` | Delete an asset file or folder (recursively). |
+| `asset.mkdir` | `path: string` | Create a folder in the project. Returns {path}. |
+| `asset.dirs` | — | All project folders (including empty ones). Returns {dirs}. |
 | `scene.info` | — | Scene path, name, settings and entity count. |
 | `scene.open` | `path: string` | Open a scene (stops play mode). |
 | `scene.new` | `path: string, name?: string` | Start a new empty scene at path (unsaved). |
 | `scene.save` | `path?: string` | Save the edited scene. Returns {path}. |
 | `scene.get` | `format?: "json"\|"ron"` | The whole active scene document. |
 | `scene.set_settings` | `patch: object` | Merge a partial SceneSettings object (gravity, environment...). |
+| `physics.layers` | | The project's named collision layers: {layers: [name], bits: {name: bit}}. |
+| `physics.set_layers` | `layers: [string]` | Replace the collision layer names (max 32, unique, [A-Za-z0-9_-]); saves the manifest. |
 | `entity.list` | `name?: string, tag?: string, component?: string` | Entities [{id,name,parent,components}] of the active world, optionally filtered. |
 | `entity.get` | `id: int` | Full record of an entity (all components) plus world transform and live script fields. |
 | `entity.create` | `name?: string, parent?: int, components?: object` | Create an entity; components maps component name -> value (partial objects allowed). Returns {id}. |
 | `entity.delete` | `id: int` | Delete an entity and its children. Returns {removed}. |
 | `entity.duplicate` | `id: int` | Duplicate an entity subtree. Returns {id}. |
 | `entity.set_parent` | `id: int, parent: int\|null` | Re-parent keeping the world transform. |
+| `entity.rename` | `id: int, name: string` | Rename an entity (undoable). |
+| `entity.delete_many` | `ids: [int]` | Delete several entities and their children as one undo step. Returns {removed}. |
+| `entity.duplicate_many` | `ids: [int]` | Duplicate several entity subtrees as one undo step. Returns {ids}. |
+| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. |
+| `entity.children` | `id?: int` | Children of an entity (roots when omitted) in hierarchy display order. Returns {ids}. |
+| `entity.copy` | `ids: [int]` | Serialize entity subtrees for the clipboard. Returns {text}. |
+| `entity.paste` | `text: string, parent?: int` | Paste entities from `entity.copy` text as one undo step. Returns {ids}. |
 | `entity.find` | `name?: string, tag?: string` | Ids of entities by exact name or tag. |
 | `component.list` | — | All component kinds with their default values. |
 | `component.get` | `id: int, component: string` | Read one component. |
@@ -148,6 +176,12 @@ is selected, with or without a running game.
 | `play.pause` | `paused: bool` | Pause or resume real-time play. |
 | `play.step` | `frames?: int (1), dt?: float (1/60)` | Advance play mode deterministically (works while paused). |
 | `play.state` | — | {playing, paused, frame, elapsed, entities}. |
+| `model.import` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a glTF/GLB model's node hierarchy into the active world: one entity per node, a `skin` on skinned meshes and an `animator` on the root of animated models. Returns `{id}` of the root. |
+| `animation.clips` | `id: int` | Clips of an entity's animator: `{source, clips: [{name, duration, channels, events}], warnings}` (works in edit and play mode). |
+| `animation.preview` | `id: int, clip?: string, time?: float (0)` | Show a clip at a time (clamped to the clip). Edit mode: applies the pose to the edited scene as an undoable change (no `clip`: the model's rest pose); consecutive previews of the same animator replace each other in the history, so scrubbing leaves one undo step that restores the pose from before the first preview, and the clip library is cached until the asset file changes. Play mode: the running animator plays `clip` from `time` (no events fire for the skipped time). |
+| `animation.state` | `id: int` | Play mode: the animator's `{source, speed, playing, layers: [{index, weight, mode, fading, clips: [{clip, time, duration, speed, looping, weight, finished}]}]}`. |
+| `audio.state` | — | Play mode audio snapshot: device, `game_paused`, voice limit, music voice, listener, `stats` (stolen/dropped/recycled/virtualized/promoted/refused voices, streams, clip cache and resident bytes), `buses` (volume, dB, mute, pausable, paused, output gain, enabled and running effects), `voices` (clip, bus, state `playing`/`paused`/`bus_paused`/`stopping`, virtual, priority, volume, output gain, pitch, rate, position, owner entity, spatial gain, doppler ratio, attenuation) and `clips` (streamed, format, duration, bytes, voices, pinned). |
+| `audio.set_bus` | `bus: string, volume?: float (linear), volume_db?: float, muted?: bool, fade?: float (s, 0)` | Change a mixer bus of the running game; returns its `audio.state` entry. |
 | `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |
 | `input.mouse_button` | `button: int, down: bool` | Press/release a mouse button (0 left, 1 right, 2 middle). |
 | `input.mouse_move` | `x: float, y: float` | Move the cursor (pixels from the top-left). |
@@ -168,7 +202,7 @@ is selected, with or without a running game.
 | `log.clear` | — | Clear the log. |
 | `history.undo` | — | Undo the last edit. |
 | `history.redo` | — | Redo. |
-| `selection.get` | — | Selected entity id or null. |
-| `selection.set` | `id: int\|null` | Select an entity. |
+| `selection.get` | — | The selection: {id: primary id or null, ids: [all selected ids]}. |
+| `selection.set` | `id?: int\|null, ids?: [int]` | Select one entity (`id`, null clears) or several (`ids`, the last is primary). |
 | `render.screenshot` | `path?: string, width?: int, height?: int, camera?: "game"\|"editor"` | Render the active world to a PNG (absolute or project-relative path). Returns {path}. |
 | `export.game` | `out_dir: string, player?: string` | Export a standalone game (player executable + .pak bundle). |

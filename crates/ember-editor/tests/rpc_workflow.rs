@@ -44,6 +44,94 @@ fn call(c: &mut RpcClient, method: &str, params: Value) -> Value {
 }
 
 #[test]
+fn agent_imports_and_animates_a_rigged_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    let b64 = ember_runtime::renderer::glb::encode_base64(&glb);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "assets/models/arm.glb", "base64": b64}),
+        );
+        let root = call(
+            &mut c,
+            "model.import",
+            json!({"path": "assets/models/arm.glb", "position": [0.0, 0.0, -2.0]}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let clips = call(&mut c, "animation.clips", json!({"id": root}));
+        assert_eq!(clips["clips"].as_array().unwrap().len(), 3);
+        // Event markers and autoplay are plain component edits.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": root, "component": "animator", "value": {
+                "autoplay": "wave",
+                "events": [{"clip": "wave", "name": "peak", "time": 1.0}],
+            }}),
+        );
+        let clips = call(&mut c, "animation.clips", json!({"id": root}));
+        assert_eq!(clips["clips"][0]["events"][0]["name"], "peak");
+        // Edit-mode preview, undone.
+        let r = call(
+            &mut c,
+            "animation.preview",
+            json!({"id": root, "clip": "wave", "time": 1.0}),
+        );
+        assert_eq!(r["playing"], false);
+        assert!(
+            call(&mut c, "history.undo", json!({}))["undone"]
+                .as_str()
+                .unwrap()
+                .starts_with("Preview wave")
+        );
+        // Errors are reported as RPC errors.
+        let err = c
+            .call("animation.preview", json!({"id": root, "clip": "nope"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        assert!(
+            err.message.contains("available: wave, bend, walk"),
+            "{err:?}"
+        );
+        let err = c
+            .call("animation.preview", json!({"id": root, "time": "soon"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        let err = c
+            .call("animation.state", json!({"id": root}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR, "not playing yet");
+
+        // Play mode: autoplay runs, play.step advances deterministically.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 30}));
+        let state = call(&mut c, "animation.state", json!({"id": root}));
+        assert_eq!(state["playing"], true);
+        let clip = &state["layers"][0]["clips"][0];
+        assert_eq!(clip["clip"], "wave");
+        assert!((clip["time"].as_f64().unwrap() - 0.5).abs() < 1e-3);
+        call(
+            &mut c,
+            "animation.preview",
+            json!({"id": root, "clip": "walk", "time": 0.25}),
+        );
+        let state = call(&mut c, "animation.state", json!({"id": root}));
+        assert_eq!(state["layers"][0]["clips"][0]["clip"], "walk");
+        call(&mut c, "play.stop", json!({}));
+    });
+}
+
+#[test]
 fn agent_builds_and_plays_a_game() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -309,6 +397,134 @@ fn agent_builds_and_plays_a_game() {
     if !screenshot_ok {
         eprintln!("note: no GPU adapter, screenshot path not exercised");
     }
+}
+
+#[test]
+fn agent_organises_the_hierarchy_and_assets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let id = |v: &Value| v["id"].as_u64().unwrap();
+        let group = id(&call(&mut c, "entity.create", json!({"name": "Group"})));
+        let a = id(&call(&mut c, "entity.create", json!({"name": "A"})));
+        let b = id(&call(&mut c, "entity.create", json!({"name": "B"})));
+
+        // Multi-selection.
+        let sel = call(&mut c, "selection.set", json!({"ids": [a, b]}));
+        assert_eq!(sel["id"], json!(b));
+        assert_eq!(sel["ids"], json!([a, b]));
+        assert_eq!(
+            call(&mut c, "selection.get", json!({}))["ids"],
+            json!([a, b])
+        );
+        // Unknown ids are rejected and leave the selection alone.
+        assert!(
+            c.call("selection.set", json!({"ids": [a, 999_999]}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Move both under the group, B first.
+        call(
+            &mut c,
+            "entity.move",
+            json!({"ids": [b, a], "parent": group, "index": 0}),
+        );
+        assert_eq!(
+            call(&mut c, "entity.children", json!({"id": group}))["ids"],
+            json!([b, a])
+        );
+        // Moving a parent into its own child is refused.
+        assert!(
+            c.call("entity.move", json!({"ids": [group], "parent": a}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Rename, copy, paste, duplicate, delete.
+        call(&mut c, "entity.rename", json!({"id": a, "name": "Alpha"}));
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": a}))["name"],
+            json!("Alpha")
+        );
+        let text = call(&mut c, "entity.copy", json!({"ids": [group]}))["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let pasted = call(&mut c, "entity.paste", json!({"text": text}))["ids"].clone();
+        assert_eq!(pasted.as_array().unwrap().len(), 1);
+        assert!(
+            c.call("entity.paste", json!({"text": "garbage"}))
+                .unwrap()
+                .is_err()
+        );
+        let dups = call(&mut c, "entity.duplicate_many", json!({"ids": [a, b]}))["ids"].clone();
+        assert_eq!(dups.as_array().unwrap().len(), 2);
+        let removed = call(&mut c, "entity.delete_many", json!({"ids": dups}))["removed"].clone();
+        assert_eq!(removed.as_array().unwrap().len(), 2);
+        call(&mut c, "history.undo", json!({}));
+
+        // Asset folders and renames update scene references.
+        call(&mut c, "asset.mkdir", json!({"path": "scripts/ai"}));
+        assert!(
+            call(&mut c, "asset.dirs", json!({}))["dirs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scripts/ai"))
+        );
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/mover.spk", "source": "fn on_start() {\n}\n"}),
+        );
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": a, "component": "script", "value": {"path": "scripts/mover.spk"}}),
+        );
+        let renamed = call(
+            &mut c,
+            "asset.rename",
+            json!({"from": "scripts/mover.spk", "to": "scripts/ai/mover.spk"}),
+        );
+        assert_eq!(renamed["path"], json!("scripts/ai/mover.spk"));
+        assert_eq!(
+            call(
+                &mut c,
+                "component.get",
+                json!({"id": a, "component": "script"})
+            )["path"],
+            json!("scripts/ai/mover.spk")
+        );
+        assert!(
+            c.call(
+                "asset.rename",
+                json!({"from": "scripts/ai", "to": "scripts/ai/inner"})
+            )
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            c.call("asset.delete", json!({"path": "../outside"}))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            c.call("asset.mkdir", json!({"path": ".git/hooks"}))
+                .unwrap()
+                .is_err()
+        );
+        call(&mut c, "asset.delete", json!({"path": "scripts/ai"}));
+        assert!(
+            !call(&mut c, "asset.dirs", json!({}))["dirs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scripts/ai"))
+        );
+    });
 }
 
 /// An agent tests a gamepad-driven game headless: input actions from

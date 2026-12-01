@@ -54,3 +54,33 @@ Design and implement a custom scripting language optimized for **high runtime pe
 * Read/write transforms, materials, physics forces/velocities, and custom component fields from scripts
 * Entity creation, destruction, querying, and prefab instantiation at runtime
 * Input handling (keyboard, mouse, delta time) exposed cleanly to scripts
+
+## Editor UX (professional bar)
+The editor is where users spend their day; it must feel like a mainstream engine editor, not a debug tool.
+* **Layout:** dockable, rearrangeable panels (hierarchy, scene view, inspector, scene settings, assets, console, one tab per open script); layout, camera, panel sizes and preferences persist per project/user; the window always fits the screen (laptops at 1366×768 included).
+* **Visual design:** consistent dark theme, real UI font, icon set, aligned property grids, readable names (never `snake_case`), tooltips on every non-obvious field, empty states that explain what to do next.
+* **Never lose work:** prompts before quitting / switching scenes / closing scripts with unsaved changes; external file changes detected (reload when clean, conflict banner when edited); atomic saves.
+* **Hierarchy:** search, multi-select (Ctrl/Shift/box), F2 rename, keyboard navigation, drag to reparent and reorder, copy/cut/paste/duplicate with numbered names, group, visibility toggles, clear play-mode distinction.
+* **Inspector:** component cards with copy/paste/reset/remove, searchable Add Component, asset and entity pickers with drag-and-drop (no typing paths or ids), multi-entity editing, smart defaults (colliders fitted to meshes, new objects placed in view, resting on the ground).
+* **Scene view:** free-look + WASD fly, orbit, pan, frame; move/rotate/scale gizmos with axis, plane and screen handles, local/world space, absolute snapping with configurable steps; icons and helpers for lights, cameras and sounds; orientation widget; stats overlay; drop assets where you point.
+* **Scripting loop:** syntax highlighting, line numbers, inline errors, click-to-jump from errors/console, auto-indent, find, hot reload keeping state, warning before playing with broken scripts.
+* **Commands:** every operation in menus, shortcuts (Unity/Godot habits: Ctrl+P/F5 play, F2, Ctrl+D, Del, W/E/R…) and a searchable command palette; a shortcut reference.
+* Every editor feature stays reachable over JSON-RPC and covered by tests.
+
+## Must-have engine systems (parity checklist with Unity / Unreal / Godot)
+Status is tracked in `docs/architecture.md`; each item needs tests before it counts as done.
+* **Rendering:** PBR + IBL, cascaded sun shadows, shadowed point and spot lights, fog, color grading/vignette, MSAA/FXAA, transparency, debug view modes (unlit, wireframe, material channels), orthographic and multiple cameras, UV tiling/offset, particles, LOD.
+* **Animation:** glTF skeletal skinning and clips, morph targets, crossfades/layers, animation events, tweening.
+* **Physics:** rigid bodies, primitive + mesh/convex/heightfield colliders, collision layers and masks, ray/shape casts and overlaps, contact points/normals/impulses, joints, character controller, render interpolation; deterministic.
+* **Audio:** spatial voices, streaming, mixer buses and effects, voice priority/stealing, pause with the game.
+* **Input:** keyboard, mouse, gamepads, action mapping with rebinding, text input.
+* **Game UI:** text, images, buttons, layout and DPI-correct scaling, custom fonts.
+* **Scenes & assets:** linked/nested prefabs, scene switching (sync/async) with persistent entities, asset hot reload and cache invalidation, import of external files.
+* **Scripting:** modules/imports, structs, enums/match, maps, typed messages between entities, actionable diagnostics, debugger.
+* **Gameplay services:** save games and settings (atomic, versioned), unscaled time, entity active flag, navigation/pathfinding.
+* **Shipping:** release export per OS, no console window on Windows, crash reports and log files, GPU surface-loss recovery, runtime window settings.
+
+## Quality process
+* Every change follows `AGENTS.md`: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, self-review.
+* **Persona reviews:** the editor is evaluated by independent reviewers role-playing different users (indie developer from Unity, technical artist from Unreal/Blender, beginner from Roblox/Scratch, Godot power user, level designer on a laptop). They drive the real GUI on a private virtual desktop (`tools/vdesk/vdesk.py`), are told only to do their job with the software, and report problems with screenshots and 1–10 scores. Work iterates until every persona is satisfied.
+* **Feature reviews:** each engine system is reviewed by an independent auditor against the parity checklist, with the tests they would require before trusting it.

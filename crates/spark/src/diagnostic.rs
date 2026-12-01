@@ -183,7 +183,14 @@ pub(crate) fn render_snippet(
         let _ = writeln!(out, "{pad} | {prefix}{}", "^".repeat(width));
     }
     for note in notes {
-        let _ = writeln!(out, "{pad} = note: {note}");
+        match note.strip_prefix("help: ") {
+            Some(help) => {
+                let _ = writeln!(out, "{pad} = help: {help}");
+            }
+            None => {
+                let _ = writeln!(out, "{pad} = note: {note}");
+            }
+        }
     }
     out
 }

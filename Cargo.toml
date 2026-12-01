@@ -5,6 +5,7 @@ members = [
     "crates/ember-renderer",
     "crates/ember-physics",
     "crates/ember-audio",
+    "crates/ember-animation",
     "crates/spark",
     "crates/ember-runtime",
     "crates/ember-editor",
@@ -14,6 +15,7 @@ default-members = [
     "crates/ember-renderer",
     "crates/ember-physics",
     "crates/ember-audio",
+    "crates/ember-animation",
     "crates/spark",
     "crates/ember-runtime",
     "crates/ember-editor",
@@ -33,13 +35,14 @@ ember-core = { path = "crates/ember-core" }
 ember-renderer = { path = "crates/ember-renderer" }
 ember-physics = { path = "crates/ember-physics" }
 ember-audio = { path = "crates/ember-audio" }
+ember-animation = { path = "crates/ember-animation" }
 spark = { path = "crates/spark", package = "spark-lang" }
 ember-runtime = { path = "crates/ember-runtime" }
 
 # Math / ECS / serialization
 glam = { version = "0.34", features = ["serde", "bytemuck"] }
 hecs = "0.11"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 ron = "0.12"
 
@@ -49,8 +52,9 @@ winit = "0.30"
 egui = { version = "0.37", features = ["default_fonts"] }
 egui-wgpu = { version = "0.37", features = ["winit"] }
 egui-winit = "0.37"
+egui_dock = { version = "0.22", features = ["serde"] }
 bytemuck = { version = "1", features = ["derive"] }
-gltf = { version = "1.4", features = ["names", "utils", "KHR_materials_emissive_strength", "KHR_lights_punctual"] }
+gltf = { version = "1.4", features = ["names", "utils", "extensions", "KHR_materials_emissive_strength", "KHR_lights_punctual", "KHR_texture_transform"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
 pollster = "1"
 
@@ -58,6 +62,9 @@ pollster = "1"
 rapier3d = "0.36"
 kira = "0.12"
 gilrs = "0.11"
+# The version kira decodes with (features unify with kira's): Ember's own
+# streaming decoder and audio file validation.
+symphonia = { version = "0.6", default-features = false }
 
 # Utilities
 log = "0.4"

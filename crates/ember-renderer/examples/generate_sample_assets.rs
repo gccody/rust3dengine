@@ -10,9 +10,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox/assets/models");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join("textured_crate.glb");
-    let glb = ember_renderer::samples::crate_glb()?;
-    std::fs::write(&path, &glb)?;
-    eprintln!("wrote {} ({} bytes)", path.display(), glb.len());
+    let assets = [
+        ("textured_crate.glb", ember_renderer::samples::crate_glb()?),
+        ("rigged_arm.glb", ember_renderer::samples::rigged_arm_glb()?),
+        ("morph_cube.glb", ember_renderer::samples::morph_cube_glb()?),
+    ];
+    for (name, glb) in assets {
+        let path = dir.join(name);
+        std::fs::write(&path, &glb)?;
+        eprintln!("wrote {} ({} bytes)", path.display(), glb.len());
+    }
     Ok(())
 }
