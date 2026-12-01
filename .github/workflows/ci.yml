@@ -8,6 +8,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Full debug info for the whole workspace outgrows the hosted runners' disk
+  # (the Linux linker died with SIGBUS when it ran out mid-link). Line tables
+  # keep backtraces readable; incremental caches are useless on fresh runners.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   lint:
