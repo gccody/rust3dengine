@@ -19,6 +19,18 @@ use crate::span::Span;
 /// height accepted by the parser.
 pub const MAX_NESTING: u32 = 128;
 
+/// A bitwise operator and its precedence (0 = loosest).
+fn bit_op(t: &TokenKind) -> Option<(BinaryOp, u8)> {
+    Some(match t {
+        TokenKind::Pipe => (BinaryOp::BitOr, 0),
+        TokenKind::Caret => (BinaryOp::BitXor, 1),
+        TokenKind::Amp => (BinaryOp::BitAnd, 2),
+        TokenKind::Shl => (BinaryOp::Shl, 3),
+        TokenKind::Shr => (BinaryOp::Shr, 3),
+        _ => return None,
+    })
+}
+
 /// `true` if the rightmost operand of `e` is a capitalised name (`P`,
 /// `util.P`): what a struct literal's type would be.
 fn ends_with_type_name(e: &Expr) -> bool {
@@ -1337,33 +1349,34 @@ impl Parser<'_> {
     /// Bitwise operators bind tighter than comparisons and looser than
     /// arithmetic, from loosest to tightest: `|`, `^`, `&`, `<< >>` (as in
     /// Rust, so `flags & MASK == 0` means `(flags & MASK) == 0`).
+    ///
+    /// Precedence climbing keeps the common case (no bitwise operator
+    /// after an operand) to a single token check.
     fn bitor_expr(&mut self) -> PResult<Expr> {
-        self.bit_level(0)
+        let lhs = self.add_expr()?;
+        if bit_op(self.peek()).is_none() {
+            return Ok(lhs);
+        }
+        self.bit_climb(lhs, 0)
     }
 
-    fn bit_level(&mut self, level: u8) -> PResult<Expr> {
-        let next = |p: &mut Self| {
-            if level == 3 {
-                p.add_expr()
-            } else {
-                p.bit_level(level + 1)
-            }
-        };
-        let mut lhs = next(self)?;
-        loop {
-            let op = match (level, self.peek()) {
-                (0, TokenKind::Pipe) => BinaryOp::BitOr,
-                (1, TokenKind::Caret) => BinaryOp::BitXor,
-                (2, TokenKind::Amp) => BinaryOp::BitAnd,
-                (3, TokenKind::Shl) => BinaryOp::Shl,
-                (3, TokenKind::Shr) => BinaryOp::Shr,
-                _ => return Ok(lhs),
-            };
+    /// Folds bitwise operators of precedence `min` or higher into `lhs`.
+    /// Recursion is bounded by the four precedence levels.
+    fn bit_climb(&mut self, mut lhs: Expr, min: u8) -> PResult<Expr> {
+        while let Some((op, prec)) = bit_op(self.peek())
+            && prec >= min
+        {
             self.bump();
             self.skip_newlines();
-            let rhs = next(self)?;
+            let mut rhs = self.add_expr()?;
+            while let Some((_, next)) = bit_op(self.peek())
+                && next > prec
+            {
+                rhs = self.bit_climb(rhs, prec + 1)?;
+            }
             lhs = self.binary(op, lhs, rhs)?;
         }
+        Ok(lhs)
     }
 
     fn add_expr(&mut self) -> PResult<Expr> {
