@@ -936,6 +936,19 @@ where
             "{label}: {targets} morph targets (limit {MAX_MORPH_TARGETS})"
         )));
     }
+    for (i, target) in primitive.morph_targets().enumerate() {
+        for accessor in [target.positions(), target.normals(), target.tangents()]
+            .into_iter()
+            .flatten()
+        {
+            if accessor.count() != count {
+                return Err(RenderError::Gltf(format!(
+                    "{label}: morph target {i} has {} elements but POSITION has {count}",
+                    accessor.count()
+                )));
+            }
+        }
+    }
     // Raw colors, joints and weights (two sets) plus the skin stream, and per morph target
     // raw + stored position and normal deltas.
     let extra = 16 + 2 * (8 + 16) + 24 + targets as u64 * 4 * 12;
@@ -2152,6 +2165,35 @@ mod tests {
         assert_eq!(t.offset, Vec2::ZERO);
         assert_eq!(t.rotation, 1.0);
         assert_eq!(t.scale, Vec2::ONE);
+    }
+
+    #[test]
+    fn oversized_morph_target_accessors_are_rejected_before_reading() {
+        // POSITION has 3 elements; the morph target claims a billion (sparse, no data).
+        let mut bin: Vec<u8> = Vec::new();
+        for c in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        for c in [0.0f32; 3] {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "buffers":[{{"byteLength":{len},"uri":"data:application/octet-stream;base64,{b64}"}}],
+            "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":4}},
+                {{"buffer":0,"byteOffset":40,"byteLength":12}}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+                {{"componentType":5126,"count":1000000000,"type":"VEC3","min":[0,0,0],"max":[0,0,0],
+                  "sparse":{{"count":1,"indices":{{"bufferView":1,"componentType":5125}},"values":{{"bufferView":2}}}}}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"targets":[{{"POSITION":1}}]}}]}}]}}"#,
+            len = bin.len(),
+            b64 = crate::glb::encode_base64(&bin)
+        );
+        let start = std::time::Instant::now();
+        let err = parse_gltf(json.as_bytes(), &no_loader).unwrap_err();
+        assert!(err.to_string().contains("morph target 0"), "{err}");
+        assert!(start.elapsed().as_secs() < 2);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use ember_core::{AnimationEvent, Animator, EntityId, MorphWeights};
 use ember_renderer::MAX_MORPH_TARGETS;
 use spark::{HostRegistry, Type, Value};
 
-use crate::animation::{MAX_SPEED, blend_mode, clip_index, ensure_runtime, with_runtime};
+use crate::animation::{MAX_SPEED, blend_mode, clip_index, with_runtime};
 use crate::state::GameState;
 
 /// Name of the script hook called when playback crosses an animation event.
@@ -427,8 +427,7 @@ fn register_settings(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 return Err(format!("event time must be >= 0, got {time}"));
             }
             alive(s, id)?;
-            // Validate the clip name against the source while we are at it.
-            ensure_runtime(s, id)?;
+            // The clip must exist in the animator's source.
             with_runtime(s, id, |runtime, _| clip_index(runtime, &clip).map(|_| ()))?;
             let full = s
                 .world

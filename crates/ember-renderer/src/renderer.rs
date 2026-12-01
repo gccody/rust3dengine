@@ -1436,6 +1436,8 @@ impl Renderer {
             let (local, deformed) = match (&mesh.deform, item.deform) {
                 (Some(deform), Some(_)) => {
                     match Self::prepare_deform(frame, item, deform, aabb, scratch) {
+                        // Nothing to skin or morph (e.g. an empty palette): rigid.
+                        Some((_, [_, 0, _, 0])) => (aabb, false),
                         Some((bounds, words)) => {
                             gpu_draw.deform = words;
                             (bounds, true)
