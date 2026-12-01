@@ -43,37 +43,143 @@ pub struct MeshGeometry {
 
 /// Supplies mesh geometry for mesh colliders.
 ///
-/// Implemented by the runtime on top of its asset loading; the physics
-/// caches the shapes it builds, so a provider is asked at most once per
-/// mesh and scale.
+/// Implemented by the runtime on top of its asset loading. The physics
+/// caches the shapes it builds (see [`MAX_CACHED_MESH_ELEMENTS`]), so a
+/// provider is asked again only when a shape has to be rebuilt.
 pub trait MeshProvider {
     /// The geometry of `source` (one glTF node with all its primitives, or a
     /// primitive mesh), or a human-readable reason it is unavailable.
     fn mesh(&self, source: &MeshSource) -> Result<Arc<MeshGeometry>, String>;
+
+    /// Forgets any geometry the provider cached (e.g. after mesh assets
+    /// changed on disk). The default does nothing.
+    fn clear(&self) {}
 }
 
-/// Cache key of a mesh-derived shape: shapes depend on the mesh, the kind
-/// of shape and the exact scale.
+/// Mesh shapes are built at the entity's scale rounded to steps of this
+/// ratio (1%), so an animated scale rebuilds (and caches) a shape only every
+/// 1% instead of every frame.
+pub const MESH_SCALE_STEP: f32 = 1.01;
+
+/// Budget of the mesh shape cache in elements (triangles of triangle
+/// meshes, points of convex hulls). Shapes no collider uses any more are
+/// evicted, least recently used first, when the budget is exceeded; shapes in
+/// use are never evicted, so live colliders are unaffected.
+pub const MAX_CACHED_MESH_ELEMENTS: usize = 256 * 1024;
+
+/// The 1%-step bucket of each scale component (see [`MESH_SCALE_STEP`]).
+pub(crate) fn scale_bucket(scale: Vec3) -> [i32; 3] {
+    let s = sanitize_scale(scale);
+    let step = MESH_SCALE_STEP.ln();
+    [s.x, s.y, s.z].map(|v| (v.ln() / step).round() as i32)
+}
+
+/// The scale a bucket stands for.
+pub(crate) fn bucket_scale(bucket: [i32; 3]) -> Vec3 {
+    let [x, y, z] = bucket.map(|b| MESH_SCALE_STEP.powi(b));
+    Vec3::new(x, y, z)
+}
+
+/// Cache key of a mesh-derived shape: the mesh, the kind of shape and the
+/// scale bucket.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MeshShapeKey {
     pub(crate) convex: bool,
     pub(crate) source: MeshSource,
-    pub(crate) scale: [u32; 3],
+    pub(crate) bucket: [i32; 3],
 }
 
 impl MeshShapeKey {
-    pub(crate) fn new(convex: bool, source: &MeshSource, scale: Vec3) -> Self {
-        let s = scale.abs();
+    pub(crate) fn new(convex: bool, source: &MeshSource, bucket: [i32; 3]) -> Self {
         Self {
             convex,
             source: source.clone(),
-            scale: [s.x.to_bits(), s.y.to_bits(), s.z.to_bits()],
+            bucket,
         }
     }
 }
 
-/// Built mesh shapes shared by every collider using the same mesh and scale.
-pub(crate) type ShapeCache = HashMap<MeshShapeKey, SharedShape>;
+#[derive(Debug)]
+struct CacheEntry {
+    shape: SharedShape,
+    elements: usize,
+    last_used: u64,
+}
+
+/// Built mesh shapes shared by every collider using the same mesh, kind and
+/// scale bucket, bounded by [`MAX_CACHED_MESH_ELEMENTS`].
+#[derive(Debug, Default)]
+pub(crate) struct ShapeCache {
+    entries: HashMap<MeshShapeKey, CacheEntry>,
+    elements: usize,
+    clock: u64,
+}
+
+impl ShapeCache {
+    /// A cached shape (marks it as recently used).
+    pub(crate) fn get(&mut self, key: &MeshShapeKey) -> Option<SharedShape> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(key).map(|e| {
+            e.last_used = clock;
+            e.shape.clone()
+        })
+    }
+
+    /// Adds a shape of `elements` triangles or points, then evicts unused
+    /// shapes while the cache is over budget.
+    pub(crate) fn insert(&mut self, key: MeshShapeKey, shape: SharedShape, elements: usize) {
+        self.clock += 1;
+        if let Some(old) = self.entries.insert(
+            key,
+            CacheEntry {
+                shape,
+                elements,
+                last_used: self.clock,
+            },
+        ) {
+            self.elements -= old.elements;
+        }
+        self.elements += elements;
+        self.trim(MAX_CACHED_MESH_ELEMENTS);
+    }
+
+    /// Evicts shapes no collider holds, least recently used first, until at
+    /// most `budget` elements remain (or only shapes in use are left).
+    pub(crate) fn trim(&mut self, budget: usize) {
+        while self.elements > budget {
+            // Only the cache holds an unused shape.
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, e)| Arc::strong_count(&e.shape.0) == 1)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(key) = victim else {
+                return;
+            };
+            if let Some(e) = self.entries.remove(&key) {
+                self.elements -= e.elements;
+            }
+        }
+    }
+
+    /// Number of cached shapes.
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Elements (triangles or points) of all cached shapes.
+    pub(crate) fn elements(&self) -> usize {
+        self.elements
+    }
+
+    /// Forgets every cached shape.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.elements = 0;
+    }
+}
 
 /// A primitive collider shape scaled by the entity's world scale.
 ///
@@ -391,23 +497,52 @@ mod tests {
     }
 
     #[test]
-    fn shape_keys_distinguish_kind_mesh_and_scale() {
+    fn shape_keys_distinguish_kind_mesh_and_scale_bucket() {
         let a = MeshSource::Gltf {
             path: "a.glb".into(),
             node: 0,
         };
-        let k = MeshShapeKey::new(false, &a, Vec3::ONE);
-        assert_eq!(k, MeshShapeKey::new(false, &a, Vec3::ONE));
-        assert_eq!(
-            k,
-            MeshShapeKey::new(false, &a, -Vec3::ONE),
-            "mirrored scale"
-        );
-        assert_ne!(k, MeshShapeKey::new(true, &a, Vec3::ONE));
-        assert_ne!(k, MeshShapeKey::new(false, &a, Vec3::splat(2.0)));
+        let one = scale_bucket(Vec3::ONE);
+        assert_eq!(one, [0, 0, 0]);
+        assert_eq!(scale_bucket(-Vec3::ONE), one, "mirrored scale");
+        assert_eq!(scale_bucket(Vec3::splat(1.004)), one, "within 1%");
+        assert_ne!(scale_bucket(Vec3::splat(1.006)), one);
+        assert!(bucket_scale(scale_bucket(Vec3::splat(2.0))).abs_diff_eq(Vec3::splat(2.0), 0.02));
+        let k = MeshShapeKey::new(false, &a, one);
+        assert_ne!(k, MeshShapeKey::new(true, &a, one));
         assert_ne!(
             k,
-            MeshShapeKey::new(false, &MeshSource::default(), Vec3::ONE)
+            MeshShapeKey::new(false, &a, scale_bucket(Vec3::splat(2.0)))
         );
+        assert_ne!(k, MeshShapeKey::new(false, &MeshSource::default(), one));
+    }
+
+    #[test]
+    fn cache_evicts_unused_shapes_over_budget() {
+        let mut cache = ShapeCache::default();
+        let key = |i: i32| MeshShapeKey::new(false, &MeshSource::default(), [i, 0, 0]);
+        let held = SharedShape::ball(1.0);
+        cache.insert(key(0), held.clone(), MAX_CACHED_MESH_ELEMENTS / 2);
+        for i in 1..10 {
+            cache.insert(key(i), SharedShape::ball(1.0), MAX_CACHED_MESH_ELEMENTS / 4);
+            assert!(cache.elements() <= MAX_CACHED_MESH_ELEMENTS);
+        }
+        // The shape still in use survived; the oldest unused ones went.
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_none());
+        assert!(cache.get(&key(9)).is_some());
+        assert_eq!(cache.len(), 3);
+        // Shapes in use are never evicted, even over budget.
+        drop(held);
+        let mut all = ShapeCache::default();
+        let kept: Vec<SharedShape> = (0..5).map(|_| SharedShape::ball(1.0)).collect();
+        for (i, s) in kept.iter().enumerate() {
+            all.insert(key(i as i32), s.clone(), MAX_CACHED_MESH_ELEMENTS);
+        }
+        assert_eq!(all.len(), 5);
+        drop(kept);
+        all.trim(0);
+        assert_eq!(all.len(), 0);
+        assert_eq!(all.elements(), 0);
     }
 }

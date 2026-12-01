@@ -38,11 +38,15 @@ dependencies. Lower layers never know about higher ones.
 ## Data flow of one frame (`Simulation::frame`)
 
 1. `Time::advance(real_dt)` (clamped, scaled).
-2. Fixed steps (`FixedStepper`, default 60 Hz): global transforms →
-   `Physics::sync_from_world` → `Physics::step` → `Physics::write_back` →
+2. Fixed steps (`FixedStepper`, default 60 Hz): `on_fixed_update(dt)` →
+   global transforms → `Physics::sync_from_world` (pose/velocity edits, then
+   queued forces and impulses) → `Physics::step` → `Physics::write_back` →
    physics diagnostics logged → collision events dispatched to
    `on_collision` / `on_collision_end`, impacts to `on_contact`, broken
-   joints to `on_joint_break` → `on_fixed_update(dt)`.
+   joints to `on_joint_break`. Scripts run *before* the step they drive (as
+   in Unity), so the write-back is the last word on every pose and kinematic
+   bodies and characters moved in `on_fixed_update` are interpolated like
+   dynamic ones.
 3. Global transforms → `Physics::update_interpolation(fixed_alpha)` stores
    each body's render pose (`InterpolatedPose`) → `on_update(dt)` for every
    script instance (stable entity-id order).
@@ -84,9 +88,19 @@ real simulated `Transform`.
   CPU glTF importer (`physics_meshes.rs`). Built shapes are cached by (mesh,
   kind, exact scale) and shared by every collider using them. Invalid data
   never panics: the collider is left out and a diagnostic is logged once.
-* **Joints** are rapier impulse joints whose frames are computed from the
-  bodies' poses when the joint is (re)built; a missing body leaves the joint
-  dormant, a broken one is removed from the entity.
+* **In-place edits.** Authored changes to a body or collider are applied
+  with rapier setters (only the fields that changed); a collider is only
+  re-created when it moves to another body. Contacts and sensor overlaps
+  therefore survive edits without spurious events. Mesh shapes are built at
+  the scale rounded to 1% steps and cached in an LRU cache bounded by
+  `MAX_CACHED_MESH_ELEMENTS` (shapes in use are never evicted); the cache
+  and the provider's geometry are dropped on scene changes.
+* **Joints** are rapier impulse joints whose frames are computed once, from
+  the bodies' poses when the joint first appears, and stored; motor, limit,
+  spring and break edits update the running joint in place. A missing body
+  leaves the joint dormant (it resumes with the same frames), a broken one
+  is removed from the entity. Break checks use the last substep's impulses
+  divided by the substep length.
 * **Character controller.** `move_and_slide` resolves the motion
   immediately against the current collision world (walk, then fall, then
   slide down steep slopes) and writes the entity's `Transform`; its
