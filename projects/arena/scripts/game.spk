@@ -1,0 +1,258 @@
+// Cinderfall Arena - game flow: waves, spawning, score, pause, game over.
+//
+// States: 0 warm-up, 1 wave in progress, 2 intermission, 3 game over.
+// Each wave queues a mix of enemy kinds that spawn one by one at spawn
+// points away from the player; the wave ends when the queue is empty and no
+// enemy is left. Enemies award score themselves (they add to `score`).
+export var waves_enabled: bool = true
+export var wave: int = 0
+export var score: int = 0
+export var kills: int = 0
+export var state: int = 0
+export var paused: bool = false
+export var game_over: bool = false
+export var enemies_alive: int = 0
+export var queued: int = 0
+export var warmup: float = 3.0
+export var intermission: float = 5.0
+export var spawned: int = 0
+
+let HUSK = 0
+let WISP = 1
+let BRUTE = 2
+
+var player: entity
+var queue: [int]
+var spawn_t = 0.0
+var timer = 0.0
+var banner = ""
+var banner_t = 0.0
+var spawns: [entity]
+var air_spawns: [entity]
+var survived = 0.0
+var over_t = 0.0
+
+fn on_start() {
+    player = world.find("Player")
+    spawns = world.find_all("spawn")
+    air_spawns = world.find_all("spawn_air")
+    timer = warmup
+    show_banner("CINDERFALL ARENA", 3.0)
+}
+
+fn show_banner(text: str, seconds: float) {
+    banner = text
+    banner_t = seconds
+}
+
+fn build_wave(n: int) {
+    queue.clear()
+    let husks = 3 + n * 2
+    let wisps = math.max(0, n - 1) + n / 3
+    var brutes = 0
+    if n >= 3 {
+        brutes = (n - 1) / 2
+    }
+    // Interleave kinds so every wave mixes melee and ranged pressure.
+    var h = husks
+    var w = wisps
+    var b = brutes
+    while h + w + b > 0 {
+        if h > 0 {
+            queue.push(HUSK)
+            h -= 1
+        }
+        if h > 0 {
+            queue.push(HUSK)
+            h -= 1
+        }
+        if w > 0 {
+            queue.push(WISP)
+            w -= 1
+        }
+        if b > 0 {
+            queue.push(BRUTE)
+            b -= 1
+        }
+    }
+}
+
+fn start_wave() {
+    wave += 1
+    build_wave(wave)
+    state = 1
+    spawn_t = 0.5
+    show_banner("WAVE " + str(wave), 2.5)
+    audio.play("assets/audio/wave_start.wav")
+}
+
+/// A spawn point far enough from the player (prefers ones out of view).
+fn pick_spawn(points: [entity]) -> vec3 {
+    if points.len() == 0 {
+        return vec3(0, 6, -20)
+    }
+    var pp = vec3(0, 0, 0)
+    if player.valid() {
+        pp = player.world_position
+    }
+    var best = points[0].world_position
+    var best_score = -1000.0
+    for i in 0..points.len() {
+        let p = points[i].world_position
+        var s = math.min(p.distance(pp), 30.0) + math.random() * 12.0
+        if p.distance(pp) < 9.0 {
+            s -= 100.0
+        }
+        if camera.is_visible(p) {
+            s -= 6.0
+        }
+        if s > best_score {
+            best_score = s
+            best = p
+        }
+    }
+    return best
+}
+
+fn spawn_enemy(kind: int) {
+    var path = "prefabs/husk.prefab.ron"
+    var pos = vec3(0, 0, 0)
+    if kind == WISP {
+        path = "prefabs/wisp.prefab.ron"
+        pos = pick_spawn(air_spawns)
+    } else {
+        if kind == BRUTE {
+            path = "prefabs/brute.prefab.ron"
+        }
+        pos = pick_spawn(spawns)
+    }
+    let e = world.instantiate(path, pos)
+    // Escalation: tougher, faster and more accurate enemies every wave.
+    // (Fields of a not-yet-started script can be written but only read back
+    // if the prefab overrides them, so the enemy applies `wave` itself.)
+    e.set_int("wave", wave)
+    let portal = world.instantiate("prefabs/portal.prefab.ron", vec3(pos.x, pos.y - 1.0, pos.z))
+    portal.set_float("life", 0.7)
+    portal.set_float("end_scale", 0.2)
+    let f = world.instantiate("prefabs/flash.prefab.ron", pos)
+    f.set_float("life", 0.3)
+    f.set_float("end_scale", 5.0)
+    audio.play_at("assets/audio/spawn.wav", pos)
+    spawned += 1
+}
+
+fn on_update(dt: float) {
+    enemies_alive = world.find_all("enemy").len()
+    queued = queue.len()
+
+    // Pause toggle (Escape); clicking resumes and re-locks the cursor.
+    if not game_over {
+        if input.key_pressed("Escape") {
+            paused = not paused
+            if paused {
+                time.set_scale(0.0)
+                input.lock_cursor(false)
+            } else {
+                time.set_scale(1.0)
+                input.lock_cursor(true)
+            }
+        } else if paused and input.mouse_pressed(0) {
+            paused = false
+            time.set_scale(1.0)
+            input.lock_cursor(true)
+        }
+    }
+
+    if not game_over and player.valid() and player.get_bool("dead") {
+        game_over = true
+        state = 3
+        over_t = 0.0
+        time.set_scale(1.0)
+        paused = false
+        audio.play("assets/audio/game_over.wav")
+    }
+    if game_over {
+        over_t += dt
+        if over_t > 0.8 and (input.key_pressed("R") or input.key_pressed("Enter")) {
+            time.set_scale(1.0)
+            scene.load("scenes/arena.scene.ron")
+        }
+        draw_hud()
+        return
+    }
+    if not paused {
+        survived += dt
+    }
+    banner_t = math.max(0.0, banner_t - dt)
+
+    if waves_enabled {
+        if state == 0 or state == 2 {
+            timer -= dt
+            if timer <= 0.0 {
+                start_wave()
+            }
+        } else if state == 1 {
+            spawn_t -= dt
+            if queue.len() > 0 and spawn_t <= 0.0 and enemies_alive < 14 {
+                spawn_enemy(queue.remove(0))
+                spawn_t = math.max(0.35, 1.3 - float(wave) * 0.1)
+            }
+            // Count again: an enemy may have spawned this very frame.
+            if queue.len() == 0 and world.find_all("enemy").len() == 0 {
+                let bonus = 250 * wave
+                score += bonus
+                state = 2
+                timer = intermission
+                show_banner("WAVE " + str(wave) + " CLEARED  +" + str(bonus), 3.0)
+                audio.play("assets/audio/wave_clear.wav")
+            }
+        }
+    }
+    draw_hud()
+}
+
+fn draw_hud() {
+    let sz = ui.screen_size()
+    let s = sz.y / 720.0
+    let c = sz * 0.5
+    let warm = vec3(1.0, 0.6, 0.25)
+    let pale = vec3(0.92, 0.88, 0.82)
+
+    if not game_over and not paused {
+        // Top bar: score left, wave centre, kills right.
+        ui.rect(vec2(c.x - 120.0 * s, 10.0 * s), vec2(240.0 * s, 52.0 * s), vec3(0.03, 0.01, 0.01), 0.55)
+        ui.text_centered("WAVE " + str(math.max(1, wave)), vec2(c.x, 14.0 * s), 26.0 * s, warm)
+        var sub = ""
+        if state == 1 {
+            sub = str(enemies_alive + queue.len()) + " HOSTILES"
+        } else if state == 2 or state == 0 {
+            sub = "NEXT WAVE IN " + str(int(math.ceil(timer)))
+        }
+        ui.text_centered(sub, vec2(c.x, 42.0 * s), 14.0 * s, pale)
+        ui.text("SCORE", vec2(28.0 * s, 16.0 * s), 14.0 * s, vec3(0.7, 0.65, 0.6))
+        ui.text(str(score), vec2(28.0 * s, 32.0 * s), 30.0 * s, pale)
+        ui.text_right("KILLS", vec2(sz.x - 28.0 * s, 16.0 * s), 14.0 * s, vec3(0.7, 0.65, 0.6))
+        ui.text_right(str(kills), vec2(sz.x - 28.0 * s, 32.0 * s), 30.0 * s, pale)
+        if banner_t > 0.0 {
+            let k = math.min(1.0, banner_t * 2.0)
+            ui.text_centered(banner, vec2(c.x, sz.y * 0.28), 46.0 * s, warm * k)
+        }
+    }
+    if paused {
+        ui.rect(vec2(0, 0), sz, vec3(0.02, 0.01, 0.01), 0.6)
+        ui.text_centered("PAUSED", vec2(c.x, sz.y * 0.38), 56.0 * s, warm)
+        ui.text_centered("Click or press Escape to resume", vec2(c.x, sz.y * 0.5), 20.0 * s, pale)
+    }
+    if game_over {
+        let a = math.min(0.75, over_t * 0.8)
+        ui.rect(vec2(0, 0), sz, vec3(0.05, 0.0, 0.0), a)
+        let k = math.min(1.0, over_t * 1.5)
+        ui.text_centered("YOU HAVE FALLEN", vec2(c.x, sz.y * 0.3), 60.0 * s, vec3(1.0, 0.3, 0.15) * k)
+        ui.text_centered("WAVE " + str(wave) + "   SCORE " + str(score) + "   KILLS " + str(kills),
+            vec2(c.x, sz.y * 0.45), 24.0 * s, pale * k)
+        ui.text_centered("SURVIVED " + str(int(survived)) + " S", vec2(c.x, sz.y * 0.51), 18.0 * s, pale * k)
+        if over_t > 0.8 {
+            ui.text_centered("Press R to rise again", vec2(c.x, sz.y * 0.62), 22.0 * s, warm)
+        }
+    }
+}

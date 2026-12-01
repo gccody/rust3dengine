@@ -1,0 +1,60 @@
+// Generic short-lived effect: moves ballistically, grows or shrinks and
+// fades its emissive color and light, then destroys itself. Spawners set
+// the fields right after `world.instantiate` (before `on_start` runs).
+export var life: float = 0.3
+export var velocity: vec3 = vec3(0, 0, 0)
+export var gravity: float = 0.0
+export var drag: float = 0.0
+// Scale multiplier reached at the end of life (1 = constant, 0 = shrink away).
+export var end_scale: float = 0.0
+export var fade: bool = true
+export var spin: float = 0.0
+
+var t = 0.0
+var base_scale = vec3(1, 1, 1)
+var base_emissive = vec3(0, 0, 0)
+var base_light = 0.0
+var has_mesh = false
+var has_light = false
+
+fn on_start() {
+    base_scale = self.scale
+    has_mesh = self.has_component("mesh_renderer")
+    has_light = self.has_component("point_light")
+    if has_mesh {
+        base_emissive = self.emissive
+    }
+    if has_light {
+        base_light = self.light_intensity
+    }
+    if life <= 0.0 {
+        life = 0.01
+    }
+}
+
+fn on_update(dt: float) {
+    t += dt
+    if t >= life {
+        world.destroy(self)
+        return
+    }
+    let k = t / life
+    if velocity.length_squared() > 0.0 or gravity != 0.0 {
+        velocity.y -= gravity * dt
+        velocity = velocity * math.max(0.0, 1.0 - drag * dt)
+        self.position += velocity * dt
+    }
+    self.scale = base_scale * math.lerp(1.0, end_scale, k)
+    if spin != 0.0 {
+        self.rotation = self.rotation * quat.from_euler(spin * dt, spin * 0.7 * dt, 0.0)
+    }
+    if fade {
+        let f = 1.0 - k
+        if has_mesh {
+            self.emissive = base_emissive * f * f
+        }
+        if has_light {
+            self.light_intensity = base_light * f * f
+        }
+    }
+}

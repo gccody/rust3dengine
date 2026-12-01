@@ -1,0 +1,65 @@
+// Drone bolt: slow sensor projectile. Sweeps a ray ahead every fixed step;
+// damages the player (or any damageable it hits), sparks on walls.
+export var owner: entity
+export var damage: float = 10.0
+export var life: float = 5.0
+
+var t = 0.0
+var done = false
+
+fn burst(p: vec3) {
+    for i in 0..6 {
+        let s = world.instantiate("prefabs/bluespark.prefab.ron", p)
+        let r = vec3(math.random_range(-1.0, 1.0), math.random_range(-0.5, 1.0), math.random_range(-1.0, 1.0))
+        s.set_vec3("velocity", r * math.random_range(2.0, 6.0))
+        s.set_float("gravity", 10.0)
+        s.set_float("life", math.random_range(0.15, 0.35))
+    }
+    audio.play_at("assets/audio/bolt_impact.wav", p)
+}
+
+fn hit(other: entity, p: vec3) {
+    if done {
+        return
+    }
+    done = true
+    if other.valid() and (other.has_tag("player") or other.has_tag("damageable")) {
+        other.set_float("pending_damage", other.get_float("pending_damage") + damage)
+        other.set_vec3("damage_from", p - self.velocity.normalized() * 3.0)
+    }
+    burst(p)
+    world.destroy(self)
+}
+
+fn on_fixed_update(dt: float) {
+    if done {
+        return
+    }
+    t += dt
+    if t > life {
+        done = true
+        world.destroy(self)
+        return
+    }
+    let v = self.velocity
+    let speed = v.length()
+    if speed < 0.1 {
+        return
+    }
+    let p = self.position
+    if physics.raycast_from(owner, p, v, speed * dt + 0.2) {
+        let other = physics.hit_entity()
+        if not other.has_tag("enemy") {
+            hit(other, physics.hit_point())
+        }
+    }
+}
+
+fn on_collision(other: entity) {
+    if done or other == owner or not other.valid() {
+        return
+    }
+    if other.has_tag("player") {
+        hit(other, self.position)
+    }
+}

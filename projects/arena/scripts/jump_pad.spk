@@ -1,0 +1,46 @@
+// Jump pad: a sensor that launches dynamic bodies (the player, enemies,
+// crates) with a fixed velocity. The glowing core pulses after a launch.
+export var launch: vec3 = vec3(0, 12, 0)
+export var launches: int = 0
+
+var glow: entity
+var glow0 = vec3(0, 0, 0)
+var pulse = 0.0
+var t = 0.0
+
+fn on_start() {
+    // The pad's core is a separate visual entity tagged "pad_glow" at the
+    // same spot.
+    let mine = self.world_position
+    for g in world.find_all("pad_glow") {
+        let p = g.world_position
+        if vec3(p.x - mine.x, 0, p.z - mine.z).length() < 0.5 {
+            glow = g
+        }
+    }
+    if glow.valid() {
+        glow0 = glow.emissive
+    }
+    t = mine.x * 0.3
+}
+
+fn on_collision(other: entity) {
+    if not other.valid() or not other.has_component("rigid_body") {
+        return
+    }
+    if other.has_tag("projectile") or other.has_tag("drone") {
+        return
+    }
+    other.velocity = launch
+    launches += 1
+    pulse = 1.0
+    audio.play_at("assets/audio/jump_pad.wav", self.world_position)
+}
+
+fn on_update(dt: float) {
+    t += dt
+    pulse = math.max(0.0, pulse - dt * 2.0)
+    if glow.valid() {
+        glow.emissive = glow0 * (0.8 + 0.2 * math.sin(t * 4.0) + pulse * 2.5)
+    }
+}
