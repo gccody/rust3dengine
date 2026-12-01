@@ -1,0 +1,711 @@
+//! Linked prefabs in the GUI: the inspector's prefab bar (which prefab an
+//! entity comes from, its overrides, apply/revert/unpack), the per-component
+//! override strips, hierarchy colouring and the prefab edit-mode banner.
+//!
+//! All operations go through [`EditorCore`] (one undo step each, prefab files
+//! included), so the GUI never edits prefab files itself. Listing overrides
+//! diffs the instance against its prefab, so the result is cached for a
+//! fraction of a second instead of being recomputed every frame.
+
+use egui::{Color32, RichText, Ui};
+use ember_runtime::core::prefab::{OverrideInfo, OverrideKind, PrefabMembership};
+use ember_runtime::core::{ComponentKind, EntityId, glam};
+
+use super::commands;
+use super::icons;
+use super::state::{Dialog, PendingAction, UiState};
+use super::theme::PALETTE;
+use super::widgets;
+use crate::core::EditorCore;
+
+/// How long (seconds) a listed set of overrides is reused.
+const OVERRIDE_CACHE_SECONDS: f64 = 0.3;
+
+/// Cached overrides of the selected instance.
+#[derive(Debug, Default)]
+pub struct PrefabUi {
+    cache: Option<OverrideCache>,
+}
+
+#[derive(Debug)]
+struct OverrideCache {
+    root: EntityId,
+    time: f64,
+    overrides: Vec<OverrideInfo>,
+}
+
+impl PrefabUi {
+    /// Forgets the cached overrides (after an operation changed them).
+    pub fn invalidate(&mut self) {
+        self.cache = None;
+    }
+}
+
+/// A prefab operation requested by a widget, performed after drawing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PrefabAction {
+    /// Open the prefab for editing.
+    Open(String),
+    /// Show the prefab file in the Assets panel.
+    Reveal(String),
+    /// Select the instance root.
+    SelectRoot(EntityId),
+    /// Apply overrides to the prefab (`key`/`component` narrow the set).
+    Apply {
+        /// An entity of the instance.
+        id: EntityId,
+        /// Prefab entity key.
+        key: Option<String>,
+        /// Component.
+        component: Option<ComponentKind>,
+    },
+    /// Revert overrides (same selection as `Apply`).
+    Revert {
+        /// An entity of the instance.
+        id: EntityId,
+        /// Prefab entity key.
+        key: Option<String>,
+        /// Component.
+        component: Option<ComponentKind>,
+    },
+    /// Apply every visible override (see [`visible_overrides`]).
+    ApplyAll(EntityId),
+    /// Revert every visible override.
+    RevertAll(EntityId),
+    /// Break the link (`completely`: nested prefabs too).
+    Unpack {
+        /// The instance root.
+        id: EntityId,
+        /// Also unpack nested instances.
+        completely: bool,
+    },
+}
+
+/// The instance `id` belongs to, if any.
+pub fn membership(core: &EditorCore, id: EntityId) -> Option<PrefabMembership> {
+    core.prefab_info(id)
+}
+
+/// The overrides of the instance rooted at `root` (cached briefly).
+pub fn overrides(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    root: EntityId,
+    now: f64,
+) -> Vec<OverrideInfo> {
+    if core.is_playing() {
+        return Vec::new();
+    }
+    if let Some(c) = &ui.prefab.cache
+        && c.root == root
+        && now - c.time < OVERRIDE_CACHE_SECONDS
+        && now >= c.time
+    {
+        return c.overrides.clone();
+    }
+    let list = core.prefab_overrides(root).unwrap_or_default();
+    let list = visible_overrides(list, root, core.active_world());
+    ui.prefab.cache = Some(OverrideCache {
+        root,
+        time: now,
+        overrides: list.clone(),
+    });
+    list
+}
+
+/// Where an instance is placed (its root's position and rotation) is
+/// naturally different for every instance, so — as in other engines — it is
+/// not presented as an override, and "apply/revert all" leave it alone.
+pub fn visible_overrides(
+    list: Vec<OverrideInfo>,
+    root: EntityId,
+    world: &ember_runtime::core::World,
+) -> Vec<OverrideInfo> {
+    list.into_iter()
+        .filter_map(|mut o| {
+            if o.entity != Some(root) || o.component.as_deref() != Some("transform") {
+                return Some(o);
+            }
+            match &mut o.kind {
+                // The prefab root has no transform of its own: only a
+                // non-unit scale is a real change.
+                OverrideKind::Added => world
+                    .get::<ember_runtime::core::Transform>(root)
+                    .filter(|t| t.scale != glam::Vec3::ONE)
+                    .map(|_| OverrideInfo {
+                        kind: OverrideKind::Modified {
+                            fields: vec!["scale".to_string()],
+                        },
+                        ..o
+                    }),
+                OverrideKind::Modified { fields } => {
+                    fields.retain(|f| f != "translation" && f != "rotation");
+                    (!fields.is_empty()).then_some(o)
+                }
+                _ => Some(o),
+            }
+        })
+        .collect()
+}
+
+/// File name of a prefab path, for compact labels.
+pub fn short_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A one-line description of an override, e.g. `Transform: position, rotation`.
+pub fn describe(o: &OverrideInfo) -> String {
+    let what = o
+        .component
+        .as_deref()
+        .map(component_title)
+        .unwrap_or_default();
+    match &o.kind {
+        OverrideKind::Modified { fields } => {
+            let fields: Vec<&str> = fields
+                .iter()
+                .map(|f| if f.is_empty() { "value" } else { f.as_str() })
+                .collect();
+            format!("{what}: {}", fields.join(", "))
+        }
+        OverrideKind::Added => format!("{what} added"),
+        OverrideKind::Removed => format!("{what} removed"),
+        OverrideKind::EntityRemoved => "entity deleted".to_string(),
+        OverrideKind::EntityAdded => "entity added".to_string(),
+    }
+}
+
+/// Human title of a component name (`rigid_body` → `Rigid Body`).
+fn component_title(name: &str) -> String {
+    name.split('_')
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().chain(c).collect::<String>(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The prefab bar in the inspector header. Returns the requested actions.
+pub fn inspector_bar(
+    u: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    id: EntityId,
+    m: &PrefabMembership,
+) -> Vec<PrefabAction> {
+    let mut actions = Vec::new();
+    let now = u.input(|i| i.time);
+    let list = overrides(core, ui, m.root, now);
+    let playing = core.is_playing();
+    egui::Frame::new()
+        .fill(PALETTE.prefab.gamma_multiply(0.14))
+        .stroke(egui::Stroke::new(1.0, PALETTE.prefab.gamma_multiply(0.45)))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .show(u, |u| {
+            u.horizontal(|u| {
+                u.label(RichText::new(icons::PACKAGE).color(PALETTE.prefab));
+                let link = u
+                    .add(
+                        egui::Label::new(
+                            RichText::new(short_name(&m.path))
+                                .color(PALETTE.prefab)
+                                .strong(),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(format!(
+                        "{}\nLinked prefab instance: changes to the prefab update this entity, and your edits here are kept as overrides. Click to show the file.",
+                        m.path
+                    ));
+                if link.clicked() {
+                    actions.push(PrefabAction::Reveal(m.path.clone()));
+                }
+                if !m.is_root {
+                    let root_name = core.active_world().name(m.root);
+                    if u.small_button(format!("part of {root_name}"))
+                        .on_hover_text("Select the instance root")
+                        .clicked()
+                    {
+                        actions.push(PrefabAction::SelectRoot(m.root));
+                    }
+                }
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    if playing {
+                        return;
+                    }
+                u.menu_button(icons::DOTS_THREE, |mm| {
+                        if mm.button(format!("{}  Show prefab file", icons::FOLDER_OPEN)).clicked() {
+                            actions.push(PrefabAction::Reveal(m.path.clone()));
+                            mm.close();
+                        }
+                        if !m.is_root && mm.button(format!("{}  Select instance root", icons::ARROW_U_UP_LEFT)).clicked() {
+                            actions.push(PrefabAction::SelectRoot(m.root));
+                            mm.close();
+                        }
+                        mm.separator();
+                        if mm.button(format!("{}  Unpack", icons::LINK_BREAK))
+                            .on_hover_text("Turn the instance into ordinary entities (nested prefabs stay linked)")
+                            .clicked()
+                        {
+                            actions.push(PrefabAction::Unpack { id: m.root, completely: false });
+                            mm.close();
+                        }
+                        if mm.button(format!("{}  Unpack completely", icons::LINK_BREAK))
+                            .on_hover_text("Also unpack every prefab nested in it")
+                            .clicked()
+                        {
+                            actions.push(PrefabAction::Unpack { id: m.root, completely: true });
+                            mm.close();
+                        }
+                    });
+                });
+            });
+            if playing {
+                widgets::hint(u, "Prefab overrides are edited outside play mode.");
+                return;
+            }
+            u.horizontal_wrapped(|u| {
+                if u.button(format!("{}  Open", icons::PENCIL_SIMPLE))
+                    .on_hover_text("Edit the prefab itself; saving updates every instance")
+                    .clicked()
+                {
+                    actions.push(PrefabAction::Open(m.path.clone()));
+                }
+                let label = match list.len() {
+                    0 => "No overrides".to_string(),
+                    1 => "1 override".to_string(),
+                    n => format!("{n} overrides"),
+                };
+                let resp = u
+                    .add_enabled(!list.is_empty(), egui::Button::new(format!("{label}  {}", icons::CARET_DOWN)))
+                    .on_hover_text("Changes this instance makes to the prefab");
+                egui::Popup::from_toggle_button_response(&resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|u| {
+                        u.set_min_width(300.0);
+                        overrides_list(u, core, id, &list, &mut actions);
+                    });
+                let has = !list.is_empty();
+                if u.add_enabled(has, egui::Button::new("Apply all"))
+                    .on_hover_text("Write every override into the prefab (updates all instances)")
+                    .clicked()
+                {
+                    actions.push(PrefabAction::ApplyAll(id));
+                }
+                if u.add_enabled(has, egui::Button::new("Revert all"))
+                    .on_hover_text("Discard every override of this instance")
+                    .clicked()
+                {
+                    actions.push(PrefabAction::RevertAll(id));
+                }
+            });
+        });
+    actions
+}
+
+fn overrides_list(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    list: &[OverrideInfo],
+    actions: &mut Vec<PrefabAction>,
+) {
+    egui::ScrollArea::vertical().max_height(320.0).show(u, |u| {
+        for o in list {
+            let who = o
+                .entity
+                .filter(|e| core.active_world().contains(*e))
+                .map(|e| core.active_world().name(e))
+                .unwrap_or_else(|| format!("prefab entity {}", o.key));
+            u.horizontal(|u| {
+                u.vertical(|u| {
+                    u.label(RichText::new(who).strong());
+                    u.label(RichText::new(describe(o)).small().color(PALETTE.text_dim));
+                });
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    let component = o.component.as_deref().and_then(ComponentKind::from_name);
+                    if u.small_button("Revert").clicked() {
+                        actions.push(PrefabAction::Revert {
+                            id,
+                            key: Some(o.key.clone()),
+                            component,
+                        });
+                    }
+                    if u.small_button("Apply").clicked() {
+                        actions.push(PrefabAction::Apply {
+                            id,
+                            key: Some(o.key.clone()),
+                            component,
+                        });
+                    }
+                });
+            });
+            u.separator();
+        }
+    });
+}
+
+/// The override strip at the top of a component card, if `kind` of `id` is
+/// overridden. Returns the requested actions.
+pub fn override_strip(
+    u: &mut Ui,
+    id: EntityId,
+    key: &str,
+    kind: ComponentKind,
+    list: &[OverrideInfo],
+) -> Vec<PrefabAction> {
+    let mut actions = Vec::new();
+    let Some(o) = list
+        .iter()
+        .find(|o| o.entity == Some(id) && o.component.as_deref() == Some(kind.name()))
+    else {
+        return actions;
+    };
+    let text = match &o.kind {
+        OverrideKind::Modified { fields } => {
+            let f: Vec<&str> = fields
+                .iter()
+                .map(|f| if f.is_empty() { "value" } else { f.as_str() })
+                .collect();
+            format!("Overridden: {}", f.join(", "))
+        }
+        OverrideKind::Added => "Added in this instance".to_string(),
+        _ => describe(o),
+    };
+    egui::Frame::new()
+        .fill(PALETTE.prefab.gamma_multiply(0.12))
+        .corner_radius(3)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(u, |u| {
+            u.horizontal(|u| {
+                u.label(RichText::new(icons::PACKAGE).small().color(PALETTE.prefab));
+                u.add(
+                    egui::Label::new(RichText::new(text).small().color(PALETTE.prefab)).truncate(),
+                );
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    let revert = u
+                        .small_button(icons::ARROW_COUNTER_CLOCKWISE)
+                        .on_hover_text("Revert this component to the prefab's values");
+                    let apply = u.small_button(icons::ARROW_FAT_UP).on_hover_text(
+                        "Apply this component's values to the prefab (updates all instances)",
+                    );
+                    let target = (Some(key.to_string()), Some(kind));
+                    if revert.clicked() {
+                        actions.push(PrefabAction::Revert {
+                            id,
+                            key: target.0.clone(),
+                            component: target.1,
+                        });
+                    }
+                    if apply.clicked() {
+                        actions.push(PrefabAction::Apply {
+                            id,
+                            key: target.0,
+                            component: target.1,
+                        });
+                    }
+                });
+            });
+        });
+    actions
+}
+
+/// Performs a prefab action and reports the outcome.
+pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PrefabAction) {
+    ui.prefab.invalidate();
+    match action {
+        PrefabAction::Open(path) => open(core, ui, &path),
+        PrefabAction::Reveal(path) => super::assets::reveal(ui, &path),
+        PrefabAction::SelectRoot(root) => {
+            core.selection.set(Some(root));
+            super::hierarchy::reveal(core.active_world(), ui, root);
+        }
+        PrefabAction::Apply { id, key, component } => {
+            let r = core.apply_prefab_overrides(id, key.as_deref(), component);
+            ui.report(r, |n| match n {
+                1 => "Applied 1 override to the prefab".to_string(),
+                n => format!("Applied {n} overrides to the prefab"),
+            });
+        }
+        PrefabAction::Revert { id, key, component } => {
+            let r = core.revert_prefab_overrides(id, key.as_deref(), component);
+            ui.report(r, |n| match n {
+                1 => "Reverted 1 override".to_string(),
+                n => format!("Reverted {n} overrides"),
+            });
+        }
+        PrefabAction::ApplyAll(id) => all_overrides(core, ui, id, true),
+        PrefabAction::RevertAll(id) => all_overrides(core, ui, id, false),
+        PrefabAction::Unpack { id, completely } => {
+            let r = core.unpack_prefab(id, completely);
+            ui.report(r, |_| "Unpacked the prefab instance".to_string());
+        }
+    }
+}
+
+/// Applies (or reverts) every visible override of the instance `id`
+/// belongs to: in one step when nothing is hidden, otherwise per entity and
+/// component so the root's placement is kept.
+fn all_overrides(core: &mut EditorCore, ui: &mut UiState, id: EntityId, apply: bool) {
+    let Some(m) = core.prefab_info(id) else {
+        return;
+    };
+    let all = core.prefab_overrides(m.root).unwrap_or_default();
+    let visible = visible_overrides(all.clone(), m.root, core.active_world());
+    let run = |core: &mut EditorCore, key: Option<&str>, component: Option<ComponentKind>| {
+        if apply {
+            core.apply_prefab_overrides(id, key, component)
+        } else {
+            core.revert_prefab_overrides(id, key, component)
+        }
+    };
+    let result = if visible.len() == all.len() && visible == all {
+        run(core, None, None)
+    } else {
+        let mut targets: Vec<(String, Option<ComponentKind>)> = visible
+            .iter()
+            .map(|o| {
+                (
+                    o.key.clone(),
+                    o.component.as_deref().and_then(ComponentKind::from_name),
+                )
+            })
+            .collect();
+        targets.dedup();
+        let mut n = 0;
+        let mut err = None;
+        for (key, component) in targets {
+            match run(core, Some(&key), component) {
+                Ok(k) => n += k,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(n),
+        }
+    };
+    let verb = if apply { "Applied" } else { "Reverted" };
+    ui.report(result, |n| format!("{verb} {n} override(s)"));
+}
+
+/// Opens a prefab for editing (asks first if another prefab has unsaved
+/// changes).
+pub fn open(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    if core.is_playing() {
+        ui.error("Stop play mode before editing a prefab");
+        return;
+    }
+    if core.prefab_mode().is_some_and(|p| p != path) && core.dirty {
+        ui.error("Save or close the open prefab first");
+        return;
+    }
+    let r = core.open_prefab(path);
+    if let Some(root) = ui.report(r, |_| format!("Editing prefab {path}")) {
+        ui.actions.push(super::state::Action::FrameSelection);
+        super::hierarchy::reveal(core.active_world(), ui, root);
+    }
+}
+
+/// Leaves prefab edit mode, asking first when the prefab has unsaved
+/// changes.
+pub fn request_close(core: &mut EditorCore, ui: &mut UiState) {
+    if core.dirty {
+        ui.dialog = Some(Dialog::UnsavedChanges(PendingAction::ClosePrefab));
+    } else {
+        close(core, ui, false);
+    }
+}
+
+/// Leaves prefab edit mode (saving first if `save`).
+pub fn close(core: &mut EditorCore, ui: &mut UiState, save: bool) {
+    let r = core.close_prefab(save);
+    ui.report(r, |_| format!("Back to {}", core_scene_label(core)));
+    ui.prefab.invalidate();
+}
+
+fn core_scene_label(core: &EditorCore) -> String {
+    core.scene_name.clone()
+}
+
+/// The banner shown while a prefab is open for editing.
+pub fn mode_banner(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(path) = core.prefab_mode().map(str::to_string) else {
+        return;
+    };
+    u.horizontal(|u| {
+        u.label(
+            RichText::new(icons::PACKAGE)
+                .size(16.0)
+                .color(Color32::WHITE),
+        );
+        u.label(
+            RichText::new("Editing prefab")
+                .color(Color32::WHITE)
+                .strong(),
+        );
+        u.label(RichText::new(&path).color(Color32::WHITE).monospace());
+        u.label(
+            RichText::new("Saving updates every instance in the scene.")
+                .color(Color32::from_white_alpha(170))
+                .small(),
+        );
+        u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            if u.button(format!("{}  Back to scene", icons::ARROW_LEFT))
+                .on_hover_text("Return to the scene (asks to save unsaved prefab changes)")
+                .clicked()
+            {
+                request_close(core, ui);
+            }
+            let label = if core.dirty {
+                "Save prefab ●"
+            } else {
+                "Save prefab"
+            };
+            if u.add_enabled(
+                core.dirty,
+                egui::Button::new(format!("{}  {label}", icons::FLOPPY_DISK)),
+            )
+            .on_hover_text("Ctrl+S")
+            .clicked()
+            {
+                let ctx = u.ctx().clone();
+                commands::run(commands::Command::Save, &ctx, core, ui);
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::core::EditorCore;
+
+    /// A project with a linked instance of `prefabs/crate.prefab.ron`.
+    fn project_with_instance() -> (tempfile::TempDir, EditorCore, UiState, EntityId) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let ui = UiState::default();
+        let id = core.create_entity("Crate", None, None).unwrap();
+        core.create_prefab(id, "prefabs/crate.prefab.ron").unwrap();
+        (dir, core, ui, id)
+    }
+
+    #[test]
+    fn inspector_overrides_follow_edits_and_actions() {
+        let (_dir, mut core, mut ui, id) = project_with_instance();
+        let m = membership(&core, id).expect("linked instance");
+        assert!(m.is_root);
+        assert!(overrides(&mut core, &mut ui, m.root, 0.0).is_empty());
+        // Moving the instance root is its placement, not an override;
+        // scaling it is (after the cache expires or is invalidated).
+        core.edit("Move", |w, _| {
+            if let Some(mut t) = w.get_mut::<ember_runtime::core::Transform>(id) {
+                t.translation.x += 3.0;
+                t.scale = glam::Vec3::splat(2.0);
+            }
+            Ok(())
+        })
+        .unwrap();
+        ui.prefab.invalidate();
+        let list = overrides(&mut core, &mut ui, m.root, 1.0);
+        assert!(
+            list.iter()
+                .any(|o| o.component.as_deref() == Some("transform"))
+        );
+        // Revert through the GUI action restores the prefab's values.
+        perform(
+            &mut core,
+            &mut ui,
+            PrefabAction::Revert {
+                id,
+                key: None,
+                component: None,
+            },
+        );
+        assert!(overrides(&mut core, &mut ui, m.root, 2.0).is_empty());
+        // Unpacking breaks the link.
+        perform(
+            &mut core,
+            &mut ui,
+            PrefabAction::Unpack {
+                id,
+                completely: true,
+            },
+        );
+        assert!(membership(&core, id).is_none());
+    }
+
+    #[test]
+    fn prefab_mode_blocks_play_and_discard_returns_to_the_scene() {
+        let (_dir, mut core, mut ui, _id) = project_with_instance();
+        let scene = core.scene_path.clone();
+        open(&mut core, &mut ui, "prefabs/crate.prefab.ron");
+        assert_eq!(core.prefab_mode(), Some("prefabs/crate.prefab.ron"));
+        assert!(!commands::Command::PlayToggle.enabled(&core));
+        assert!(!commands::Command::Export.enabled(&core));
+        // An unsaved prefab edit asks before leaving.
+        core.dirty = true;
+        request_close(&mut core, &mut ui);
+        assert!(matches!(
+            ui.dialog,
+            Some(Dialog::UnsavedChanges(PendingAction::ClosePrefab))
+        ));
+        commands::discard_changes(&mut core);
+        assert!(core.prefab_mode().is_none());
+        assert_eq!(core.scene_path, scene);
+        assert!(commands::Command::PlayToggle.enabled(&core));
+    }
+
+    #[test]
+    fn short_names_and_titles() {
+        assert_eq!(short_name("prefabs/crate.prefab.ron"), "crate.prefab.ron");
+        assert_eq!(short_name("crate.prefab.ron"), "crate.prefab.ron");
+        assert_eq!(component_title("rigid_body"), "Rigid Body");
+        assert_eq!(component_title("transform"), "Transform");
+    }
+
+    #[test]
+    fn describes_every_kind_of_override() {
+        let o = |component: Option<&str>, kind| OverrideInfo {
+            key: "1".into(),
+            entity: None,
+            component: component.map(str::to_string),
+            kind,
+        };
+        assert_eq!(
+            describe(&o(
+                Some("transform"),
+                OverrideKind::Modified {
+                    fields: vec!["position".into(), "".into()]
+                }
+            )),
+            "Transform: position, value"
+        );
+        assert_eq!(
+            describe(&o(Some("collider"), OverrideKind::Added)),
+            "Collider added"
+        );
+        assert_eq!(
+            describe(&o(Some("rigid_body"), OverrideKind::Removed)),
+            "Rigid Body removed"
+        );
+        assert_eq!(
+            describe(&o(None, OverrideKind::EntityRemoved)),
+            "entity deleted"
+        );
+        assert_eq!(
+            describe(&o(None, OverrideKind::EntityAdded)),
+            "entity added"
+        );
+    }
+}

@@ -401,12 +401,13 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 
         m.with_layout(Layout::right_to_left(Align::Center), |m| {
             let dirty = if core.dirty { " ●" } else { "" };
+            let doc = match core.prefab_mode() {
+                Some(p) => format!("Prefab {}", super::prefab_ui::short_name(p)),
+                None => core.scene_name.clone(),
+            };
             m.label(
-                RichText::new(format!(
-                    "{}  ·  {}{dirty}",
-                    core.manifest.name, core.scene_name
-                ))
-                .color(PALETTE.text_dim),
+                RichText::new(format!("{}  ·  {doc}{dirty}", core.manifest.name))
+                    .color(PALETTE.text_dim),
             )
             .on_hover_text(format!(
                 "Project: {}\nScene: {}",
@@ -440,7 +441,17 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let b = egui::Button::new(RichText::new(icon).size(16.0).color(color))
                     .min_size(egui::vec2(32.0, 24.0))
                     .selected(playing);
-                if m.add(b).on_hover_text(tip).clicked() {
+                let can_play = Command::PlayToggle.enabled(core);
+                let tip = if can_play {
+                    tip
+                } else {
+                    "Return to the scene to play (you are editing a prefab)"
+                };
+                if m.add_enabled(can_play, b)
+                    .on_hover_text(tip)
+                    .on_disabled_hover_text(tip)
+                    .clicked()
+                {
                     commands::run(Command::PlayToggle, &ctx, core, ui);
                 }
                 let b =
@@ -566,6 +577,15 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
                 .inner_margin(egui::Margin::symmetric(10, 3)),
         )
         .show(root, |u| status_bar(u, core, ui));
+    if core.prefab_mode().is_some() {
+        egui::Panel::top("prefab_mode")
+            .frame(
+                egui::Frame::new()
+                    .fill(PALETTE.prefab.gamma_multiply(0.55))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(root, |u| super::prefab_ui::mode_banner(u, core, ui));
+    }
 
     let mut dock = std::mem::replace(&mut ui.dock, DockState::new(Vec::new()));
     egui::CentralPanel::default()

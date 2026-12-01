@@ -122,10 +122,21 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::WARNING,
                 420.0,
                 |u| {
-                    let mut what = Vec::new();
-                    if core.dirty {
-                        what.push(format!("the scene {}", core.scene_path));
-                    }
+                    let docs = if matches!(action, PendingAction::ClosePrefab) {
+                        core.prefab_mode().map(str::to_string).into_iter().collect()
+                    } else {
+                        core.unsaved_documents()
+                    };
+                    let mut what: Vec<String> = docs
+                        .into_iter()
+                        .map(|d| {
+                            if d.ends_with(".prefab.ron") {
+                                format!("the prefab {d}")
+                            } else {
+                                format!("the scene {d}")
+                            }
+                        })
+                        .collect();
                     for s in &scripts {
                         what.push(s.clone());
                     }
@@ -161,12 +172,19 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 for s in &scripts {
                     super::script_editor::save(core, ui, s);
                 }
-                if core.dirty {
+                if matches!(action, PendingAction::ClosePrefab) {
+                    super::prefab_ui::close(core, ui, true);
+                    return;
+                }
+                if core.has_unsaved_changes() {
                     if core.is_playing() {
                         core.stop_play();
                     }
-                    let r = core.save_scene(None);
-                    if ui.report(r, |p| format!("Saved {p}")).is_none() {
+                    let r = core.save_all();
+                    if ui
+                        .report(r, |p| format!("Saved {}", p.join(", ")))
+                        .is_none()
+                    {
                         return;
                     }
                 }
@@ -180,7 +198,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     }
                 }
                 if !matches!(action, PendingAction::Quit) {
-                    core.dirty = false;
+                    commands::discard_changes(core);
                 }
                 commands::perform(core, ui, action);
             }

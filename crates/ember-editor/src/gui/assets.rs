@@ -122,7 +122,7 @@ fn open_hint(k: AssetKind) -> &'static str {
     match k {
         AssetKind::Script => "Double-click to edit · drag onto an entity to attach",
         AssetKind::Scene => "Double-click to open",
-        AssetKind::Prefab => "Double-click or drag into the scene to place it",
+        AssetKind::Prefab => "Double-click to edit · drag into the scene to place it",
         AssetKind::Model => "Double-click or drag into the scene to place it",
         AssetKind::Hdri => "Double-click or drag into the scene to use as the sky",
         AssetKind::Audio => "Drag into the scene or onto an entity to add a sound",
@@ -160,12 +160,25 @@ pub fn is_build_output(path: &str) -> bool {
     )
 }
 
+/// Shows a file in the Assets panel: opens the panel, browses to the
+/// file's folder and selects it.
+pub fn reveal(ui: &mut UiState, path: &str) {
+    ui.assets.filter.clear();
+    ui.assets.dir = path
+        .rsplit_once('/')
+        .map(|(d, _)| d.to_string())
+        .unwrap_or_default();
+    ui.assets.selected = Some(path.to_string());
+    ui.open_tab(super::state::Tab::Assets);
+}
+
 /// Opens an asset the way double-clicking it does.
 pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     match kind_of(path) {
         AssetKind::Script => super::script_editor::open(core, ui, path),
         AssetKind::Scene => commands::request(core, ui, PendingAction::OpenScene(path.to_string())),
-        AssetKind::Prefab | AssetKind::Model | AssetKind::Hdri | AssetKind::Audio => {
+        AssetKind::Prefab => super::prefab_ui::open(core, ui, path),
+        AssetKind::Model | AssetKind::Hdri | AssetKind::Audio => {
             commands::drop_asset(core, ui, path, None, None)
         }
         AssetKind::Image | AssetKind::Other => {
@@ -533,7 +546,8 @@ fn asset_context_menu(
         let open_label = match k {
             AssetKind::Script => Some("Edit"),
             AssetKind::Scene => Some("Open scene"),
-            AssetKind::Prefab | AssetKind::Model => Some("Place in scene"),
+            AssetKind::Prefab => Some("Edit prefab"),
+            AssetKind::Model => Some("Place in scene"),
             AssetKind::Hdri => Some("Use as sky"),
             AssetKind::Audio => Some("Add to scene"),
             _ => None,
@@ -544,6 +558,31 @@ fn asset_context_menu(
         {
             open_asset(core, ui, path);
             m.close();
+        }
+        if k == AssetKind::Prefab {
+            if m.button(format!("{}  Place in scene", icons::ARROW_SQUARE_IN))
+                .clicked()
+            {
+                commands::drop_asset(core, ui, path, None, None);
+                m.close();
+            }
+            if m.button(format!(
+                "{}  Select instances in scene",
+                icons::SELECTION_ALL
+            ))
+            .clicked()
+            {
+                match core.prefab_instances(path) {
+                    Ok(list) => {
+                        let ids: Vec<_> = list.into_iter().map(|(id, _)| id).collect();
+                        let n = ids.len();
+                        core.selection.set_many(ids);
+                        ui.status(format!("{n} instance(s) of {path} selected"));
+                    }
+                    Err(e) => ui.error(e.to_string()),
+                }
+                m.close();
+            }
         }
         if k == AssetKind::Script
             && let Some(id) = core.selection.primary()

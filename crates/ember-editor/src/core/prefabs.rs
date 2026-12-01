@@ -418,11 +418,7 @@ impl EditorCore {
     /// `true` if any document has unsaved changes (see
     /// [`EditorCore::unsaved_documents`]).
     pub fn has_unsaved_changes(&self) -> bool {
-        self.dirty
-            || self
-                .prefab_mode
-                .as_ref()
-                .is_some_and(|m| m.scene.dirty)
+        self.dirty || self.prefab_mode.as_ref().is_some_and(|m| m.scene.dirty)
     }
 
     /// Saves everything: a prefab open for editing (which is then closed)

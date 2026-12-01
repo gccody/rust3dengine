@@ -119,6 +119,8 @@ pub enum PendingAction {
     OpenProject(Option<PathBuf>),
     /// Start a new scene.
     NewScene,
+    /// Leave prefab edit mode and return to the scene.
+    ClosePrefab,
 }
 
 /// Deferred actions requiring GPU resources or whole-app state.
@@ -376,6 +378,8 @@ pub struct UiState {
     pub clipboard: Option<String>,
     /// Per-component value clipboard (component name, JSON).
     pub component_clipboard: Option<(String, serde_json::Value)>,
+    /// Linked prefab UI state (cached overrides).
+    pub prefab: super::prefab_ui::PrefabUi,
     /// Size of the egui screen in points (for dialogs).
     pub screen: EVec2,
     /// A scene-settings edit is in progress (one undo step per interaction).
@@ -508,6 +512,7 @@ impl Default for UiState {
             renaming: None,
             clipboard: None,
             component_clipboard: None,
+            prefab: Default::default(),
             screen: EVec2::new(1280.0, 720.0),
             inspector_world_editing: false,
             tab_requests: Vec::new(),

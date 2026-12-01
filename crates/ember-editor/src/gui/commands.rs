@@ -367,7 +367,9 @@ impl Command {
             | Command::DistributeZ => core.selection.len() > 1 && !playing,
             Command::Rename => core.selection.len() == 1,
             Command::Pause | Command::Step => playing,
-            Command::SaveAs | Command::NewScene | Command::Export => !playing,
+            Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
+            Command::NewScene => !playing,
+            Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             _ => true,
         }
     }
@@ -623,11 +625,21 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
 pub fn request(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
     let scripts_dirty = !super::script_editor::dirty_scripts(ui).is_empty();
     let leaves_app = matches!(action, PendingAction::Quit | PendingAction::OpenProject(_));
-    if core.dirty || (leaves_app && scripts_dirty) {
+    if core.has_unsaved_changes() || (leaves_app && scripts_dirty) {
         ui.dialog = Some(Dialog::UnsavedChanges(action));
     } else {
         perform(core, ui, action);
     }
+}
+
+/// Drops unsaved scene and prefab changes (the user chose "Don't save"):
+/// a prefab open for editing is closed without saving and the scene is
+/// marked clean, so nothing asks again.
+pub fn discard_changes(core: &mut EditorCore) {
+    if core.prefab_mode().is_some() {
+        let _ = core.close_prefab(false);
+    }
+    core.dirty = false;
 }
 
 /// Performs a pending action without asking.
@@ -655,7 +667,7 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
             match cmd.spawn() {
                 // The new process takes over; this one closes.
                 Ok(_) => {
-                    core.dirty = false;
+                    discard_changes(core);
                     ui.actions.push(Action::Quit);
                 }
                 Err(e) => ui.error(format!("cannot start the editor: {e}")),
@@ -666,6 +678,7 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
                 name: "New Scene".into(),
             })
         }
+        PendingAction::ClosePrefab => super::prefab_ui::close(core, ui, false),
     }
 }
 

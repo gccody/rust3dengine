@@ -172,7 +172,10 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
 
 /// Components the user never edits directly.
 fn hidden_kind(kind: ComponentKind) -> bool {
-    matches!(kind.name(), "name" | "tags" | "parent" | "sibling_order")
+    matches!(
+        kind.name(),
+        "name" | "tags" | "parent" | "sibling_order" | "prefab_instance"
+    )
 }
 
 /// Entity display label for the hierarchy and pickers.
@@ -262,6 +265,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut paste: Option<(ComponentKind, Json)> = None;
     let mut copy: Option<(ComponentKind, Json)> = None;
     let mut actions: Vec<InspectorAction> = Vec::new();
+    let mut prefab_actions: Vec<super::prefab_ui::PrefabAction> = Vec::new();
+    let membership = super::prefab_ui::membership(core, id);
+    let prefab_overrides = match &membership {
+        Some(m) => {
+            let now = u.input(|i| i.time);
+            super::prefab_ui::overrides(core, ui, m.root, now)
+        }
+        None => Vec::new(),
+    };
 
     // ---- Header: icon, name, id, tags.
     egui::Frame::new()
@@ -329,6 +341,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             });
         });
+    if let Some(m) = &membership {
+        u.add_space(4.0);
+        prefab_actions.extend(super::prefab_ui::inspector_bar(u, core, ui, id, m));
+    }
     u.add_space(4.0);
 
     let mut ctx = FieldCtx {
@@ -360,6 +376,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         if !info.description.is_empty() {
                             // Shown on hover of the card body's first line.
                             u.set_min_width(0.0);
+                        }
+                        if let Some(m) = &membership {
+                            prefab_actions.extend(super::prefab_ui::override_strip(
+                                u,
+                                id,
+                                &m.key,
+                                kind,
+                                &prefab_overrides,
+                            ));
                         }
                         component_body(
                             u,
@@ -398,6 +423,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
 
     // ---- Apply.
+    if let Some(a) = prefab_actions.into_iter().next() {
+        super::prefab_ui::perform(core, ui, a);
+        end_if_idle(u, core, ui);
+        return;
+    }
     if let Some((k, j)) = copy {
         ui.component_clipboard = Some((k.name().to_string(), j));
         ui.status(format!("Copied {} values", component_info(k).title));

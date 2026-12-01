@@ -13,6 +13,7 @@ pub mod icons;
 pub mod inspector;
 pub mod launcher;
 pub mod layout;
+pub mod prefab_ui;
 pub mod reflect;
 pub mod script_editor;
 pub mod state;
@@ -358,15 +359,18 @@ impl App {
     }
 
     fn title(&self) -> String {
-        let dirty = if self.core.dirty || !script_editor::dirty_scripts(&self.ui).is_empty() {
+        let dirty = if self.core.has_unsaved_changes()
+            || !script_editor::dirty_scripts(&self.ui).is_empty()
+        {
             "● "
         } else {
             ""
         };
-        format!(
-            "{dirty}{} — {} — Ember Editor",
-            self.core.scene_name, self.core.manifest.name
-        )
+        let what = match self.core.prefab_mode() {
+            Some(prefab) => format!("Prefab {prefab}"),
+            None => self.core.scene_name.clone(),
+        };
+        format!("{dirty}{what} — {} — Ember Editor", self.core.manifest.name)
     }
 
     fn selection_bounds(&mut self, id: EntityId) -> Option<(Vec3, Vec3)> {
@@ -806,6 +810,17 @@ impl App {
         if gpu.viewport.as_ref().is_none_or(|v| v.size != wanted) {
             create_viewport(gpu, wanted);
         }
+        // Assets decoded by an asynchronous scene load of the running game
+        // reach the GPU within a per-frame budget.
+        if let Some(play) = &mut self.core.play {
+            let state = &mut play.sim.state;
+            gpu.scene.upload_pending(
+                &gpu.ctx,
+                state.assets.as_ref(),
+                &mut state.asset_uploads,
+                ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET,
+            );
+        }
         if let Some(vp) = &gpu.viewport {
             let (world, settings, lines) = match &self.core.play {
                 Some(p) => (
@@ -955,7 +970,7 @@ impl App {
             return;
         }
         let dirty_scripts = !script_editor::dirty_scripts(&self.ui).is_empty();
-        if self.core.dirty || dirty_scripts {
+        if self.core.has_unsaved_changes() || dirty_scripts {
             self.ui.dialog = Some(Dialog::UnsavedChanges(PendingAction::Quit));
             if let Some(g) = &self.gpu {
                 g.window.focus_window();
@@ -1084,7 +1099,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     save_session(&app.core, &app.ui);
     save_prefs(&app.ui.prefs);
     remove_session(&project_dir);
-    if app.core.dirty {
+    if app.core.has_unsaved_changes() {
         log::warn!("exiting with unsaved scene changes");
     }
     if let Some(e) = app.error {
