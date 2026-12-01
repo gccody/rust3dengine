@@ -11,9 +11,9 @@ use ember_audio::{PlayParams, VoiceId};
 use ember_core::glam::{Quat, Vec2, Vec3, Vec4};
 use ember_core::input::{Key, MouseButton};
 use ember_core::{
-    BodyType, Collider, ColliderShape, ComponentKind, DirectionalLight, EntityId, FieldValue,
-    MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script, Tags, Transform,
-    Velocity,
+    AlphaMode, BodyType, Collider, ColliderShape, ComponentKind, DirectionalLight, EntityId,
+    FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script, Tags,
+    Transform, Velocity,
 };
 use spark::{HostRegistry, StandardHooks, Type, Value};
 
@@ -744,6 +744,57 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let v = finite_f32(float(a, 1)?, "value")?;
             edit_mesh(s, entity(a, 0)?, |m| {
                 m.material.base_color.w = v.clamp(0.0, 1.0)
+            })
+        }
+    ));
+    reg!(r.property(
+        e.clone(),
+        "transparent",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(
+                mesh_renderer(s, entity(a, 0)?)?.material.alpha_mode == AlphaMode::Blend,
+            ))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let v = boolean(a, 1)?;
+            edit_mesh(s, entity(a, 0)?, |m| {
+                m.material.alpha_mode = if v {
+                    AlphaMode::Blend
+                } else {
+                    AlphaMode::Opaque
+                };
+            })
+        }
+    ));
+    reg!(r.property(
+        e.clone(),
+        "alpha_mode",
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::str(
+                mesh_renderer(s, entity(a, 0)?)?.material.alpha_mode.name(),
+            ))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let mode = match string(a, 1)? {
+                "opaque" => AlphaMode::Opaque,
+                "mask" => AlphaMode::Mask(AlphaMode::DEFAULT_CUTOFF),
+                "blend" => AlphaMode::Blend,
+                other => {
+                    return Err(format!(
+                        "unknown alpha_mode '{other}' (expected \"opaque\", \"mask\" or \"blend\")"
+                    ));
+                }
+            };
+            edit_mesh(s, entity(a, 0)?, |m| {
+                // Keep an existing mask cutoff when re-selecting "mask".
+                if !matches!(
+                    (m.material.alpha_mode, mode),
+                    (AlphaMode::Mask(_), AlphaMode::Mask(_))
+                ) {
+                    m.material.alpha_mode = mode;
+                }
             })
         }
     ));
@@ -1728,6 +1779,10 @@ fn push_ui(s: &mut GameState, cmd: UiCommand) -> R {
 }
 
 fn ui_text(s: &mut GameState, a: &[Value], align: TextAlign) -> R {
+    ui_text_with_alpha(s, a, align, 1.0)
+}
+
+fn ui_text_with_alpha(s: &mut GameState, a: &[Value], align: TextAlign, alpha: f32) -> R {
     let mut text = string(a, 0)?.to_string();
     if text.len() > MAX_UI_TEXT {
         let mut cut = MAX_UI_TEXT;
@@ -1740,7 +1795,7 @@ fn ui_text(s: &mut GameState, a: &[Value], align: TextAlign) -> R {
         text,
         pos: vec2(a, 1)?,
         size: finite_f32(float(a, 2)?, "size")?,
-        color: color4(a, 3, 1.0)?,
+        color: color4(a, 3, alpha)?,
         align,
     };
     push_ui(s, cmd)
@@ -1761,6 +1816,16 @@ fn register_ui(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &text_params,
         Type::Unit,
         |s: &mut GameState, a: &[Value]| { ui_text(s, a, TextAlign::Left) }
+    ));
+    reg!(r.function(
+        "ui",
+        "text_alpha",
+        &[Type::Str, Type::Vec2, Type::Float, Type::Vec3, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let alpha = finite_f32(float(a, 4)?, "alpha")?.clamp(0.0, 1.0);
+            ui_text_with_alpha(s, a, TextAlign::Left, alpha)
+        }
     ));
     reg!(r.function(
         "ui",

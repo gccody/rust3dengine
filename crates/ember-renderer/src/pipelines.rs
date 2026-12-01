@@ -10,6 +10,15 @@ use crate::gpu_util::{
 use crate::mesh::Vertex;
 use crate::uniforms::LineVertex;
 
+/// Fragment stage of a mesh pipeline: entry point, color target format (none for
+/// depth-only passes) and blending.
+#[derive(Clone, Copy)]
+struct MeshFragment<'a> {
+    entry: &'a str,
+    format: Option<wgpu::TextureFormat>,
+    blend: Option<wgpu::BlendState>,
+}
+
 /// Culling and front-face winding of a mesh pipeline.
 type MeshRaster = (Option<wgpu::Face>, wgpu::FrontFace);
 
@@ -49,8 +58,14 @@ pub(crate) struct Pipelines {
 
     /// Indexed by [`crate::uniforms::Batch::variant`] (double sided, mirrored).
     pub prepass: [wgpu::RenderPipeline; 4],
+    /// Prepass for alpha-masked materials (alpha test, needs the material group).
+    pub prepass_mask: [wgpu::RenderPipeline; 4],
     pub main: [wgpu::RenderPipeline; 4],
+    /// Alpha-blended materials (premultiplied, no depth writes).
+    pub blend: [wgpu::RenderPipeline; 4],
     pub shadow: wgpu::RenderPipeline,
+    /// Shadow casters with alpha-masked materials.
+    pub shadow_mask: wgpu::RenderPipeline,
     pub sky: wgpu::RenderPipeline,
     pub ssao: wgpu::RenderPipeline,
     pub ssao_blur: wgpu::RenderPipeline,
@@ -214,17 +229,20 @@ impl Pipelines {
         };
         let mesh_pipeline = |label: &str,
                              pl: &wgpu::PipelineLayout,
-                             fragment: Option<(&str, wgpu::TextureFormat)>,
+                             fragment: Option<MeshFragment<'_>>,
                              depth: wgpu::DepthStencilState,
                              raster: MeshRaster,
                              vs: &str| {
-            let targets = fragment.map(|(_, format)| {
-                [Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })]
-            });
+            let targets: Vec<Option<wgpu::ColorTargetState>> = fragment
+                .and_then(|f| f.format)
+                .map(|format| {
+                    vec![Some(wgpu::ColorTargetState {
+                        format,
+                        blend: fragment.and_then(|f| f.blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })]
+                })
+                .unwrap_or_default();
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(pl),
@@ -237,25 +255,41 @@ impl Pipelines {
                 primitive: primitive(raster),
                 depth_stencil: Some(depth),
                 multisample: wgpu::MultisampleState::default(),
-                fragment: fragment.zip(targets.as_ref()).map(|((entry, _), targets)| {
-                    wgpu::FragmentState {
-                        module: &mesh_module,
-                        entry_point: Some(entry),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets,
-                    }
+                fragment: fragment.map(|f| wgpu::FragmentState {
+                    module: &mesh_module,
+                    entry_point: Some(f.entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &targets,
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
+        let fragment = |entry, format, blend| {
+            Some(MeshFragment {
+                entry,
+                format,
+                blend,
+            })
+        };
         let reversed_write = depth_state(true, wgpu::CompareFunction::Greater);
         let reversed_test = depth_state(false, wgpu::CompareFunction::GreaterEqual);
+        let masked_pl = layout(device, "masked depth pl", &[&view_layout, &material_layout]);
         let prepass = MESH_VARIANTS.map(|raster| {
             mesh_pipeline(
                 "prepass pipeline",
                 &depth_only_pl,
-                Some(("fs_prepass", NORMAL_FORMAT)),
+                fragment("fs_prepass", Some(NORMAL_FORMAT), None),
+                reversed_write.clone(),
+                raster,
+                "vs_main",
+            )
+        });
+        let prepass_mask = MESH_VARIANTS.map(|raster| {
+            mesh_pipeline(
+                "masked prepass pipeline",
+                &masked_pl,
+                fragment("fs_prepass_mask", Some(NORMAL_FORMAT), None),
                 reversed_write.clone(),
                 raster,
                 "vs_main",
@@ -265,7 +299,30 @@ impl Pipelines {
             mesh_pipeline(
                 "pbr pipeline",
                 &main_pl,
-                Some(("fs_main", HDR_FORMAT)),
+                fragment("fs_main", Some(HDR_FORMAT), None),
+                reversed_test.clone(),
+                raster,
+                "vs_main",
+            )
+        });
+        // Premultiplied alpha; depth tested against the opaque scene, never written.
+        let premultiplied = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let blend = MESH_VARIANTS.map(|raster| {
+            mesh_pipeline(
+                "transparent pbr pipeline",
+                &main_pl,
+                fragment("fs_blend", Some(HDR_FORMAT), Some(premultiplied)),
                 reversed_test.clone(),
                 raster,
                 "vs_main",
@@ -277,15 +334,23 @@ impl Pipelines {
             slope_scale: 1.5,
             clamp: 0.0,
         };
+        // Shadow casters are rendered without culling, so the winding of mirrored transforms
+        // is irrelevant here.
         let shadow = mesh_pipeline(
             "shadow pipeline",
             &depth_only_pl,
             None,
-            shadow_depth,
-            // Shadow casters are rendered without culling, so the winding of mirrored
-            // transforms is irrelevant here.
+            shadow_depth.clone(),
             (None, wgpu::FrontFace::Ccw),
             "vs_shadow",
+        );
+        let shadow_mask = mesh_pipeline(
+            "masked shadow pipeline",
+            &masked_pl,
+            fragment("fs_shadow_mask", None, None),
+            shadow_depth,
+            (None, wgpu::FrontFace::Ccw),
+            "vs_main",
         );
 
         let sky_module = shader(device, "sky", &[src::COMMON, src::FULLSCREEN, src::SKY]);
@@ -379,8 +444,11 @@ impl Pipelines {
             tonemap_layout,
             fxaa_layout,
             prepass,
+            prepass_mask,
             main,
+            blend,
             shadow,
+            shadow_mask,
             sky,
             ssao,
             ssao_blur,

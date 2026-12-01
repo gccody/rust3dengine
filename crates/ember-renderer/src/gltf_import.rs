@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use glam::{Quat, Vec2, Vec3, Vec4};
 
 use crate::error::RenderError;
+use crate::frame::AlphaMode;
 use crate::image_data::{Rgba8Image, decode_base64, decode_rgba8_limited};
 use crate::mesh::{MeshData, Vertex};
 
@@ -73,6 +74,8 @@ pub struct GltfMaterial {
     pub emissive_texture: Option<usize>,
     /// Double sided flag.
     pub double_sided: bool,
+    /// `alphaMode` (`MASK` keeps `alphaCutoff`, default 0.5).
+    pub alpha_mode: AlphaMode,
 }
 
 impl Default for GltfMaterial {
@@ -93,6 +96,7 @@ impl Default for GltfMaterial {
             occlusion_texture: None,
             emissive_texture: None,
             double_sided: false,
+            alpha_mode: AlphaMode::Opaque,
         }
     }
 }
@@ -223,13 +227,16 @@ pub(crate) fn parse_gltf_with_budget(
             double_sided: material.double_sided(),
             ..GltfMaterial::default()
         };
-        if material.alpha_mode() != gltf::material::AlphaMode::Opaque {
-            log::debug!(
-                "material '{}' uses alpha mode {:?}; rendered as opaque",
-                m.name,
-                material.alpha_mode()
-            );
-        }
+        m.alpha_mode = match material.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+            gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+            gltf::material::AlphaMode::Mask => AlphaMode::Mask(
+                material
+                    .alpha_cutoff()
+                    .filter(|c| c.is_finite())
+                    .map_or(AlphaMode::DEFAULT_CUTOFF, |c| c.clamp(0.0, 1.0)),
+            ),
+        };
         if let Some(info) = pbr.base_color_texture() {
             m.base_color_texture = texture_index(info.texture(), true, info.tex_coord())?;
         }
@@ -1299,5 +1306,36 @@ mod tests {
         assert_eq!(m.emissive, Vec3::new(1.0, 0.5, 0.0));
         assert_eq!(m.emissive_strength, MAX_HALF);
         assert_eq!(m.base_color, Vec4::new(1.0, 0.5, 0.0, 1.0));
+    }
+
+    #[test]
+    fn alpha_modes_are_imported() {
+        let mut b = GlbBuilder::new();
+        let modes = [AlphaMode::Opaque, AlphaMode::Mask(0.3), AlphaMode::Blend];
+        let mut prims = Vec::new();
+        let cube = MeshData::cube(1.0);
+        for mode in modes {
+            prims.push(b.add_material(GlbMaterial {
+                alpha_mode: mode,
+                ..GlbMaterial::default()
+            }));
+        }
+        let list: Vec<_> = prims
+            .iter()
+            .map(|&m| (&cube, Some(m), PrimitiveAttributes::default()))
+            .collect();
+        let mesh = b.add_mesh("M", &list);
+        b.add_node(GlbNode {
+            mesh: Some(mesh),
+            ..GlbNode::default()
+        });
+        let scene = parse_gltf(&b.to_glb().unwrap(), &no_loader).unwrap();
+        let imported: Vec<AlphaMode> = scene.materials.iter().map(|m| m.alpha_mode).collect();
+        assert_eq!(imported, modes);
+        // MASK without alphaCutoff uses glTF's default; garbage cutoffs are clamped.
+        let json = r#"{"asset":{"version":"2.0"},"materials":[{"alphaMode":"MASK"},{"alphaMode":"MASK","alphaCutoff":7}]}"#;
+        let scene = parse_gltf(json.as_bytes(), &no_loader).unwrap();
+        assert_eq!(scene.materials[0].alpha_mode, AlphaMode::Mask(0.5));
+        assert_eq!(scene.materials[1].alpha_mode, AlphaMode::Mask(1.0));
     }
 }

@@ -10,7 +10,7 @@ use ember_runtime::bindings::{field_value, value_to_field};
 use ember_runtime::core::glam::{Vec3, Vec4};
 use ember_runtime::core::scene::EntityRecord;
 use ember_runtime::core::{
-    AudioListener, AudioSource, BodyType, Camera, Collider, ColliderShape, CombineRule,
+    AlphaMode, AudioListener, AudioSource, BodyType, Camera, Collider, ColliderShape, CombineRule,
     ComponentKind, DirectionalLight, EntityId, Material, MeshRenderer, MeshSource, Name,
     PointLight, Primitive, RigidBody, Script, Tags, Transform, Velocity, World,
 };
@@ -166,10 +166,44 @@ fn material_ui(ui: &mut Ui, m: &mut Material) -> bool {
         c |= opt_path_edit(ui, "Emissive", &mut m.emissive_texture);
     });
     c |= ui.checkbox(&mut m.double_sided, "Double sided").changed();
+    c |= alpha_mode_ui(ui, &mut m.alpha_mode);
     c |= ui
         .checkbox(&mut m.override_asset, "Override asset material")
         .changed();
     c
+}
+
+/// Alpha mode combo (opaque / mask with cutoff / blend).
+fn alpha_mode_ui(ui: &mut Ui, mode: &mut AlphaMode) -> bool {
+    const NAMES: [&str; 3] = ["Opaque", "Mask (alpha test)", "Blend (transparent)"];
+    let current = match mode {
+        AlphaMode::Opaque => 0,
+        AlphaMode::Mask(_) => 1,
+        AlphaMode::Blend => 2,
+    };
+    let mut selected = current;
+    egui::ComboBox::from_label("Alpha mode")
+        .selected_text(NAMES[current])
+        .show_ui(ui, |ui| {
+            for (i, name) in NAMES.iter().enumerate() {
+                ui.selectable_value(&mut selected, i, *name);
+            }
+        });
+    let mut changed = false;
+    if selected != current {
+        *mode = match selected {
+            0 => AlphaMode::Opaque,
+            1 => AlphaMode::Mask(AlphaMode::DEFAULT_CUTOFF),
+            _ => AlphaMode::Blend,
+        };
+        changed = true;
+    }
+    if let AlphaMode::Mask(cutoff) = mode {
+        changed |= ui
+            .add(egui::Slider::new(cutoff, 0.0..=1.0).text("Alpha cutoff"))
+            .changed();
+    }
+    changed
 }
 
 fn collider_ui(ui: &mut Ui, col: &mut Collider) -> bool {

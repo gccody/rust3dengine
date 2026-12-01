@@ -23,7 +23,8 @@ struct DrawData {
     emissive: vec4<f32>,
     // metallic, roughness, normal scale, occlusion strength.
     params: vec4<f32>,
-    reserved: vec4<f32>,
+    // x: alpha cutoff (mask mode), y: alpha mode (0 opaque, 1 mask, 2 blend).
+    alpha: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;

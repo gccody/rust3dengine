@@ -101,6 +101,7 @@ See [docs/rpc.md](docs/rpc.md) for every method.
 * [docs/spark/abi.md](docs/spark/abi.md): the host binding ABI
 * [docs/renderer.md](docs/renderer.md): the render pipeline
 * [docs/rpc.md](docs/rpc.md): the editor control API
+* [docs/games-report.md](docs/games-report.md): four games built with Ember (arena FPS, kart racer, orbital puzzle, swarm strategy), their performance, and what building them changed in the engine
 * [AGENTS.md](AGENTS.md): contributor rules and recipes; `.claude/skills/` holds the agent playbooks
 
 ## Development

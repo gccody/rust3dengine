@@ -335,6 +335,7 @@ impl SceneRenderer {
             occlusion_texture: tex(&m.occlusion_texture, false),
             emissive_texture: tex(&m.emissive_texture, true),
             double_sided: m.double_sided,
+            alpha_mode: alpha_mode(m.alpha_mode),
             ..MaterialParams::default()
         }
     }
@@ -403,6 +404,10 @@ impl SceneRenderer {
                                 let mut m = *asset_material;
                                 m.base_color *= mr.material.base_color;
                                 m.emissive += mr.material.emissive * mr.material.emissive_strength;
+                                // A non-opaque entity mode overrides the asset's (fading).
+                                if mr.material.alpha_mode != ember_core::AlphaMode::Opaque {
+                                    m.alpha_mode = alpha_mode(mr.material.alpha_mode);
+                                }
                                 m
                             }
                         };
@@ -734,9 +739,35 @@ pub fn line(a: Vec3, b: Vec3, color: Vec4) -> RDebugLine {
     }
 }
 
+/// Maps the scene material alpha mode onto the renderer's.
+fn alpha_mode(mode: ember_core::AlphaMode) -> ember_renderer::AlphaMode {
+    match mode {
+        ember_core::AlphaMode::Opaque => ember_renderer::AlphaMode::Opaque,
+        ember_core::AlphaMode::Mask(cutoff) => {
+            ember_renderer::AlphaMode::Mask(if cutoff.is_finite() {
+                cutoff.clamp(0.0, 1.0)
+            } else {
+                ember_core::AlphaMode::DEFAULT_CUTOFF
+            })
+        }
+        ember_core::AlphaMode::Blend => ember_renderer::AlphaMode::Blend,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpha_modes_map_to_the_renderer() {
+        use ember_core::AlphaMode as Scene;
+        use ember_renderer::AlphaMode as Gpu;
+        assert_eq!(alpha_mode(Scene::Opaque), Gpu::Opaque);
+        assert_eq!(alpha_mode(Scene::Blend), Gpu::Blend);
+        assert_eq!(alpha_mode(Scene::Mask(0.3)), Gpu::Mask(0.3));
+        assert_eq!(alpha_mode(Scene::Mask(4.0)), Gpu::Mask(1.0));
+        assert_eq!(alpha_mode(Scene::Mask(f32::NAN)), Gpu::Mask(0.5));
+    }
 
     #[test]
     fn ray_hits_unit_box() {

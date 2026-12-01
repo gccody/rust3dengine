@@ -68,6 +68,8 @@ pub struct GlbMaterial {
     pub emissive_texture: Option<usize>,
     /// Double sided flag.
     pub double_sided: bool,
+    /// `alphaMode` written to the material (`OPAQUE`, `MASK` with cutoff, `BLEND`).
+    pub alpha_mode: crate::frame::AlphaMode,
 }
 
 impl Default for GlbMaterial {
@@ -87,6 +89,7 @@ impl Default for GlbMaterial {
             occlusion_strength: 1.0,
             emissive_texture: None,
             double_sided: false,
+            alpha_mode: crate::frame::AlphaMode::Opaque,
         }
     }
 }
@@ -241,6 +244,16 @@ impl GlbBuilder {
             ("doubleSided", Value::from(m.double_sided)),
         ]);
         if let Value::Object(map) = &mut mat {
+            match m.alpha_mode {
+                crate::frame::AlphaMode::Opaque => {}
+                crate::frame::AlphaMode::Mask(cutoff) => {
+                    map.insert("alphaMode".into(), Value::from("MASK"));
+                    map.insert("alphaCutoff".into(), Value::from(cutoff));
+                }
+                crate::frame::AlphaMode::Blend => {
+                    map.insert("alphaMode".into(), Value::from("BLEND"));
+                }
+            }
             if let Some(t) = m.normal_texture {
                 map.insert(
                     "normalTexture".into(),

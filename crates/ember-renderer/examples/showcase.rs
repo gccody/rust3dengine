@@ -13,8 +13,9 @@ use std::path::PathBuf;
 
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
-    CameraDesc, DebugLine, DirectionalLightDesc, DrawItem, EnvironmentOptions, FrameDesc,
-    GpuContext, MaterialParams, MeshData, PointLightDesc, RenderSettings, Renderer, wgpu,
+    AlphaMode, CameraDesc, DebugLine, DirectionalLightDesc, DrawItem, EnvironmentOptions,
+    FrameDesc, GpuContext, MaterialParams, MeshData, PointLightDesc, RenderSettings, Renderer,
+    wgpu,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -124,6 +125,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Vec3::new(1.5, 1.9, -3.2),
         ),
         false,
+    );
+    // Transparency: a smoke plume of stacked, fading, alpha-blended spheres rising from
+    // behind the spheres, a tinted glass pane and a glowing ghost.
+    for i in 0..16 {
+        let t = i as f32 / 15.0;
+        let wobble = (t * 9.0).sin() * 0.35;
+        let center = Vec3::new(-1.0 + wobble + t * 1.6, 0.4 + t * 4.2, -2.0 - t * 0.8);
+        let shade = 0.55 + 0.25 * t;
+        add(
+            sphere,
+            MaterialParams {
+                base_color: Vec4::new(shade, shade, shade * 1.02, 0.42 * (1.0 - t * 0.85)),
+                roughness: 1.0,
+                alpha_mode: AlphaMode::Blend,
+                ..MaterialParams::default()
+            },
+            Mat4::from_scale_rotation_translation(
+                Vec3::splat(0.9 + t * 1.6),
+                Quat::IDENTITY,
+                center,
+            ),
+            true,
+        );
+    }
+    add(
+        cube,
+        MaterialParams {
+            base_color: Vec4::new(0.3, 0.6, 0.9, 0.3),
+            metallic: 0.0,
+            roughness: 0.05,
+            alpha_mode: AlphaMode::Blend,
+            ..MaterialParams::default()
+        },
+        Mat4::from_scale_rotation_translation(
+            Vec3::new(1.6, 1.4, 0.05),
+            Quat::from_rotation_y(0.3),
+            Vec3::new(-4.3, 0.7, 2.3),
+        ),
+        true,
+    );
+    add(
+        capsule,
+        MaterialParams {
+            base_color: Vec4::new(0.6, 0.9, 1.0, 0.25),
+            emissive: Vec3::new(0.3, 0.8, 1.0),
+            emissive_strength: 3.0,
+            alpha_mode: AlphaMode::Blend,
+            ..MaterialParams::default()
+        },
+        Mat4::from_translation(Vec3::new(2.4, 1.0, 2.2)),
+        true,
     );
     // Imported crate stack.
     let placement =

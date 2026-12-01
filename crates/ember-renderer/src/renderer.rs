@@ -8,7 +8,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::GpuContext;
 use crate::error::RenderError;
-use crate::frame::{FrameDesc, MaterialParams, MeshHandle, TextureHandle};
+use crate::frame::{AlphaMode, FrameDesc, MaterialParams, MeshHandle, TextureHandle};
 use crate::gltf_import::{GltfMaterial, parse_gltf};
 use crate::gpu_util::{self, GpuTexture, LDR_FORMAT, MipGenerator};
 use crate::ibl::{Environment, EnvironmentOptions, IblGenerator};
@@ -21,7 +21,8 @@ use crate::shadow::{Cascade, CascadeParams, MAX_CASCADES, compute_cascades};
 use crate::targets::{Readback, ShadowMap, TargetBuffers, Targets};
 use crate::uniforms::{
     Batch, GpuDraw, LightsUniform, LineVertex, Params4, SSAO_SAMPLES, SortItem, SsaoUniform,
-    ViewUniform, build_batches, clamp_radiance, select_point_lights, ssao_kernel, ssao_noise,
+    ViewUniform, build_batches, clamp_radiance, merge_batches, select_point_lights, ssao_kernel,
+    ssao_noise,
 };
 
 /// Number of view uniform slots: main camera + one per shadow cascade.
@@ -195,6 +196,9 @@ struct Scratch {
     draws: Vec<GpuDraw>,
     instances: Vec<u32>,
     visible: Vec<SortItem>,
+    /// Visible alpha-blended draws with their squared camera distance.
+    transparent: Vec<(f32, SortItem)>,
+    sorted_transparent: Vec<SortItem>,
     casters: Vec<(SortItem, Aabb)>,
     cascade_items: Vec<SortItem>,
     lines: Vec<LineVertex>,
@@ -640,6 +644,7 @@ impl Renderer {
             occlusion_texture: m.occlusion_texture.and_then(|i| textures.get(i).copied()),
             emissive_texture: m.emissive_texture.and_then(|i| textures.get(i).copied()),
             double_sided: m.double_sided,
+            alpha_mode: m.alpha_mode,
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);
         let materials: Vec<MaterialParams> = scene
@@ -1095,8 +1100,8 @@ impl Renderer {
         let sun_dir = sun.map(|s| s.direction.normalize());
         let shadows_active = sun.is_some_and(|s| s.cast_shadows) && shadow_settings.enabled;
 
-        let main_batches =
-            self.collect_draws(device, frame, &view.frustum, shadows_active, scratch);
+        let (main_batches, transparent_batches) =
+            self.collect_draws(device, frame, &view, shadows_active, scratch);
         let mut cascades = Vec::new();
         let mut cascade_batches = Vec::new();
         if let (true, Some(dir)) = (shadows_active, sun_dir) {
@@ -1147,6 +1152,7 @@ impl Renderer {
             output,
             ldr_output,
             main_batches,
+            transparent_batches,
             cascade_batches,
             ssao_enabled: settings.ssao.enabled,
             bloom_active,
@@ -1162,18 +1168,19 @@ impl Renderer {
     }
 
     /// Fills the draw data, culls against the camera and collects shadow casters.
-    /// Returns the main (camera) batches.
+    /// Returns the opaque/masked batches and the back-to-front sorted transparent batches.
     fn collect_draws(
         &mut self,
         device: &wgpu::Device,
         frame: &FrameDesc<'_>,
-        frustum: &Frustum,
+        view: &FrameCamera,
         shadows_active: bool,
         scratch: &mut Scratch,
-    ) -> Vec<Batch> {
+    ) -> (Vec<Batch>, Vec<Batch>) {
         scratch.draws.clear();
         scratch.instances.clear();
         scratch.visible.clear();
+        scratch.transparent.clear();
         scratch.casters.clear();
         scratch.material_keys.clear();
         scratch.material_lookup.clear();
@@ -1193,22 +1200,31 @@ impl Renderer {
                 scratch.material_keys.push(key);
                 scratch.material_keys.len() - 1
             });
+            let blend = item.material.alpha_mode == AlphaMode::Blend;
+            let masked = matches!(item.material.alpha_mode, AlphaMode::Mask(_));
             let sort = SortItem {
                 double_sided: item.material.double_sided,
                 mirrored: Mat3::from_mat4(item.transform).determinant() < 0.0,
+                masked,
                 material,
                 mesh: item.mesh.index as usize,
                 draw: draw_index,
             };
-            if frustum.intersects_aabb(&world) {
-                scratch.visible.push(sort);
+            if view.frustum.intersects_aabb(&world) {
+                if blend {
+                    let distance = (world.center() - view.position).length_squared();
+                    scratch.transparent.push((distance, sort));
+                } else {
+                    scratch.visible.push(sort);
+                }
             }
-            if shadows_active && item.cast_shadows {
-                // Shadow batches only care about the mesh (no materials, no culling mode).
+            // Blended surfaces cast no shadow; masked ones cast cut-out shadows.
+            if shadows_active && item.cast_shadows && !blend {
+                // Shadow batches ignore culling mode; only masked casters need the material.
                 let caster = SortItem {
                     double_sided: false,
                     mirrored: false,
-                    material: 0,
+                    material: if masked { material } else { 0 },
                     ..sort
                 };
                 scratch.casters.push((caster, world));
@@ -1217,7 +1233,23 @@ impl Renderer {
         for &key in &scratch.material_keys {
             self.ensure_material_group(device, key);
         }
-        build_batches(&mut scratch.visible, &mut scratch.instances)
+        let main = build_batches(&mut scratch.visible, &mut scratch.instances);
+        // Back to front; ties keep submission order so the result is deterministic.
+        scratch
+            .transparent
+            .sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.draw.cmp(&b.1.draw)));
+        scratch.sorted_transparent.clear();
+        scratch
+            .sorted_transparent
+            .extend(scratch.transparent.iter().map(|(_, item)| *item));
+        let transparent = merge_batches(&scratch.sorted_transparent, &mut scratch.instances);
+        (main, transparent)
+    }
+
+    fn material_group(&self, scratch: &Scratch, material: usize) -> &wgpu::BindGroup {
+        self.material_groups
+            .get(&scratch.material_keys[material])
+            .expect("material bind groups are created before encoding")
     }
 
     fn upload_draws(&mut self, ctx: &GpuContext, scratch: &Scratch) {
@@ -1431,15 +1463,20 @@ impl Renderer {
         target: &wgpu::TextureView,
     ) {
         let targets = self.targets.as_ref().expect("targets created");
-        self.encode_shadows(encoder, plan);
-        self.encode_prepass(encoder, plan, targets);
+        self.encode_shadows(encoder, plan, scratch);
+        self.encode_prepass(encoder, plan, scratch, targets);
         self.encode_ssao(encoder, plan, targets);
         self.encode_forward(encoder, plan, scratch, targets);
         self.encode_bloom(encoder, plan, targets);
         self.encode_output(encoder, plan, targets, target);
     }
 
-    fn encode_shadows(&self, encoder: &mut wgpu::CommandEncoder, plan: &FramePlan) {
+    fn encode_shadows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        scratch: &Scratch,
+    ) {
         for (i, batches) in plan.cascade_batches.iter().enumerate() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow cascade pass"),
@@ -1456,10 +1493,21 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipelines.shadow);
             let offset = (self.view_stride * (i as u64 + 1)) as u32;
             pass.set_bind_group(0, &self.view_group, &[offset]);
+            let mut current_masked: Option<bool> = None;
             for batch in batches {
+                if current_masked != Some(batch.masked) {
+                    pass.set_pipeline(if batch.masked {
+                        &self.pipelines.shadow_mask
+                    } else {
+                        &self.pipelines.shadow
+                    });
+                    current_masked = Some(batch.masked);
+                }
+                if batch.masked {
+                    pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                }
                 self.draw_batch(&mut pass, batch);
             }
         }
@@ -1469,6 +1517,7 @@ impl Renderer {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         plan: &FramePlan,
+        scratch: &Scratch,
         targets: &Targets,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1495,11 +1544,19 @@ impl Renderer {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.view_group, &[0]);
-        let mut current: Option<usize> = None;
+        let mut current: Option<(bool, usize)> = None;
         for batch in &plan.main_batches {
-            if current != Some(batch.variant()) {
-                pass.set_pipeline(&self.pipelines.prepass[batch.variant()]);
-                current = Some(batch.variant());
+            let state = (batch.masked, batch.variant());
+            if current != Some(state) {
+                pass.set_pipeline(if batch.masked {
+                    &self.pipelines.prepass_mask[batch.variant()]
+                } else {
+                    &self.pipelines.prepass[batch.variant()]
+                });
+                current = Some(state);
+            }
+            if batch.masked {
+                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
             }
             self.draw_batch(&mut pass, batch);
         }
@@ -1578,12 +1635,7 @@ impl Renderer {
                 current_pipeline = Some(batch.variant());
             }
             if current_material != Some(batch.material) {
-                let key = scratch.material_keys[batch.material];
-                let group = self
-                    .material_groups
-                    .get(&key)
-                    .expect("material bind groups are created before encoding");
-                pass.set_bind_group(1, group, &[]);
+                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 current_material = Some(batch.material);
             }
             self.draw_batch(&mut pass, batch);
@@ -1593,6 +1645,20 @@ impl Renderer {
             pass.set_bind_group(0, &self.view_group, &[0]);
             pass.set_bind_group(1, sky_group, &[]);
             pass.draw(0..3, 0..1);
+        }
+        // Alpha-blended surfaces last, back to front over the opaque scene and the sky.
+        let mut current_pipeline: Option<usize> = None;
+        let mut current_material: Option<usize> = None;
+        for batch in &plan.transparent_batches {
+            if current_pipeline != Some(batch.variant()) {
+                pass.set_pipeline(&self.pipelines.blend[batch.variant()]);
+                current_pipeline = Some(batch.variant());
+            }
+            if current_material != Some(batch.material) {
+                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                current_material = Some(batch.material);
+            }
+            self.draw_batch(&mut pass, batch);
         }
     }
 
@@ -1727,6 +1793,8 @@ struct FramePlan {
     output: OutputPipelines,
     ldr_output: Option<OutputPipelines>,
     main_batches: Vec<Batch>,
+    /// Alpha-blended draws, back to front.
+    transparent_batches: Vec<Batch>,
     cascade_batches: Vec<Vec<Batch>>,
     ssao_enabled: bool,
     bloom_active: bool,

@@ -254,6 +254,37 @@ impl Default for MeshSource {
     }
 }
 
+/// How a material uses its alpha (`base_color.w` times the base color texture alpha).
+///
+/// Alpha is ignored unless the mode says otherwise, so lowering `base_color.w` on an
+/// [`AlphaMode::Opaque`] material never makes it transparent by accident.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum AlphaMode {
+    /// Fully opaque (alpha ignored).
+    #[default]
+    Opaque,
+    /// Alpha test: fragments with alpha below the cutoff (`0..=1`) are discarded. Casts
+    /// cut-out shadows.
+    Mask(f32),
+    /// Alpha blending (smoke, glass, ghosts, fading particles): drawn after opaque
+    /// geometry, sorted back to front; casts no shadow.
+    Blend,
+}
+
+impl AlphaMode {
+    /// Default cutoff for [`AlphaMode::Mask`] (glTF's default).
+    pub const DEFAULT_CUTOFF: f32 = 0.5;
+
+    /// Short lowercase name: `"opaque"`, `"mask"` or `"blend"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Opaque => "opaque",
+            Self::Mask(_) => "mask",
+            Self::Blend => "blend",
+        }
+    }
+}
+
 /// PBR metallic-roughness material parameters.
 ///
 /// For [`MeshSource::Gltf`] meshes the asset's own materials are used unless
@@ -286,6 +317,9 @@ pub struct Material {
     pub double_sided: bool,
     /// For glTF meshes: replace the asset material with this one.
     pub override_asset: bool,
+    /// Opaque, alpha-tested or alpha-blended. For glTF meshes without `override_asset` a
+    /// non-opaque mode replaces the asset's mode (so a model can be faded out).
+    pub alpha_mode: AlphaMode,
 }
 
 impl Default for Material {
@@ -303,6 +337,7 @@ impl Default for Material {
             emissive_texture: None,
             double_sided: false,
             override_asset: false,
+            alpha_mode: AlphaMode::Opaque,
         }
     }
 }
@@ -747,6 +782,31 @@ mod tests {
             m.texture_paths().collect::<Vec<_>>(),
             vec!["a.png", "n.png"]
         );
+    }
+
+    #[test]
+    fn material_alpha_mode_is_backward_compatible() {
+        // Scenes written before alpha modes existed load as opaque.
+        let old = "(base_color: (1.0, 0.0, 0.0, 0.5), metallic: 0.2)";
+        let m: Material = ron::from_str(old).unwrap();
+        assert_eq!(m.alpha_mode, AlphaMode::Opaque);
+        assert_eq!(m.base_color.w, 0.5);
+        let m: Material = serde_json::from_str(r#"{"roughness":0.3}"#).unwrap();
+        assert_eq!(m.alpha_mode, AlphaMode::Opaque);
+        // Every mode round-trips through RON and JSON.
+        for mode in [AlphaMode::Opaque, AlphaMode::Mask(0.25), AlphaMode::Blend] {
+            let m = Material {
+                alpha_mode: mode,
+                ..Material::default()
+            };
+            assert_eq!(
+                ron::from_str::<Material>(&ron::to_string(&m).unwrap()).unwrap(),
+                m
+            );
+            let json = serde_json::to_string(&m).unwrap();
+            assert_eq!(serde_json::from_str::<Material>(&json).unwrap(), m);
+        }
+        assert_eq!(AlphaMode::Mask(0.5).name(), "mask");
     }
 
     #[test]

@@ -26,13 +26,50 @@ pub struct TextureHandle {
     pub(crate) generation: u32,
 }
 
+/// How a material's alpha (base color alpha times base color texture alpha) is used.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AlphaMode {
+    /// Alpha is ignored; the surface is fully opaque.
+    #[default]
+    Opaque,
+    /// Alpha test: fragments with alpha below the cutoff are discarded. Rendered with the
+    /// opaque geometry, casts (cut-out) shadows and receives SSAO.
+    Mask(f32),
+    /// Alpha blending: rendered after opaque geometry and the sky, sorted back to front,
+    /// depth tested without depth writes. Casts no shadow and is not part of SSAO.
+    Blend,
+}
+
+impl AlphaMode {
+    /// glTF's default alpha cutoff for [`AlphaMode::Mask`].
+    pub const DEFAULT_CUTOFF: f32 = 0.5;
+
+    /// Shader id: 0 opaque, 1 mask, 2 blend.
+    pub(crate) fn shader_id(self) -> f32 {
+        match self {
+            Self::Opaque => 0.0,
+            Self::Mask(_) => 1.0,
+            Self::Blend => 2.0,
+        }
+    }
+
+    /// Sanitized cutoff (only meaningful for [`AlphaMode::Mask`]).
+    pub(crate) fn cutoff(self) -> f32 {
+        match self {
+            Self::Mask(c) if c.is_finite() => c.clamp(0.0, 1.0),
+            Self::Mask(_) => Self::DEFAULT_CUTOFF,
+            _ => 0.0,
+        }
+    }
+}
+
 /// PBR metallic-roughness material parameters, passed inline with every draw.
 ///
 /// Factors multiply the corresponding texture values exactly as in glTF 2.0.
 /// Color factors are linear RGB.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaterialParams {
-    /// Linear base color factor (RGBA, alpha is currently unused: all materials are opaque).
+    /// Linear base color factor (RGBA). Alpha is used according to [`Self::alpha_mode`].
     pub base_color: Vec4,
     /// Metalness factor in `[0, 1]`.
     pub metallic: f32,
@@ -58,6 +95,8 @@ pub struct MaterialParams {
     pub emissive_texture: Option<TextureHandle>,
     /// Disables back-face culling and lights back faces with flipped normals.
     pub double_sided: bool,
+    /// Opaque, alpha-tested or alpha-blended.
+    pub alpha_mode: AlphaMode,
 }
 
 impl Default for MaterialParams {
@@ -77,6 +116,7 @@ impl Default for MaterialParams {
             occlusion_texture: None,
             emissive_texture: None,
             double_sided: false,
+            alpha_mode: AlphaMode::Opaque,
         }
     }
 }

@@ -78,7 +78,8 @@ pub(crate) struct GpuDraw {
     pub base_color: [f32; 4],
     pub emissive: [f32; 4],
     pub params: [f32; 4],
-    pub reserved: [f32; 4],
+    /// Alpha cutoff, alpha mode id.
+    pub alpha: [f32; 4],
 }
 
 impl GpuDraw {
@@ -121,7 +122,7 @@ impl GpuDraw {
                 sanitize(m.normal_scale, -10.0, 10.0, 1.0),
                 sanitize(m.occlusion_strength, 0.0, 1.0, 1.0),
             ],
-            reserved: [0.0; 4],
+            alpha: [m.alpha_mode.cutoff(), m.alpha_mode.shader_id(), 0.0, 0.0],
         }
     }
 }
@@ -272,6 +273,8 @@ pub(crate) struct Batch {
     pub double_sided: bool,
     /// The draws' transforms have a negative determinant (mirrored winding).
     pub mirrored: bool,
+    /// Alpha-tested material (needs the material bind group in depth-only passes).
+    pub masked: bool,
     pub first: u32,
     pub count: u32,
 }
@@ -288,6 +291,7 @@ impl Batch {
 pub(crate) struct SortItem {
     pub double_sided: bool,
     pub mirrored: bool,
+    pub masked: bool,
     pub material: usize,
     pub mesh: usize,
     pub draw: u32,
@@ -296,7 +300,23 @@ pub(crate) struct SortItem {
 /// Sorts `items` by (cull mode, winding, material, mesh), appends their draw indices to `instances`
 /// and returns the merged batches.
 pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) -> Vec<Batch> {
-    items.sort_unstable_by_key(|i| (i.double_sided, i.mirrored, i.material, i.mesh, i.draw));
+    items.sort_unstable_by_key(|i| {
+        (
+            i.double_sided,
+            i.mirrored,
+            i.masked,
+            i.material,
+            i.mesh,
+            i.draw,
+        )
+    });
+    merge_batches(items, instances)
+}
+
+/// Appends the draws of `items` to `instances` in the given order and merges consecutive
+/// draws with identical state into instanced batches (no reordering: used for back-to-front
+/// sorted transparent draws, where instance order equals draw order).
+pub(crate) fn merge_batches(items: &[SortItem], instances: &mut Vec<u32>) -> Vec<Batch> {
     let mut batches: Vec<Batch> = Vec::new();
     for item in items.iter() {
         let index = instances.len() as u32;
@@ -306,7 +326,8 @@ pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) ->
                 if b.mesh == item.mesh
                     && b.material == item.material
                     && b.double_sided == item.double_sided
-                    && b.mirrored == item.mirrored =>
+                    && b.mirrored == item.mirrored
+                    && b.masked == item.masked =>
             {
                 b.count += 1;
             }
@@ -315,6 +336,7 @@ pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) ->
                 material: item.material,
                 double_sided: item.double_sided,
                 mirrored: item.mirrored,
+                masked: item.masked,
                 first: index,
                 count: 1,
             }),
@@ -444,6 +466,7 @@ mod tests {
             SortItem {
                 double_sided: false,
                 mirrored: false,
+                masked: false,
                 material: 1,
                 mesh: 5,
                 draw: 0,
@@ -451,6 +474,7 @@ mod tests {
             SortItem {
                 double_sided: false,
                 mirrored: false,
+                masked: false,
                 material: 0,
                 mesh: 5,
                 draw: 1,
@@ -458,6 +482,7 @@ mod tests {
             SortItem {
                 double_sided: false,
                 mirrored: false,
+                masked: false,
                 material: 1,
                 mesh: 5,
                 draw: 2,
@@ -465,6 +490,7 @@ mod tests {
             SortItem {
                 double_sided: true,
                 mirrored: false,
+                masked: false,
                 material: 1,
                 mesh: 5,
                 draw: 3,
@@ -472,6 +498,7 @@ mod tests {
             SortItem {
                 double_sided: false,
                 mirrored: false,
+                masked: false,
                 material: 1,
                 mesh: 2,
                 draw: 4,
@@ -559,5 +586,50 @@ mod tests {
         assert_eq!(padded_bytes_per_row(1, 4), 256);
         assert_eq!(padded_bytes_per_row(64, 4), 256);
         assert_eq!(padded_bytes_per_row(65, 4), 512);
+    }
+
+    #[test]
+    fn alpha_mode_reaches_draw_data_and_ordered_merging() {
+        use crate::frame::AlphaMode;
+        let item = |alpha_mode| DrawItem {
+            mesh: MeshHandle {
+                index: 0,
+                generation: 0,
+            },
+            material: MaterialParams {
+                alpha_mode,
+                ..MaterialParams::default()
+            },
+            transform: Mat4::IDENTITY,
+            cast_shadows: true,
+        };
+        assert_eq!(
+            GpuDraw::new(&item(AlphaMode::Opaque)).alpha[..2],
+            [0.0, 0.0]
+        );
+        assert_eq!(
+            GpuDraw::new(&item(AlphaMode::Mask(0.25))).alpha[..2],
+            [0.25, 1.0]
+        );
+        assert_eq!(
+            GpuDraw::new(&item(AlphaMode::Mask(f32::NAN))).alpha[..2],
+            [0.5, 1.0]
+        );
+        assert_eq!(GpuDraw::new(&item(AlphaMode::Blend)).alpha[1], 2.0);
+
+        // merge_batches keeps the given order and only merges neighbours.
+        let s = |mesh, draw| SortItem {
+            double_sided: false,
+            mirrored: false,
+            masked: false,
+            material: 0,
+            mesh,
+            draw,
+        };
+        let mut instances = Vec::new();
+        let batches = merge_batches(&[s(1, 5), s(1, 2), s(2, 0), s(1, 9)], &mut instances);
+        assert_eq!(instances, vec![5, 2, 0, 9]);
+        assert_eq!(batches.len(), 3);
+        assert_eq!((batches[0].first, batches[0].count), (0, 2));
     }
 }

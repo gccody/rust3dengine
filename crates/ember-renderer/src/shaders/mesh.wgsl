@@ -44,14 +44,18 @@ fn vs_shadow(in: VertexIn) -> @builtin(position) vec4<f32> {
 }
 
 // Depth + view-space normal prepass (feeds SSAO).
-@fragment
-fn fs_prepass(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn prepass_normal(in: VertexOut, front: bool) -> vec4<f32> {
     var n = normalize(in.normal);
     if !front {
         n = -n;
     }
     let vn = normalize((view.view * vec4<f32>(n, 0.0)).xyz);
     return vec4<f32>(vn, 1.0);
+}
+
+@fragment
+fn fs_prepass(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return prepass_normal(in, front);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -208,8 +212,50 @@ fn range_attenuation(distance: f32, range: f32) -> f32 {
     return w * w / max(distance * distance, 1e-4);
 }
 
+// Alpha of a masked (alpha-tested) material at this fragment.
+fn coverage(in: VertexOut) -> f32 {
+    let d = draws[in.draw];
+    return d.base_color.a * textureSample(t_base_color, s_material, in.uv).a;
+}
+
+// Prepass for alpha-masked materials: discards fragments below the cutoff.
+@fragment
+fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if coverage(in) < draws[in.draw].alpha.x {
+        discard;
+    }
+    return prepass_normal(in, front);
+}
+
+// Shadow casters with alpha-masked materials (depth only, cut-out texels cast no shadow).
+@fragment
+fn fs_shadow_mask(in: VertexOut) {
+    if coverage(in) < draws[in.draw].alpha.x {
+        discard;
+    }
+}
+
+// Opaque and masked materials.
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = shade(in, front, true);
+    let d = draws[in.draw];
+    if d.alpha.y > 0.5 && c.a < d.alpha.x {
+        discard;
+    }
+    return vec4<f32>(c.rgb, 1.0);
+}
+
+// Alpha-blended materials: premultiplied output, blended with One / OneMinusSrcAlpha. SSAO
+// is skipped because the AO target describes the opaque surface behind the fragment.
+@fragment
+fn fs_blend(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = shade(in, front, false);
+    return vec4<f32>(c.rgb * c.a, c.a);
+}
+
+// Full PBR shading. Returns linear HDR radiance and the material alpha.
+fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let d = draws[in.draw];
     let base_tex = textureSample(t_base_color, s_material, in.uv);
     let mr_tex = textureSample(t_metallic_roughness, s_material, in.uv);
@@ -291,7 +337,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let k_d = diffuse_color * (vec3<f32>(1.0) - fss_ess - fms_ems);
 
     var ao = 1.0 + d.params.w * (occlusion_tex - 1.0);
-    if lights.env_params.z > 0.5 {
+    if use_ssao && lights.env_params.z > 0.5 {
         let ssao = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0).r;
         ao = min(ao, ssao);
     }
@@ -300,5 +346,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     color += d.emissive.rgb * emissive_tex;
     // Keep the HDR target (half float) finite: inf would poison bloom and tonemapping.
-    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), 1.0);
+    let alpha = clamp(d.base_color.a * base_tex.a, 0.0, 1.0);
+    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
 }

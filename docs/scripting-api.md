@@ -59,7 +59,9 @@ nothing matches; check with `e.valid()`.
 | `angular_velocity` | `vec3` | Angular velocity (rad/s). |
 | `mass` | `float` | Read-only body mass (0 without a body). |
 | `color` | `vec3` | Base color of the mesh material (linear RGB). |
-| `alpha` | `float` | Base color alpha. |
+| `alpha` | `float` | Base color alpha. Only has an effect when the material is transparent (`blend`) or alpha-tested (`mask`); setting it never changes the mode. |
+| `transparent` | `bool` | Alpha blending on/off (`alpha_mode` `"blend"` / `"opaque"`). Transparent surfaces are sorted back to front, lit normally, cast no shadow and still bloom when emissive — use it for smoke, ghosts, glass and fading particles. |
+| `alpha_mode` | `str` | `"opaque"`, `"mask"` (alpha test with cutoff 0.5, casts cut-out shadows) or `"blend"`. Unknown names are an error. |
 | `metallic`, `roughness` | `float` | PBR parameters in [0, 1]. |
 | `emissive` | `vec3` | Emissive color (HDR, values > 1 bloom). |
 | `visible` | `bool` | Mesh visibility. |
@@ -197,6 +199,7 @@ of the view; colors are display RGB in 0..1.
 | `ui.screen_size() -> vec2` | Size of the game view in pixels. |
 | `ui.text(text: str, pos: vec2, size: float, color: vec3)` | Text with its top-left at `pos`; `size` is the font height in pixels. |
 | `ui.text_centered(...)` / `ui.text_right(...)` | Same, anchored at the top-centre / top-right. |
+| `ui.text_alpha(text: str, pos: vec2, size: float, color: vec3, alpha: float)` | Like `ui.text` with opacity (`alpha` clamped to 0..1) — fading messages and damage numbers. |
 | `ui.rect(pos: vec2, size: vec2, color: vec3, alpha: float)` | Filled rectangle. |
 | `ui.line(a: vec2, b: vec2, width: float, color: vec3)` | Line segment. |
 | `ui.circle(center: vec2, radius: float, color: vec3, alpha: float)` | Filled circle. |

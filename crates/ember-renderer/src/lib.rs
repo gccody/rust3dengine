@@ -43,8 +43,8 @@ pub use wgpu;
 
 pub use error::RenderError;
 pub use frame::{
-    CameraDesc, DebugLine, DirectionalLightDesc, DrawItem, FrameDesc, MaterialParams, MeshHandle,
-    PointLightDesc, TextureHandle,
+    AlphaMode, CameraDesc, DebugLine, DirectionalLightDesc, DrawItem, FrameDesc, MaterialParams,
+    MeshHandle, PointLightDesc, TextureHandle,
 };
 pub use mesh::{Aabb, MeshData, Vertex};
 pub use settings::{BloomSettings, RenderSettings, ShadowSettings, SsaoSettings, Tonemapper};

@@ -56,7 +56,7 @@ writer) and `samples` (procedural sample assets).
    (192 bytes: model matrix, normal matrix, material factors) into a growable **storage buffer**.
    Material factors travel with the draw, so scripts can change colors every frame without
    material objects. Draws are frustum-culled with their world AABB.
-2. **Batching.** Visible draws are sorted by `(double_sided, mirrored, texture set, mesh)` and merged into
+2. **Batching.** Visible opaque and masked draws are sorted by `(double_sided, mirrored, masked, texture set, mesh)` and merged into
    instanced `draw_indexed` calls. The vertex shader reads `instance_indices[instance_index]` to
    find its `GpuDraw`, so one call draws any number of instances that share a mesh and texture
    set, even when their colors and transforms differ. Each shadow cascade builds its own culled,
@@ -79,11 +79,29 @@ writer) and `samples` (procedural sample assets).
 | 2 | Depth + normal prepass | Reversed-Z depth, `Rgba16Float` view-space normals | Same vertex shader as the main pass (`@invariant` position) |
 | 3 | SSAO | `R8Unorm` raw | 16 samples of a 32-vector normal-oriented hemisphere kernel, rotated by a 4×4 noise tile. Occlusion is measured from the reconstructed visible surface point (Alchemy-style `max(0, n·v − bias)/‖v‖` with range falloff), so flat surfaces never self-occlude at grazing angles |
 | 3b | SSAO blur | `R8Unorm` | 4×4 depth-aware box blur matching the noise tile. With SSAO disabled the target is cleared to 1 |
-| 4 | Forward PBR + sky | `Rgba16Float` HDR, depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. 16-tap Poisson PCF with blended cascade transitions and normal-offset bias. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera). SSAO and occlusion textures affect only ambient and IBL light, plus specular occlusion. The sky is a fullscreen triangle at depth 0 |
+| 4 | Forward PBR + sky + transparents | `Rgba16Float` HDR, depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. 16-tap Poisson PCF with blended cascade transitions and normal-offset bias. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera). SSAO and occlusion textures affect only ambient and IBL light, plus specular occlusion. The sky is a fullscreen triangle at depth 0. Alpha-blended draws follow in the same pass (see *Transparency*) |
 | 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
 | 6 | Tonemap | Output format, or `Rgba8Unorm` when FXAA is on | `hdr * exposure + bloom * intensity / levels`, then ACES (Hill fit), AgX (Wrensch polynomial) or clamp. sRGB is encoded in the shader for non-sRGB targets (`override ENCODE_SRGB`) |
 | 6b | FXAA | Output format | Runs on the sRGB-encoded image. It decodes to linear when the target is an sRGB format |
 | 7 | Debug lines | Output format + scene depth | `LineList`, alpha-blended. Lines with `depth_test` are drawn first with `GreaterEqual` against the scene depth. Overlay lines follow |
+
+### Transparency
+
+`MaterialParams::alpha_mode` (`AlphaMode::{Opaque, Mask(cutoff), Blend}`, imported from glTF
+`alphaMode`/`alphaCutoff`) selects how `base_color.a × base color texture alpha` is used:
+
+| Mode | Prepass / SSAO | Forward | Shadows |
+|------|----------------|---------|---------|
+| `Opaque` | yes | alpha ignored | yes |
+| `Mask(c)` | yes (`fs_prepass_mask` discards alpha < c, needs the material bind group) | same pipeline as opaque, `fs_main` discards | yes, cut out (`fs_shadow_mask`) |
+| `Blend` | no | after opaque geometry and the sky, sorted back to front by the camera distance of the world AABB centre; premultiplied alpha (`One`, `OneMinusSrcAlpha`), depth test on, depth write off | no |
+
+Blended draws use the full PBR shading (sun with cascaded shadow sampling, point lights, IBL)
+but skip SSAO, whose target describes the opaque surface behind them. Their emissive light is
+premultiplied by alpha and written into the HDR target before bloom, so emissive smoke and
+ghosts still glow. Consecutive back-to-front draws with the same mesh, texture set and
+pipeline still merge into one instanced call (instance order is draw order). Double-sided and
+mirrored variants exist for every mode.
 
 ### Image-based lighting (computed on the GPU at load)
 
@@ -175,8 +193,9 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 
 ## Known limitations
 
-- Opaque materials only: glTF `BLEND` and `MASK` alpha modes render as opaque. Only `TEXCOORD_0`
-  is supported, and `KHR_texture_transform` is not.
+- Transparent surfaces are sorted per draw (not per triangle), so intersecting or
+  self-overlapping transparent meshes can show order artifacts. Only `TEXCOORD_0` is
+  supported, and `KHR_texture_transform` is not.
 - Skinning, morph targets and vertex colors are ignored on import.
 - One texture sampler (repeat, trilinear, 8× anisotropic) is used for every material texture.
 - Point lights are unshadowed. When more than 64 are visible, the 64 nearest are kept.
