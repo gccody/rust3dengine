@@ -1,0 +1,247 @@
+// Melee rusher ("Husk", and the heavier "Brute" via field overrides).
+//
+// Chases the player with simple steering: three whisker rays look ahead
+// (centre, ±35°) and a ledge probe looks down in front of it, so it walks
+// around pillars and cover and does not stroll into the lava pit. When the
+// player stands on a higher level nearby it leaps. Melee hits within
+// `attack_range` after a short wind-up.
+export var hp: float = 60.0
+export var speed: float = 6.8
+export var damage: float = 12.0
+export var attack_range: float = 1.7
+export var score_value: int = 100
+export var knockback: float = 5.0
+export var pending_damage: float = 0.0
+export var damage_from: vec3 = vec3(0, 0, 0)
+export var stun: float = 0.0
+export var attacks: int = 0
+// Set by the wave spawner: later waves are tougher and faster.
+export var wave: int = 1
+
+var player: entity
+var director: entity
+var base_emissive = vec3(0, 0, 0)
+var flash = 0.0
+var attack_cd = 0.6
+var windup = 0.0
+var avoid_side = 0.0
+var avoid_t = 0.0
+var leap_cd = 1.0
+var hurt_sound_cd = 0.0
+var max_hp = 1.0
+var dying = false
+var half_height = 0.9
+
+// Hit flash covers every mesh of the enemy (body and child parts).
+var parts: [entity]
+var part_emissive: [vec3]
+
+fn collect_parts(e: entity) {
+    for c in e.children() {
+        if c.has_component("mesh_renderer") {
+            parts.push(c)
+            part_emissive.push(c.emissive)
+        }
+        collect_parts(c)
+    }
+}
+
+fn set_flash(on: bool) {
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.valid() {
+            if on {
+                p.emissive = vec3(6.0, 5.0, 4.0)
+            } else {
+                p.emissive = part_emissive[i]
+            }
+        }
+    }
+}
+
+fn on_start() {
+    player = world.find("Player")
+    director = world.find("Game")
+    base_emissive = self.emissive
+    parts.push(self)
+    part_emissive.push(base_emissive)
+    collect_parts(self)
+    let w = float(math.max(1, wave) - 1)
+    hp = hp * (1.0 + w * 0.12)
+    speed = math.min(speed * 1.35, speed + w * 0.25)
+    max_hp = hp
+    half_height = 0.95 * self.scale.y
+    attack_cd = math.random_range(0.3, 0.9)
+}
+
+fn rotate_y(v: vec3, a: float) -> vec3 {
+    let c = math.cos(a)
+    let s = math.sin(a)
+    return vec3(v.x * c + v.z * s, 0, -v.x * s + v.z * c)
+}
+
+/// Free distance along `dir` (up to `reach`), ignoring the player.
+fn clearance(origin: vec3, dir: vec3, reach: float) -> float {
+    if physics.raycast_from(self, origin, dir, reach) {
+        if physics.hit_entity() == player {
+            return reach
+        }
+        return physics.hit_distance()
+    }
+    return reach
+}
+
+/// Is there walkable, non-lava ground `dist` metres ahead in `dir`?
+fn ground_at(pos: vec3, dir: vec3, dist: float) -> bool {
+    let probe = pos + dir * dist
+    if physics.raycast_from(self, probe, vec3(0, -1, 0), half_height + 1.6) {
+        return not physics.hit_entity().has_tag("lava_floor")
+    }
+    return false
+}
+
+fn die() {
+    dying = true
+    let p = self.world_position
+    audio.play_at("assets/audio/enemy_death.wav", p)
+    for i in 0..12 {
+        let g = world.instantiate("prefabs/gib.prefab.ron", p + vec3(0, math.random_range(-0.5, 0.8), 0))
+        let r = vec3(math.random_range(-1.0, 1.0), math.random_range(0.3, 1.5), math.random_range(-1.0, 1.0))
+        g.set_vec3("velocity", r * math.random_range(3.0, 8.0))
+        g.set_float("gravity", 18.0)
+        g.set_float("life", math.random_range(0.6, 1.2))
+        g.set_float("spin", math.random_range(-12.0, 12.0))
+        g.set_float("end_scale", 0.3)
+    }
+    let f = world.instantiate("prefabs/flash.prefab.ron", p)
+    f.set_float("life", 0.25)
+    f.set_float("end_scale", 4.0)
+    if director.valid() {
+        director.set_int("score", director.get_int("score") + score_value)
+        director.set_int("kills", director.get_int("kills") + 1)
+    }
+    if player.valid() {
+        player.set_float("kill_marker", 0.3)
+        audio.play("assets/audio/kill.wav")
+    }
+    world.destroy(self)
+}
+
+fn take_damage() {
+    if pending_damage <= 0.0 {
+        return
+    }
+    hp -= pending_damage
+    pending_damage = 0.0
+    flash = 0.09
+    if hp <= 0.0 {
+        die()
+        return
+    }
+    if hurt_sound_cd <= 0.0 {
+        audio.play_at("assets/audio/enemy_hurt.wav", self.world_position)
+        hurt_sound_cd = 0.2
+    }
+}
+
+fn on_update(dt: float) {
+    if dying {
+        return
+    }
+    take_damage()
+    if dying {
+        return
+    }
+    hurt_sound_cd -= dt
+    if flash > 0.0 {
+        flash -= dt
+        set_flash(flash > 0.0)
+    }
+    if not player.valid() or player.get_bool("dead") {
+        let v = self.velocity
+        self.velocity = vec3(v.x * 0.9, v.y, v.z * 0.9)
+        return
+    }
+    let pos = self.world_position
+    let target = player.world_position
+    var to = target - pos
+    let dy = to.y
+    to.y = 0.0
+    let dist = to.length()
+    var desired = to.normalized()
+    let v = self.velocity
+
+    if stun > 0.0 {
+        stun -= dt
+        return
+    }
+
+    // Whiskers: steer around obstacles, remembering the chosen side briefly.
+    let eye = pos + vec3(0, 0.3 - half_height * 0.5, 0)
+    let look = math.min(3.0, dist)
+    if avoid_t > 0.0 {
+        avoid_t -= dt
+    }
+    let ahead = clearance(eye, desired, look)
+    if ahead < look - 0.05 or not ground_at(pos, desired, 2.2) {
+        if avoid_t <= 0.0 {
+            let l = clearance(eye, rotate_y(desired, 0.6), 3.0)
+            let r = clearance(eye, rotate_y(desired, -0.6), 3.0)
+            avoid_side = 1.0
+            if r > l {
+                avoid_side = -1.0
+            }
+            avoid_t = 0.6
+        }
+    }
+    if avoid_t > 0.0 {
+        var turned = rotate_y(desired, avoid_side * 1.1)
+        if not ground_at(pos, turned, 2.2) {
+            turned = rotate_y(desired, avoid_side * 1.9)
+        }
+        desired = turned
+    }
+
+    // Movement: accelerate towards the desired ground velocity.
+    let want = desired * speed
+    let k = math.min(1.0, dt * 8.0)
+    let hv = vec3(v.x, 0, v.z)
+    var nv = hv.lerp(want, k)
+    // About to run off a ledge (or into lava) with our momentum: turn hard.
+    let hs = hv.length()
+    if hs > 0.3 and not ground_at(pos, hv / hs, 0.65) {
+        // Being shoved over the edge (crowding, the player): back off.
+        nv = hv / hs * -3.0
+    } else if hs > 1.0 and not ground_at(pos, hv / hs, 0.9 + hs * 0.12) {
+        nv = want
+    }
+    var vy = v.y
+    leap_cd -= dt
+    if dy > 2.0 and dist < 7.0 and leap_cd <= 0.0 and math.abs(v.y) < 0.5 {
+        vy = math.min(13.0, 6.0 + dy * 1.6)
+        nv = desired * (speed * 1.1)
+        leap_cd = 3.0
+    }
+    self.velocity = vec3(nv.x, vy, nv.z)
+    if dist > 0.1 {
+        self.rotation = quat.look_rotation(vec3(to.x, 0, to.z), vec3(0, 1, 0))
+    }
+
+    // Melee: wind up when close, hit if still in range.
+    attack_cd -= dt
+    if windup > 0.0 {
+        windup -= dt
+        if windup <= 0.0 {
+            if dist < attack_range + 0.6 and math.abs(dy) < 2.0 {
+                player.set_float("pending_damage", player.get_float("pending_damage") + damage)
+                player.set_vec3("damage_from", pos)
+                player.apply_impulse((desired + vec3(0, 0.3, 0)) * knockback * player.mass)
+                attacks += 1
+            }
+            attack_cd = 0.9
+        }
+    } else if dist < attack_range and attack_cd <= 0.0 and math.abs(dy) < 2.0 {
+        windup = 0.25
+        audio.play_at("assets/audio/melee.wav", pos)
+    }
+}

@@ -641,6 +641,16 @@ impl World {
             .unwrap_or_default()
     }
 
+    /// Recomputes and stores the [`GlobalTransform`] of a single entity
+    /// (see [`World::compute_global_transform`]) and returns it.
+    pub fn refresh_global_transform(&mut self, id: EntityId) -> GlobalTransform {
+        let g = self.compute_global_transform(id);
+        if let Some(e) = self.index.get(&id) {
+            let _ = self.ecs.insert_one(*e, g);
+        }
+        g
+    }
+
     /// Recomputes [`GlobalTransform`] for every entity from the hierarchy.
     /// Entities trapped in a parent cycle (only possible through direct ECS
     /// edits), and their descendants, are treated as roots.
@@ -1018,6 +1028,58 @@ mod tests {
         assert_eq!(
             w.global_transform(fresh).translation(),
             Vec3::new(6.0, 7.0, 8.0)
+        );
+    }
+
+    #[test]
+    fn single_entity_global_transform_matches_full_update() {
+        let mut w = World::new();
+        let root = w.spawn();
+        let child = w.spawn();
+        let grandchild = w.spawn();
+        w.insert(
+            root,
+            Transform::from_translation(Vec3::new(1.0, 0.0, 0.0))
+                .with_scale(Vec3::splat(2.0))
+                .with_rotation(Quat::from_rotation_y(0.7)),
+        )
+        .unwrap();
+        w.insert(child, Transform::from_translation(Vec3::new(0.0, 1.0, 0.5)))
+            .unwrap();
+        w.insert(
+            grandchild,
+            Transform::from_translation(Vec3::new(0.3, 0.0, 1.0))
+                .with_rotation(Quat::from_rotation_x(-0.4)),
+        )
+        .unwrap();
+        w.set_parent(child, Some(root)).unwrap();
+        w.set_parent(grandchild, Some(child)).unwrap();
+        w.update_global_transforms();
+        // Move the root without a full update: the cached value is stale,
+        // the computed one is current.
+        let stale = w.global_transform(grandchild).0;
+        w.insert(root, Transform::from_translation(Vec3::new(-3.0, 0.0, 0.0)))
+            .unwrap();
+        let fresh = w.compute_global_transform(grandchild).0;
+        assert!(w.global_transform(grandchild).0.abs_diff_eq(stale, 1e-6));
+        w.update_global_transforms();
+        assert!(fresh.abs_diff_eq(w.global_transform(grandchild).0, 1e-5));
+        assert!(!fresh.abs_diff_eq(stale, 1e-3));
+        // refresh stores the value for that entity only.
+        w.insert(child, Transform::from_translation(Vec3::new(0.0, 5.0, 0.0)))
+            .unwrap();
+        let g = w.refresh_global_transform(grandchild);
+        assert_eq!(w.global_transform(grandchild), g);
+        assert!(g.translation().abs_diff_eq(Vec3::new(-2.7, 5.0, 1.0), 1e-5));
+        assert!(
+            w.global_transform(child)
+                .translation()
+                .abs_diff_eq(Vec3::new(-3.0, 1.0, 0.5), 1e-5),
+            "other entities keep their cached value"
+        );
+        assert_eq!(
+            w.compute_global_transform(EntityId(999)),
+            GlobalTransform::default()
         );
     }
 

@@ -213,6 +213,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Live exported field values of an entity's script (play mode) or its overrides.",
     },
     MethodDoc {
+        name: "script.set_field",
+        params: "id: int, name: string, value: any",
+        doc: "Set a live exported field of a running script (play mode), e.g. to stage a test.",
+    },
+    MethodDoc {
         name: "script.api",
         params: "",
         doc: "The Spark engine API reference (markdown).",
@@ -256,6 +261,16 @@ pub const METHODS: &[MethodDoc] = &[
         name: "input.mouse_move",
         params: "x: float, y: float",
         doc: "Move the cursor (pixels from the top-left).",
+    },
+    MethodDoc {
+        name: "input.mouse_motion",
+        params: "dx: float, dy: float",
+        doc: "Relative mouse motion (as from a locked cursor) for mouse-look; the cursor stays put.",
+    },
+    MethodDoc {
+        name: "input.scroll",
+        params: "x?: float (0), y: float",
+        doc: "Scroll the mouse wheel (lines; positive y is away from the user).",
     },
     MethodDoc {
         name: "log.read",
@@ -404,6 +419,41 @@ fn script_value_json(v: &spark::Value) -> Value {
         V::Str(s) => json!(s.as_ref()),
         V::Array(a) => Value::Array(a.borrow().iter().map(script_value_json).collect()),
     }
+}
+
+/// Converts JSON (in the shapes [`script_value_json`] produces) to a script
+/// value of the same type as `like`. `None` if the shapes do not match.
+fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
+    use spark::Value as V;
+    let floats = |n: usize| -> Option<Vec<f32>> {
+        let a = v.as_array()?;
+        if a.len() != n {
+            return None;
+        }
+        a.iter()
+            .map(|x| x.as_f64().map(|f| f as f32).filter(|f| f.is_finite()))
+            .collect()
+    };
+    Some(match like {
+        V::Bool(_) => V::Bool(v.as_bool()?),
+        V::Int(_) => V::Int(v.as_i64()?),
+        V::Float(_) => V::Float(v.as_f64()?),
+        V::Str(_) => V::str(v.as_str()?),
+        V::Vec2(_) => {
+            let f = floats(2)?;
+            V::Vec2(glam::Vec2::new(f[0], f[1]))
+        }
+        V::Vec3(_) => {
+            let f = floats(3)?;
+            V::Vec3(glam::Vec3::new(f[0], f[1], f[2]))
+        }
+        V::Quat(_) => {
+            let f = floats(4)?;
+            V::Quat(glam::Quat::from_xyzw(f[0], f[1], f[2], f[3]))
+        }
+        V::Entity(_) => V::Entity(v.get("entity").unwrap_or(v).as_u64()?),
+        V::Unit | V::Array(_) => return None,
+    })
 }
 
 /// Decodes standard base64 (with or without padding).
@@ -811,6 +861,21 @@ pub fn dispatch(
             };
             Ok(Value::Object(fields))
         }
+        "script.set_field" => {
+            let id = req_id(p, "id")?;
+            let name = req_str(p, "name")?;
+            let value = param(p, "value")
+                .ok_or_else(|| RpcError::invalid_params("missing parameter `value`"))?;
+            let current = core.script_field(id, name).map_err(from_editor)?;
+            let new = json_script_value(value, &current).ok_or_else(|| {
+                RpcError::invalid_params(format!(
+                    "`value` does not match the field's current value {}",
+                    script_value_json(&current)
+                ))
+            })?;
+            core.set_script_field(id, name, new).map_err(from_editor)?;
+            Ok(json!({"id": id.0, "name": name, "value": value}))
+        }
         "script.api" => Ok(json!({"markdown": SCRIPT_API_DOC})),
         "play.start" => {
             core.start_play().map_err(from_editor)?;
@@ -883,6 +948,40 @@ pub fn dispatch(
                 .input
                 .set_mouse_position(glam::Vec2::new(x as f32, y as f32));
             Ok(json!({"x": x, "y": y}))
+        }
+        "input.mouse_motion" | "input.scroll" => {
+            let (kx, ky) = if method == "input.scroll" {
+                ("x", "y")
+            } else {
+                ("dx", "dy")
+            };
+            let num = |k: &str, default: Option<f64>| {
+                param(p, k)
+                    .map(|v| {
+                        v.as_f64().ok_or_else(|| {
+                            RpcError::invalid_params(format!("`{k}` must be a number"))
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        default.ok_or_else(|| RpcError::invalid_params(format!("missing `{k}`")))
+                    })
+            };
+            let x = num(kx, (method == "input.scroll").then_some(0.0))?;
+            let y = num(ky, None)?;
+            let v = glam::Vec2::new(x as f32, y as f32);
+            if !v.is_finite() {
+                return Err(RpcError::invalid_params("motion must be finite"));
+            }
+            let play = core
+                .play
+                .as_mut()
+                .ok_or_else(|| RpcError::app("not in play mode"))?;
+            if method == "input.scroll" {
+                play.sim.state.input.add_scroll(v);
+            } else {
+                play.sim.state.input.add_mouse_motion(v);
+            }
+            Ok(json!({kx: x, ky: y}))
         }
         "log.read" => {
             let since = param(p, "since").and_then(Value::as_u64).unwrap_or(0);

@@ -722,3 +722,79 @@ fn solver_substeps_are_clamped_and_survive_clear() {
     assert_eq!(p.solver_substeps(), 2);
     assert_eq!(p.gravity(), Vec3::new(0.0, -1.0, 0.0));
 }
+
+/// A capsule pressed against a high-friction wall in mid-air: with the
+/// default `Average` rule it is held up by friction, with `Min` and zero
+/// friction it slides down freely (what character controllers need).
+#[test]
+fn friction_combine_min_lets_characters_slide_along_walls() {
+    fn fall_while_pushing(rule: CombineRule) -> f32 {
+        let mut w = World::new();
+        let mut p = Physics::default();
+        let wall = w.spawn_named("Wall");
+        w.insert(wall, Transform::from_translation(Vec3::new(1.0, 5.0, 0.0)))
+            .unwrap();
+        w.insert(
+            wall,
+            RigidBody {
+                body_type: BodyType::Fixed,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+        w.insert(
+            wall,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extents: Vec3::new(0.5, 5.0, 5.0),
+                },
+                friction: 1.0,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        let body = w.spawn_named("Character");
+        w.insert(body, Transform::from_translation(Vec3::new(0.05, 5.0, 0.0)))
+            .unwrap();
+        w.insert(
+            body,
+            RigidBody {
+                lock_rotations: true,
+                can_sleep: false,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+        w.insert(
+            body,
+            Collider {
+                shape: ColliderShape::Capsule {
+                    half_height: 0.5,
+                    radius: 0.4,
+                },
+                friction: 0.0,
+                friction_combine: rule,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..30 {
+            // Keep pushing into the wall every step, like a player holding a key.
+            let v = w
+                .get::<Velocity>(body)
+                .map(|v| v.linear)
+                .unwrap_or(Vec3::ZERO);
+            p.set_velocity(&mut w, body, Some(Vec3::new(8.0, v.y, 0.0)), None);
+            step(&mut p, &mut w, 1);
+        }
+        5.0 - y(&w, body)
+    }
+    let average = fall_while_pushing(CombineRule::Average);
+    let min = fall_while_pushing(CombineRule::Min);
+    // Free fall for 0.5 s is ~1.2 m.
+    assert!(min > 1.0, "frictionless character slides down, fell {min}");
+    assert!(
+        average < min * 0.5,
+        "average friction holds the character (fell {average} vs {min})"
+    );
+}

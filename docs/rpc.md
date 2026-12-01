@@ -80,8 +80,12 @@ Raw protocol example:
 the API while playing affect the running game only and are discarded by
 `play.stop`. `play.step` advances an exact number of frames (default dt
 1/60 s) and works while paused, which makes automated tests deterministic.
-`input.key` / `input.mouse_*` feed the game's input exactly like a keyboard:
-press a key, step frames, release it.
+`input.key` / `input.mouse_*` / `input.scroll` feed the game's input exactly
+like a keyboard: press a key, step frames, release it. For first-person
+mouse-look use `input.mouse_motion` (relative motion, like a locked cursor);
+`input.mouse_move` sets an absolute cursor position. `script.set_field`
+changes a live exported field to stage a situation (give the player 1 HP,
+disable a spawner) without editing the scene.
 
 ## Methods
 
@@ -118,6 +122,7 @@ press a key, step frames, release it.
 | `script.write` | `path: string, source: string, force?: bool` | Compile and save a script (hot-reloads in play mode). Fails with diagnostics unless force. |
 | `script.check` | `path?: string, source?: string` | Compile without saving: one script, given source, or the whole project. Returns {diagnostics}. |
 | `script.fields` | `id: int` | Live exported field values of an entity's script (play mode) or its overrides. |
+| `script.set_field` | `id: int, name: string, value: any` | Set a live exported field of a running script (play mode), e.g. to stage a test. |
 | `script.api` | — | The Spark engine API reference (markdown). |
 | `play.start` | — | Enter play mode. |
 | `play.stop` | — | Leave play mode (game state discarded). |
@@ -127,6 +132,8 @@ press a key, step frames, release it.
 | `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |
 | `input.mouse_button` | `button: int, down: bool` | Press/release a mouse button (0 left, 1 right, 2 middle). |
 | `input.mouse_move` | `x: float, y: float` | Move the cursor (pixels from the top-left). |
+| `input.mouse_motion` | `dx: float, dy: float` | Relative mouse motion (as from a locked cursor) for mouse-look; the cursor stays put. |
+| `input.scroll` | `x?: float (0), y: float` | Scroll the mouse wheel (lines; positive y is away from the user). |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |
 | `history.undo` | — | Undo the last edit. |

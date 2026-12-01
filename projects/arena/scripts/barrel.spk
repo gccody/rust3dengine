@@ -1,0 +1,40 @@
+// Cinder barrel: a dynamic prop that explodes after taking enough damage
+// (chain reactions with other barrels are intended).
+export var hp: float = 30.0
+export var pending_damage: float = 0.0
+export var damage_from: vec3 = vec3(0, 0, 0)
+export var stun: float = 0.0
+export var exploded: bool = false
+
+var fuse = -1.0
+var base_emissive = vec3(0, 0, 0)
+
+fn on_start() {
+    base_emissive = self.emissive
+}
+
+fn on_update(dt: float) {
+    if exploded {
+        return
+    }
+    if pending_damage > 0.0 {
+        hp -= pending_damage
+        pending_damage = 0.0
+        if hp <= 0.0 and fuse < 0.0 {
+            // A short fuse makes chain reactions ripple instead of popping at once.
+            fuse = 0.12
+        }
+    }
+    if fuse >= 0.0 {
+        fuse -= dt
+        self.emissive = vec3(8.0, 2.0, 0.2)
+        if fuse < 0.0 {
+            exploded = true
+            let e = world.instantiate("prefabs/explosion.prefab.ron", self.world_position)
+            e.set_float("damage", 80.0)
+            e.set_float("radius", 5.0)
+            e.set_entity("owner", self)
+            world.destroy(self)
+        }
+    }
+}

@@ -118,6 +118,7 @@ impl Simulation {
         for _ in 0..steps {
             self.fixed_step();
         }
+        self.state.time.fixed_alpha = self.stepper.alpha().clamp(0.0, 1.0);
         let dt = self.state.time.delta;
         self.scripts
             .call_all(&mut self.state, Hook::Update, &[Value::Float(dt)]);

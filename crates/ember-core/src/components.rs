@@ -510,6 +510,36 @@ impl Default for ColliderShape {
     }
 }
 
+/// How the friction coefficients of two touching colliders are combined.
+///
+/// Character controllers need [`CombineRule::Min`] with a friction of `0`:
+/// with the default average, a frictionless capsule still gets half the
+/// friction of the wall it presses against and sticks to it in mid-air.
+/// When the two colliders use different rules, the rule that comes later in
+/// the order `Average`, `Min`, `Multiply`, `Max` wins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CombineRule {
+    /// `(a + b) / 2` (the default).
+    #[default]
+    Average,
+    /// `min(a, b)`.
+    Min,
+    /// `a * b`.
+    Multiply,
+    /// `max(a, b)`.
+    Max,
+}
+
+impl CombineRule {
+    /// Every rule, in precedence order.
+    pub const ALL: [CombineRule; 4] = [
+        CombineRule::Average,
+        CombineRule::Min,
+        CombineRule::Multiply,
+        CombineRule::Max,
+    ];
+}
+
 /// Collision geometry and surface properties.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -520,6 +550,8 @@ pub struct Collider {
     pub offset: Vec3,
     /// Coulomb friction coefficient.
     pub friction: f32,
+    /// How this collider's friction combines with the other collider's.
+    pub friction_combine: CombineRule,
     /// Bounciness in `[0, 1]`.
     pub restitution: f32,
     /// Density used to compute mass (kg/m³).
@@ -534,6 +566,7 @@ impl Default for Collider {
             shape: ColliderShape::default(),
             offset: Vec3::ZERO,
             friction: 0.5,
+            friction_combine: CombineRule::Average,
             restitution: 0.0,
             density: 1.0,
             is_sensor: false,
@@ -738,6 +771,16 @@ mod tests {
         };
         let s = ron::to_string(&c).unwrap();
         assert_eq!(ron::from_str::<Collider>(&s).unwrap(), c);
+    }
+
+    #[test]
+    fn friction_combine_defaults_to_average_and_parses() {
+        let c: Collider = ron::from_str("(friction: 0.0)").unwrap();
+        assert_eq!(c.friction_combine, CombineRule::Average);
+        let c: Collider = ron::from_str("(friction: 0.0, friction_combine: Min)").unwrap();
+        assert_eq!(c.friction_combine, CombineRule::Min);
+        let json = serde_json::to_value(c).unwrap();
+        assert_eq!(json["friction_combine"], "Min");
     }
 
     #[test]

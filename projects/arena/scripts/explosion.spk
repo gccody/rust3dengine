@@ -1,0 +1,118 @@
+// Explosion: applies splash damage and knockback once, then plays out as
+// a growing, fading fireball with a flash light. Spawned by rockets and
+// cinder barrels; `owner` takes reduced self-damage (rocket jumping).
+export var radius: float = 4.5
+export var damage: float = 100.0
+// Knockback velocity change (m/s) at the centre, falling off linearly.
+export var knockback: float = 11.0
+export var self_damage_scale: float = 0.35
+export var owner: entity
+export var life: float = 0.45
+export var hits: int = 0
+
+var t = 0.0
+var light0 = 0.0
+
+fn line_of_sight(from: vec3, target: entity, to: vec3) -> bool {
+    let d = to - from
+    let dist = d.length()
+    if dist < 0.3 {
+        return true
+    }
+    if physics.raycast(from, d, dist) {
+        let h = physics.hit_entity()
+        return h == target or physics.hit_distance() > dist - 0.6
+    }
+    return true
+}
+
+fn on_start() {
+    let c = self.position
+    light0 = self.light_intensity
+    audio.play_at("assets/audio/explosion.wav", c)
+    let victims = physics.overlap_sphere(c, radius)
+    for e in victims {
+        if not e.valid() {
+            continue
+        }
+        let p = e.world_position
+        // Aim at the body centre; for tall bodies use the closest point on
+        // the vertical axis so explosions at the feet count fully.
+        var aim = p
+        if c.y < p.y {
+            aim = vec3(p.x, math.max(c.y, p.y - 0.8), p.z)
+        }
+        let d = aim - c
+        let dist = d.length()
+        if dist > radius {
+            continue
+        }
+        if not line_of_sight(c, e, aim) {
+            continue
+        }
+        let fall = 1.0 - dist / radius
+        var dir = vec3(0, 1, 0)
+        if dist > 0.05 {
+            dir = (p - c).normalized()
+        }
+        // Bias upwards so things get lifted off the floor.
+        dir = (dir + vec3(0, 0.35, 0)).normalized()
+        if e.has_component("rigid_body") and not e.has_tag("projectile") {
+            e.apply_impulse(dir * (knockback * fall) * e.mass)
+        }
+        if e.has_tag("damageable") or e.has_tag("player") {
+            var dmg = damage * (0.25 + 0.75 * fall)
+            if e == owner {
+                dmg = dmg * self_damage_scale
+            }
+            e.set_float("pending_damage", e.get_float("pending_damage") + dmg)
+            e.set_vec3("damage_from", c)
+            hits += 1
+        }
+        if e.has_tag("enemy") {
+            e.set_float("stun", 0.5 + fall * 0.5)
+        }
+        if e.has_tag("player") {
+            e.set_float("shake", math.max(e.get_float("shake"), 1.0))
+        }
+    }
+    // Distant camera shake.
+    let player = world.find("Player")
+    if player.valid() {
+        let pd = player.world_position.distance(c)
+        if pd < radius * 4.0 {
+            let amount = 1.0 - pd / (radius * 4.0)
+            player.set_float("shake", math.max(player.get_float("shake"), amount * 0.8))
+        }
+    }
+    // Debris, a white-hot core flash and a shock ring.
+    for i in 0..14 {
+        let s = world.instantiate("prefabs/ember.prefab.ron", c)
+        let r = vec3(math.random_range(-1.0, 1.0), math.random_range(0.2, 1.4), math.random_range(-1.0, 1.0))
+        s.set_vec3("velocity", r.normalized() * math.random_range(5.0, 13.0))
+        s.set_float("gravity", 16.0)
+        s.set_float("life", math.random_range(0.4, 0.9))
+    }
+    let core = world.instantiate("prefabs/flash.prefab.ron", c)
+    core.set_float("life", 0.15)
+    core.set_float("end_scale", radius * 2.0)
+    let ring = world.instantiate("prefabs/ring.prefab.ron", c)
+    ring.set_float("life", 0.3)
+    ring.set_float("end_scale", radius * 2.2)
+    self.scale = vec3(0.6, 0.6, 0.6)
+}
+
+fn on_update(dt: float) {
+    t += dt
+    if t >= life {
+        world.destroy(self)
+        return
+    }
+    let k = t / life
+    let size = math.lerp(0.6, radius * 1.1, math.sqrt(k))
+    self.scale = vec3(size, size, size)
+    let f = (1.0 - k) * (1.0 - k)
+    // Hot yellow core cooling to deep orange.
+    self.emissive = vec3(9.0, 2.2 + 2.0 * f, 0.25) * f
+    self.light_intensity = light0 * f
+}

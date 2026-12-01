@@ -1,0 +1,66 @@
+// Cinder rocket: a gravity-free dynamic body with a sensor collider (it
+// never shoves anything, including its owner). Each fixed step it sweeps a
+// ray along its velocity so it cannot tunnel through thin walls; sensor
+// contacts catch enemies that move into it. Explodes on impact.
+export var owner: entity
+export var life: float = 6.0
+
+var t = 0.0
+var trail_t = 0.0
+var exploded = false
+
+fn explode(p: vec3) {
+    if exploded {
+        return
+    }
+    exploded = true
+    let e = world.instantiate("prefabs/explosion.prefab.ron", p)
+    e.set_entity("owner", owner)
+    world.destroy(self)
+}
+
+fn on_fixed_update(dt: float) {
+    if exploded {
+        return
+    }
+    t += dt
+    let p = self.position
+    if t > life {
+        explode(p)
+        return
+    }
+    let v = self.velocity
+    let speed = v.length()
+    if speed < 0.1 {
+        return
+    }
+    if physics.raycast_from(owner, p, v, speed * dt + 0.3) {
+        explode(physics.hit_point() - v.normalized() * 0.2)
+    }
+}
+
+fn on_update(dt: float) {
+    if exploded {
+        return
+    }
+    trail_t -= dt
+    if trail_t <= 0.0 {
+        trail_t = 0.03
+        // Ember trail (the renderer has no transparency, so no smoke).
+        let back = self.velocity.normalized() * -0.35
+        let s = world.instantiate("prefabs/ember.prefab.ron", self.position + back)
+        s.scale = vec3(0.12, 0.12, 0.12)
+        s.set_float("life", 0.35)
+        s.set_vec3("velocity", vec3(math.random_range(-0.5, 0.5), 0.8, math.random_range(-0.5, 0.5)))
+    }
+}
+
+fn on_collision(other: entity) {
+    if exploded or other == owner or not other.valid() {
+        return
+    }
+    if other.has_tag("projectile") or other.has_tag("pickup") or other.has_tag("jump_pad") or other.has_tag("hazard") {
+        return
+    }
+    explode(self.position)
+}

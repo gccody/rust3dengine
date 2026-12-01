@@ -1,0 +1,132 @@
+// Item pickup on a sensor collider: health, mega health, armor, ammo or
+// rockets. Hides itself when taken and respawns after `respawn` seconds.
+// The first child is the visual; it spins and bobs.
+export var kind: str = "health"
+export var respawn: float = 20.0
+export var active: bool = true
+export var taken: int = 0
+
+var timer = 0.0
+var visual: entity
+var t = 0.0
+var base_y = 0.0
+var light0 = 0.0
+var toucher: entity
+var nobody: entity  // Spark has no literal for the invalid entity
+
+fn on_start() {
+    let kids = self.children()
+    for c in kids {
+        if c.has_component("mesh_renderer") {
+            visual = c
+        }
+        if c.has_component("point_light") {
+            light0 = c.light_intensity
+        }
+    }
+    if visual.valid() {
+        base_y = visual.position.y
+    }
+    t = self.position.x * 0.37 + self.position.z * 0.11
+}
+
+fn set_shown(shown: bool) {
+    for c in self.children() {
+        if c.has_component("mesh_renderer") {
+            c.visible = shown
+        }
+        if c.has_component("point_light") {
+            if shown {
+                c.light_intensity = light0
+            } else {
+                c.light_intensity = 0.0
+            }
+        }
+    }
+}
+
+/// Applies the pickup to the player; false if it would be wasted.
+fn apply(p: entity) -> bool {
+    if kind == "health" {
+        let h = p.get_float("health")
+        if h >= 100.0 {
+            return false
+        }
+        p.set_float("health", math.min(100.0, h + 25.0))
+        message(p, "+25 HEALTH")
+        audio.play("assets/audio/pickup_health.wav")
+    } else if kind == "mega" {
+        p.set_float("health", math.min(200.0, p.get_float("health") + 100.0))
+        message(p, "+100 MEGA HEALTH")
+        audio.play("assets/audio/pickup_health.wav")
+    } else if kind == "armor" {
+        let a = p.get_float("armor")
+        if a >= 150.0 {
+            return false
+        }
+        p.set_float("armor", math.min(150.0, a + 50.0))
+        message(p, "+50 ARMOR")
+        audio.play("assets/audio/pickup_armor.wav")
+    } else if kind == "ammo" {
+        p.set_int("ammo_rifle", math.min(300, p.get_int("ammo_rifle") + 60))
+        p.set_int("ammo_shells", math.min(50, p.get_int("ammo_shells") + 8))
+        message(p, "+60 CELLS  +8 SHELLS")
+        audio.play("assets/audio/pickup_ammo.wav")
+    } else {
+        p.set_int("ammo_rockets", math.min(40, p.get_int("ammo_rockets") + 8))
+        message(p, "+8 CINDER ROCKETS")
+        audio.play("assets/audio/pickup_ammo.wav")
+    }
+    return true
+}
+
+fn message(p: entity, text: str) {
+    p.set_str("pickup_text", text)
+    p.set_float("pickup_time", 1.5)
+}
+
+// The player may stand on a pickup that it cannot use yet (full health):
+// remember who is touching and retry every frame.
+fn on_collision(other: entity) {
+    if other.valid() and other.has_tag("player") {
+        toucher = other
+    }
+}
+
+fn on_collision_end(other: entity) {
+    if other == toucher {
+        toucher = nobody
+    }
+}
+
+fn try_take() {
+    if not toucher.valid() or toucher.get_bool("dead") {
+        return
+    }
+    if apply(toucher) {
+        active = false
+        taken += 1
+        timer = respawn
+        set_shown(false)
+    }
+}
+
+fn on_update(dt: float) {
+    t += dt
+    if not active {
+        timer -= dt
+        if timer <= 0.0 {
+            active = true
+            set_shown(true)
+            let f = world.instantiate("prefabs/flash.prefab.ron", self.position)
+            f.set_float("life", 0.3)
+            f.set_float("end_scale", 3.0)
+        }
+        return
+    }
+    try_take()
+    if visual.valid() {
+        visual.position = vec3(0, base_y + math.sin(t * 2.2) * 0.15, 0)
+        visual.rotation = quat.from_euler(0.0, t * 1.6, 0.0)
+    }
+}

@@ -137,6 +137,12 @@ Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`
 `time.fixed_delta()`, `time.scale()`, `time.set_scale(s: float)` (0 pauses
 gameplay time).
 
+`time.fixed_alpha() -> float` is the fraction (0..1) of a fixed step that
+has passed since the last physics step. Rendered frames usually fall between
+steps, so a camera attached to a physics body judders on displays faster
+than the physics rate; offset it by `velocity * time.fixed_alpha() *
+time.fixed_delta()` to extrapolate to the rendered moment.
+
 ## `physics`
 
 | Function | Returns | Description |
@@ -175,6 +181,9 @@ fn on_update(dt: float) {
     audio.set_position(engine, self.position)
 }
 ```
+At most 256 voices are audible at once. Sounds started beyond that play
+silently (they still get a voice id and report `is_playing` for their
+duration), so a busy scene never turns a sound into a script error.
 
 ## `ui` (HUD)
 

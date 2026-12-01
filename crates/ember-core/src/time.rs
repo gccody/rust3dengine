@@ -16,6 +16,12 @@ pub struct Time {
     /// Largest real delta accepted per frame; longer hitches are clamped to
     /// avoid huge simulation jumps after a breakpoint or window drag.
     pub max_delta: f64,
+    /// Fraction (0..1) of a fixed step that has elapsed but is not simulated
+    /// yet, set by the game loop each frame. Rendered frames fall between
+    /// physics steps; offsetting by `velocity * fixed_alpha * fixed_delta`
+    /// removes the judder of a camera riding a physics body on displays
+    /// faster than the physics rate.
+    pub fixed_alpha: f64,
 }
 
 impl Default for Time {
@@ -27,6 +33,7 @@ impl Default for Time {
             fixed_delta: 1.0 / 60.0,
             time_scale: 1.0,
             max_delta: 0.25,
+            fixed_alpha: 0.0,
         }
     }
 }

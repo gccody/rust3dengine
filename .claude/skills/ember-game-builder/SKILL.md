@@ -61,6 +61,9 @@ ectl play.step '{"frames": 30}'
 ectl input.key '{"key": "Right", "down": false}'
 ectl entity.get '{"id": 7}'                 # transform, world_transform, live script_fields
 ectl script.fields '{"id": 7}'
+ectl script.set_field '{"id": 7, "name": "lives", "value": 1}'   # stage a situation live
+ectl input.mouse_motion '{"dx": 40, "dy": 0}'   # mouse-look (relative motion)
+ectl input.scroll '{"y": -1}'                   # mouse wheel
 ectl log.read '{"since": 0}'                # prints and runtime errors (with line numbers)
 ectl render.screenshot '{"path": "/tmp/shot.png", "camera": "game"}'   # then look at the PNG
 ectl play.stop                              # discards play-mode changes
@@ -82,3 +85,5 @@ ember-editor export --project games/pong --out dist/pong   # needs ember-player 
 - Colliders scale with the entity's transform scale.
 - `play.step` uses dt = 1/60 by default; physics runs at the project's fixed rate.
 - `world.destroy` is deferred to the end of the frame (`valid()` turns false immediately).
+- Headless play mode runs in real time: `play.pause` first, then `play.step`, for
+  deterministic sequences and screenshots.

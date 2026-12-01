@@ -1,0 +1,236 @@
+// Ranged hovering drone ("Wisp").
+//
+// Keeps a preferred distance from the player at a hover height, strafes
+// around them (switching direction at random and when blocked), checks line
+// of sight with a ray and fires slow glowing bolts the player can dodge.
+// The eye charges up visibly before each shot.
+export var hp: float = 45.0
+export var preferred_distance: float = 13.0
+export var hover_height: float = 3.5
+export var strafe_speed: float = 4.5
+export var fire_interval: float = 2.2
+export var bolt_speed: float = 15.0
+export var bolt_damage: float = 10.0
+export var lead: float = 0.0
+export var score_value: int = 150
+export var pending_damage: float = 0.0
+export var damage_from: vec3 = vec3(0, 0, 0)
+export var stun: float = 0.0
+export var has_sight: bool = false
+export var shots: int = 0
+// Set by the wave spawner: later waves are tougher and aim better.
+export var wave: int = 1
+
+var player: entity
+var director: entity
+var eye: entity
+var base_emissive = vec3(0, 0, 0)
+var eye_emissive = vec3(0, 0, 0)
+var flash = 0.0
+var fire_cd = 1.5
+var charge = 0.0
+var strafe_dir = 1.0
+var strafe_t = 2.0
+var bob_t = 0.0
+var dying = false
+var hurt_sound_cd = 0.0
+
+// Hit flash covers every mesh of the enemy (body and child parts).
+var parts: [entity]
+var part_emissive: [vec3]
+
+fn collect_parts(e: entity) {
+    for c in e.children() {
+        if c.has_component("mesh_renderer") {
+            parts.push(c)
+            part_emissive.push(c.emissive)
+        }
+        collect_parts(c)
+    }
+}
+
+fn set_flash(on: bool) {
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.valid() {
+            if on {
+                p.emissive = vec3(6.0, 5.0, 4.0)
+            } else {
+                p.emissive = part_emissive[i]
+            }
+        }
+    }
+}
+
+fn on_start() {
+    player = world.find("Player")
+    director = world.find("Game")
+    for c in self.children() {
+        if c.name == "Eye" {
+            eye = c
+        }
+    }
+    base_emissive = self.emissive
+    parts.push(self)
+    part_emissive.push(base_emissive)
+    collect_parts(self)
+    let w = float(math.max(1, wave) - 1)
+    hp = hp * (1.0 + w * 0.12)
+    lead = math.max(lead, math.min(0.8, w * 0.12))
+    fire_interval = math.max(1.1, fire_interval - w * 0.12)
+    if eye.valid() {
+        eye_emissive = eye.emissive
+    }
+    bob_t = math.random() * 6.0
+    fire_cd = math.random_range(1.0, fire_interval + 1.0)
+    if math.random() < 0.5 {
+        strafe_dir = -1.0
+    }
+}
+
+fn die() {
+    dying = true
+    let p = self.world_position
+    audio.play_at("assets/audio/enemy_death.wav", p)
+    let e = world.instantiate("prefabs/explosion.prefab.ron", p)
+    e.set_float("damage", 15.0)
+    e.set_float("radius", 2.5)
+    e.set_float("knockback", 4.0)
+    e.set_entity("owner", self)
+    for i in 0..8 {
+        let g = world.instantiate("prefabs/bluespark.prefab.ron", p)
+        let r = vec3(math.random_range(-1.0, 1.0), math.random_range(-0.2, 1.2), math.random_range(-1.0, 1.0))
+        g.set_vec3("velocity", r * math.random_range(4.0, 9.0))
+        g.set_float("gravity", 14.0)
+        g.set_float("life", math.random_range(0.4, 0.9))
+    }
+    if director.valid() {
+        director.set_int("score", director.get_int("score") + score_value)
+        director.set_int("kills", director.get_int("kills") + 1)
+    }
+    if player.valid() {
+        player.set_float("kill_marker", 0.3)
+        audio.play("assets/audio/kill.wav")
+    }
+    world.destroy(self)
+}
+
+fn take_damage() {
+    if pending_damage <= 0.0 {
+        return
+    }
+    hp -= pending_damage
+    pending_damage = 0.0
+    flash = 0.09
+    if hp <= 0.0 {
+        die()
+        return
+    }
+    if hurt_sound_cd <= 0.0 {
+        audio.play_at("assets/audio/enemy_hurt.wav", self.world_position)
+        hurt_sound_cd = 0.2
+    }
+}
+
+fn fire(from: vec3, target: vec3, target_vel: vec3) {
+    // Optional partial lead on the target's current velocity.
+    let flight = from.distance(target) / bolt_speed
+    let aim = target + target_vel * (flight * lead)
+    let dir = (aim - from).normalized()
+    let b = world.instantiate("prefabs/bolt.prefab.ron", from + dir * 0.8)
+    b.velocity = dir * bolt_speed
+    b.set_entity("owner", self)
+    b.set_float("damage", bolt_damage)
+    audio.play_at("assets/audio/drone_fire.wav", from)
+    shots += 1
+}
+
+fn on_update(dt: float) {
+    if dying {
+        return
+    }
+    take_damage()
+    if dying {
+        return
+    }
+    hurt_sound_cd -= dt
+    if flash > 0.0 {
+        flash -= dt
+        set_flash(flash > 0.0)
+    }
+    if not player.valid() or player.get_bool("dead") {
+        self.velocity = self.velocity * 0.95
+        return
+    }
+    let pos = self.world_position
+    let target = player.world_position + vec3(0, 0.5, 0)
+    let to = target - pos
+    let flat = vec3(to.x, 0, to.z)
+    let dist = flat.length()
+    let dir = flat.normalized()
+    let side = vec3(-dir.z, 0, dir.x)
+
+    if stun > 0.0 {
+        stun -= dt
+        self.velocity = self.velocity * (1.0 - math.min(1.0, dt * 1.5))
+        return
+    }
+
+    // Strafe direction changes at random intervals.
+    strafe_t -= dt
+    if strafe_t <= 0.0 {
+        strafe_t = math.random_range(1.2, 3.0)
+        if math.random() < 0.6 {
+            strafe_dir = -strafe_dir
+        }
+    }
+    let radial = math.clamp((dist - preferred_distance) * 0.8, -6.0, 6.0)
+    bob_t += dt
+    let height_goal = player.world_position.y + hover_height + math.sin(bob_t * 1.7) * 0.6
+    let vertical = math.clamp((height_goal - pos.y) * 1.5, -4.0, 4.0)
+    var desired = dir * radial + side * (strafe_dir * strafe_speed) + vec3(0, vertical, 0)
+
+    // Avoid walls and pillars in the direction of travel.
+    let dl = desired.length()
+    if dl > 0.1 {
+        if physics.raycast_from(self, pos, desired, 2.2) {
+            if physics.hit_entity() != player {
+                strafe_dir = -strafe_dir
+                strafe_t = math.random_range(1.0, 2.0)
+                desired = desired - physics.hit_normal() * desired.dot(physics.hit_normal()) * 1.5 + vec3(0, 2.0, 0)
+            }
+        }
+    }
+    // Never sink into the floor.
+    if physics.raycast_from(self, pos, vec3(0, -1, 0), 1.6) {
+        desired.y = math.max(desired.y, 3.0)
+    }
+    self.velocity = self.velocity.lerp(desired, math.min(1.0, dt * 2.5))
+    self.rotation = quat.look_rotation(to, vec3(0, 1, 0))
+
+    // Line of sight to the player.
+    has_sight = false
+    let range = to.length()
+    if range < 45.0 and physics.raycast_from(self, pos, to, range + 1.0) {
+        has_sight = physics.hit_entity() == player
+    }
+    fire_cd -= dt
+    if charge > 0.0 {
+        charge -= dt
+        let glow = 1.0 + (0.45 - charge) * 8.0
+        if eye.valid() {
+            eye.emissive = eye_emissive * glow
+        }
+        if charge <= 0.0 {
+            if eye.valid() {
+                eye.emissive = eye_emissive
+            }
+            if has_sight {
+                fire(pos, target, player.velocity)
+            }
+            fire_cd = fire_interval * math.random_range(0.8, 1.2)
+        }
+    } else if fire_cd <= 0.0 and has_sight {
+        charge = 0.45
+    }
+}

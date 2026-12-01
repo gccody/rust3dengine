@@ -177,6 +177,7 @@ fn on_start() {
 
     // ---- time & input (no input in headless runs)
     check(time.fixed_delta() > 0.0, "fixed_delta")
+    check(time.fixed_alpha() >= 0.0 and time.fixed_alpha() < 1.0, "fixed_alpha")
     check(near(time.scale(), 1.0), "time.scale")
     check(not input.key_down("W"), "key_down")
     check(not input.key_pressed("Space"), "key_pressed")

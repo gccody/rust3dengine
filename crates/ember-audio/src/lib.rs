@@ -11,6 +11,12 @@
 //! falls back to kira's mock backend: every API keeps working and voices are
 //! tracked logically (one-shot voices finish after their clip duration), so
 //! game logic and tests behave identically with and without sound hardware.
+//!
+//! The number of audible voices is capped at [`MAX_VOICES`]. Sounds started
+//! beyond the cap (or when the backend runs out of resources) become
+//! *virtual* voices: silent, but tracked like any other voice, so a busy
+//! scene (a shooter firing ten times a second next to a dozen enemies) never
+//! turns a sound into a gameplay error.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
@@ -18,12 +24,34 @@ use std::time::Duration;
 
 use glam::{Quat, Vec3};
 use kira::backend::Backend;
-use kira::backend::mock::MockBackend;
+use kira::backend::mock::{MockBackend, MockBackendSettings};
 use kira::listener::ListenerHandle;
 use kira::sound::PlaybackState;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
-use kira::track::{SpatialTrackBuilder, SpatialTrackDistances, SpatialTrackHandle};
-use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Tween};
+use kira::track::{
+    MainTrackBuilder, SpatialTrackBuilder, SpatialTrackDistances, SpatialTrackHandle,
+};
+use kira::{AudioManager, AudioManagerSettings, Capacities, Decibels, DefaultBackend, Tween};
+
+/// Maximum number of simultaneously audible voices; further sounds play as
+/// silent virtual voices.
+pub const MAX_VOICES: usize = 256;
+
+/// Manager settings with room for [`MAX_VOICES`] spatial and non-spatial
+/// voices (kira's defaults allow only 128 of each).
+fn manager_settings<B: Backend>() -> AudioManagerSettings<B>
+where
+    B::Settings: Default,
+{
+    AudioManagerSettings {
+        capacities: Capacities {
+            sub_track_capacity: MAX_VOICES + 16,
+            ..Capacities::default()
+        },
+        main_track_builder: MainTrackBuilder::new().sound_capacity(MAX_VOICES + 16),
+        ..AudioManagerSettings::default()
+    }
+}
 
 /// Errors produced by the audio system.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -116,11 +144,28 @@ trait Driver: Send {
     ) -> Result<SpatialTrackHandle, String>;
     fn set_master_volume(&mut self, db: f32);
     fn is_device(&self) -> bool;
+    /// Lets the backend reclaim finished and dropped resources.
+    fn maintain(&mut self);
 }
 
 struct KiraDriver<B: Backend> {
     manager: AudioManager<B>,
     device: bool,
+    /// Drives the renderer of backends without an audio thread (the mock
+    /// backend): without it, finished sounds and dropped tracks are never
+    /// freed and the resource capacity eventually runs out.
+    pump: Option<fn(&mut AudioManager<B>)>,
+}
+
+fn pump_mock(manager: &mut AudioManager<MockBackend>) {
+    let backend = manager.backend_mut();
+    // Apply queued commands (new sounds, stops), render one short block so
+    // stopped sounds reach their end, then remove the finished sounds and,
+    // in a second pass, their now empty spatial tracks.
+    backend.on_start_processing();
+    backend.process();
+    backend.on_start_processing();
+    backend.on_start_processing();
 }
 
 impl<B: Backend> Driver for KiraDriver<B>
@@ -161,6 +206,12 @@ where
     fn is_device(&self) -> bool {
         self.device
     }
+
+    fn maintain(&mut self) {
+        if let Some(pump) = self.pump {
+            pump(&mut self.manager);
+        }
+    }
 }
 
 /// The audio system.
@@ -172,6 +223,7 @@ pub struct Audio {
     next_voice: u64,
     master_volume: f32,
     listener_volume: f32,
+    dropped_voices: u64,
 }
 
 impl std::fmt::Debug for Audio {
@@ -194,10 +246,11 @@ impl Audio {
     /// Opens the default audio device, falling back to silent (mock) output
     /// if none is available.
     pub fn new() -> Self {
-        match AudioManager::<DefaultBackend>::new(AudioManagerSettings::default()) {
+        match AudioManager::<DefaultBackend>::new(manager_settings()) {
             Ok(manager) => Self::with_driver(Box::new(KiraDriver {
                 manager,
                 device: true,
+                pump: None,
             })),
             Err(err) => {
                 log::warn!("no audio device available ({err}); audio is silent");
@@ -208,10 +261,19 @@ impl Audio {
 
     /// Silent audio that never touches a device (tests, headless tools).
     pub fn silent() -> Self {
-        match AudioManager::<MockBackend>::new(AudioManagerSettings::default()) {
+        // A realistic sample rate keeps rendering cheap: the mock's default
+        // of 1 Hz makes kira resample every clip thousands of times over.
+        let settings = AudioManagerSettings {
+            backend_settings: MockBackendSettings {
+                sample_rate: 48_000,
+            },
+            ..manager_settings()
+        };
+        match AudioManager::<MockBackend>::new(settings) {
             Ok(manager) => Self::with_driver(Box::new(KiraDriver {
                 manager,
                 device: false,
+                pump: Some(pump_mock),
             })),
             Err(err) => {
                 // The mock backend does not fail in practice; degrade to a
@@ -236,6 +298,7 @@ impl Audio {
             next_voice: 1,
             master_volume: 1.0,
             listener_volume: 1.0,
+            dropped_voices: 0,
         }
     }
 
@@ -288,21 +351,31 @@ impl Audio {
             data = data.loop_region(..);
         }
         let remaining = clip.duration().as_secs_f64() / f64::from(pitch);
-        let playback_err = |message: String| AudioError::Playback {
-            path: path.to_string(),
-            message,
+        let audible = self.voices.values().filter(|v| v.sound.is_some()).count();
+        let started = match (&mut self.driver, params.position, &self.listener) {
+            (None, _, _) => Ok((None, None)),
+            // Over the voice cap: track the sound as a silent virtual voice.
+            _ if audible >= MAX_VOICES => Err("voice limit reached".to_string()),
+            (Some(driver), Some(pos), Some(listener)) => driver
+                .add_spatial(listener, pos, params.max_distance)
+                .and_then(|mut track| {
+                    track
+                        .play(data)
+                        .map(|sound| (Some(sound), Some(track)))
+                        .map_err(|e| e.to_string())
+                }),
+            (Some(driver), _, _) => driver.play_main(data).map(|sound| (Some(sound), None)),
         };
-        let (sound, track) = match (&mut self.driver, params.position, &self.listener) {
-            (None, _, _) => (None, None),
-            (Some(driver), Some(pos), Some(listener)) => {
-                let mut track = driver
-                    .add_spatial(listener, pos, params.max_distance)
-                    .map_err(playback_err)?;
-                let sound = track.play(data).map_err(|e| playback_err(e.to_string()))?;
-                (Some(sound), Some(track))
+        let (sound, track) = started.unwrap_or_else(|message| {
+            self.dropped_voices += 1;
+            if self.dropped_voices == 1 || self.dropped_voices.is_multiple_of(256) {
+                log::warn!(
+                    "`{path}` plays silently: {message} ({} sounds dropped so far)",
+                    self.dropped_voices
+                );
             }
-            (Some(driver), _, _) => (Some(driver.play_main(data).map_err(playback_err)?), None),
-        };
+            (None, None)
+        });
         let id = VoiceId(self.next_voice);
         self.next_voice += 1;
         self.voices.insert(
@@ -411,9 +484,15 @@ impl Audio {
         self.voices.get(&voice).map(|v| v.path.as_str())
     }
 
-    /// Number of live voices.
+    /// Number of live voices (including silent virtual ones).
     pub fn voice_count(&self) -> usize {
         self.voices.len()
+    }
+
+    /// How many sounds were started as silent virtual voices because the
+    /// voice limit or the backend's resources were exhausted.
+    pub fn dropped_voice_count(&self) -> u64 {
+        self.dropped_voices
     }
 
     /// Moves the listener.
@@ -476,14 +555,30 @@ impl Audio {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.voices.retain(|_, v| match (&v.sound, device) {
             (Some(s), true) => s.state() != PlaybackState::Stopped,
+            // Virtual voices on a device finish by their duration, too.
             _ => {
                 if v.looping || v.paused {
                     return true;
                 }
                 v.remaining -= dt;
-                v.remaining > 0.0
+                if v.remaining > 0.0 {
+                    return true;
+                }
+                // Without a device the backend's sound is still "playing":
+                // stop it so the mock can free its resources.
+                if let Some(s) = &mut v.sound {
+                    s.stop(Tween {
+                        duration: Duration::ZERO,
+                        ..Tween::default()
+                    });
+                }
+                false
             }
         });
+        // After dropping finished voices, so their resources are reclaimed now.
+        if let Some(d) = &mut self.driver {
+            d.maintain();
+        }
     }
 }
 
@@ -548,6 +643,39 @@ mod tests {
             a.play("missing.wav", PlayParams::default()),
             Err(AudioError::UnknownClip("missing.wav".into()))
         );
+    }
+
+    #[test]
+    fn busy_scenes_never_run_out_of_voices() {
+        let mut a = Audio::silent();
+        a.load_clip("shot", wav(0.2, 8000)).unwrap();
+        // Far more simultaneous spatial and plain sounds than the cap.
+        for i in 0..(MAX_VOICES * 2) {
+            let params = PlayParams {
+                position: (i % 2 == 0).then_some(Vec3::new(i as f32, 0.0, 0.0)),
+                ..PlayParams::default()
+            };
+            a.play("shot", params).unwrap();
+        }
+        assert_eq!(a.voice_count(), MAX_VOICES * 2, "every voice is tracked");
+        assert!(a.dropped_voice_count() >= MAX_VOICES as u64);
+        // Once they finish, the backend resources are reclaimed and new
+        // sounds are audible again (thousands of shots over a long game).
+        for _ in 0..20 {
+            a.update(0.25);
+            let dropped = a.dropped_voice_count();
+            for _ in 0..200 {
+                a.play(
+                    "shot",
+                    PlayParams {
+                        position: Some(Vec3::ONE),
+                        ..PlayParams::default()
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(a.dropped_voice_count(), dropped, "resources were reclaimed");
+        }
     }
 
     #[test]

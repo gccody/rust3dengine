@@ -1,0 +1,657 @@
+// Cinderfall Arena - first-person player.
+//
+// Body: a dynamic capsule with locked rotations whose velocity is set every
+// fixed step (Quake-style acceleration, ground friction and weak air
+// control, so strafe-jumping and rocket-jumping work). The body yaws with
+// the mouse; the camera child ("Head") pitches. Other scripts damage the
+// player by adding to `pending_damage` (and setting `damage_from`).
+
+// ---- tuning
+export var sensitivity: float = 0.0024
+export var max_speed: float = 8.5
+export var ground_accel: float = 11.0
+export var air_accel: float = 2.2
+export var friction: float = 7.0
+export var stop_speed: float = 2.5
+export var jump_speed: float = 7.4
+export var god: bool = false
+export var infinite_ammo: bool = false
+
+// ---- state (exported so the HUD, other scripts and tests can read it)
+export var health: float = 100.0
+export var armor: float = 0.0
+export var pending_damage: float = 0.0
+export var damage_from: vec3 = vec3(0, 0, 0)
+export var dead: bool = false
+export var grounded: bool = false
+export var weapon: int = 0
+export var ammo_rifle: int = 120
+export var ammo_shells: int = 16
+export var ammo_rockets: int = 12
+export var yaw: float = 0.0
+export var pitch: float = 0.0
+export var shake: float = 0.0
+export var kill_marker: float = 0.0
+export var hit_marker: float = 0.0
+export var shots: int = 0
+export var hits: int = 0
+export var damage_taken: float = 0.0
+export var pickup_text: str = ""
+export var pickup_time: float = 0.0
+export var jumps: int = 0
+
+let RIFLE = 0
+let SCATTER = 1
+let LAUNCHER = 2
+let HALF_HEIGHT = 0.9
+let EYE = 0.62
+
+var head: entity
+var gun: entity
+var muzzle_flash: entity
+var muzzle_light: entity
+var models: [entity]
+var director: entity
+
+var fire_cd = 0.0
+var switch_t = 0.0
+var last_weapon = 1
+var jump_cd = 0.0
+var recoil = 0.0
+var punch = 0.0
+var flash_t = 0.0
+var hurt = 0.0
+var hurt_angle = 0.0
+var hurt_t = 0.0
+var hurt_sound_cd = 0.0
+var bob = 0.0
+var land_dip = 0.0
+var air_vy = 0.0
+var death_t = 0.0
+var sway = vec2(0, 0)
+var paused = false
+var low_health_t = 0.0
+
+fn on_start() {
+    head = world.find("Head")
+    gun = world.find("Gun")
+    muzzle_flash = world.find("Muzzle Flash")
+    muzzle_light = world.find("Muzzle Light")
+    director = world.find("Game")
+    models = [world.find("Rifle Model"), world.find("Scatter Model"), world.find("Launcher Model")]
+    yaw = self.rotation.to_euler().y
+    input.lock_cursor(true)
+    show_weapon(weapon)
+    if muzzle_flash.valid() {
+        muzzle_flash.visible = false
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn flat_forward() -> vec3 {
+    return vec3(-math.sin(yaw), 0, -math.cos(yaw))
+}
+
+fn flat_right() -> vec3 {
+    return vec3(math.cos(yaw), 0, -math.sin(yaw))
+}
+
+fn show_weapon(w: int) {
+    for i in 0..models.len() {
+        let m = models[i]
+        if m.valid() {
+            for c in m.children() {
+                c.visible = i == w
+            }
+        }
+    }
+}
+
+fn ammo_of(w: int) -> int {
+    if w == RIFLE {
+        return ammo_rifle
+    } else if w == SCATTER {
+        return ammo_shells
+    }
+    return ammo_rockets
+}
+
+fn spend(w: int) {
+    if infinite_ammo {
+        return
+    }
+    if w == RIFLE {
+        ammo_rifle -= 1
+    } else if w == SCATTER {
+        ammo_shells -= 1
+    } else {
+        ammo_rockets -= 1
+    }
+}
+
+fn switch_to(w: int) {
+    if w == weapon or dead {
+        return
+    }
+    last_weapon = weapon
+    weapon = w
+    switch_t = 0.28
+    show_weapon(w)
+    audio.play("assets/audio/switch.wav")
+}
+
+/// Accelerates `vel` towards `wishdir` (Quake style: only the component of
+/// the velocity along `wishdir` is limited, which is what makes
+/// strafe-jumping gain speed).
+fn accelerate(vel: vec3, wishdir: vec3, wishspeed: float, accel: float, dt: float) -> vec3 {
+    let current = vel.dot(wishdir)
+    let add = wishspeed - current
+    if add <= 0.0 {
+        return vel
+    }
+    let step = math.min(accel * wishspeed * dt, add)
+    return vel + wishdir * step
+}
+
+fn apply_friction(vel: vec3, dt: float) -> vec3 {
+    let speed = vel.length()
+    if speed < 0.05 {
+        return vec3(0, 0, 0)
+    }
+    let control = math.max(speed, stop_speed)
+    let drop = control * friction * dt
+    let scale = math.max(speed - drop, 0.0) / speed
+    return vel * scale
+}
+
+/// Five short rays below the capsule; true if any finds walkable ground.
+fn probe_ground() -> bool {
+    let p = self.world_position
+    let reach = HALF_HEIGHT + 0.14
+    let offsets = [vec3(0, 0, 0), vec3(0.28, 0, 0), vec3(-0.28, 0, 0), vec3(0, 0, 0.28), vec3(0, 0, -0.28)]
+    for o in offsets {
+        if physics.raycast_from(self, p + o, vec3(0, -1, 0), reach) {
+            if physics.hit_normal().y > 0.65 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// ------------------------------------------------------------------ movement
+
+fn on_fixed_update(dt: float) {
+    if paused {
+        return
+    }
+    var v = self.velocity
+    if dead {
+        self.velocity = vec3(v.x * 0.9, v.y, v.z * 0.9)
+        return
+    }
+    if jump_cd > 0.0 {
+        jump_cd -= dt
+    }
+    let was_grounded = grounded
+    grounded = probe_ground()
+    // Launched upwards (jump pad, explosion): not on the ground any more.
+    if v.y > 3.0 {
+        grounded = false
+    }
+    if grounded and not was_grounded {
+        if air_vy < -9.0 {
+            land_dip = math.min(0.18, -air_vy * 0.008)
+            audio.play("assets/audio/land.wav")
+        }
+    }
+    if not grounded {
+        air_vy = v.y
+    }
+
+    let fwd_axis = input.axis("S", "W")
+    let side_axis = input.axis("A", "D")
+    var wish = flat_forward() * fwd_axis + flat_right() * side_axis
+    var wishspeed = 0.0
+    if wish.length_squared() > 0.0 {
+        wish = wish.normalized()
+        wishspeed = max_speed
+    }
+    var h = vec3(v.x, 0, v.z)
+    if grounded {
+        if input.key_down("Space") and jump_cd <= 0.0 {
+            // Jump without applying friction this step (bunny hopping keeps speed).
+            v.y = jump_speed
+            jump_cd = 0.3
+            grounded = false
+            jumps += 1
+            audio.play("assets/audio/jump.wav")
+            h = accelerate(h, wish, wishspeed, ground_accel, dt)
+        } else {
+            h = apply_friction(h, dt)
+            h = accelerate(h, wish, wishspeed, ground_accel, dt)
+            // Stick to slopes instead of hopping off their top edge.
+            if v.y > 0.0 and v.y < 3.0 {
+                v.y = 0.0
+            }
+        }
+    } else {
+        h = accelerate(h, wish, wishspeed, air_accel, dt)
+    }
+    self.velocity = vec3(h.x, v.y, h.z)
+
+    // Fell out of the world (should not happen, but never soft-lock).
+    if self.position.y < -20.0 {
+        pending_damage += 1000.0
+    }
+}
+
+// ------------------------------------------------------------------ weapons
+
+fn impact(p: vec3, n: vec3, enemy: bool) {
+    let count = 5
+    for i in 0..count {
+        var prefab = "prefabs/spark.prefab.ron"
+        if enemy {
+            prefab = "prefabs/ember.prefab.ron"
+        }
+        let s = world.instantiate(prefab, p + n * 0.05)
+        let r = vec3(math.random_range(-1.0, 1.0), math.random_range(-1.0, 1.0), math.random_range(-1.0, 1.0))
+        let dir = (n * 1.4 + r).normalized()
+        s.set_vec3("velocity", dir * math.random_range(3.0, 8.0))
+        s.set_float("gravity", 14.0)
+        s.set_float("life", math.random_range(0.15, 0.35))
+    }
+}
+
+fn tracer(a: vec3, b: vec3) {
+    let d = b - a
+    let len = d.length()
+    if len < 0.5 {
+        return
+    }
+    let t = world.instantiate("prefabs/tracer.prefab.ron", (a + b) * 0.5)
+    t.rotation = quat.look_rotation(d, vec3(0, 1, 0))
+    t.scale = vec3(0.04, 0.04, len)
+    t.set_float("life", 0.08)
+    t.set_float("end_scale", 0.2)
+}
+
+fn fire_hitscan(damage: float, pellets: int, spread: float, push: float) {
+    let origin = camera.position()
+    let fwd = camera.forward()
+    let right = flat_right()
+    let up = right.cross(fwd)
+    let muzzle = muzzle_light.world_position
+    var landed = false
+    for i in 0..pellets {
+        var dir = fwd
+        if spread > 0.0 {
+            let a = math.random() * math.tau()
+            let r = math.sqrt(math.random()) * spread
+            dir = (fwd + right * (math.cos(a) * r) + up * (math.sin(a) * r)).normalized()
+        }
+        var end = origin + dir * 200.0
+        if physics.raycast_from(self, origin, dir, 200.0) {
+            let hit = physics.hit_entity()
+            let p = physics.hit_point()
+            let n = physics.hit_normal()
+            end = p
+            var enemy = false
+            if hit.valid() and hit.has_tag("damageable") {
+                hit.set_float("pending_damage", hit.get_float("pending_damage") + damage)
+                hit.set_vec3("damage_from", origin)
+                enemy = hit.has_tag("enemy")
+                landed = true
+            }
+            if hit.valid() and hit.has_component("rigid_body") and not hit.has_tag("player") {
+                hit.apply_impulse_at_point(dir * push * math.max(hit.mass, 1.0), p)
+            }
+            impact(p, n, enemy)
+        }
+        tracer(muzzle, end)
+    }
+    shots += 1
+    if landed {
+        hits += 1
+        hit_marker = 0.18
+        audio.play("assets/audio/hit.wav")
+    }
+}
+
+fn fire_rocket() {
+    let origin = camera.position()
+    let fwd = camera.forward()
+    // Point blank: explode on the surface right in front of the barrel.
+    if physics.raycast_from(self, origin, fwd, 1.6) {
+        let e = world.instantiate("prefabs/explosion.prefab.ron", physics.hit_point() - fwd * 0.15)
+        e.set_entity("owner", self)
+        return
+    }
+    let right = flat_right()
+    let spawn = origin + fwd * 0.9 + right * 0.12 - vec3(0, 0.08, 0)
+    let r = world.instantiate("prefabs/rocket.prefab.ron", spawn)
+    r.rotation = quat.look_rotation(fwd, vec3(0, 1, 0)) * quat.from_euler(-math.pi() / 2.0, 0.0, 0.0)
+    r.velocity = fwd * 30.0
+    r.set_entity("owner", self)
+    shots += 1
+}
+
+fn fire() {
+    if ammo_of(weapon) <= 0 {
+        if input.mouse_pressed(0) {
+            audio.play("assets/audio/empty.wav")
+        }
+        fire_cd = 0.25
+        return
+    }
+    spend(weapon)
+    if weapon == RIFLE {
+        fire_cd = 0.095
+        recoil = 0.035
+        punch += 0.008
+        audio.play("assets/audio/rifle.wav")
+        fire_hitscan(11.0, 1, 0.012, 1.5)
+    } else if weapon == SCATTER {
+        fire_cd = 0.85
+        recoil = 0.11
+        punch += 0.05
+        audio.play("assets/audio/shotgun.wav")
+        fire_hitscan(9.0, 10, 0.075, 2.0)
+    } else {
+        fire_cd = 0.8
+        recoil = 0.13
+        punch += 0.035
+        audio.play("assets/audio/rocket_fire.wav")
+        fire_rocket()
+    }
+    flash_t = 0.05
+    if muzzle_flash.valid() {
+        muzzle_flash.visible = true
+        muzzle_flash.rotation = quat.from_euler(0.0, 0.0, math.random() * 6.28)
+    }
+    if muzzle_light.valid() {
+        muzzle_light.light_intensity = 9.0
+    }
+}
+
+fn handle_weapons(dt: float) {
+    if input.key_pressed("1") {
+        switch_to(RIFLE)
+    } else if input.key_pressed("2") {
+        switch_to(SCATTER)
+    } else if input.key_pressed("3") {
+        switch_to(LAUNCHER)
+    } else if input.key_pressed("Q") {
+        switch_to(last_weapon)
+    }
+    let wheel = input.scroll().y
+    if wheel > 0.0 {
+        switch_to((weapon + 2) % 3)
+    } else if wheel < 0.0 {
+        switch_to((weapon + 1) % 3)
+    }
+    if fire_cd > 0.0 {
+        fire_cd -= dt
+    }
+    if switch_t > 0.0 {
+        switch_t -= dt
+    }
+    if input.mouse_down(0) and fire_cd <= 0.0 and switch_t <= 0.0 {
+        fire()
+    }
+}
+
+// ------------------------------------------------------------------ damage
+
+fn take_damage() {
+    if pending_damage <= 0.0 {
+        return
+    }
+    let d = pending_damage
+    pending_damage = 0.0
+    if dead or god {
+        return
+    }
+    let absorbed = math.min(armor, d * 0.66)
+    armor -= absorbed
+    health -= d - absorbed
+    damage_taken += d
+    hurt = math.min(1.0, hurt + 0.25 + d / 50.0)
+    // Direction of the source relative to where we look (0 = ahead).
+    let to = damage_from - self.world_position
+    if to.length_squared() > 0.01 {
+        let ang = math.atan2(-to.x, -to.z)
+        hurt_angle = ang - yaw
+        hurt_t = 1.0
+    }
+    if hurt_sound_cd <= 0.0 {
+        audio.play("assets/audio/player_hurt.wav")
+        hurt_sound_cd = 0.25
+    }
+    if health <= 0.0 {
+        health = 0.0
+        dead = true
+        input.lock_cursor(false)
+    }
+}
+
+// ------------------------------------------------------------------ frame
+
+fn on_update(dt: float) {
+    if director.valid() {
+        paused = director.get_bool("paused")
+    }
+    take_damage()
+    if hurt_sound_cd > 0.0 {
+        hurt_sound_cd -= dt
+    }
+    if health > 100.0 {
+        health = math.max(100.0, health - dt * 2.0)
+    }
+    hurt = math.max(0.0, hurt - dt * 1.6)
+    hurt_t = math.max(0.0, hurt_t - dt * 0.9)
+    hit_marker = math.max(0.0, hit_marker - dt)
+    kill_marker = math.max(0.0, kill_marker - dt)
+    pickup_time = math.max(0.0, pickup_time - dt)
+
+    if dead {
+        death_t += dt
+        let k = math.min(1.0, death_t * 1.5)
+        head.position = vec3(0, math.lerp(EYE, -0.55, k), 0)
+        head.rotation = quat.from_euler(pitch * (1.0 - k), 0.0, k * 1.1)
+        if gun.valid() {
+            gun.position = vec3(0.2, -0.19 - k, -0.5)
+        }
+        draw_hud()
+        return
+    }
+    if not paused {
+        let md = input.mouse_delta()
+        yaw -= md.x * sensitivity
+        pitch = math.clamp(pitch - md.y * sensitivity, -1.53, 1.53)
+        sway = sway.lerp(vec2(md.x, md.y) * 0.0006, math.min(1.0, dt * 10.0))
+    }
+    self.rotation = quat.from_euler(0.0, yaw, 0.0)
+    // Aim with this frame's view before firing.
+    head.rotation = quat.from_euler(pitch + punch, 0.0, 0.0)
+    if not paused {
+        handle_weapons(dt)
+    }
+
+    // View kick, shake and landing dip.
+    punch = math.max(0.0, punch - dt * math.max(0.25, punch * 9.0))
+    land_dip = math.max(0.0, land_dip - dt * 0.8)
+    shake = math.max(0.0, shake - dt * 1.8)
+    var shake_offset = vec3(0, 0, 0)
+    var shake_roll = 0.0
+    if shake > 0.0 {
+        let s = shake * shake
+        shake_offset = vec3(math.random_range(-1.0, 1.0), math.random_range(-1.0, 1.0), 0) * (0.06 * s)
+        shake_roll = math.random_range(-1.0, 1.0) * 0.03 * s
+    }
+    // The body moves in 60 Hz physics steps; extrapolate the camera to the
+    // rendered moment so it glides on faster displays.
+    let ahead = self.velocity * (time.fixed_alpha() * time.fixed_delta())
+    let local_ahead = quat.from_euler(0.0, -yaw, 0.0) * ahead
+    head.position = vec3(0, EYE - land_dip, 0) + shake_offset + local_ahead
+    head.rotation = quat.from_euler(pitch + punch, 0.0, shake_roll)
+
+    // View model: bob with ground speed, recoil, raise after switching.
+    let v = self.velocity
+    let hspeed = vec3(v.x, 0, v.z).length()
+    if grounded {
+        bob += dt * hspeed * 1.3
+    }
+    let amp = math.min(1.0, hspeed / max_speed) * 0.012
+    recoil = math.max(0.0, recoil - dt * 0.6)
+    let lower = math.max(0.0, switch_t) * 0.9
+    if gun.valid() {
+        gun.position = vec3(
+            0.2 + math.sin(bob) * amp - sway.x,
+            -0.19 - math.abs(math.cos(bob)) * amp - lower + sway.y - land_dip * 0.3,
+            -0.5 + recoil
+        )
+        gun.rotation = quat.from_euler(recoil * 2.5, 0.0, 0.0)
+    }
+    if flash_t > 0.0 {
+        flash_t -= dt
+        if flash_t <= 0.0 {
+            if muzzle_flash.valid() {
+                muzzle_flash.visible = false
+            }
+            if muzzle_light.valid() {
+                muzzle_light.light_intensity = 0.0
+            }
+        }
+    }
+    draw_hud()
+}
+
+// ------------------------------------------------------------------ HUD
+
+fn bar(pos: vec2, size: vec2, frac: float, color: vec3) {
+    ui.rect(pos - vec2(2, 2), size + vec2(4, 4), vec3(0.02, 0.01, 0.01), 0.7)
+    ui.rect(pos, vec2(size.x * math.clamp(frac, 0.0, 1.0), size.y), color, 0.9)
+}
+
+fn draw_hud() {
+    let sz = ui.screen_size()
+    let s = sz.y / 720.0
+    let c = sz * 0.5
+
+    // Damage vignette (edges flash red) and low-health pulse.
+    var red = hurt * 0.55
+    if health < 30.0 and not dead {
+        low_health_t += time.delta()
+        red = math.max(red, 0.18 + 0.12 * math.sin(low_health_t * 6.0))
+    }
+    if dead {
+        red = 0.45
+    }
+    if red > 0.01 {
+        let edge = 70.0 * s
+        let col = vec3(0.7, 0.02, 0.0)
+        for i in 0..4 {
+            let f = float(i) / 4.0
+            let a = red * (1.0 - f) * 0.5
+            let w = edge * (1.0 - f)
+            ui.rect(vec2(0, 0), vec2(sz.x, w), col, a)
+            ui.rect(vec2(0, sz.y - w), vec2(sz.x, w), col, a)
+            ui.rect(vec2(0, 0), vec2(w, sz.y), col, a)
+            ui.rect(vec2(sz.x - w, 0), vec2(w, sz.y), col, a)
+        }
+    }
+    if dead or paused {
+        return
+    }
+
+    // Directional damage indicator: a red arc segment around the crosshair.
+    if hurt_t > 0.0 {
+        let r = 90.0 * s
+        for i in 0..7 {
+            let a = hurt_angle + (float(i) - 3.0) * 0.07
+            let p0 = c + vec2(-math.sin(a), -math.cos(a)) * r
+            let p1 = c + vec2(-math.sin(a), -math.cos(a)) * (r + 14.0 * s)
+            ui.line(p0, p1, 5.0 * s, vec3(1.0, 0.1 * hurt_t, 0.05))
+        }
+    }
+
+    // Crosshair (shape depends on the weapon).
+    let white = vec3(0.95, 0.92, 0.85)
+    if weapon == RIFLE {
+        let g = 5.0 * s
+        let l = 9.0 * s
+        ui.line(c + vec2(g, 0), c + vec2(g + l, 0), 2.0 * s, white)
+        ui.line(c - vec2(g, 0), c - vec2(g + l, 0), 2.0 * s, white)
+        ui.line(c + vec2(0, g), c + vec2(0, g + l), 2.0 * s, white)
+        ui.line(c - vec2(0, g), c - vec2(0, g + l), 2.0 * s, white)
+    } else if weapon == SCATTER {
+        ui.ring(c, 26.0 * s, 2.0 * s, white)
+        ui.circle(c, 2.0 * s, white, 1.0)
+    } else {
+        ui.circle(c, 3.0 * s, vec3(1.0, 0.55, 0.2), 1.0)
+        ui.ring(c, 12.0 * s, 1.5 * s, vec3(1.0, 0.55, 0.2))
+    }
+    // Hit marker (red when the hit was a kill).
+    let hm = math.max(hit_marker, kill_marker)
+    if hm > 0.0 {
+        var col = vec3(1, 1, 1)
+        if kill_marker > 0.0 {
+            col = vec3(1.0, 0.15, 0.1)
+        }
+        let a = 8.0 * s
+        let b = 16.0 * s
+        ui.line(c + vec2(a, a), c + vec2(b, b), 2.5 * s, col)
+        ui.line(c + vec2(-a, a), c + vec2(-b, b), 2.5 * s, col)
+        ui.line(c + vec2(a, -a), c + vec2(b, -b), 2.5 * s, col)
+        ui.line(c + vec2(-a, -a), c + vec2(-b, -b), 2.5 * s, col)
+    }
+
+    // Health and armor, bottom left (on a dark panel so they stay readable
+    // over bright lava and explosions).
+    let left = 28.0 * s
+    let base = sz.y - 92.0 * s
+    ui.rect(vec2(left - 14.0 * s, base - 14.0 * s), vec2(300.0 * s, 98.0 * s), vec3(0.02, 0.01, 0.01), 0.62)
+    ui.rect(vec2(sz.x - 254.0 * s, base - 14.0 * s), vec2(240.0 * s, 108.0 * s), vec3(0.02, 0.01, 0.01), 0.62)
+    var hcol = vec3(0.35, 0.95, 0.45)
+    if health < 50.0 {
+        hcol = vec3(1.0, 0.75, 0.2)
+    }
+    if health < 25.0 {
+        hcol = vec3(1.0, 0.2, 0.15)
+    }
+    ui.text(str(int(math.ceil(health))), vec2(left, base - 6.0 * s), 44.0 * s, hcol)
+    ui.text("HEALTH", vec2(left + 92.0 * s, base + 2.0 * s), 14.0 * s, vec3(0.7, 0.65, 0.6))
+    bar(vec2(left + 92.0 * s, base + 20.0 * s), vec2(180.0 * s, 10.0 * s), health / 100.0, hcol)
+    ui.text(str(int(math.ceil(armor))), vec2(left, base + 40.0 * s), 30.0 * s, vec3(1.0, 0.8, 0.3))
+    ui.text("ARMOR", vec2(left + 92.0 * s, base + 44.0 * s), 14.0 * s, vec3(0.7, 0.65, 0.6))
+    bar(vec2(left + 92.0 * s, base + 62.0 * s), vec2(180.0 * s, 8.0 * s), armor / 100.0, vec3(1.0, 0.8, 0.3))
+
+    // Ammo and weapon, bottom right.
+    let right = sz.x - 28.0 * s
+    var names = ["PULSE RIFLE", "SCATTERGUN", "CINDER LAUNCHER"]
+    let ammo = ammo_of(weapon)
+    var acol = vec3(0.95, 0.92, 0.85)
+    if ammo == 0 {
+        acol = vec3(1.0, 0.25, 0.2)
+    }
+    ui.text_right(str(ammo), vec2(right, base - 6.0 * s), 44.0 * s, acol)
+    ui.text_right(names[weapon], vec2(right, base + 44.0 * s), 18.0 * s, vec3(1.0, 0.6, 0.25))
+    for i in 0..3 {
+        var col = vec3(0.4, 0.37, 0.35)
+        if i == weapon {
+            col = vec3(1.0, 0.6, 0.25)
+        }
+        let x = right - (3.0 - float(i)) * 34.0 * s
+        ui.rect(vec2(x, base + 70.0 * s), vec2(28.0 * s, 4.0 * s), col, 0.9)
+        ui.text_centered(str(i + 1), vec2(x + 14.0 * s, base + 76.0 * s), 12.0 * s, col)
+    }
+
+    // Pickup message.
+    if pickup_time > 0.0 {
+        let a = math.min(1.0, pickup_time * 2.0)
+        ui.text_centered(pickup_text, vec2(c.x, sz.y * 0.68), 22.0 * s, vec3(0.6, 1.0, 0.6) * a)
+    }
+}

@@ -24,8 +24,8 @@ use std::sync::mpsc::{Receiver, channel};
 
 use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
-    BodyType, Collider, ColliderShape, EntityId, GlobalTransform, RigidBody, Transform, Velocity,
-    World, world::Uid,
+    BodyType, Collider, ColliderShape, CombineRule, EntityId, GlobalTransform, RigidBody,
+    Transform, Velocity, World, world::Uid,
 };
 use rapier3d::prelude as rp;
 
@@ -46,6 +46,15 @@ fn quat_to_rp(q: Quat) -> rp::Rotation {
 
 fn quat_from_rp(q: &rp::Rotation) -> Quat {
     Quat::from_xyzw(q.x, q.y, q.z, q.w).normalize()
+}
+
+fn combine_rule(rule: CombineRule) -> rp::CoefficientCombineRule {
+    match rule {
+        CombineRule::Average => rp::CoefficientCombineRule::Average,
+        CombineRule::Min => rp::CoefficientCombineRule::Min,
+        CombineRule::Multiply => rp::CoefficientCombineRule::Multiply,
+        CombineRule::Max => rp::CoefficientCombineRule::Max,
+    }
 }
 
 fn pose(translation: Vec3, rotation: Quat) -> rp::Pose {
@@ -319,6 +328,7 @@ impl Physics {
         };
         builder
             .friction(authored.friction.max(0.0))
+            .friction_combine_rule(combine_rule(authored.friction_combine))
             .restitution(authored.restitution.clamp(0.0, 1.0))
             .density(authored.density.max(1e-6))
             .sensor(authored.is_sensor)
