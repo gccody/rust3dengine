@@ -113,6 +113,30 @@ pub const MIN_PITCH: f32 = 0.05;
 /// Highest playback rate accepted by [`Audio::set_voice_pitch`].
 pub const MAX_PITCH: f32 = 8.0;
 
+/// A decoded sound clip, produced by [`decode_clip`] and cached with
+/// [`Audio::insert_clip`]. Decoding is the expensive part of loading a sound
+/// and needs no audio device, so loaders run it off the main thread.
+#[derive(Clone)]
+pub struct DecodedClip(StaticSoundData);
+
+impl std::fmt::Debug for DecodedClip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedClip")
+            .field("duration", &self.0.duration())
+            .finish()
+    }
+}
+
+/// Decodes a clip (wav, ogg, mp3, flac). Thread-safe.
+pub fn decode_clip(path: &str, bytes: Vec<u8>) -> Result<DecodedClip, AudioError> {
+    StaticSoundData::from_cursor(Cursor::new(bytes))
+        .map(DecodedClip)
+        .map_err(|e| AudioError::Decode {
+            path: path.to_string(),
+            message: e.to_string(),
+        })
+}
+
 /// Converts linear amplitude to decibels (silence below -60 dB).
 pub fn linear_to_db(volume: f32) -> f32 {
     if !volume.is_finite() || volume <= 0.001 {
@@ -309,13 +333,15 @@ impl Audio {
 
     /// Decodes and caches a clip (wav, ogg, mp3, flac) under `path`.
     pub fn load_clip(&mut self, path: &str, bytes: Vec<u8>) -> Result<(), AudioError> {
-        let data =
-            StaticSoundData::from_cursor(Cursor::new(bytes)).map_err(|e| AudioError::Decode {
-                path: path.to_string(),
-                message: e.to_string(),
-            })?;
-        self.clips.insert(path.to_string(), data);
+        let clip = decode_clip(path, bytes)?;
+        self.insert_clip(path, clip);
         Ok(())
+    }
+
+    /// Caches a clip decoded with [`decode_clip`] (possibly on another
+    /// thread) under `path`, replacing any clip of that name.
+    pub fn insert_clip(&mut self, path: &str, clip: DecodedClip) {
+        self.clips.insert(path.to_string(), clip.0);
     }
 
     /// Returns `true` if the clip is loaded.

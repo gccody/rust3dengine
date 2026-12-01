@@ -2,8 +2,27 @@
 //!
 //! Scenes are stored as RON (`*.scene.ron`) and prefabs as RON
 //! (`*.prefab.ron`). Both contain a list of [`EntityRecord`]s; prefabs also
-//! identify their root. Documents carry a format version so that future
-//! changes can be migrated explicitly instead of silently misread.
+//! identify their root. The format is designed for people and version
+//! control:
+//!
+//! * **Compact.** Every component is written without the fields that equal
+//!   their default (see [`crate::compact`]), components are one line each,
+//!   linked prefab instances are stored as their root only (see
+//!   [`crate::prefab::document_records`]). Hand-written files stay small
+//!   when the editor saves them.
+//! * **Stable.** Entities are written in ascending id order, fields in
+//!   declaration order, maps sorted, so saving unchanged data produces an
+//!   identical file.
+//! * **Versioned.** Documents carry [`FORMAT_VERSION`]. Older versions are
+//!   migrated on load by the functions in [`SCENE_MIGRATIONS`] and
+//!   [`PREFAB_MIGRATIONS`] (one per version step); saving writes the current
+//!   version.
+//! * **Tolerant.** Fields this engine does not know (written by a newer
+//!   engine, or typos in hand-written files) do not fail the load: they are
+//!   reported as warnings ([`SceneFile::from_ron_with_warnings`]) so nothing
+//!   is dropped silently, and files from a newer format version load on a
+//!   best-effort basis with a warning. Saving such a document rewrites it in
+//!   this engine's format, without the unknown data.
 
 use std::collections::HashSet;
 
@@ -12,11 +31,161 @@ use ron::extensions::Extensions;
 use ron::ser::PrettyConfig;
 use serde::{Deserialize, Serialize};
 
+use crate::compact::{CaptureError, Node};
 pub use crate::world::EntityRecord;
+use crate::world::OutsideRefs;
 use crate::{EntityId, Transform, World, WorldError};
 
 /// Current scene/prefab format version.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// * 1 — every field written out.
+/// * 2 — default fields omitted, linked prefab instances, nested prefabs;
+///   prefabs no longer reference entities outside themselves.
+pub const FORMAT_VERSION: u32 = 2;
+
+/// A migration step of a scene document from version `n` to `n + 1`; it may
+/// push human-readable notes about what it changed.
+pub type SceneMigration = fn(&mut SceneFile, &mut Vec<String>);
+
+/// A migration step of a prefab document from version `n` to `n + 1`.
+pub type PrefabMigration = fn(&mut Prefab, &mut Vec<String>);
+
+/// Scene migrations; entry `i` upgrades version `i + 1` to `i + 2`.
+pub const SCENE_MIGRATIONS: &[SceneMigration] = &[migrate_scene_v1_to_v2];
+
+/// Prefab migrations; entry `i` upgrades version `i + 1` to `i + 2`.
+pub const PREFAB_MIGRATIONS: &[PrefabMigration] = &[migrate_prefab_v1_to_v2];
+
+/// Version 1 scenes wrote every field; omitted fields read as their
+/// defaults, so the data needs no change.
+fn migrate_scene_v1_to_v2(_scene: &mut SceneFile, _notes: &mut Vec<String>) {}
+
+/// Version 1 prefabs could keep raw ids of entities outside the prefab
+/// (script fields, joint targets, the root's parent), which pointed at
+/// unrelated entities wherever the prefab was placed. They are cleared.
+fn migrate_prefab_v1_to_v2(prefab: &mut Prefab, notes: &mut Vec<String>) {
+    let ids: HashSet<EntityId> = prefab.entities.iter().map(|r| r.id).collect();
+    let root = prefab.root;
+    for r in &mut prefab.entities {
+        if r.id == root {
+            r.parent = None;
+        }
+        let id = r.id;
+        let mut cleared = 0;
+        r.remap_entity_refs(&mut |e| {
+            if ids.contains(&e) {
+                Some(e)
+            } else {
+                cleared += 1;
+                None
+            }
+        });
+        if cleared > 0 {
+            notes.push(format!(
+                "entity {id}: cleared {cleared} reference(s) to entities outside the prefab"
+            ));
+        }
+    }
+}
+
+/// Runs the migrations from `from` up to [`FORMAT_VERSION`].
+fn migrate<T>(
+    doc: &mut T,
+    from: u32,
+    steps: &[fn(&mut T, &mut Vec<String>)],
+    notes: &mut Vec<String>,
+) {
+    for v in from.max(1)..FORMAT_VERSION {
+        if let Some(step) = steps.get(v as usize - 1) {
+            step(doc, notes);
+        }
+    }
+}
+
+/// Parses a document, collecting every field the engine does not know as a
+/// warning instead of silently dropping it.
+fn parse_with_warnings<T: serde::de::DeserializeOwned>(
+    text: &str,
+) -> Result<(T, Vec<String>), SceneError> {
+    let options = ron::Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
+    let mut de = ron::Deserializer::from_str_with_options(text, &options)?;
+    let mut warnings = Vec::new();
+    let value: T = serde_ignored::deserialize(&mut de, |path| {
+        warnings.push(format!("unknown field `{path}` ignored"));
+    })
+    .map_err(|e| SceneError::from(de.span_error(e)))?;
+    de.end().map_err(|e| SceneError::from(de.span_error(e)))?;
+    Ok((value, warnings))
+}
+
+/// Checks the version and runs migrations.
+fn check_version<T>(
+    doc: &mut T,
+    version: u32,
+    steps: &[fn(&mut T, &mut Vec<String>)],
+    warnings: &mut Vec<String>,
+) -> Result<(), SceneError> {
+    if version == 0 {
+        return Err(SceneError::UnsupportedVersion { found: version });
+    }
+    if version > FORMAT_VERSION {
+        warnings.push(format!(
+            "written by a newer engine (format version {version}, this engine supports {FORMAT_VERSION}); loaded on a best-effort basis, and saving drops data this engine does not understand"
+        ));
+    } else if version < FORMAT_VERSION {
+        migrate(doc, version, steps, warnings);
+    }
+    Ok(())
+}
+
+fn ron_error(e: ron::Error) -> SceneError {
+    SceneError::Serialize(e.to_string())
+}
+
+fn capture_error(e: CaptureError) -> SceneError {
+    SceneError::Serialize(e.to_string())
+}
+
+/// Writes a captured document in the scene file layout: one line per
+/// component, entities and top-level fields on their own lines, with the
+/// document's leading comment block (`header`) kept after the extension
+/// line.
+fn write_document(node: &Node, header: &str) -> Result<String, SceneError> {
+    let text = ron::ser::to_string_pretty(node, pretty()).map_err(ron_error)?;
+    if header.is_empty() {
+        return Ok(text);
+    }
+    let split = text.find('\n').map(|i| i + 1).unwrap_or(0);
+    let (first, rest) = text.split_at(split);
+    let mut out = String::with_capacity(text.len() + header.len() + 1);
+    out.push_str(first);
+    out.push_str(header);
+    if !header.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The `//` comment block at the top of a document (after extension
+/// attributes), so that saving keeps a hand-written description. Only
+/// comment lines are kept, which keeps the result valid RON.
+fn leading_comments(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("#![") || (t.is_empty() && out.is_empty()) {
+            continue;
+        }
+        if t.starts_with("//") {
+            out.push_str(t);
+            out.push('\n');
+        } else {
+            break;
+        }
+    }
+    out
+}
 
 /// Errors produced while reading or writing scene documents.
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -34,8 +203,8 @@ pub enum SceneError {
     /// Serialization failed.
     #[error("serialization error: {0}")]
     Serialize(String),
-    /// The document was written by a newer (unsupported) engine version.
-    #[error("unsupported format version {found} (this engine supports up to {FORMAT_VERSION})")]
+    /// The document's format version is not valid (version 0).
+    #[error("unsupported format version {found} (this engine supports 1 to {FORMAT_VERSION})")]
     UnsupportedVersion {
         /// Version stored in the file.
         found: u32,
@@ -65,6 +234,7 @@ fn pretty() -> PrettyConfig {
     PrettyConfig::default()
         .struct_names(false)
         .indentor("  ".to_string())
+        .depth_limit(3)
         .extensions(Extensions::IMPLICIT_SOME)
 }
 
@@ -226,6 +396,10 @@ pub struct SceneFile {
     /// Entities in ascending id order.
     #[serde(default)]
     pub entities: Vec<EntityRecord>,
+    /// The comment block at the top of the file, kept when the document is
+    /// saved again (not part of the data).
+    #[serde(skip)]
+    pub header: String,
 }
 
 impl SceneFile {
@@ -236,10 +410,14 @@ impl SceneFile {
             name: name.into(),
             settings: SceneSettings::default(),
             entities: Vec::new(),
+            header: String::new(),
         }
     }
 
-    /// Captures every entity of `world`.
+    /// Captures every entity of `world` with all its components (linked
+    /// prefab instances fully expanded). Use this for snapshots that must
+    /// not depend on prefab files (play mode, undo); use
+    /// [`SceneFile::from_world_document`] for saving.
     pub fn from_world(world: &World, name: impl Into<String>, settings: SceneSettings) -> Self {
         let entities = world
             .entities()
@@ -251,39 +429,78 @@ impl SceneFile {
             name: name.into(),
             settings,
             entities,
+            header: String::new(),
         }
     }
 
-    /// Parses and validates a scene document.
-    pub fn from_ron(text: &str) -> Result<Self, SceneError> {
-        let scene: SceneFile = ron::Options::default()
-            .with_default_extension(Extensions::IMPLICIT_SOME)
-            .from_str(text)?;
-        if scene.version > FORMAT_VERSION {
-            return Err(SceneError::UnsupportedVersion {
-                found: scene.version,
-            });
+    /// Captures `world` the way it is saved: linked prefab instances are
+    /// stored as their root and overrides only (see
+    /// [`crate::prefab::document_records`]); they are expanded again on load
+    /// by [`crate::prefab::PrefabCache::materialize_instances`].
+    pub fn from_world_document(
+        world: &World,
+        name: impl Into<String>,
+        settings: SceneSettings,
+    ) -> Self {
+        Self {
+            version: FORMAT_VERSION,
+            name: name.into(),
+            settings,
+            entities: crate::prefab::document_records(world, None),
+            header: String::new(),
         }
-        validate_ids(&scene.entities)?;
+    }
+
+    /// Parses and validates a scene document. Unknown fields are logged as
+    /// warnings; see [`SceneFile::from_ron_with_warnings`].
+    pub fn from_ron(text: &str) -> Result<Self, SceneError> {
+        let (scene, warnings) = Self::from_ron_with_warnings(text)?;
+        for w in warnings {
+            log::warn!("scene: {w}");
+        }
         Ok(scene)
     }
 
-    /// Serializes to pretty RON.
+    /// Parses and validates a scene document, migrating older versions.
+    /// Returns the scene and the warnings to show the user: unknown fields
+    /// (ignored), migration notes, a newer format version.
+    pub fn from_ron_with_warnings(text: &str) -> Result<(Self, Vec<String>), SceneError> {
+        let (mut scene, mut warnings): (SceneFile, Vec<String>) = parse_with_warnings(text)?;
+        let version = scene.version;
+        check_version(&mut scene, version, SCENE_MIGRATIONS, &mut warnings)?;
+        scene.version = FORMAT_VERSION;
+        scene.header = leading_comments(text);
+        validate_ids(&scene.entities)?;
+        Ok((scene, warnings))
+    }
+
+    /// Serializes to compact, stable RON (see the module docs).
     pub fn to_ron(&self) -> Result<String, SceneError> {
-        ron::ser::to_string_pretty(self, pretty()).map_err(|e| SceneError::Serialize(e.to_string()))
+        let mut fields: Vec<(&'static str, Node)> =
+            vec![("version", Node::U64(u64::from(FORMAT_VERSION)))];
+        if !self.name.is_empty() {
+            fields.push(("name", Node::Str(self.name.clone())));
+        }
+        let settings = crate::compact::compact(&self.settings).map_err(capture_error)?;
+        if !matches!(&settings, Node::Struct(_, f) if f.is_empty()) {
+            fields.push(("settings", settings));
+        }
+        let mut entities = Vec::with_capacity(self.entities.len());
+        let mut sorted: Vec<&EntityRecord> = self.entities.iter().collect();
+        sorted.sort_by_key(|r| r.id);
+        for r in sorted {
+            entities.push(r.compact_node().map_err(capture_error)?);
+        }
+        fields.push(("entities", Node::Seq(entities)));
+        write_document(&Node::Struct("SceneFile", fields), &self.header)
     }
 
-    /// Builds a new world containing this scene's entities with their ids.
+    /// Builds a new world containing this scene's entities with their ids
+    /// (linked prefab instances are not expanded; see
+    /// [`crate::prefab::PrefabCache::materialize_instances`]).
     pub fn to_world(&self) -> Result<World, SceneError> {
-        let mut world = World::new();
-        self.load_into(&mut world)?;
-        Ok(world)
-    }
-
-    /// Replaces the contents of `world` with this scene.
-    pub fn load_into(&self, world: &mut World) -> Result<(), SceneError> {
         validate_ids(&self.entities)?;
-        world.clear();
+        let mut world = World::new();
         for r in &self.entities {
             world.spawn_with_id(r.id)?;
         }
@@ -291,6 +508,13 @@ impl SceneFile {
             world.apply_record(r.id, r)?;
         }
         world.update_global_transforms();
+        Ok(world)
+    }
+
+    /// Replaces the contents of `world` with this scene. Atomic: on error
+    /// `world` is left exactly as it was.
+    pub fn load_into(&self, world: &mut World) -> Result<(), SceneError> {
+        *world = self.to_world()?;
         Ok(())
     }
 }
@@ -314,10 +538,17 @@ pub struct Prefab {
     pub root: EntityId,
     /// Root first, then descendants.
     pub entities: Vec<EntityRecord>,
+    /// The comment block at the top of the file, kept when the prefab is
+    /// saved again (not part of the data).
+    #[serde(skip)]
+    pub header: String,
 }
 
 impl Prefab {
-    /// Captures `root` and all its descendants.
+    /// Captures `root` and all its descendants with every component (no
+    /// prefab compaction, references kept as they are). This is the
+    /// clipboard format; prefab assets are made with
+    /// [`crate::prefab::PrefabCache::create_prefab`].
     pub fn from_world(world: &World, root: EntityId) -> Result<Self, SceneError> {
         let mut root_record = world.record(root)?;
         root_record.parent = None;
@@ -329,39 +560,85 @@ impl Prefab {
             version: FORMAT_VERSION,
             root,
             entities,
+            header: String::new(),
         })
     }
 
-    /// Parses and validates a prefab document.
+    /// Parses and validates a prefab document. Unknown fields are logged as
+    /// warnings; see [`Prefab::from_ron_with_warnings`].
     pub fn from_ron(text: &str) -> Result<Self, SceneError> {
-        let prefab: Prefab = ron::Options::default()
-            .with_default_extension(Extensions::IMPLICIT_SOME)
-            .from_str(text)?;
-        if prefab.version > FORMAT_VERSION {
-            return Err(SceneError::UnsupportedVersion {
-                found: prefab.version,
-            });
-        }
-        validate_ids(&prefab.entities)?;
-        if !prefab.entities.iter().any(|r| r.id == prefab.root) {
-            return Err(SceneError::BadPrefabRoot(prefab.root));
+        let (prefab, warnings) = Self::from_ron_with_warnings(text)?;
+        for w in warnings {
+            log::warn!("prefab: {w}");
         }
         Ok(prefab)
     }
 
-    /// Serializes to pretty RON.
-    pub fn to_ron(&self) -> Result<String, SceneError> {
-        ron::ser::to_string_pretty(self, pretty()).map_err(|e| SceneError::Serialize(e.to_string()))
+    /// Parses and validates a prefab document, migrating older versions,
+    /// and returns the warnings to show the user.
+    pub fn from_ron_with_warnings(text: &str) -> Result<(Self, Vec<String>), SceneError> {
+        let (mut prefab, mut warnings): (Prefab, Vec<String>) = parse_with_warnings(text)?;
+        validate_ids(&prefab.entities)?;
+        if !prefab.entities.iter().any(|r| r.id == prefab.root) {
+            return Err(SceneError::BadPrefabRoot(prefab.root));
+        }
+        let version = prefab.version;
+        check_version(&mut prefab, version, PREFAB_MIGRATIONS, &mut warnings)?;
+        prefab.version = FORMAT_VERSION;
+        prefab.header = leading_comments(text);
+        Ok((prefab, warnings))
     }
 
-    /// Spawns a copy of the prefab. The root is parented to `parent` and, if
-    /// given, its transform is replaced by `transform`. Returns the new root.
+    /// Serializes to compact, stable RON (see the module docs).
+    pub fn to_ron(&self) -> Result<String, SceneError> {
+        let mut entities = Vec::with_capacity(self.entities.len());
+        let mut sorted: Vec<&EntityRecord> = self.entities.iter().collect();
+        sorted.sort_by_key(|r| r.id);
+        for r in sorted {
+            entities.push(r.compact_node().map_err(capture_error)?);
+        }
+        let node = Node::Struct(
+            "Prefab",
+            vec![
+                ("version", Node::U64(u64::from(FORMAT_VERSION))),
+                ("root", Node::U64(self.root.0)),
+                ("entities", Node::Seq(entities)),
+            ],
+        );
+        write_document(&node, &self.header)
+    }
+
+    /// Spawns a plain copy of the prefab's records. The root is parented to
+    /// `parent` and, if given, its transform is replaced by `transform`.
+    /// References to entities outside the prefab are cleared (they would
+    /// point at unrelated entities of `world`). Instances of other prefabs
+    /// stored in the records are copied as they are, not expanded: use
+    /// [`crate::prefab::PrefabCache::instantiate`] to place prefab assets.
+    /// Returns the new root.
     pub fn instantiate(
         &self,
         world: &mut World,
         parent: Option<EntityId>,
         transform: Option<Transform>,
     ) -> Result<EntityId, SceneError> {
+        self.instantiate_with(world, parent, transform, OutsideRefs::Clear)
+    }
+
+    /// [`Prefab::instantiate`] with an explicit policy for references to
+    /// entities outside the prefab (the clipboard keeps them when pasting
+    /// into the scene it was copied from).
+    pub fn instantiate_with(
+        &self,
+        world: &mut World,
+        parent: Option<EntityId>,
+        transform: Option<Transform>,
+        outside: OutsideRefs,
+    ) -> Result<EntityId, SceneError> {
+        if let Some(p) = parent
+            && !world.contains(p)
+        {
+            return Err(SceneError::World(WorldError::NoSuchEntity(p)));
+        }
         let mut records = self.entities.clone();
         let root_index = records
             .iter()
@@ -372,7 +649,7 @@ impl Prefab {
         if let Some(t) = transform {
             records[0].transform = Some(t);
         }
-        let ids = world.instantiate_records(&records)?;
+        let ids = world.instantiate_records(&records, outside)?;
         let root = ids[0];
         if let Some(p) = parent {
             world.set_parent(root, Some(p))?;
@@ -443,6 +720,10 @@ mod tests {
         assert!(text.contains("name: \"Camera\""), "{text}");
         assert!(text.contains("implicit_some"), "{text}");
         assert!(
+            !text.contains("near:"),
+            "default camera fields are omitted: {text}"
+        );
+        assert!(
             !text.contains("audio_source"),
             "absent components are omitted"
         );
@@ -486,8 +767,8 @@ mod tests {
     #[test]
     fn rejects_future_versions_and_bad_ids() {
         assert_eq!(
-            SceneFile::from_ron("(version: 99)").unwrap_err(),
-            SceneError::UnsupportedVersion { found: 99 }
+            SceneFile::from_ron("(version: 0)").unwrap_err(),
+            SceneError::UnsupportedVersion { found: 0 }
         );
         assert_eq!(
             SceneFile::from_ron("(version: 1, entities: [(id: 1), (id: 1)])").unwrap_err(),
@@ -549,9 +830,10 @@ mod tests {
         assert_eq!(target.children(b).len(), 1);
         assert_ne!(target.children(a), target.children(b));
         assert_eq!(target.name(target.children(a)[0]), "Child");
-        // An entity field pointing outside the prefab is preserved as-is.
+        // An entity field pointing outside the prefab is cleared: in another
+        // world that id would name an unrelated entity.
         let s = target.get::<Script>(a).unwrap();
-        assert!(matches!(s.fields["target"], FieldValue::Entity(_)));
+        assert_eq!(s.fields["target"], FieldValue::Entity(EntityId::INVALID));
         let mr = target.get::<MeshRenderer>(a).unwrap();
         assert_eq!(mr.material.base_color, Vec4::new(1.0, 0.2, 0.2, 1.0));
     }
@@ -573,5 +855,172 @@ mod tests {
         let json = serde_json::to_string(&rec).unwrap();
         let back: EntityRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(back, rec);
+    }
+
+    #[test]
+    fn compact_save_round_trips_and_omits_defaults() {
+        let w = sample_world();
+        let scene = SceneFile::from_world(&w, "Test", SceneSettings::default());
+        let text = scene.to_ron().unwrap();
+        // Defaults are omitted, per field.
+        assert!(
+            !text.contains("settings"),
+            "default settings omitted: {text}"
+        );
+        assert!(!text.contains("scale:"), "{text}");
+        assert!(!text.contains("gravity_scale"), "{text}");
+        assert!(text.contains("rigid_body: ()"), "{text}");
+        assert!(text.contains("speed"), "{text}");
+        // One line per component.
+        assert!(
+            text.lines()
+                .any(|l| l.trim_start().starts_with("mesh_renderer: (") && l.ends_with("),")),
+            "{text}"
+        );
+        // load → save → load yields identical worlds and identical text.
+        let parsed = SceneFile::from_ron(&text).unwrap();
+        let w2 = parsed.to_world().unwrap();
+        assert_eq!(w2.entities(), w.entities());
+        for id in w.entities() {
+            assert_eq!(w2.record(id).unwrap(), w.record(id).unwrap());
+        }
+        assert_eq!(parsed.to_ron().unwrap(), text);
+    }
+
+    #[test]
+    fn records_are_written_in_id_order() {
+        let mut scene = SceneFile::from_world(&sample_world(), "T", SceneSettings::default());
+        scene.entities.reverse();
+        let text = scene.to_ron().unwrap();
+        let first = text.find("id: 1,").unwrap();
+        let last = text.find("id: 3,").unwrap();
+        assert!(first < last, "{text}");
+    }
+
+    #[test]
+    fn sandbox_scene_shrinks_when_resaved() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/sandbox/scenes/main.scene.ron");
+        let text = std::fs::read_to_string(path).unwrap();
+        let (scene, warnings) = SceneFile::from_ron_with_warnings(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let resaved = scene.to_ron().unwrap();
+        // Writing every field (format version 1) took about five times the
+        // lines of the hand-written file; the compact form is no longer than
+        // the original.
+        let verbose = ron::ser::to_string_pretty(&scene, pretty().depth_limit(usize::MAX)).unwrap();
+        let (orig, compact, full) = (
+            text.lines().count(),
+            resaved.lines().count(),
+            verbose.lines().count(),
+        );
+        assert!(compact <= orig, "{compact} > {orig}");
+        assert!(full > compact * 4, "{full} vs {compact}");
+        // The leading comment block is kept.
+        assert!(resaved.contains("// The Ember sandbox"), "{resaved}");
+        let back = SceneFile::from_ron(&resaved).unwrap();
+        assert_eq!(back.entities, scene.entities);
+        assert_eq!(back.settings, scene.settings);
+    }
+
+    #[test]
+    fn unknown_fields_are_reported_not_silently_dropped() {
+        let text = r#"(
+            version: 2,
+            future_setting: 3,
+            entities: [(id: 1, name: "A", hologram: (glow: 1.0), transform: (translation: (1.0, 0.0, 0.0), wobble: true))],
+        )"#;
+        let (scene, warnings) = SceneFile::from_ron_with_warnings(text).unwrap();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("hologram")));
+        assert!(warnings.iter().any(|w| w.contains("wobble")));
+        assert_eq!(
+            scene.entities[0].transform.unwrap().translation,
+            Vec3::new(1.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn newer_versions_load_with_a_warning() {
+        let (scene, warnings) =
+            SceneFile::from_ron_with_warnings("(version: 99, entities: [(id: 1, name: \"A\")])")
+                .unwrap();
+        assert_eq!(scene.entities.len(), 1);
+        assert!(warnings[0].contains("newer engine"), "{warnings:?}");
+        assert_eq!(scene.version, FORMAT_VERSION);
+    }
+
+    #[test]
+    fn version_1_files_still_load_and_are_migrated() {
+        // A version 1 scene spells out every field.
+        let v1 = r#"#![enable(implicit_some)]
+(
+  version: 1,
+  name: "Old",
+  settings: (
+    gravity: (0.0, -9.81, 0.0),
+    environment: (hdri: None, exposure: 1.0, tonemapping: Aces, ibl_intensity: 1.0, show_skybox: true, clear_color: (0.1, 0.1, 0.12),
+      bloom: (enabled: true, threshold: 1.0, intensity: 0.15),
+      ssao: (enabled: true, radius: 0.5, intensity: 1.0),
+      shadows: (enabled: true, cascades: 4, resolution: 2048, max_distance: 80.0, pcf_radius: 1.5)),
+  ),
+  entities: [
+    (
+      id: 1,
+      name: "Box",
+      transform: (translation: (0.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      camera: (fov_y_degrees: 60.0, near: 0.1, far: 500.0, primary: true),
+    ),
+  ],
+)"#;
+        let (scene, warnings) = SceneFile::from_ron_with_warnings(v1).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(scene.version, FORMAT_VERSION);
+        assert_eq!(scene.settings, SceneSettings::default());
+        let text = scene.to_ron().unwrap();
+        assert!(text.contains("version: 2"));
+        assert!(text.contains("camera: ()"), "{text}");
+        assert_eq!(SceneFile::from_ron(&text).unwrap().entities, scene.entities);
+
+        // A version 1 prefab with references outside itself: migrated by
+        // clearing them, with a note.
+        let v1_prefab = r#"(
+            version: 1,
+            root: 4,
+            entities: [
+                (id: 4, parent: 1, script: (path: "a.spk", fields: {"cam": Entity(1), "me": Entity(4)})),
+                (id: 5, parent: 4, joint: (target: 2)),
+            ],
+        )"#;
+        let (prefab, notes) = Prefab::from_ron_with_warnings(v1_prefab).unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        let root = &prefab.entities[0];
+        assert_eq!(root.parent, None);
+        let fields = &root.script.as_ref().unwrap().fields;
+        assert_eq!(fields["cam"], FieldValue::Entity(EntityId::INVALID));
+        assert_eq!(fields["me"], FieldValue::Entity(EntityId(4)));
+        assert_eq!(prefab.entities[1].joint.unwrap().target, EntityId::INVALID);
+        assert_eq!(prefab.entities[1].parent, Some(Parent(EntityId(4))));
+    }
+
+    #[test]
+    fn load_into_is_atomic() {
+        let mut w = sample_world();
+        let before: Vec<EntityRecord> =
+            w.entities().iter().map(|e| w.record(*e).unwrap()).collect();
+        let mut bad = SceneFile::new("Bad");
+        bad.entities = vec![
+            EntityRecord {
+                id: EntityId(1),
+                ..EntityRecord::default()
+            },
+            EntityRecord {
+                id: EntityId(1),
+                ..EntityRecord::default()
+            },
+        ];
+        assert!(bad.load_into(&mut w).is_err());
+        let after: Vec<EntityRecord> = w.entities().iter().map(|e| w.record(*e).unwrap()).collect();
+        assert_eq!(before, after);
     }
 }

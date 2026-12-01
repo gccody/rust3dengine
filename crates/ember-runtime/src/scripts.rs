@@ -281,7 +281,9 @@ impl ScriptRuntime {
             return;
         };
         let mut instance = spark::Instance::new(module, id.0);
+        let previous = state.current_entity.replace(id);
         let init = instance.init_globals(&mut self.vm, state);
+        state.current_entity = previous;
         self.flush_prints(state, &path);
         if let Err(e) = init {
             self.report(state, id, &path, &e);
@@ -316,7 +318,9 @@ impl ScriptRuntime {
         let path = slot.path.clone();
         if instance.has_hook_id(hook_id) {
             let started = Instant::now();
+            let previous = state.current_entity.replace(id);
             let result = instance.call_hook_id(&mut self.vm, hook_id, args, state);
+            state.current_entity = previous;
             self.record(&path, started.elapsed());
             self.flush_prints(state, &path);
             if let Err(e) = result {

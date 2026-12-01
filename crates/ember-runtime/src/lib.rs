@@ -7,6 +7,7 @@
 
 pub mod bindings;
 mod bindings_physics;
+mod bindings_scene;
 pub mod display;
 pub mod export;
 pub mod hud;
@@ -14,6 +15,7 @@ pub mod input_map;
 pub mod log;
 pub mod physics_meshes;
 pub mod render;
+pub mod scene_manager;
 pub mod scripts;
 pub mod simulation;
 pub mod state;

@@ -21,12 +21,15 @@
 //!   bundle sources used by exported games.
 
 pub mod assets;
+pub mod compact;
 pub mod components;
 pub mod hierarchy;
 pub mod id;
 pub mod input;
 pub mod pak;
+pub mod persistent;
 pub mod physics;
+pub mod prefab;
 pub mod project;
 pub mod scene;
 pub mod time;
@@ -35,11 +38,13 @@ pub mod world;
 pub use components::*;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
+pub use persistent::Persistent;
 pub use physics::{
     CharacterController, CollisionLayers, InterpolatedPose, Joint, JointKind, JointMotor,
     MeshCollider, MeshColliderShape,
 };
-pub use world::{ComponentKind, World, WorldError};
+pub use prefab::{EntityOverride, PrefabInstance};
+pub use world::{ComponentKind, OutsideRefs, World, WorldError};
 
 /// Re-export of the math library used throughout the engine.
 pub use glam;
