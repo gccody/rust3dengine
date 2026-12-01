@@ -538,6 +538,36 @@ impl EditorCore {
         self.play.is_some()
     }
 
+    /// Current value of a running script's exported field (play mode).
+    pub fn script_field(&self, id: EntityId, name: &str) -> EditorResult<spark::Value> {
+        let play = self
+            .play
+            .as_ref()
+            .ok_or_else(|| EditorError::State("not in play mode".into()))?;
+        play.sim
+            .state
+            .script_export(id, name)
+            .ok_or_else(|| invalid(format!("entity {id} has no running script field `{name}`")))
+    }
+
+    /// Sets a running script's exported field (play mode). The value must
+    /// have the field's type.
+    pub fn set_script_field(
+        &mut self,
+        id: EntityId,
+        name: &str,
+        value: spark::Value,
+    ) -> EditorResult<()> {
+        let play = self
+            .play
+            .as_mut()
+            .ok_or_else(|| EditorError::State("not in play mode".into()))?;
+        play.sim
+            .state
+            .set_script_export(id, name, value)
+            .map_err(EditorError::Invalid)
+    }
+
     /// Pauses or resumes play mode.
     pub fn set_paused(&mut self, paused: bool) -> EditorResult<()> {
         let play = self

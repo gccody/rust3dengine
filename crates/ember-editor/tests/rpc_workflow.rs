@@ -119,6 +119,61 @@ fn agent_builds_and_plays_a_game() {
         let fields = call(&mut c, "script.fields", json!({"id": paddle}));
         assert!((fields["moved"].as_f64().unwrap() - 3.0).abs() < 0.05);
 
+        // Live fields can be set to stage a situation (typed by the field).
+        call(
+            &mut c,
+            "script.set_field",
+            json!({"id": paddle, "name": "speed", "value": 2}),
+        );
+        call(&mut c, "input.key", json!({"key": "Right", "down": true}));
+        call(&mut c, "play.step", json!({"frames": 30}));
+        call(&mut c, "input.key", json!({"key": "Right", "down": false}));
+        let fields = call(&mut c, "script.fields", json!({"id": paddle}));
+        assert_eq!(fields["speed"], 2.0);
+        assert!((fields["moved"].as_f64().unwrap() - 4.0).abs() < 0.05);
+        call(
+            &mut c,
+            "script.set_field",
+            json!({"id": paddle, "name": "moved", "value": 3.0}),
+        );
+        for bad in [
+            json!({"id": paddle, "name": "speed", "value": "fast"}),
+            json!({"id": paddle, "name": "nope", "value": 1}),
+        ] {
+            let err = c.call("script.set_field", bad).unwrap().unwrap_err();
+            assert_eq!(err.code, -32602, "{}", err.message);
+        }
+
+        // Relative mouse motion (mouse-look) and the wheel reach scripts.
+        call(
+            &mut c,
+            "script.write",
+            json!({
+                "path": "scripts/look.spk",
+                "source": "export var look: vec2 = vec2(0, 0)\nexport var wheel: float = 0.0\nfn on_update(dt: float) {\n    look += input.mouse_delta()\n    wheel += input.scroll().y\n}\n"
+            }),
+        );
+        let looker = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Looker", "components": {"script": {"path": "scripts/look.spk"}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        call(&mut c, "play.step", json!({"frames": 1}));
+        call(&mut c, "input.mouse_motion", json!({"dx": 12.5, "dy": -3}));
+        call(&mut c, "input.scroll", json!({"y": -1}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let fields = call(&mut c, "script.fields", json!({"id": looker}));
+        assert_eq!(fields["look"], json!([12.5, -3.0]), "delta counted once");
+        assert_eq!(fields["wheel"], -1.0);
+        let err = c
+            .call("input.mouse_motion", json!({"dx": 1}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+
         // Hot reload while playing keeps the state.
         call(
             &mut c,
@@ -230,7 +285,7 @@ fn agent_builds_and_plays_a_game() {
                 >= 14
         );
         let files = call(&mut c, "project.files", json!({"prefix": "scripts/"}));
-        assert_eq!(files, json!(["scripts/paddle.spk"]));
+        assert_eq!(files, json!(["scripts/look.spk", "scripts/paddle.spk"]));
         call(
             &mut c,
             "asset.write",
