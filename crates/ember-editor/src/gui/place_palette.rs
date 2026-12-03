@@ -256,13 +256,9 @@ pub fn input(
         ui.view_tools.placing = None;
         return false;
     }
-    let ctx = response.ctx.clone();
-    let typing = ctx.memory(|m| m.focused().is_some());
-    // Escape is consumed so it ends placement without also clearing the
-    // selection (the global Deselect shortcut runs after the viewport).
-    let escape =
-        !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    if response.secondary_clicked() || escape {
+    // A right click ends placement (the Deselect key does in
+    // `view_tools::cancel_tools`).
+    if response.secondary_clicked() {
         ui.view_tools.placing = None;
         ui.status("Placement ended");
         return true;
@@ -414,9 +410,7 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect:
                     for (name, icon, _) in PIECES {
                         let item = PaletteItem::Preset(name);
                         let on = ui.view_tools.placing.as_ref() == Some(&item);
-                        let tip = format!(
-                            "{name}: click in the view to place on the surface (B places again; Esc or right-click ends)"
-                        );
+                        let tip = place_tip(a.ctx(), name);
                         if widgets::icon_toggle(a, on, icon, &tip).clicked() {
                             arm(ui, if on { None } else { Some(item) });
                         }
@@ -433,15 +427,16 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect:
                     a.menu_button(title, |m| {
                         if prefabs.is_empty() {
                             m.label(
-                                RichText::new("No prefabs yet: right-click an object → Create Prefab")
-                                    .color(PALETTE.text_dim),
+                                RichText::new(
+                                    "No prefabs yet: right-click an object → Create Prefab",
+                                )
+                                .color(PALETTE.text_dim),
                             );
                         }
                         for path in &prefabs {
                             let item = PaletteItem::Prefab(path.clone());
                             let on = ui.view_tools.placing.as_ref() == Some(&item);
-                            if m
-                                .add(egui::Button::new(commands::file_title(path)).selected(on))
+                            if m.add(egui::Button::new(commands::file_title(path)).selected(on))
                                 .on_hover_text(path)
                                 .clicked()
                             {
@@ -452,8 +447,7 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect:
                     });
                     a.separator();
                     let mut snapped = !ui.view_tools.palette_free;
-                    if a
-                        .checkbox(&mut snapped, "Grid")
+                    if a.checkbox(&mut snapped, "Grid")
                         .on_hover_text(format!(
                             "Round placements to the move snap step ({} m)",
                             ui.prefs.snap_translate
@@ -482,6 +476,23 @@ pub fn arm(ui: &mut UiState, item: Option<PaletteItem>) {
         ));
     }
     ui.view_tools.placing = item;
+}
+
+/// Tooltip of a palette piece, naming the keys of the effective keymap.
+fn place_tip(ctx: &egui::Context, name: &str) -> String {
+    let map = super::keymap::current(ctx);
+    let mut tip = format!("{name}: click in the view to place on the surface");
+    if let Some(k) = map.primary_text(
+        ctx,
+        commands::Command::View(super::view_tools::ViewCmd::PlaceActive),
+    ) {
+        tip += &format!("; {k} places again");
+    }
+    match map.primary_text(ctx, commands::Command::Deselect) {
+        Some(k) => tip += &format!("; {k} or right-click ends"),
+        None => tip += "; right-click ends",
+    }
+    tip
 }
 
 #[cfg(test)]

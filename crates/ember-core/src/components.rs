@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::EntityId;
 use crate::audio::AudioRolloff;
 use crate::lookdev::{
-    ColorGradingSettings, DEFAULT_TEMPERATURE, TextureFilter, TextureTransforms, TextureWrap,
-    UvTransform,
+    ColorGradingSettings, DEFAULT_TEMPERATURE, MaterialOverrides, TextureFilter, TextureTransforms,
+    TextureWrap, UvTransform,
 };
 
 /// Human readable entity name.
@@ -423,6 +423,16 @@ pub struct MeshRenderer {
     /// emissive_strength` is added, and a non-opaque `material.alpha_mode` overrides the
     /// asset's (for fading). It also replaces a glTF mesh's own materials.
     pub material_asset: Option<String>,
+    /// Material assets per primitive of a glTF mesh node, in the node's primitive order
+    /// (the editor writes them when it extracts a model's materials). A loadable entry
+    /// replaces that primitive's material and wins over `material_asset`; `None`, a missing
+    /// entry or an unloadable file leaves the primitive to the other rules. Tinting by
+    /// `material` works as for `material_asset`. Ignored for primitive meshes.
+    pub material_slots: Vec<Option<String>>,
+    /// Per-parameter overrides applied on top of the resolved material (asset, slot, glTF
+    /// or inline), keeping its textures. See [`MaterialOverrides`] and
+    /// [`crate::lookdev::layer_material`].
+    pub material_overrides: MaterialOverrides,
 }
 
 impl Default for MeshRenderer {
@@ -433,6 +443,8 @@ impl Default for MeshRenderer {
             cast_shadows: true,
             visible: true,
             material_asset: None,
+            material_slots: Vec::new(),
+            material_overrides: MaterialOverrides::default(),
         }
     }
 }

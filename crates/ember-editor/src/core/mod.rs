@@ -157,6 +157,8 @@ pub struct EditorCore {
     sound_preview: preview::SoundPreview,
     /// Saved camera views and the grid height (see [`viewport`]).
     viewport: viewport::ViewportState,
+    /// Parsed glTF materials for the inspector (see [`EditorCore::model_materials`]).
+    model_materials: std::cell::RefCell<materials::ModelMaterialCache>,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -225,6 +227,7 @@ impl EditorCore {
             breakpoint_generation: 0,
             sound_preview: preview::SoundPreview::default(),
             viewport: viewport::ViewportState::default(),
+            model_materials: Default::default(),
         };
         core.load_debug_settings();
         core.load_viewport_state();
@@ -912,6 +915,8 @@ impl EditorCore {
         }
         std::fs::rename(&from_full, &to_full)
             .map_err(|e| EditorError::Io(format!("{}: {e}", from_full.display())))?;
+        // A model's import settings move with it (see `import`).
+        let moved_settings = self.move_import_settings(&from_n, &to_n);
         let remap = |s: &str| remap_path(s, &from_n, &to_n);
         self.follow_move(&from_n, &to_n);
         self.prefabs.invalidate(&from_n);
@@ -964,6 +969,20 @@ impl EditorCore {
                     );
                 }
             }
+            // The settings go back only together with their model: a model too large to
+            // move back keeps its settings next to it.
+            if tracked && let Some((old, new, bytes)) = moved_settings {
+                files.push(FileChange {
+                    path: old,
+                    before: Some(bytes.clone()),
+                    after: None,
+                });
+                files.push(FileChange {
+                    path: new,
+                    before: None,
+                    after: Some(bytes),
+                });
+            }
             files.extend(rewrites);
             if let Some(mut change) =
                 Change::diff_with_files(format!("Rename {from_n}"), &before, &after, files)
@@ -992,8 +1011,9 @@ impl EditorCore {
     }
 
     /// Replaces quoted references to `from` (a file, or a folder prefix) by
-    /// `to` in every scene, prefab and script file except the open scene
-    /// (which is updated in memory). Text-level replacement of the exact
+    /// `to` in every scene, prefab, script, material asset (its textures) and
+    /// model import settings file (its extracted materials) except the open
+    /// scene (which is updated in memory). Text-level replacement of the exact
     /// quoted path keeps each file's formatting and comments. Returns the
     /// changes made (for undo).
     fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<FileChange> {
@@ -1015,7 +1035,9 @@ impl EditorCore {
         for file in self.assets.list() {
             let is_ref_file = file.ends_with(".scene.ron")
                 || file.ends_with(".prefab.ron")
-                || file.ends_with(".spk");
+                || file.ends_with(".spk")
+                || file.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
+                || is_import_settings(&file);
             if !is_ref_file
                 || file == self.scene_path
                 || file.split('/').any(|s| s.starts_with('.'))
@@ -1062,6 +1084,10 @@ impl EditorCore {
             std::fs::remove_file(&full)
         }
         .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))?;
+        if meta.is_file() && is_model_path(&normalized) {
+            // The model's import settings mean nothing without it.
+            remove_project_file(&self.assets, &import::settings_path(&normalized))?;
+        }
         self.log.info("editor", format!("deleted {normalized}"));
         Ok(())
     }
@@ -1451,22 +1477,9 @@ impl EditorCore {
             // The export wrote it into the manifest on disk; keep the
             // in-memory copy in sync so a later save does not drop it.
             self.manifest.identifier = id.clone();
-            self.log.info(
-                "editor",
-                format!(
-                    "save identifier set to `{id}` in the project manifest; it keeps players' saves when the game is renamed"
-                ),
-            );
+            self.log.info("editor", identifier_message(id));
         }
-        self.log.info(
-            "editor",
-            format!(
-                "exported {} for {} ({} assets)",
-                report.package.display(),
-                target.label(),
-                report.asset_count
-            ),
-        );
+        self.log.info("editor", export_summary(&report));
         for note in &report.notes {
             self.log.warn("export", note.clone());
         }
@@ -1475,10 +1488,17 @@ impl EditorCore {
 }
 
 mod animation;
+mod export_text;
+pub use export_text::{export_summary, identifier_message};
 mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path};
+mod import;
+pub use import::{
+    IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelImportSettings, UpAxis,
+    gltf_dependencies, is_import_settings, is_model_path,
+};
 mod materials;
-pub use materials::ExtractedMaterials;
+pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials};
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]

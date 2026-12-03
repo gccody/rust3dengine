@@ -286,7 +286,7 @@ def main():
         "  settings: (",
         "    gravity: (0.0, -9.81, 0.0),",
         "    environment: (",
-        "      exposure: 0.9,",
+        "      exposure_ev: -0.152,",
         "      show_skybox: false,",
         "      clear_color: (0.12, 0.14, 0.18),",
         "    ),",

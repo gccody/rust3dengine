@@ -80,6 +80,17 @@ pub enum Dialog {
     },
     /// Export a standalone build.
     Export(Box<super::export_dialog::ExportDialog>),
+    /// Import files from outside the project (File → Import, dropped files).
+    Import(Box<super::import_dialog::ImportDialog>),
+    /// Edit a model's import settings.
+    ImportSettings(Box<super::import_dialog::ImportSettingsDialog>),
+    /// Create a material asset.
+    NewMaterial {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Material name (the file name is derived from it).
+        name: String,
+    },
     /// Save an entity subtree as a prefab.
     CreatePrefab(EntityId, String),
     /// Ask before discarding unsaved scene changes.
@@ -265,6 +276,16 @@ pub struct Prefs {
     pub export_target: Option<String>,
     /// Player executables chosen in the export dialog, by target name.
     pub export_players: BTreeMap<String, PathBuf>,
+    /// Keyboard shortcuts: preset and the user's remapped commands.
+    pub keymap: super::keymap::KeymapPrefs,
+    /// Opening scripts in an external code editor.
+    pub external_editor: super::external_editor::ExternalEditorPrefs,
+    /// The file could not be read and could not be backed up either:
+    /// saving would destroy it, so nothing is saved this session.
+    #[serde(skip)]
+    pub save_blocked: bool,
+    /// Light intensities are typed in lux / candela instead of Ember units.
+    pub physical_light_units: bool,
 }
 
 impl Default for Prefs {
@@ -285,6 +306,10 @@ impl Default for Prefs {
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),
+            keymap: Default::default(),
+            external_editor: Default::default(),
+            save_blocked: false,
+            physical_light_units: false,
         }
     }
 }
@@ -307,6 +332,8 @@ impl Prefs {
         }
         self.export_players
             .retain(|name, path| known(name) && !path.as_os_str().is_empty());
+        self.keymap.sanitize();
+        self.external_editor.sanitize();
     }
 
     /// Records a project as most recently used.
@@ -471,6 +498,8 @@ pub struct UiState {
     pub prefs: Prefs,
     /// Preferences changed since the last save.
     pub prefs_dirty: bool,
+    /// Preferences changed in a way that should be saved at once.
+    pub prefs_save_now: bool,
     /// Command palette (Ctrl+P) state.
     pub palette: Option<PaletteState>,
     /// Smoothed frame time in milliseconds (viewport statistics).
@@ -516,6 +545,18 @@ pub struct UiState {
     /// Scene-view navigation and level-design aids (ruler, palette,
     /// orbit pivot, blockout handles).
     pub view_tools: super::view_tools::ViewToolsState,
+    /// Which panel owns the keyboard.
+    pub focus: super::focus::FocusState,
+    /// The effective keymap of the preferences.
+    pub keymap: super::keymap::KeymapCache,
+    /// The shortcut editor's state (key capture, pending conflict).
+    pub keymap_edit: super::keymap_ui::KeymapEditState,
+    /// The documentation viewer window, when open.
+    pub doc_viewer: Option<super::doc_viewer::DocViewer>,
+    /// Rendered previews of materials, models and skies (thumbnails, material inspector).
+    pub previews: super::previews::Previews,
+    /// The material asset the inspector shows instead of the entity selection.
+    pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
 }
 
 /// Console filters.
@@ -589,8 +630,6 @@ pub struct HierarchyState {
     pub reveal: bool,
     /// Collapsed entities (everything else is expanded).
     pub collapsed: std::collections::HashSet<EntityId>,
-    /// The hierarchy has keyboard focus (last clicked panel).
-    pub focused: bool,
     /// Entities being dragged.
     pub dragging: Option<Vec<EntityId>>,
 }
@@ -636,6 +675,7 @@ impl Default for UiState {
             marquee: None,
             prefs: Prefs::default(),
             prefs_dirty: false,
+            prefs_save_now: false,
             palette: None,
             frame_ms: 0.0,
             frame_parts: [0.0; 3],
@@ -656,6 +696,12 @@ impl Default for UiState {
             level: Default::default(),
             search: Default::default(),
             view_tools: Default::default(),
+            focus: Default::default(),
+            keymap: Default::default(),
+            keymap_edit: Default::default(),
+            doc_viewer: None,
+            previews: Default::default(),
+            material_asset: None,
         }
     }
 }
@@ -731,6 +777,13 @@ impl UiState {
     /// Applies deferred tab requests.
     pub fn apply_tab_requests(&mut self) {
         for t in std::mem::take(&mut self.tab_close_requests) {
+            // A closed script forgets its document, and a tab drawn once
+            // more before the close (which reloads a missing document and
+            // asks to open itself again) stays closed.
+            if let Tab::Script(p) = &t {
+                self.scripts.remove(p);
+            }
+            self.tab_requests.retain(|r| *r != t);
             let path = self
                 .dock
                 .iter_all_tabs()
@@ -743,9 +796,13 @@ impl UiState {
         for t in std::mem::take(&mut self.tab_requests) {
             self.focus_tab_now(t);
         }
+        // A closed panel no longer owns the keyboard.
+        super::focus::validate_scope(self);
     }
 
     fn focus_tab_now(&mut self, tab: Tab) {
+        // A panel brought forward on purpose also gets the keyboard.
+        self.focus.scope = Some(tab.clone());
         let found = self
             .dock
             .iter_all_tabs()
@@ -824,6 +881,7 @@ impl UiState {
                 self.maximized = Some(full);
             }
         }
+        super::focus::validate_scope(self);
     }
 
     /// Resets the dock layout (keeping open script tabs).
@@ -838,6 +896,7 @@ impl UiState {
         for s in scripts {
             self.open_tab_now(s);
         }
+        super::focus::validate_scope(self);
     }
 
     /// Is any tab of this kind open?

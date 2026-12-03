@@ -21,7 +21,7 @@ without a human at the keyboard.
 | **Saves** | Typed save slots and player preferences in the per-user data directory: atomic writes, checksummed versioned format, validated slot names; in-memory while playing in the editor |
 | **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
 | **Automation** | Localhost JSON-RPC server (100+ methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
-| **Shipping** | `ember-editor export` produces a standalone executable (a `.app` bundle on macOS) and a checksummed `.pak` asset bundle for Windows, macOS or Linux, from any of them given a player built for the target (Windows players cross-compile on Linux with MinGW; the export dialog says what is missing and how to get it); the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
+| **Shipping** | `ember-editor export` produces a standalone executable (a `.app` bundle on macOS) and a checksummed `.pak` asset bundle for Windows, macOS or Linux, from any of them given a player built for the target (`tools/build_dist.py` packages the editor with stripped ~25 MB release players for Linux and Windows, found automatically; the export dialog warns before shipping a debug player and says what is missing and how to get it); exported games pause on Escape with a Resume / Quit menu unless the game uses Escape; the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
 
 ## Quick start
 
@@ -55,10 +55,11 @@ cargo run --release -p ember-editor -- export --project projects/sandbox --out d
 cargo build --release -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu
 cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox-win --target windows
 
-# For games you ship: a release build without the build machine's paths
-# (source paths remapped), then export with that editor
+# Package the editor for people without a Rust toolchain: a folder with the
+# editor and stripped release players for Linux and Windows (players/),
+# which the export dialog and command line find automatically
 python3 tools/build_dist.py
-target/dist/release/ember-editor export --project projects/sandbox --out dist/sandbox
+dist/ember-0.1.0-linux/ember-editor export --project projects/sandbox --out dist/sandbox-win --target windows
 ```
 
 No environment setup is needed: when the editor or player is started from
@@ -76,7 +77,8 @@ snap it onto another, hold S to drop onto a surface), Ctrl+Z/Y to undo/redo,
 Ctrl+S to save, Ctrl+D to duplicate, Del to delete. The placement palette
 (toolbar) places blockout pieces and prefabs with a click, B places again.
 While playing, click the viewport to send input to the game and press
-Shift+Esc to release it.
+Shift+Esc to release it. These are the default keys; Help → Keyboard
+Shortcuts changes them.
 
 ## A Spark script
 

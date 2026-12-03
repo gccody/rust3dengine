@@ -4,7 +4,7 @@ use egui::{Align2, Color32, Key, RichText, Ui};
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::{EntityId, Script, Transform};
 
-use super::commands::{self, Command};
+use super::commands;
 use super::icons;
 use super::state::{Dialog, PendingAction, UiState};
 use super::theme::PALETTE;
@@ -97,12 +97,22 @@ pub(super) fn modal<R>(
     (resp.inner, escaped)
 }
 
+/// A full-width row of buttons laid out right to left, with a fixed
+/// height: a right-to-left layout given the whole remaining height would
+/// claim it, and a modal sized from its last frame would then never shrink
+/// (it kept its tall size after its content got shorter). Every dialog's
+/// button row goes through here.
+pub(super) fn button_row<R>(u: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let row = egui::vec2(u.available_width(), 28.0);
+    u.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), add)
+}
+
 /// The OK / Cancel row (Enter confirms when OK is enabled); returns
 /// (ok, cancel).
 pub(super) fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     let mut out = (false, false);
     u.add_space(10.0);
-    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+    button_row(u, |u| {
         let okb = u.add_enabled(
             ok_enabled,
             egui::Button::new(RichText::new(ok).color(Color32::WHITE))
@@ -122,6 +132,27 @@ pub(super) fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
         out.0 = true;
     }
     out
+}
+
+/// The file of a new material named `name` in `dir` (spaces become underscores).
+pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem
+        .strip_suffix(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
+        .unwrap_or(&stem);
+    let file = format!("{stem}{}", ember_runtime::core::lookdev::MATERIAL_EXTENSION);
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    ember_runtime::core::lookdev::material_path(&path).map_err(|e| e.to_string())
 }
 
 fn path_error(path: &str, must_end: &str) -> Option<String> {
@@ -175,7 +206,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     u.label(RichText::new("Save them before continuing?").color(PALETTE.text_dim));
                     u.add_space(12.0);
                     let mut r = (false, false, false);
-                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    button_row(u, |u| {
                         if widgets::primary_button(u, "Save").clicked() {
                             r.0 = true;
                         }
@@ -384,7 +415,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     if let Some(id) = attach_to {
                         commands::attach_script(core, ui, id, &path);
                     }
-                    super::script_editor::open(core, ui, &path);
+                    super::external_editor::open_script(core, ui, &path, None);
                 }
             } else {
                 ui.dialog = Some(Dialog::NewScript {
@@ -395,6 +426,54 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
         Dialog::Export(d) => super::export_dialog::show(ctx, core, ui, *d),
+        Dialog::Import(d) => super::import_dialog::show(ctx, core, ui, *d),
+        Dialog::ImportSettings(d) => super::import_dialog::show_settings(ctx, core, ui, *d),
+        Dialog::NewMaterial { dir, mut name } => {
+            let path = new_material_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newmaterial",
+                "New Material",
+                icons::PALETTE,
+                380.0,
+                |u| {
+                    widgets::row(u, "Name", |u| {
+                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
+                    });
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => widgets::hint(u, &format!("Creates {p}")),
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p)) = (ok, &path) {
+                ui.dialog = None;
+                let r = core.create_material(p, None, false);
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    super::assets::refresh(core, ui, true);
+                    super::assets::open_material(core, ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewMaterial { dir, name });
+            }
+        }
         Dialog::CreatePrefab(id, mut path) => {
             let err = path_error(&path, ".prefab.ron");
             let exists = err.is_none() && core.project_dir.join(path.trim()).is_file();
@@ -585,7 +664,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     u.label(format!("Save changes to {path} before closing?"));
                     u.add_space(12.0);
                     let mut r = (false, false, false);
-                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    button_row(u, |u| {
                         if widgets::primary_button(u, "Save").clicked() {
                             r.0 = true;
                         }
@@ -654,7 +733,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             if let Some((p, l, c)) = open {
                 ui.dialog = None;
                 if l > 0 {
-                    super::script_editor::open_at(core, ui, &p, Some((l, c)));
+                    super::external_editor::open_script(core, ui, &p, Some((l, c)));
                 }
             } else if cancel || esc {
                 ui.dialog = None;
@@ -664,145 +743,108 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
         Dialog::Preferences => {
-            let (ok, esc) = modal(ctx, "prefs", "Preferences", icons::GEAR, 440.0, |u| {
-                let mut c = false;
-                u.label(RichText::new("Interface").color(PALETTE.text_dim));
-                c |= widgets::row(u, "UI scale", |u| {
-                    u.add(egui::Slider::new(&mut ui.prefs.ui_scale, 0.6..=2.5).step_by(0.05))
-                        .changed()
+            let max_h = (ui.screen.y * 0.7).max(240.0);
+            let (ok, esc) = modal(ctx, "prefs", "Preferences", icons::GEAR, 480.0, |u| {
+                egui::ScrollArea::vertical().max_height(max_h).show(u, |u| {
+                    let mut c = false;
+                    u.label(RichText::new("Interface").color(PALETTE.text_dim));
+                    c |= widgets::row(u, "UI scale", |u| {
+                        u.add(egui::Slider::new(&mut ui.prefs.ui_scale, 0.6..=2.5).step_by(0.05))
+                            .changed()
+                    });
+                    c |= widgets::bool_row(
+                        u,
+                        "Clear console on play",
+                        &mut ui.prefs.clear_console_on_play,
+                    );
+                    u.add_space(6.0);
+                    u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
+                    c |= widgets::f32_row(
+                        u,
+                        "Fly speed",
+                        &mut ui.prefs.camera_speed,
+                        0.05,
+                        0.05..=50.0,
+                    );
+                    c |= widgets::f32_row(
+                        u,
+                        "Look sensitivity",
+                        &mut ui.prefs.look_sensitivity,
+                        0.05,
+                        0.1..=5.0,
+                    );
+                    c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
+                    c |= widgets::row_with_tip(
+                        u,
+                        "Middle drag",
+                        Some(
+                            "Pan: Shift+middle orbits. Orbit: Shift+middle pans. Ctrl+middle zooms in both. Neither needs Alt, which many window managers take for moving windows.",
+                        ),
+                        |u| {
+                            let mut changed = false;
+                            for (mode, name) in [
+                                (super::view_tools::MiddleDrag::Pan, "Pan"),
+                                (super::view_tools::MiddleDrag::Orbit, "Orbit"),
+                            ] {
+                                changed |= u
+                                    .radio_value(&mut ui.prefs.middle_drag, mode, name)
+                                    .on_hover_text(mode.label())
+                                    .changed();
+                            }
+                            changed
+                        },
+                    );
+                    c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
+                    u.add_space(6.0);
+                    u.label(RichText::new("Snapping").color(PALETTE.text_dim));
+                    c |= widgets::f32_row(
+                        u,
+                        "Move step",
+                        &mut ui.prefs.snap_translate,
+                        0.01,
+                        0.001..=1000.0,
+                    );
+                    c |= widgets::f32_row(
+                        u,
+                        "Rotate step (°)",
+                        &mut ui.prefs.snap_rotate,
+                        0.5,
+                        0.1..=180.0,
+                    );
+                    c |= widgets::f32_row(
+                        u,
+                        "Scale step",
+                        &mut ui.prefs.snap_scale,
+                        0.01,
+                        0.001..=100.0,
+                    );
+                    u.add_space(6.0);
+                    if super::keymap_ui::prefs_section(u, ui) {
+                        ui.prefs_save_now = true;
+                        c = true;
+                    }
+                    u.add_space(6.0);
+                    // Not sanitized while typing (an emptied command field would
+                    // snap back); saved when the window closes.
+                    if super::external_editor::prefs_section(u, ui) {
+                        ui.prefs_dirty = true;
+                    }
+                    if c {
+                        ui.prefs.sanitize();
+                        ui.prefs_dirty = true;
+                    }
                 });
-                c |= widgets::bool_row(
-                    u,
-                    "Clear console on play",
-                    &mut ui.prefs.clear_console_on_play,
-                );
-                u.add_space(6.0);
-                u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
-                c |= widgets::f32_row(
-                    u,
-                    "Fly speed",
-                    &mut ui.prefs.camera_speed,
-                    0.05,
-                    0.05..=50.0,
-                );
-                c |= widgets::f32_row(
-                    u,
-                    "Look sensitivity",
-                    &mut ui.prefs.look_sensitivity,
-                    0.05,
-                    0.1..=5.0,
-                );
-                c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
-                c |= widgets::row_with_tip(
-                    u,
-                    "Middle drag",
-                    Some(
-                        "Pan: Shift+middle orbits. Orbit: Shift+middle pans. Ctrl+middle zooms in both. Neither needs Alt, which many window managers take for moving windows.",
-                    ),
-                    |u| {
-                        let mut changed = false;
-                        for (mode, name) in [
-                            (super::view_tools::MiddleDrag::Pan, "Pan"),
-                            (super::view_tools::MiddleDrag::Orbit, "Orbit"),
-                        ] {
-                            changed |= u
-                                .radio_value(&mut ui.prefs.middle_drag, mode, name)
-                                .on_hover_text(mode.label())
-                                .changed();
-                        }
-                        changed
-                    },
-                );
-                c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
-                u.add_space(6.0);
-                u.label(RichText::new("Snapping").color(PALETTE.text_dim));
-                c |= widgets::f32_row(
-                    u,
-                    "Move step",
-                    &mut ui.prefs.snap_translate,
-                    0.01,
-                    0.001..=1000.0,
-                );
-                c |= widgets::f32_row(
-                    u,
-                    "Rotate step (°)",
-                    &mut ui.prefs.snap_rotate,
-                    0.5,
-                    0.1..=180.0,
-                );
-                c |= widgets::f32_row(
-                    u,
-                    "Scale step",
-                    &mut ui.prefs.snap_scale,
-                    0.01,
-                    0.001..=100.0,
-                );
-                if c {
-                    ui.prefs.sanitize();
-                    ui.prefs_dirty = true;
-                }
                 u.add_space(10.0);
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    widgets::primary_button(u, "Done").clicked()
-                })
-                .inner
+                button_row(u, |u| widgets::primary_button(u, "Done").clicked()).inner
             });
             if ok || esc {
-                ui.dialog = None;
+                if ui.dialog == Some(Dialog::Preferences) {
+                    ui.dialog = None;
+                }
+                ui.prefs_save_now |= ui.prefs_dirty;
             }
         }
-        Dialog::Shortcuts => {
-            let (done, esc) = modal(
-                ctx,
-                "shortcuts",
-                "Keyboard Shortcuts",
-                icons::KEYBOARD,
-                520.0,
-                |u| {
-                    egui::ScrollArea::vertical().max_height(ui.screen.y * 0.6).show(u, |u| {
-                    egui::Grid::new("shortcut_grid").num_columns(2).striped(true).spacing([24.0, 6.0]).show(u, |u| {
-                        for &c in Command::ALL {
-                            let s = c.shortcut_text(u.ctx());
-                            if s.is_empty() {
-                                continue;
-                            }
-                            u.label(format!("{}  {}", c.icon(), c.label()));
-                            u.label(RichText::new(s).monospace().color(PALETTE.accent));
-                            u.end_row();
-                        }
-                        for (k, v) in [
-                            ("Right mouse + drag", "Look around (WASD / Q E to fly, Shift faster, scroll = speed)"),
-                            ("Middle mouse + drag", "Pan (Shift: orbit; swap in Preferences → Middle drag)"),
-                            ("Alt + left drag", "Orbit around the selection"),
-                            ("Right drag (orthographic view)", "Pan"),
-                            ("Hold V (move tool)", "Vertex snap: drag a vertex onto another"),
-                            ("Hold S while moving", "Drop onto the surface under the cursor"),
-                            ("Mouse wheel", "Zoom"),
-                            ("Double-click (hierarchy)", "Frame the entity"),
-                            ("Ctrl / Shift + click", "Add to selection"),
-                            ("Left drag on empty space", "Box select"),
-                            ("Hold Ctrl while dragging", "Snap"),
-                            ("F5", "Play / stop"),
-                            ("Shift + Esc", "Release the mouse from the game"),
-                            ("Ctrl + F (script)", "Find in file"),
-                        ] {
-                            u.label(v);
-                            u.label(RichText::new(k).monospace().color(PALETTE.accent));
-                            u.end_row();
-                        }
-                    });
-                });
-                    u.add_space(8.0);
-                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                        widgets::primary_button(u, "Close").clicked()
-                    })
-                    .inner
-                },
-            );
-            if done || esc {
-                ui.dialog = None;
-            }
-        }
+        Dialog::Shortcuts => super::keymap_ui::dialog(ctx, ui),
         Dialog::About => {
             let (done, esc) = modal(ctx, "about", "About Ember", icons::FIRE, 380.0, |u| {
                 u.label(format!("Ember Editor {}", env!("CARGO_PKG_VERSION")));
@@ -817,10 +859,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         .color(PALETTE.text_faint),
                 );
                 u.add_space(8.0);
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    widgets::primary_button(u, "Close").clicked()
-                })
-                .inner
+                button_row(u, |u| widgets::primary_button(u, "Close").clicked()).inner
             });
             if done || esc {
                 ui.dialog = None;
@@ -1004,6 +1043,82 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The height of a modal with `lines` rows above the OK / Cancel row,
+    /// after a few frames (egui sizes areas from the previous frame).
+    fn modal_height(ctx: &egui::Context, lines: usize) -> f32 {
+        modal_height_with(ctx, lines, &|u| {
+            buttons(u, "OK", true);
+        })
+    }
+
+    /// The height of a modal with `lines` labels and then `row`.
+    fn modal_height_with(ctx: &egui::Context, lines: usize, row: &dyn Fn(&mut Ui)) -> f32 {
+        let mut height = 0.0;
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                modal(&ctx, "height-test", "Test", icons::EXPORT, 400.0, |u| {
+                    for i in 0..lines {
+                        u.label(format!("line {i}"));
+                    }
+                    row(u);
+                    height = u.min_rect().height();
+                });
+            });
+            out.textures_delta.clear();
+        }
+        height
+    }
+
+    #[test]
+    fn modals_shrink_when_their_content_does() {
+        // Testers saw the Export dialog keep its tall size after switching
+        // to a target with less text.
+        let ctx = egui::Context::default();
+        let short = modal_height(&ctx, 2);
+        let tall = modal_height(&ctx, 20);
+        assert!(tall > short + 100.0, "{tall} vs {short}");
+        let again = modal_height(&ctx, 2);
+        assert!((again - short).abs() < 1.0, "{again} vs {short}");
+        // The other dialogs' rows (Preferences, Shortcuts, About, unsaved
+        // changes) use the same fixed-height row.
+        let ctx = egui::Context::default();
+        let row = |u: &mut Ui| {
+            button_row(u, |u| {
+                let _ = widgets::primary_button(u, "Close");
+                let _ = u.button("Don't save");
+            });
+        };
+        let short = modal_height_with(&ctx, 2, &row);
+        let tall = modal_height_with(&ctx, 20, &row);
+        let again = modal_height_with(&ctx, 2, &row);
+        assert!(short < 120.0, "{short}");
+        assert!(tall > short + 100.0, "{tall} vs {short}");
+        assert!((again - short).abs() < 1.0, "{again} vs {short}");
+    }
+
+    #[test]
+    fn new_material_paths() {
+        assert_eq!(
+            new_material_path("art", " Rusty Metal ").unwrap(),
+            "art/Rusty_Metal.material.ron"
+        );
+        assert_eq!(
+            new_material_path("", "red.material.ron").unwrap(),
+            "red.material.ron"
+        );
+        assert!(new_material_path("art", "  ").is_err());
+        assert!(new_material_path("art", "../x").is_err());
+        assert!(new_material_path("art", ".hidden").is_err());
+    }
 
     #[test]
     fn script_templates_compile() {

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
-use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest};
+use ember_runtime::core::project::PROJECT_FILE;
 use ember_runtime::renderer::{GpuContext, WindowSurface, wgpu};
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
@@ -98,6 +98,9 @@ pub struct Launcher {
     browse_path_text: String,
     selected: Option<PathBuf>,
     error: Option<String>,
+    /// Where changed preferences are saved (`None`: kept in memory, as in
+    /// tests).
+    prefs_path: Option<PathBuf>,
     /// The project the user chose.
     pub chosen: Option<PathBuf>,
 }
@@ -116,10 +119,65 @@ impl Launcher {
             browse_path_text: start_dir.display().to_string(),
             selected: None,
             error: None,
+            prefs_path: None,
             chosen: None,
         };
         l.browse(start_dir);
         l
+    }
+
+    /// Saves preference changes (a removed recent project) to `path`.
+    pub fn with_prefs_path(mut self, path: Option<PathBuf>) -> Self {
+        self.prefs_path = path;
+        self
+    }
+
+    /// The launcher's preferences (the recent list as edited).
+    pub fn prefs(&self) -> &Prefs {
+        &self.prefs
+    }
+
+    /// Saves the recent list. Only that list is written, into the file as
+    /// it is on disk now (read, change, write): the launcher's copy of the
+    /// other preferences is stale when an editor is running and saving its
+    /// own changes.
+    fn save_prefs(&mut self) {
+        let Some(path) = &self.prefs_path else {
+            return;
+        };
+        let mut on_disk = super::load_prefs(Some(path));
+        if on_disk.save_blocked {
+            self.error = Some(format!(
+                "Cannot save the recent list: {} could not be read",
+                path.display()
+            ));
+            return;
+        }
+        on_disk.recent_projects = self.prefs.recent_projects.clone();
+        if let Err(e) = super::store_prefs(path, &on_disk) {
+            self.error = Some(format!("Cannot save the recent list: {e}"));
+        }
+    }
+
+    /// Applies a recent-list row action.
+    fn recent_action(&mut self, action: super::recent_projects::RowAction) {
+        use super::recent_projects::{RowAction, remove};
+        match action {
+            RowAction::Open(p) => self.chosen = Some(p),
+            RowAction::Remove(p) => {
+                if remove(&mut self.prefs, &p) {
+                    self.error = None;
+                    self.save_prefs();
+                }
+            }
+            RowAction::OpenMissing(p) => {
+                self.error = Some(format!(
+                    "{} no longer contains an Ember project (moved or deleted). \
+                     Use × or right-click to remove it from the list.",
+                    p.display()
+                ));
+            }
+        }
     }
 
     fn browse(&mut self, dir: PathBuf) {
@@ -184,51 +242,38 @@ impl Launcher {
         u.add_space(12.0);
         u.label(RichText::new("Recent projects").color(PALETTE.text_dim));
         u.separator();
-        let recent: Vec<PathBuf> = self.prefs.recent_projects.clone();
+        let recent = super::recent_projects::entries(&self.prefs);
         if recent.is_empty() {
             widgets::hint(
                 u,
                 "No recent projects yet. Create one, or open an existing project folder.",
             );
         }
+        let missing = recent.iter().filter(|e| !e.exists).count();
+        let mut action = None;
         egui::ScrollArea::vertical().max_height(320.0).show(u, |u| {
-            for p in recent {
-                let exists = is_project(&p);
-                let name = ProjectManifest::load(&p)
-                    .map(|m| m.name)
-                    .unwrap_or_else(|_| {
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default()
-                    });
-                let resp = u
-                    .add_enabled(
-                        exists,
-                        egui::Button::new(
-                            RichText::new(format!(
-                                "{}  {name}\n      {}",
-                                icons::CUBE,
-                                p.display()
-                            ))
-                            .color(if exists {
-                                PALETTE.text
-                            } else {
-                                PALETTE.text_faint
-                            }),
-                        )
-                        .frame(false)
-                        .min_size(egui::vec2(u.available_width(), 40.0)),
-                    )
-                    .on_hover_text(if exists {
-                        "Open this project"
-                    } else {
-                        "The folder no longer contains a project"
-                    });
-                if resp.clicked() {
-                    self.chosen = Some(p.clone());
+            u.spacing_mut().item_spacing.y = 2.0;
+            for entry in &recent {
+                if let Some(a) = super::recent_projects::row(u, entry) {
+                    action = Some(a);
                 }
             }
         });
+        if missing > 0
+            && u.button(format!(
+                "{}  Remove missing projects ({missing})",
+                icons::TRASH
+            ))
+            .on_hover_text("Take every project whose folder is gone off the list")
+            .clicked()
+        {
+            super::recent_projects::remove_missing(&mut self.prefs);
+            self.error = None;
+            self.save_prefs();
+        }
+        if let Some(a) = action {
+            self.recent_action(a);
+        }
     }
 
     fn new_page(&mut self, u: &mut Ui) {
@@ -538,7 +583,7 @@ pub fn run_launcher(start_dir: PathBuf) -> Result<Option<PathBuf>, String> {
     let mut app = LauncherApp {
         egui_ctx,
         gpu: None,
-        launcher: Launcher::new(prefs, start_dir),
+        launcher: Launcher::new(prefs, start_dir).with_prefs_path(super::prefs_path()),
         error: None,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
@@ -553,6 +598,30 @@ mod tests {
     use super::*;
     use crate::core::EditorCore;
     use ember_runtime::core::project::create_project;
+
+    #[test]
+    fn removing_a_recent_project_writes_only_the_recent_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("editor_prefs.json");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let launcher_prefs = Prefs {
+            recent_projects: vec![a.clone(), b.clone()],
+            ..Prefs::default()
+        };
+        let mut l = Launcher::new(launcher_prefs, dir.path().to_path_buf())
+            .with_prefs_path(Some(path.clone()));
+        // A running editor saved other changes after the launcher started.
+        let editor = Prefs {
+            ui_scale: 1.75,
+            recent_projects: vec![a.clone(), b.clone()],
+            ..Prefs::default()
+        };
+        super::super::store_prefs(&path, &editor).unwrap();
+        l.recent_action(super::super::recent_projects::RowAction::Remove(a.clone()));
+        let saved = super::super::load_prefs(Some(&path));
+        assert_eq!(saved.recent_projects, vec![b]);
+        assert_eq!(saved.ui_scale, 1.75, "the editor's change survived");
+    }
 
     #[test]
     fn lists_folders_with_projects_first() {

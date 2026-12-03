@@ -19,6 +19,7 @@ use ember_runtime::core::glam::{Vec2, Vec3, Vec4};
 use ember_runtime::renderer::{CameraDesc, DebugLine};
 use serde::{Deserialize, Serialize};
 
+use super::commands::Command;
 use super::icons;
 use super::state::{Tab, UiState};
 use super::theme::PALETTE;
@@ -193,6 +194,52 @@ const DIGITS: [Key; BOOKMARK_SLOTS] = [
     Key::Num9,
 ];
 
+/// Ends the ruler or placement when a key bound to Deselect in the keymap
+/// (Escape by default) is pressed, and consumes the key so the selection
+/// survives (the global Deselect shortcut runs after the viewport). Runs
+/// whatever the mouse does (Alt held, flying), since a rebound key may use
+/// any modifier. Returns whether a tool ended.
+pub fn cancel_tools(ctx: &egui::Context, ui: &mut UiState) -> bool {
+    let t = &ui.view_tools;
+    if !(t.ruler_on || t.placing.is_some()) || !consume_cancel(ctx, ui) {
+        return false;
+    }
+    let t = &mut ui.view_tools;
+    let msg = if t.ruler_on {
+        "Ruler off"
+    } else {
+        "Placement ended"
+    };
+    t.ruler_on = false;
+    t.ruler = None;
+    t.ruler_drag = false;
+    t.placing = None;
+    ui.status(msg);
+    true
+}
+
+/// Consumes a press of the keys bound to Deselect in the keymap. Nothing
+/// happens while a text field has the keyboard or the scene does not
+/// ([`super::focus::scene_keys_active`]).
+fn consume_cancel(ctx: &egui::Context, ui: &UiState) -> bool {
+    if ctx.memory(|m| m.focused().is_some()) || !super::focus::scene_keys_active(ctx, ui) {
+        return false;
+    }
+    let map = super::keymap::current(ctx);
+    ctx.input_mut(|i| {
+        map.bindings(Command::Deselect)
+            .iter()
+            .any(|s| super::keymap::consume_exact(i, s))
+    })
+}
+
+/// The text of `cmd`'s first key in the effective keymap, for status
+/// hints that must not name a key the user has rebound.
+fn key_hint(ui: &mut UiState, cmd: Command) -> Option<String> {
+    let map = ui.keymap.get(&ui.prefs.keymap);
+    map.primary(cmd).map(|s| super::keymap::format_binding(&s))
+}
+
 impl ViewCmd {
     /// Display name.
     pub fn label(self) -> &'static str {
@@ -215,6 +262,26 @@ impl ViewCmd {
             ViewCmd::GridUp => "Raise Grid",
             ViewCmd::GridDown => "Lower Grid",
             ViewCmd::GridToSelection => "Grid to Selection Bottom",
+        }
+    }
+
+    /// The stable id in the keymap preferences (`"view_top"`,
+    /// `"save_view_3"`, ...): one per command, unlike the derived ids of
+    /// [`super::keymap::command_id`], which stop at the variant name.
+    pub fn id(self) -> String {
+        match self {
+            ViewCmd::Axis(v) => format!("view_{}", v.label().to_ascii_lowercase()),
+            ViewCmd::Perspective => "view_perspective".into(),
+            ViewCmd::ToggleOrtho => "toggle_ortho".into(),
+            ViewCmd::SaveView(n) => format!("save_view_{n}"),
+            ViewCmd::RestoreView(n) => format!("restore_view_{n}"),
+            ViewCmd::Ruler => "ruler".into(),
+            ViewCmd::Palette => "placement_palette".into(),
+            ViewCmd::PlaceActive => "place_active".into(),
+            ViewCmd::Dimensions => "selection_dimensions".into(),
+            ViewCmd::GridUp => "grid_up".into(),
+            ViewCmd::GridDown => "grid_down".into(),
+            ViewCmd::GridToSelection => "grid_to_selection".into(),
         }
     }
 
@@ -282,18 +349,21 @@ impl ViewCmd {
         match self {
             ViewCmd::Axis(v) => {
                 core.set_axis_view(v, true);
-                ui.status(format!(
-                    "{} view (orthographic) — Alt+G for perspective",
-                    v.label()
-                ));
+                let back = match key_hint(ui, Command::View(ViewCmd::Perspective)) {
+                    Some(k) => format!(" — {k} for perspective"),
+                    None => String::new(),
+                };
+                ui.status(format!("{} view (orthographic){back}", v.label()));
             }
             ViewCmd::Perspective => core.editor_camera.ortho = false,
             ViewCmd::ToggleOrtho => core.editor_camera.toggle_ortho(),
             ViewCmd::SaveView(n) => {
                 let r = core.save_bookmark(usize::from(n));
-                ui.report(r, |_| {
-                    format!("Saved camera view {n} — press {n} to come back")
-                });
+                let back = match key_hint(ui, Command::View(ViewCmd::RestoreView(n))) {
+                    Some(k) => format!(" — press {k} to come back"),
+                    None => String::new(),
+                };
+                ui.report(r, |_| format!("Saved camera view {n}{back}"));
             }
             ViewCmd::RestoreView(n) => {
                 let r = core.restore_bookmark(usize::from(n));
@@ -307,11 +377,19 @@ impl ViewCmd {
                 if t.ruler_on {
                     t.placing = None;
                 }
-                ui.status(if ui.view_tools.ruler_on {
-                    "Ruler: drag in the scene view to measure (V snaps to vertices, Ctrl to the grid); M or Esc ends"
+                if ui.view_tools.ruler_on {
+                    let end = [Command::View(ViewCmd::Ruler), Command::Deselect]
+                        .into_iter()
+                        .filter_map(|c| key_hint(ui, c))
+                        .collect::<Vec<_>>()
+                        .join(" or ");
+                    ui.status(format!(
+                        "Ruler: drag in the scene view to measure (V snaps to vertices, Ctrl to the grid); {} ends",
+                        if end.is_empty() { "a right click".into() } else { format!("{end} or a right click") }
+                    ));
                 } else {
-                    "Ruler off"
-                });
+                    ui.status("Ruler off");
+                }
             }
             ViewCmd::Palette => {
                 ui.view_tools.palette_open = !ui.view_tools.palette_open;
@@ -690,16 +768,9 @@ pub fn ruler_input(
     if !ui.view_tools.ruler_on || core.is_playing() {
         return false;
     }
-    // Escape or a right click ends the ruler (like placement). Escape is
-    // consumed so the selection survives (the global Deselect shortcut
-    // runs after the viewport); the right click opens no menu.
-    let typing = response.ctx.memory(|m| m.focused().is_some());
-    if response.secondary_clicked()
-        || (!typing
-            && response
-                .ctx
-                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
-    {
+    // A right click ends the ruler (like placement) and opens no menu;
+    // the Deselect key ends it in `cancel_tools`.
+    if response.secondary_clicked() {
         ui.view_tools.ruler_on = false;
         ui.view_tools.ruler = None;
         ui.view_tools.ruler_drag = false;
@@ -877,10 +948,7 @@ pub fn view_picker(a: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         let cam = core.editor_camera;
         let mut item = |m: &mut Ui, cmd: ViewCmd, selected: bool| {
             let text = cmd.label();
-            let shortcut = cmd
-                .shortcut()
-                .map(|s| ctx.format_shortcut(&s))
-                .unwrap_or_default();
+            let shortcut = Command::View(cmd).shortcut_text(&ctx);
             let b = egui::Button::new(text)
                 .selected(selected)
                 .shortcut_text(shortcut);
@@ -896,7 +964,7 @@ pub fn view_picker(a: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         item(m, ViewCmd::ToggleOrtho, false);
         m.separator();
         m.label(
-            egui::RichText::new("Saved views (Ctrl+1..9 saves, 1..9 returns)")
+            egui::RichText::new("Saved views")
                 .small()
                 .color(PALETTE.text_faint),
         );
@@ -918,12 +986,17 @@ pub fn view_picker(a: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     saved.is_some(),
                     egui::Button::new(text).min_size(egui::vec2(150.0, 0.0)),
                 );
-                if go.clicked() {
+                let restore = Command::View(ViewCmd::RestoreView(n));
+                if go
+                    .on_hover_text(restore.tip(&ctx, restore.label()))
+                    .clicked()
+                {
                     ViewCmd::RestoreView(n).run(core, ui);
                     m.close();
                 }
+                let save = Command::View(ViewCmd::SaveView(n));
                 if m.small_button("Save here")
-                    .on_hover_text(format!("Ctrl+{n}"))
+                    .on_hover_text(save.tip(&ctx, save.label()))
                     .clicked()
                 {
                     ViewCmd::SaveView(n).run(core, ui);
@@ -932,7 +1005,7 @@ pub fn view_picker(a: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     })
     .response
-    .on_hover_text("View: perspective, orthographic Top/Front/Right (Alt+J/H/K) and saved views");
+    .on_hover_text("View: perspective, orthographic axis views and saved views");
 }
 
 /// Grid and navigation rows of the scene view's View menu.
@@ -962,7 +1035,13 @@ pub fn view_menu_rows(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         if resp.drag_stopped() || resp.lost_focus() {
             core.commit_viewport_state();
         }
-        resp.on_hover_text("Page Up / Page Down move the grid by one snap step");
+        let keys =
+            [ViewCmd::GridUp, ViewCmd::GridDown].map(|c| Command::View(c).shortcut_text(m.ctx()));
+        resp.on_hover_text(if keys.iter().all(|k| !k.is_empty()) {
+            format!("{} / {} move the grid by one snap step", keys[0], keys[1])
+        } else {
+            "Raise Grid / Lower Grid (command palette) move the grid by one snap step".into()
+        });
         if m.small_button("To selection").clicked() {
             ViewCmd::GridToSelection.run(core, ui);
         }
@@ -1357,16 +1436,17 @@ mod tests {
                     root.allocate_response(egui::vec2(200.0, 200.0), egui::Sense::click_and_drag());
                 let local = |p: Pos2| Vec2::new(p.x, p.y);
                 let viewport = Vec2::new(200.0, 200.0);
-                let busy = if tool == "ruler" {
+                assert!(cancel_tools(root.ctx(), &mut ui), "{tool}");
+                // The tool's own input sees no Escape any more.
+                if tool == "ruler" {
                     ruler_input(
                         &mut core, &mut ui, &r, &cam, viewport, local, None, false, None,
-                    )
+                    );
                 } else {
                     super::super::place_palette::input(
                         &mut core, &mut ui, &r, &cam, viewport, local,
-                    )
-                };
-                assert!(busy, "{tool}");
+                    );
+                }
                 // What the global Deselect shortcut would see afterwards.
                 left_over = root.input(|i| i.key_pressed(Key::Escape));
             });

@@ -44,7 +44,9 @@ use ember_core::project::{PROJECT_FILE, ProjectManifest};
 use ember_core::scene::SceneFile;
 
 pub use crate::export_targets::ExportTarget;
-use crate::export_targets::{BinaryFormat, NOT_A_PLAYER, binary_format_of, info_plist};
+use crate::export_targets::{
+    BinaryFormat, NOT_A_PLAYER, binary_format_of, info_plist, player_details,
+};
 
 /// Errors produced while exporting.
 #[derive(Debug, thiserror::Error)]
@@ -126,13 +128,21 @@ pub struct ExportReport {
     pub asset_count: usize,
     /// Bundle size in bytes.
     pub bundle_bytes: u64,
+    /// Size of the shipped executable in bytes.
+    pub executable_bytes: u64,
     /// The macOS app was code-signed (ad hoc, on a Mac).
     pub signed: bool,
-    /// What to do before sharing the game (see [`shipping_notes`]).
+    /// What to do before sharing the game: warnings about the player (a
+    /// debug build, see [`crate::export_targets::player_details`]) and
+    /// [`shipping_notes`].
     pub notes: Vec<String>,
     /// The save identifier this export wrote into the project manifest,
     /// when the manifest had none (see the module docs).
     pub identifier_assigned: Option<String>,
+    /// What Escape does in the exported game and why (the built-in pause
+    /// menu, or left to the game because of a named script line; see
+    /// [`crate::pause_menu::escape_choice`]).
+    pub escape: String,
 }
 
 /// Advice for sharing an export, given what could not be done on the
@@ -370,13 +380,23 @@ pub fn export_game(
             .display()
             .to_string()
     };
-    let notes = shipping_notes(
+    let executable_bytes = std::fs::metadata(&executable)
+        .map_err(|e| io_err(&executable, e))?
+        .len();
+    let escape = crate::pause_menu::escape_choice(
+        &source,
+        &manifest.simulation.input_actions,
+        manifest.player.escape_menu,
+    )
+    .note;
+    let mut notes = player_details(&options.player_binary).warnings;
+    notes.extend(shipping_notes(
         target,
         signed,
         cfg!(unix),
         &relative(&package),
         &relative(&executable),
-    );
+    ));
     Ok(ExportReport {
         target,
         package,
@@ -384,9 +404,11 @@ pub fn export_game(
         bundle,
         asset_count: count,
         bundle_bytes,
+        executable_bytes,
         signed,
         notes,
         identifier_assigned,
+        escape,
     })
 }
 
@@ -501,6 +523,60 @@ mod tests {
         assert_eq!(
             bundle_for_executable(&report.executable),
             Some(report.bundle.clone())
+        );
+    }
+
+    #[test]
+    fn exporting_a_debug_player_warns_in_the_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "Space Game").unwrap();
+        // Cargo's debug folder, recognised by its lock file.
+        let debug = tmp.path().join("target/debug");
+        std::fs::create_dir_all(&debug).unwrap();
+        std::fs::write(debug.join(".cargo-lock"), b"").unwrap();
+        let player = fake_player(&debug);
+        let report = export_game(
+            &options(proj.clone(), tmp.path().join("out"), player),
+            |_| Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(report.executable_bytes, 128);
+        assert!(report.notes[0].contains("debug"), "{:?}", report.notes);
+        // A release-looking player elsewhere: no warning.
+        let report = export_game(
+            &options(proj, tmp.path().join("out2"), fake_player(tmp.path())),
+            |_| Vec::new(),
+        )
+        .unwrap();
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+    }
+
+    #[test]
+    fn the_report_says_what_escape_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "Space Game").unwrap();
+        let export = |out: &str| {
+            export_game(
+                &options(proj.clone(), tmp.path().join(out), fake_player(tmp.path())),
+                |_| Vec::new(),
+            )
+            .unwrap()
+            .escape
+        };
+        let starter = export("a");
+        assert!(starter.contains("built-in pause menu"), "{starter}");
+        std::fs::create_dir_all(proj.join("scripts")).unwrap();
+        std::fs::write(
+            proj.join("scripts/pause.spk"),
+            "fn on_update(dt: float) {\n    if input.key_pressed(\"escape\") { }\n}\n",
+        )
+        .unwrap();
+        let game = export("b");
+        assert!(
+            game.contains("left to the game because scripts/pause.spk line 2"),
+            "{game}"
         );
     }
 

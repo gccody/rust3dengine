@@ -1,14 +1,23 @@
 //! The Export Game dialog: pick an operating system, a player built for
-//! it, and an output folder.
+//! it, and an output folder; afterwards, see the result and open it.
 //!
 //! A game ships with an `ember-player` executable compiled for the system
 //! it runs on, and Rust cannot produce one for every system from every
 //! machine (macOS players need Apple's SDK; Windows players need MinGW on
-//! Linux). So instead of failing at export time, the dialog shows for the
-//! chosen target which player would ship — found next to the editor, in
-//! cargo's target folder, or chosen by the user and remembered in the
-//! preferences — and, when there is none, the concrete steps to get one on
-//! this machine (from [`export_targets::guidance`]).
+//! Linux). Editors packaged with `tools/build_dist.py` therefore carry
+//! prebuilt release players in `players/<target>/`, found automatically;
+//! the dialog shows for the chosen target which player would ship — that
+//! folder, cargo's target folder, or one the user chose and the
+//! preferences remember — what kind of build it is and how big the game
+//! will be (warning before a debug player ships; see
+//! `ember_runtime::build_info`), and, when there is no player, the
+//! concrete steps to get one on this machine (from
+//! [`export_targets::guidance`]).
+//!
+//! After exporting, the dialog stays open on a result page (where the game
+//! is, how big it is, anything left to do before sharing it) with buttons
+//! to open the folder and, for this computer's system, to play the game
+//! right away — testers otherwise hunted for the folder in a file manager.
 //!
 //! All decisions live on [`ExportDialog`] so they are unit-tested; the
 //! drawing code only reads them. Probing the toolchain spawns `rustup`,
@@ -19,7 +28,8 @@
 use std::path::{Path, PathBuf};
 
 use egui::{RichText, Ui};
-use ember_runtime::export::ExportTarget;
+use ember_runtime::build_info::format_size;
+use ember_runtime::export::{ExportReport, ExportTarget};
 use ember_runtime::export_targets::{self, TargetStatus, Toolchain, ToolchainProbe};
 
 use super::dialogs::{buttons, modal};
@@ -27,7 +37,46 @@ use super::icons;
 use super::state::{Dialog, Prefs, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::EditorCore;
+use crate::core::{EditorCore, export_summary, identifier_message};
+
+/// What a finished export left behind, for the result page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportOutcome {
+    /// One line: target, folder, size.
+    pub summary: String,
+    /// The folder to open: the output folder (it holds the `.app` for
+    /// macOS).
+    pub folder: PathBuf,
+    /// The game executable.
+    pub executable: PathBuf,
+    /// The game runs on this computer (exported for its system).
+    pub playable_here: bool,
+    /// Good to know, nothing to do (a newly fixed save name, what Escape
+    /// does in the game).
+    pub info: Vec<String>,
+    /// Things to act on before sharing: player warnings, signing and
+    /// permission advice.
+    pub notes: Vec<String>,
+}
+
+impl ExportOutcome {
+    /// The result page for `report`, exported into `out_dir`.
+    pub fn from_report(report: &ExportReport, out_dir: &Path) -> ExportOutcome {
+        ExportOutcome {
+            summary: export_summary(report),
+            folder: out_dir.to_path_buf(),
+            executable: report.executable.clone(),
+            playable_here: Some(report.target) == ExportTarget::host(),
+            info: report
+                .identifier_assigned
+                .iter()
+                .map(|id| identifier_message(id))
+                .chain(std::iter::once(report.escape.clone()))
+                .collect(),
+            notes: report.notes.clone(),
+        }
+    }
+}
 
 /// State of the open Export dialog.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +93,10 @@ pub struct ExportDialog {
     pub probe: Option<ToolchainProbe>,
     /// Readiness of `target` with `player`, refreshed on every change.
     pub status: TargetStatus,
+    /// Why the last export failed, shown above the buttons.
+    pub error: Option<String>,
+    /// The finished export: the dialog shows its result page.
+    pub result: Option<ExportOutcome>,
 }
 
 impl ExportDialog {
@@ -79,6 +132,8 @@ impl ExportDialog {
             toolchain,
             probe: None,
             status,
+            error: None,
+            result: None,
         }
     }
 
@@ -111,7 +166,8 @@ impl ExportDialog {
         configured(&self.player)
     }
 
-    /// Recomputes [`ExportDialog::status`] (cheap: file checks only).
+    /// Recomputes [`ExportDialog::status`] (file checks; a player's build
+    /// marker is scanned once and cached).
     pub fn refresh(&mut self) {
         self.status = export_targets::target_status(
             self.target,
@@ -128,6 +184,7 @@ impl ExportDialog {
         }
         self.target = target;
         self.player = remembered_player(prefs, target);
+        self.error = None;
         self.refresh();
     }
 
@@ -154,24 +211,32 @@ impl ExportDialog {
         before != (prefs.export_target.clone(), prefs.export_players.clone())
     }
 
-    /// The player is a debug build (much larger and slower than release).
-    pub fn debug_player(&self) -> bool {
-        self.status.player.as_deref().is_some_and(is_debug_build)
+    /// Warnings about the player that would ship: a debug build (with its
+    /// size and how to get a release player), or one from another engine
+    /// version.
+    pub fn warnings(&self) -> &[String] {
+        self.status.warnings()
     }
 
-    /// A warning when the player is a debug build, with the command that
-    /// builds a release player for the target (when this machine can).
-    pub fn debug_warning(&self) -> Option<String> {
-        if !self.debug_player() {
-            return None;
-        }
-        let build = export_targets::guidance(self.target, ExportTarget::host(), &self.toolchain)
-            .build_command
-            .map(|c| format!(" with `{c}`"))
-            .unwrap_or_default();
-        Some(format!(
-            "This is a debug build of the player: the game will be much larger and slower. Build a release player{build} for distribution; `python3 tools/build_dist.py` also keeps the build machine's paths out of the binaries."
-        ))
+    /// What ships, for the line under the player field: the kind of build
+    /// and the player's size, e.g. "release build (dist profile), Ember
+    /// 0.1.0 · 31 MB".
+    pub fn player_summary(&self) -> Option<String> {
+        let details = self.status.details.as_ref()?;
+        let size = format_size(details.size_bytes);
+        Some(match &details.build {
+            Some(b) => format!("{} · {size}", b.describe()),
+            None => format!("{size} (no build information in this player)"),
+        })
+    }
+
+    /// Records a finished export: the dialog switches to its result page.
+    pub fn finish(&mut self, report: &ExportReport) {
+        self.error = None;
+        self.result = Some(ExportOutcome::from_report(
+            report,
+            Path::new(self.out_dir.trim()),
+        ));
     }
 }
 
@@ -186,17 +251,6 @@ fn remembered_player(prefs: &Prefs, target: ExportTarget) -> String {
         .get(target.name())
         .map(|p| p.display().to_string())
         .unwrap_or_default()
-}
-
-/// A player built by cargo's `debug` profile: it sits directly in a
-/// `debug` folder of cargo's layout (`<target dir>/debug/` or
-/// `<target dir>/<triple>/debug/`), recognised by the lock file cargo
-/// keeps there ([`export_targets::is_cargo_build_dir`]). A user's own
-/// folder called `debug` is not flagged.
-pub fn is_debug_build(path: &Path) -> bool {
-    path.parent().is_some_and(|dir| {
-        dir.file_name().is_some_and(|n| n == "debug") && export_targets::is_cargo_build_dir(dir)
-    })
 }
 
 /// Splits guidance text into plain and `code` runs (commands are written
@@ -229,8 +283,113 @@ fn rich_line(u: &mut Ui, text: &str) {
     u.add(egui::Label::new(job).wrap());
 }
 
+/// A warning icon next to wrapped text.
+fn warning_line(u: &mut Ui, text: &str) {
+    u.horizontal_top(|u| {
+        u.label(RichText::new(icons::WARNING).color(PALETTE.warning));
+        rich_line(u, text);
+    });
+}
+
+/// Starts the exported game (this computer's system only), from its own
+/// folder so it finds its `.pak`; the editor does not wait for it.
+fn play_exported(executable: &Path) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("cannot start {}: {e}", executable.display());
+    super::commands::spawn_detached(play_command(executable).map_err(fail)?).map_err(fail)
+}
+
+/// The command that plays the game at `executable`. The path is made
+/// absolute first: the game runs from its own folder, so a relative path
+/// (an output folder typed as `build`) would otherwise be looked up from
+/// there and not be found.
+fn play_command(executable: &Path) -> std::io::Result<std::process::Command> {
+    let executable = std::path::absolute(executable)?;
+    let mut cmd = std::process::Command::new(&executable);
+    if let Some(dir) = executable.parent() {
+        cmd.current_dir(dir);
+    }
+    Ok(cmd)
+}
+
+/// What the result page asked for.
+enum ResultAction {
+    OpenFolder,
+    Play,
+    Close,
+}
+
+/// Draws the result page; returns whether the dialog stays open.
+fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &ExportOutcome) -> bool {
+    let (action, esc) = modal(
+        ctx,
+        "export-done",
+        "Game Exported",
+        icons::CHECK_CIRCLE,
+        520.0,
+        |u| {
+            u.label(RichText::new(&outcome.summary).color(PALETTE.success));
+            u.add_space(4.0);
+            for line in &outcome.info {
+                u.horizontal_top(|u| {
+                    u.label(RichText::new(icons::INFO).color(PALETTE.accent));
+                    rich_line(u, line);
+                });
+            }
+            for note in &outcome.notes {
+                warning_line(u, note);
+            }
+            u.add_space(10.0);
+            let mut action = None;
+            u.horizontal(|u| {
+                if widgets::icon_text_button(u, icons::FOLDER_OPEN, "Open Folder").clicked() {
+                    action = Some(ResultAction::OpenFolder);
+                }
+                if outcome.playable_here
+                    && widgets::icon_text_button(u, icons::PLAY, "Play").clicked()
+                {
+                    action = Some(ResultAction::Play);
+                }
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Min), |u| {
+                    if widgets::primary_button(u, "Close").clicked() {
+                        action = Some(ResultAction::Close);
+                    }
+                });
+            });
+            if u.input(|i| i.key_pressed(egui::Key::Enter)) {
+                action = Some(ResultAction::Close);
+            }
+            action
+        },
+    );
+    match action {
+        Some(ResultAction::OpenFolder) => {
+            if let Err(e) = super::commands::open_external(&outcome.folder.display().to_string()) {
+                ui.error(format!("Cannot open {}: {e}", outcome.folder.display()));
+            }
+            true
+        }
+        Some(ResultAction::Play) => {
+            match play_exported(&outcome.executable) {
+                Ok(()) => ui.status(format!("Started {}", outcome.executable.display())),
+                Err(e) => ui.error(e),
+            }
+            true
+        }
+        Some(ResultAction::Close) => false,
+        None => !esc,
+    }
+}
+
 /// Draws the dialog and runs the export when confirmed.
 pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d: ExportDialog) {
+    if let Some(outcome) = &d.result {
+        if show_result(ctx, ui, outcome) {
+            ui.dialog = Some(Dialog::Export(Box::new(d)));
+        } else {
+            ui.dialog = None;
+        }
+        return;
+    }
     d.poll_toolchain();
     if d.checking_tools() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -290,20 +449,11 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                         .color(PALETTE.success)
                         .small(),
                 );
-                if let Ok(m) = std::fs::metadata(p) {
-                    widgets::hint(
-                        u,
-                        &format!(
-                            "Game size: about {:.0} MB + assets",
-                            m.len() as f64 / 1_048_576.0
-                        ),
-                    );
+                if let Some(summary) = d.player_summary() {
+                    widgets::hint(u, &summary);
                 }
-                if let Some(warning) = d.debug_warning() {
-                    u.horizontal_top(|u| {
-                        u.label(RichText::new(icons::WARNING).color(PALETTE.warning));
-                        rich_line(u, &warning);
-                    });
+                for warning in d.warnings() {
+                    warning_line(u, warning);
                 }
             }
             (None, Some(_)) if d.checking_tools() && Toolchain::last_known().is_none() => {
@@ -341,6 +491,14 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
             }
             (None, None) => {}
         }
+        if let Some(error) = &d.error {
+            u.add_space(4.0);
+            u.label(
+                RichText::new(format!("{}  {error}", icons::WARNING_CIRCLE))
+                    .color(PALETTE.error)
+                    .small(),
+            );
+        }
         buttons(u, "Export", d.can_export())
     });
     if let Some(cmd) = copy {
@@ -355,35 +513,37 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         ui.dialog = Some(Dialog::Export(Box::new(d)));
         return;
     }
-    ui.dialog = None;
     if d.remember(&mut ui.prefs) {
         ui.prefs_dirty = true;
     }
-    let Some(player) = d.status.player.clone() else {
-        return;
-    };
-    let r = core.export(Path::new(d.out_dir.trim()), &player, d.target);
-    if let Some(rep) = ui.report(r, |rep| {
-        format!(
-            "Exported {} for {}",
-            rep.package.display(),
-            d.target.label()
-        )
-    }) {
-        ui.toast(
-            ember_runtime::LogLevel::Info,
-            format!("Game exported to {}", rep.package.display()),
-        );
-        // Signing and permission advice; also in the console.
-        for note in &rep.notes {
-            ui.toast(ember_runtime::LogLevel::Warn, note.clone());
+    if let Some(player) = d.status.player.clone() {
+        match core.export(Path::new(d.out_dir.trim()), &player, d.target) {
+            Ok(report) => {
+                ui.status(export_summary(&report));
+                d.finish(&report);
+            }
+            Err(e) => {
+                ui.error(format!("Export failed: {e}"));
+                d.error = Some(e.to_string());
+            }
         }
     }
+    ui.dialog = Some(Dialog::Export(Box::new(d)));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn games_start_from_an_absolute_path_in_their_folder() {
+        let cwd = std::env::current_dir().unwrap();
+        let cmd = play_command(Path::new("build/space-game")).unwrap();
+        let program = Path::new(cmd.get_program());
+        assert!(program.is_absolute(), "{}", program.display());
+        assert_eq!(program, cwd.join("build/space-game"));
+        assert_eq!(cmd.get_current_dir(), Some(cwd.join("build").as_path()));
+    }
 
     fn pe() -> Vec<u8> {
         export_targets::sample_header(export_targets::BinaryFormat::Pe)
@@ -418,6 +578,7 @@ mod tests {
         assert_eq!(d.status.player, Some(exe));
         assert!(d.can_export());
         assert!(d.status.guidance.is_none());
+        assert!(d.result.is_none() && d.error.is_none());
     }
 
     #[test]
@@ -447,6 +608,11 @@ mod tests {
         assert!(
             g.steps.iter().any(|s| s.contains("rustup.rs")),
             "{:?}",
+            g.steps
+        );
+        assert!(
+            g.steps[0].contains("players"),
+            "the shipped players folder comes first: {:?}",
             g.steps
         );
     }
@@ -483,8 +649,10 @@ mod tests {
         let mut d = ExportDialog::with_toolchain("out".into(), &prefs, no_tools());
         d.set_target(ExportTarget::Windows, &prefs);
         assert_eq!(d.player, "/players/win/ember-player.exe");
+        d.error = Some("old failure".into());
         d.set_target(ExportTarget::MacOs, &prefs);
         assert_eq!(d.player, "/players/mac/ember-player");
+        assert_eq!(d.error, None, "a failure for another target is cleared");
         d.set_target(ExportTarget::Linux, &prefs);
         assert_eq!(d.player, "");
     }
@@ -521,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_warning_names_the_release_build_for_the_target() {
+    fn debug_players_are_warned_about_with_their_size() {
         let dir = tempfile::tempdir().unwrap();
         let debug = dir.path().join("debug");
         std::fs::create_dir_all(&debug).unwrap();
@@ -532,36 +700,26 @@ mod tests {
         d.set_target(ExportTarget::Windows, &Prefs::default());
         d.player = exe.display().to_string();
         d.refresh();
-        let w = d.debug_warning().unwrap();
-        assert!(w.contains("debug build"), "{w}");
-        if ExportTarget::host() != Some(ExportTarget::Windows) {
-            assert!(w.contains("--target x86_64-pc-windows-gnu"), "{w}");
-        }
+        let w = d.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("debug"), "{w:?}");
+        assert!(
+            w[0].contains("players/"),
+            "names the shipped players: {w:?}"
+        );
+        assert!(d.can_export(), "a warning, not a block");
+        let summary = d.player_summary().unwrap();
+        assert!(summary.contains("KB"), "{summary}");
+        // A player without a warning.
+        let fine = dir.path().join("ember-player.exe");
+        std::fs::write(&fine, pe()).unwrap();
+        d.player = fine.display().to_string();
+        d.refresh();
+        assert!(d.warnings().is_empty());
         d.player = dir.path().join("nope").display().to_string();
         d.refresh();
-        assert_eq!(d.debug_warning(), None);
-    }
-
-    #[test]
-    fn debug_players_are_flagged() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        for profile in ["debug", "release", "x86_64-pc-windows-gnu/debug"] {
-            std::fs::create_dir_all(target.join(profile)).unwrap();
-            std::fs::write(target.join(profile).join(".cargo-lock"), b"").unwrap();
-        }
-        assert!(is_debug_build(&target.join("debug/ember-player")));
-        assert!(is_debug_build(
-            &target.join("x86_64-pc-windows-gnu/debug/ember-player.exe")
-        ));
-        assert!(!is_debug_build(&target.join("release/ember-player")));
-        // Not cargo's layout: a user's folder named `debug`, or a player
-        // below a debug folder.
-        let own = dir.path().join("players/debug");
-        std::fs::create_dir_all(&own).unwrap();
-        assert!(!is_debug_build(&own.join("ember-player")));
-        assert!(!is_debug_build(&target.join("debug/deps/ember-player")));
-        assert!(!is_debug_build(Path::new("/r/debugger/ember-player")));
+        assert!(d.warnings().is_empty());
+        assert_eq!(d.player_summary(), None);
     }
 
     #[test]
@@ -594,6 +752,59 @@ mod tests {
         d.refresh();
         let problem = d.status.problem.clone().unwrap();
         assert!(problem.contains("is a folder"), "{problem}");
+    }
+
+    fn report(target: ExportTarget, out: &Path) -> ExportReport {
+        ExportReport {
+            target,
+            package: out.to_path_buf(),
+            executable: out.join("space-game.exe"),
+            bundle: out.join("space-game.pak"),
+            asset_count: 7,
+            bundle_bytes: 2 << 20,
+            executable_bytes: 30 << 20,
+            signed: false,
+            notes: vec!["a note".into()],
+            identifier_assigned: Some("space-game".into()),
+            escape: "Escape opens the built-in pause menu.".into(),
+        }
+    }
+
+    #[test]
+    fn a_finished_export_shows_its_result_page() {
+        let mut d =
+            ExportDialog::with_toolchain(" /out/game ".into(), &Prefs::default(), no_tools());
+        d.error = Some("earlier failure".into());
+        d.finish(&report(ExportTarget::Windows, Path::new("/out/game")));
+        assert_eq!(d.error, None);
+        let r = d.result.clone().unwrap();
+        assert_eq!(r.folder, PathBuf::from("/out/game"));
+        assert!(
+            r.summary.contains("Windows") && r.summary.contains("32 MB"),
+            "{}",
+            r.summary
+        );
+        assert_eq!(r.info.len(), 2);
+        assert!(r.info[0].contains("\"space-game\""), "{:?}", r.info);
+        assert!(r.info[1].contains("pause menu"), "{:?}", r.info);
+        assert_eq!(r.notes, vec!["a note".to_string()]);
+        assert_eq!(
+            r.playable_here,
+            ExportTarget::host() == Some(ExportTarget::Windows)
+        );
+        // macOS: the folder to open is the output folder holding the .app.
+        let mac = ExportReport {
+            package: PathBuf::from("/out/game/space-game.app"),
+            ..report(ExportTarget::MacOs, Path::new("/out/game"))
+        };
+        let r = ExportOutcome::from_report(&mac, Path::new("/out/game"));
+        assert_eq!(r.folder, PathBuf::from("/out/game"));
+    }
+
+    #[test]
+    fn playing_a_missing_game_reports_an_error() {
+        let err = play_exported(Path::new("/definitely/not/here/game")).unwrap_err();
+        assert!(err.contains("cannot start"), "{err}");
     }
 
     #[test]

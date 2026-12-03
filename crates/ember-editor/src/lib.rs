@@ -4,6 +4,7 @@
 //! headless mode and a JSON-RPC control server so AI agents and scripts can
 //! drive every editor feature.
 
+pub mod asset_preview;
 pub mod camera;
 pub mod core;
 pub mod gizmo;

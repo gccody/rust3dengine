@@ -255,8 +255,10 @@ UI is drawn after the 3D frame through egui's tessellator and wgpu
 renderer. Images become textured meshes; consecutive meshes with the same
 texture and clip rect are merged into one draw call; clip rects become
 scissor rects (rotated masks clip to their bounding box). Colors are
-display-space (sRGB) values with straight alpha: opaque colors are stored
-exactly as authored, translucent ones are premultiplied in display space
+display-space (sRGB) values with straight alpha (unlike material and light
+colors, which are linear): opaque colors are stored exactly as authored
+(the editor's hex field and picker for `ui_*` components read and write
+these display values directly, so `#E07020` renders as `#E07020`), translucent ones are premultiplied in display space
 and composited over the target in linear light on the sRGB targets every
 host renders to. Everything is computed on the CPU deterministically.
 

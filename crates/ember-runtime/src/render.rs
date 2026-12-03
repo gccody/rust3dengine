@@ -102,7 +102,7 @@ const MAX_LUT_BYTES: usize = 16 << 20;
 /// Converts scene environment settings into renderer settings.
 pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     let mut s = RenderSettings {
-        exposure: env.exposure,
+        exposure: env.exposure_multiplier(),
         tonemapper: match env.tonemapping {
             Tonemapping::Aces => Tonemapper::Aces,
             Tonemapping::AgX => Tonemapper::AgX,
@@ -648,7 +648,18 @@ impl SceneRenderer {
     /// Frees cached models and textures `world` does not reference. Called
     /// automatically when a different world is rendered.
     pub fn evict_unused(&mut self, world: &World) {
-        let used = scene_assets(world);
+        let mut used = scene_assets(world);
+        // Textures of the material assets the world uses stay too.
+        for path in &used.materials {
+            let key = lookdev::material_path(path).unwrap_or_else(|_| path.clone());
+            if let Some(m) = self
+                .material_assets
+                .get(&key)
+                .and_then(|c| c.material.as_ref())
+            {
+                crate::scene_manager::add_material_textures(m, &mut used.textures);
+            }
+        }
         let models: Vec<String> = self
             .models
             .keys()
@@ -752,6 +763,11 @@ impl SceneRenderer {
         }
         if self.world_generation != Some(world.generation()) {
             self.world_generation = Some(world.generation());
+            // The world's material assets are read first, so eviction keeps their
+            // textures (uploaded ahead by an asynchronous load or an asset preview).
+            for path in scene_assets(world).materials {
+                let _ = self.material_asset(assets, &path);
+            }
             self.evict_unused(world);
         }
     }
@@ -918,20 +934,43 @@ impl SceneRenderer {
         }
     }
 
-    /// The material an entity renders with: its material asset (tinted by the inline
-    /// material, see [`MeshRenderer::material_asset`]) or, without a loadable asset, `None`
-    /// (the inline material or the glTF asset materials apply).
+    /// The material an entity renders with: its material asset (with the overrides and the
+    /// inline material's tint layered on, see [`lookdev::layer_material`]) or, without a
+    /// loadable asset, `None` (the inline material or the glTF asset materials apply).
     fn asset_material(&mut self, assets: &dyn AssetSource, mr: &MeshRenderer) -> Option<Material> {
         let path = mr.material_asset.as_deref().filter(|p| !p.is_empty())?;
-        let mut m = self.material_asset(assets, path)?;
-        let inline = &mr.material;
-        m.base_color *= inline.base_color;
-        m.emissive = m.emissive * m.emissive_strength + inline.emissive * inline.emissive_strength;
-        m.emissive_strength = 1.0;
-        if inline.alpha_mode != ember_core::AlphaMode::Opaque {
-            m.alpha_mode = inline.alpha_mode;
-        }
-        Some(m)
+        self.layered_asset(assets, mr, path)
+    }
+
+    /// The material asset at `path` layered for `mr` (`None` when it does not load).
+    fn layered_asset(
+        &mut self,
+        assets: &dyn AssetSource,
+        mr: &MeshRenderer,
+        path: &str,
+    ) -> Option<Material> {
+        let base = self.material_asset(assets, path)?;
+        Some(lookdev::layer_material(
+            &base,
+            &mr.material,
+            &mr.material_overrides,
+        ))
+    }
+
+    /// The material of primitive `index` of a glTF mesh from its slot asset, if it has a
+    /// loadable one.
+    fn slot_material(
+        &mut self,
+        assets: &dyn AssetSource,
+        mr: &MeshRenderer,
+        index: usize,
+    ) -> Option<Material> {
+        let path = mr
+            .material_slots
+            .get(index)?
+            .as_deref()
+            .filter(|p| !p.is_empty())?;
+        self.layered_asset(assets, mr, path)
     }
 
     /// Extracts the draws, lights and lines of `world` into internal buffers.
@@ -1064,9 +1103,11 @@ impl SceneRenderer {
         match mesh {
             MeshSource::Primitive(p) => {
                 let mesh = self.primitive(ctx, *p);
-                let source = self
-                    .asset_material(assets, mr)
-                    .unwrap_or_else(|| mr.material.clone());
+                let source = self.asset_material(assets, mr).unwrap_or_else(|| {
+                    let mut m = mr.material.clone();
+                    mr.material_overrides.apply(&mut m);
+                    m
+                });
                 let material = self.material(ctx, assets, &source);
                 self.draws.push(DrawItem {
                     mesh,
@@ -1083,13 +1124,15 @@ impl SceneRenderer {
                 let Some(n) = model.nodes.get(*node) else {
                     return;
                 };
-                // Precedence: material asset, then the inline override, then the glTF's own.
+                // Precedence: the primitive's slot asset, the material asset, the inline
+                // override, then the glTF's own (see `MeshRenderer::material_slots`).
                 let override_material = match self.asset_material(assets, mr) {
                     Some(m) => Some(self.material(ctx, assets, &m)),
-                    None => mr
-                        .material
-                        .override_asset
-                        .then(|| self.material(ctx, assets, &mr.material)),
+                    None => mr.material.override_asset.then(|| {
+                        let mut m = mr.material.clone();
+                        mr.material_overrides.apply(&mut m);
+                        self.material(ctx, assets, &m)
+                    }),
                 };
                 // A coarser LOD mesh is skinned only when it uses the same skin as the mesh
                 // renderer's (the `Skin` component's joints belong to that one).
@@ -1098,19 +1141,13 @@ impl SceneRenderer {
                 } else {
                     None
                 };
-                for (mesh, asset_material) in &n.primitives {
-                    let material = match &override_material {
-                        Some(m) => *m,
-                        None => {
-                            let mut m = *asset_material;
-                            m.base_color *= mr.material.base_color;
-                            m.emissive += mr.material.emissive * mr.material.emissive_strength;
-                            // A non-opaque entity mode overrides the asset's (fading).
-                            if mr.material.alpha_mode != ember_core::AlphaMode::Opaque {
-                                m.alpha_mode = alpha_mode(mr.material.alpha_mode);
-                            }
-                            m
-                        }
+                for (index, (mesh, asset_material)) in n.primitives.iter().enumerate() {
+                    let slot = slot_index(&model, &mr.mesh, path, *node, index)
+                        .and_then(|i| self.slot_material(assets, mr, i));
+                    let material = match (slot, &override_material) {
+                        (Some(m), _) => self.material(ctx, assets, &m),
+                        (None, Some(m)) => *m,
+                        (None, None) => layer_params(*asset_material, mr),
                     };
                     self.draws.push(DrawItem {
                         mesh: *mesh,
@@ -1572,7 +1609,14 @@ pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLay
         },
     )
     .map_err(|e| format!("{path}: {e}"))?;
-    Ok(ModelLayout {
+    Ok(scene_layout(&scene))
+}
+
+/// Node structure and animation names of a parsed glTF document (CPU only; what
+/// [`load_model_nodes`] returns, for callers that parsed the model already, e.g. on a
+/// worker thread).
+pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayout {
+    ModelLayout {
         nodes: scene
             .nodes
             .iter()
@@ -1594,7 +1638,7 @@ pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLay
             })
             .collect(),
         animations: scene.animations.iter().map(|a| a.name.clone()).collect(),
-    })
+    }
 }
 
 /// Spawns entities mirroring a glTF model's node hierarchy. Every node with
@@ -1745,6 +1789,75 @@ fn sampler_options(m: &Material) -> SamplerOptions {
     }
 }
 
+/// A glTF model's own material with the entity's overrides and inline tint layered on, the
+/// same rules as [`lookdev::layer_material`] in renderer terms.
+/// Which material slot of the mesh renderer applies to primitive `index` of node `node` of
+/// the model at `path`. Slots are numbered by the primitives of the mesh renderer's own node
+/// (`own`); a LOD level drawn instead uses the slot of the own primitive with the same glTF
+/// material, so an extracted material follows the model to its coarser levels instead of
+/// landing on whatever primitive has the same position.
+fn slot_index(
+    model: &ImportedModel,
+    own: &MeshSource,
+    path: &str,
+    node: usize,
+    index: usize,
+) -> Option<usize> {
+    let MeshSource::Gltf {
+        path: own_path,
+        node: own_node,
+    } = own
+    else {
+        return None;
+    };
+    if own_path != path {
+        return None;
+    }
+    if *own_node == node {
+        return Some(index);
+    }
+    let material = (*model.nodes.get(node)?.primitive_materials.get(index)?)?;
+    model
+        .nodes
+        .get(*own_node)?
+        .primitive_materials
+        .iter()
+        .position(|m| *m == Some(material))
+}
+
+fn layer_params(mut m: MaterialParams, mr: &MeshRenderer) -> MaterialParams {
+    let o = &mr.material_overrides;
+    let inline = &mr.material;
+    // Run the scalar overrides through the scene-side implementation so both paths clamp
+    // and validate identically.
+    let mut scalars = Material {
+        metallic: m.metallic,
+        roughness: m.roughness,
+        emissive: m.emissive,
+        emissive_strength: m.emissive_strength,
+        normal_scale: m.normal_scale,
+        occlusion_strength: m.occlusion_strength,
+        ..Material::default()
+    };
+    o.apply(&mut scalars);
+    m.metallic = scalars.metallic;
+    m.roughness = scalars.roughness;
+    m.normal_scale = scalars.normal_scale;
+    m.occlusion_strength = scalars.occlusion_strength;
+    if o.uv_transform.is_some() {
+        m.uv_transform = uv_transform(&scalars.uv_transform);
+    }
+    m.base_color *= inline.base_color;
+    m.emissive =
+        scalars.emissive * scalars.emissive_strength + inline.emissive * inline.emissive_strength;
+    m.emissive_strength = 1.0;
+    // A non-opaque entity mode overrides the asset's (fading).
+    if inline.alpha_mode != ember_core::AlphaMode::Opaque {
+        m.alpha_mode = alpha_mode(inline.alpha_mode);
+    }
+    m
+}
+
 /// Maps the scene material alpha mode onto the renderer's.
 fn alpha_mode(mode: ember_core::AlphaMode) -> ember_renderer::AlphaMode {
     match mode {
@@ -1812,7 +1925,7 @@ mod tests {
     fn settings_mapping() {
         let mut env = EnvironmentSettings {
             tonemapping: Tonemapping::AgX,
-            exposure: 2.0,
+            exposure_ev: 1.0,
             ..EnvironmentSettings::default()
         };
         env.shadows.cascades = 9;
@@ -1909,6 +2022,97 @@ mod tests {
         let tinted = light_color(Vec3::new(0.0, 1.0, 0.0), true, 2700.0);
         assert_eq!(tinted.x, 0.0, "multiplies the authored color");
         assert!(light_color(Vec3::ONE, true, f32::NAN).is_finite());
+    }
+
+    /// Slots number the primitives of the mesh renderer's own node; a LOD level uses the
+    /// slot of the own primitive with the same glTF material, not the same position.
+    #[test]
+    fn lod_levels_use_the_slot_of_their_gltf_material() {
+        let node = |materials: Vec<Option<usize>>| ember_renderer::ImportedNode {
+            name: String::new(),
+            parent: None,
+            translation: Vec3::ZERO,
+            rotation: glam::Quat::IDENTITY,
+            scale: Vec3::ONE,
+            primitives: Vec::new(),
+            primitive_materials: materials,
+            skin: None,
+            weights: Vec::new(),
+        };
+        let model = ImportedModel {
+            nodes: vec![
+                node(vec![Some(0), Some(1)]),
+                // A coarser level with the materials in the other order and a third one.
+                node(vec![Some(1), Some(0), Some(2), None]),
+            ],
+            ..ImportedModel::default()
+        };
+        let own = MeshSource::Gltf {
+            path: "m.glb".into(),
+            node: 0,
+        };
+        assert_eq!(slot_index(&model, &own, "m.glb", 0, 1), Some(1));
+        assert_eq!(slot_index(&model, &own, "m.glb", 1, 0), Some(1));
+        assert_eq!(slot_index(&model, &own, "m.glb", 1, 1), Some(0));
+        assert_eq!(slot_index(&model, &own, "m.glb", 1, 2), None, "no slot");
+        assert_eq!(slot_index(&model, &own, "m.glb", 1, 3), None, "default");
+        assert_eq!(slot_index(&model, &own, "other.glb", 0, 0), None);
+        assert_eq!(
+            slot_index(&model, &MeshSource::default(), "m.glb", 0, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn gltf_materials_take_overrides_and_tint() {
+        let own = MaterialParams {
+            roughness: 0.9,
+            metallic: 0.2,
+            emissive: Vec3::new(1.0, 0.0, 0.0),
+            emissive_strength: 4.0,
+            base_color: Vec4::new(0.5, 0.5, 0.5, 1.0),
+            ..MaterialParams::default()
+        };
+        let mut mr = MeshRenderer::default();
+        // Nothing set: the model's own material, unchanged except for premultiplied glow.
+        let m = layer_params(own, &mr);
+        assert_eq!(m.roughness, 0.9);
+        assert_eq!(m.emissive, Vec3::new(4.0, 0.0, 0.0));
+        assert_eq!(m.emissive_strength, 1.0);
+        assert_eq!(m.base_color, own.base_color);
+        mr.material_overrides.roughness = Some(0.3);
+        mr.material_overrides.emissive_strength = Some(1.0);
+        mr.material_overrides.uv_transform = Some(lookdev::UvTransform {
+            scale: Vec2::splat(3.0),
+            ..lookdev::UvTransform::default()
+        });
+        mr.material.base_color = Vec4::new(1.0, 0.0, 1.0, 1.0);
+        mr.material.emissive = Vec3::new(0.0, 1.0, 0.0);
+        mr.material.alpha_mode = ember_core::AlphaMode::Blend;
+        let m = layer_params(own, &mr);
+        assert_eq!(m.roughness, 0.3);
+        assert_eq!(m.metallic, 0.2, "not overridden");
+        assert_eq!(m.uv_transform.scale, Vec2::splat(3.0));
+        assert_eq!(m.base_color, Vec4::new(0.5, 0.0, 0.5, 1.0));
+        // The inline glow is added once, not scaled by the model's strength.
+        assert_eq!(m.emissive, Vec3::new(1.0, 1.0, 0.0));
+        assert_eq!(m.alpha_mode, alpha_mode(ember_core::AlphaMode::Blend));
+        // Same result as the scene-side rules for an equivalent material.
+        let scene_side = lookdev::layer_material(
+            &Material {
+                roughness: 0.9,
+                metallic: 0.2,
+                emissive: Vec3::new(1.0, 0.0, 0.0),
+                emissive_strength: 4.0,
+                base_color: Vec4::new(0.5, 0.5, 0.5, 1.0),
+                ..Material::default()
+            },
+            &mr.material,
+            &mr.material_overrides,
+        );
+        assert_eq!(scene_side.emissive, m.emissive);
+        assert_eq!(scene_side.roughness, m.roughness);
+        assert_eq!(scene_side.base_color, m.base_color);
     }
 
     #[test]

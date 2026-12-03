@@ -1647,8 +1647,14 @@ fn agent_exports_for_windows_and_macos() {
         assert_eq!(w["label"], "Windows");
         assert_eq!(w["player"], json!(win));
         assert!(w["guidance"].is_null());
+        // What ships: no build marker in a fake player, its size, and no
+        // warning for a small player outside cargo's debug folder.
+        assert!(w["details"]["build"].is_null(), "{w}");
+        assert_eq!(w["details"]["size_bytes"], 128);
+        assert_eq!(w["details"]["warnings"], json!([]));
         let m = by("macos");
         assert!(m["player"].is_null());
+        assert!(m["details"].is_null());
         assert!(
             m["problem"]
                 .as_str()
@@ -1668,6 +1674,12 @@ fn agent_exports_for_windows_and_macos() {
             json!({"out_dir": win_out, "target": "windows", "player": win}),
         );
         assert_eq!(r["target"], "windows");
+        assert_eq!(r["executable_bytes"], 128);
+        assert!(r["identifier_assigned"].is_string(), "first export: {r}");
+        assert!(
+            r["escape"].as_str().unwrap().starts_with("Escape "),
+            "what Escape does: {r}"
+        );
         let exe = std::path::PathBuf::from(r["executable"].as_str().unwrap());
         assert!(exe.is_file());
         assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());

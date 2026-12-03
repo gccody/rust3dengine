@@ -8,7 +8,7 @@
   settings: (
     gravity: (0.0, -9.81, 0.0),
     environment: (
-      exposure: 1.1,
+      exposure_ev: 0.1375,
       tonemapping: AgX,
       ibl_intensity: 0.06,
       show_skybox: false,

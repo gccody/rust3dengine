@@ -74,12 +74,13 @@ pub fn material_asset_row(
 }
 
 /// Filter and wrap rows of a material's textures. Returns true when one changed.
-pub fn sampler_rows(u: &mut Ui, id: EntityId, m: &mut Material) -> bool {
+/// `salt` keeps widget ids apart (an entity id, or a hash of a material asset's path).
+pub fn sampler_rows(u: &mut Ui, salt: u64, m: &mut Material) -> bool {
     let mut c = enum_row(
         u,
         "Filter",
         "How textures are sampled between texels: smooth, or sharp pixels for pixel art.",
-        ("tex_filter", id.0),
+        ("tex_filter", salt),
         &mut m.filter,
         &FILTERS,
     );
@@ -87,7 +88,7 @@ pub fn sampler_rows(u: &mut Ui, id: EntityId, m: &mut Material) -> bool {
         u,
         "Wrap U",
         "What happens outside the 0–1 texture range horizontally.",
-        ("tex_wrap_u", id.0),
+        ("tex_wrap_u", salt),
         &mut m.wrap_u,
         &WRAPS,
     );
@@ -95,7 +96,7 @@ pub fn sampler_rows(u: &mut Ui, id: EntityId, m: &mut Material) -> bool {
         u,
         "Wrap V",
         "What happens outside the 0–1 texture range vertically.",
-        ("tex_wrap_v", id.0),
+        ("tex_wrap_v", salt),
         &mut m.wrap_v,
         &WRAPS,
     );
@@ -127,7 +128,7 @@ mod tests {
         let mut m = Material::default();
         // A frame without interaction changes nothing.
         let mut out = ctx.run_ui(Default::default(), |u| {
-            assert!(!sampler_rows(u, EntityId(1), &mut m));
+            assert!(!sampler_rows(u, 1, &mut m));
         });
         out.textures_delta.clear();
         assert_eq!(m, Material::default());

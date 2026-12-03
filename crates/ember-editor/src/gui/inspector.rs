@@ -17,7 +17,7 @@ use ember_runtime::core::glam::{EulerRot, Quat, Vec3};
 use ember_runtime::core::scene::EntityRecord;
 use ember_runtime::core::{
     AlphaMode, BodyType, Camera, Collider, ColliderShape, CombineRule, ComponentKind, EntityId,
-    Joint, Material, MeshSource, Name, Primitive, Tags, Transform, World,
+    Joint, MeshSource, Name, Primitive, Tags, Transform, World,
 };
 use serde_json::Value as Json;
 use spark::{Type, Value};
@@ -245,6 +245,26 @@ pub(super) fn primitive_name(p: Primitive) -> &'static str {
 
 /// Draws the inspector for the selection.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    super::light_units::sync_pref(u.ctx(), &mut ui.prefs.physical_light_units);
+    // A material asset opened from the Assets panel shows until the entity selection
+    // changes.
+    if ui
+        .material_asset
+        .as_ref()
+        .is_some_and(|m| m.still_current(core.selection.ids()))
+    {
+        super::material_ui::asset_inspector(u, core, ui);
+        if ui
+            .material_asset
+            .as_ref()
+            .is_some_and(|m| !m.path.is_empty())
+        {
+            end_if_idle(u, core, ui);
+            return;
+        }
+    }
+    // Edits still waiting for the end of an interaction are written before the editor goes.
+    super::material_ui::close_asset(core, ui);
     let Some(id) = core.selection.primary() else {
         widgets::empty_state(
             u,
@@ -337,15 +357,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     .on_hover_text("Entity id (stable; scripts and the API refer to entities by id)");
             });
             if !others.is_empty() {
-                u.label(
-                    RichText::new(format!(
-                        "{}  {} entities selected — edits apply to all of them that have the component.",
-                        icons::STACK,
-                        selected.len()
-                    ))
-                    .color(PALETTE.accent)
-                    .small(),
-                );
+                super::focus::multi_edit_banner(u, core, ui);
             }
             // Tags as chips.
             u.horizontal_wrapped(|u| {
@@ -492,6 +504,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::Command(_)
                 | InspectorAction::Particles(_)
                 | InspectorAction::LodPreview(_)
+                | InspectorAction::Material(_)
         ) {
             continue;
         }
@@ -634,7 +647,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     for a in actions {
         match a {
-            InspectorAction::OpenScript(p) => super::script_editor::open(core, ui, &p),
+            InspectorAction::OpenScript(p) => {
+                super::external_editor::open_script(core, ui, &p, None)
+            }
             InspectorAction::NewScript => {
                 ui.dialog = Some(Dialog::NewScript {
                     name: commands::script_name_for(&core.active_world().name(id)),
@@ -668,6 +683,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let r = core.set_lod_preview(id, level);
                 ui.report(r, |_| String::new());
             }
+            InspectorAction::Material(request) => {
+                // Close the inspector's own edit first so extraction is its own undo step.
+                if ui.inspector.editing {
+                    core.end_edit();
+                    ui.inspector.editing = false;
+                }
+                run_material_request(core, ui, request);
+            }
             _ => {}
         }
     }
@@ -677,6 +700,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     end_if_idle(u, core, ui);
+}
+
+/// Runs a material operation requested by the material section.
+pub fn run_material_request(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    request: super::material_ui::MaterialRequest,
+) {
+    use super::material_ui::MaterialRequest;
+    match request {
+        MaterialRequest::Extract { model, ids } => {
+            super::material_ui::extract_materials(core, ui, &model, Some(&ids));
+        }
+        MaterialRequest::EditAsset(path) => super::material_ui::open_asset(core, ui, &path),
+    }
 }
 
 /// Applies a tag edit made on the primary entity (`before` → `after`) to
@@ -778,6 +816,8 @@ enum InspectorAction {
     Particles(crate::core::ParticleAction),
     /// A level-of-detail preview in the editor (not an edit; `None` = automatic).
     LodPreview(Option<u32>),
+    /// A material operation (extraction, opening a material asset); not an inline edit.
+    Material(super::material_ui::MaterialRequest),
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -885,7 +925,6 @@ fn component_body(
         }
         "mesh_renderer" => {
             if let Some(mr) = &mut rec.mesh_renderer {
-                let mut is_model = false;
                 match &mut mr.mesh {
                     MeshSource::Primitive(p) => {
                         let mut idx = Primitive::ALL.iter().position(|x| x == p).unwrap_or(0);
@@ -897,7 +936,6 @@ fn component_body(
                         }
                     }
                     MeshSource::Gltf { path, node } => {
-                        is_model = true;
                         row(u, "Model", |u| {
                             u.label(
                                 RichText::new(format!("{}  {}", icons::CUBE_TRANSPARENT, path))
@@ -931,41 +969,18 @@ fn component_body(
                         .changed()
                     },
                 );
-                u.add_space(4.0);
-                u.label(
-                    RichText::new(format!("{}  Material", icons::PALETTE)).color(PALETTE.text_dim),
-                );
-                c |= super::render_tools::material_asset_row(u, id, mr, ctx);
-                if is_model {
-                    c |= row_with_tip(
-                        u,
-                        "Override",
-                        Some(
-                            "Off: the model's own material (textures, colours) is used. On: the values below replace it.",
-                        ),
-                        |u| u.checkbox(&mut mr.material.override_asset, "").changed(),
-                    );
-                    if !mr.material.override_asset {
-                        widgets::hint(
-                            u,
-                            "Using the material stored in the model file. Turn on Override to replace it.",
-                        );
-                        return c;
-                    }
-                }
-                c |= material_ui(u, id, &mut mr.material, ctx);
+                let mut requests = Vec::new();
+                c |= super::material_ui::mesh_section(u, core, id, mr, ctx, &mut requests);
+                actions.extend(requests.into_iter().map(InspectorAction::Material));
             }
         }
         "directional_light" => {
             if let Some(l) = &mut rec.directional_light {
                 c |= widgets::color3_row(u, "Color", &mut l.color);
-                c |= row_with_tip(
+                c |= super::light_units::intensity_row(
                     u,
-                    "Intensity",
-                    Some(
-                        "Illuminance multiplier (1 = bright daylight sun in this renderer's scale).",
-                    ),
-                    |u| widgets::drag_f32(u, &mut l.intensity, 0.05, 0.0..=1e5).changed(),
+                    super::light_units::LightQuantity::Illuminance,
+                    &mut l.intensity,
                 );
                 c |= widgets::bool_row(u, "Cast shadows", &mut l.cast_shadows);
                 widgets::hint(
@@ -977,7 +992,11 @@ fn component_body(
         "point_light" => {
             if let Some(l) = &mut rec.point_light {
                 c |= widgets::color3_row(u, "Color", &mut l.color);
-                c |= widgets::f32_row(u, "Intensity", &mut l.intensity, 0.1, 0.0..=1e6);
+                c |= super::light_units::intensity_row(
+                    u,
+                    super::light_units::LightQuantity::LuminousIntensity,
+                    &mut l.intensity,
+                );
                 c |= row_with_tip(
                     u,
                     "Range",
@@ -1618,137 +1637,6 @@ fn camera_buttons(u: &mut Ui, core: &EditorCore, actions: &mut Vec<InspectorActi
     });
 }
 
-fn material_ui(u: &mut Ui, id: EntityId, m: &mut Material, ctx: &mut FieldCtx<'_>) -> bool {
-    let mut c = false;
-    c |= widgets::color4_row(u, "Base color", &mut m.base_color);
-    c |= row_with_tip(
-        u,
-        "Metallic",
-        Some("0 = plastic, wood, stone… 1 = bare metal."),
-        |u| {
-            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(egui::Slider::new(&mut m.metallic, 0.0..=1.0).max_decimals(2))
-                .changed()
-        },
-    );
-    c |= row_with_tip(
-        u,
-        "Roughness",
-        Some("0 = mirror-smooth, 1 = fully matte."),
-        |u| {
-            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(egui::Slider::new(&mut m.roughness, 0.0..=1.0).max_decimals(2))
-                .changed()
-        },
-    );
-    c |= widgets::color3_row(u, "Emissive", &mut m.emissive);
-    c |= row_with_tip(
-        u,
-        "Glow strength",
-        Some("Values above 1 glow and bloom."),
-        |u| widgets::drag_f32(u, &mut m.emissive_strength, 0.05, 0.0..=1000.0).changed(),
-    );
-    let tex = |u: &mut Ui,
-               label: &str,
-               tip: &str,
-               slot: &mut Option<String>,
-               key: &str,
-               ctx: &mut FieldCtx<'_>| {
-        row_with_tip(u, label, Some(tip), |u| {
-            reflect::asset_field(u, (key, id.0), slot, &[".png", ".jpg", ".jpeg"], ctx)
-        })
-    };
-    egui::CollapsingHeader::new(
-        RichText::new(format!("{}  Textures", icons::IMAGE)).color(PALETTE.text_dim),
-    )
-    .id_salt(("textures", id.0))
-    .default_open(m.base_color_texture.is_some() || m.normal_texture.is_some())
-    .show(u, |u| {
-        c |= tex(
-            u,
-            "Base color",
-            "Albedo (sRGB). Multiplied by Base color.",
-            &mut m.base_color_texture,
-            "t_base",
-            ctx,
-        );
-        let had_mr = m.metallic_roughness_texture.is_some();
-        let mr_changed = tex(
-            u,
-            "Metal / rough",
-            "glTF layout: roughness in G, metallic in B (linear). The Metallic and Roughness values above multiply the texture.",
-            &mut m.metallic_roughness_texture,
-            "t_mr",
-            ctx,
-        );
-        if mr_changed && !had_mr && m.metallic_roughness_texture.is_some() {
-            // Factors multiply the texture (glTF): start at 1 so the map
-            // shows as authored instead of being scaled to nothing.
-            m.metallic = 1.0;
-            m.roughness = 1.0;
-        }
-        c |= mr_changed;
-        if m.metallic_roughness_texture.is_some() && (m.metallic < 0.999 || m.roughness < 0.999) {
-            widgets::hint(u, "Metallic and Roughness multiply this texture; set both to 1 to use the map as authored.");
-        }
-        c |= tex(
-            u,
-            "Normal",
-            "Tangent-space normal map (OpenGL convention, linear).",
-            &mut m.normal_texture,
-            "t_n",
-            ctx,
-        );
-        c |= tex(
-            u,
-            "Occlusion",
-            "Ambient occlusion in R (linear).",
-            &mut m.occlusion_texture,
-            "t_ao",
-            ctx,
-        );
-        c |= tex(
-            u,
-            "Emissive",
-            "Emission colour (sRGB). Multiplied by Emissive.",
-            &mut m.emissive_texture,
-            "t_e",
-            ctx,
-        );
-        c |= super::render_tools::sampler_rows(u, id, m);
-    });
-    c |= widgets::bool_row(u, "Double sided", &mut m.double_sided);
-    // Alpha mode.
-    let names = ["Opaque", "Cutout (alpha test)", "Transparent (blend)"];
-    let current = match m.alpha_mode {
-        AlphaMode::Opaque => 0,
-        AlphaMode::Mask(_) => 1,
-        AlphaMode::Blend => 2,
-    };
-    let mut sel = current;
-    if widgets::combo_row(u, "Transparency", ("alpha", id.0), &mut sel, &names) && sel != current {
-        m.alpha_mode = match sel {
-            0 => AlphaMode::Opaque,
-            1 => AlphaMode::Mask(AlphaMode::DEFAULT_CUTOFF),
-            _ => AlphaMode::Blend,
-        };
-        c = true;
-    }
-    if let AlphaMode::Mask(cutoff) = &mut m.alpha_mode {
-        c |= widgets::slider_row(u, "Alpha cutoff", cutoff, 0.0..=1.0);
-    }
-    if !matches!(m.alpha_mode, AlphaMode::Opaque)
-        && m.base_color.w >= 0.999
-        && m.base_color_texture.is_none()
-    {
-        widgets::hint(
-            u,
-            "Lower the alpha of Base color to make the surface see-through.",
-        );
-    }
-    c
-}
-
 /// A row of per-layer checkboxes editing a 32-bit layer mask.
 fn layer_mask_row(
     u: &mut Ui,
@@ -2369,7 +2257,10 @@ mod tests {
         let id = w.spawn_named("s");
         w.insert(
             id,
-            ember_runtime::core::MeshRenderer::primitive(Primitive::Sphere, Material::default()),
+            ember_runtime::core::MeshRenderer::primitive(
+                Primitive::Sphere,
+                ember_runtime::core::Material::default(),
+            ),
         )
         .unwrap();
         assert!(matches!(

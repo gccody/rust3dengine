@@ -23,15 +23,58 @@ file.
 
 ## Editor (from round-3 user tests)
 
-* **Export:** the Windows player cross-built with MinGW starts under Wine
-  (finds the `.pak`, creates the Vulkan device and the window) but
-  Wine on the Xvfb test desktop shows a black window, so its picture has
-  only been checked on Linux; check it on real Windows. macOS exports are
-  tested with fake Mach-O players only.
+* **Export:** the Windows player of a `tools/build_dist.py` package runs
+  under Wine on the vdesk test desktop (renders the starter game, built-in
+  pause menu, quits) but has not been run on real Windows. macOS exports are
+  tested with fake Mach-O players only; packages carry no macOS player
+  unless built on a Mac. Packages are built for the host OS only (no
+  Windows-hosted editor package cross-built from Linux). Stripped `dist`
+  players have no symbol names, so crash-report backtraces show addresses
+  (the panic message and source location remain). `ember-player --version`
+  prints nothing on Windows release builds (GUI subsystem, no console;
+  attaching to the parent console needs unsafe Win32 calls); the log file
+  and the export dialog show the build instead.
 * **Game UI tools:** handles inside rotated parents or on tilted
   world-space canvases (today those elements are edited in the inspector);
   the navmesh fill overlay is drawn without depth and tints walls in front
   of it (the outline lines are depth-tested).
+
+## Editor input (round-5 follow-ups)
+
+* Editor preferences (keymap, external script editor, recent projects) are
+  GUI-only: RPC cannot read or change them (they are per-user settings, not
+  project state, like the other preferences).
+* The documentation window renders a Markdown subset: headings, paragraphs,
+  lists, code blocks, quotes, tables and links; images are not drawn (they
+  appear as a link to the image file).
+* The external script editor is a command template with presets; installed
+  editors are not detected, and the editor does not learn when the external
+  program saves (the file watcher reloads clean script tabs).
+* Debug Pause takes its key from a running game even when it is a plain
+  letter (only the debugger's keys reach the editor while the game has the
+  input); the shortcut editor does not warn about binding it to one.
+* A running editor saves its whole preferences file, so a recent project
+  removed in another editor's launcher comes back when the first editor
+  saves (the launcher itself now writes only the recent list).
+
+## Materials and import (r5)
+
+* Import copies glTF/GLB, images, HDRIs, audio and scripts; there is no
+  FBX/OBJ conversion, and the Import dialog uses its own file browser (no
+  native file dialog). Dropping a folder on the window opens the dialog on
+  it instead of importing it recursively.
+* Material slots address a node's primitives by index; a model whose
+  primitive order changes on re-export keeps the old assignment.
+* LOD levels use the slot of the finest level's primitive with the same
+  glTF material; a level with materials of its own (e.g. `lod_rock.glb`,
+  one material per level) keeps the model's materials, not the extracted
+  assets of those materials.
+* An HDRI preview is still filtered for image-based lighting on the UI
+  thread (a GPU pass, after the worker decoded the file); previewing many
+  different HDRIs in a row filters each one once.
+* Asset previews render with the procedural sky and a fixed key light; a
+  file changed outside the editor gets a new thumbnail on the next repaint
+  (within about a second of activity), not while the editor is idle.
 
 ## Gameplay services (independent review)
 
