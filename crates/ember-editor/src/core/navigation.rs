@@ -172,7 +172,7 @@ impl EditorCore {
                 if let Some(mut s) = self.world.get_mut::<NavMeshSurface>(id) {
                     s.baked_path = path.clone();
                 }
-                self.dirty = true;
+                self.mark_dirty();
             } else {
                 let p = path.clone();
                 self.edit("Bake navmesh", move |w, _| {

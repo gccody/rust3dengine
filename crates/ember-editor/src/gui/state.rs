@@ -691,6 +691,20 @@ impl UiState {
         self.tab_requests.push(tab);
     }
 
+    /// Removes a tab from the dock now, and drops any pending request to
+    /// focus it (which would bring it back).
+    pub fn close_tab_now(&mut self, tab: &Tab) {
+        self.tab_requests.retain(|t| t != tab);
+        let path = self
+            .dock
+            .iter_all_tabs()
+            .find(|(_, x)| *x == tab)
+            .map(|(p, _)| p);
+        if let Some(path) = path {
+            self.dock.remove_tab(path);
+        }
+    }
+
     /// Applies deferred tab requests.
     pub fn apply_tab_requests(&mut self) {
         for t in std::mem::take(&mut self.tab_close_requests) {

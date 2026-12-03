@@ -610,11 +610,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = None;
             } else if save || discard {
                 ui.dialog = None;
-                if save {
-                    super::script_editor::save(core, ui, &path);
-                }
-                ui.scripts.remove(&path);
-                ui.tab_close_requests.push(super::state::Tab::Script(path));
+                super::script_editor::close(core, ui, &path, save);
             }
         }
         Dialog::PlayWithErrors(problems) => {

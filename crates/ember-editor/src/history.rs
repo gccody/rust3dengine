@@ -6,11 +6,30 @@
 //! kind of edit (inspector, gizmos, RPC calls, prefab instantiation) without
 //! each operation needing a hand-written inverse.
 //!
-//! Prefab operations also write prefab files (creating a prefab, applying
-//! overrides, saving a prefab opened for editing). Those writes are part of
-//! the same step ([`FileChange`]): undoing it restores the file's previous
-//! contents (or deletes a file the step created) together with the
-//! entities, so the scene and its prefabs never disagree.
+//! **Files are never rolled back blindly.** The scene's own entities only
+//! change through this history, so restoring their snapshots is exact. Project
+//! files are different: they live on disk, where the script editor, other
+//! programs and later editor operations change them too. A step therefore
+//! touches files in one of two ways, both of which keep newer content:
+//!
+//! * Prefab operations (creating a prefab, applying overrides, saving a prefab
+//!   opened for editing) record the file's contents before and after
+//!   ([`FileChange`]). Undo and redo hand the caller a compare-and-swap
+//!   ([`FileWrite`]): the file is written back only while it still holds
+//!   exactly what the step left there. A file changed since is kept as it is
+//!   (and reported), never overwritten with an older version.
+//! * Asset renames are *moves* ([`Change::file_move`]): undo moves the file or
+//!   folder back and redo moves it again, and the references to it in other
+//!   files are rewritten on their current contents. No snapshot of a moved or
+//!   rewritten file is ever restored, so edits made after the rename survive
+//!   any number of undos and redos.
+//!
+//! **Save point.** The history remembers which state was last saved
+//! ([`History::mark_saved`]), so undoing back to it makes the document clean
+//! again ([`History::is_dirty`]). Steps that do not change the saved document
+//! (a file move that no entity references, instances following a prefab that
+//! changed on disk) do not count: undoing or redoing them never makes a saved
+//! scene dirty.
 
 use std::collections::BTreeMap;
 
@@ -60,18 +79,40 @@ pub struct FileChange {
     pub after: Option<Vec<u8>>,
 }
 
-/// Files an undo or redo step needs written: `(path, contents)`, where
-/// `None` means the file must be deleted.
-pub type FileWrites = Vec<(String, Option<Vec<u8>>)>;
+/// A conditional file write an undo or redo step asks the caller to make:
+/// replace the file with `contents` (`None` = delete it) **only if** it
+/// currently holds `expected` (`None` = it must not exist). Anything else
+/// means the file changed after the step, and it must be left alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileWrite {
+    /// Project-relative path.
+    pub path: String,
+    /// What the file must contain for the write to happen.
+    pub expected: Option<Vec<u8>>,
+    /// What to write (`None` deletes the file).
+    pub contents: Option<Vec<u8>>,
+}
+
+impl FileWrite {
+    /// May the write replace a file that currently holds `current`?
+    pub fn applies_to(&self, current: Option<&[u8]>) -> bool {
+        self.expected.as_deref() == current
+    }
+}
+
+/// The conditional writes of one step, in the order they must be made.
+pub type FileWrites = Vec<FileWrite>;
 
 /// What [`History::undo`] or [`History::redo`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
     /// The change's label.
     pub label: String,
-    /// Files the caller must write (in order) to complete the step.
+    /// Files the caller must write (in order, each only if it still holds
+    /// what the step expects) to complete the step.
     pub files: FileWrites,
-    /// A file move the step performs, as `(old path, new path)`: documents
+    /// A file move the step performs, as `(old path, new path)`: the caller
+    /// moves the file or folder and rewrites references to it, and documents
     /// the editor has open at (or under) the old path now live at the new
     /// one. Set when undoing or redoing an asset rename.
     pub moved: Option<(String, String)>,
@@ -87,11 +128,35 @@ pub struct Change {
     files: Vec<FileChange>,
     /// `(from, to)` of an asset rename this change made.
     renamed: Option<(String, String)>,
+    /// Does the change alter the saved document (see the module docs)?
+    document: bool,
+    /// Identity given by [`History::push`] (0 until pushed).
+    id: u64,
 }
 
 impl Change {
-    /// Computes the change between two snapshots; `None` if they are equal.
-    pub fn diff(label: impl Into<String>, before: &Snapshot, after: &Snapshot) -> Option<Change> {
+    fn new(
+        label: String,
+        entities: Vec<EntityChange>,
+        settings: Option<(SceneSettings, SceneSettings)>,
+        files: Vec<FileChange>,
+    ) -> Self {
+        let document = !entities.is_empty() || settings.is_some();
+        Self {
+            label,
+            entities,
+            settings,
+            files,
+            renamed: None,
+            document,
+            id: 0,
+        }
+    }
+
+    fn entity_diff(
+        before: &Snapshot,
+        after: &Snapshot,
+    ) -> (Vec<EntityChange>, Option<(SceneSettings, SceneSettings)>) {
         let mut entities = Vec::new();
         for (id, b) in &before.records {
             match after.records.get(id) {
@@ -114,16 +179,16 @@ impl Change {
         }
         let settings = (before.settings != after.settings)
             .then(|| (before.settings.clone(), after.settings.clone()));
+        (entities, settings)
+    }
+
+    /// Computes the change between two snapshots; `None` if they are equal.
+    pub fn diff(label: impl Into<String>, before: &Snapshot, after: &Snapshot) -> Option<Change> {
+        let (entities, settings) = Self::entity_diff(before, after);
         if entities.is_empty() && settings.is_none() {
             return None;
         }
-        Some(Change {
-            label: label.into(),
-            entities,
-            settings,
-            files: Vec::new(),
-            renamed: None,
-        })
+        Some(Change::new(label.into(), entities, settings, Vec::new()))
     }
 
     /// The change between two snapshots plus written files; `None` if
@@ -134,30 +199,42 @@ impl Change {
         after: &Snapshot,
         files: Vec<FileChange>,
     ) -> Option<Change> {
-        let label = label.into();
         let files: Vec<FileChange> = files.into_iter().filter(|f| f.before != f.after).collect();
-        match Change::diff(label.clone(), before, after) {
-            Some(mut c) => {
-                c.files = files;
-                Some(c)
-            }
-            None if !files.is_empty() => Some(Change {
-                label,
-                entities: Vec::new(),
-                settings: None,
-                files,
-                renamed: None,
-            }),
-            None => None,
+        let (entities, settings) = Self::entity_diff(before, after);
+        if entities.is_empty() && settings.is_none() && files.is_empty() {
+            return None;
         }
+        Some(Change::new(label.into(), entities, settings, files))
     }
 
-    /// Marks this change as renaming `from` (a file or folder) to `to`, so
-    /// undo and redo report the move ([`Step::moved`]) and the editor can
-    /// follow its open documents.
-    pub fn with_rename(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
-        self.renamed = Some((from.into(), to.into()));
+    /// A rename (move) of the file or folder `from` to `to`, with the
+    /// entities that changed between the snapshots (references in the open
+    /// scene). Always a step, even when no entity changed: undo moves the
+    /// file back (see [`Step::moved`]).
+    pub fn file_move(
+        label: impl Into<String>,
+        before: &Snapshot,
+        after: &Snapshot,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Change {
+        let (entities, settings) = Self::entity_diff(before, after);
+        let mut change = Change::new(label.into(), entities, settings, Vec::new());
+        change.renamed = Some((from.into(), to.into()));
+        change
+    }
+
+    /// Marks the change as not altering the saved document (see the module
+    /// docs): undoing or redoing it leaves the dirty state alone.
+    #[must_use]
+    pub fn non_document(mut self) -> Self {
+        self.document = false;
         self
+    }
+
+    /// Does the change alter the saved document?
+    pub fn is_document_change(&self) -> bool {
+        self.document
     }
 
     /// The file move a step applying this change performs.
@@ -210,8 +287,16 @@ impl Change {
             .files
             .iter()
             .map(|f| {
-                let contents = if forward { &f.after } else { &f.before };
-                (f.path.clone(), contents.clone())
+                let (expected, contents) = if forward {
+                    (&f.before, &f.after)
+                } else {
+                    (&f.after, &f.before)
+                };
+                FileWrite {
+                    path: f.path.clone(),
+                    expected: expected.clone(),
+                    contents: contents.clone(),
+                }
             })
             .collect();
         if !forward {
@@ -221,35 +306,71 @@ impl Change {
     }
 }
 
-/// Undo and redo stacks.
-#[derive(Clone, Debug, Default)]
+/// Undo and redo stacks, and the save point.
+#[derive(Clone, Debug)]
 pub struct History {
     undo: Vec<Change>,
     redo: Vec<Change>,
     limit: usize,
+    /// Next change identity.
+    next_id: u64,
+    /// Document version of the state below the undo stack (see
+    /// [`History::document_version`]).
+    base: u64,
+    /// Document version that was last saved (`None`: no reachable state is
+    /// the saved one).
+    saved: Option<u64>,
+    /// Something changed the document outside the history.
+    unsaved: bool,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self::new(256)
+    }
 }
 
 impl History {
-    /// History keeping at most `limit` undo steps.
+    /// History keeping at most `limit` undo steps. The current state counts
+    /// as saved.
     pub fn new(limit: usize) -> Self {
         Self {
             undo: Vec::new(),
             redo: Vec::new(),
             limit: limit.max(1),
+            next_id: 1,
+            base: 0,
+            saved: Some(0),
+            unsaved: false,
         }
     }
 
+    /// Identifies the document state: the identity of the last applied
+    /// change that altered the document (or the state below the stack).
+    fn document_version(&self) -> u64 {
+        self.undo
+            .iter()
+            .rev()
+            .find(|c| c.document)
+            .map_or(self.base, |c| c.id)
+    }
+
     /// Records a change (clears the redo stack).
-    pub fn push(&mut self, change: Change) {
+    pub fn push(&mut self, mut change: Change) {
+        change.id = self.next_id;
+        self.next_id += 1;
         self.redo.clear();
         self.undo.push(change);
         if self.undo.len() > self.limit {
-            self.undo.remove(0);
+            let dropped = self.undo.remove(0);
+            if dropped.document {
+                self.base = dropped.id;
+            }
         }
     }
 
     /// Undoes the last change. The caller must perform the returned file
-    /// writes.
+    /// writes (each only if the file still holds what it expects) and move.
     pub fn undo(&mut self, world: &mut World, settings: &mut SceneSettings) -> Option<Step> {
         let change = self.undo.pop()?;
         let files = change.apply(world, settings, false);
@@ -264,7 +385,8 @@ impl History {
     }
 
     /// Redoes the last undone change. The caller must perform the returned
-    /// file writes.
+    /// file writes (each only if the file still holds what it expects) and
+    /// move.
     pub fn redo(&mut self, world: &mut World, settings: &mut SceneSettings) -> Option<Step> {
         let change = self.redo.pop()?;
         let files = change.apply(world, settings, true);
@@ -276,6 +398,17 @@ impl History {
             files,
             moved,
         })
+    }
+
+    /// The file move the next undo would perform (`(old path, new path)`),
+    /// so the caller can check it is possible before undoing.
+    pub fn undo_move(&self) -> Option<(String, String)> {
+        self.undo.last().and_then(|c| c.moved(false))
+    }
+
+    /// The file move the next redo would perform.
+    pub fn redo_move(&self) -> Option<(String, String)> {
+        self.redo.last().and_then(|c| c.moved(true))
     }
 
     /// Label of the next undo step.
@@ -298,10 +431,32 @@ impl History {
         self.redo.len()
     }
 
-    /// Drops all history.
+    /// Drops all history; the current state counts as saved (a document
+    /// was just opened).
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.base = self.next_id;
+        self.next_id += 1;
+        self.saved = Some(self.base);
+        self.unsaved = false;
+    }
+
+    /// The current state was saved: it is the save point from now on.
+    pub fn mark_saved(&mut self) {
+        self.saved = Some(self.document_version());
+        self.unsaved = false;
+    }
+
+    /// The document changed outside the history (so no undo makes it match
+    /// the saved file again until it is saved).
+    pub fn mark_unsaved(&mut self) {
+        self.unsaved = true;
+    }
+
+    /// Does the document differ from the last saved state?
+    pub fn is_dirty(&self) -> bool {
+        self.unsaved || self.saved != Some(self.document_version())
     }
 }
 
@@ -453,13 +608,31 @@ mod tests {
         let mut s = s;
         let step = h.undo(&mut w, &mut s).unwrap();
         assert!(!w.contains(id));
-        assert_eq!(step.files, vec![("prefabs/a.prefab.ron".to_string(), None)]);
+        assert_eq!(
+            step.files,
+            vec![FileWrite {
+                path: "prefabs/a.prefab.ron".into(),
+                expected: Some(b"new".to_vec()),
+                contents: None,
+            }]
+        );
+        // Undo deletes the file only while it still holds what the step wrote.
+        assert!(step.files[0].applies_to(Some(b"new")));
+        assert!(!step.files[0].applies_to(Some(b"edited later")));
+        assert!(!step.files[0].applies_to(None));
         let step = h.redo(&mut w, &mut s).unwrap();
         assert!(w.contains(id));
         assert_eq!(
             step.files,
-            vec![("prefabs/a.prefab.ron".to_string(), Some(b"new".to_vec()))]
+            vec![FileWrite {
+                path: "prefabs/a.prefab.ron".into(),
+                expected: None,
+                contents: Some(b"new".to_vec()),
+            }]
         );
+        // Redo recreates it only if nothing appeared there meanwhile.
+        assert!(step.files[0].applies_to(None));
+        assert!(!step.files[0].applies_to(Some(b"someone else's file")));
         // A change that only writes files is still a step.
         let snap = Snapshot::capture(&w, &s);
         let only = Change::diff_with_files(
@@ -482,21 +655,32 @@ mod tests {
         let mut s = SceneSettings::default();
         let mut h = History::new(10);
         let snap = Snapshot::capture(&w, &s);
-        let file = FileChange {
-            path: "scenes/b.scene.ron".into(),
-            before: None,
-            after: Some(b"x".to_vec()),
-        };
-        let change = Change::diff_with_files("Rename", &snap, &snap, vec![file])
-            .unwrap()
-            .with_rename("scenes/a.scene.ron", "scenes/b.scene.ron");
+        // A move is a step even when no entity references the file.
+        let change = Change::file_move(
+            "Rename",
+            &snap,
+            &snap,
+            "scenes/a.scene.ron",
+            "scenes/b.scene.ron",
+        );
+        assert!(!change.is_document_change());
+        assert!(change.files().is_empty(), "moves keep no file snapshots");
         h.push(change);
+        assert_eq!(
+            h.undo_move(),
+            Some(("scenes/b.scene.ron".into(), "scenes/a.scene.ron".into()))
+        );
         let undo = h.undo(&mut w, &mut s).unwrap();
         assert_eq!(
             undo.moved,
             Some(("scenes/b.scene.ron".into(), "scenes/a.scene.ron".into()))
         );
+        assert_eq!(
+            h.redo_move(),
+            Some(("scenes/a.scene.ron".into(), "scenes/b.scene.ron".into()))
+        );
         let redo = h.redo(&mut w, &mut s).unwrap();
+        assert!(redo.files.is_empty());
         assert_eq!(
             redo.moved,
             Some(("scenes/a.scene.ron".into(), "scenes/b.scene.ron".into()))
@@ -522,5 +706,105 @@ mod tests {
         assert_eq!(h.undo_label(), Some("4"));
         h.clear();
         assert_eq!(h.undo_len(), 0);
+    }
+
+    #[test]
+    fn undoing_back_to_the_save_point_makes_the_document_clean() {
+        let mut w = World::new();
+        let mut s = SceneSettings::default();
+        let mut h = History::new(10);
+        assert!(!h.is_dirty(), "a fresh history is the saved state");
+        edit(&mut w, &mut s, &mut h, "A", |w, _| {
+            w.spawn();
+        });
+        assert!(h.is_dirty());
+        h.mark_saved();
+        assert!(!h.is_dirty());
+        edit(&mut w, &mut s, &mut h, "B", |w, _| {
+            w.spawn();
+        });
+        edit(&mut w, &mut s, &mut h, "C", |w, _| {
+            w.spawn();
+        });
+        assert!(h.is_dirty());
+        h.undo(&mut w, &mut s);
+        assert!(h.is_dirty());
+        h.undo(&mut w, &mut s);
+        assert!(!h.is_dirty(), "back at the saved state");
+        h.undo(&mut w, &mut s);
+        assert!(h.is_dirty(), "before the saved state");
+        h.redo(&mut w, &mut s);
+        assert!(!h.is_dirty(), "redo returns to the saved state");
+        h.redo(&mut w, &mut s);
+        assert!(h.is_dirty());
+        // A new edit after undoing past the save point makes it unreachable.
+        h.undo(&mut w, &mut s);
+        h.undo(&mut w, &mut s);
+        edit(&mut w, &mut s, &mut h, "D", |w, _| {
+            w.spawn();
+        });
+        assert!(h.is_dirty());
+        h.undo(&mut w, &mut s);
+        assert!(h.is_dirty(), "the saved state was the one with A only");
+        h.redo(&mut w, &mut s);
+        assert!(h.is_dirty());
+    }
+
+    #[test]
+    fn steps_that_keep_the_document_do_not_change_the_dirty_state() {
+        let mut w = World::new();
+        let mut s = SceneSettings::default();
+        let mut h = History::new(10);
+        let snap = Snapshot::capture(&w, &s);
+        h.push(Change::file_move("Rename", &snap, &snap, "a.spk", "b.spk"));
+        assert!(!h.is_dirty(), "moving an unreferenced file keeps the scene");
+        let before = Snapshot::capture(&w, &s);
+        w.spawn();
+        let after = Snapshot::capture(&w, &s);
+        h.push(
+            Change::diff("Reload prefab", &before, &after)
+                .unwrap()
+                .non_document(),
+        );
+        assert!(!h.is_dirty());
+        h.undo(&mut w, &mut s);
+        h.undo(&mut w, &mut s);
+        assert!(!h.is_dirty());
+        h.redo(&mut w, &mut s);
+        assert!(!h.is_dirty());
+        // A change made outside the history sticks until the next save.
+        h.mark_unsaved();
+        assert!(h.is_dirty());
+        h.undo(&mut w, &mut s);
+        assert!(h.is_dirty());
+        h.mark_saved();
+        assert!(!h.is_dirty());
+        // Opening a document clears the history and counts as saved.
+        h.mark_unsaved();
+        h.clear();
+        assert!(!h.is_dirty());
+    }
+
+    #[test]
+    fn trimming_the_history_keeps_the_save_point_honest() {
+        let mut w = World::new();
+        let mut s = SceneSettings::default();
+        let mut h = History::new(2);
+        for i in 0..4 {
+            edit(&mut w, &mut s, &mut h, &format!("{i}"), |w, _| {
+                w.spawn();
+            });
+        }
+        // The saved (empty) state fell off the stack: undoing everything
+        // that is left never claims to be at it.
+        h.undo(&mut w, &mut s);
+        h.undo(&mut w, &mut s);
+        assert_eq!(h.undo_len(), 0);
+        assert!(h.is_dirty());
+        h.redo(&mut w, &mut s);
+        h.mark_saved();
+        h.redo(&mut w, &mut s);
+        h.undo(&mut w, &mut s);
+        assert!(!h.is_dirty());
     }
 }

@@ -563,10 +563,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             });
         }
         Command::Copy => copy_selection(core, ui, ctx),
-        Command::Cut => {
-            copy_selection(core, ui, ctx);
-            delete_selection(core, ui);
-        }
+        Command::Cut => cut_selection(core, ui, ctx),
         Command::Paste => paste(core, ui, ctx, None),
         Command::PasteAsChild => {
             let p = core.selection.primary();
@@ -1012,6 +1009,27 @@ pub fn copy_selection(core: &mut EditorCore, ui: &mut UiState, ctx: &egui::Conte
             ui.clipboard = Some(text);
             ui.status(format!(
                 "Copied {} entit{}",
+                roots.len(),
+                if roots.len() == 1 { "y" } else { "ies" }
+            ));
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
+/// Cuts the selected subtrees: a later paste into this scene moves them
+/// back with their ids (see [`EditorCore::cut_entities`]).
+pub fn cut_selection(core: &mut EditorCore, ui: &mut UiState, ctx: &egui::Context) {
+    let roots = core.selection.roots(core.active_world());
+    if roots.is_empty() {
+        return;
+    }
+    match core.cut_entities(&roots) {
+        Ok(text) => {
+            ctx.copy_text(text.clone());
+            ui.clipboard = Some(text);
+            ui.status(format!(
+                "Cut {} entit{}",
                 roots.len(),
                 if roots.len() == 1 { "y" } else { "ies" }
             ));

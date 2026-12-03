@@ -211,27 +211,52 @@ fn gutter_line(y: f32, tops: &[f32], bottom: f32) -> Option<usize> {
 /// Opens a script tab (loading it if needed) and optionally moves the
 /// cursor to (line, column).
 pub fn open_at(core: &mut EditorCore, ui: &mut UiState, path: &str, goto: Option<(usize, usize)>) {
-    if !ui.scripts.contains_key(path) {
-        match core.assets.read_string(path) {
-            Ok(text) => {
-                let doc = ScriptDoc {
-                    saved: text.clone(),
-                    text,
-                    disk_mtime: mtime(core, path),
-                    ..Default::default()
-                };
-                ui.scripts.insert(path.to_string(), doc);
-            }
-            Err(e) => {
-                ui.error(format!("Cannot open {path}: {e}"));
-                return;
-            }
-        }
+    if !load(core, ui, path) {
+        return;
     }
     if let Some(doc) = ui.scripts.get_mut(path) {
         doc.goto = goto.or(doc.goto);
     }
     ui.open_tab(Tab::Script(path.to_string()));
+}
+
+/// Loads a script's document from disk unless it is loaded already,
+/// without opening or focusing a tab. Returns whether it is loaded.
+fn load(core: &EditorCore, ui: &mut UiState, path: &str) -> bool {
+    if ui.scripts.contains_key(path) {
+        return true;
+    }
+    match core.assets.read_string(path) {
+        Ok(text) => {
+            let doc = ScriptDoc {
+                saved: text.clone(),
+                text,
+                disk_mtime: mtime(core, path),
+                ..Default::default()
+            };
+            ui.scripts.insert(path.to_string(), doc);
+            true
+        }
+        Err(e) => {
+            ui.error(format!("Cannot open {path}: {e}"));
+            false
+        }
+    }
+}
+
+/// Closes a script tab right away, after the close dialog's Save or Don't
+/// save: the document is dropped and the tab leaves the dock in the same
+/// frame, so nothing reloads the file into a tab the user just closed.
+pub fn close(core: &mut EditorCore, ui: &mut UiState, path: &str, save_first: bool) {
+    if save_first {
+        save(core, ui, path);
+        if ui.scripts.get(path).is_some_and(ScriptDoc::dirty) {
+            // The save failed (and said why): keep the work open.
+            return;
+        }
+    }
+    ui.scripts.remove(path);
+    ui.close_tab_now(&Tab::Script(path.to_string()));
 }
 
 /// Opens a script tab.
@@ -495,9 +520,10 @@ pub fn completion_accepts(enter_after_navigation: bool, tab: bool) -> bool {
 /// Draws one script tab.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if !ui.scripts.contains_key(path) {
-        // The tab survived a restart (saved layout): load the document.
-        open_at(core, ui, path, None);
-        if !ui.scripts.contains_key(path) {
+        // The tab survived a restart (saved layout): load the document. It
+        // is only loaded: opening the tab here would bring back a tab that
+        // is being closed.
+        if !load(core, ui, path) {
             widgets::empty_state(u, icons::WARNING, "Script not found", path);
             return;
         }
@@ -1481,6 +1507,72 @@ mod tests {
         assert_eq!(tops.len(), 301);
         assert_eq!(tops, rows);
         assert!(tops.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    fn has_tab(ui: &UiState, path: &str) -> bool {
+        let tab = Tab::Script(path.to_string());
+        ui.dock.iter_all_tabs().any(|(_, t)| *t == tab)
+    }
+
+    #[test]
+    fn dont_save_closes_a_modified_script_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/close_me.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        ui.apply_tab_requests();
+        assert!(has_tab(&ui, path));
+        ui.scripts
+            .get_mut(path)
+            .unwrap()
+            .text
+            .push_str("// unsaved\n");
+
+        close(&mut core, &mut ui, path, false);
+        assert!(!has_tab(&ui, path), "the tab closes in the same frame");
+        assert!(!ui.scripts.contains_key(path));
+        // Later frames do not bring it back.
+        ui.apply_tab_requests();
+        assert!(!has_tab(&ui, path));
+        assert_eq!(
+            core.assets.read_string(path).unwrap(),
+            "fn on_start() {\n}\n",
+            "nothing was saved"
+        );
+    }
+
+    #[test]
+    fn save_and_close_writes_then_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/close_me.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        ui.apply_tab_requests();
+        let edited = "fn on_start() {\n    print(\"x\")\n}\n";
+        ui.scripts.get_mut(path).unwrap().text = edited.into();
+        close(&mut core, &mut ui, path, true);
+        assert!(!has_tab(&ui, path));
+        assert_eq!(core.assets.read_string(path).unwrap(), edited);
+    }
+
+    #[test]
+    fn loading_a_restored_tab_does_not_reopen_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/a.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        assert!(load(&core, &mut ui, path));
+        assert!(ui.scripts.contains_key(path));
+        assert!(ui.tab_requests.is_empty());
+        assert!(!load(&core, &mut ui, "scripts/missing.spk"));
     }
 
     #[test]
