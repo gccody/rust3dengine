@@ -16,6 +16,9 @@ pub enum Tonemapper {
     AgX,
     /// No tonemapping: exposure-scaled values are clamped to `[0, 1]`.
     None,
+    /// The ACES curve on each pixel's brightest channel, the colour scaled with it (see
+    /// [`crate::color::hue_preserving_tonemap`]): bright saturated colours keep their hue.
+    HuePreserving,
 }
 
 impl Tonemapper {
@@ -26,6 +29,7 @@ impl Tonemapper {
             Self::Aces => 0,
             Self::AgX => 1,
             Self::None => 2,
+            Self::HuePreserving => 4,
         }
     }
 }
@@ -685,6 +689,8 @@ mod tests {
         assert_eq!(Tonemapper::Aces.shader_id(), 0);
         assert_eq!(Tonemapper::AgX.shader_id(), 1);
         assert_eq!(Tonemapper::None.shader_id(), 2);
+        // 3 is the reflection probe capture pass-through.
+        assert_eq!(Tonemapper::HuePreserving.shader_id(), 4);
         assert_eq!(FogMode::Linear.shader_id(), 0.0);
         assert_eq!(FogMode::ExponentialSquared.shader_id(), 2.0);
         let mut r = RenderSettings::default();

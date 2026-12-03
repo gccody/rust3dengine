@@ -57,6 +57,8 @@ pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
         icons::SUN
     } else if world.has::<PointLight>(id) {
         icons::LIGHTBULB
+    } else if let Some((icon, _)) = lookdev_icon(world, id) {
+        icon
     } else if world.has::<ParticleEmitter>(id) {
         icons::FIRE
     } else if let Some(m) = world.get::<MeshRenderer>(id) {
@@ -85,11 +87,20 @@ pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
     }
 }
 
+/// Icons of the look-development entities (spot lights, reflection probes,
+/// post-process volumes).
+fn lookdev_icon(world: &World, id: EntityId) -> Option<(&'static str, Color32)> {
+    super::inspector_lights::entity_icon(world, id)
+        .or_else(|| super::inspector_render::entity_icon(world, id))
+}
+
 fn icon_color(world: &World, id: EntityId) -> Color32 {
     if world.has::<Camera>(id) {
         Color32::from_rgb(0x8f, 0xb8, 0xf0)
     } else if world.has::<DirectionalLight>(id) || world.has::<PointLight>(id) {
         Color32::from_rgb(0xf0, 0xcf, 0x6a)
+    } else if let Some((_, color)) = lookdev_icon(world, id) {
+        color
     } else if world.has::<ParticleEmitter>(id) {
         Color32::from_rgb(0xf0, 0x9a, 0x5a)
     } else if world.has::<MeshRenderer>(id) {
@@ -255,14 +266,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             && let Some(i) = rows.iter().position(|r| r.id == rid)
             && !range.contains(&i)
         {
-            // Scroll so the revealed row is visible next frame.
-            let y = i as f32 * (ROW_H + u.spacing().item_spacing.y);
-            u.scroll_to_rect(
+            // Scroll so the revealed row is visible next frame. The rows
+            // ui starts at the first visible row, not at the content top.
+            let pitch = ROW_H + u.spacing().item_spacing.y;
+            let top = u.min_rect().top() - range.start as f32 * pitch;
+            let y = i as f32 * pitch;
+            // At once: the row is drawn (and can be clicked) where it will
+            // stay, rather than sliding through the list.
+            u.scroll_to_rect_animation(
                 Rect::from_min_size(
-                    Pos2::new(u.min_rect().left(), u.min_rect().top() + y),
+                    Pos2::new(u.min_rect().left(), top + y),
                     egui::vec2(1.0, ROW_H),
                 ),
                 Some(egui::Align::Center),
+                egui::style::ScrollAnimation::none(),
             );
         }
         for i in range {

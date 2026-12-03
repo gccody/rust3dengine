@@ -34,12 +34,43 @@ game, as in the launcher.)
 | Panel | What it is for |
 |-------|----------------|
 | **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another. |
-| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. A click on part of an imported model or a level folder selects the whole group first; click again to select the part (**File → Preferences → Click selects: Object** selects the part at once, as in Godot). The hierarchy scrolls to what you pick. |
 | **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
-| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. |
-| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line. **Collapse** shows an error reported by many entities once, with a count; expand it to see (and select) the entities. |
-| **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. |
+| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. **Delete** moves a file into the project's trash (`.ember/trash`, emptied after a week): **Undo** puts it back. |
+| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line and see the whole message in the details pane below the list (hovering shows it too; **Wrap** shows every line in full). **Collapse** shows an error reported by many entities, or the same error at one script line with other values (`index 178`, `index 179`), once with a count; expand it to see (and select) the entities. A script that keeps failing the same way reports it at most every two seconds. |
+| **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. **Ctrl+Shift+H** (or the ⇄ button) replaces: the results preview every change, untick a file to leave it out, and the whole replacement is one **Undo**. |
+
+On a small screen (a 1366×768 laptop) the editor opens in the **compact
+layout**: a big Scene view, with the Inspector and the other panels in a
+narrow column on the right (**View → Layout** switches between it and the
+default layout). Double-click any panel's tab, or press **Shift+Space** over
+the Scene view, to maximize it; a maximized Scene view floats a small
+inspector with the selection's position, rotation, scale and blockout
+parameters. While flying, the mouse wheel changes the fly speed, and flying
+slows down close to what you look at.
+
+**Building a level.** The **Place** strip under the Scene view (toolbar
+button, **B** places again) puts walls, walls with a door or window,
+platforms, ramps, stairs and lights where you click. Pieces arrive
+world-aligned; **.** (period) turns the next ones a quarter turn, and **Face
+camera** on the strip makes them rise away from you instead. A new piece goes
+into the selected group (or next to the selected object) with a numbered
+name (`Wall (2)`) and the Hierarchy scrolls to it. For exact moves press
+**G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
+view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
+axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
+confirm; **Escape** or a right-click cancels. Hold **Ctrl** to toggle
+snapping. Scaling never goes below 0.01, and a world-axis lock scales the
+object along that world axis even when it is turned. In a text field these
+Shift keys just type capitals. These keys can be changed like every other. **Edit → Arrange**
+lines up, distributes (also along Y), snaps pivots to the grid and sets
+objects' bottoms down on the surface below. **File → Preferences → Handle
+size** makes the gizmo and the blockout handles bigger. To try a jump you
+just built, right-click the spot in the Scene view and choose **Play from
+here** (or press **Ctrl+Shift+F5** with the mouse over it): the player
+starts there. **Play → Editor camera follows the player** keeps the Scene
+view on the player while you play.
 
 In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the
 tab; typing `.` after a value lists what that value has (`len` on arrays,
@@ -47,6 +78,14 @@ tab; typing `.` after a value lists what that value has (`len` on arrays,
 **Tab** always takes the highlighted entry; **Enter** takes it when you have
 typed the start of a longer name (`ret` → `return`) or picked it with the
 arrow keys, and is a plain new line when the word is already complete.
+A new line starts at the indentation of the one above (one step further
+after `{`); if you type your own indentation there (spaces or Tab) it
+replaces that, so code typed from this tutorial keeps its shape, and a `}`
+on such a line moves back a step. Pasted code keeps its indentation, moved
+as a block to where you paste it. **Tab** and **Shift+Tab** indent or
+outdent the selected lines. Code blocks in the documentation window have a
+**Copy** button, and Spark examples a **New script** button that puts the
+example in a new script and opens it.
 Prefer VS Code, Rider or another editor? **File → Preferences → External
 script editor** opens scripts there instead (double-click in Assets, console
 errors, the inspector's script button).
@@ -93,6 +132,21 @@ because an edit then changes every entity.
    **Play** again (it shows a stop square while playing) or **Shift+F5** to
    stop — everything goes back to how it was.
 
+**Rather have a rolling ball?** Use **Create → Physics Sphere** instead: a
+ball with a *Dynamic* **Rigid Body**, moved by physics. In the next step the
+editor suggests the **Rolling ball** template, which spins the ball with the
+keys, jumps with **Space** and tags the ball `player` when you attach it.
+Everything else in this tutorial works the same for the ball: coins, lava
+and the game script find the player by its `player` tag, whatever its name.
+
+**Have your own character model?** Drag a glTF or GLB file from **Assets**
+onto `Player` in the hierarchy (or onto it in the Scene view). The model
+becomes the player's look — standing on the capsule's feet, sized to it —
+the capsule mesh is removed (its collider stays), and if the model has
+animations, a **Character animation** script plays its idle, walk, run and
+jump clips from the controller's speed. See
+[Use your own character](#use-your-own-character).
+
 ## 4. Make it move with a script
 
 1. Right-click `Player` in the hierarchy → **Attach new script…**
@@ -116,7 +170,11 @@ without restarting the game. The inspector's **Character Controller**
 section tunes how the character moves: **Step height** (0.3 m: it walks up
 stairs and kerbs that high), **Max slope degrees** (45: steeper ramps are
 walls), **Jump height** and more. Try **Create → Stairs** and **Create →
-Ramp** and walk up them.
+Ramp** and walk up them, or **Create → Wall with Door** and walk through it
+(the inspector sizes and moves the opening; a sill height above 0 makes it a
+window). Its 1.2 m doorway also lets a navigation agent of the default
+0.4 m radius through; a narrower door blocks the navmesh (see
+[navigation.md](navigation.md)).
 
 If you make a mistake in a script, the code is underlined with a red wavy
 line and the problem is listed below the code; click it to jump there.
@@ -131,13 +189,34 @@ editor (or press **F9** on a line): a red dot marks a breakpoint. Press
 **Play**; when the game reaches that line it stops, the line is highlighted
 and the **Debug** panel shows the call stack, the local variables and the
 script's variables. Step with **F10** (over), **F11** (into) and
-**Shift+F11** (out), continue with **F5**. Add expressions such as `score`
-or `items[i]` to the watch list, click a frame of the call stack to look at
+**Shift+F11** (out), continue with **F5**. Add expressions such as `score`,
+`items[i].hp`, `hp < MAX_HP` or `other.name` to the watch list (expressions
+as you write them in the script: variables, constants, enum variants,
+operators and builtins that only read; calls that could change the game and
+array or struct literals are not evaluated), click a frame of the call stack to look at
 its caller, and use **Copy stack** to paste the stack into a bug report.
 Tick **Pause on errors** to stop at a script's runtime error instead of
 only logging it; errors in the console link to their line.
 
-## 5. Add coins to collect
+## 5. Make the camera follow the player
+
+Walk a few steps and the player leaves the screen: the game shows what
+`Main Camera` sees, and the camera stays where it is. Make it follow.
+
+1. Right-click `Main Camera` in the hierarchy → **Attach new script…**. The
+   editor suggests the **Follow camera** template for a camera; keep it and
+   click **Create**.
+2. Press **Play**, click the view and walk around: the camera follows from
+   behind and above, and moves in front of walls that would hide the
+   player.
+
+The camera follows the first entity tagged `player`. To follow something
+else, drag it from the hierarchy onto the script's **Target** field in the
+inspector. **Offset** is where the camera sits relative to the player
+(`0`, `4`, `8`: 4 m up and 8 m behind) and **Smoothing** how quickly it
+catches up.
+
+## 6. Add coins to collect
 
 1. **Create → Cylinder.** Rename it `Coin`. In **Transform**, set
    **Scale** to `0.6`, `0.1`, `0.6` and **Rotation** X to `90` so it stands
@@ -148,7 +227,7 @@ only logging it; errors in the console link to their line.
 3. Click **Add Component**, type `collider` and pick **Collider**. It is
    automatically a cylinder. Tick **Is trigger**: triggers notice touches
    but don't block movement.
-4. Type `coin` into **+ add tag** and press Enter. The score in step 6
+4. Type `coin` into **+ add tag** and press Enter. The score in step 7
    counts the entities with this tag.
 5. Right-click `Coin` → **Attach new script…**. The editor suggests the
    **Collectible** template for a trigger; keep it and click **Create**.
@@ -163,7 +242,7 @@ only logging it; errors in the console link to their line.
 7. Press **Play** and collect them all. Each pickup prints a message in the
    **Console**.
 
-## 6. Show the score on screen
+## 7. Show the score on screen
 
 Game UI (menus, scores, health bars) is made of UI entities under a
 **canvas**, laid out for every screen size. See [ui.md](ui.md) for
@@ -213,16 +292,19 @@ Press **Ctrl+S**, then **Play**. `world.find` looks an entity up by name,
 `world.find_all` returns every entity with a tag, and `f"..."` puts values
 into a string. Collect a coin: the score goes up.
 
-## 7. Win and lose
+## 8. Win and lose
 
 The game needs an ending: you win when every coin is collected and lose when
 you walk off the floor.
 
 1. Select `Canvas` and click **Create → Game UI → Text** again. Rename the
-   new text to `Message`. It stays in the middle of the screen and, like
-   `Score`, stays empty: the script writes the message.
-2. In **UI Rect**, set **Size** to `1000`, `200` so a long message fits. In
-   **UI Text**, set **Outline width** to `3` and **Size** to `72`.
+   new text to `Message`. Like `Score`, it stays empty: the script writes
+   the message.
+2. In **UI Rect**, set **Size** to `1000`, `200` so a long message fits,
+   and under **Anchors, pivot & rotation** set **Anchor min** and **Anchor
+   max** to `0.5`, `0.25`: centred, a quarter of the way down the screen,
+   above the player instead of on top of it. In **UI Text**, set **Outline
+   width** to `3` and **Size** to `72`.
 3. Replace the code of `game.spk` with:
 
 ```spark
@@ -239,7 +321,7 @@ var total = 0
 fn on_start() {
     score = world.find("Score")
     message = world.find("Message")
-    player = world.find("Player")
+    player = world.find_tagged("player")
     total = world.find_all("coin").len()
     ui.set_visible(message, false)
 }
@@ -268,12 +350,19 @@ fn show_message(text: str) {
 4. Press **Ctrl+S** and **Play**. Collect every coin: **You win!** appears.
    Play again and walk off the edge of the floor: **You fell off!**
 
+`world.find_tagged("player")` finds the player by its tag, like the coins:
+rename the player (or use a ball called `Ball`) and the game still finds
+it. `world.find("Score")` looks for the *name* `Score`, so the texts must
+be called exactly that; if no entity in your scenes has a name you look up,
+the script editor warns with a yellow underline and suggests the closest
+name.
+
 `won` and `lost` are `export var`s, so you can watch them change in the
 inspector while the game runs (select `Canvas`). Once the game has ended,
 `on_update` returns early and nothing changes any more — until the player
 restarts.
 
-## 8. Avoid the lava
+## 9. Avoid the lava
 
 A game gets interesting when something can go wrong. Add a lava pit that
 hurts the player: touch it three times and you lose.
@@ -285,12 +374,19 @@ hurts the player: touch it three times and you lose.
 2. In **Mesh Renderer → Material**, set **Base color** to `#FF4A1C` and
    **Emissive** to `#FF3300` so it glows.
 3. **Add Component → Collider** (a box that fits the cube) and tick **Is
-   trigger**: the player walks into the lava instead of onto it.
+   trigger**: the player walks into the lava instead of onto it. A trigger
+   fires when another collider overlaps it; the slab sticks 9 cm out of the
+   floor, so the player touches it as it steps onto the edge. (A slab level
+   with the floor would never fire: a walking character floats 2 cm above
+   what it stands on. The inspector says so in red under the collider, and
+   **Make it reach up** fixes it.)
 4. Right-click `Lava` → **Attach new script…**. The editor suggests the
    **Hazard** template; keep it and click **Create**. A hazard sends
    `damage` to whatever tagged `player` touches it, again every
    `repeat_every` seconds while it stays, and throws it back (`knockback`).
-   All three are `export var`s: tune them on the `Lava` in the inspector.
+   These are `export var`s: tune them on the `Lava` in the inspector. If
+   nothing in the scene is tagged `player` (`target_tag`), the inspector
+   says so in red, and the console says so when something touches the lava.
 5. Press **Play**, click the view and walk into the lava. The player is
    thrown back and blinks for a moment (it cannot be hurt again while it
    blinks), and the console shows `ouch! health 2.0`: the Player controller
@@ -315,7 +411,7 @@ var total = 0
 fn on_start() {
     score = world.find("Score")
     message = world.find("Message")
-    player = world.find("Player")
+    player = world.find_tagged("player")
     total = world.find_all("coin").len()
     ui.set_visible(message, false)
 }
@@ -353,7 +449,7 @@ to a cube with a **Rigid Body** set to *Kinematic Position*; the player
 rides it), **Timer** (a countdown that sets `time_up` at zero) and **Health**
 (health for enemies and props, destroyed at 0).
 
-## 9. Play again
+## 10. Play again
 
 Loading the running scene again resets everything: the player, the coins and
 the script state.
@@ -394,7 +490,7 @@ var total = 0
 fn on_start() {
     score = world.find("Score")
     message = world.find("Message")
-    player = world.find("Player")
+    player = world.find_tagged("player")
     total = world.find_all("coin").len()
     ui.set_visible(message, false)
 }
@@ -434,14 +530,15 @@ with props, a follow camera, bobbing coins and a character that climbs
 steps and ramps. Create a project from it and read its `scripts/` folder
 next.
 
-## 10. Save and share
+## 11. Save and share
 
 * **Ctrl+S** saves the scene (and, in a script tab, the script). The editor
   asks before closing if you have unsaved changes. The dot after the scene
   name means unsaved changes; undoing back to the saved state clears it.
 * If the scene changes on disk while you have unsaved changes (another
   program, a teammate, a version-control update), a banner offers
-  **Reload from disk** (Undo brings your version back), **Keep mine** or
+  **Reload from disk** (Undo brings your version back, and a banner then
+  reminds you that saving replaces the version on disk), **Keep mine** or
   **Compare…**. Saving over a newer file always asks first, and so does
   **Save Scene As…** onto a file that exists. A script tab works the same
   way: saving a script changed elsewhere since you opened it shows **Reload
@@ -456,8 +553,11 @@ next.
   with the same name are listed first) and **Unpack**.
 * **File → Export Game…** builds a standalone game that runs without the
   editor: an executable plus a `.pak` file with your assets (on macOS, one
-  `.app` bundle). Choose the **Target** — Windows, macOS or Linux — and an
-  output folder, then click **Export**.
+  `.app` bundle). Choose the **Target** — Windows, macOS or Linux; the
+  dialog starts on the system you are using — and click **Export**. Each
+  system gets its own output folder next to the project,
+  `<project>-build/linux`, `<project>-build/windows`, …, so exports for
+  different systems never mix.
 
 Every target needs an `ember-player` built for that system. Editors
 downloaded as a package (built with `tools/build_dist.py`) bring players
@@ -487,8 +587,16 @@ same sources as the editor wins, and a stale one (say, an old
 
 When the export is done the dialog shows where the game is, its size and
 anything left to do, with **Open Folder** and, for the system the editor
-runs on, **Play**. From the command line:
-`ember-editor export --project my_game --out dist/my_game --target windows`.
+runs on, **Play**. To share the game, send your friends one file:
+**Create .zip** packs the game and its `.pak` (or the macOS app) into
+`<game>-<system>.zip` next to the system's folder (for example
+`my_game-build/my-game-windows.zip`; inside the folder when you typed
+another one), with the executable permission Linux and macOS need
+recorded inside, whichever system you export on. They unzip it and start
+the game. The zip is made in the background: you can close the result
+page meanwhile, the status bar says when it is done, and exporting into
+the same folder waits until then. From the command line:
+`ember-editor export --project my_game --out dist/my_game --target windows --zip`.
 
 **Escape in your game.** Exported games pause on Escape with a small
 Resume / Quit menu, so players can always leave, unless your scripts use
@@ -498,8 +606,10 @@ why (for example "left to the game because scripts/pause.spk line 12 calls
 `input.key_pressed("escape")`"). Only literal key names are detected: if
 your script builds the name at run time, decide yourself by adding
 `player: (escape_menu: Off)` (Escape always goes to your scripts) or
-`player: (escape_menu: Always)` to `ember.project.ron`. Quitting from the
-menu takes two steps (select **Quit game**, then Enter or a click).
+`player: (escape_menu: Always)` to `ember.project.ron`. A click on **Quit
+game** quits at once; with the keyboard it takes two steps (select **Quit
+game** with the arrow keys or Tab, then press Enter), so a stray key never
+ends the game.
 
 After exporting, the editor's console lists anything left to do before you
 share the game:
@@ -514,13 +624,48 @@ share the game:
   Anyway**. Shipping without any warning needs an Apple Developer ID and
   notarization.
 * **Exporting on Windows for Linux or macOS loses the "executable"
-  permission** (Windows does not record it). Zip the export on Linux, macOS
-  or WSL after `chmod +x my-game` (for macOS:
+  permission** in the folder (Windows does not record it). Share the zip
+  from **Create .zip** (or `--zip`), which records it; otherwise zip the
+  export on Linux, macOS or WSL after `chmod +x my-game` (for macOS:
   `chmod +x my-game.app/Contents/MacOS/my-game`), or tell players to run
   that command once.
 
+## Use your own character
+
+The blue capsule is only the player's stand-in. To give it a real look,
+import a glTF or GLB character (drag the file into **Assets**, or **File →
+Import…**), then drag it from **Assets** onto `Player` — its row in the
+hierarchy, or the capsule in the Scene view. In one undo step the editor:
+
+* puts the model under `Player` as its visual child, standing on the
+  capsule's feet and scaled to its height (the capsule's collider stays:
+  it is what bumps into things), and removes the capsule mesh;
+* if the model has animations, adds a **Character animation** script
+  (`scripts/character_animation.spk`, written the first time) to the model
+  and fills in its clips by name: **Idle clip** (a clip named *idle*,
+  *stand* or *breath*, else the first one), **Walk clip** (*walk*), **Run
+  clip** (*run*, *sprint* or *jog*), **Jump clip** (*jump*) and **Fall clip**
+  (*fall* or *air*).
+
+Press **Play**: standing still plays the idle clip, walking the walk clip,
+faster than **Run speed** (4 m/s) the run clip, and jumping or falling the
+jump and fall clips, blended over **Blend** seconds. The model turns to face
+where it walks. Pick other clips in the inspector (the script's fields on
+the model; leave one empty to skip that state). Dropping another model onto
+the player (or onto the model it wears) replaces the old one; a model
+dropped onto another child of the player, or while the game runs, is
+imported as an object of its own. On a player you stretched (a scale of
+1, 2, 1, say) the model keeps its proportions.
+
+The script expects the model to face +Z, as glTF models do; if yours faces
+another way, turn the model (the child of `Player`) around Y in its
+**Transform**: the script keeps that turn underneath its own. A model on a
+rolling ball rolls with it, so this is for characters.
+
 ## Where next
 
+* [Sound & Effects](sound.md) — sounds, music and particle effects (fire,
+  sparkles, smoke) for your game.
 * [spark/coming-from-lua.md](spark/coming-from-lua.md) — Spark for Lua,
   Roblox and LÖVE developers.
 * [scripting-api.md](scripting-api.md) — everything scripts can do (physics,

@@ -95,6 +95,12 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Rendering",
             "Light radiating from a point up to a range.",
         ),
+        "spot_light" => (
+            "Spot Light",
+            icons::FLASHLIGHT,
+            "Rendering",
+            "A cone of light (a torch, a stage light) along the entity's forward axis.",
+        ),
         "rigid_body" => (
             "Rigid Body",
             icons::ATOM,
@@ -181,13 +187,13 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
         ),
         "reflection_probe" => (
             "Reflection Probe",
-            icons::SPHERE,
+            icons::PLANET,
             "Rendering",
             "Captures the surroundings for accurate reflections and ambient light inside its box.",
         ),
         "post_process_volume" => (
             "Post-process Volume",
-            icons::PALETTE,
+            icons::FILM_STRIP,
             "Rendering",
             "Color grading that blends in as the camera enters its box (or everywhere when global).",
         ),
@@ -523,6 +529,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::LodPreview(_)
                 | InspectorAction::Material(_)
                 | InspectorAction::Grading(_)
+                // Previews manage their own (replacing) undo step; wrapping
+                // them in an inspector edit stacked "Inspector edit" steps.
+                | InspectorAction::PreviewAnimation(..)
         ) {
             continue;
         }
@@ -618,8 +627,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     if let Some(shape) = fitted_shape(world, id)
                         && let Some(mut c) = world.get_mut::<Collider>(id)
                     {
-                        c.shape = shape;
-                        c.offset = Vec3::ZERO;
+                        // A trigger made to reach up keeps its reach.
+                        *c = crate::core::trigger_check::fitted_keeping_reach(&c, shape);
                     }
                 }
                 InspectorAction::AddFittedCollider => {
@@ -636,6 +645,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
                 InspectorAction::AlignWithView(t) => {
                     let _ = world.insert(id, *t);
+                }
+                InspectorAction::TriggerReachUp => {
+                    let _ = crate::core::trigger_check::reach_up(
+                        world,
+                        id,
+                        crate::core::trigger_check::DEFAULT_REACH,
+                    );
                 }
                 _ => {}
             }
@@ -819,6 +835,7 @@ fn rec_kind_known(k: ComponentKind) -> bool {
             | "mesh_renderer"
             | "directional_light"
             | "point_light"
+            | "spot_light"
             | "rigid_body"
             | "velocity"
             | "collider"
@@ -834,6 +851,8 @@ fn rec_kind_known(k: ComponentKind) -> bool {
 enum InspectorAction {
     FitCollider,
     AddFittedCollider,
+    /// Stretch a flat trigger so things over it touch it.
+    TriggerReachUp,
     OpenScript(String),
     NewScript,
     AlignWithView(Transform),
@@ -1009,34 +1028,32 @@ fn component_body(
             }
         }
         "directional_light" => {
-            if let Some(l) = &mut rec.directional_light {
-                c |= widgets::color3_row(u, "Color", &mut l.color);
-                c |= super::light_units::intensity_row(
-                    u,
-                    super::light_units::LightQuantity::Illuminance,
-                    &mut l.intensity,
-                );
-                c |= widgets::bool_row(u, "Cast shadows", &mut l.cast_shadows);
-                widgets::hint(
-                    u,
-                    "The light shines along the entity's forward (-Z) axis; rotate it to aim.",
-                );
+            let parent = super::inspector_lights::parent_rotation(core.active_world(), id);
+            if let EntityRecord {
+                directional_light: Some(l),
+                transform,
+                ..
+            } = rec
+            {
+                c |= super::inspector_lights::directional_ui(u, l, transform.as_mut(), parent);
+                super::inspector_lights::aim_hint(u);
             }
         }
         "point_light" => {
             if let Some(l) = &mut rec.point_light {
-                c |= widgets::color3_row(u, "Color", &mut l.color);
-                c |= super::light_units::intensity_row(
-                    u,
-                    super::light_units::LightQuantity::LuminousIntensity,
-                    &mut l.intensity,
-                );
-                c |= row_with_tip(
-                    u,
-                    "Range",
-                    Some("Distance in metres at which the light fades to zero."),
-                    |u| widgets::drag_f32(u, &mut l.range, 0.1, 0.01..=1e4).changed(),
-                );
+                c |= super::inspector_lights::point_ui(u, l);
+            }
+        }
+        "spot_light" => {
+            let parent = super::inspector_lights::parent_rotation(core.active_world(), id);
+            if let EntityRecord {
+                spot_light: Some(l),
+                transform,
+                ..
+            } = rec
+            {
+                c |= super::inspector_lights::spot_ui(u, l, transform.as_mut(), parent);
+                super::inspector_lights::aim_hint(u);
             }
         }
         "rigid_body" => {
@@ -1187,12 +1204,20 @@ fn component_body(
         "collider" => {
             if let Some(col) = &mut rec.collider {
                 c |= collider_ui(u, id, col, &core.manifest.simulation.collision_layers);
+                if let Some(size) = super::trigger_note::world_size_note(core.active_world(), id) {
+                    widgets::hint(u, &size);
+                }
+                if super::trigger_note::show(u, core, id) {
+                    actions.push(InspectorAction::TriggerReachUp);
+                }
                 if rec
                     .mesh_renderer
                     .as_ref()
                     .is_some_and(|m| matches!(m.mesh, MeshSource::Primitive(_)))
                     && u.small_button(format!("{}  Fit to mesh", icons::BOUNDING_BOX))
-                        .on_hover_text("Match the collider to the mesh shape")
+                        .on_hover_text(
+                            "Match the collider to the mesh shape (a trigger made to reach up keeps its reach)",
+                        )
                         .clicked()
                 {
                     actions.push(InspectorAction::FitCollider);
@@ -1206,6 +1231,7 @@ fn component_body(
         }
         "audio_source" => {
             if let Some(a) = &mut rec.audio_source {
+                super::sound_status::show(u, core, id);
                 let mut p = (!a.path.is_empty()).then(|| a.path.clone());
                 if row(u, "Clip", |u| {
                     reflect::asset_field(
@@ -2172,6 +2198,11 @@ pub fn add_component_to(
             {
                 c.primary = true;
             }
+            // An emitter that reads on the default scene (the data default is the plain
+            // starting point saved scenes rely on; see `ParticleEmitter::starter`).
+            if kind.name() == "particle_emitter" {
+                let _ = w.insert(t, ember_runtime::core::ParticleEmitter::starter());
+            }
         }
         Ok(())
     });
@@ -2201,6 +2232,21 @@ fn rolloff_label(model: ember_runtime::core::AudioRolloff) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_added_particle_emitter_starts_visible_not_from_the_data_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let id = core.edit("Spawn", |w, _| Ok(w.spawn_named("Fx"))).unwrap();
+        let kind = ComponentKind::from_name("particle_emitter").unwrap();
+        add_component_to(&mut core, &mut ui, &[id], kind);
+        let e = core
+            .world
+            .get::<ember_runtime::core::ParticleEmitter>(id)
+            .map(|e| (*e).clone());
+        assert_eq!(e, Some(ember_runtime::core::ParticleEmitter::starter()));
+    }
 
     #[test]
     fn tag_edits_apply_to_the_whole_selection() {

@@ -364,6 +364,9 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
                         ("Ctrl / Shift + click", "Add to selection"),
                         ("Left drag on empty space", "Box select"),
                         ("Hold Ctrl while dragging", "Snap"),
+                        ("X / Y / Z (grab, rotate, scale)", "Lock to the axis; again: its local axis; again: free"),
+                        ("Digits, - and Backspace (grab, rotate, scale)", "Type an exact distance, angle or factor"),
+                        ("Enter or click / Esc or right click", "Apply / cancel the grab, rotate or scale"),
                         ("Shift + Esc", "Release the mouse from the game"),
                     ] {
                         u.label(v);
@@ -634,10 +637,10 @@ mod tests {
         frame(&mut ui, vec![key(Key::ArrowUp, Modifiers::NONE)]);
         assert!(ui.keymap_edit.refused.as_deref().unwrap().contains("fixed"));
         assert!(!ui.prefs.keymap.is_overridden(Command::Frame));
-        frame(&mut ui, vec![key(Key::G, Modifiers::NONE)]);
+        frame(&mut ui, vec![key(Key::J, Modifiers::NONE)]);
         assert!(ui.keymap_edit.capture.is_none());
         assert!(ui.keymap_edit.refused.is_none());
-        assert_eq!(ui.prefs.keymap.overrides["frame"], vec!["G".to_string()]);
+        assert_eq!(ui.prefs.keymap.overrides["frame"], vec!["J".to_string()]);
     }
 
     #[test]
@@ -728,8 +731,8 @@ mod tests {
             cmd: Command::Frame,
             replace: Some(0),
         });
-        frame(&mut ui, vec![key(Key::G, Modifiers::NONE)]);
-        assert_eq!(ui.prefs.keymap.overrides["frame"], vec!["G".to_string()]);
+        frame(&mut ui, vec![key(Key::J, Modifiers::NONE)]);
+        assert_eq!(ui.prefs.keymap.overrides["frame"], vec!["J".to_string()]);
         assert!(ui.prefs_save_now, "saved at once");
         // A used key asks first.
         ui.keymap_edit.capture = Some(Capture {
@@ -739,7 +742,7 @@ mod tests {
         frame(&mut ui, vec![key(Key::W, Modifiers::NONE)]);
         let p = ui.keymap_edit.pending.clone().unwrap();
         assert_eq!(p.others, vec![Command::ToolMove]);
-        assert_eq!(ui.prefs.keymap.overrides["frame"], vec!["G".to_string()]);
+        assert_eq!(ui.prefs.keymap.overrides["frame"], vec!["J".to_string()]);
         // Escape without a capture closes the window.
         frame(&mut ui, vec![key(Key::Escape, Modifiers::NONE)]);
         assert_eq!(ui.dialog, None);

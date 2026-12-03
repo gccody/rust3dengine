@@ -7,7 +7,8 @@ struct ScreenFx {
     inv_proj: mat4x4<f32>,
     // x: 1 when reflections are traced, y: max roughness, z: thickness, w: max distance.
     ssr: vec4<f32>,
-    // x: steps, y: intensity, z: highest history mip, w: frame noise offset.
+    // x: steps, y: intensity, z: highest history mip, w: noise offset (0: the trace noise
+    // is fixed per pixel, so still frames are stable).
     ssr2: vec4<f32>,
     // x: 1 when volumetric fog applies, y: distance, z: depth slices.
     vfog: vec4<f32>,

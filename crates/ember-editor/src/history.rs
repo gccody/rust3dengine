@@ -23,6 +23,9 @@
 //!   files are rewritten on their current contents. No snapshot of a moved or
 //!   rewritten file is ever restored, so edits made after the rename survive
 //!   any number of undos and redos.
+//! * Asset deletions are moves into the project's trash
+//!   ([`Change::file_trash`], see [`crate::core::trash`]): undo moves the
+//!   file back, and references are left alone both ways.
 //!
 //! **Save point.** The history remembers which state was last saved
 //! ([`History::mark_saved`]), so undoing back to it makes the document clean
@@ -130,6 +133,10 @@ pub struct Step {
     /// the editor has open at (or under) the old path now live at the new
     /// one. Set when undoing or redoing an asset rename.
     pub moved: Option<(String, String)>,
+    /// `moved` restores a deleted file from the trash or deletes it again:
+    /// the caller moves it but rewrites no references and moves no open
+    /// documents.
+    pub trash: bool,
     /// The document state the step returns to, when it changed (see
     /// [`DocState`]); the caller applies it.
     pub doc: Option<DocState>,
@@ -145,6 +152,8 @@ pub struct Change {
     files: Vec<FileChange>,
     /// `(from, to)` of an asset rename this change made.
     renamed: Option<(String, String)>,
+    /// The move is a delete into the trash (references are not rewritten).
+    trash: bool,
     /// `(before, after)` of the document state, when it changed.
     doc: Option<(DocState, DocState)>,
     /// Does the change alter the saved document (see the module docs)?
@@ -167,6 +176,7 @@ impl Change {
             settings,
             files,
             renamed: None,
+            trash: false,
             doc: None,
             document,
             id: 0,
@@ -241,6 +251,20 @@ impl Change {
         let (entities, settings) = Self::entity_diff(before, after);
         let mut change = Change::new(label.into(), entities, settings, Vec::new());
         change.renamed = Some((from.into(), to.into()));
+        change
+    }
+
+    /// A delete of the file or folder `from`, moved to `to` in the trash.
+    /// Undo moves it back; references to it are not touched either way,
+    /// and the document does not change (see [`Step::trash`]).
+    pub fn file_trash(
+        label: impl Into<String>,
+        snapshot: &Snapshot,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Change {
+        let mut change = Change::file_move(label, snapshot, snapshot, from, to).non_document();
+        change.trash = true;
         change
     }
 
@@ -439,12 +463,14 @@ impl History {
         let label = change.label.clone();
         let moved = change.moved(false);
         let doc = change.doc_state(false);
+        let trash = change.trash;
         self.redo.push(change);
         self.revision += 1;
         Some(Step {
             label,
             files,
             moved,
+            trash,
             doc,
         })
     }
@@ -458,12 +484,14 @@ impl History {
         let label = change.label.clone();
         let moved = change.moved(true);
         let doc = change.doc_state(true);
+        let trash = change.trash;
         self.undo.push(change);
         self.revision += 1;
         Some(Step {
             label,
             files,
             moved,
+            trash,
             doc,
         })
     }

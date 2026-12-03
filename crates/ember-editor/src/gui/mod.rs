@@ -7,6 +7,9 @@ pub mod asset_tools;
 pub mod assets;
 pub mod blockout_handles;
 pub mod blockout_ui;
+pub mod code_input;
+pub mod color_field;
+pub mod color_wheels;
 pub mod commands;
 pub mod completion;
 pub mod console;
@@ -20,45 +23,66 @@ pub mod external_editor;
 pub mod field_hints;
 pub mod find;
 pub mod focus;
+pub mod grading_ui;
 #[cfg(test)]
 mod harness;
 pub mod hierarchy;
 pub mod icons;
 pub mod import_dialog;
+pub mod input_guard;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;
+pub mod inspector_lights;
 pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod keymap;
 pub mod keymap_ui;
+#[cfg(test)]
+mod laptop_tests;
 pub mod launcher;
 pub mod layout;
+pub mod layouts;
 pub mod level_tools;
 pub mod light_units;
 pub mod lighting_ui;
+#[cfg(test)]
+mod lookdev_tests;
 pub mod material_ui;
+pub mod mini_inspector;
+pub mod modal_transform;
 pub mod nav_tools;
 pub mod palette;
 pub mod place_palette;
+pub mod play_follow;
 pub mod prefab_ui;
 pub mod previews;
+pub mod prop_rows;
 pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
+pub mod replace_files;
+pub mod scene_settings;
 pub mod script_diagnostics;
 pub mod script_editor;
+#[cfg(test)]
+mod script_typing_tests;
 pub mod search_panel;
+pub mod sound_status;
+pub mod stable_ids;
 pub mod state;
 pub mod theme;
+pub mod trigger_note;
 #[cfg(test)]
 mod tutorial_tests;
 pub mod ui_preview;
 pub mod ui_tools;
+pub mod view_menu;
 pub mod view_tools;
 pub mod viewport;
 pub mod widgets;
-pub mod world_panel;
+#[cfg(test)]
+mod workflow_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -142,6 +166,11 @@ impl FrameCapture for GuiCapture<'_> {
     ) -> Result<Vec<u8>, String> {
         crate::host::preview_with(self.ctx, self.previews, core, job)
     }
+
+    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
+        self.scene.request_gpu_timing();
+        Some(self.scene.frame_stats())
+    }
 }
 
 struct App {
@@ -171,6 +200,56 @@ struct App {
     gamepads: Option<ember_runtime::gamepad::GamepadBackend>,
     /// Files dropped onto the window since the last frame (see `import_dialog`).
     dropped: Vec<PathBuf>,
+}
+
+/// What a click in the scene view on the object `id` selects. By default
+/// the group root first, then the part (the rule box selection uses too,
+/// see [`crate::core::viewport::pick_target`]); with the "click selects
+/// objects directly" preference (`direct`, as in Godot) the object itself.
+pub fn click_target(
+    world: &ember_runtime::core::World,
+    id: EntityId,
+    selected: &[EntityId],
+    direct: bool,
+) -> EntityId {
+    if direct {
+        id
+    } else {
+        crate::core::viewport::pick_target(world, id, selected)
+    }
+}
+
+/// Selects what a viewport click hit and reveals it in the hierarchy: the
+/// part of [`Action::Pick`] after the GPU ray test (`hit`, the nearest
+/// object under the cursor). The group root is preferred over one of its
+/// parts unless the root is already selected ([`click_target`]); with no
+/// object hit, `fallback` (a game-UI element) is selected; `add` toggles.
+pub(crate) fn apply_pick(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    hit: Option<EntityId>,
+    add: bool,
+    fallback: Option<EntityId>,
+) {
+    let hit = hit
+        .map(|id| {
+            click_target(
+                core.active_world(),
+                id,
+                core.selection.ids(),
+                ui.prefs.direct_pick,
+            )
+        })
+        .or(fallback);
+    match (hit, add) {
+        (Some(id), true) => core.selection.toggle(id),
+        (Some(id), false) => core.selection.set(Some(id)),
+        (None, false) => core.selection.clear(),
+        (None, true) => {}
+    }
+    if let Some(id) = hit {
+        hierarchy::reveal(core.active_world(), ui, id);
+    }
 }
 
 // ---------------------------------------------------------------- persistence
@@ -695,19 +774,7 @@ impl App {
                     let cam = self.core.editor_camera.desc();
                     let (o, d) = screen_ray(&cam, pos, size);
                     let hit = pick_hit(gpu, &self.core, o, d).map(|(id, _)| id);
-                    // Prefer selecting the model root over one of its parts
-                    // unless the root is already selected (click again to
-                    // drill down), like Unity.
-                    let hit = hit.map(|id| self.prefab_root_for_pick(id)).or(fallback);
-                    match (hit, add) {
-                        (Some(id), true) => self.core.selection.toggle(id),
-                        (Some(id), false) => self.core.selection.set(Some(id)),
-                        (None, false) => self.core.selection.clear(),
-                        (None, true) => {}
-                    }
-                    if let Some(id) = hit {
-                        hierarchy::reveal(self.core.active_world(), &mut self.ui, id);
-                    }
+                    apply_pick(&mut self.core, &mut self.ui, hit, add, fallback);
                 }
                 Action::PickForMenu { pos } => {
                     let Some(gpu) = &mut self.gpu else { continue };
@@ -812,11 +879,17 @@ impl App {
                         _ => o + d * 10.0,
                     };
                     let lower = path.to_lowercase();
-                    let onto = if lower.ends_with(".spk")
-                        || [".wav", ".ogg", ".mp3", ".flac"]
-                            .iter()
-                            .any(|e| lower.ends_with(e))
-                    {
+                    // Models dropped onto a player character (or the model it wears)
+                    // become its look; in play mode they are imported as usual.
+                    let onto_character = (lower.ends_with(".glb") || lower.ends_with(".gltf"))
+                        && !self.core.is_playing()
+                        && hit.is_some_and(|(id, _)| {
+                            crate::core::character_drop_target(self.core.active_world(), id)
+                                .is_some()
+                        });
+                    // Scripts, sounds and materials go onto the mesh under
+                    // the cursor (for a model, the part that was hit).
+                    let onto = if onto_character || commands::drop_applies_to_hit(&path) {
                         hit.map(|(id, _)| id)
                     } else {
                         None
@@ -834,11 +907,14 @@ impl App {
         }
     }
 
-    /// What a click on `id` selects (the group root first, then the part;
-    /// the same rule box selection uses, see
-    /// [`crate::core::viewport::pick_target`]).
+    /// What a click on `id` selects (see [`click_target`]).
     fn prefab_root_for_pick(&self, id: EntityId) -> EntityId {
-        crate::core::viewport::pick_target(self.core.active_world(), id, self.core.selection.ids())
+        click_target(
+            self.core.active_world(),
+            id,
+            self.core.selection.ids(),
+            self.ui.prefs.direct_pick,
+        )
     }
 
     fn check_disk(&mut self) {
@@ -1078,7 +1154,9 @@ impl App {
                 ),
                 None => (&self.core.world, &self.core.settings, &[][..]),
             };
-            let game_view = self.core.is_playing() && self.ui.view.game_camera;
+            let game_view = play_follow::through_game_camera(&self.core, &self.ui);
+            // The game's HUD is also drawn over the view that follows the player.
+            let hud = play_follow::game_owns_view(&self.core, &self.ui);
             let camera = if game_view {
                 game_camera(world)
             } else {
@@ -1086,7 +1164,7 @@ impl App {
             };
             // HUD commands are in logical pixels; scale them to the view.
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
-                match (&self.core.play, game_view) {
+                match (&self.core.play, hud) {
                     (Some(p), true) => std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
                         p.sim.hud_commands(),
                         p.sim.state.screen_size,
@@ -1135,6 +1213,11 @@ impl App {
                     .unwrap_or_default()
             };
             gpu.scene.set_debug_view(view);
+            // GPU timing costs queries and readbacks every frame: only
+            // while the statistics overlay shows it (render.stats asks for
+            // a while on its own).
+            gpu.scene
+                .set_gpu_timing(viewport::stats_timing(self.ui.view.stats));
             gpu.scene.set_lod_overrides(self.core.lod_previews());
             gpu.scene
                 .sync_probe_bakes(self.core.probe_bake_generation());
@@ -1153,6 +1236,9 @@ impl App {
             );
             for e in gpu.scene.take_errors() {
                 self.core.log.error("assets", e);
+            }
+            if self.ui.view.stats {
+                self.ui.render_stats = Some(gpu.scene.frame_stats());
             }
             // The inspector's LOD section shows what the viewport drew.
             if let Some(sel) = self.core.selection.primary() {
@@ -1391,7 +1477,13 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         // Only accept layouts that still contain the scene view.
         if layout.iter_all_tabs().any(|(_, t)| *t == state::Tab::Scene) {
             ui.dock = layout;
+        } else {
+            ui.layout_auto = true;
         }
+    } else {
+        // First time on this project: the first frame picks the layout
+        // for the screen (compact on a laptop).
+        ui.layout_auto = true;
     }
     if let Some(c) = session.camera {
         core.editor_camera.set_from_array(c);

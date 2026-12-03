@@ -1048,6 +1048,7 @@ dependencies = [
  "ember-physics",
  "ember-renderer",
  "env_logger",
+ "flate2",
  "gilrs",
  "glam 0.34.3",
  "image",

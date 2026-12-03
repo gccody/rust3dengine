@@ -320,10 +320,17 @@ and whichever host owns a renderer drives it with
 `lighting_bake::drive(ctx, renderer, core, budget)` once per frame: the GUI
 viewport with 8 ms per frame, the headless loop with 50 ms per step (a
 headless editor without a GPU fails queued bakes with a message). A step
-renders as many probes as the measured cost says fit in the budget and never
-waits for the GPU; the editor stays interactive and RPC requests are answered
-between steps. Loading another scene cancels the bake; play mode refuses to
-start one.
+renders as many cube faces as the measured cost says fit in the budget (at
+least one, so a probe may span frames) and never waits for the GPU; the
+editor stays interactive and RPC requests are answered between steps.
+Loading another scene or starting play mode cancels the bake (the game runs
+on a copy of the scene, which must not receive it), deleting or deactivating
+the volume fails it, and play mode refuses to start one. A finished bake is
+always written to the volume's own file next to the scene
+(`<scene>.<entity>.irradiance`), never to the `data` path it carries (a
+duplicate, prefab instance or "Save As" copy carries its original's), and
+the write is one undo step with the file's previous bytes, so undoing a
+re-bake restores the previous light.
 
 ## Navigation
 
@@ -449,7 +456,21 @@ afresh on every save; polling hashes only when the file's time or size
 moved), and so does a Save As onto an existing file or a script save over
 a file changed since the buffer was loaded (`save_script_buffer`);
 `EditorCore::reload_from_disk` takes the file's version as an undoable
-step. Unsaved documents are autosaved to `.ember/recovery/<session>/`
+step; after undoing it the core remembers that saving replaces the file's
+version (`save_overwrites_reload`) until the document is saved, reloaded
+or the reload redone, and the GUI says so in a banner. Deleting an asset
+is a move into `.ember/trash/<n>/` recorded like a rename that rewrites no
+references (`core::trash`, `history::Change::file_trash`), so undo puts the
+file back and references work again; entries older than a week are purged
+when the project opens. The trash never follows links: `.ember` and
+`.ember/trash` must be real folders inside the project (a link is refused
+with a message), and only real numbered folders are purged. Replace in
+files (`core::replace`) uses the find matcher, checks every file first
+(each against the content hash its preview was made from, so a file changed
+since is refused and nothing is written), writes each script like a save
+(hot reload, breakpoints follow) and records all files as one
+compare-and-swap step; undo and redo of
+script files move their breakpoints too. Unsaved documents are autosaved to `.ember/recovery/<session>/`
 (`core::recovery`; each session holds a lock on its folder, so a folder
 whose lock is free is a crashed session to offer; without working locks a
 heartbeat file stands in, folders are prepared under a temporary name and
@@ -503,7 +524,9 @@ viewport. The math (ray–triangle tests, screen-space vertex picking,
 surface placement, rigid group moves, step halving) lives in
 `ember_editor::snapping` as pure functions. Parametric blockout pieces are
 a root with the `blockout` component whose children tagged `blockout_part`
-are generated from its parameters (`ember_editor::core::blockout`);
+are generated from its parameters (`ember_editor::core::blockout`: stairs,
+ramps and walls whose door or window opening is cut by splitting the wall
+into plain boxes, so every part keeps a box collider);
 regenerating reuses the parts, so their materials, colliders and ids
 survive a parameter change, and things parented to a part that goes away
 move to the piece. Every edit that adds or changes a `blockout` component
@@ -534,7 +557,18 @@ selection sync with the hierarchy and inspector), `gui::place_palette`
 (the placement hotbar) and `gui::blockout_handles` (length/width/height
 handles and uphill arrows of ramps and stairs, which edit the `blockout`
 parameters rather than the scale); their math is in plain tested
-functions and every operation is a `gui::commands` command.
+functions and every operation is a `gui::commands` command. Where a new
+piece goes (into the selected group or next to the selection, numbered)
+is `core::placement`; Edit → Arrange is `core::arrange` (`level.arrange`).
+The modal grab/rotate/scale (`gui::modal_transform`) is a keymap command
+that opens one long edit and then owns the viewport's keys and pointer
+until it is confirmed or cancelled, so it records one undo step and
+restores the selection exactly on Escape. Play From Here
+(`core::playtest`, `play.from_here`) moves the player in the play world
+before `on_start` runs, so the edited scene never changes;
+`gui::play_follow` moves the editor camera with the player while playing.
+On small screens the first frame picks the compact dock layout
+(`gui::layouts`); the maximized scene view floats `gui::mini_inspector`.
 
 **Import and materials.** `EditorCore::import_files` (File → Import, files
 dropped on the window, `asset.import`) copies outside files into the
@@ -581,6 +615,75 @@ readable).
 * Navmesh bakes are byte-identical for the same input regardless of thread
   count; crowds update agents in entity-id order from a snapshot of the
   previous state; `nav.random_point` uses a seeded generator.
+
+## Editor look-development panels
+
+**Scene Settings** (`ember-editor/src/gui/scene_settings/`) is a list of
+sections, each a `Section` value in its own file (title, icon, search
+keywords, the dotted `SceneSettings` JSON paths it owns, an optional
+header-checkbox setting, and a `body` function drawing its rows), listed in
+order in `scene_settings/sections.rs`. The panel gives every section the same
+card (enable checkbox, "modified" dot, reset / copy / paste menu, search)
+from that value, so a renderer feature adds its settings with one file and
+one line. To add a section:
+
+1. Write `scene_settings/my_feature.rs` with
+   `pub const SECTION: Section = Section { id, title, icon, keywords, owns: &["environment.my_feature"], enabled: Some(|s| &mut s.environment.my_feature.enabled), default_open: false, body }`
+   and a `fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool` built
+   from `gui::prop_rows` (sliders with units and ranges, log sliders,
+   dropdowns of valid values, colour swatches, toggles, min/max pairs); every
+   row gets a reset arrow and a tooltip. Rows that do not apply are disabled
+   with `u.add_enabled_ui`, never hidden. Bake buttons push
+   `PanelAction::Command(..)`.
+2. Add `pub mod my_feature;` to `scene_settings/mod.rs` and one line to
+   `SECTIONS`.
+
+A test fails when an environment setting belongs to no section (it would
+otherwise be edited generically under "Other settings") or two sections own
+the same path. Edits are one undo step per gesture ("Scene settings"); while
+playing they change the running game only. The Sun section edits the
+scene's first shadowed directional light in place with the light
+inspector's rows. Baked Lighting owns no setting: it lists the scene's
+irradiance volumes and pushes the shared `Command::BakeLighting` (through
+`PanelAction::Command`), reading the bake queue from `SectionCtx::bake`, so
+its button, the inspector's and the menus agree on when a bake can start
+(`lighting_ui::bake_blocked_reason`: never while playing).
+
+**Displaying never edits.** A row writes the scene only when the user changes
+it: sliders and drag values never clamp a stored value just by showing it
+(`widgets::slider` / `drag_f32`, `clamp_existing_to_range(false)`), and pair
+fix-ups (fog start ≤ end, metering min ≤ max, spot inner ≤ outer) run only
+on an edit, for the side that was moved. Otherwise opening the panel on an
+odd scene marked it dirty and added an undo step that re-applied itself
+after undo. `prop_rows::slider_typed` gives a slider over the common range
+that accepts typed values up to wider limits. A test draws every section and
+light inspector with out-of-range and inverted values and checks nothing
+changed.
+
+**Validation.** `SceneSettings::problems` lists unsupported values (sample
+counts, cascade counts, shadow sizes, a tile larger than its atlas) and
+every non-finite number anywhere in the settings (`ember_core::finite` walks
+the value through serde, so a new field is covered without a list).
+`validate_change(before)` refuses only problems an edit introduces, so one
+stored odd value never blocks an unrelated change; `scene.set_settings`, the
+panel (rows, reset, paste, "Other settings") and section paste all go
+through it, and scene loads repair stored values with `sanitize` (with a
+warning).
+
+**Shared rows.** Colour grading (`gui/grading_ui.rs`: white balance, tone,
+lift/gamma/gain colour wheels from `gui/color_wheels.rs`, LUT, lens) is the
+same code in Scene Settings and on post-process volumes. Every colour field
+is `gui/color_field.rs` (swatch, picker, a hex field that commits a typed
+6-digit value). Lights share `gui/inspector_lights.rs` (colour,
+temperature in Kelvin with presets, intensity in Ember units or lux/cd,
+range, cone angles, elevation/azimuth, shadows); lights turn in local space
+under the rotate gizmo so the pitch ring changes elevation alone.
+
+**Stable widget ids.** Inspector rows scope their widgets' ids by the row
+label and its occurrence (`gui/stable_ids.rs`), not by position: two cards
+with a "Colour" row (a light and a particle emitter on one entity) once
+shared one hex field's text buffer, and rows appearing above a field moved
+typed text into another field.
 
 ## Editor ↔ AI control
 

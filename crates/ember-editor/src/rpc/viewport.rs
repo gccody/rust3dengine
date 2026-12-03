@@ -11,9 +11,12 @@ use ember_runtime::core::EntityId;
 use ember_runtime::core::glam::{Vec2, Vec3};
 use serde_json::{Value, json};
 
-use super::methods::{MethodDoc, finite_param, from_editor, id_list, opt_bool, param, vec3_param};
+use super::methods::{
+    MethodDoc, finite_param, from_editor, id_list, opt_bool, opt_id, param, vec3_param,
+};
 use super::server::RpcError;
 use crate::camera::{AxisView, CameraBookmark, EditorCamera};
+use crate::core::placement::{Nest, nest_for};
 use crate::core::viewport::{BOOKMARK_SLOTS, box_select_targets, measure};
 use crate::core::{EditorCore, SurfaceHit};
 
@@ -76,8 +79,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "level.place_prefab",
-        params: "path: string, origin: [x,y,z], direction: [x,y,z], snap?: float",
-        doc: "Placement palette for prefabs: instantiate a linked prefab with its lowest point resting on level.placement_point, uniquely named. One undo step. Returns {id, point}.",
+        params: "path: string, origin: [x,y,z], direction: [x,y,z], snap?: float, yaw_degrees?: float (0), beside?: int",
+        doc: "Placement palette for prefabs: instantiate a linked prefab with its lowest point resting on level.placement_point, turned `yaw_degrees` about +Y from the prefab's own (world-aligned) orientation, uniquely named (`Crate (2)`). With `beside`, it goes where the Place bar puts pieces while that entity is selected: into it when it is a plain group, else right after it among its siblings; otherwise at the end of the root list. One undo step. Returns {id, point}.",
     },
     MethodDoc {
         name: "level.bounds",
@@ -335,11 +338,21 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let origin = req_vec3(p, "origin")?;
             let dir = req_vec3(p, "direction")?;
             let snap = opt_snap(p)?;
+            let yaw = finite_param(p, "yaw_degrees")?.unwrap_or(0.0);
+            let nest = match opt_id(p, "beside")? {
+                Some(id) if !core.active_world().contains(id) => {
+                    return Err(RpcError::invalid_params(format!(
+                        "entity {id} does not exist"
+                    )));
+                }
+                Some(id) => nest_for(core.active_world(), Some(id)),
+                None => Nest::ROOT,
+            };
             let hit = core
                 .placement_point(origin, dir, snap, &[])
                 .map_err(from_editor)?;
             let id = core
-                .place_prefab(&path, hit.point, hit.normal)
+                .place_prefab_in(&path, hit.point, hit.normal, yaw.to_radians(), nest)
                 .map_err(from_editor)?;
             Ok(json!({ "id": id.0, "point": hit.point.to_array() }))
         })(),

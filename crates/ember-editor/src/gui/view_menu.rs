@@ -1,0 +1,91 @@
+//! The scene view's View menu.
+//!
+//! It had grown to one long column of overlays, play options, eleven
+//! render modes and the camera and mouse settings, which ran off the
+//! bottom of a 768-pixel screen. The overlays most often toggled stay at
+//! the top level; play options, render modes and camera and mouse
+//! settings are submenus, and the whole menu scrolls if a window is
+//! shorter still.
+
+use egui::{RichText, Ui};
+
+use super::state::UiState;
+use super::theme::PALETTE;
+use super::{icons, view_tools, widgets};
+use crate::core::EditorCore;
+
+/// The menu's contents.
+pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let max_h = (m.ctx().content_rect().height() - 120.0).max(160.0);
+    egui::ScrollArea::vertical().max_height(max_h).show(m, |m| {
+        m.checkbox(&mut ui.view.grid, "Grid");
+        m.checkbox(&mut ui.view.icons, "Light, camera and sound icons");
+        m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
+        m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
+        m.checkbox(&mut ui.view.stats, "Statistics");
+        m.checkbox(&mut ui.view.orientation, "Orientation widget")
+            .on_hover_text("The axis widget in the view's corner (the view menu in the toolbar has the same views)");
+        view_tools::view_menu_rows(m, core, ui);
+        m.separator();
+        m.menu_button(format!("{}  Game UI and play", icons::GAME_CONTROLLER), |m| {
+            m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
+            m.checkbox(
+                &mut ui.view.fade_game_ui,
+                "Fade game UI while editing 3D objects",
+            );
+            m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
+            m.checkbox(&mut ui.view.follow_player, "Editor camera follows the player");
+        });
+        m.menu_button(format!("{}  Render mode", icons::EYE), |m| {
+            for (i, v) in ember_runtime::renderer::DebugView::ALL.iter().enumerate() {
+                let selected = usize::from(ui.view.debug_view) == i;
+                if m.add(egui::Button::new(super::viewport::debug_view_label(*v)).selected(selected))
+                    .clicked()
+                {
+                    ui.view.debug_view = i as u8;
+                    m.close();
+                }
+            }
+        });
+        m.menu_button(format!("{}  Camera and mouse", icons::VIDEO_CAMERA), |m| {
+            camera_rows(m, core, ui);
+        });
+    });
+}
+
+/// Fly speed, look sensitivity, field of view and the mouse options.
+fn camera_rows(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let mut changed = false;
+    changed |= widgets::f32_row(
+        m,
+        "Fly speed",
+        &mut ui.prefs.camera_speed,
+        0.05,
+        0.05..=50.0,
+    );
+    m.label(
+        RichText::new("Scroll while holding the right button to change it as you fly")
+            .small()
+            .color(PALETTE.text_faint),
+    );
+    changed |= widgets::f32_row(
+        m,
+        "Look sensitivity",
+        &mut ui.prefs.look_sensitivity,
+        0.05,
+        0.1..=5.0,
+    );
+    changed |= widgets::bool_row(m, "Invert Y", &mut ui.prefs.invert_y);
+    changed |= widgets::f32_row(
+        m,
+        "Field of view",
+        &mut core.editor_camera.fov_y_degrees,
+        0.5,
+        20.0..=120.0,
+    );
+    if changed {
+        ui.prefs_dirty = true;
+    }
+    m.separator();
+    view_tools::mouse_rows(m, ui);
+}

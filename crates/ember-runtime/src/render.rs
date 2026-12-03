@@ -108,6 +108,7 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
             Tonemapping::Aces => Tonemapper::Aces,
             Tonemapping::AgX => Tonemapper::AgX,
             Tonemapping::None => Tonemapper::None,
+            Tonemapping::HuePreserving => Tonemapper::HuePreserving,
         },
         ibl_intensity: env.ibl_intensity,
         show_skybox: env.show_skybox,
@@ -1248,6 +1249,24 @@ impl SceneRenderer {
         self.renderer.drawn_particle_count()
     }
 
+    /// Draw calls, triangles and GPU pass timings of the last frame (see
+    /// [`ember_renderer::FrameStats`]).
+    pub fn frame_stats(&self) -> ember_renderer::FrameStats {
+        self.renderer.frame_stats()
+    }
+
+    /// Turns GPU pass timing on or off (off by default; see
+    /// [`ember_renderer::Renderer::set_gpu_timing`]).
+    pub fn set_gpu_timing(&mut self, timing: ember_renderer::GpuTiming) {
+        self.renderer.set_gpu_timing(timing);
+    }
+
+    /// Keeps GPU pass timing on for the next frames (see
+    /// [`ember_renderer::Renderer::request_gpu_timing`]).
+    pub fn request_gpu_timing(&mut self) {
+        self.renderer.request_gpu_timing();
+    }
+
     /// The skinning palette and morph weights of a glTF mesh entity, appended to the frame
     /// buffers. `None` for rigid meshes.
     fn deformation(
@@ -1433,6 +1452,8 @@ impl SceneRenderer {
             joint_matrices: &self.joint_matrices,
             morph_weights: &self.morph_weights,
             area_lights: self.lighting.area_lights(),
+            // A probe inside a baked room sees its walls lit by the bake, not the sky.
+            irradiance_volumes: self.lighting.volume_descs(),
             ..FrameDesc::new(camera, settings)
         };
         self.probes
@@ -1500,9 +1521,9 @@ impl SceneRenderer {
         self.baker.cancel(&mut self.renderer)
     }
 
-    /// Advances the running bake by as many probe captures of `world` as fit in `budget`
-    /// (judged by the captures so far, at least one; see
-    /// [`crate::render_lighting::IrradianceBaker::probes_within`]). Like
+    /// Advances the running bake by as many cube face captures of `world` as fit in
+    /// `budget` (judged by the captures so far, at least one face; see
+    /// [`crate::render_lighting::IrradianceBaker::faces_within`]). Like
     /// [`Self::step_irradiance_bake`] otherwise.
     pub fn step_irradiance_bake_within(
         &mut self,
@@ -1512,8 +1533,8 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         budget: Duration,
     ) -> Result<BakeStatus, String> {
-        let probes = self.baker.probes_within(budget);
-        self.step_irradiance_bake(ctx, world, settings, assets, probes)
+        let faces = self.baker.faces_within(budget);
+        self.step_bake(ctx, world, settings, assets, faces)
     }
 
     /// Advances the running bake by up to `max_probes` probe captures of `world` as it is
@@ -1527,6 +1548,24 @@ impl SceneRenderer {
         settings: &SceneSettings,
         assets: &dyn AssetSource,
         max_probes: u32,
+    ) -> Result<BakeStatus, String> {
+        self.step_bake(
+            ctx,
+            world,
+            settings,
+            assets,
+            max_probes.max(1).saturating_mul(6),
+        )
+    }
+
+    /// Advances the running bake by up to `max_faces` cube face captures (six per probe).
+    fn step_bake(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        assets: &dyn AssetSource,
+        max_faces: u32,
     ) -> Result<BakeStatus, String> {
         let Some(id) = self.baker.entity() else {
             return Ok(BakeStatus::Idle);
@@ -1559,18 +1598,16 @@ impl SceneRenderer {
             area_lights: self.lighting.area_lights(),
             ..FrameDesc::new(camera, &render_settings)
         };
-        let before = self
-            .renderer
-            .irradiance_bake_progress()
-            .map_or(0, |p| p.done);
+        let before = self.renderer.irradiance_bake_faces_done().unwrap_or(0);
         let started = Instant::now();
         let status = self
             .renderer
-            .step_irradiance_bake(ctx, &frame, max_probes.max(1));
+            .step_irradiance_bake_faces(ctx, &frame, max_faces.max(1));
         match status {
             Ok(BakeStatus::Running(p)) => {
-                self.baker
-                    .record_step(p.done.saturating_sub(before), started.elapsed());
+                let after = self.renderer.irradiance_bake_faces_done().unwrap_or(before);
+                let faces = u32::try_from(after.saturating_sub(before)).unwrap_or(u32::MAX);
+                self.baker.record_step(faces, started.elapsed());
                 Ok(BakeStatus::Running(p))
             }
             Ok(other) => {

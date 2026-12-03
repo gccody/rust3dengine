@@ -89,6 +89,21 @@ pub fn resolution_options() -> Vec<String> {
         .collect()
 }
 
+/// The hierarchy icon and colour of reflection probes and post-process
+/// volumes (they used to share the generic entity icon with spot lights).
+pub fn entity_icon(
+    world: &ember_runtime::core::World,
+    id: EntityId,
+) -> Option<(&'static str, egui::Color32)> {
+    if world.has::<ReflectionProbe>(id) {
+        Some((icons::PLANET, egui::Color32::from_rgb(0x8c, 0xd8, 0xf0)))
+    } else if world.has::<PostProcessVolume>(id) {
+        Some((icons::FILM_STRIP, egui::Color32::from_rgb(0xe0, 0x9c, 0xf0)))
+    } else {
+        None
+    }
+}
+
 /// A section heading inside a card.
 fn heading(u: &mut Ui, icon: &str, text: &str) {
     u.add_space(4.0);
@@ -128,7 +143,10 @@ pub fn stylized_ui(u: &mut Ui, salt: u64, s: &mut StylizedShading) -> bool {
                     .changed()
             },
         );
-        if s.toon_bands > 0 {
+        // Rows that need a non-zero value above stay visible but disabled, so
+        // the card never reflows under the cursor.
+        let toon = s.toon_bands > 0;
+        u.add_enabled_ui(toon, |u| {
             c |= slider(
                 u,
                 "Band softness",
@@ -142,14 +160,15 @@ pub fn stylized_ui(u: &mut Ui, salt: u64, s: &mut StylizedShading) -> bool {
                 Some("Strength of the hard toon specular highlight (0 = none)."),
                 |u| widgets::drag_f32(u, &mut s.toon_specular, 0.02, 0.0..=16.0).changed(),
             );
-        }
+        });
         c |= row_with_tip(
             u,
             "Rim light",
             Some("Strength of the light along the silhouette (0 = off)."),
             |u| widgets::drag_f32(u, &mut s.rim_strength, 0.02, 0.0..=64.0).changed(),
         );
-        if s.rim_strength > 0.0 {
+        let rim = s.rim_strength > 0.0;
+        u.add_enabled_ui(rim, |u| {
             c |= widgets::color3_row(u, "Rim color", &mut s.rim_color);
             c |= row_with_tip(
                 u,
@@ -157,16 +176,17 @@ pub fn stylized_ui(u: &mut Ui, salt: u64, s: &mut StylizedShading) -> bool {
                 Some("Higher values keep the rim thinner, closer to the silhouette."),
                 |u| widgets::drag_f32(u, &mut s.rim_power, 0.05, 0.1..=64.0).changed(),
             );
-        }
+        });
         c |= row_with_tip(
             u,
             "Outline",
             Some("Outline width in pixels (0 = none). Drawn around opaque and cutout surfaces."),
             |u| widgets::drag_f32(u, &mut s.outline_width, 0.1, 0.0..=MAX_OUTLINE_WIDTH).changed(),
         );
-        if s.outline_width > 0.0 {
+        let outline = s.outline_width > 0.0;
+        u.add_enabled_ui(outline, |u| {
             c |= widgets::color3_row(u, "Outline color", &mut s.outline_color);
-        }
+        });
     });
     c
 }
@@ -180,10 +200,14 @@ pub fn depth_of_field_ui(u: &mut Ui, id: EntityId, d: &mut DepthOfField) -> bool
         Some("Blur what is nearer or farther than the focus distance, like a real lens."),
         |u| u.checkbox(&mut d.enabled, "").changed(),
     );
-    if !d.enabled {
-        return c;
-    }
-    c |= row_with_tip(
+    // Off: the rows stay (disabled) so the camera card does not reflow.
+    u.add_enabled_ui(d.enabled, |u| c |= dof_rows(u, id, d));
+    c
+}
+
+/// The depth-of-field rows after Enabled.
+fn dof_rows(u: &mut Ui, id: EntityId, d: &mut DepthOfField) -> bool {
+    let mut c = row_with_tip(
         u,
         "Focus distance",
         Some("Distance from the camera that is perfectly sharp, in metres."),
@@ -302,83 +326,6 @@ pub fn reflection_probe_ui(
     (c, cmd)
 }
 
-/// The color grading rows (white balance, tone, lift/gamma/gain, lens effects).
-pub fn grading_rows(u: &mut Ui, g: &mut ColorGradingSettings) -> bool {
-    let mut c = false;
-    c |= row_with_tip(u, "Exposure", Some("Exposure offset in stops."), |u| {
-        widgets::drag_f32(u, &mut g.exposure_compensation, 0.02, -10.0..=10.0).changed()
-    });
-    c |= slider(
-        u,
-        "Temperature",
-        "White balance: negative is cooler (blue), positive warmer (orange).",
-        &mut g.temperature,
-        -100.0..=100.0,
-    );
-    c |= slider(
-        u,
-        "Tint",
-        "White balance: negative is greener, positive more magenta.",
-        &mut g.tint,
-        -100.0..=100.0,
-    );
-    c |= slider(u, "Contrast", "1 = neutral.", &mut g.contrast, 0.0..=2.0);
-    c |= slider(
-        u,
-        "Saturation",
-        "0 = grey, 1 = neutral.",
-        &mut g.saturation,
-        0.0..=2.0,
-    );
-    c |= row_with_tip(u, "Lift", Some("Shadows offset (0 = neutral)."), |u| {
-        widgets::vec3_fields(u, &mut g.lift, 0.005)
-    });
-    c |= row_with_tip(u, "Gamma", Some("Mid-tones (1 = neutral)."), |u| {
-        widgets::vec3_fields(u, &mut g.gamma, 0.005)
-    });
-    c |= row_with_tip(u, "Gain", Some("Highlights (1 = neutral)."), |u| {
-        widgets::vec3_fields(u, &mut g.gain, 0.005)
-    });
-    c |= slider(
-        u,
-        "LUT strength",
-        "Blend of the scene's color lookup table.",
-        &mut g.lut_strength,
-        0.0..=1.0,
-    );
-    c |= slider(
-        u,
-        "Vignette",
-        "Darkening of the corners.",
-        &mut g.vignette_intensity,
-        0.0..=1.0,
-    );
-    if g.vignette_intensity > 0.0 {
-        c |= slider(
-            u,
-            "Vignette softness",
-            "Width of the vignette falloff.",
-            &mut g.vignette_smoothness,
-            0.01..=1.0,
-        );
-    }
-    c |= slider(
-        u,
-        "Chromatic aberr.",
-        "Colour fringes towards the edges of the image.",
-        &mut g.chromatic_aberration,
-        0.0..=1.0,
-    );
-    c |= slider(
-        u,
-        "Film grain",
-        "Animated film grain.",
-        &mut g.grain_intensity,
-        0.0..=1.0,
-    );
-    c
-}
-
 /// The post-process volume section. Returns whether it changed, and a profile operation
 /// when one was asked for.
 pub fn post_process_volume_ui(
@@ -401,20 +348,22 @@ pub fn post_process_volume_ui(
         Some("Affect the camera everywhere instead of only inside the box."),
         |u| u.checkbox(&mut v.global, "").changed(),
     );
-    if !v.global {
+    // A global volume has no extent: its box rows stay in place, disabled,
+    // so ticking Global never moves the rows below under the cursor.
+    u.add_enabled_ui(!v.global, |u| {
         c |= row_with_tip(
             u,
             "Size",
-            Some("Full size of the box (follows the entity's rotation and scale)."),
+            Some("Full size of the box (follows the entity's rotation and scale). Not used by a global volume."),
             |u| widgets::vec3_fields(u, &mut v.size, 0.05),
         );
         c |= row_with_tip(
             u,
             "Blend distance",
-            Some("Distance outside the box over which the grading fades in as the camera nears."),
+            Some("Distance outside the box over which the grading fades in as the camera nears. Not used by a global volume."),
             |u| widgets::drag_f32(u, &mut v.blend_distance, 0.05, 0.0..=MAX_VOLUME_SIZE).changed(),
         );
-    }
+    });
     c |= row_with_tip(
         u,
         "Priority",
@@ -445,7 +394,7 @@ pub fn post_process_volume_ui(
         c = true;
     }
     let before = v.grading;
-    if grading_rows(u, &mut v.grading) {
+    if super::grading_ui::grading_rows(u, ("ppv", id.0), &mut v.grading, |_| false) {
         mark_edited_overrides(&mut v, &before);
         c = true;
     }

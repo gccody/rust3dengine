@@ -50,6 +50,60 @@ pub(super) fn modal<R>(
     (resp.inner, escaped)
 }
 
+/// Gives a dialog's first input the keyboard when the dialog opens, and
+/// again whenever nothing inside the dialog has it (focus left behind on
+/// a panel under the dialog), so typing, Ctrl+A and Enter work at once
+/// without a click. For a text field, the characters in `select` are
+/// selected when it takes the focus (the whole name, or the name without
+/// its extension in Rename), so typing replaces them. Every dialog with an
+/// input calls this for its first one.
+pub(super) fn autofocus(u: &Ui, resp: &egui::Response, select: Option<std::ops::Range<usize>>) {
+    let ctx = u.ctx();
+    let inside = ctx
+        .memory(|m| m.focused())
+        .and_then(|f| ctx.read_response(f))
+        .is_some_and(|r| r.layer_id == u.layer_id());
+    if inside {
+        return;
+    }
+    resp.request_focus();
+    if let Some(range) = select {
+        use egui::text::{CCursor, CCursorRange};
+        let mut st = egui::TextEdit::load_state(ctx, resp.id).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(range.start),
+            CCursor::new(range.end),
+        )));
+        egui::TextEdit::store_state(ctx, resp.id, st);
+    }
+}
+
+/// Characters of `text` to select so typing replaces the name: all of it,
+/// or (with `keep_extension`) up to the first `.` of the file name, like a
+/// file manager's rename.
+pub fn name_selection(text: &str, keep_extension: bool) -> std::ops::Range<usize> {
+    let total = text.chars().count();
+    if !keep_extension {
+        return 0..total;
+    }
+    let start = text.rfind('/').map_or(0, |i| text[..=i].chars().count());
+    let name: String = text.chars().skip(start).collect();
+    let stem = match name.find('.') {
+        Some(0) | None => name.chars().count(),
+        Some(i) => name[..i].chars().count(),
+    };
+    start..start + stem
+}
+
+/// A dialog's single-line name or path field, taking the keyboard on open
+/// (see [`autofocus`]).
+fn name_field(u: &mut Ui, text: &mut String, keep_extension: bool) -> egui::Response {
+    let select = name_selection(text, keep_extension);
+    let r = u.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+    autofocus(u, &r, Some(select));
+    r
+}
+
 /// A full-width row of buttons laid out right to left, with a fixed
 /// height: a right-to-left layout given the whole remaining height would
 /// claim it, and a modal sized from its last frame would then never shrink
@@ -94,6 +148,59 @@ pub(super) fn save_as_replaces(core: &EditorCore, path: &str) -> bool {
         .is_ok_and(|p| p != core.scene_path && core.assets.exists(&p))
 }
 
+/// The folder a new material goes into by default: the folder the asset
+/// browser shows when it is a materials folder, else the project's
+/// materials folder (`assets/materials`), so materials do not end up among
+/// models or textures just because that folder was open.
+pub fn default_material_dir(browser_dir: &str) -> String {
+    let last = browser_dir.rsplit('/').next().unwrap_or("").to_lowercase();
+    if last.contains("material") {
+        browser_dir.to_string()
+    } else {
+        crate::core::default_import_dir(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
+            .to_string()
+    }
+}
+
+/// A project-folder row: a text field with a menu of the project's
+/// folders. `dirs` lists them (called only when the menu opens). An empty
+/// value means `empty_meaning` (shown as the field's hint).
+pub fn folder_row(
+    u: &mut Ui,
+    label: &str,
+    tip: &str,
+    dir: &mut String,
+    empty_meaning: &str,
+    dirs: impl FnOnce() -> Vec<String>,
+) -> bool {
+    let mut changed = false;
+    widgets::row_with_tip(u, label, Some(tip), |u| {
+        let w = (u.available_width() - 30.0).max(40.0);
+        changed |= u
+            .add(
+                egui::TextEdit::singleline(dir)
+                    .hint_text(empty_meaning)
+                    .desired_width(w),
+            )
+            .changed();
+        u.menu_button(icons::FOLDER_OPEN, |m| {
+            m.set_max_height(300.0);
+            let mut all = dirs();
+            all.sort();
+            for d in all {
+                if m.selectable_label(*dir == d, &d).clicked() {
+                    *dir = d;
+                    changed = true;
+                    m.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Pick a project folder");
+    });
+    changed
+}
+
 /// The file of a new material named `name` in `dir` (spaces become underscores).
 pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
     let stem = name.trim().replace(' ', "_");
@@ -107,6 +214,7 @@ pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
         .strip_suffix(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
         .unwrap_or(&stem);
     let file = format!("{stem}{}", ember_runtime::core::lookdev::MATERIAL_EXTENSION);
+    let dir = dir.trim().trim_end_matches('/');
     let path = if dir.is_empty() {
         file
     } else {
@@ -242,10 +350,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             let exists = core.project_dir.join(&path).exists();
             let ((ok, cancel), esc) =
                 modal(ctx, "newscene", "New Scene", icons::FILE_PLUS, 380.0, |u| {
-                    widgets::row(u, "Name", |u| {
-                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
-                            .request_focus()
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
                     widgets::row(u, "File", |u| {
                         u.label(RichText::new(&path).monospace().color(PALETTE.text_dim))
                     });
@@ -288,9 +393,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::FLOPPY_DISK,
                 420.0,
                 |u| {
-                    widgets::row(u, "Path", |u| {
-                        u.add(egui::TextEdit::singleline(&mut path).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Path", |u| name_field(u, &mut path, true));
                     if let Some(e) = &err {
                         u.label(RichText::new(e).color(PALETTE.error).small());
                     } else if replaces {
@@ -331,14 +434,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::FILE_CODE,
                 460.0,
                 |u| {
-                    widgets::row(u, "Name", |u| {
-                        let r = u.add(
-                            egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY),
-                        );
-                        if u.memory(|m| m.focused().is_none()) {
-                            r.request_focus();
-                        }
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
                     widgets::row(u, "File", |u| {
                         u.label(RichText::new(&path).monospace().color(PALETTE.text_dim))
                     });
@@ -424,7 +520,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         Dialog::Export(d) => super::export_dialog::show(ctx, core, ui, *d),
         Dialog::Import(d) => super::import_dialog::show(ctx, core, ui, *d),
         Dialog::ImportSettings(d) => super::import_dialog::show_settings(ctx, core, ui, *d),
-        Dialog::NewMaterial { dir, mut name } => {
+        Dialog::NewMaterial { mut dir, mut name } => {
             let path = new_material_path(&dir, &name);
             let err = path.as_ref().err().cloned();
             let exists = path
@@ -437,9 +533,15 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::PALETTE,
                 380.0,
                 |u| {
-                    widgets::row(u, "Name", |u| {
-                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new material (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
                     match (&err, &path) {
                         (Some(e), _) => {
                             u.label(RichText::new(e).color(PALETTE.error).small());
@@ -480,9 +582,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::PACKAGE,
                 420.0,
                 |u| {
-                    widgets::row(u, "Path", |u| {
-                        u.add(egui::TextEdit::singleline(&mut path).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Path", |u| name_field(u, &mut path, true));
                     if let Some(e) = &err {
                         u.label(RichText::new(e).color(PALETTE.error).small());
                     }
@@ -531,9 +631,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 || to.starts_with('.');
             let ((ok, cancel), esc) =
                 modal(ctx, "rename", "Rename", icons::PENCIL_SIMPLE, 400.0, |u| {
-                    widgets::row(u, "Name", |u| {
-                        u.add(egui::TextEdit::singleline(&mut to).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut to, true));
                     widgets::hint(u, "References in the open scene are updated automatically.");
                     buttons(u, "Rename", !invalid && target != from)
                 });
@@ -562,10 +660,12 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 380.0,
                 |u| {
                     widgets::row(u, "Copies", |u| {
-                        u.add(
+                        let r = u.add(
                             egui::DragValue::new(&mut count)
                                 .range(1..=crate::core::MAX_ARRAY_COPIES),
-                        )
+                        );
+                        autofocus(u, &r, None);
+                        r
                     });
                     widgets::row(u, "Offset", |u| {
                         let mut v = Vec3::from_array(offset);
@@ -625,9 +725,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::FOLDER_PLUS,
                 360.0,
                 |u| {
-                    widgets::row(u, "Name", |u| {
-                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
                     buttons(u, "Create", !name.trim().is_empty() && !name.contains('/'))
                 },
             );
@@ -790,6 +888,37 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         },
                     );
                     c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
+                    c |= widgets::row_with_tip(
+                        u,
+                        "Click selects",
+                        Some(
+                            "Group first: a click on a part of a model, blockout or level folder selects the whole group; click again to drill down (Unity). Object: a click selects exactly the object under the cursor (Godot). Box selection selects whole groups in both.",
+                        ),
+                        |u| {
+                            let mut changed = false;
+                            for (direct, name) in [(false, "Group first"), (true, "Object")] {
+                                changed |= u
+                                    .radio_value(&mut ui.prefs.direct_pick, direct, name)
+                                    .changed();
+                            }
+                            changed
+                        },
+                    );
+                    c |= widgets::row_with_tip(
+                        u,
+                        "Handle size",
+                        Some("Size of the move/rotate/scale gizmo and the resize and blockout handles, and how close the mouse must be to grab them. Raise it on a touchpad or a small high-DPI screen."),
+                        |u| {
+                            u.add(
+                                egui::Slider::new(
+                                    &mut ui.prefs.handle_scale,
+                                    crate::gizmo::HANDLE_SCALE_RANGE,
+                                )
+                                .step_by(0.05),
+                            )
+                            .changed()
+                        },
+                    );
                     u.add_space(6.0);
                     u.label(RichText::new("Snapping").color(PALETTE.text_dim));
                     c |= widgets::f32_row(
@@ -1098,6 +1227,18 @@ mod tests {
         assert!(short < 120.0, "{short}");
         assert!(tall > short + 100.0, "{tall} vs {short}");
         assert!((again - short).abs() < 1.0, "{again} vs {short}");
+    }
+
+    #[test]
+    fn new_materials_default_to_the_materials_folder() {
+        assert_eq!(default_material_dir("assets/models"), "assets/materials");
+        assert_eq!(default_material_dir(""), "assets/materials");
+        assert_eq!(default_material_dir("art/Materials"), "art/Materials");
+        assert_eq!(
+            new_material_path(" assets/materials/ ", "Moss").unwrap(),
+            "assets/materials/Moss.material.ron"
+        );
+        assert!(new_material_path("../outside", "Moss").is_err());
     }
 
     #[test]

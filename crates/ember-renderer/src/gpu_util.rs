@@ -503,27 +503,52 @@ pub(crate) fn upload_rgba8(
     Ok(GpuTexture { texture, view })
 }
 
+/// WebGPU guarantees 16 sampled textures per shader stage.
+#[cfg(test)]
+pub(crate) const MAX_SAMPLED_TEXTURES: usize = 16;
+
+/// Sampled textures the forward (mesh) pipelines' layouts give the fragment stage:
+/// material group 1 and lighting group 2 (view group 0 and morph group 3 have none).
+/// Pinned, so a feature that adds one says so here: bump it when merging a branch that
+/// adds a forward texture (the decal array of r6-materials-vfx makes it 16, the limit).
+#[cfg(test)]
+pub(crate) const FORWARD_SAMPLED_TEXTURES: usize = 15;
+
+/// Sampled textures declared in `groups` by the WGSL `source` (bind group layouts are
+/// built from these declarations, so this is what a pipeline layout over those groups
+/// counts against the per-stage limit).
+#[cfg(test)]
+pub(crate) fn sampled_textures(source: &str, groups: &[u32]) -> usize {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains(": texture_") && !l.contains("texture_storage"))
+        .filter(|l| {
+            groups
+                .iter()
+                .any(|g| l.starts_with(&format!("@group({g})")))
+        })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// WebGPU guarantees 16 sampled textures per shader stage, and the forward shader is
-    /// the one close to it (the screen-space reflections' linear depth and the irradiance
-    /// probes are storage buffers for this reason). Every binding the forward shader
-    /// declares is in its pipeline layouts, so counting the declarations is enough.
+    /// The forward shader is the one close to the limit (the screen-space reflections'
+    /// linear depth and the irradiance probes are storage buffers for this reason). The
+    /// particle pipelines append to it with their own groups 1 and 3: see
+    /// `renderer::particles::tests`.
     #[test]
-    fn forward_shader_fits_the_sampled_texture_limit() {
+    fn forward_shader_uses_the_expected_sampled_textures() {
         let source = src::LIT.join("\n");
-        let sampled = source
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("@group(") && l.contains(": texture_"))
-            .filter(|l| !l.contains("texture_storage"))
-            .count();
-        assert!(
-            sampled <= 16,
-            "the forward shader declares {sampled} sampled textures (WebGPU allows 16)"
+        let sampled = sampled_textures(&source, &[0, 1, 2, 3]);
+        assert_eq!(
+            sampled, FORWARD_SAMPLED_TEXTURES,
+            "the forward shader declares {sampled} sampled textures: update \
+             FORWARD_SAMPLED_TEXTURES if that is intended"
         );
+        const { assert!(FORWARD_SAMPLED_TEXTURES <= MAX_SAMPLED_TEXTURES) };
     }
 
     #[test]

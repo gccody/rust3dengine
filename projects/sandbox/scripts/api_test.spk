@@ -228,6 +228,9 @@ fn on_start() {
     check(not world.find("No Such Entity").valid(), "world.find missing")
     check(world.find_all("pbr").len() >= 3, "world.find_all")
     check(world.count() > 5, "world.count")
+    // beginner gameplay (r6): the first entity with a tag
+    check(world.find_tagged("pbr") == world.find_all("pbr")[0], "world.find_tagged")
+    check(not world.find_tagged("no such tag").valid(), "world.find_tagged missing")
 
     // ---- spawning & components
     spawned = world.spawn_primitive("sphere", vec3(3, 5, 0))
@@ -1345,6 +1348,11 @@ fn lighting_checks() {
     panel.light_range = 9.0
     check(near(panel.light_range, 9.0), "area light_range")
     panel.light_range = 12.0
+    let panel_kelvin = panel.light_temperature
+    panel.light_temperature = 2700.0
+    check(near(panel.light_temperature, 2700.0), "area light_temperature")
+    panel.light_temperature = panel_kelvin
+    check(near(panel.light_temperature, panel_kelvin), "area light_temperature restored")
     let size = panel.area_light_size
     check(near(size.x, 2.4) and near(size.y, 0.8), "area_light_size")
     panel.area_light_size = vec2(-3.0, 1.0)

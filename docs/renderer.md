@@ -38,6 +38,8 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `DrawItem::deform`, `FrameDesc::{joint_matrices, morph_weights}` | Skinning palettes and morph-target weights of deformed draws (see *Skinning and morph targets*) |
 | `render_with_format(..)` | The same, for a target with another color format (pipelines are created on first use) |
 | `render_to_rgba(ctx, frame, w, h)` | Offscreen render and readback: tightly packed sRGB RGBA8 |
+| `frame_stats()` | `FrameStats { draw_calls, triangles, gpu_passes }` of the last frame (see *Frame statistics*) |
+| `set_gpu_timing(GpuTiming)` / `request_gpu_timing()` / `gpu_timing_active()` | GPU pass timing: off by default, on while asked for (see *Frame statistics*) |
 | `set_color_lut(ctx, Option<&ColorLut>)` | The 3D LUT of the color grading (`ColorLut::from_cube`, `from_strip_image`, `from_file_bytes`, `identity`) |
 | `FrameDesc::{sun, directional_lights, point_lights, spot_lights}` | Lights (see *Lights and shadows*) |
 | `FrameDesc::debug_view` | `DebugView` of this call (see *Debug views*); `DebugView::{ALL, name, from_name}` |
@@ -53,7 +55,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `depth_of_field_allocated()` | Whether the depth-of-field targets exist (they are created on first use) |
 | `FrameDesc::reflection_probes` | `ReflectionProbeDesc` volumes of this frame (box transform, capture position, box projection, blend distance, intensity, priority) |
 | `create_irradiance_volume(ctx, &IrradianceVolumeData)` / `destroy_irradiance_volume` / `is_irradiance_volume` / `irradiance_volume_counts` / `irradiance_volume_count` / `irradiance_volume_memory` | Upload a baked probe grid → `IrradianceVolumeHandle` (see *Indirect, area and volumetric lighting*) |
-| `start_irradiance_bake(..)` / `step_irradiance_bake(ctx, frame, max_probes)` / `irradiance_bake_progress` / `is_baking_irradiance` / `cancel_irradiance_bake` | Bake a volume over many calls without waiting on the GPU; `BakeStatus::Finished` carries the `IrradianceVolumeData` (`to_bytes` / `from_bytes`: the `.irradiance` file format) |
+| `start_irradiance_bake(..)` / `step_irradiance_bake(ctx, frame, max_probes)` / `step_irradiance_bake_faces(ctx, frame, max_faces)` / `irradiance_bake_progress` / `irradiance_bake_faces_done` / `is_baking_irradiance` / `cancel_irradiance_bake` | Bake a volume over many calls without waiting on the GPU; `BakeStatus::Finished` carries the `IrradianceVolumeData` (`to_bytes` / `from_bytes`: the `.irradiance` file format) |
 | `FrameDesc::{irradiance_volumes, area_lights}` | `IrradianceVolumeDesc` volumes (box transform, handle, blend distance, intensity, priority, normal bias) and `AreaLightDesc` rectangles and discs of this frame |
 | `RenderSettings::{volumetric_fog, ssr}` | `VolumetricFogSettings` and `ScreenSpaceReflectionSettings`, both off by default; `screen_effects_memory()` reports what they allocated |
 
@@ -212,7 +214,7 @@ The tonemap pass, in order: chromatic aberration (red/blue HDR samples offset ra
 exposure (`exposure × 2^(grading.exposure_compensation + camera.exposure_compensation)`, times
 `2^−EV` with eye adaptation) + bloom → white balance (von Kries in LMS from a white point
 shifted by `temperature`/`tint`, matrix built on the CPU, exact identity when neutral) →
-contrast (log space around 0.18) → saturation → ACES/AgX/clamp → lift/gamma/gain
+contrast (log space around 0.18) → saturation → tonemapper (see below) → lift/gamma/gain
 (`gain · (c + lift · (1 − c))`, then `c^(1/gamma)`, display-linear) → 3D LUT on sRGB-encoded
 values (`lut_strength` blend; an identity LUT is a no-op within 1/255, tested) → vignette
 (corners darkened by `vignette_intensity`, falloff width `vignette_smoothness`) → film grain
@@ -220,6 +222,23 @@ values (`lut_strength` blend; an identity LUT is a no-op within 1/255, tested) �
 files (sizes 2–65, `DOMAIN_MIN/MAX` honoured, values clamped to 0–1) or PNG/JPEG strips of
 `size² × size` pixels (red along x, green along y, blue selecting the slice) and are stored as a
 `Rgb10a2Unorm` 3D texture. `CameraDesc::grading` replaces the settings' grading for that view.
+
+### Tonemappers
+
+`Tonemapper::{Aces, AgX, HuePreserving, None}` (scene setting `environment.tonemapping`,
+`Tonemapping::{Aces, AgX, HuePreserving, None}`):
+
+| Tonemapper | Curve | Use |
+|------------|-------|-----|
+| `Aces` (default) | Stephen Hill's fitted ACES RRT+ODT, per channel | Filmic contrast. Bright saturated colours shift towards yellow/white (an orange emissive of 20 ends near-white) because every channel saturates on its own |
+| `AgX` | AgX base with the punchy look | Neutral highlights; saturated colours desaturate gracefully instead of skewing in hue |
+| `HuePreserving` | The ACES curve applied to the brightest channel, the colour scaled with it | Emissives, neon, fire and lasers keep their hue at any brightness; past a peak of 4 (exposed scene units) the colour blends at most half way towards white (`1 − e^−(peak−4)/64`) so extreme highlights still read as bright. Grey maps exactly like ACES |
+| `None` | Clamp | Unlit or UI-like looks, debugging |
+
+`color::hue_preserving_tonemap` and `color::aces_fitted` are CPU twins of the shader
+functions; a GPU test (`tests/tonemapping.rs`) renders an orange (20, 5, 0.5) emissive wall
+under ACES and hue-preserving tonemapping and checks the shader against the CPU reference.
+The editor's Tone Mapping section explains the trade-off next to the menu.
 
 ### Eye adaptation
 
@@ -273,13 +292,40 @@ adaptation +0.01 ms; MSAA 4× instead of FXAA +0.18 ms (3.52 ms in total).
 Lighting features, sandbox game camera at 1920×1080 on the same GPU (live frames waited for
 on the GPU, best of 10 interleaved rounds; `cargo test --release -p ember-runtime --test
 lighting_perf -- --ignored --nocapture`): 1.52 ms with all of them off; volumetric fog Low
-+0.16 ms, Medium +0.22 ms, High +0.44 ms; screen-space reflections Low +0.22 ms, Medium
-+0.26 ms, High +0.30 ms. The sandbox's area light and baked irradiance volume are part of
-the baseline (each costs a uniform or storage-buffer read per pixel). Baking the sandbox's
-4×2×4-probe volume with 2 bounces at 32² per face took 89 ms in 12 steps of the editor's
-8 ms budget (median step 6.7 ms, worst 18 ms: the first step compiles the capture
-pipelines). Expect several times these figures on integrated GPUs; both screen effects are
++0.15 ms, Medium +0.18 ms, High +0.27 ms (the capped 160 × 90 grid; 8-pixel tiles cost
++0.44 ms at this size); screen-space reflections Low +0.28 ms, Medium +0.23 ms, High
++0.32 ms (differences under 0.05 ms are noise). The sandbox's area light and baked
+irradiance volume are part of the baseline (each costs a uniform or storage-buffer read per
+pixel). Baking the sandbox's 4×2×4-probe volume with 2 bounces at 32² per face took 85 ms
+in 14 steps of the editor's 8 ms budget (median step 6.2 ms, worst 17 ms: the first step
+compiles the capture pipelines). Expect several times these figures on integrated GPUs; both screen effects are
 off by default.
+
+### Frame statistics
+
+`Renderer::frame_stats()` reports the last frame (reflection probe captures excluded):
+`draw_calls` and `triangles` count the mesh draws of the shadow, depth prepass, forward and
+outline passes (instances included; full-screen passes are not counted), and `gpu_passes`
+holds the GPU time of seven pass groups (`GPU_PASS_GROUPS`: shadows, depth prepass, ambient
+occlusion, opaque & transparent, particles, post (exposure, bloom, DoF), tone map & output).
+A pass added to `encode_passes` counts towards the group it is encoded in.
+
+Counting is always on (two atomic adds per draw). **GPU timing is off by default**, so a
+shipped game never pays for it: `set_gpu_timing(GpuTiming::On)` keeps it on (the editor does
+while its statistics overlay is shown), `request_gpu_timing()` turns it on for the next
+`GPU_TIMING_LEASE_FRAMES` (120) frames (the `render.stats` RPC), and `gpu_passes` is `None`
+while it is off. While on, a timestamp is written between the groups, the query set is
+resolved at the end of the frame into one of three readback buffers, mapped after the
+submission and read a frame or two later without waiting (`PollType::Poll`), so it never
+stalls the GPU.
+
+Timestamps need `TIMESTAMP_QUERY`, which the device requests when the adapter has it. With
+`TIMESTAMP_QUERY_INSIDE_ENCODERS` too they are written straight into the command encoder;
+without it (Apple's Metal samples only at pass boundaries) each mark is an empty compute pass
+whose `timestamp_writes` records when it begins. `GpuTiming::PassMarkers` forces that path so
+it is tested everywhere (`tests/frame_stats.rs` checks both paths measure non-zero time).
+Without `TIMESTAMP_QUERY`, `gpu_passes` stays `None`. The editor's statistics overlay and the
+`render.stats` RPC show these numbers.
 
 ### Transparency
 
@@ -401,17 +447,25 @@ The module docs of `lighting.rs` explain the choices; in short:
 
 - **Irradiance volumes.** An `IrradianceVolumeData` is a grid of up to 64 probes per axis
   (65,536 in all, 4 MiB), each four RGB L1 spherical-harmonic coefficients plus a validity
-  flag. Inside the volume's box (fading out over `blend_distance`) the forward shader
-  interpolates the surrounding valid probes, offset along the normal by `normal_bias` and
+  flag. Inside the volume's box, and fading out over `blend_distance` outside it, the
+  forward shader interpolates the surrounding valid probes, offset along the normal by `normal_bias` and
   weighted against probes behind the surface, and uses the result instead of the sky's
   diffuse light. The sky's specular light inside a volume is scaled by the volume's diffuse
-  brightness relative to the sky's, so a dark room does not mirror a bright sky. At most four
-  volumes shade a frame (`MAX_FRAME_VOLUMES`, ranked like reflection probes); a scene
-  without volumes binds a 256-byte placeholder and writes nothing per frame.
+  brightness relative to the sky's, so a dark room does not mirror a bright sky. The fade
+  lies outside the box (like post-process volumes) so that a box fitted to a room's
+  interior gives its walls and floor the full baked light: a fade inside the box would
+  bring the sky's light back onto exactly those surfaces. At most four volumes shade a
+  frame (`MAX_FRAME_VOLUMES`, ranked like reflection probes, by their box grown by the
+  blend distance); a scene without volumes binds a 256-byte placeholder and writes nothing
+  per frame. Reflection probe captures see the frame's volumes, so a probe in a baked room
+  reflects its walls as baked, not as the sky lights them.
 - **Baking.** `start_irradiance_bake` takes the volume's box, probe counts, bounces (1–4)
   and capture resolution (8–64 per cube face). Each `step_irradiance_bake` call renders the
   six faces of up to `max_probes` probes with the regular frame graph (shadows included,
-  screen effects off) and projects them onto spherical harmonics in a compute pass. The
+  screen effects off) and projects them onto spherical harmonics in a compute pass;
+  `step_irradiance_bake_faces` counts cube faces instead and may stop between the faces
+  of a probe, so a host can keep a step within its frame budget even when one probe (six
+  renders, each redrawing the shadow maps its view needs) costs more. The
   first bounce sees the volume black, so a closed room gets no sky light; each later bounce
   sees the previous one. Back faces of one-sided surfaces mark probes inside geometry as
   invalid. The result is read back with `map_async` and picked up by a later call: nothing
@@ -420,12 +474,31 @@ The module docs of `lighting.rs` explain the choices; in short:
 - **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
   range. Diffuse light is the exact form factor of the polygon (a disc is an octagon of the
   same area), integrated edge by edge and clipped at the shaded surface's horizon; specular
-  light uses the representative point on the shape nearest the reflection ray, with the GGX
-  lobe widened by the light's size and renormalised. `intensity` is the luminous intensity
-  straight in front of the light, like a point light's. At most 16 area lights shade a frame
-  (`MAX_AREA_LIGHTS`, those whose range comes closest to the camera). They cast no shadows.
+  light uses the representative point on the shape nearest the reflection ray, with the
+  material's own GGX lobe renormalised by the ratio of that lobe to the lobe widened by the
+  light's size (Karis), so a mirror shows the light at its true brightness. Each edge's
+  angle is `atan2` of the cross product whose length divides it, so thin strips and tiny
+  lights keep their energy (an `acos` of a clamped dot product over-counts short edges).
+  `intensity` is the luminous intensity straight in front of the light, like a point
+  light's; `range` is measured from the nearest point of the shape, so a long strip lights
+  its whole length. At most 16 area lights shade a frame (`MAX_AREA_LIGHTS`, those whose
+  reach, range plus half diagonal, comes closest to the camera). They cast no shadows.
 - **Volumetric fog.** A froxel grid (`quality`: 16-pixel tiles with 32 or 64 depth slices,
-  or 8-pixel tiles with 128) up to `distance` from the camera. One compute pass injects the
+  or 8-pixel tiles with 128) up to `distance` from the camera. The grid has at most
+  `MAX_FOG_TILES` (160 × 90) columns × rows: larger views get larger tiles, so memory and
+  cost stop growing with the resolution (High keeps its 8-pixel tiles up to 1280 × 720).
+  The three froxel volumes (two injection volumes for the temporal blend, the integrated
+  one) take 24 bytes per froxel, at most `LightingQuality::fog_memory_limit`:
+
+  | Quality | Grid (at most) | Memory (at most) |
+  |---------|----------------|------------------|
+  | Low | 160 × 90 × 32 | 10.5 MiB |
+  | Medium | 160 × 90 × 64 | 21.1 MiB |
+  | High | 160 × 90 × 128 | 42.2 MiB |
+
+  (Before the cap, 4K at High took 480 × 270 × 128, about 400 MiB.) The linear depth
+  buffer (4 bytes per pixel) and the reflection history (8 bytes per pixel plus mips) add
+  to this when the effects are on. One compute pass injects the
   density (with height falloff) and the light scattered towards the camera from the sun
   (through its cascaded shadows), the point and spot lights (through the local shadow atlas
   when they have a tile) and the ambient light, with a Henyey–Greenstein phase, jittered in
@@ -438,12 +511,16 @@ The module docs of `lighting.rs` explain the choices; in short:
   `max_distance`, `thickness` for hits) and read the hit from the previous frame's HDR
   image, reprojected; rougher surfaces read blurrier mips of it. Where the ray misses, the
   result fades to the reflection probes or the sky, also towards the screen edges, the end
-  of the ray and the roughness cut-off.
+  of the ray and the roughness cut-off. The steps are offset by a per-pixel noise that
+  stays fixed from frame to frame: the reflections are not accumulated over frames, so a
+  moving noise would make thin reflected objects flicker in a still image.
 - **Binding budget.** The forward shader's fragment stage may sample 16 textures (the
   WebGPU limit). These features add two (the fog volume and the reflection history, in the
   lighting group at bindings 13–19) for 15 in all; the irradiance probes and the linear
   depth (written by a small compute pass after the prepass) are storage buffers instead.
-  `gpu_util`'s `forward_shader_fits_the_sampled_texture_limit` test counts them.
+  `gpu_util::FORWARD_SAMPLED_TEXTURES` pins the count (a test compares it with the
+  shader's declarations, and another checks the particle pipelines, which share the
+  lighting group); a feature that adds a forward texture bumps it.
 - **Allocation.** The froxel textures, the linear depth buffer and the reflection history
   exist only while a view enables an effect; their pipelines compile on first use. Captures
   (reflection probes, bakes) and the data debug views skip both effects.
@@ -674,12 +751,15 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   `area_light` component (`shape`: `Rectangle` or `Disc`, `width`, `height`, `color`,
   `intensity`, `range`, `two_sided`, `use_temperature`, `temperature`; the light lies in the
   entity's XY plane, faces −Z, and the entity's scale sizes it). `LightingCache` uploads each
-  volume's file once (at most 4 MiB, reloaded when the file changes on disk, unused files
-  released when the world is replaced, a bad file reported once) and gathers the active
+  volume's file once (at most 4 MiB, reloaded when the file changes on disk, a bad file
+  reported once) and gathers the active
   volumes and area lights each frame; component queries visit only entities that have them,
-  so scenes without them pay nothing. `SceneRenderer::start_irradiance_bake` /
-  `step_irradiance_bake_within(budget)` bake one volume entity over frames: the number of
-  probes per step follows from the measured cost of the previous ones (at least one). The
+  so scenes without them pay nothing. A file no volume refers to any more (a re-bake, an
+  edited `data` path, a deleted volume) is released at the next frame, and a `data` path
+  that is not a valid project path is reported once, not every frame.
+  `SceneRenderer::start_irradiance_bake` / `step_irradiance_bake_within(budget)` bake one
+  volume entity over frames: the number of cube faces per step follows from the measured
+  cost of the previous ones (at least one face). The
   scene's `environment.volumetric_fog` and `environment.ssr` map onto the render settings.
 - Post-process volumes: a `post_process_volume` component (`global`, `size`,
   `blend_distance` in world units outside the box, `priority`, `weight`, `grading`,
@@ -862,7 +942,10 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   particles take no local light shadows.
 - Screen-space reflections only show what is on screen: off-screen and hidden objects fall
   back to the reflection probes or the sky, and the reflection fades at the screen edges.
-  They lag the image by one frame.
+  They lag the image by one frame. With volumetric fog on, the history they read already
+  has the fog composited, so a reflection seen through fog is fogged along the reflected
+  path and again along the view ray (slightly too hazy); capturing the history before
+  the fog would need the forward pass split in two.
 - Irradiance volumes are static: a bake sees the scene as it is, moving lights or objects do
   not update it, and dynamic objects receive but do not contribute bounce light. L1
   harmonics hold smooth light only; probes spaced wider than a wall is thick can leak light
@@ -870,7 +953,11 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 - Area lights cast no shadows and use a representative point for specular light instead of
   linearly transformed cosines, so large, close glossy highlights are slightly too round.
 - Volumetric fog ends at `distance` and has the froxel resolution: thin shafts blur at the
-  Low preset, and fast camera turns show brief ghosting from the temporal blend.
+  Low preset (and above 1280 × 720 at High, where the capped grid has larger tiles), and
+  fast camera turns show brief ghosting from the temporal blend.
+- An irradiance bake re-renders the shadow maps for every cube face it captures (the sun's
+  cascades are fitted to each face's view), so scenes with many shadowed lights bake
+  slowly; steps end between faces to keep the editor responsive.
 - Reflection probes are static captures: they update on load, when moved and on a bake, not
   when their surroundings change, and should not move at run time. At most 4 probes shade a
   frame, a capture sees other probes' areas lit by the sky, and captures use the culling and

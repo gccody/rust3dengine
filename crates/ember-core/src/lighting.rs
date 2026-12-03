@@ -67,8 +67,8 @@ pub struct IrradianceVolume {
     pub bounces: u32,
     /// Cube face size of each probe capture while baking (see [`BAKE_RESOLUTION_RANGE`]).
     pub resolution: u32,
-    /// Distance inside the box over which the volume fades in (world units, 0 = hard
-    /// edge).
+    /// Distance outside the box over which the volume's light fades out (world units,
+    /// 0 = hard edge). The box itself gets the full baked light.
     pub blend_distance: f32,
     /// Brightness multiplier of the baked light.
     pub intensity: f32,

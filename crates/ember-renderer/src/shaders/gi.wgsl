@@ -34,17 +34,19 @@ fn gi_probe(index: u32, n: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(max(irr, vec3<f32>(0.0)), c0.w);
 }
 
-// Weight of a volume at a world point: 0 outside its box, fading in over the blend distance.
+// Weight of a volume at a world point: 1 inside its box, fading to 0 over the blend
+// distance outside it. Fading outside (like post-process volumes) keeps the box's faces at
+// full weight, so the walls of a room the box is fitted to never get the sky's light back.
 fn gi_box_weight(v: GiVolume, local: vec3<f32>) -> f32 {
     let a = abs(local);
-    if any(a > vec3<f32>(1.0)) {
-        return 0.0;
-    }
-    if v.params.y <= 1e-5 {
+    if all(a <= vec3<f32>(1.0)) {
         return 1.0;
     }
-    let inside = (vec3<f32>(1.0) - a) * v.extents.xyz;
-    return clamp(min(inside.x, min(inside.y, inside.z)) / v.params.y, 0.0, 1.0);
+    if v.params.y <= 1e-5 {
+        return 0.0;
+    }
+    let outside = max(a - vec3<f32>(1.0), vec3<f32>(0.0)) * v.extents.xyz;
+    return clamp(1.0 - length(outside) / v.params.y, 0.0, 1.0);
 }
 
 // Interpolated light of one volume at `world_pos` with normal `n`: trilinear over the

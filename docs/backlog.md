@@ -76,6 +76,31 @@ file.
   file changed outside the editor gets a new thumbnail on the next repaint
   (within about a second of activity), not while the editor is idle.
 
+## Look-dev UI (r6)
+
+* A material dropped on a model in the viewport goes onto the mesh entity
+  under the cursor (all of its primitives); assigning one primitive's slot
+  still goes through the inspector's material slots.
+* Scene Settings "Paste settings" reads the editor's own clipboard (what
+  "Copy settings" put there in this session); the copy also goes to the
+  system clipboard, but text copied elsewhere is not read.
+* GPU pass timings are per pass group (seven groups), not per draw or per
+  shadow cascade; draw calls count mesh draws only. The marker-pass
+  fallback for devices without timestamps inside encoders (Metal) is
+  exercised on Vulkan by forcing it; it has not been run on a Mac.
+
+## Lighting (r6 review)
+
+* Screen-space reflections read a history captured after the volumetric fog
+  composite, so reflections seen through fog are fogged twice (slightly too
+  hazy). Capturing before the fog needs the forward pass split into an
+  opaque pass and a fog composite.
+* An irradiance bake re-renders the shadow maps for every cube face (the
+  sun's cascades are fitted to each face's view). Steps now end between
+  faces, so the editor stays within its budget per face, but scenes with
+  many shadowed lights still bake slowly; one set of view-independent
+  shadow maps per bake (or per probe) would make the faces cheap.
+
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:
@@ -102,6 +127,34 @@ Remaining after the r4-gameplay fixes:
 * Plain `cargo build --release` binaries still embed build-machine paths
   (crash reports scrub them at run time); `tools/build_dist.py` remaps them,
   stable cargo has no per-profile path trimming.
+
+## Beginner gameplay (r6 notes)
+
+* "The lava never fires" had two real causes, both now reported (inspector
+  in red, play-start console line, `triggers.check`): a trigger whose top is
+  within a character controller's 2 cm skin of the floor (flush or sunk; a
+  thin slab sticking out of the floor fires, only about 0.2 m of travel
+  later than a thick one), and a hazard or pickup waiting for a tag nobody
+  carries. The checks work on world-space bounding boxes: exact for
+  upright boxes, conservative for rotated or round colliders; "buried" is
+  only reported more than 2 cm inside an axis-aligned solid box. **Make it
+  reach up** stretches upright box triggers only (turned around Y is fine).
+  A floor made of a mesh collider is not seen by the checks.
+* The tag checks know the tags of the open world, the project's prefabs
+  and literal `add_tag("…")` calls of its scripts; a tag built at run time
+  from strings gives a warning that can be ignored. The play-mode hint of
+  the Hazard and Collectible templates is printed once per hazard or pickup
+  (the console's Collapse groups them).
+* The script checker's name and tag warnings read the project at most once
+  per editor write or every 5 seconds (files changed by other programs are
+  seen after that). Names built from strings at run time and glTF node
+  names of models spawned by a computed path give a warning that can be
+  ignored.
+* A character model on a rolling ball rolls with it; the Character
+  animation script is meant for character controllers (it reads a rigid
+  body's velocity but does not counter its spin).
+* The console's "Playing …" line is per voice start: a sound that starts
+  and finishes within one editor frame (under ~16 ms) is not reported.
 
 ## Engine (from merged branches' own notes)
 

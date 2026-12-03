@@ -427,8 +427,10 @@ fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_ro
         if gi_light.w > 0.0 {
             // Where the volume says little light arrives (indoors) the sky cannot be seen
             // in reflections either: scale the sky's specular by the same ratio.
+            // gi_light.rgb is already weighted by w (the blend below applies w once).
             let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
-            let ratio = clamp(dot(gi_light.rgb, lum) / max(dot(sky_irradiance, lum), 1e-4), 0.0, 1.0);
+            let volume_light = gi_light.rgb / max(gi_light.w, 1e-4);
+            let ratio = clamp(dot(volume_light, lum) / max(dot(sky_irradiance, lum), 1e-4), 0.0, 1.0);
             sky_radiance *= mix(1.0, ratio, gi_light.w);
         }
         radiance += remaining * sky_radiance;

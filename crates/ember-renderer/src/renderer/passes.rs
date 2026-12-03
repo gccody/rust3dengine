@@ -64,7 +64,25 @@ impl Renderer {
         let mut scratch = std::mem::take(&mut self.scratch);
         let plan = self.prepare_frame(ctx, frame, format, (width, height), samples, &mut scratch);
         self.ensure_lighting_groups(device);
+        // Statistics (probe captures are not the user's frame).
+        if !self.capturing {
+            self.sync_gpu_timer(ctx);
+        }
+        let timed = !self.capturing
+            && self.gpu_timer.as_mut().is_some_and(|t| {
+                t.collect(ctx);
+                t.begin(encoder)
+            });
+        if !self.capturing {
+            self.draw_counter.reset();
+        }
         self.encode_passes(encoder, &plan, &scratch, target);
+        if timed && let Some(t) = &mut self.gpu_timer {
+            t.end(encoder);
+        }
+        if !self.capturing {
+            self.last_counts = self.draw_counter.get();
+        }
         self.scratch = scratch;
         self.frame_index = self.frame_index.wrapping_add(1);
     }
@@ -1040,9 +1058,19 @@ impl Renderer {
         target: &wgpu::TextureView,
     ) {
         let targets = self.targets.as_ref().expect("targets created");
+        // GPU timing marks the end of each group of `stats::GPU_PASS_GROUPS`.
+        let mark = |encoder: &mut wgpu::CommandEncoder, group: usize| {
+            if let (false, Some(t)) = (self.capturing, &self.gpu_timer) {
+                t.mark(encoder, group);
+            }
+        };
         self.encode_shadows(encoder, plan, scratch);
+        mark(encoder, 0);
         self.encode_prepass(encoder, plan, scratch, targets);
+        mark(encoder, 1);
         self.encode_ssao(encoder, plan, targets);
+        mark(encoder, 2);
+        // The fog's compute passes count towards the forward group's GPU time.
         if let Some(lighting_group) = &self.lighting_group {
             self.encode_fx_pre(encoder, &plan.fx, targets, lighting_group);
         }
@@ -1055,10 +1083,12 @@ impl Renderer {
         {
             Self::encode_depth_resolve(&self.pipelines.resolve, encoder, targets, ms);
         }
+        mark(encoder, 3);
         if particles {
             self.encode_particles(encoder, targets);
         }
         self.encode_ssr_history(encoder, &plan.fx, targets);
+        mark(encoder, 4);
         if plan.auto_exposure {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("eye adaptation"),
@@ -1093,7 +1123,9 @@ impl Renderer {
                 clear,
             );
         }
+        mark(encoder, 5);
         self.encode_output(encoder, plan, targets, target);
+        mark(encoder, 6);
     }
 
     /// Particle billboards over the resolved HDR image, depth tested against (and fading
@@ -1656,6 +1688,9 @@ impl Renderer {
             0,
             batch.first..batch.first + batch.count,
         );
+        if !self.capturing {
+            self.draw_counter.add(mesh.index_count, batch.count);
+        }
     }
 
     /// Draws a batch's wireframe edge list (skipped until the edge list exists).

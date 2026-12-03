@@ -13,27 +13,44 @@ use ember_runtime::core::project::{ProjectManifest, create_project};
 use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
 use ember_runtime::core::{EntityId, Name, OutsideRefs, Transform, World};
 use ember_runtime::export::{ExportOptions, ExportReport, ExportTarget, export_game};
+use ember_runtime::export_zip::{ZipReport, default_zip_path, zip_export};
 use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
 use crate::history::{Change, History, Snapshot};
 use crate::selection::Selection;
 
+pub mod arrange;
 pub mod blockout;
+mod character_model;
 mod clipboard;
 pub mod debugger;
 mod disk_sync;
+mod effects;
+mod find_lint;
 mod gameplay;
+mod script_attach;
+mod sound_log;
+pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
 mod level;
 mod log_groups;
 mod organize;
+pub mod placement;
+pub mod playtest;
+pub mod trigger_check;
+pub use character_model::{
+    ANIMATION_SCRIPT, CHARACTER_MODEL_TAG, CharacterModel, ClipChoice, character_drop_target,
+};
 pub use disk_sync::DiskDiff;
 mod prefab_health;
 pub use prefab_health::PrefabProblem;
 mod prefabs;
+pub use prefabs::{is_numbered_copy, visible_overrides};
 mod preview;
 pub mod recovery;
+mod replace;
 mod search;
+pub mod trash;
 mod usages;
 pub mod viewport;
 
@@ -47,6 +64,7 @@ pub use level::{
 pub use log_groups::{LogGroup, entity_prefix, group_entries};
 pub use organize::{selection_center, unique_instance_name};
 pub use preview::{AUDIO_EXTENSIONS, MAX_PREVIEW_BYTES, PreviewState, is_audio_path};
+pub use replace::{MAX_REPLACE_FILES, ReplaceFile, ReplaceReport, ReplacedFile};
 pub use search::{
     MAX_FIND_RESULTS, MAX_QUERY_LEN, ScriptMatch, SearchOptions, find_matches, line_col,
     replace_all,
@@ -129,6 +147,10 @@ pub struct EditorCore {
     /// Content hash of the open document's file when it was last opened or
     /// saved by the editor (external-change detection).
     scene_hash: Option<u64>,
+    /// The document whose "Reload from disk" was undone: saving it
+    /// overwrites the version the reload had taken (see
+    /// [`EditorCore::save_overwrites_reload`]).
+    reload_undone: Option<String>,
     /// The last hash taken of the open document's file, with the time and
     /// size it was taken at (see `disk_sync`), so polling hashes a file
     /// again only when it changed.
@@ -164,6 +186,9 @@ pub struct EditorCore {
     prefabs: PrefabCache,
     /// The prefab open for editing (the scene waits inside).
     prefab_mode: Option<prefabs::PrefabMode>,
+    /// Where the viewport camera was when each prefab was last closed (this
+    /// session), so reopening one shows it as it was left.
+    prefab_views: BTreeMap<String, EditorCamera>,
     /// The open scene file's leading comments (kept when saving).
     scene_header: String,
     /// Script debugger settings saved with the project (breakpoints...).
@@ -184,6 +209,11 @@ pub struct EditorCore {
     probe_bakes: u64,
     /// The irradiance bake queue (see [`lighting`]).
     light_bake: lighting::LightBake,
+    /// Entity names and tags of the project's scenes, prefabs and scripts,
+    /// for the script checks and the trigger checks (see [`find_lint`]).
+    find_names: find_lint::NameIndex,
+    /// The game's sounds already reported in the console.
+    sound_watch: sound_log::SoundWatch,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -237,6 +267,7 @@ impl EditorCore {
             audio_enabled: true,
             play_saves: PlaySaves::default(),
             scene_hash: None,
+            reload_undone: None,
             disk_probe: Default::default(),
             file_moves: Vec::new(),
             recovery: recovery::RecoveryState::default(),
@@ -250,6 +281,7 @@ impl EditorCore {
             level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
             prefab_mode: None,
+            prefab_views: Default::default(),
             scene_header: String::new(),
             debug: DebugSettings::default(),
             debug_pauses: 0,
@@ -259,9 +291,12 @@ impl EditorCore {
             model_materials: Default::default(),
             probe_bakes: 0,
             light_bake: lighting::LightBake::default(),
+            find_names: find_lint::NameIndex::default(),
+            sound_watch: sound_log::SoundWatch::default(),
         };
         core.load_debug_settings();
         core.load_viewport_state();
+        core.purge_trash();
         let startup = core.manifest.startup_scene.clone();
         if core.assets.exists(&startup) {
             core.open_scene(&startup)?;
@@ -328,6 +363,11 @@ impl EditorCore {
                 .warn("editor", format!("{path}: prefab instance {root}: {e}"));
         }
         for w in warnings.into_iter().chain(self.prefabs.take_warnings()) {
+            self.log.warn("editor", format!("{path}: {w}"));
+        }
+        // A hand-edited file may hold parameters no edit could produce
+        // (NaN, an opening bigger than its wall).
+        for w in blockout::repair_pieces(&mut world) {
             self.log.warn("editor", format!("{path}: {w}"));
         }
         self.world = world;
@@ -583,7 +623,9 @@ impl EditorCore {
         let moved = self.history.undo_move();
         self.move_for_step(moved, "undo")?;
         let step = self.history.undo(&mut self.world, &mut self.settings);
-        Ok(self.finish_step(step))
+        let label = self.finish_step(step);
+        self.note_reload_step(label.as_deref(), true);
+        Ok(label)
     }
 
     /// Moves the file or folder of an undo/redo of a rename *before* the
@@ -596,8 +638,8 @@ impl EditorCore {
         let Some((from, to)) = moved else {
             return Ok(());
         };
-        let (_, from_full) = self.checked_asset_path(&from)?;
-        let (_, to_full) = self.checked_asset_path(&to)?;
+        let (_, from_full) = self.step_full_path(&from)?;
+        let (_, to_full) = self.step_full_path(&to)?;
         if std::fs::symlink_metadata(&from_full).is_err() {
             self.log.warn(
                 "editor",
@@ -611,7 +653,7 @@ impl EditorCore {
             .and_then(|()| std::fs::rename(&from_full, &to_full))
             .map_err(|e| {
                 EditorError::Io(format!(
-                    "cannot {what} the rename: moving `{from}` to `{to}` failed ({e}); nothing was changed"
+                    "cannot {what}: moving `{from}` to `{to}` failed ({e}); nothing was changed"
                 ))
             })?;
         // A model's import settings go with it, as they are now.
@@ -625,13 +667,18 @@ impl EditorCore {
         let Some((from, to)) = moved else {
             return Ok(());
         };
-        let (_, from_full) = self.checked_asset_path(&from)?;
-        let (_, to_full) = self.checked_asset_path(&to)?;
+        let (_, from_full) = self.step_full_path(&from)?;
+        let (_, to_full) = self.step_full_path(&to)?;
         if std::fs::symlink_metadata(&from_full).is_ok()
             && std::fs::symlink_metadata(&to_full).is_ok()
         {
+            if trash::is_trash_path(&from) {
+                return Err(EditorError::State(format!(
+                    "cannot {what}: the deleted `{to}` cannot come back because something new is at `{to}` now; rename or move it first, or copy what you need from `{from}` by hand"
+                )));
+            }
             return Err(EditorError::State(format!(
-                "cannot {what} the rename: `{from}` would move to `{to}`, but something else is there now; rename or move `{to}` first"
+                "cannot {what}: `{from}` would move to `{to}`, but something else is there now; rename or move `{to}` first"
             )));
         }
         Ok(())
@@ -652,7 +699,8 @@ impl EditorCore {
                 continue;
             }
             let result = match &f.contents {
-                Some(bytes) => write_project_file(&self.assets, &f.path, bytes),
+                Some(bytes) => write_project_file(&self.assets, &f.path, bytes)
+                    .map(|()| self.script_restored(&f.path, current.as_deref(), bytes)),
                 None => remove_project_file(&self.assets, &f.path),
             };
             if let Err(e) = result {
@@ -674,7 +722,11 @@ impl EditorCore {
             );
         }
         if let Some((from, to)) = &step.moved {
-            self.after_move(from, to);
+            if step.trash {
+                self.after_trash_move(from, to);
+            } else {
+                self.after_move(from, to);
+            }
         }
         if let Some(doc) = step.doc.clone() {
             self.set_doc_state(doc);
@@ -751,7 +803,9 @@ impl EditorCore {
         let moved = self.history.redo_move();
         self.move_for_step(moved, "redo")?;
         let step = self.history.redo(&mut self.world, &mut self.settings);
-        Ok(self.finish_step(step))
+        let label = self.finish_step(step);
+        self.note_reload_step(label.as_deref(), false);
+        Ok(label)
     }
 
     /// Creates an entity with a name, optional parent and transform.
@@ -1227,25 +1281,6 @@ impl EditorCore {
         changed
     }
 
-    /// Deletes an asset file (or a folder and everything in it).
-    pub fn delete_asset(&mut self, path: &str) -> EditorResult<()> {
-        let (normalized, full) = self.checked_asset_path(path)?;
-        let meta = std::fs::symlink_metadata(&full)
-            .map_err(|_| invalid(format!("`{normalized}` does not exist")))?;
-        if meta.is_dir() {
-            std::fs::remove_dir_all(&full)
-        } else {
-            std::fs::remove_file(&full)
-        }
-        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))?;
-        if meta.is_file() && is_model_path(&normalized) {
-            // The model's import settings mean nothing without it.
-            remove_project_file(&self.assets, &import::settings_path(&normalized))?;
-        }
-        self.log.info("editor", format!("deleted {normalized}"));
-        Ok(())
-    }
-
     /// Writes a text asset inside the project (creating directories).
     pub fn write_asset_text(&mut self, path: &str, text: &str) -> EditorResult<()> {
         self.write_asset_bytes(path, text.as_bytes())
@@ -1271,7 +1306,28 @@ impl EditorCore {
     /// name the engine never calls, for example). The script editor and
     /// `script.check` show these.
     pub fn lint_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
-        self.checker.lint_in(self.assets.as_ref(), path, source).1
+        let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
+        if module.is_some() {
+            diags.extend(self.project_lints(path, source));
+        }
+        diags
+    }
+
+    /// Warnings about a script that compiles which need the project to
+    /// find: a `world.find("Name")` that no scene or prefab has an entity
+    /// for (see [`find_lint`]).
+    pub(crate) fn project_lints(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
+        let mut worlds = vec![&self.world];
+        if let Some(play) = &self.play {
+            worlds.push(&play.sim.state.world);
+        }
+        find_lint::find_warnings(
+            &self.find_names,
+            self.assets.as_ref(),
+            &worlds,
+            path,
+            source,
+        )
     }
 
     /// Compiles every script in the project.
@@ -1407,6 +1463,13 @@ impl EditorCore {
 
     /// Enters play mode with a copy of the edited scene.
     pub fn start_play(&mut self) -> EditorResult<()> {
+        self.start_play_with(|_| {})
+    }
+
+    /// [`EditorCore::start_play`], calling `prepare` on the game's copy of
+    /// the scene before any script's `on_start` runs (Play From Here moves
+    /// the player there). Does nothing when already playing.
+    pub fn start_play_with(&mut self, prepare: impl FnOnce(&mut World)) -> EditorResult<()> {
         if self.play.is_some() {
             return Ok(());
         }
@@ -1438,11 +1501,16 @@ impl EditorCore {
                 .map_err(EditorError::State)?;
         }
         self.log.info("editor", "play mode started");
+        // A bake captures and saves the edited scene; the game's world must not receive it.
+        self.cancel_irradiance_bake_for("play mode started");
+        self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);
         self.configure_debugger(&mut sim);
+        prepare(&mut sim.state.world);
         sim.start();
         self.play_log_seq = 0;
+        self.sound_watch.reset();
         self.play = Some(PlayState { sim, paused: false });
         // `on_start` may already have stopped at a breakpoint.
         self.note_debug_pause(false);
@@ -1617,7 +1685,8 @@ impl EditorCore {
         Ok(())
     }
 
-    /// Copies new play-mode log entries into the editor log.
+    /// Copies new play-mode log entries into the editor log, plus a line per
+    /// sound the game started.
     fn pump_play_log(&mut self) {
         if let Some(play) = &self.play {
             for e in play.sim.state.log.since(self.play_log_seq) {
@@ -1625,6 +1694,7 @@ impl EditorCore {
                 self.log.push_quiet(e.level, e.source, e.message);
             }
         }
+        self.log_new_sounds();
     }
 
     /// Hot-reloads assets changed on disk: scripts (and sounds, models,
@@ -1684,6 +1754,22 @@ impl EditorCore {
         }
         Ok(report)
     }
+
+    /// Zips the game `report` describes (exported into `out_dir`) for
+    /// sharing, next to `out_dir` (see `ember_runtime::export_zip`).
+    pub fn zip_export(&mut self, report: &ExportReport, out_dir: &Path) -> EditorResult<ZipReport> {
+        let path = default_zip_path(report, out_dir);
+        let z = zip_export(report, &path).map_err(|e| EditorError::Io(e.to_string()))?;
+        self.log.info(
+            "editor",
+            format!(
+                "Created {} ({}); send this file to share the game",
+                z.path.display(),
+                ember_runtime::build_info::format_size(z.bytes)
+            ),
+        );
+        Ok(z)
+    }
 }
 
 mod animation;
@@ -1694,10 +1780,12 @@ pub use navigation::{NavBakeReport, default_navmesh_path};
 mod import;
 pub use import::{
     IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelImportSettings, UpAxis,
-    gltf_dependencies, is_import_settings, is_model_path,
+    default_import_dir, gltf_dependencies, is_import_settings, is_model_path,
 };
 mod materials;
-pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials};
+pub use materials::{
+    EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials, reset_asset_tint,
+};
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};
 pub mod lighting;
@@ -1781,13 +1869,16 @@ pub(crate) fn write_project_file(
             .map_err(|e| EditorError::Io(format!("{}: {e}", dir.display())))?;
     }
     // Atomic: a crash mid-save keeps the previous scene/script intact.
-    ember_runtime::core::fsutil::atomic_write(&full, bytes)
-        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))
+    let written = ember_runtime::core::fsutil::atomic_write(&full, bytes)
+        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())));
+    find_lint::project_files_changed();
+    written
 }
 
 /// Deletes a project file (missing files are fine).
 pub(crate) fn remove_project_file(assets: &FsAssetSource, path: &str) -> EditorResult<()> {
     let (_, full) = writable_path(assets, path)?;
+    find_lint::project_files_changed();
     match std::fs::remove_file(&full) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

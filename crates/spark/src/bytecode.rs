@@ -713,6 +713,11 @@ pub struct Module<C> {
     pub(crate) struct_types: Vec<Rc<StructType>>,
     /// Enum constructors used by `NewVariant`: type and tag.
     pub(crate) variant_ctors: Vec<(Rc<EnumType>, u32)>,
+    /// The script's constants by name (sorted; uses are inlined), so watch
+    /// expressions can read them.
+    pub(crate) consts: Vec<(String, Value)>,
+    /// The script's enum types by name (sorted), for watch expressions.
+    pub(crate) enums: Vec<Rc<EnumType>>,
     pub(crate) message_handler: Option<MessageHandler>,
     pub(crate) dependencies: Vec<Dependency>,
     pub(crate) fn_map: HashMap<String, u32>,

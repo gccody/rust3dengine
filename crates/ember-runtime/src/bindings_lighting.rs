@@ -45,14 +45,16 @@ fn finite(a: &[Value], i: usize, what: &str) -> Result<f32, String> {
     finite_f32(float(a, i)?, what)
 }
 
-/// Reads the area light of the live entity in argument 0.
+/// Reads the area light of the live entity in argument 0, as the renderer uses it
+/// (clamped to its documented ranges, so getters never return what a scene file or the
+/// inspector wrote out of range).
 fn area_light(s: &GameState, a: &[Value]) -> Result<(EntityId, AreaLight), String> {
     let id = entity(a, 0)?;
     alive(s, id)?;
     let light = s
         .world
         .get::<AreaLight>(id)
-        .map(|l| *l)
+        .map(|l| l.sanitized())
         .ok_or_else(|| format!("entity {id} has no area_light"))?;
     Ok((id, light))
 }
@@ -142,7 +144,7 @@ fn register_entities(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             alive(s, id)?;
             s.world
                 .get::<IrradianceVolume>(id)
-                .map(|v| f(v.intensity))
+                .map(|v| f(v.intensity_clamped()))
                 .ok_or_else(|| format!("entity {id} has no irradiance_volume"))
         },
         |s: &mut GameState, a: &[Value]| {

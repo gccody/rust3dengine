@@ -13,6 +13,7 @@ use super::methods::{
     MethodDoc, finite_param, from_editor, id_list, opt_bool, opt_id, param, req_id, vec3_param,
 };
 use super::server::RpcError;
+use crate::core::arrange::Arrange;
 use crate::core::{EditorCore, SurfaceHit, blockout};
 
 /// The level-design methods, in documentation order.
@@ -39,13 +40,23 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "level.blockout_create",
-        params: "blockout?: object ({shape: {Stairs: {steps, rise, run, width}}} or {shape: {Ramp: {angle_degrees, length, width, thickness}}}; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
+        params: "blockout?: object ({shape: {Stairs: {steps, rise, run, width}}}, {shape: {Ramp: {angle_degrees, length, width, thickness}}} or {shape: {Wall: {length, height, thickness, opening_width, opening_height, sill, offset}}}; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
         doc: "Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. One undo step. Returns {id, parts}.",
     },
     MethodDoc {
         name: "level.blockout_set",
         params: "id: int, blockout: object",
         doc: "Change a blockout piece's parameters and regenerate its parts (existing parts are reused; their material and collider settings carry over; untagged children are kept). One undo step. component.set/patch on `blockout` regenerate too. Returns {id, parts}.",
+    },
+    MethodDoc {
+        name: "level.arrange",
+        params: "ids: [int], op: \"align_x\"|\"align_y\"|\"align_z\"|\"distribute_x\"|\"distribute_y\"|\"distribute_z\"|\"snap_to_grid\"|\"align_to_surface\", step?: float (snap_to_grid; 1)",
+        doc: "Edit › Arrange: align the objects' origins on an axis to the first object's, space them evenly along an axis between the outermost two (order kept), round each origin (pivot) to the grid of `step`, or rest each object's lowest point on the surface under its pivot turned to its slope. Align and distribute need two objects. Objects move rigidly with their children. One undo step. Returns {moved}.",
+    },
+    MethodDoc {
+        name: "play.from_here",
+        params: "position?: [x,y,z] | origin: [x,y,z], direction: [x,y,z]",
+        doc: "Play From Here: start (or restart) play mode with the player standing on `position`, or on the surface the ray hits (as level.placement_point). The player is the first active entity tagged `player`, else the first with a CharacterController; it is moved before any `on_start` runs, and the edited scene is untouched. Returns {player: int | null, position: [x,y,z] | null} (the player's origin in the game).",
     },
     MethodDoc {
         name: "entity.duplicate_array",
@@ -178,6 +189,39 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 blockout_param(p)?.ok_or_else(|| RpcError::invalid_params("missing `blockout`"))?;
             core.set_blockout(id, b.shape).map_err(from_editor)?;
             Ok(piece_json(core, id))
+        })(),
+        "level.arrange" => (|| {
+            let ids = id_list(p, "ids")?;
+            let op = param(p, "op")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("missing string parameter `op`"))?;
+            let step = finite_param(p, "step")?;
+            let op = Arrange::from_name(op, step)
+                .ok_or_else(|| RpcError::invalid_params(format!("unknown arrange op `{op}`")))?;
+            let moved = core.arrange(&ids, op).map_err(from_editor)?;
+            Ok(json!({ "moved": moved }))
+        })(),
+        "play.from_here" => (|| {
+            let spot = match vec3_param(p, "position")? {
+                Some(v) => finite3(v, "position")?,
+                None => {
+                    let origin = req_vec3(p, "origin").map_err(|_| {
+                        RpcError::invalid_params("give `position` or `origin` and `direction`")
+                    })?;
+                    let dir = req_vec3(p, "direction")?;
+                    core.placement_point(origin, dir, None, &[])
+                        .map_err(from_editor)?
+                        .point
+                }
+            };
+            let player = core.start_play_from(spot).map_err(from_editor)?;
+            let position = player.map(|id| {
+                core.active_world()
+                    .global_transform(id)
+                    .translation()
+                    .to_array()
+            });
+            Ok(json!({ "player": player.map(|id| id.0), "position": position }))
         })(),
         "entity.duplicate_array" => (|| {
             let ids = id_list(p, "ids")?;

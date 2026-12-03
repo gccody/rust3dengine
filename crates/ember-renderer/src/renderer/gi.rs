@@ -153,6 +153,9 @@ struct BakeJob {
     bounce: u32,
     /// Next probe of the current bounce.
     next: u32,
+    /// Faces of probe `next` already captured (into `faces`): steps end between faces,
+    /// so one step can stay within a frame's budget even when a whole probe cannot.
+    face: u32,
     /// Ping-pong probe buffers: bounce `b` reads `buffers[b % 2]` and writes the other.
     buffers: [wgpu::Buffer; 2],
     faces: wgpu::Texture,
@@ -174,6 +177,12 @@ struct PendingReadback {
 impl BakeJob {
     fn total(&self) -> u32 {
         self.positions.len() as u32 * self.bounces
+    }
+
+    /// Cube faces captured so far (six per probe and bounce).
+    fn faces_done(&self) -> u64 {
+        let per_bounce = self.positions.len() as u64;
+        (u64::from(self.bounce) * per_bounce + u64::from(self.next)) * 6 + u64::from(self.face)
     }
 
     fn progress(&self) -> BakeProgress {
@@ -423,6 +432,7 @@ impl Renderer {
             bounces,
             bounce: 0,
             next: 0,
+            face: 0,
             buffers,
             faces,
             params,
@@ -448,6 +458,13 @@ impl Renderer {
         self.gi.bake.as_ref().map(BakeJob::progress)
     }
 
+    /// Cube faces the running bake has captured (six per probe capture): the unit of
+    /// [`Self::step_irradiance_bake_faces`], for hosts that size steps by measured time.
+    #[must_use]
+    pub fn irradiance_bake_faces_done(&self) -> Option<u64> {
+        self.gi.bake.as_ref().map(BakeJob::faces_done)
+    }
+
     /// Abandons the running bake. Returns `false` if none was running.
     pub fn cancel_irradiance_bake(&mut self) -> bool {
         self.gi.bake.take().is_some()
@@ -464,7 +481,19 @@ impl Renderer {
         frame: &FrameDesc<'_>,
         max_probes: u32,
     ) -> Result<BakeStatus, RenderError> {
-        self.advance_bake(ctx, frame, max_probes, false)
+        self.advance_bake(ctx, frame, max_probes.max(1).saturating_mul(6), false)
+    }
+
+    /// [`Self::step_irradiance_bake`] by up to `max_faces` cube faces (at least one): a
+    /// probe capture spans steps, so a host can keep each step within a frame budget in
+    /// scenes where a whole probe (six shadowed renders) costs more than the budget.
+    pub fn step_irradiance_bake_faces(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        max_faces: u32,
+    ) -> Result<BakeStatus, RenderError> {
+        self.advance_bake(ctx, frame, max_faces.max(1), false)
     }
 
     /// Runs the bake to the end and waits for the result (for tools, tests and headless
@@ -491,7 +520,7 @@ impl Renderer {
         &mut self,
         ctx: &GpuContext,
         frame: &FrameDesc<'_>,
-        max_probes: u32,
+        max_faces: u32,
         wait: bool,
     ) -> Result<BakeStatus, RenderError> {
         let Some(job) = self.gi.bake.take() else {
@@ -501,19 +530,26 @@ impl Renderer {
             return self.poll_bake(ctx, job, wait);
         }
         let mut job = job;
-        let mut budget = max_probes.max(1);
+        let mut budget = max_faces.max(1);
         let saved = self.begin_capture();
         while budget > 0 && job.bounce < job.bounces {
             let source = &job.buffers[(job.bounce % 2) as usize];
             self.gi.capture = Some((source.clone(), job.volume));
             self.lighting_group = None;
             let position = job.positions[job.next as usize];
-            for face in 0..6 {
+            while budget > 0 && job.face < 6 {
+                let face = job.face as usize;
                 self.capture_face(ctx, frame, &job.settings, position, face, &job.faces);
+                job.face += 1;
+                budget -= 1;
             }
             self.gi.capture = None;
+            if job.face < 6 {
+                // The budget ran out mid-probe: the next step captures the rest.
+                break;
+            }
             self.project_probe(ctx, &job);
-            budget -= 1;
+            job.face = 0;
             job.next += 1;
             if job.next as usize == job.positions.len() {
                 job.next = 0;

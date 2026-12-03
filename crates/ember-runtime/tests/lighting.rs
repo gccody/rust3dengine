@@ -2,19 +2,24 @@
 //! `SceneRenderer`: an irradiance volume entity baked over several steps, saved, loaded
 //! from its file and reloaded when the file changes; area light entities (and their
 //! activation); volumetric fog and screen-space reflections from the scene environment.
-//! Skips without a GPU adapter.
+//! GPU tests skip without a GPU adapter; the Spark bindings' error paths run without one.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use ember_runtime::core::assets::FsAssetSource;
+use ember_runtime::audio::Audio;
+use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::{Quat, Vec3, Vec4};
 use ember_runtime::core::lighting::{AreaLight, IrradianceVolume};
-use ember_runtime::core::scene::SceneSettings;
+use ember_runtime::core::lookdev::SpotLight;
+use ember_runtime::core::pak::{PakAssetSource, PakWriter};
+use ember_runtime::core::project::SimulationSettings;
+use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::core::{
-    EntityId, Inactive, Material, MeshRenderer, Primitive, Transform, World,
+    EntityId, Inactive, Material, MeshRenderer, Primitive, Script, Transform, World,
 };
 use ember_runtime::render::SceneRenderer;
 use ember_runtime::renderer::{BakeStatus, CameraDesc, GpuContext, IrradianceVolumeData, wgpu};
+use ember_runtime::{LogLevel, Simulation};
 
 const SIZE: u32 = 64;
 
@@ -287,7 +292,8 @@ fn baked_volume_entities_light_the_room_from_their_file() {
     );
     assert!(green_px.y > green_px.x + 10.0, "reloaded: {green_px}");
 
-    // A broken file is reported once and ignored.
+    // A broken file is reported once and ignored; the file nothing references any
+    // more leaves the GPU at once (review E10), not only when the world is replaced.
     std::fs::write(dir.path().join("scenes/bad.irradiance"), b"nope").unwrap();
     world.get_mut::<IrradianceVolume>(volume).unwrap().data = Some("scenes/bad.irradiance".into());
     shoot(
@@ -297,6 +303,11 @@ fn baked_volume_entities_light_the_room_from_their_file() {
         &settings,
         &assets,
         ceiling_camera(),
+    );
+    assert_eq!(
+        renderer.irradiance_volume_count(),
+        0,
+        "the old bake is freed"
     );
     let errors = renderer.take_errors();
     assert!(
@@ -312,6 +323,27 @@ fn baked_volume_entities_light_the_room_from_their_file() {
         ceiling_camera(),
     );
     assert!(renderer.take_errors().is_empty(), "reported once");
+
+    // So is a path outside the project, frame after frame (review E3: the errors are
+    // taken every frame, so remembering the message is not enough).
+    world.get_mut::<IrradianceVolume>(volume).unwrap().data = Some("../escape.irradiance".into());
+    let mut reports = 0;
+    for _ in 0..3 {
+        shoot(
+            &mut renderer,
+            &ctx,
+            &world,
+            &settings,
+            &assets,
+            ceiling_camera(),
+        );
+        reports += renderer
+            .take_errors()
+            .iter()
+            .filter(|e| e.contains("escape.irradiance"))
+            .count();
+    }
+    assert_eq!(reports, 1, "an invalid path is reported once");
 }
 
 #[test]
@@ -529,4 +561,177 @@ fn scene_environment_turns_on_volumetric_fog_and_reflections() {
     let mapped = ember_runtime::render::render_settings(&settings.environment);
     assert!(mapped.ssr.enabled && !mapped.volumetric_fog.enabled);
     shoot(&mut renderer, &ctx, &world, &settings, &assets, camera);
+}
+
+/// Runs one frame of a scene where each `(name, script, area light?)` entity runs its
+/// script once; returns the simulation and the logged errors.
+fn run_scripts(entities: &[(&str, &str, bool)]) -> (Simulation, Vec<String>) {
+    let mut w = PakWriter::new();
+    let mut world = World::new();
+    for (i, (name, src, area)) in entities.iter().enumerate() {
+        let path = format!("scripts/s{i}.spk");
+        w.add(&path, format!("fn on_start() {{\n{src}\n}}\n").into_bytes())
+            .unwrap();
+        let id = world.spawn_named(*name);
+        world.insert(id, Script::new(&path)).unwrap();
+        if *area {
+            world.insert(id, AreaLight::default()).unwrap();
+        }
+    }
+    let assets: Arc<dyn AssetSource> = Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap());
+    let scene = SceneFile::from_world(&world, "Bindings", SceneSettings::default());
+    let mut sim = Simulation::new(
+        &scene,
+        assets,
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    sim.start();
+    sim.step_frames(2, 1.0 / 60.0);
+    let errors = sim
+        .state
+        .log
+        .entries()
+        .filter(|e| e.level == LogLevel::Error)
+        .map(|e| e.message.clone())
+        .collect();
+    (sim, errors)
+}
+
+#[test]
+fn lighting_bindings_refuse_bad_names_wrong_components_and_nan() {
+    let cases = [
+        (
+            "env.set_ssr_quality(\"ultra\")",
+            false,
+            "unknown quality `ultra`",
+        ),
+        (
+            "env.set_volumetric_fog_quality(\"best\")",
+            false,
+            "unknown quality `best`",
+        ),
+        (
+            "self.area_light_shape = \"triangle\"",
+            true,
+            "unknown area light shape",
+        ),
+        ("let s = self.area_light_size", false, "has no area_light"),
+        (
+            "self.irradiance_intensity = 2.0",
+            false,
+            "has no irradiance_volume",
+        ),
+        (
+            "self.area_light_size = vec2(0.0 / 0.0, 1.0)",
+            true,
+            "must be finite",
+        ),
+        ("self.light_temperature = 3000.0", false, "has no light"),
+    ];
+    for (src, area, expected) in cases {
+        let (_, errors) = run_scripts(&[("E", src, area)]);
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{src}: expected `{expected}` in {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn area_lights_take_a_temperature() {
+    // Review E9: `light_temperature` reaches area lights.
+    let (sim, errors) = run_scripts(&[(
+        "Panel",
+        "self.light_temperature = 2700.0\n\
+         if self.light_temperature != 2700.0 { self.light_temperature = 0.0 }",
+        true,
+    )]);
+    assert!(errors.is_empty(), "{errors:?}");
+    let world = &sim.state.world;
+    let id = world.find_by_name("Panel").unwrap();
+    let light = *world.get::<AreaLight>(id).unwrap();
+    assert!(light.use_temperature);
+    assert_eq!(light.temperature, 2700.0);
+}
+
+#[test]
+fn light_getters_read_what_the_setters_write_and_the_renderer_uses() {
+    // Review E10: with a spot and an area light on one entity, the setter used to write
+    // the area light while the getter read the spot; and getters returned values out of
+    // their documented ranges.
+    let mut w = PakWriter::new();
+    w.add(
+        "scripts/range.spk",
+        b"fn on_start() {\n self.light_range = 3.0\n if self.light_range != 3.0 { self.light_range = 99.0 }\n}\n".to_vec(),
+    )
+    .unwrap();
+    // A wrong value makes the script read a component the entity lacks: an error.
+    w.add(
+        "scripts/clamped.spk",
+        b"fn on_start() {\n if self.area_light_size.x != 4.0 { let a = self.irradiance_intensity }\n}\n".to_vec(),
+    )
+    .unwrap();
+    w.add(
+        "scripts/intensity.spk",
+        b"fn on_start() {\n if self.irradiance_intensity != 64.0 { let a = self.area_light_size }\n}\n".to_vec(),
+    )
+    .unwrap();
+    let mut world = World::new();
+    let id = world.spawn_named("Both");
+    world.insert(id, Script::new("scripts/range.spk")).unwrap();
+    world.insert(id, SpotLight::default()).unwrap();
+    world.insert(id, AreaLight::default()).unwrap();
+    let wide = world.spawn_named("Wide");
+    world
+        .insert(wide, Script::new("scripts/clamped.spk"))
+        .unwrap();
+    world
+        .insert(
+            wide,
+            AreaLight {
+                width: -4.0,
+                ..AreaLight::default()
+            },
+        )
+        .unwrap();
+    let bright = world.spawn_named("Bright");
+    world
+        .insert(bright, Script::new("scripts/intensity.spk"))
+        .unwrap();
+    world
+        .insert(
+            bright,
+            IrradianceVolume {
+                intensity: 1000.0,
+                ..IrradianceVolume::default()
+            },
+        )
+        .unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap());
+    let scene = SceneFile::from_world(&world, "Range", SceneSettings::default());
+    let mut sim = Simulation::new(
+        &scene,
+        assets,
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    sim.start();
+    sim.step_frames(2, 1.0 / 60.0);
+    let errors: Vec<String> = sim
+        .state
+        .log
+        .entries()
+        .filter(|e| e.level == LogLevel::Error)
+        .map(|e| e.message.clone())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let world = &sim.state.world;
+    assert_eq!(world.get::<SpotLight>(id).unwrap().range, 3.0);
+    assert_eq!(
+        world.get::<AreaLight>(id).unwrap().range,
+        AreaLight::default().range
+    );
 }

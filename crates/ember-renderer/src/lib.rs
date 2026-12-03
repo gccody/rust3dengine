@@ -51,7 +51,10 @@ pub use glam;
 pub use ibl::EnvironmentOptions;
 pub use image_data::ProceduralSky;
 pub use lut::ColorLut;
-pub use renderer::{ImportedModel, ImportedNode, Renderer, srgb_to_linear};
+pub use renderer::{
+    FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming, ImportedModel, ImportedNode,
+    PassTiming, Renderer, srgb_to_linear,
+};
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
 /// Re-export of the wgpu version the renderer is built against.
 pub use wgpu;
@@ -65,8 +68,8 @@ pub use frame::{
 };
 pub use lighting::{
     AreaLightDesc, AreaLightShape, BakeProgress, BakeStatus, IrradianceBakeSettings,
-    IrradianceVolumeData, IrradianceVolumeDesc, IrradianceVolumeHandle, LightingQuality, ProbeSh,
-    ScreenSpaceReflectionSettings, VolumetricFogSettings,
+    IrradianceVolumeData, IrradianceVolumeDesc, IrradianceVolumeHandle, LightingQuality,
+    MAX_FOG_TILES, ProbeSh, ScreenSpaceReflectionSettings, VolumetricFogSettings,
 };
 pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
 pub use particles::{MAX_SOFT_DISTANCE, ParticleBatch, ParticleBlendMode, ParticleInstance};

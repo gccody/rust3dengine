@@ -205,6 +205,7 @@ fn documentation_examples_compile() {
     for doc in [
         "README.md",
         "docs/scripting-api.md",
+        "docs/sound.md",
         ".claude/skills/spark-scripting/SKILL.md",
     ] {
         checked += compile_doc_snippets(&runtime, doc);

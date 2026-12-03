@@ -32,7 +32,10 @@ use crate::lighting_uniforms::{AreaUniform, GpuAreaLight, ScreenFxUniform, VfogU
 use crate::math::Frustum;
 use crate::pipelines::storage_rw_entry;
 use crate::targets::{FxTargets, HistoryChain, Targets};
-use crate::uniforms::{MAX_HALF, clamp_radiance};
+use crate::uniforms::MAX_HALF;
+
+/// Largest radiance of an area light (f32-safe through the shading products).
+const MAX_AREA_RADIANCE: f32 = 1e12;
 
 /// Most mip levels of the reflection history.
 const HISTORY_MIPS: u32 = 5;
@@ -421,7 +424,7 @@ impl FogVolume {
 }
 
 /// Froxel grid of a `width × height` view: `(columns, rows, slices)` and the tile size,
-/// within the device's 3D texture limit.
+/// within the device's 3D texture limit and [`crate::lighting::MAX_FOG_TILES`].
 pub(super) fn fog_grid(
     width: u32,
     height: u32,
@@ -431,10 +434,16 @@ pub(super) fn fog_grid(
     let (tile, slices) = quality.froxels();
     let max = max_3d.max(1);
     // Larger tiles if the view is wider than the limit allows at this tile size.
-    let tile = tile
+    let mut tile = tile
         .max(width.div_ceil(max))
         .max(height.div_ceil(max))
         .max(1);
+    // And if it has more tiles than the cap: memory and cost stop growing with the
+    // resolution (a 4K view gets the grid of a smaller one, with larger tiles).
+    let tiles = |t: u32| u64::from(width.div_ceil(t)) * u64::from(height.div_ceil(t));
+    while tiles(tile) > u64::from(crate::lighting::MAX_FOG_TILES) {
+        tile += 1;
+    }
     (
         [
             width.div_ceil(tile).clamp(1, max),
@@ -458,8 +467,11 @@ pub(super) fn area_uniform(
         .enumerate()
         .filter_map(|(i, l)| {
             let gpu = gpu_area_light(l)?;
-            visible(l.position, l.range).then(|| {
-                let d = (l.position - eye).length() - l.range;
+            // The range is measured from the nearest point of the shape: the light
+            // reaches its range plus its half diagonal from its centre.
+            let reach = l.range + 0.5 * l.width.hypot(l.height);
+            visible(l.position, reach).then(|| {
+                let d = (l.position - eye).length() - reach;
                 (d, i, gpu)
             })
         })
@@ -493,7 +505,12 @@ fn gpu_area_light(l: &AreaLightDesc) -> Option<GpuAreaLight> {
     if area <= 1e-8 || l.color.max_element() <= 0.0 {
         return None;
     }
-    let radiance = clamp_radiance(l.color.max(Vec3::ZERO) * (l.intensity / area));
+    // Radiance is intensity over area: a small light's is far beyond the half-float range
+    // of the HDR targets, but only its product with the light's (equally small) solid
+    // angle reaches a target, and the shader clamps that. Clamping the radiance itself to
+    // the half-float range would dim every light smaller than a few centimetres.
+    let radiance =
+        (l.color.max(Vec3::ZERO) * (l.intensity / area)).min(Vec3::splat(MAX_AREA_RADIANCE));
     Some(GpuAreaLight {
         position_range: l.position.extend(l.range.min(1e5)).to_array(),
         right: (right * (l.width * 0.5))
@@ -716,7 +733,9 @@ impl Renderer {
                 ssr_settings.quality.reflection_steps() as f32,
                 finite_or(ssr_settings.intensity, 1.0).clamp(0.0, 1.0),
                 (history_mips.saturating_sub(1)) as f32,
-                (frame_number % 64) as f32 * 7.0,
+                // A fixed per-pixel noise: the reflections are not accumulated over
+                // frames, so a noise that moved every frame would make them flicker.
+                0.0,
             ];
         }
         let mut plan = FxPlan {
@@ -1096,5 +1115,39 @@ mod tests {
         let (grid, tile) = fog_grid(4096, 100, LightingQuality::High, 256);
         assert_eq!(tile, 16);
         assert!(grid[0] <= 256 && grid[2] <= 256);
+    }
+
+    #[test]
+    fn the_fog_grid_is_capped_so_large_views_cost_no_more_memory() {
+        // Review R6: 4K High used to allocate a 480 × 270 × 128 grid (about 400 MiB).
+        let cap = u64::from(crate::lighting::MAX_FOG_TILES);
+        for quality in LightingQuality::ALL {
+            let (tile, slices) = quality.froxels();
+            for (w, h) in [
+                (1280, 720),
+                (1920, 1080),
+                (2560, 1440),
+                (3840, 2160),
+                (7680, 4320),
+            ] {
+                let (grid, t) = fog_grid(w, h, quality, 2048);
+                assert!(t >= tile);
+                assert!(
+                    u64::from(grid[0]) * u64::from(grid[1]) <= cap,
+                    "{quality:?} {w}x{h}"
+                );
+                assert_eq!(grid[2], slices);
+                let bytes = u64::from(grid[0]) * u64::from(grid[1]) * u64::from(grid[2]) * 24;
+                assert!(bytes <= quality.fog_memory_limit(), "{quality:?} {w}x{h}");
+            }
+        }
+        // Up to 720p High keeps its 8 px tiles.
+        assert_eq!(
+            fog_grid(1280, 720, LightingQuality::High, 2048),
+            ([160, 90, 128], 8)
+        );
+        let (grid, _) = fog_grid(3840, 2160, LightingQuality::High, 2048);
+        assert_eq!(grid, [160, 90, 128]);
+        assert!(LightingQuality::High.fog_memory_limit() < 43 << 20);
     }
 }

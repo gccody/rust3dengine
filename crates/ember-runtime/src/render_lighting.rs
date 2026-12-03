@@ -19,7 +19,7 @@
 //! only visit entities that have the component; a scene without them pays nothing else.
 //! The fog and reflection passes are skipped entirely while disabled.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use ember_core::assets::{AssetSource, normalize_path};
@@ -252,10 +252,12 @@ struct CachedVolume {
 #[derive(Debug, Default)]
 pub struct LightingCache {
     volumes: BTreeMap<String, CachedVolume>,
-    world_generation: Option<u64>,
     descs: Vec<IrradianceVolumeDesc>,
     area_lights: Vec<AreaLightDesc>,
     errors: Vec<String>,
+    /// `data` paths that are not valid project paths, as written (reported once, and
+    /// again only after no volume used them for a frame).
+    bad_paths: BTreeSet<String>,
 }
 
 impl LightingCache {
@@ -332,10 +334,7 @@ impl LightingCache {
         }
         self.descs.clear();
         let volumes = gather_volumes(world);
-        if self.world_generation != Some(world.generation()) {
-            self.world_generation = Some(world.generation());
-            self.evict_unused(renderer, world);
-        }
+        self.evict_unused(renderer, world);
         for entity in volumes {
             let Some(path) = entity.volume.data.as_deref().filter(|p| !p.is_empty()) else {
                 continue;
@@ -363,21 +362,30 @@ impl LightingCache {
         }
     }
 
-    /// Frees volumes no entity of `world` references (active or not).
+    /// Frees the volumes no entity of `world` references any more (active or not, so
+    /// switching a volume off and on does not upload it again), as soon as the last
+    /// reference goes: a re-bake, an edited `data` path or a deleted volume does not
+    /// keep the old probes on the GPU. Checked every frame; scenes have few volumes.
     fn evict_unused(&mut self, renderer: &mut Renderer, world: &World) {
-        if self.volumes.is_empty() {
+        if self.volumes.is_empty() && self.bad_paths.is_empty() {
             return;
         }
-        let used: Vec<String> = world
-            .ecs()
-            .query::<&IrradianceVolume>()
-            .iter()
-            .filter_map(|v| v.data.as_deref().and_then(|p| normalize_path(p).ok()))
-            .collect();
+        let mut used = BTreeSet::new();
+        let mut raw = BTreeSet::new();
+        for v in world.ecs().query::<&IrradianceVolume>().iter() {
+            if let Some(p) = v.data.as_deref() {
+                if let Ok(key) = normalize_path(p) {
+                    used.insert(key);
+                } else {
+                    raw.insert(p.to_owned());
+                }
+            }
+        }
+        self.bad_paths.retain(|p| raw.contains(p));
         let unused: Vec<String> = self
             .volumes
             .keys()
-            .filter(|p| !used.contains(p))
+            .filter(|p| !used.contains(*p))
             .cloned()
             .collect();
         for path in unused {
@@ -385,6 +393,12 @@ impl LightingCache {
                 renderer.destroy_irradiance_volume(h);
             }
         }
+    }
+
+    /// Number of volume files the cache holds (uploaded or failed).
+    #[must_use]
+    pub fn cached_volume_count(&self) -> usize {
+        self.volumes.len()
     }
 
     /// The uploaded volume of file `path`, loading it on first use.
@@ -398,9 +412,9 @@ impl LightingCache {
         let key = match normalize_path(path) {
             Ok(k) => k,
             Err(e) => {
-                let message = format!("irradiance volume {path}: {e}");
-                if !self.errors.contains(&message) {
-                    self.errors.push(message);
+                // Reported once: `take_errors` empties the list every frame.
+                if self.bad_paths.insert(path.to_owned()) {
+                    self.errors.push(format!("irradiance volume {path}: {e}"));
                 }
                 return None;
             }
@@ -435,36 +449,38 @@ fn renderer_counts(renderer: &Renderer, handle: IrradianceVolumeHandle) -> Optio
 pub struct IrradianceBaker {
     /// The entity being baked.
     entity: Option<EntityId>,
-    /// Smoothed CPU time of one probe capture (see [`Self::probes_within`]).
-    probe_cost: Option<Duration>,
+    /// Smoothed CPU time of one cube face capture (see [`Self::faces_within`]).
+    face_cost: Option<Duration>,
 }
 
-/// Most probe captures one step takes, however cheap they are.
-pub const MAX_PROBES_PER_STEP: u32 = 256;
+/// Most cube face captures one step takes, however cheap they are (256 probes).
+pub const MAX_FACES_PER_STEP: u32 = 256 * 6;
 
 impl IrradianceBaker {
-    /// How many probe captures fit in `budget`, judged by the cost of the captures so
-    /// far (one before anything was measured; always at least one, so a bake progresses
-    /// even when a single capture costs more than the budget).
+    /// How many cube face captures (six per probe) fit in `budget`, judged by the cost of
+    /// the captures so far (one before anything was measured; always at least one, so a
+    /// bake progresses even when a single face costs more than the budget). Steps end
+    /// between faces, so a scene whose probes cost several budgets (six shadowed renders
+    /// each) still keeps each frame's step near the budget.
     #[must_use]
-    pub fn probes_within(&self, budget: Duration) -> u32 {
-        match self.probe_cost {
+    pub fn faces_within(&self, budget: Duration) -> u32 {
+        match self.face_cost {
             None => 1,
-            Some(cost) if cost.is_zero() => MAX_PROBES_PER_STEP,
+            Some(cost) if cost.is_zero() => MAX_FACES_PER_STEP,
             Some(cost) => {
                 let n = budget.as_secs_f64() / cost.as_secs_f64();
-                (n.floor() as u32).clamp(1, MAX_PROBES_PER_STEP)
+                (n.floor() as u32).clamp(1, MAX_FACES_PER_STEP)
             }
         }
     }
 
-    /// Records that `probes` captures took `elapsed`.
-    pub fn record_step(&mut self, probes: u32, elapsed: Duration) {
-        if probes == 0 {
+    /// Records that `faces` cube face captures took `elapsed`.
+    pub fn record_step(&mut self, faces: u32, elapsed: Duration) {
+        if faces == 0 {
             return;
         }
-        let cost = elapsed / probes;
-        self.probe_cost = Some(match self.probe_cost {
+        let cost = elapsed / faces;
+        self.face_cost = Some(match self.face_cost {
             // Smoothed, so one slow frame does not halve the next steps.
             Some(old) => (old * 3 + cost) / 4,
             None => cost,
@@ -545,16 +561,16 @@ mod tests {
     fn bake_steps_fit_their_time_budget() {
         let mut baker = IrradianceBaker::default();
         let frame = Duration::from_millis(8);
-        assert_eq!(baker.probes_within(frame), 1, "nothing measured yet");
+        assert_eq!(baker.faces_within(frame), 1, "nothing measured yet");
         baker.record_step(4, Duration::from_millis(8));
-        assert_eq!(baker.probes_within(frame), 4);
+        assert_eq!(baker.faces_within(frame), 4);
         // A capture slower than the budget still advances one probe per step.
         baker.record_step(1, Duration::from_millis(400));
-        assert_eq!(baker.probes_within(frame), 1);
+        assert_eq!(baker.faces_within(frame), 1);
         baker.record_step(0, Duration::from_secs(9));
         let mut cheap = IrradianceBaker::default();
         cheap.record_step(1, Duration::ZERO);
-        assert_eq!(cheap.probes_within(frame), MAX_PROBES_PER_STEP);
+        assert_eq!(cheap.faces_within(frame), MAX_FACES_PER_STEP);
     }
 
     #[test]

@@ -69,6 +69,29 @@ pub trait FrameCapture {
     ) -> Result<Vec<u8>, String> {
         Err("this editor host cannot render asset previews".into())
     }
+
+    /// Draw calls, triangles and GPU pass timings of the host's last rendered
+    /// frame (the viewport, or the last `render.screenshot`). `None` for
+    /// hosts without a renderer. GPU timing is off until statistics are
+    /// asked for, so hosts turn it on for the next frames here (see
+    /// `SceneRenderer::request_gpu_timing`): the first call may report no
+    /// timings yet.
+    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
+        None
+    }
+}
+
+/// The JSON of `render.stats`.
+pub fn frame_stats_json(stats: &ember_runtime::renderer::FrameStats) -> Value {
+    json!({
+        "draw_calls": stats.draw_calls,
+        "triangles": stats.triangles,
+        "gpu_ms": stats.gpu_total_ms(),
+        "gpu_passes": stats.gpu_passes.as_ref().map(|p| p
+            .iter()
+            .map(|t| json!({"name": t.name, "ms": t.ms}))
+            .collect::<Vec<_>>()),
+    })
 }
 
 /// Side effects a method can request from the host loop.
@@ -134,7 +157,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.delete",
         params: "path: string, force?: bool (false)",
-        doc: "Delete an asset file or folder (recursively). Refused while scenes, prefabs or scripts reference it unless `force`. Returns {deleted, usages} (the references now broken).",
+        doc: "Delete an asset file or folder (recursively) into the project trash (`history.undo` restores it). Refused while scenes, prefabs or scripts reference it unless `force`. Returns {deleted, usages} (the references now broken).",
     },
     MethodDoc {
         name: "asset.mkdir",
@@ -174,7 +197,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "scene.set_settings",
         params: "patch: object",
-        doc: "Merge a partial SceneSettings object (gravity, environment...).",
+        doc: "Merge a partial SceneSettings object (gravity, environment...); unsupported values (MSAA 3, 5 cascades, non-finite numbers) are refused.",
     },
     MethodDoc {
         name: "physics.layers",
@@ -264,12 +287,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "prefab.info",
         params: "id: int",
-        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities).",
+        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities; `overrides` counts what the inspector shows, see prefab.overrides).",
     },
     MethodDoc {
         name: "prefab.overrides",
-        params: "id: int",
-        doc: "Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified|added|removed|entity_removed|entity_added), fields}].",
+        params: "id: int, all?: bool",
+        doc: "Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified|added|removed|entity_removed|entity_added), fields}]. Like the inspector, it leaves out what placing an instance changes (the root's translation and rotation, the numbered name `Crate (2)` it gets when the prefab's root name is taken); `all: true` lists every override, those included.",
     },
     MethodDoc {
         name: "prefab.apply",
@@ -547,6 +570,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Render the active world to a PNG (absolute or project-relative path), optionally in a debug view (see render.debug_views). Returns {path}.",
     },
     MethodDoc {
+        name: "render.stats",
+        params: "",
+        doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support}.",
+    },
+    MethodDoc {
         name: "render.debug_views",
         params: "",
         doc: "Names of the debug views accepted by render.screenshot `view` (lit, unlit, normals, ...).",
@@ -565,6 +593,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "material.write",
         params: "path: string, material: object",
         doc: "Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}.",
+    },
+    MethodDoc {
+        name: "material.assign",
+        params: "id: int, path: string",
+        doc: "Make a material asset the material of an entity's mesh renderer (one undo step): per-primitive slots are cleared and the inline tint (base colour, emissive, fading alpha mode) is reset so the object looks like the asset. Returns {path, replaced_slots}.",
     },
     MethodDoc {
         name: "material.extract_gltf",
@@ -598,8 +631,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "export.game",
-        params: "out_dir: string, target?: string, player?: string",
-        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). Returns {target, package, executable, bundle, asset_count, bundle_bytes, signed, notes}; notes say what to do before sharing (macOS signing, lost executable permissions).",
+        params: "out_dir: string, target?: string, player?: string, zip?: bool",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
     },
     MethodDoc {
         name: "export.targets",
@@ -1049,6 +1082,11 @@ pub fn dispatch(
             let mut settings: SceneSettings = serde_json::from_value(value)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             settings.environment.migrate_legacy_exposure();
+            // Only what the patch changed is checked: a stored value the
+            // patch leaves alone never blocks it.
+            settings
+                .validate_change(&current)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             if let Some(play) = &mut core.play {
                 play.sim.state.physics.set_gravity(settings.gravity);
             }
@@ -1280,7 +1318,11 @@ pub fn dispatch(
                     let overrides = if core.is_playing() {
                         Value::Null
                     } else {
-                        json!(core.prefab_overrides(id).map_err(from_editor)?.len())
+                        json!(
+                            core.prefab_visible_overrides(id)
+                                .map_err(from_editor)?
+                                .len()
+                        )
                     };
                     Ok(json!({
                         "linked": true,
@@ -1295,7 +1337,12 @@ pub fn dispatch(
         }
         "prefab.overrides" => {
             let id = req_id(p, "id")?;
-            let list = core.prefab_overrides(id).map_err(from_editor)?;
+            let list = if opt_bool(p, "all")?.unwrap_or(false) {
+                core.prefab_overrides(id)
+            } else {
+                core.prefab_visible_overrides(id)
+            }
+            .map_err(from_editor)?;
             serde_json::to_value(list).map_err(|e| RpcError::app(e.to_string()))
         }
         "prefab.apply" | "prefab.revert" => {
@@ -1927,6 +1974,14 @@ pub fn dispatch(
             };
             Ok(json!({"path": path.display().to_string(), "width": job.size, "height": job.size}))
         }
+        "render.stats" => {
+            let capture =
+                capture.ok_or_else(|| RpcError::app("no GPU renderer available for statistics"))?;
+            let stats = capture
+                .frame_stats()
+                .ok_or_else(|| RpcError::app("this editor host has no renderer statistics"))?;
+            Ok(frame_stats_json(&stats))
+        }
         "render.debug_views" => Ok(json!({
             "views": DebugView::ALL.iter().map(|v| v.name()).collect::<Vec<_>>()
         })),
@@ -1939,6 +1994,12 @@ pub fn dispatch(
                 .create_material(req_str(p, "path")?, material, overwrite)
                 .map_err(from_editor)?;
             Ok(json!({"path": path}))
+        }
+        "material.assign" => {
+            let id = req_id(p, "id")?;
+            let path = req_str(p, "path")?;
+            let replaced = core.assign_material(id, path).map_err(from_editor)?;
+            Ok(json!({"path": path, "replaced_slots": replaced}))
         }
         "material.read" => {
             let path = req_str(p, "path")?;
@@ -2090,8 +2151,22 @@ pub fn dispatch(
                     ))
                 })?,
             };
+            let zip = opt_bool(p, "zip")?.unwrap_or(false);
             let report = core.export(&out, &player, target).map_err(from_editor)?;
-            serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
+            let mut value =
+                serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))?;
+            if zip {
+                // The game is exported either way: a failed zip is reported
+                // next to the export, not instead of it.
+                match core.zip_export(&report, &out) {
+                    Ok(z) => {
+                        value["zip"] =
+                            serde_json::to_value(&z).map_err(|e| RpcError::app(e.to_string()))?;
+                    }
+                    Err(e) => value["zip_error"] = Value::String(e.to_string()),
+                }
+            }
+            Ok(value)
         }
         "export.targets" => {
             let mut players = std::collections::HashMap::new();
@@ -2179,6 +2254,7 @@ pub fn dispatch(
             .or_else(|| super::viewport::dispatch(core, method, p))
             .or_else(|| super::rendering::dispatch(core, method, p))
             .or_else(|| super::lighting::dispatch(core, method, p))
+            .or_else(|| super::authoring::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -2232,6 +2308,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::viewport::METHODS)
         .chain(super::rendering::METHODS)
         .chain(super::lighting::METHODS)
+        .chain(super::authoring::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

@@ -202,7 +202,7 @@ nothing matches; check with `e.valid()`.
 | `visible` | `bool` | Mesh visibility. |
 | `light_color` | `vec3` | Point, spot, directional or area light color. |
 | `light_intensity` | `float` | Point, spot, directional or area light intensity in Ember units (point/spot: luminous intensity, illuminance `I / d²`; directional: illuminance; area: luminous intensity straight in front of the panel, spread over its surface). 1 unit = 39,321.6 cd or lux (`docs/renderer.md`, light units). |
-| `light_temperature` | `float` | Black-body color temperature in Kelvin multiplied into the light color (clamped to 1000–40000); `0` turns it off (reads `0` when off). Any light type. |
+| `light_temperature` | `float` | Black-body color temperature in Kelvin multiplied into the light color (clamped to 1000–40000); `0` turns it off (reads `0` when off). Any light type, area lights included. |
 | `light_shadows` | `bool` | Whether the light casts shadows. Point and spot shadows are budgeted per frame (`shadows.max_local_shadows`, the most important lights win); only the first shadow-casting directional light casts shadows. |
 | `spot_inner_angle` / `spot_outer_angle` | `float` | Spot cone angles in degrees from the axis (outer clamped to 0.1–89). Widening the inner angle past the outer widens the cone; narrowing the outer below the inner narrows the core. Errors without a `spot_light`. |
 | `material_asset` | `str` | `.material.ron` asset the mesh renders with (`""` = none, use the inline material). Must be an existing material asset path. The inline material's color tints it and its emissive adds. |
@@ -302,8 +302,9 @@ nothing matches; check with `e.valid()`.
 | `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`) with prefabs nested in it expanded, its root at `position` (the prefab's rotation and scale are kept). Runtime copies are plain entities, not linked to the prefab. References from the prefab to entities outside it are invalid. |
 | `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). Skinned meshes get a `skin`; an animated model's root gets an `animator` (see [Animation](#animation)). |
 | `world.destroy(e: entity)` | | Destroy at the end of the frame (`on_destroy` runs; children too). `e.valid()` is false immediately. |
-| `world.find(name: str)` | `entity` | First entity with that name (invalid if none). |
-| `world.find_all(tag: str)` | `[entity]` | All entities with a tag. |
+| `world.find(name: str)` | `entity` | First entity with that name (invalid if none). The editor's script checker warns when the name is a literal that no entity has: not in the open scene, the project's scenes and prefabs, nor given by a script (`world.spawn("…")`, `.name = "…"`, `world.spawn_primitive`, the nodes of a model spawned with `world.spawn_model("literal path", …)`). |
+| `world.find_tagged(tag: str)` | `entity` | First entity (lowest id) with a tag, invalid if none. Prefer it to `find` for "the player": tags keep working when the entity is renamed. The script checker warns when a literal tag here, in `find_all`, `has_tag` or an `export var target_tag: str` default is carried by no entity of the open scene, the project's scenes and prefabs, nor added by a script's `add_tag("…")`. |
+| `world.find_all(tag: str)` | `[entity]` | All entities with a tag, in id order. |
 | `world.count()` | `int` | Number of live entities. |
 
 ## `input`

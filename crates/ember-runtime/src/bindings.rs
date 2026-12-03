@@ -1311,6 +1311,24 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     ));
     reg!(r.function(
         "world",
+        "find_tagged",
+        &[Type::Str],
+        Type::Entity,
+        |s: &mut GameState, a: &[Value]| {
+            // The tag says what an entity is for ("player"), so scripts keep
+            // working when it is renamed; the lowest id wins, as for `find`.
+            let tag = string(a, 0)?;
+            let found = s
+                .world
+                .find_by_tag(tag)
+                .into_iter()
+                .find(|id| s.is_alive(*id))
+                .unwrap_or(EntityId::INVALID);
+            Ok(ent_value(found))
+        }
+    ));
+    reg!(r.function(
+        "world",
         "count",
         &[],
         Type::Int,
@@ -2147,7 +2165,7 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 .get::<PointLight>(id)
                 .map(|l| l.range)
                 .or_else(|| s.world.get::<SpotLight>(id).map(|l| l.range))
-                .or_else(|| s.world.get::<AreaLight>(id).map(|l| l.range))
+                .or_else(|| s.world.get::<AreaLight>(id).map(|l| l.sanitized().range))
                 .map(|r| Value::Float(f64::from(r)))
                 .ok_or_else(|| format!("entity {id} has no point_light, spot_light or area_light"))
         },
@@ -2155,15 +2173,16 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let id = entity(a, 0)?;
             alive(s, id)?;
             let v = finite_f32(float(a, 1)?, "light_range")?.max(0.0);
+            // Same order as the getter: point, spot, area.
             if let Some(mut light) = s.world.get_mut::<PointLight>(id) {
                 light.range = v;
                 return unit();
             }
-            if let Some(mut light) = s.world.get_mut::<AreaLight>(id) {
+            if let Some(mut light) = s.world.get_mut::<SpotLight>(id) {
                 light.range = v;
                 return unit();
             }
-            let mut light = s.world.get_mut::<SpotLight>(id).ok_or_else(|| {
+            let mut light = s.world.get_mut::<AreaLight>(id).ok_or_else(|| {
                 format!("entity {id} has no point_light, spot_light or area_light")
             })?;
             light.range = v;

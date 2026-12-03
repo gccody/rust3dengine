@@ -512,8 +512,8 @@ impl Simulation {
     ///
     /// # Errors
     /// Fails when nothing is paused or the expression cannot be evaluated.
-    pub fn debug_watch(&self, frame: usize, expr: &str) -> Result<DebugVar, String> {
-        self.scripts.debug_watch(&self.state, frame, expr)
+    pub fn debug_watch(&mut self, frame: usize, expr: &str) -> Result<DebugVar, String> {
+        self.scripts.debug_watch(&mut self.state, frame, expr)
     }
 
     /// Continues (or steps) the paused hook, then the rest of the frame.

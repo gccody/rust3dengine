@@ -51,6 +51,7 @@ pub mod audio;
 pub mod blockout;
 pub mod compact;
 pub mod components;
+pub mod finite;
 pub mod fsutil;
 pub mod hierarchy;
 pub mod id;
@@ -61,6 +62,7 @@ pub mod lod;
 pub mod lookdev;
 pub mod navigation;
 pub mod pak;
+pub mod particle_presets;
 pub mod particles;
 pub mod persistent;
 pub mod physics;
@@ -86,6 +88,7 @@ pub use lookdev::SpotLight;
 pub use navigation::{
     NavAgent, NavArea, NavGeometrySource, NavLink, NavMeshSurface, NavObstacle, NavObstacleShape,
 };
+pub use particle_presets::EffectPreset;
 pub use particles::{
     EmitterShape, Flipbook, FloatRange, ParticleBlend, ParticleBurst, ParticleCurve,
     ParticleEmitter, ParticleGradient, SimulationSpace,

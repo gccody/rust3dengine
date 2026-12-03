@@ -350,7 +350,9 @@ impl Renderer {
             particle_batches: &[],
             particles: &[],
             reflection_probes: &[],
-            irradiance_volumes: &[],
+            // The frame's irradiance volumes stay: a probe inside a baked room must see
+            // its walls lit by the bake, not by the sky (an irradiance bake binds its own
+            // volume instead, see `prepare_gi`).
             ..*frame
         };
         let view = faces.create_view(&wgpu::TextureViewDescriptor {

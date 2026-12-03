@@ -1,21 +1,23 @@
-//! Inspector and scene-settings sections of the lighting features: irradiance volumes
-//! (with the bake button and its progress), area lights, volumetric fog and screen-space
-//! reflections.
+//! Inspector sections of the lighting components (irradiance volumes with the bake button
+//! and its progress, area lights), their scene-view helpers, and the bake controls the
+//! Scene Settings "Baked Lighting" section shares with the inspector.
 //!
 //! These get hand-made rows instead of the generic JSON form because the values need
 //! context to be usable: a volume's probe budget and bake state, an area light's size and
-//! intensity in light units, which fog and reflection settings matter for quality versus
-//! cost. Kept in their own file so the inspector and the scene settings panel only call
-//! in; the text that summarises a volume or a bake is plain functions, tested without a
-//! UI.
+//! intensity in light units. Kept in their own file so the inspector and the scene
+//! settings panel only call in; the text that summarises a volume or a bake, and whether
+//! a bake can start, are plain functions tested without a UI. (Volumetric fog and
+//! screen-space reflections are scene settings: `scene_settings/volumetric_fog.rs` and
+//! `scene_settings/reflections.rs`.)
+
+use std::time::Duration;
 
 use egui::{RichText, Ui};
 use ember_runtime::core::glam::{Vec3, Vec4};
 use ember_runtime::core::lighting::{
-    AreaLight, AreaLightShape, BAKE_RESOLUTION_RANGE, IrradianceVolume, LightingQuality,
-    MAX_BAKE_BOUNCES, MAX_PROBES_PER_AXIS, ScreenSpaceReflectionSettings, VolumetricFogSettings,
+    AreaLight, AreaLightShape, BAKE_RESOLUTION_RANGE, IrradianceVolume, MAX_BAKE_BOUNCES,
+    MAX_PROBES_PER_AXIS,
 };
-use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{EntityId, World};
 use serde_json::Value as Json;
 
@@ -23,6 +25,7 @@ use super::commands::Command;
 use super::icons;
 use super::light_units::{self, LightQuantity};
 use super::reflect::{self, FieldCtx};
+use super::render_tools::HelperBox;
 use super::theme::PALETTE;
 use super::widgets::{self, row_with_tip};
 use crate::core::{BakeState, EditorCore};
@@ -49,6 +52,12 @@ pub fn component_info(
     }
 }
 
+/// Probe captures above which the inspector warns that a bake takes long: about a
+/// minute on a fast desktop GPU for a light scene (the sandbox measured about 1.4 ms per
+/// capture at 32² per face; see `docs/renderer.md`), much longer on integrated GPUs or
+/// with heavy scenes and large capture sizes.
+pub const LONG_BAKE_CAPTURES: u32 = 50_000;
+
 /// One line about what the volume will bake: probes, spacing and capture work.
 pub fn probe_summary(v: &IrradianceVolume) -> String {
     let [x, y, z] = v.probe_counts_clamped();
@@ -61,16 +70,101 @@ pub fn probe_summary(v: &IrradianceVolume) -> String {
     )
 }
 
-/// What the bake status says about volume `id` (`None` when the status is about
-/// another volume or there is nothing to say).
-pub fn bake_status_text(state: &BakeState, id: EntityId) -> Option<String> {
-    match state {
+/// A warning when the volume's bake will take long (see [`LONG_BAKE_CAPTURES`]).
+pub fn bake_size_warning(v: &IrradianceVolume) -> Option<String> {
+    let [x, y, z] = v.probe_counts_clamped();
+    let captures = x * y * z * v.bounces_clamped();
+    (captures > LONG_BAKE_CAPTURES).then(|| {
+        format!(
+            "Long bake: {captures} captures can take many minutes. Fewer probes or bounces bake faster; the bake runs in the background and shows its time left."
+        )
+    })
+}
+
+/// "about 2 min left" (rounded so it does not flicker every frame).
+pub fn eta_text(eta: Duration) -> String {
+    let s = eta.as_secs_f64().ceil() as u64;
+    match s {
+        0..=4 => "a few seconds left".into(),
+        5..=59 => format!("about {} s left", s.div_ceil(5) * 5),
+        60..=5399 => format!("about {} min left", s.div_ceil(60)),
+        _ => format!("about {} h left", s.div_ceil(3600)),
+    }
+}
+
+/// What the editor's bake queue looks like this frame (what the inspector and the Scene
+/// Settings panel draw; see [`bake_view`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BakeView {
+    /// The current or last bake.
+    pub state: BakeState,
+    /// Volumes waiting after the current one.
+    pub queued: Vec<EntityId>,
+    /// Estimated time left of the current volume.
+    pub eta: Option<Duration>,
+}
+
+impl BakeView {
+    /// The progress of `id`'s bake (`None` unless `id` is the volume being baked).
+    pub fn fraction_of(&self, id: EntityId) -> Option<f32> {
+        match &self.state {
+            BakeState::Queued { entity } | BakeState::Running { entity, .. } if *entity == id => {
+                self.state.fraction()
+            }
+            _ => None,
+        }
+    }
+
+    /// The volume the current or last bake is about.
+    pub fn entity(&self) -> Option<EntityId> {
+        match &self.state {
+            BakeState::Idle => None,
+            BakeState::Queued { entity }
+            | BakeState::Running { entity, .. }
+            | BakeState::Finished { entity, .. }
+            | BakeState::Failed { entity, .. }
+            | BakeState::Cancelled { entity } => Some(*entity),
+        }
+    }
+}
+
+/// The bake queue of `core`.
+pub fn bake_view(core: &EditorCore) -> BakeView {
+    BakeView {
+        state: core.irradiance_bake_state().clone(),
+        queued: core.queued_irradiance_bakes(),
+        eta: core.irradiance_bake_eta(),
+    }
+}
+
+/// Why "Bake lighting" cannot run now (`None`: it can). Shared by the command, the
+/// inspector and the Scene Settings section, so they agree.
+pub fn bake_blocked_reason(playing: bool, world: &World) -> Option<&'static str> {
+    if playing {
+        Some("Stop the game to bake: a bake captures the edited scene.")
+    } else if !can_bake(world) {
+        Some("Add an irradiance volume first (Add Component, Rendering).")
+    } else {
+        None
+    }
+}
+
+/// What the bake status says about volume `id` (`None` when there is nothing to say
+/// about it).
+pub fn bake_status_text(view: &BakeView, id: EntityId) -> Option<String> {
+    if view.queued.contains(&id) {
+        return Some("Queued: bakes after the current volume".into());
+    }
+    match &view.state {
         BakeState::Queued { entity } if *entity == id => Some("Waiting to bake…".into()),
         BakeState::Running {
             entity,
             done,
             total,
-        } if *entity == id => Some(format!("Baking: {done} / {total} probe captures")),
+        } if *entity == id => Some(match view.eta {
+            Some(eta) => format!("Baking: {done} / {total} probe captures, {}", eta_text(eta)),
+            None => format!("Baking: {done} / {total} probe captures"),
+        }),
         BakeState::Finished { entity, path } if *entity == id => Some(format!("Baked to {path}")),
         BakeState::Failed { entity, message } if *entity == id => {
             Some(format!("Bake failed: {message}"))
@@ -90,27 +184,116 @@ pub const IRRADIANCE_HELPER_COLOR: Vec4 = Vec4::new(1.0, 0.85, 0.35, 0.9);
 /// Colour of an area light's outline.
 pub const AREA_LIGHT_HELPER_COLOR: Vec4 = Vec4::new(1.0, 0.95, 0.6, 0.95);
 
-/// Wire boxes the scene view draws around a selected irradiance volume (its box) or area
-/// light (its flat panel, with a short stub towards the side it lights), as
-/// `(min, max, color)` in the entity's local space.
-pub fn helper_boxes(world: &World, id: EntityId) -> Vec<(Vec3, Vec3, Vec4)> {
+/// Wire boxes the scene view draws around a selected irradiance volume (its box, and
+/// dashed outside it the band over which its light fades out) or area light (its flat
+/// panel, with a short stub towards the side it lights), in the entity's local space.
+/// `scale` is the entity's world scale, which turns the world-unit blend distance into
+/// local units.
+pub fn helper_boxes(world: &World, id: EntityId, scale: Vec3) -> Vec<HelperBox> {
+    let solid = |min, max, color| HelperBox {
+        min,
+        max,
+        color,
+        dashed: false,
+    };
     let mut out = Vec::new();
-    if let Some(v) = world.get::<IrradianceVolume>(id) {
-        let half = v.size_clamped() * 0.5;
-        out.push((-half, half, IRRADIANCE_HELPER_COLOR));
+    let volume = world
+        .get::<IrradianceVolume>(id)
+        .map(|v| (v.size_clamped(), v.blend_distance));
+    if let Some((size, blend)) = volume {
+        let half = size * 0.5;
+        out.push(solid(-half, half, IRRADIANCE_HELPER_COLOR));
+        let scale = Vec3::from_array(
+            scale
+                .abs()
+                .to_array()
+                .map(|c| if c.is_finite() && c > 1e-6 { c } else { 1.0 }),
+        );
+        let blend = if blend.is_finite() {
+            blend.max(0.0)
+        } else {
+            0.0
+        };
+        if blend > 0.0 {
+            let outer = half + Vec3::splat(blend) / scale;
+            out.push(HelperBox {
+                min: -outer,
+                max: outer,
+                color: IRRADIANCE_HELPER_COLOR * Vec4::new(1.0, 1.0, 1.0, 0.6),
+                dashed: true,
+            });
+        }
     }
     if let Some(l) = world.get::<AreaLight>(id).map(|l| l.sanitized()) {
         let half = Vec3::new(l.width * 0.5, l.height * 0.5, 0.0);
-        out.push((-half, half, AREA_LIGHT_HELPER_COLOR));
+        out.push(solid(-half, half, AREA_LIGHT_HELPER_COLOR));
         // A thin box in front of the panel shows which way it emits.
         let depth = 0.1 * l.width.min(l.height).max(0.05);
-        out.push((
+        out.push(solid(
             Vec3::new(-0.02, -0.02, -depth),
             Vec3::new(0.02, 0.02, 0.0),
             AREA_LIGHT_HELPER_COLOR,
         ));
     }
     out
+}
+
+/// The status line, progress bar and Bake / Cancel button of the bake queue, for volume
+/// `id` (the inspector) or for the whole scene (`None`, the Scene Settings section).
+/// `blocked` is why a bake cannot start ([`bake_blocked_reason`]). Returns the command
+/// of a pressed button.
+pub fn bake_controls(
+    u: &mut Ui,
+    view: &BakeView,
+    id: Option<EntityId>,
+    blocked: Option<&str>,
+) -> Option<Command> {
+    let about = id.or(view.entity());
+    // Only the volume being baked shows a progress bar: the others are queued.
+    if let Some(fraction) = about.and_then(|e| view.fraction_of(e)) {
+        u.add(egui::ProgressBar::new(fraction).show_percentage());
+    }
+    if let Some(text) = about.and_then(|e| bake_status_text(view, e)) {
+        let failed =
+            matches!(&view.state, BakeState::Failed { entity, .. } if Some(*entity) == about);
+        let color = if failed {
+            PALETTE.error
+        } else {
+            PALETTE.text_dim
+        };
+        let text = if id.is_none() && !view.queued.is_empty() {
+            format!("{text} ({} more queued)", view.queued.len())
+        } else {
+            text
+        };
+        u.label(RichText::new(text).small().color(color));
+    }
+    let mut cmd = None;
+    u.horizontal(|u| {
+        if view.state.is_active() {
+            if widgets::icon_text_button(u, icons::STOP, "Cancel bake")
+                .on_hover_text("Stop baking (volumes already baked keep their light).")
+                .clicked()
+            {
+                cmd = Some(Command::CancelLightingBake);
+            }
+        } else {
+            let button = u.add_enabled(
+                blocked.is_none(),
+                egui::Button::new(format!("{}  Bake lighting", icons::LIGHTBULB)),
+            );
+            let button = match blocked {
+                Some(reason) => button.on_disabled_hover_text(reason),
+                None => button.on_hover_text(
+                    "Bake every irradiance volume of the scene: each probe renders the scene around it. Bake again after changing the level or its lights.",
+                ),
+            };
+            if button.clicked() {
+                cmd = Some(Command::BakeLighting);
+            }
+        }
+    });
+    cmd
 }
 
 /// Picks one of `options` in a combo row; returns true when the value changed.
@@ -131,13 +314,6 @@ fn enum_row<T: Copy + PartialEq>(
         *value = *v;
     }
     changed
-}
-
-fn quality_options() -> Vec<(LightingQuality, &'static str)> {
-    LightingQuality::ALL
-        .iter()
-        .map(|q| (*q, q.label()))
-        .collect()
 }
 
 /// The irradiance volume section. Returns whether it changed, and a command when one of
@@ -189,6 +365,9 @@ pub fn irradiance_volume_ui(
             .small()
             .color(PALETTE.text_faint),
     );
+    if let Some(warning) = bake_size_warning(&v) {
+        u.label(RichText::new(warning).small().color(PALETTE.warning));
+    }
     c |= row_with_tip(
         u,
         "Bounces",
@@ -225,7 +404,7 @@ pub fn irradiance_volume_ui(
         u,
         "Blend distance",
         Some(
-            "Distance inside the box over which the volume fades in over the sky's light (0 = hard edge).",
+            "Distance outside the box over which the volume's light fades into the sky's (0 = hard edge). The box itself gets the full baked light, so walls just inside it never see the sky.",
         ),
         |u| widgets::drag_f32(u, &mut v.blend_distance, 0.05, 0.0..=1000.0).changed(),
     );
@@ -266,36 +445,9 @@ pub fn irradiance_volume_ui(
             }
         },
     );
-    let state = core.irradiance_bake_state();
-    let mut cmd = None;
-    if let Some(fraction) = state.fraction() {
-        u.add(egui::ProgressBar::new(fraction).show_percentage());
-    }
-    if let Some(text) = bake_status_text(state, id) {
-        let color = if matches!(state, BakeState::Failed { .. }) {
-            PALETTE.error
-        } else {
-            PALETTE.text_dim
-        };
-        u.label(RichText::new(text).small().color(color));
-    }
-    u.horizontal(|u| {
-        if state.is_active() {
-            if widgets::icon_text_button(u, icons::STOP, "Cancel bake")
-                .on_hover_text("Stop baking (files already written stay).")
-                .clicked()
-            {
-                cmd = Some(Command::CancelLightingBake);
-            }
-        } else if widgets::icon_text_button(u, icons::LIGHTBULB, "Bake lighting")
-            .on_hover_text(
-                "Bake every irradiance volume of the scene: each probe renders the scene around it. Bake again after changing the level or its lights.",
-            )
-            .clicked()
-        {
-            cmd = Some(Command::BakeLighting);
-        }
-    });
+    let view = bake_view(core);
+    let blocked = bake_blocked_reason(core.is_playing(), &core.world);
+    let cmd = bake_controls(u, &view, Some(id), blocked);
     if c && let Ok(j) = serde_json::to_value(&v) {
         *json = j;
     }
@@ -369,244 +521,6 @@ pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldC
     c
 }
 
-/// What a Scene Settings section shows in its header and searches by. The panel's
-/// section registry builds its entries from these (one line each), so the lighting
-/// sections carry their metadata next to their rows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SectionInfo {
-    /// Stable identifier.
-    pub id: &'static str,
-    /// Card title.
-    pub title: &'static str,
-    /// Card icon.
-    pub icon: &'static str,
-    /// Extra search words.
-    pub keywords: &'static str,
-    /// JSON paths in `SceneSettings` the section draws.
-    pub owns: &'static [&'static str],
-    /// Tooltip of the header's enable switch (`None`: the section has none).
-    pub enable_tip: Option<&'static str>,
-}
-
-/// The volumetric fog section ([`volumetric_fog_section`]).
-pub const VOLUMETRIC_FOG_SECTION: SectionInfo = SectionInfo {
-    id: "volumetric_fog",
-    title: "Volumetric Fog",
-    icon: icons::CLOUD,
-    keywords: "light shafts god rays haze scattering froxel density anisotropy",
-    owns: &["environment.volumetric_fog"],
-    enable_tip: Some(
-        "Fog lit by the sun and lights with their shadows: light shafts. Costs a few milliseconds a frame on mid-range GPUs; see the renderer docs.",
-    ),
-};
-
-/// The screen-space reflections section ([`ssr_section`]).
-pub const SSR_SECTION: SectionInfo = SectionInfo {
-    id: "ssr",
-    title: "Screen-space Reflections",
-    icon: icons::DROP,
-    keywords: "ssr reflections mirror glossy puddles roughness",
-    owns: &["environment.ssr"],
-    enable_tip: Some(
-        "Smooth surfaces reflect what is on screen, moving objects included; reflection probes and the sky fill in what the screen does not show.",
-    ),
-};
-
-/// The baked lighting section ([`baked_lighting_section`]): no settings of its own, the
-/// scene's irradiance volumes and the bake button.
-pub const BAKED_LIGHTING_SECTION: SectionInfo = SectionInfo {
-    id: "baked_lighting",
-    title: "Baked Lighting",
-    icon: icons::LIGHTBULB,
-    keywords: "irradiance probes gi global illumination bounce bake volume",
-    owns: &[],
-    enable_tip: None,
-};
-
-/// Volumetric fog rows over the scene settings (a Scene Settings section body).
-pub fn volumetric_fog_section(u: &mut Ui, settings: &mut SceneSettings) -> bool {
-    volumetric_fog_rows(u, &mut settings.environment.volumetric_fog)
-}
-
-/// Screen-space reflection rows over the scene settings (a Scene Settings section
-/// body).
-pub fn ssr_section(u: &mut Ui, settings: &mut SceneSettings) -> bool {
-    ssr_rows(u, &mut settings.environment.ssr)
-}
-
-/// The scene's irradiance volumes with the bake button and progress (a Scene Settings
-/// section body). Changes no setting; a pressed button is pushed to `actions`.
-pub fn baked_lighting_section(
-    u: &mut Ui,
-    world: &World,
-    state: &BakeState,
-    actions: &mut Vec<Command>,
-) -> bool {
-    let volumes = crate::core::lighting::active_volumes(world);
-    let baked = volumes
-        .iter()
-        .filter(|id| {
-            world
-                .get::<IrradianceVolume>(**id)
-                .is_some_and(|v| v.data.as_deref().is_some_and(|d| !d.is_empty()))
-        })
-        .count();
-    u.label(RichText::new(volumes_summary(volumes.len(), baked)).small());
-    if let Some(fraction) = state.fraction() {
-        u.add(egui::ProgressBar::new(fraction).show_percentage());
-    }
-    if let Some(entity) = bake_state_entity(state)
-        && let Some(text) = bake_status_text(state, entity)
-    {
-        u.label(RichText::new(text).small().color(PALETTE.text_dim));
-    }
-    u.horizontal(|u| {
-        if state.is_active() {
-            if widgets::icon_text_button(u, icons::STOP, "Cancel bake").clicked() {
-                actions.push(Command::CancelLightingBake);
-            }
-        } else if u
-            .add_enabled(
-                !volumes.is_empty(),
-                egui::Button::new(format!("{}  Bake lighting", icons::LIGHTBULB)),
-            )
-            .on_hover_text(
-                "Bake every irradiance volume of the scene (add one with Add Component, Rendering).",
-            )
-            .clicked()
-        {
-            actions.push(Command::BakeLighting);
-        }
-    });
-    false
-}
-
-/// "2 irradiance volumes, 1 baked".
-pub fn volumes_summary(total: usize, baked: usize) -> String {
-    match total {
-        0 => {
-            "No irradiance volume: add one (Add Component, Rendering) to bake bounce light.".into()
-        }
-        1 => format!(
-            "1 irradiance volume, {}",
-            if baked == 1 { "baked" } else { "not baked" }
-        ),
-        n => format!("{n} irradiance volumes, {baked} baked"),
-    }
-}
-
-/// The entity a bake status is about.
-fn bake_state_entity(state: &BakeState) -> Option<EntityId> {
-    match state {
-        BakeState::Idle => None,
-        BakeState::Queued { entity }
-        | BakeState::Running { entity, .. }
-        | BakeState::Finished { entity, .. }
-        | BakeState::Failed { entity, .. }
-        | BakeState::Cancelled { entity } => Some(*entity),
-    }
-}
-
-/// The volumetric fog rows of the scene settings. Returns whether one changed.
-///
-/// The enable switch is not among the rows: the scene settings panel shows it in the
-/// section header (see [`VOLUMETRIC_FOG_SECTION`]).
-pub fn volumetric_fog_rows(u: &mut Ui, f: &mut VolumetricFogSettings) -> bool {
-    let mut c = row_with_tip(
-        u,
-        "Density",
-        Some("How thick the fog is (0.01 a light haze, 0.1 a thick fog)."),
-        |u| widgets::drag_f32(u, &mut f.density, 0.001, 0.0..=10.0).changed(),
-    );
-    c |= row_with_tip(
-        u,
-        "Height falloff",
-        Some("How fast the fog thins above its base height (0 = the same everywhere)."),
-        |u| widgets::drag_f32(u, &mut f.height_falloff, 0.005, 0.0..=10.0).changed(),
-    );
-    c |= row_with_tip(
-        u,
-        "Base height",
-        Some("Below this height the fog has its full density."),
-        |u| widgets::drag_f32(u, &mut f.base_height, 0.1, -100_000.0..=100_000.0).changed(),
-    );
-    c |= widgets::color3_row(u, "Color", &mut f.albedo);
-    c |= widgets::slider_row(u, "Forward scattering", &mut f.anisotropy, -0.95..=0.95);
-    c |= row_with_tip(
-        u,
-        "Distance",
-        Some(
-            "Fog is computed up to this distance from the camera; the distance fog covers what lies beyond.",
-        ),
-        |u| widgets::drag_f32(u, &mut f.distance, 0.5, 1.0..=10_000.0).changed(),
-    );
-    c |= widgets::slider_row(u, "Sunlight", &mut f.sun_intensity, 0.0..=8.0);
-    c |= widgets::slider_row(
-        u,
-        "Point & spot lights",
-        &mut f.local_light_intensity,
-        0.0..=8.0,
-    );
-    c |= widgets::slider_row(u, "Ambient light", &mut f.ambient_intensity, 0.0..=8.0);
-    c |= enum_row(
-        u,
-        "Quality",
-        "Resolution of the fog grid: Low is fastest, High has the sharpest shafts.",
-        ("vfog_quality", 0),
-        &mut f.quality,
-        &quality_options(),
-    );
-    c |= row_with_tip(
-        u,
-        "Temporal",
-        Some("Blend with previous frames for smooth shafts (fast-moving lights trail slightly)."),
-        |u| u.checkbox(&mut f.temporal, "").changed(),
-    );
-    c
-}
-
-/// The screen-space reflection rows of the scene settings. Returns whether one changed.
-///
-/// The enable switch is not among the rows: the scene settings panel shows it in the
-/// section header (see [`SSR_SECTION`]).
-pub fn ssr_rows(u: &mut Ui, s: &mut ScreenSpaceReflectionSettings) -> bool {
-    let mut c = enum_row(
-        u,
-        "Quality",
-        "Length of the reflection traces: Low is fastest, High reaches furthest.",
-        ("ssr_quality", 0),
-        &mut s.quality,
-        &quality_options(),
-    );
-    c |= widgets::slider_row(u, "Intensity", &mut s.intensity, 0.0..=1.0);
-    c |= row_with_tip(
-        u,
-        "Max roughness",
-        Some(
-            "Rougher surfaces keep only the probe and sky reflections; reflections fade out approaching it.",
-        ),
-        |u| {
-            u.add(widgets::slider(&mut s.max_roughness, 0.0..=1.0))
-                .changed()
-        },
-    );
-    c |= row_with_tip(
-        u,
-        "Max distance",
-        Some("Longest reflection ray (world units)."),
-        |u| widgets::drag_f32(u, &mut s.max_distance, 0.5, 0.1..=10_000.0).changed(),
-    );
-    c |= row_with_tip(
-        u,
-        "Thickness",
-        Some(
-            "How far a ray may pass behind a surface and still hit it: larger closes gaps, smaller avoids smearing.",
-        ),
-        |u| widgets::drag_f32(u, &mut s.thickness, 0.01, 0.001..=1000.0).changed(),
-    );
-    c
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,28 +550,68 @@ mod tests {
     }
 
     #[test]
-    fn bake_status_is_shown_on_its_volume_only() {
+    fn bake_status_and_progress_are_shown_on_the_baked_volume_only() {
         let a = EntityId(1);
         let b = EntityId(2);
-        let running = BakeState::Running {
-            entity: a,
-            done: 3,
-            total: 10,
+        let running = BakeView {
+            state: BakeState::Running {
+                entity: a,
+                done: 3,
+                total: 10,
+            },
+            queued: vec![b],
+            eta: None,
         };
         assert_eq!(
             bake_status_text(&running, a).as_deref(),
             Some("Baking: 3 / 10 probe captures")
         );
-        assert_eq!(bake_status_text(&running, b), None);
-        let failed = BakeState::Failed {
-            entity: b,
-            message: "no GPU".into(),
+        assert_eq!(running.fraction_of(a), Some(0.3));
+        // The queued volume says so and shows no progress bar (review E8).
+        assert_eq!(running.fraction_of(b), None);
+        assert_eq!(
+            bake_status_text(&running, b).as_deref(),
+            Some("Queued: bakes after the current volume")
+        );
+        assert_eq!(bake_status_text(&running, EntityId(3)), None);
+        let with_eta = BakeView {
+            eta: Some(Duration::from_secs(130)),
+            ..running.clone()
+        };
+        assert_eq!(
+            bake_status_text(&with_eta, a).as_deref(),
+            Some("Baking: 3 / 10 probe captures, about 3 min left")
+        );
+        let failed = BakeView {
+            state: BakeState::Failed {
+                entity: b,
+                message: "no GPU".into(),
+            },
+            ..BakeView::default()
         };
         assert_eq!(
             bake_status_text(&failed, b).as_deref(),
             Some("Bake failed: no GPU")
         );
-        assert_eq!(bake_status_text(&BakeState::Idle, a), None);
+        assert_eq!(failed.fraction_of(b), None);
+        assert_eq!(bake_status_text(&BakeView::default(), a), None);
+    }
+
+    #[test]
+    fn bake_time_is_estimated_and_long_bakes_warned_about() {
+        assert_eq!(eta_text(Duration::from_millis(1500)), "a few seconds left");
+        assert_eq!(eta_text(Duration::from_secs(12)), "about 15 s left");
+        assert_eq!(eta_text(Duration::from_secs(61)), "about 2 min left");
+        assert_eq!(eta_text(Duration::from_secs(4 * 3600)), "about 4 h left");
+        let small = IrradianceVolume::default();
+        assert_eq!(bake_size_warning(&small), None);
+        let huge = IrradianceVolume {
+            probe_counts: [64, 16, 64],
+            bounces: 4,
+            ..IrradianceVolume::default()
+        };
+        let warning = bake_size_warning(&huge).unwrap();
+        assert!(warning.contains("262144 captures"), "{warning}");
     }
 
     #[test]
@@ -669,81 +623,77 @@ mod tests {
                 volume,
                 IrradianceVolume {
                     size: Vec3::new(4.0, 2.0, 6.0),
+                    blend_distance: 1.0,
                     ..IrradianceVolume::default()
                 },
             )
             .unwrap();
-        let boxes = helper_boxes(&world, volume);
-        assert_eq!(
-            boxes,
-            vec![(
-                Vec3::new(-2.0, -1.0, -3.0),
-                Vec3::new(2.0, 1.0, 3.0),
-                IRRADIANCE_HELPER_COLOR
-            )]
-        );
+        let boxes = helper_boxes(&world, volume, Vec3::new(2.0, 1.0, 1.0));
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[0].min, Vec3::new(-2.0, -1.0, -3.0));
+        assert_eq!(boxes[0].max, Vec3::new(2.0, 1.0, 3.0));
+        assert!(!boxes[0].dashed);
+        // The fade band lies outside the box (the light fades out beyond it), in local
+        // units: 1 m is half a local unit along the scaled x axis.
+        assert!(boxes[1].dashed);
+        assert_eq!(boxes[1].max, Vec3::new(2.5, 2.0, 4.0));
+        world
+            .get_mut::<IrradianceVolume>(volume)
+            .unwrap()
+            .blend_distance = 0.0;
+        assert_eq!(helper_boxes(&world, volume, Vec3::ONE).len(), 1);
+
         let panel = world.spawn_named("Panel");
         world.insert(panel, AreaLight::default()).unwrap();
-        let boxes = helper_boxes(&world, panel);
-        assert_eq!(boxes[0].1, Vec3::new(1.0, 0.5, 0.0));
-        assert!(boxes[1].0.z < 0.0, "the stub points to -Z");
+        let boxes = helper_boxes(&world, panel, Vec3::ONE);
+        assert_eq!(boxes[0].max, Vec3::new(1.0, 0.5, 0.0));
+        assert!(boxes[1].min.z < 0.0, "the stub points to -Z");
         let plain = world.spawn_named("Plain");
-        assert!(helper_boxes(&world, plain).is_empty());
+        assert!(helper_boxes(&world, plain, Vec3::ONE).is_empty());
     }
 
     #[test]
-    fn baking_needs_an_active_volume() {
+    fn baking_needs_an_active_volume_and_the_editor_stopped() {
         let mut world = World::new();
         assert!(!can_bake(&world));
+        assert!(bake_blocked_reason(false, &world).is_some());
         let id = world.spawn_named("GI");
         world.insert(id, IrradianceVolume::default()).unwrap();
         assert!(can_bake(&world));
+        assert_eq!(bake_blocked_reason(false, &world), None);
+        // Review E7: no bake while playing.
+        assert!(
+            bake_blocked_reason(true, &world)
+                .unwrap()
+                .starts_with("Stop the game")
+        );
         world.insert(id, ember_runtime::core::Inactive {}).unwrap();
         assert!(!can_bake(&world));
     }
 
     #[test]
-    fn sections_draw_and_report_no_change_when_untouched() {
+    fn bake_controls_draw_without_pressing_anything() {
         let ctx = egui::Context::default();
-        let mut fog = VolumetricFogSettings {
-            enabled: true,
-            ..VolumetricFogSettings::default()
-        };
-        let mut ssr = ScreenSpaceReflectionSettings {
-            enabled: true,
-            ..ScreenSpaceReflectionSettings::default()
-        };
-        let mut changed = true;
-        let mut settings = SceneSettings::default();
-        let mut actions = Vec::new();
-        let world = World::new();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |u| {
-            changed = volumetric_fog_rows(u, &mut fog)
-                | ssr_rows(u, &mut ssr)
-                | volumetric_fog_section(u, &mut settings)
-                | ssr_section(u, &mut settings)
-                | baked_lighting_section(u, &world, &BakeState::Idle, &mut actions);
-        });
-        out.textures_delta.clear();
-        assert!(!changed);
-        assert!(actions.is_empty());
-        assert_eq!(fog.density, VolumetricFogSettings::default().density);
-        assert_eq!(settings, SceneSettings::default());
-    }
-
-    #[test]
-    fn section_metadata_names_real_settings() {
-        let root = serde_json::to_value(SceneSettings::default()).unwrap();
-        for s in [VOLUMETRIC_FOG_SECTION, SSR_SECTION, BAKED_LIGHTING_SECTION] {
-            for path in s.owns {
-                assert!(
-                    path.split('.').try_fold(&root, |v, k| v.get(k)).is_some(),
-                    "{path}"
-                );
-            }
+        let views = [
+            BakeView::default(),
+            BakeView {
+                state: BakeState::Running {
+                    entity: EntityId(1),
+                    done: 1,
+                    total: 4,
+                },
+                queued: vec![EntityId(2)],
+                eta: Some(Duration::from_secs(3)),
+            },
+        ];
+        for view in views {
+            let mut cmds = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |u| {
+                cmds.push(bake_controls(u, &view, None, None));
+                cmds.push(bake_controls(u, &view, Some(EntityId(2)), Some("playing")));
+            });
+            out.textures_delta.clear();
+            assert_eq!(cmds, vec![None, None]);
         }
-        assert_eq!(volumes_summary(2, 1), "2 irradiance volumes, 1 baked");
-        assert_eq!(volumes_summary(1, 0), "1 irradiance volume, not baked");
-        assert!(volumes_summary(0, 0).starts_with("No irradiance volume"));
     }
 }

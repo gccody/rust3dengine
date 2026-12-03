@@ -22,7 +22,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "scene.disk_diff",
         params: "",
-        doc: "Compare the open document (scene, or prefab open for editing) with its file on disk, by entity. Returns {path, changed_on_disk, unsaved, only_on_disk: [name], only_in_editor: [name], different: [name], settings_differ, details_differ (name or leading comments), text_differs (any difference, formatting and comments included), more} (each list holds at most 50 names; `more` counts the rest).",
+        doc: "Compare the open document (scene, or prefab open for editing) with its file on disk, by entity. Returns {path, changed_on_disk, unsaved, only_on_disk: [name], only_in_editor: [name], different: [name], settings_differ, details_differ (name or leading comments), text_differs (any difference, formatting and comments included), overwrites_reloaded (a \"Reload from disk\" was undone: saving replaces the file's version), more} (each list holds at most 50 names; `more` counts the rest).",
     },
     MethodDoc {
         name: "scene.reload",

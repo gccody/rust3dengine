@@ -316,10 +316,10 @@ fn validate_counts(counts: [u32; 3]) -> Result<usize, RenderError> {
 /// An irradiance volume of this frame.
 ///
 /// Inside its box the volume's interpolated probes replace the sky's (and the reflection
-/// probes') diffuse light, fading in over `blend_distance`; overlapping volumes layer by
-/// priority, then size, like reflection probes. The sky's reflections inside the volume are
-/// darkened by the ratio of the probes' light to the sky's, so a closed room does not
-/// reflect a bright sky.
+/// probes') diffuse light, fading out over `blend_distance` outside it; overlapping
+/// volumes layer by priority, then size, like reflection probes. The sky's reflections
+/// inside the volume are darkened by the ratio of the probes' light to the sky's, so a
+/// closed room does not reflect a bright sky.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IrradianceVolumeDesc {
     /// The probe data.
@@ -327,8 +327,9 @@ pub struct IrradianceVolumeDesc {
     /// Maps the unit box `[-1, 1]³` to the world (centre, rotation and half extents). The
     /// probes were baked in this box; moving it moves the probes.
     pub transform: Mat4,
-    /// Distance inside the box over which the volume fades in (world units, `0` = hard
-    /// edge).
+    /// Distance outside the box over which the volume's light fades out (world units,
+    /// `0` = hard edge). The box itself always gets the full baked light, so a box fitted
+    /// to a room's interior keeps the sky off its walls.
     pub blend_distance: f32,
     /// Brightness multiplier of the baked light.
     pub intensity: f32,
@@ -386,9 +387,19 @@ pub fn select_volumes(
     visible: &dyn Fn(&crate::Aabb) -> bool,
 ) -> Vec<usize> {
     crate::effects::rank_boxes(
-        volumes
-            .iter()
-            .map(|v| (v.priority, v.world_bounds(), v.half_extents())),
+        volumes.iter().map(|v| {
+            // The light reaches `blend_distance` beyond the box.
+            let blend = if v.blend_distance.is_finite() {
+                v.blend_distance.max(0.0)
+            } else {
+                0.0
+            };
+            let bounds = v.world_bounds().map(|b| crate::Aabb {
+                min: b.min - Vec3::splat(blend),
+                max: b.max + Vec3::splat(blend),
+            });
+            (v.priority, bounds, v.half_extents())
+        }),
         eye,
         visible,
         MAX_FRAME_VOLUMES,
@@ -536,8 +547,19 @@ pub enum LightingQuality {
     High,
 }
 
+/// Most froxel columns × rows of the volumetric fog grid (160 × 90). Views that would
+/// need more at their preset's tile size get larger tiles, so the fog's memory and cost
+/// stop growing with the resolution: High never holds more than
+/// [`LightingQuality::fog_memory_limit`] (about 42 MiB), whatever the resolution.
+pub const MAX_FOG_TILES: u32 = 160 * 90;
+
+/// Bytes per froxel: two injection volumes (this frame and the previous one) and the
+/// integrated volume, each RGBA16F.
+const FOG_BYTES_PER_FROXEL: u64 = 3 * 8;
+
 impl LightingQuality {
-    /// `(tile size in pixels, depth slices)` of the volumetric fog froxel grid.
+    /// `(tile size in pixels, depth slices)` of the volumetric fog froxel grid (tiles
+    /// grow on large views, see [`MAX_FOG_TILES`]).
     #[must_use]
     pub fn froxels(self) -> (u32, u32) {
         match self {
@@ -545,6 +567,13 @@ impl LightingQuality {
             Self::Medium => (16, 64),
             Self::High => (8, 128),
         }
+    }
+
+    /// The most GPU memory the volumetric fog's froxel volumes take at this quality, in
+    /// bytes, at any resolution.
+    #[must_use]
+    pub fn fog_memory_limit(self) -> u64 {
+        u64::from(MAX_FOG_TILES) * u64::from(self.froxels().1) * FOG_BYTES_PER_FROXEL
     }
 
     /// Ray-march steps of screen-space reflections.

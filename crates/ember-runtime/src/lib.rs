@@ -33,6 +33,7 @@ pub mod crash;
 pub mod display;
 pub mod export;
 pub mod export_targets;
+pub mod export_zip;
 pub mod frame_pacing;
 pub mod gamepad;
 pub mod hud;
@@ -61,7 +62,9 @@ pub mod window_settings;
 
 pub use log::{EngineLog, LogEntry, LogLevel};
 pub use messages::MessageStats;
-pub use scripts::{Hook, ScriptDiagnostic, ScriptRuntime, ScriptSeverity, ScriptStats};
+pub use scripts::{
+    Hook, ScriptDiagnostic, ScriptRuntime, ScriptSeverity, ScriptStats, script_diagnostics,
+};
 pub use simulation::{Simulation, active_camera};
 pub use state::{DebugLine, GameState};
 

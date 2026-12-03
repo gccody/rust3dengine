@@ -370,6 +370,19 @@ fn entity_corners(
         .collect()
 }
 
+/// World-space distinct vertices of `id`'s own mesh (none when it has no visible one).
+pub(super) fn entity_mesh_corners(
+    world: &World,
+    geo: &mut LevelGeometry,
+    id: EntityId,
+) -> Vec<Vec3> {
+    world
+        .get::<MeshRenderer>(id)
+        .filter(|m| m.visible)
+        .map(|m| m.mesh.clone())
+        .map_or_else(Vec::new, |source| entity_corners(world, geo, id, &source))
+}
+
 /// World-space distinct vertices of the visible, active meshes in the
 /// subtree of `root` in any `world` (also scratch worlds used to measure a
 /// prefab before placing it).
@@ -683,7 +696,7 @@ impl EditorCore {
     }
 
     /// Validated top-level objects of `ids` in the active world.
-    fn checked_roots(&self, ids: &[EntityId]) -> EditorResult<Vec<EntityId>> {
+    pub(crate) fn checked_roots(&self, ids: &[EntityId]) -> EditorResult<Vec<EntityId>> {
         let world = self.active_world();
         if let Some(missing) = ids.iter().find(|id| !world.contains(**id)) {
             return Err(invalid(format!("entity {missing} does not exist")));
@@ -695,7 +708,7 @@ impl EditorCore {
         Ok(roots)
     }
 
-    fn selection_label(&self, roots: &[EntityId]) -> String {
+    pub(crate) fn selection_label(&self, roots: &[EntityId]) -> String {
         match roots {
             [one] => self.active_world().name(*one),
             _ => format!("{} objects", roots.len()),

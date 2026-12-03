@@ -229,6 +229,10 @@ pub struct ScriptDoc {
     /// The user moved through the completion list with the arrow keys, so
     /// Enter accepts the highlighted item (otherwise Enter is a newline).
     pub completion_nav: bool,
+    /// Indentation the editor inserted after Enter and the user has not
+    /// touched yet: indentation they type there replaces it (see
+    /// [`super::code_input`]).
+    pub auto_indent: Option<super::code_input::AutoIndent>,
     /// Breakpoints as shown for `last_checked` (the buffer, unsaved edits
     /// included). The saved breakpoints stay relative to the file on disk;
     /// these follow the buffer's edits and become the saved ones on save.
@@ -277,6 +281,10 @@ pub struct Prefs {
     /// Orbiting turns around the selection (when it is in view) instead
     /// of the point the camera looks at.
     pub orbit_selection: bool,
+    /// A click in the scene view selects the object under the cursor
+    /// itself (Godot) instead of its group first (Unity; click again to
+    /// drill down).
+    pub direct_pick: bool,
     /// What a middle-button drag does in the scene view.
     pub middle_drag: super::view_tools::MiddleDrag,
     /// Recently opened projects (most recent first).
@@ -295,6 +303,12 @@ pub struct Prefs {
     pub save_blocked: bool,
     /// Light intensities are typed in lux / candela instead of Ember units.
     pub physical_light_units: bool,
+    /// Placed pieces rise away from the camera instead of arriving
+    /// world-aligned (see `place_palette::placement_yaw`).
+    pub place_facing_camera: bool,
+    /// Size of the gizmo and blockout handles on screen and of their hit
+    /// areas (1 = default; bigger for touchpads and high-DPI laptops).
+    pub handle_scale: f32,
 }
 
 impl Default for Prefs {
@@ -311,6 +325,7 @@ impl Default for Prefs {
             surface_align: false,
             clear_console_on_play: false,
             orbit_selection: true,
+            direct_pick: false,
             middle_drag: super::view_tools::MiddleDrag::Pan,
             recent_projects: Vec::new(),
             export_target: None,
@@ -319,6 +334,8 @@ impl Default for Prefs {
             external_editor: Default::default(),
             save_blocked: false,
             physical_light_units: false,
+            place_facing_camera: false,
+            handle_scale: 1.0,
         }
     }
 }
@@ -334,6 +351,8 @@ impl Prefs {
         self.snap_translate = fix(self.snap_translate, 0.001, 1000.0, 0.5);
         self.snap_rotate = fix(self.snap_rotate, 0.1, 180.0, 15.0);
         self.snap_scale = fix(self.snap_scale, 0.001, 100.0, 0.1);
+        let handles = crate::gizmo::HANDLE_SCALE_RANGE;
+        self.handle_scale = fix(self.handle_scale, *handles.start(), *handles.end(), 1.0);
         self.recent_projects.truncate(12);
         let known = |name: &str| ember_runtime::export::ExportTarget::from_name(name).is_some();
         if self.export_target.as_deref().is_some_and(|t| !known(t)) {
@@ -398,6 +417,11 @@ pub struct ViewOptions {
     pub navmesh: bool,
     /// Label the selection's width, height and depth in the view.
     pub dimensions: bool,
+    /// While playing, show the editor camera riding along with the player
+    /// instead of the game camera (see `gui::play_follow`).
+    pub follow_player: bool,
+    /// The axis widget in the view's corner.
+    pub orientation: bool,
 }
 
 impl Default for ViewOptions {
@@ -413,6 +437,8 @@ impl Default for ViewOptions {
             fade_game_ui: true,
             navmesh: false,
             dimensions: true,
+            follow_player: false,
+            orientation: true,
         }
     }
 }
@@ -484,6 +510,8 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
+    /// Keeps keys held for the game out of the editor after it loses them.
+    pub input_guard: super::input_guard::InputGuard,
     /// Active gizmo drag: (drag, entity) for each moved root.
     pub drag: Option<Vec<(GizmoDrag, EntityId)>>,
     /// Gizmo axis under the cursor.
@@ -522,6 +550,9 @@ pub struct UiState {
     /// layout), drawing the scene, and drawing the UI and presenting (see
     /// [`smooth_frame_parts`]).
     pub frame_parts: [f32; 3],
+    /// Draw calls, triangles and GPU pass timings of the last viewport
+    /// frame (updated while the statistics overlay is shown).
+    pub render_stats: Option<ember_runtime::renderer::FrameStats>,
     /// Asset path being dragged (from the asset browser).
     pub dragging_asset: Option<String>,
     /// Last known pointer position over the viewport (drop target).
@@ -545,6 +576,12 @@ pub struct UiState {
     pub tab_close_requests: Vec<Tab>,
     /// The full layout while the scene view is maximized.
     pub maximized: Option<DockState<Tab>>,
+    /// A dock tab title was double-clicked: maximize that panel (or restore)
+    /// once the dock is drawn.
+    pub maximize_request: Option<Tab>,
+    /// No layout was saved for this project: the first frame chooses one
+    /// for the screen size (see `gui::layouts::auto_choose`).
+    pub layout_auto: bool,
     /// Script debugger panel state.
     pub debug: super::debugger::DebugUi,
     /// Game UI handles in the scene view.
@@ -568,6 +605,9 @@ pub struct UiState {
     pub keymap_edit: super::keymap_ui::KeymapEditState,
     /// The documentation viewer window, when open.
     pub doc_viewer: Option<super::doc_viewer::DocViewer>,
+    /// The exported game being zipped (or the last zip made); outlives the
+    /// Export dialog (see `export_dialog`).
+    pub export_zip: Option<super::export_dialog::ZipJob>,
     /// Rendered previews of materials, models and skies (thumbnails, material inspector).
     pub previews: super::previews::Previews,
     /// The material asset the inspector shows instead of the entity selection.
@@ -589,8 +629,12 @@ pub struct ConsoleState {
     /// one line with a count.
     pub collapse: bool,
     /// Collapsed groups whose entity list is expanded: (level, source,
-    /// message).
+    /// grouping key).
     pub expanded: std::collections::BTreeSet<(LogLevel, String, String)>,
+    /// The line shown in the details pane (same key as `expanded`).
+    pub selected: Option<(LogLevel, String, String)>,
+    /// Show every message in full (wrapped) instead of its first line.
+    pub wrap: bool,
     /// Keep scrolled to the newest entry.
     pub follow: bool,
     /// Log sequence number the user has seen (the tab badge counts newer
@@ -607,6 +651,8 @@ impl Default for ConsoleState {
             filter: String::new(),
             collapse: true,
             expanded: Default::default(),
+            selected: None,
+            wrap: false,
             follow: true,
             seen_seq: 0,
         }
@@ -674,6 +720,7 @@ impl Default for UiState {
             viewport_pixels: (640, 480),
             game_scale: 1.0,
             game_input: false,
+            input_guard: Default::default(),
             drag: None,
             hovered_axis: None,
             press_axis: None,
@@ -694,6 +741,7 @@ impl Default for UiState {
             palette: None,
             frame_ms: 0.0,
             frame_parts: [0.0; 3],
+            render_stats: None,
             dragging_asset: None,
             viewport_hover: None,
             renaming: None,
@@ -705,6 +753,8 @@ impl Default for UiState {
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
             maximized: None,
+            layout_auto: false,
+            maximize_request: None,
             debug: Default::default(),
             ui_tools: Default::default(),
             nav_tools: Default::default(),
@@ -716,6 +766,7 @@ impl Default for UiState {
             keymap: Default::default(),
             keymap_edit: Default::default(),
             doc_viewer: None,
+            export_zip: None,
             previews: Default::default(),
             material_asset: None,
         }
@@ -848,7 +899,7 @@ impl UiState {
 
     /// Opens a tab in a sensible place: scripts next to the scene view,
     /// panels in the leaf that hosts the most similar panel.
-    fn open_tab_now(&mut self, tab: Tab) {
+    pub(crate) fn open_tab_now(&mut self, tab: Tab) {
         if self.dock.iter_all_tabs().any(|(_, t)| *t == tab) {
             self.focus_tab_now(tab);
             return;
@@ -904,12 +955,19 @@ impl UiState {
     /// Maximizes the scene view (hiding every other panel) or restores the
     /// previous layout.
     pub fn toggle_maximize(&mut self) {
+        self.toggle_maximize_tab(Tab::Scene);
+    }
+
+    /// Maximizes `tab` (double-clicking its title does this) or, while a
+    /// panel is maximized, restores the previous layout.
+    pub fn toggle_maximize_tab(&mut self, tab: Tab) {
         match self.maximized.take() {
             Some(layout) => self.dock = layout,
-            None => {
-                let full = std::mem::replace(&mut self.dock, DockState::new(vec![Tab::Scene]));
+            None if self.has_tab(&tab) => {
+                let full = std::mem::replace(&mut self.dock, DockState::new(vec![tab]));
                 self.maximized = Some(full);
             }
+            None => {}
         }
         super::focus::validate_scope(self);
     }

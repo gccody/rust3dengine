@@ -14,6 +14,8 @@ use ember_renderer::{
 };
 
 const SIZE: u32 = 128;
+/// Least linear-output luma of the mirror image of a radiance-0.5 panel.
+const MIRROR_MIN: f32 = 60.0;
 
 /// Linear output, no sky light, no post effects; shadows on.
 fn dark_settings() -> RenderSettings {
@@ -801,4 +803,364 @@ fn everything_on_with_msaa_and_transparency_renders() {
     // Resizing reallocates the size-dependent targets.
     let image = render(&mut renderer, &ctx, &frame, 64, 96);
     assert!(image.total_luma() > 0.0);
+}
+
+/// Linear-output luma of the floor point under the panel's mirror image, for a mirror
+/// floor and a 1 × 1 m panel of fixed radiance at `height`.
+fn mirror_image_luma(
+    ctx: &GpuContext,
+    renderer: &mut Renderer,
+    items: &[DrawItem],
+    settings: &RenderSettings,
+    height: f32,
+) -> f32 {
+    let (hc, zc) = (2.0f32, 6.0f32);
+    let camera = CameraDesc::look_at(Vec3::new(0.0, hc, zc), Vec3::ZERO, 0.9, 0.05, 100.0);
+    let area = [AreaLightDesc {
+        position: Vec3::new(0.0, height, 0.0),
+        width: 1.0,
+        height: 1.0,
+        // Radiance 0.5 (intensity / area).
+        intensity: 0.5,
+        range: 100.0,
+        ..panel(true)
+    }];
+    // Where the eye sees the panel's centre in the mirror.
+    let z = zc * height / (hc + height);
+    let (x, y) = project(&camera, SIZE, SIZE, Vec3::new(0.0, 0.0, z));
+    render(
+        renderer,
+        ctx,
+        &FrameDesc {
+            draws: items,
+            area_lights: &area,
+            ..FrameDesc::new(camera, settings)
+        },
+        SIZE,
+        SIZE,
+    )
+    .mean_luma(x, y, 1)
+}
+
+#[test]
+fn mirror_floors_reflect_area_lights_at_their_brightness() {
+    // Review R1: the specular lobe was widened twice, so a mirror showed an area light
+    // at a few percent of its brightness.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 60.0);
+    let mirror = MaterialParams::color(Vec4::new(0.9, 0.9, 0.9, 1.0), 1.0, 0.05);
+    let items = [draw(floor, mirror, Mat4::IDENTITY, false)];
+    let settings = dark_settings();
+    let lumas: Vec<f32> = [0.5f32, 1.0, 2.0, 4.0]
+        .iter()
+        .map(|h| mirror_image_luma(&ctx, &mut renderer, &items, &settings, *h))
+        .collect();
+    for (h, l) in [0.5f32, 1.0, 2.0, 4.0].iter().zip(&lumas) {
+        eprintln!("panel at {h} m: mirror image luma {l:.1}");
+    }
+    let (lo, hi) = lumas
+        .iter()
+        .fold((f32::MAX, 0.0f32), |(lo, hi), l| (lo.min(*l), hi.max(*l)));
+    assert!(
+        lo > MIRROR_MIN,
+        "the mirror shows the panel brightly: {lumas:?}"
+    );
+    assert!(hi < lo * 1.6, "at every height: {lumas:?}");
+}
+
+#[test]
+fn thin_area_lights_keep_their_brightness() {
+    // Review R2: a clamped edge angle made thin strips and tiny squares up to 11× too
+    // bright. At the same intensity the floor below must stay as lit as the strip
+    // narrows.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 60.0);
+    let items = [draw(floor, gray(0.8, 1.0), Mat4::IDENTITY, false)];
+    let settings = dark_settings();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 6.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let (x, y) = project(&camera, SIZE, SIZE, Vec3::ZERO);
+    let mut luma = |width: f32, height: f32, intensity: f32| {
+        let area = [AreaLightDesc {
+            position: Vec3::new(0.0, 3.0, 0.0),
+            width,
+            height,
+            intensity,
+            range: 50.0,
+            ..panel(true)
+        }];
+        render(
+            &mut renderer,
+            &ctx,
+            &FrameDesc {
+                draws: &items,
+                area_lights: &area,
+                ..FrameDesc::new(camera, &settings)
+            },
+            SIZE,
+            SIZE,
+        )
+        .mean_luma(x, y, 2)
+    };
+    let strips: Vec<f32> = [0.2f32, 0.02, 0.005, 0.002]
+        .iter()
+        .map(|h| luma(2.0, *h, 3.0))
+        .collect();
+    let squares: Vec<f32> = [0.1f32, 0.01, 0.005]
+        .iter()
+        .map(|s| luma(*s, *s, 15.0))
+        .collect();
+    eprintln!("strips {strips:?} squares {squares:?}");
+    assert!(
+        strips[0] > 10.0 && squares[0] > 10.0,
+        "{strips:?} {squares:?}"
+    );
+    for l in &strips[1..] {
+        assert!(
+            (l - strips[0]).abs() < strips[0] * 0.15,
+            "strips: {strips:?}"
+        );
+    }
+    for l in &squares[1..] {
+        assert!(
+            (l - squares[0]).abs() < squares[0] * 0.15,
+            "squares: {squares:?}"
+        );
+    }
+}
+
+#[test]
+fn long_area_lights_reach_their_range_from_every_point() {
+    // Review R9: the range was measured from the centre, so the floor under the end of a
+    // long strip got a fraction of the light under its middle.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 60.0);
+    let items = [draw(floor, gray(0.8, 1.0), Mat4::IDENTITY, false)];
+    let settings = dark_settings();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 14.0, 10.0), Vec3::ZERO, 1.2, 0.1, 100.0);
+    let strip = [AreaLightDesc {
+        position: Vec3::new(0.0, 2.0, 0.0),
+        width: 20.0,
+        height: 0.3,
+        intensity: 40.0,
+        range: 8.0,
+        ..panel(true)
+    }];
+    let image = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            draws: &items,
+            area_lights: &strip,
+            ..FrameDesc::new(camera, &settings)
+        },
+        SIZE,
+        SIZE,
+    );
+    let at = |p: Vec3| {
+        let (x, y) = project(&camera, SIZE, SIZE, p);
+        image.mean_luma(x, y, 1)
+    };
+    let middle = at(Vec3::ZERO);
+    let end = at(Vec3::new(8.0, 0.0, 0.0));
+    eprintln!("under the middle {middle:.1}, near the end {end:.1}");
+    assert!(middle > 10.0, "{middle}");
+    assert!(end > middle * 0.8, "middle {middle} vs end {end}");
+}
+
+#[test]
+fn irradiance_volumes_fitted_to_a_room_keep_the_sky_off_its_walls() {
+    // Review R3: the volume faded in over its blend distance inside the box, so the walls
+    // of a room it was fitted to got the sky's light back (a denser grid has a normal bias
+    // smaller than the blend distance). It now fades out beyond the box.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let items = room(cube, false);
+    let mut settings = dark_settings();
+    settings.ibl_intensity = 1.0;
+    let frame = FrameDesc {
+        draws: &items,
+        ..FrameDesc::new(room_camera(), &settings)
+    };
+    // Exactly the room's interior: x, z in −5..5, y in 0..4.
+    let fitted = Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0))
+        * Mat4::from_scale(Vec3::new(5.0, 2.0, 5.0));
+    let leaking = render(&mut renderer, &ctx, &frame, SIZE, SIZE);
+    let counts = [8, 4, 8];
+    let data = bake(&ctx, &mut renderer, &frame, counts, fitted);
+    let volume = renderer
+        .create_irradiance_volume(&ctx, &data)
+        .expect("upload");
+    // The automatic normal bias: a quarter of the smallest probe spacing (1 m).
+    let volumes = [IrradianceVolumeDesc {
+        transform: fitted,
+        blend_distance: 0.5,
+        normal_bias: 0.25,
+        ..volume_desc(volume)
+    }];
+    let sealed = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            irradiance_volumes: &volumes,
+            ..frame
+        },
+        SIZE,
+        SIZE,
+    );
+    for (what, x, y, r) in [
+        ("back wall", SIZE / 2, SIZE / 2, 10),
+        ("floor", SIZE / 2, SIZE - 8, 6),
+    ] {
+        let before = leaking.mean_luma(x, y, r);
+        let after = sealed.mean_luma(x, y, r);
+        eprintln!("{what}: {before:.1} -> {after:.1}");
+        assert!(
+            before > 20.0,
+            "{what}: the sky lights it without a volume: {before}"
+        );
+        assert!(
+            after < before * 0.2,
+            "{what}: dark with the volume: {before} -> {after}"
+        );
+    }
+}
+
+#[test]
+fn reflection_probes_in_a_baked_room_see_its_baked_light() {
+    // Review R4: probe captures ignored the irradiance volumes, so a glossy floor in a
+    // closed room reflected walls lit by the sky.
+    use ember_renderer::ReflectionProbeDesc;
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let mut items = room(cube, false);
+    // A glossy floor instead of the rough one.
+    items[0] = slab(
+        cube,
+        Vec3::new(0.0, -0.2, 0.0),
+        Vec3::new(10.8, 0.4, 10.8),
+        MaterialParams::color(Vec4::new(0.9, 0.9, 0.9, 1.0), 1.0, 0.1),
+    );
+    let mut settings = dark_settings();
+    settings.ibl_intensity = 1.0;
+    let camera = CameraDesc::look_at(
+        Vec3::new(0.0, 2.0, 4.0),
+        Vec3::new(0.0, 0.0, -2.0),
+        1.2,
+        0.05,
+        100.0,
+    );
+    let frame = FrameDesc {
+        draws: &items,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let data = bake(&ctx, &mut renderer, &frame, [3, 2, 3], interior());
+    let volume = renderer
+        .create_irradiance_volume(&ctx, &data)
+        .expect("upload");
+    let volumes = [volume_desc(volume)];
+    let with_volume = FrameDesc {
+        irradiance_volumes: &volumes,
+        ..frame
+    };
+    let probe = renderer
+        .capture_reflection_probe(&ctx, &with_volume, Vec3::new(0.0, 2.0, 0.0), 64)
+        .expect("capture");
+    let probes = [ReflectionProbeDesc {
+        probe,
+        transform: Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0))
+            * Mat4::from_scale(Vec3::new(5.0, 2.1, 5.0)),
+        capture_position: Vec3::new(0.0, 2.0, 0.0),
+        box_projection: true,
+        blend_distance: 0.0,
+        intensity: 1.0,
+        priority: 0,
+    }];
+    let (x, y) = project(&camera, SIZE, SIZE, Vec3::new(0.0, 0.0, -2.0));
+    let no_probe = render(&mut renderer, &ctx, &with_volume, SIZE, SIZE).mean_luma(x, y, 4);
+    let with_probe = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            reflection_probes: &probes,
+            ..with_volume
+        },
+        SIZE,
+        SIZE,
+    )
+    .mean_luma(x, y, 4);
+    eprintln!("floor: volume only {no_probe:.1}, with a reflection probe {with_probe:.1}");
+    assert!(
+        with_probe < no_probe * 1.5 + 5.0,
+        "the probe sees the dark room: {no_probe} -> {with_probe}"
+    );
+}
+
+#[test]
+fn screen_space_reflections_are_stable_in_a_still_scene() {
+    // Review R5: the trace noise moved every frame without temporal accumulation, so
+    // reflections of thin objects flickered in a still scene.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(20.0), 0));
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let mirror = MaterialParams::color(Vec4::new(0.9, 0.9, 0.9, 1.0), 1.0, 0.05);
+    let glow = MaterialParams {
+        emissive: Vec3::new(1.0, 0.1, 0.05),
+        emissive_strength: 2.0,
+        ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+    };
+    let mut items = vec![draw(floor, mirror, Mat4::IDENTITY, false)];
+    // Thin poles: what coarse traces hit at some steps and miss at others.
+    for i in 0..9 {
+        items.push(draw(
+            cube,
+            glow,
+            Mat4::from_translation(Vec3::new(-4.0 + i as f32, 1.0, -2.0 - i as f32 * 0.7))
+                * Mat4::from_scale(Vec3::new(0.04, 2.0, 0.04)),
+            false,
+        ));
+    }
+    let camera = CameraDesc::look_at(
+        Vec3::new(0.0, 2.0, 5.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        0.9,
+        0.1,
+        50.0,
+    );
+    let mut settings = dark_settings();
+    settings.ssr.enabled = true;
+    settings.ssr.quality = ember_renderer::LightingQuality::Low;
+    let frame = FrameDesc {
+        draws: &items,
+        ..FrameDesc::new(camera, &settings)
+    };
+    // The first frames fill the reflection history.
+    let images: Vec<Image> = (0..4)
+        .map(|_| render(&mut renderer, &ctx, &frame, 256, 256))
+        .collect();
+    let (a, b) = (&images[2], &images[3]);
+    let mut differing = 0;
+    for y in 0..256 {
+        for x in 0..256 {
+            let (p, q) = (a.pixel(x, y), b.pixel(x, y));
+            if (0..3).any(|c| (i32::from(p[c]) - i32::from(q[c])).abs() > 2) {
+                differing += 1;
+            }
+        }
+    }
+    assert_eq!(
+        differing, 0,
+        "{differing} pixels changed between still frames"
+    );
 }

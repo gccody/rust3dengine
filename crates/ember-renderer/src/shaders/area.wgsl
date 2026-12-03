@@ -4,8 +4,10 @@
 // the same area), integrated edge by edge (Lambert's formula) with the part below the
 // surface's horizon removed by the sphere approximation of the clipped form factor.
 // Specular light uses the representative point: the point of the shape closest to the
-// reflection ray is lit like a point light, with the GGX lobe widened by the light's size
-// and renormalized so the highlight keeps its energy. Both need no lookup tables.
+// reflection ray is lit like a point light, and the highlight is renormalized by the
+// ratio of the GGX lobe to the lobe widened by the light's size (Karis 2013), so it keeps
+// its energy. Both need no lookup tables. A light's range is measured from the nearest
+// point of its shape, so long strips light their whole length.
 
 struct AreaLight {
     // xyz: centre, w: range.
@@ -42,16 +44,16 @@ fn area_corner(light: AreaLight, i: u32) -> vec3<f32> {
     return c + light.right.xyz * sx + light.up.xyz * sy;
 }
 
-// Integral of the cosine lobe over one polygon edge, as a vector (Lambert).
+// Integral of the cosine lobe over one polygon edge, as a vector (Lambert). The angle
+// comes from atan2 of the same cross product whose length divides it, so tiny edges (thin
+// strips, far lights) keep the ratio theta / len -> 1 instead of a clamped acos's floor.
 fn area_edge(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
-    let x = clamp(dot(a, b), -0.9999, 0.9999);
-    let theta = acos(x);
     let c = cross(a, b);
     let len = length(c);
-    if len < 1e-6 {
-        return vec3<f32>(0.0);
-    }
-    return c * (theta / len);
+    let theta = atan2(len, dot(a, b));
+    // theta / len tends to 1 as the edge vanishes.
+    let k = select(theta / len, 1.0, len < 1e-12);
+    return c * k;
 }
 
 // Vector form factor of the polygon seen from `p`, oriented towards the light: its length
@@ -81,20 +83,9 @@ fn area_clipped(f: vec3<f32>, n: vec3<f32>) -> f32 {
     return max((len * len + dot(f, n)) / (len + 1.0), 0.0);
 }
 
-// Closest point of the light's shape to the ray from `p` along `r`.
-fn area_representative(light: AreaLight, p: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
+// `hit` (a point of the light's plane) moved onto the light's shape.
+fn area_clamp_to_shape(light: AreaLight, hit: vec3<f32>) -> vec3<f32> {
     let c = light.position_range.xyz;
-    let ln = normalize(cross(light.right.xyz, light.up.xyz));
-    let denom = dot(r, ln);
-    var hit = c;
-    let t = dot(c - p, ln) / select(denom, 1e-6, abs(denom) < 1e-6);
-    if t > 0.0 {
-        hit = p + r * t;
-    } else {
-        // The ray leaves the light's plane: aim at the point the ray passes closest to the
-        // centre, projected onto the plane.
-        hit = p + r * max(dot(c - p, r), 0.0);
-    }
     let rl = length(light.right.xyz);
     let ul = length(light.up.xyz);
     let rd = light.right.xyz / max(rl, 1e-6);
@@ -112,10 +103,31 @@ fn area_representative(light: AreaLight, p: vec3<f32>, r: vec3<f32>) -> vec3<f32
     return c + rd * local.x + ud * local.y;
 }
 
-// Smooth range window of an area light (1 at the light, 0 at its range).
+// Closest point of the light's shape to the ray from `p` along `r`.
+fn area_representative(light: AreaLight, p: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
+    let c = light.position_range.xyz;
+    let ln = normalize(cross(light.right.xyz, light.up.xyz));
+    let denom = dot(r, ln);
+    var hit = c;
+    let t = dot(c - p, ln) / select(denom, 1e-6, abs(denom) < 1e-6);
+    if t > 0.0 {
+        hit = p + r * t;
+    } else {
+        // The ray leaves the light's plane: aim at the point the ray passes closest to the
+        // centre, projected onto the plane.
+        hit = p + r * max(dot(c - p, r), 0.0);
+    }
+    return area_clamp_to_shape(light, hit);
+}
+
+// Smooth range window of an area light: 1 at the light, 0 at its range, measured from the
+// nearest point of its shape (a point under the end of a long strip is as lit as one
+// under its middle).
 fn area_window(light: AreaLight, p: vec3<f32>) -> f32 {
     let range = light.position_range.w;
-    let d = length(p - light.position_range.xyz);
+    let ln = normalize(cross(light.right.xyz, light.up.xyz));
+    let on_plane = p - ln * dot(p - light.position_range.xyz, ln);
+    let d = length(p - area_clamp_to_shape(light, on_plane));
     let r = d / max(range, 1e-4);
     let w = clamp(1.0 - r * r * r * r, 0.0, 1.0);
     return w * w;
@@ -169,7 +181,9 @@ fn area_lighting(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, diffuse_color: vec3<f
         let a_wide = clamp(a + size / (2.0 * dist), a, 1.0);
         let norm = (a / a_wide) * (a / a_wide);
         let h = normalize(v + l);
-        let d = d_ggx(clamp(dot(n, h), 0.0, 1.0), a_wide);
+        // The lobe at the representative point is the material's own; `norm` accounts
+        // for the light's size (widening the lobe as well would count it twice).
+        let d = d_ggx(clamp(dot(n, h), 0.0, 1.0), a);
         let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
         let fr = f_schlick(clamp(dot(v, h), 0.0, 1.0), f0);
         // Solid angle of the light seen from the point (pi * |form factor vector|).

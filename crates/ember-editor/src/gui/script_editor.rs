@@ -523,47 +523,39 @@ fn byte_index(text: &str, chars: usize) -> usize {
         .map_or(text.len(), |(b, _)| b)
 }
 
-/// Applies editor conveniences after an edit: tabs become four spaces,
-/// a new line copies the previous indentation (plus one level after `{`),
-/// and `}` typed on a blank line dedents. Returns the new cursor (chars).
+/// Applies editor conveniences after an edit the text widget made itself
+/// (typing normally goes through [`super::code_input`]; the widget only
+/// sees keys after one it must handle in the same frame, such as
+/// Backspace): tabs become four spaces, and a single new line copies the
+/// previous indentation (plus one level after `{`). Returns the new cursor
+/// (chars).
 pub fn post_edit(before: &str, text: &mut String, cursor: usize) -> usize {
     let mut cursor = cursor;
-    // Tabs → spaces.
-    if text.contains('\t') {
+    // A Tab the widget just typed → spaces. Tabs already in the text (in a
+    // string, or a file indented with tabs) are left alone.
+    if cursor > 0 && text.matches('\t').count() > before.matches('\t').count() {
         let cb = byte_index(text, cursor);
-        let tabs_before = text[..cb].matches('\t').count();
-        *text = text.replace('\t', "    ");
-        cursor += tabs_before * 3;
+        if text[..cb].ends_with('\t') {
+            text.replace_range(cb - 1..cb, "    ");
+            cursor += 3;
+        }
     }
     let inserted = text.chars().count() as isize - before.chars().count() as isize;
     if inserted != 1 || cursor == 0 {
         return cursor;
     }
     let cb = byte_index(text, cursor);
-    let typed = text[..cb].chars().last();
-    match typed {
-        Some('\n') => {
-            let line_start = text[..cb - 1].rfind('\n').map_or(0, |p| p + 1);
-            let prev_line = &text[line_start..cb - 1];
-            let mut indent: String = prev_line.chars().take_while(|c| *c == ' ').collect();
-            if prev_line.trim_end().ends_with('{') {
-                indent.push_str("    ");
-            }
-            if !indent.is_empty() {
-                text.insert_str(cb, &indent);
-                cursor += indent.chars().count();
-            }
+    if text[..cb].ends_with('\n') {
+        let line_start = text[..cb - 1].rfind('\n').map_or(0, |p| p + 1);
+        let prev_line = &text[line_start..cb - 1];
+        let mut indent: String = prev_line.chars().take_while(|c| *c == ' ').collect();
+        if prev_line.trim_end().ends_with('{') {
+            indent.push_str("    ");
         }
-        Some('}') => {
-            let line_start = text[..cb - 1].rfind('\n').map_or(0, |p| p + 1);
-            let before_brace = &text[line_start..cb - 1];
-            if !before_brace.is_empty() && before_brace.chars().all(|c| c == ' ') {
-                let remove = before_brace.len().min(4);
-                text.replace_range(cb - 1 - remove..cb - 1, "");
-                cursor -= remove;
-            }
+        if !indent.is_empty() {
+            text.insert_str(cb, &indent);
+            cursor += indent.chars().count();
         }
-        _ => {}
     }
     cursor
 }
@@ -617,58 +609,41 @@ pub fn text_before_key(events: &[egui::Event], key: egui::Key) -> bool {
     false
 }
 
-/// Takes the text typed before the frame's first Enter or Tab press out of
-/// `events`, when only plain typing precedes that key (other edits, such as
-/// Backspace or a paste, must keep their order and stay with the text
-/// widget). `None` when there is nothing to take.
-pub fn take_text_before_confirm(events: &mut Vec<egui::Event>) -> Option<String> {
-    use egui::{Event, Key};
-    let k = events.iter().position(|e| {
-        matches!(
-            e,
-            Event::Key {
-                key: Key::Enter | Key::Tab,
-                pressed: true,
-                ..
-            }
+/// Applies the frame's typing to `doc` in the order it arrived (see
+/// [`super::code_input`]) and moves the editor's caret after it. Returns
+/// whether the text changed.
+fn apply_typing(
+    u: &Ui,
+    editor: egui::Id,
+    doc: &mut ScriptDoc,
+    until: super::code_input::Until,
+) -> bool {
+    let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor) else {
+        return false;
+    };
+    let Some(r) = state.cursor.char_range() else {
+        return false;
+    };
+    let sel = (r.secondary.index.0, r.primary.index.0);
+    let applied = u.input_mut(|i| {
+        super::code_input::apply(
+            &mut doc.text,
+            sel,
+            &mut doc.auto_indent,
+            &mut i.events,
+            until,
         )
-    })?;
-    let mut typed = String::new();
-    for e in &events[..k] {
-        match e {
-            Event::Text(t) => typed.push_str(t),
-            // Letter keys arrive next to their text and edit nothing.
-            Event::Key { key, modifiers, .. }
-                if !modifiers.command
-                    && !modifiers.ctrl
-                    && !matches!(
-                        key,
-                        Key::Backspace
-                            | Key::Delete
-                            | Key::ArrowLeft
-                            | Key::ArrowRight
-                            | Key::ArrowUp
-                            | Key::ArrowDown
-                            | Key::Home
-                            | Key::End
-                            | Key::PageUp
-                            | Key::PageDown
-                            | Key::Escape
-                    ) => {}
-            Event::PointerMoved(_) | Event::ModifiersChanged(_) => {}
-            _ => return None,
-        }
-    }
-    if typed.is_empty() || typed.contains(['\n', '\r']) {
-        return None;
-    }
-    let mut i = 0;
-    events.retain(|e| {
-        let keep = i >= k || !matches!(e, Event::Text(_));
-        i += 1;
-        keep
     });
-    Some(typed)
+    if let Some((anchor, caret)) = applied.selection {
+        let range = if anchor == caret {
+            CCursorRange::one(CCursor::new(caret))
+        } else {
+            CCursorRange::two(CCursor::new(anchor), CCursor::new(caret))
+        };
+        state.cursor.set_char_range(Some(range));
+        state.store(u.ctx(), editor);
+    }
+    applied.changed
 }
 
 /// Draws one script tab.
@@ -815,28 +790,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         exec.current = map(exec.current);
         exec.selected = map(exec.selected);
     }
-    // Letters typed before Enter or Tab in this same frame reach the
-    // document first, so the completion rule and the newline below see the
-    // finished word (and the letters land before the newline, not after).
-    let mut flushed = false;
-    if has_focus
-        && let Some(typed) = u.input_mut(|i| take_text_before_confirm(&mut i.events))
-        && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
-        && let Some(r) = state.cursor.char_range()
-    {
-        let (a, b) = (
-            r.primary.index.0.min(r.secondary.index.0),
-            r.primary.index.0.max(r.secondary.index.0),
-        );
-        let (ba, bb) = (byte_index(&doc.text, a), byte_index(&doc.text, b));
-        doc.text.replace_range(ba..bb, &typed);
-        flushed = true;
-        let nc = a + typed.chars().count();
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(nc))));
-        state.store(u.ctx(), editor_id);
-    }
+    // The frame's typing up to its first Enter or Tab reaches the document
+    // first, in order, so the completion rule below sees the finished word
+    // (and letters land before the newline, not after); the rest is applied
+    // after the completion list had its say about that key.
+    let flushed = has_focus && apply_typing(u, editor_id, doc, super::code_input::Until::Confirm);
+    let mut typed_now = flushed;
     let cursor_state = egui::TextEdit::load_state(u.ctx(), editor_id)
         .and_then(|s| s.cursor.char_range())
         .map(|r| {
@@ -916,20 +875,29 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 && items
                     .get(*index)
                     .is_some_and(|it| enter_accepts(&partial, &it.label, doc.completion_nav));
-            let (down, up, enter, tab, esc) = u.input_mut(|i| {
+            // After letters typed in this frame the list was built for the
+            // word before them: Tab takes the item only if it still fits.
+            let tab_ok = !stale_tab
+                && items.get(*index).is_some_and(|it| {
+                    !flushed || it.label.to_lowercase().starts_with(&partial.to_lowercase())
+                });
+            // Only the first Enter or Tab of the frame can take the item;
+            // the others stay typing (two quick Enters are two newlines).
+            let (down, up, enter, tab, esc, pressed) = u.input_mut(|i| {
+                let pressed = i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab);
                 (
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
                     // Enter belongs to the list only when it completes
                     // something (see `enter_accepts`); otherwise it stays a
                     // newline.
-                    enter_ok && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                    !stale_tab && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                    enter_ok
+                        && super::code_input::consume_first_press(&mut i.events, egui::Key::Enter),
+                    tab_ok && super::code_input::consume_first_press(&mut i.events, egui::Key::Tab),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                    pressed,
                 )
             });
-            let typed_enter = (!enter && u.input(|i| i.key_pressed(egui::Key::Enter)))
-                || (stale_tab && u.input(|i| i.key_pressed(egui::Key::Tab)));
             if (down || up) && n > 0 {
                 doc.completion_nav = true;
             }
@@ -939,18 +907,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             if up && n > 0 {
                 *index = (*index + n - 1) % n;
             }
-            // After letters typed in this frame the list was built for the
-            // word before them: Tab takes the item only if it still fits.
-            let tab_key = tab;
-            let tab = tab
-                && (!flushed
-                    || items.get(*index).is_some_and(|it| {
-                        it.label.to_lowercase().starts_with(&partial.to_lowercase())
-                    }));
-            if (enter || tab) && n > 0 {
+            if enter || tab {
                 accept = items.get(*index).cloned();
             }
-            if esc || enter || tab_key || typed_enter {
+            if esc || pressed {
                 doc.completion = None;
             }
         }
@@ -990,32 +950,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             .set_char_range(Some(CCursorRange::two(CCursor::new(na), CCursor::new(nb))));
         state.store(u.ctx(), editor_id);
     }
-    // Enter inserts a newline with the current line's indentation (one level
-    // more after `{`). Handled here, before the text widget sees the key, so
-    // it works however fast the keys arrive.
-    if has_focus
-        && u.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-        && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
-        && let Some(r) = state.cursor.char_range()
-    {
-        let (a, b) = (
-            r.primary.index.0.min(r.secondary.index.0),
-            r.primary.index.0.max(r.secondary.index.0),
-        );
-        let (ba, bb) = (byte_index(&doc.text, a), byte_index(&doc.text, b));
-        let line_start = doc.text[..ba].rfind('\n').map_or(0, |p| p + 1);
-        let prev = &doc.text[line_start..ba];
-        let mut indent: String = prev.chars().take_while(|c| *c == ' ').collect();
-        if prev.trim_end().ends_with('{') {
-            indent.push_str("    ");
-        }
-        let ins = format!("\n{indent}");
-        doc.text.replace_range(ba..bb, &ins);
-        let nc = a + ins.chars().count();
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(nc))));
-        state.store(u.ctx(), editor_id);
+    // The rest of the frame's typing, in order: Enter indents (one level
+    // more after `{`), typed indentation replaces the automatic one, pasted
+    // code keeps its shape (see `code_input`).
+    if has_focus && apply_typing(u, editor_id, doc, super::code_input::Until::End) {
+        typed_now = true;
     }
     let before = doc.text.clone();
     let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _wrap: f32| -> Arc<egui::Galley> {
@@ -1225,7 +1164,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 if let Some(r) = out.cursor_range
                     && out.response.has_focus()
                 {
-                    let typed = doc.text != before;
+                    let typed = typed_now || doc.text != before;
                     if typed || force_complete {
                         let cur = byte_index(&doc.text, r.primary.index.0);
                         let last = doc.text[..cur].chars().last();
@@ -1908,7 +1847,7 @@ mod tests {
     }
 
     #[test]
-    fn letters_typed_before_enter_in_one_frame_are_taken_first() {
+    fn letters_typed_before_enter_in_one_frame_are_noticed() {
         use egui::{Event, Key, Modifiers};
         let key = |k| Event::Key {
             key: k,
@@ -1917,37 +1856,16 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        let mut events = vec![
+        let events = vec![
             key(Key::N),
             Event::Text("n".into()),
             key(Key::Enter),
             Event::Text("x".into()),
         ];
         assert!(text_before_key(&events, Key::Enter));
-        assert_eq!(take_text_before_confirm(&mut events), Some("n".into()));
-        // The letter is gone; Enter and what follows it stay in order.
-        assert_eq!(events.len(), 3);
-        assert!(matches!(
-            events[1],
-            Event::Key {
-                key: Key::Enter,
-                ..
-            }
-        ));
+        assert!(!text_before_key(&events, Key::Tab));
+        let events = vec![key(Key::Enter), Event::Text("x".into())];
         assert!(!text_before_key(&events, Key::Enter));
-        // Other edits before Enter keep their order: nothing is taken.
-        let mut events = vec![
-            Event::Text("n".into()),
-            key(Key::Backspace),
-            key(Key::Enter),
-        ];
-        assert_eq!(take_text_before_confirm(&mut events), None);
-        assert_eq!(events.len(), 3);
-        // No Enter or Tab: nothing to do.
-        let mut events = vec![Event::Text("n".into())];
-        assert_eq!(take_text_before_confirm(&mut events), None);
-        let mut events = vec![Event::Text("a".into()), key(Key::Tab)];
-        assert_eq!(take_text_before_confirm(&mut events), Some("a".into()));
     }
 
     fn colors(job: &LayoutJob, source: &str, needle: &str) -> Color32 {
@@ -2055,17 +1973,19 @@ mod tests {
     }
 
     #[test]
-    fn auto_indent_and_dedent() {
+    fn widget_newlines_are_indented() {
         let before = "fn f() {";
         let mut t = "fn f() {\n".to_string();
         let c = post_edit(before, &mut t, 9);
         assert_eq!(t, "fn f() {\n    ");
         assert_eq!(c, 13);
+        // A brace is left where it was typed (dedenting automatic
+        // indentation is `code_input`'s, which knows whose it is).
         let before = t.clone();
         let mut t = format!("{before}}}");
         let c = post_edit(&before, &mut t, 14);
-        assert_eq!(t, "fn f() {\n}");
-        assert_eq!(c, 10);
+        assert_eq!(t, "fn f() {\n    }");
+        assert_eq!(c, 14);
         // Keeps indentation of the previous line.
         let before = "    x = 1";
         let mut t = "    x = 1\n".to_string();
@@ -2096,6 +2016,13 @@ mod tests {
         let c = post_edit(before, &mut t, 2);
         assert_eq!(t, "a    ");
         assert_eq!(c, 5);
+        // Tabs that were there (a string, a tab-indented file) stay when
+        // the widget edits something else.
+        let before = "print(\"a\tb\")x";
+        let mut t = "print(\"a\tb\")".to_string();
+        let c = post_edit(before, &mut t, 12);
+        assert_eq!(t, "print(\"a\tb\")");
+        assert_eq!(c, 12);
     }
 
     #[test]
