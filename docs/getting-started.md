@@ -25,9 +25,9 @@ where the project folder goes (**Location**), and pick a template:
 * **Empty 3D** — a camera, a sun, a floor and a cube. This tutorial uses it.
 
 Click **Create & Open**. (Command line alternative:
-`ember-editor new my_game --name "My Game"` then
-`ember-editor --project my_game`; add `--template starter` for the starter
-game.)
+`ember-editor new my_game --name "My Game" --template empty` then
+`ember-editor --project my_game`. Without `--template` you get the starter
+game, as in the launcher.)
 
 ## 2. Find your way around
 
@@ -298,6 +298,24 @@ the player it will ship, or exactly how to get one on your computer:
 The dialog warns when the player is a large, slow debug build; ship a
 release build. From the command line:
 `ember-editor export --project my_game --out dist/my_game --target windows`.
+
+After exporting, the editor's console lists anything left to do before you
+share the game:
+
+* **macOS blocks apps from unknown developers.** Exported on a Mac, the
+  `.app` is signed ad hoc automatically; players who download it still
+  confirm it once (Control-click the app → **Open**, or **System Settings →
+  Privacy & Security → Open Anyway**). Exported elsewhere, the app is not
+  signed and macOS refuses it outright: sign it on a Mac with
+  `codesign --force --deep -s - my-game.app`, or players run
+  `xattr -dr com.apple.quarantine my-game.app` and then choose **Open
+  Anyway**. Shipping without any warning needs an Apple Developer ID and
+  notarization.
+* **Exporting on Windows for Linux or macOS loses the "executable"
+  permission** (Windows does not record it). Zip the export on Linux, macOS
+  or WSL after `chmod +x my-game` (for macOS:
+  `chmod +x my-game.app/Contents/MacOS/my-game`), or tell players to run
+  that command once.
 
 ## Where next
 

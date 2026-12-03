@@ -97,6 +97,10 @@ fn sandbox_scene_passes_api_test() {
     );
     let checks = export("checks").and_then(|v| v.as_int()).unwrap();
     assert!(checks > 80, "only {checks} checks ran");
+    // Headless there is no monitor and no display scaling; the script
+    // itself only checks what also holds in a window.
+    assert_eq!(export("resolutions_seen"), Some(Value::Int(0)));
+    assert_eq!(export("scale_seen"), Some(Value::Float(1.0)));
 
     // Gameplay side effects: the spawner produced crates, physics ran.
     assert!(!sim.state.world.find_by_tag("crate").is_empty());

@@ -631,15 +631,18 @@ fn race_finishes_ranks_and_restarts() {
 fn exported_bundle_runs_the_race() {
     use ember_runtime::core::pak::PakAssetSource;
     use ember_runtime::export::{ExportOptions, ExportTarget, export_game};
+    use ember_runtime::export_targets::sample_header;
     let tmp = tempfile::tempdir().unwrap();
-    // Any native executable passes the player check; the test binary is one.
-    let player = std::env::current_exe().unwrap();
+    // The bundle is what is tested; a minimal Linux executable header
+    // stands in for the player.
+    let player = tmp.path().join("ember-player");
+    std::fs::write(&player, sample_header(ExportTarget::Linux.binary_format())).unwrap();
     let report = export_game(
         &ExportOptions {
             project_dir: project_dir(),
             out_dir: tmp.path().join("out"),
             player_binary: player,
-            target: ExportTarget::host().unwrap(),
+            target: ExportTarget::Linux,
         },
         |source| {
             ScriptRuntime::new(1_000_000)

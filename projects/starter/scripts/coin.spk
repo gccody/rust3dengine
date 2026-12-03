@@ -1,6 +1,7 @@
 // A coin: spins, bobs, and disappears when the player touches it.
 // Its collider is a trigger ("Is trigger"), so it never blocks the player.
-export var spin: float = 2.5
+// Turn speed in degrees per second, like the Collectible script template.
+export var spin_degrees: float = 140.0
 export var bob_height: float = 0.15
 
 var base = vec3(0, 0, 0)
@@ -14,7 +15,7 @@ fn on_start() {
 
 fn on_update(dt: float) {
     t += dt
-    self.rotate(quat.from_euler(0, spin * dt, 0))
+    self.rotate(quat.from_euler(0, math.radians(spin_degrees) * dt, 0))
     self.position = base + vec3(0, math.sin(t * 2.0) * bob_height, 0)
 }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
-use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::glam::{EulerRot, Vec3};
 use ember_runtime::core::input::Key;
 use ember_runtime::core::project::ProjectManifest;
 use ember_runtime::core::ui::{UiRect, UiText};
@@ -116,6 +116,29 @@ fn starts_with_a_hud_and_eight_coins() {
     );
     assert!(!sim.state.ui.is_empty(), "the HUD is drawn");
     assert_clean(&sim);
+}
+
+/// Coins turn at `spin_degrees` per second (degrees, like the Collectible
+/// script template).
+#[test]
+fn coins_spin_in_degrees_per_second() {
+    let mut sim = start();
+    let coin = coins(&sim)[0];
+    assert_eq!(
+        sim.state.script_export(coin, "spin_degrees"),
+        Some(Value::Float(140.0))
+    );
+    let yaw = |sim: &Simulation| {
+        let r = sim.state.world.get::<Transform>(coin).unwrap().rotation;
+        r.to_euler(EulerRot::YXZ).0
+    };
+    let before = yaw(&sim);
+    sim.step_frames(30, DT);
+    let mut turned = (yaw(&sim) - before).to_degrees();
+    if turned < 0.0 {
+        turned += 360.0;
+    }
+    assert!((turned - 70.0).abs() < 2.0, "half a second turns {turned}°");
 }
 
 #[test]

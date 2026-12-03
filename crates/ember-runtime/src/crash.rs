@@ -165,9 +165,23 @@ thread_local! {
     static CATCHING: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The queries whose failure has been logged as a warning. Queries run on
+/// every window move or resize; one warning per query is enough.
+static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Records a failure of `what`; true the first time.
+fn first_failure(what: &str) -> bool {
+    WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(what.to_string())
+}
+
 /// Runs a query into a platform library that may panic on data the
-/// system reports (see the module docs). A panic is caught and logged as
-/// a warning naming `what`, without a crash report; returns `None` then.
+/// system reports (see the module docs). A panic is caught and logged
+/// without a crash report (a warning naming `what` the first time, debug
+/// messages after that); returns `None` then.
 pub fn catch_platform_panic<T>(what: &str, query: impl FnOnce() -> T) -> Option<T> {
     let was = CATCHING.with(|c| c.replace(true));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(query));
@@ -180,7 +194,13 @@ pub fn catch_platform_panic<T>(what: &str, query: impl FnOnce() -> T) -> Option<
                 .map(|s| s.to_string())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic".into());
-            log::warn!("{what} failed in the platform layer and was skipped: {message}");
+            if first_failure(what) {
+                log::warn!(
+                    "{what} failed in the platform layer and was skipped: {message} (repeats are not logged)"
+                );
+            } else {
+                log::debug!("{what} failed again: {message}");
+            }
             None
         }
     }
@@ -228,6 +248,11 @@ mod tests {
     #[test]
     fn platform_panics_are_caught() {
         assert_eq!(catch_platform_panic("query", || 7), Some(7));
+        assert!(first_failure("a query only this test fails"));
+        assert!(
+            !first_failure("a query only this test fails"),
+            "warned once"
+        );
         let r: Option<()> = catch_platform_panic("video modes", || {
             panic!("assertion failed: has_flag(mode.dmFields, REQUIRED_FIELDS)")
         });

@@ -564,7 +564,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "export.game",
         params: "out_dir: string, target?: string, player?: string",
-        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). Returns {target, package, executable, bundle, asset_count, bundle_bytes}.",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). Returns {target, package, executable, bundle, asset_count, bundle_bytes, signed, notes}; notes say what to do before sharing (macOS signing, lost executable permissions).",
     },
     MethodDoc {
         name: "export.targets",
@@ -1862,7 +1862,7 @@ pub fn dispatch(
                     players.insert(target, PathBuf::from(path));
                 }
             }
-            let toolchain = export_targets::Toolchain::detect();
+            let toolchain = export_targets::Toolchain::cached();
             let all: Vec<_> = ExportTarget::ALL
                 .into_iter()
                 .map(|t| {

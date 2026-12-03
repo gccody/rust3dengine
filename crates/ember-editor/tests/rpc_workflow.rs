@@ -1184,17 +1184,12 @@ fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
 
 /// A file that passes the export's executable-format check.
 fn fake_player(format: &str) -> Vec<u8> {
-    let mut b = vec![0u8; 128];
-    match format {
-        "pe" => {
-            b[..2].copy_from_slice(b"MZ");
-            b[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
-            b[0x40..0x44].copy_from_slice(b"PE\0\0");
-        }
-        "macho" => b[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]),
-        _ => b[..4].copy_from_slice(b"\x7fELF"),
-    }
-    b
+    use ember_runtime::export_targets::{BinaryFormat, sample_header};
+    sample_header(match format {
+        "pe" => BinaryFormat::Pe,
+        "macho" => BinaryFormat::MachO,
+        _ => BinaryFormat::Elf,
+    })
 }
 
 #[test]

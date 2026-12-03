@@ -37,6 +37,26 @@ fn map_egui_key(k: egui::Key) -> Option<Key> {
     }
 }
 
+/// Hands keyboard and mouse to the running game. The cursor position is
+/// forgotten first: the pointer has moved while the editor had input, and
+/// counting that jump as motion would kick mouse-look cameras.
+pub fn capture_game_input(core: &mut EditorCore, ui: &mut UiState) {
+    ui.game_input = true;
+    if let Some(play) = &mut core.play {
+        play.sim.state.input.forget_mouse_position();
+    }
+}
+
+/// Takes keyboard and mouse back from the game: held keys and buttons are
+/// released (so the game does not see them stuck) and the cursor position
+/// is forgotten, like [`capture_game_input`].
+pub fn release_game_input(core: &mut EditorCore, ui: &mut UiState) {
+    ui.game_input = false;
+    if let Some(play) = &mut core.play {
+        play.sim.state.input.reset();
+    }
+}
+
 fn forward_game_input(
     ctx: &egui::Context,
     core: &mut EditorCore,
@@ -47,6 +67,7 @@ fn forward_game_input(
     let game_scale = ui.game_scale.max(0.25);
     let locked = play.sim.state.cursor_locked;
     let input = &mut play.sim.state.input;
+    let mut release = false;
     ctx.input(|i| {
         for e in &i.events {
             match e {
@@ -57,8 +78,7 @@ fn forward_game_input(
                     ..
                 } if !repeat => {
                     if *key == egui::Key::Escape && i.modifiers.shift {
-                        ui.game_input = false;
-                        input.reset();
+                        release = true;
                         continue;
                     }
                     if let Some(k) = map_egui_key(*key) {
@@ -120,6 +140,9 @@ fn forward_game_input(
             input.forget_mouse_position();
         }
     });
+    if release {
+        release_game_input(core, ui);
+    }
 }
 
 /// Menu label of a render mode.
@@ -197,7 +220,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if playing && ui.game_input {
         forward_game_input(&ctx, core, ui, rect);
         if response.clicked_elsewhere() {
-            ui.game_input = false;
+            release_game_input(core, ui);
         }
         badge(
             &painter,
@@ -212,7 +235,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     if playing && ui.view.game_camera && response.clicked_by(egui::PointerButton::Primary) {
-        ui.game_input = true;
+        capture_game_input(core, ui);
         return;
     }
 
@@ -1432,6 +1455,36 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regaining_game_input_does_not_jump_the_camera() {
+        let dir = tempfile::tempdir().unwrap();
+        ember_runtime::core::project::create_project(dir.path(), "Look").unwrap();
+        let mut core = EditorCore::open(dir.path(), false).unwrap();
+        core.set_audio_enabled(false);
+        core.start_play().unwrap();
+        let mut ui = UiState::default();
+        capture_game_input(&mut core, &mut ui);
+        assert!(ui.game_input);
+        fn input(core: &mut EditorCore) -> &mut ember_runtime::core::input::InputState {
+            &mut core.play.as_mut().unwrap().sim.state.input
+        }
+        input(&mut core).set_mouse_position(Vec2::new(10.0, 10.0));
+        input(&mut core).press_key(Key::W);
+        input(&mut core).end_frame();
+        release_game_input(&mut core, &mut ui);
+        assert!(!ui.game_input);
+        assert!(input(&mut core).keys_down().is_empty(), "keys released");
+        input(&mut core).end_frame();
+        capture_game_input(&mut core, &mut ui);
+        input(&mut core).set_mouse_position(Vec2::new(900.0, 400.0));
+        assert_eq!(input(&mut core).mouse_delta(), Vec2::ZERO);
+        // Capturing again without a release forgets the position too.
+        input(&mut core).end_frame();
+        capture_game_input(&mut core, &mut ui);
+        input(&mut core).set_mouse_position(Vec2::new(5.0, 5.0));
+        assert_eq!(input(&mut core).mouse_delta(), Vec2::ZERO);
+    }
 
     #[test]
     fn every_render_mode_has_a_distinct_label() {

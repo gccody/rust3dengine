@@ -20,6 +20,13 @@
 //! app bundle's `Resources/`), so the executable and bundle can be renamed
 //! together. The bundle is the same for every system; only the player
 //! differs, see [`crate::export_targets`] for finding one per target.
+//!
+//! What happens to the files after export matters as much as the files:
+//! macOS refuses downloaded apps that are not signed, and Windows does not
+//! record Unix permissions. On a Mac the app is signed ad hoc with
+//! `codesign`; everything that cannot be fixed here comes back as
+//! [`ExportReport::notes`] (see [`shipping_notes`]) so the editor, the
+//! command line and RPC clients tell the user before players find out.
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +36,7 @@ use ember_core::project::{PROJECT_FILE, ProjectManifest};
 use ember_core::scene::SceneFile;
 
 pub use crate::export_targets::ExportTarget;
-use crate::export_targets::{BinaryFormat, binary_format_of, info_plist};
+use crate::export_targets::{BinaryFormat, NOT_A_PLAYER, binary_format_of, info_plist};
 
 /// Errors produced while exporting.
 #[derive(Debug, thiserror::Error)]
@@ -57,7 +64,7 @@ pub enum ExportError {
         path: PathBuf,
     },
     /// The player binary is not an executable for the target.
-    #[error("{} is {found}, not a {target} player", path.display(), found = found.map_or("not an executable", BinaryFormat::describe))]
+    #[error("{} is {found}, not a {target} player", path.display(), found = found.map_or(NOT_A_PLAYER, BinaryFormat::describe))]
     WrongPlayer {
         /// The target exported for.
         target: ExportTarget,
@@ -111,6 +118,81 @@ pub struct ExportReport {
     pub asset_count: usize,
     /// Bundle size in bytes.
     pub bundle_bytes: u64,
+    /// The macOS app was code-signed (ad hoc, on a Mac).
+    pub signed: bool,
+    /// What to do before sharing the game (see [`shipping_notes`]).
+    pub notes: Vec<String>,
+}
+
+/// Advice for sharing an export, given what could not be done on the
+/// exporting machine:
+///
+/// * macOS apps need a signature: an ad-hoc one (`signed`) still makes
+///   Gatekeeper ask players once; without one macOS refuses the download
+///   until it is signed on a Mac or the quarantine flag is removed.
+/// * A host that does not record Unix permissions (`host_keeps_exec_bit`
+///   false, i.e. Windows) produces Linux and macOS executables that will
+///   not start until the bit is set again.
+///
+/// `package` and `executable` are the names shown in commands (relative to
+/// the output folder).
+pub fn shipping_notes(
+    target: ExportTarget,
+    signed: bool,
+    host_keeps_exec_bit: bool,
+    package: &str,
+    executable: &str,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if target == ExportTarget::MacOs {
+        notes.push(if signed {
+            format!(
+                "{package} is signed ad hoc, not with an Apple Developer ID: players who download it confirm it once (Control-click the app and choose Open, or System Settings → Privacy & Security → Open Anyway)."
+            )
+        } else {
+            format!(
+                "{package} is not code-signed (signing needs a Mac), and macOS refuses unsigned downloaded apps. Sign it on a Mac with `codesign --force --deep -s - {package}`, or players run `xattr -dr com.apple.quarantine {package}` and then choose Open Anyway in System Settings → Privacy & Security."
+            )
+        });
+    }
+    if target != ExportTarget::Windows && !host_keeps_exec_bit {
+        notes.push(format!(
+            "This computer does not record the executable permission {target} needs. Zip the export on Linux or macOS (or in WSL) after `chmod +x {executable}`, or tell players to run `chmod +x {executable}` once."
+        ));
+    }
+    notes
+}
+
+/// Signs a macOS app ad hoc with `codesign` (only on a Mac, where the tool
+/// exists); a failure is logged and leaves the app unsigned.
+fn sign_app(app: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        match std::process::Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(app)
+            .output()
+        {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                log::warn!(
+                    "codesign failed for {}: {}",
+                    app.display(),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+                false
+            }
+            Err(e) => {
+                log::warn!("cannot run codesign for {}: {e}", app.display());
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        false
+    }
 }
 
 /// Turns a game name into a safe file stem (`"My Game!"` → `"my-game"`).
@@ -245,14 +327,34 @@ pub fn export_game(
     if target != ExportTarget::Windows {
         make_executable(&executable)?;
     }
+    let mut signed = false;
     if target == ExportTarget::MacOs {
         let plist = package.join("Contents").join("Info.plist");
-        let text = info_plist(&manifest.name, &stem, &manifest.version);
+        let text = info_plist(
+            &manifest.name,
+            &stem,
+            &manifest.version,
+            &manifest.identifier,
+        );
         ember_core::fsutil::atomic_write(&plist, text.as_bytes()).map_err(|e| io_err(&plist, e))?;
+        signed = sign_app(&package);
     }
     let bundle_bytes = std::fs::metadata(&bundle)
         .map_err(|e| io_err(&bundle, e))?
         .len();
+    let relative = |p: &Path| {
+        p.strip_prefix(&options.out_dir)
+            .unwrap_or(p)
+            .display()
+            .to_string()
+    };
+    let notes = shipping_notes(
+        target,
+        signed,
+        cfg!(unix),
+        &relative(&package),
+        &relative(&executable),
+    );
     Ok(ExportReport {
         target,
         package,
@@ -260,6 +362,8 @@ pub fn export_game(
         bundle,
         asset_count: count,
         bundle_bytes,
+        signed,
+        notes,
     })
 }
 
@@ -469,6 +573,7 @@ mod tests {
         let proj = tmp.path().join("proj");
         let mut m = create_project(&proj, "Space Game").unwrap();
         m.version = "1.2.0".into();
+        m.identifier = "com.example.space".into();
         m.save(&proj).unwrap();
 
         let out = tmp.path().join("win");
@@ -513,6 +618,18 @@ mod tests {
         let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
         assert!(plist.contains("<string>Space Game</string>"));
         assert!(plist.contains("<string>1.2.0</string>"));
+        assert!(
+            plist.contains("<string>com.example.space</string>"),
+            "{plist}"
+        );
+        if !cfg!(target_os = "macos") {
+            assert!(!report.signed, "only a Mac signs");
+        }
+        assert!(
+            report.notes.iter().any(|n| n.contains("space-game.app")),
+            "{:?}",
+            report.notes
+        );
         // The player inside the app finds the bundle in Resources.
         assert_eq!(
             bundle_for_executable(&report.executable),
@@ -528,6 +645,39 @@ mod tests {
             assert_eq!(mode & 0o111, 0o111, "the macOS player is executable");
         }
         assert!(PakAssetSource::open(&report.bundle).is_ok());
+    }
+
+    #[test]
+    fn shipping_notes_explain_signing_and_permissions() {
+        let unsigned = shipping_notes(
+            ExportTarget::MacOs,
+            false,
+            true,
+            "g.app",
+            "g.app/Contents/MacOS/g",
+        );
+        assert_eq!(unsigned.len(), 1);
+        assert!(unsigned[0].contains("codesign --force --deep -s - g.app"));
+        assert!(unsigned[0].contains("xattr -dr com.apple.quarantine g.app"));
+        assert!(unsigned[0].contains("Open Anyway"));
+        let signed = shipping_notes(ExportTarget::MacOs, true, true, "g.app", "x");
+        assert!(signed[0].contains("signed ad hoc"), "{signed:?}");
+        assert!(!signed[0].contains("xattr"));
+        // Exported from Windows: the executable bit is lost.
+        let from_windows = shipping_notes(ExportTarget::Linux, false, false, "out", "game");
+        assert_eq!(from_windows.len(), 1);
+        assert!(from_windows[0].contains("chmod +x game"));
+        let mac_from_windows = shipping_notes(
+            ExportTarget::MacOs,
+            false,
+            false,
+            "g.app",
+            "g.app/Contents/MacOS/g",
+        );
+        assert_eq!(mac_from_windows.len(), 2);
+        assert!(mac_from_windows[1].contains("chmod +x g.app/Contents/MacOS/g"));
+        assert!(shipping_notes(ExportTarget::Windows, false, false, "out", "g.exe").is_empty());
+        assert!(shipping_notes(ExportTarget::Linux, false, true, "out", "g").is_empty());
     }
 
     #[test]
@@ -562,7 +712,7 @@ mod tests {
             matches!(err, ExportError::WrongPlayer { found: None, .. }),
             "{err}"
         );
-        assert!(err.to_string().contains("not an executable"));
+        assert!(err.to_string().contains(NOT_A_PLAYER));
         assert!(!out.exists());
     }
 

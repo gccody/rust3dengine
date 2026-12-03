@@ -19,6 +19,11 @@ export var failures: int = 0
 export var checks: int = 0
 export var completed: bool = false
 export var frames: int = 0
+// What the display reported; tests/sandbox.rs checks the exact headless
+// values (no monitor, scale 1) while this script only checks what holds
+// in a window too.
+export var resolutions_seen: int = -1
+export var scale_seen: float = 0.0
 // Timeline position (see the header) and whether it advanced this frame.
 export var tick: int = 0
 var ticked = false
@@ -1346,7 +1351,9 @@ fn gameplay_services_checks() {
         }
     }
     check(sorted, "display.resolutions")
-    check(ui.scale_factor() > 0.0, "ui.scale_factor")
+    resolutions_seen = modes.len()
+    scale_seen = ui.scale_factor()
+    check(scale_seen > 0.0, "ui.scale_factor")
 
     // ---- real time
     check(time.unscaled_elapsed() >= 0.0, "time.unscaled_elapsed")

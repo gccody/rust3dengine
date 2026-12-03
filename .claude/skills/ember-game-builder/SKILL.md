@@ -12,7 +12,7 @@ Everything a human can do in the editor is available over JSON-RPC
 
 ```sh
 cargo build -p ember-editor -p ember-runtime          # builds ember-editor, ember-ctl, ember-player
-ember-editor new games/pong --name "Pong"             # new project (starter scene)
+ember-editor new games/pong --name "Pong" --template empty  # blank project (default: the starter game)
 ember-editor --project games/pong --headless &        # or without --headless to watch in the GUI
 alias ectl='target/debug/ember-ctl -p games/pong'
 ectl editor.info

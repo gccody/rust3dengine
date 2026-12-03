@@ -750,8 +750,11 @@ impl InputState {
 
     /// Releases everything (e.g. when the window loses focus): keys, mouse
     /// buttons and gamepad buttons produce "released" edges and gamepad
-    /// axes return to rest. Pads stay connected.
+    /// axes return to rest. Pads stay connected. The cursor position is
+    /// forgotten too, so the first position after focus returns is not
+    /// counted as a jump (see [`InputState::forget_mouse_position`]).
     pub fn reset(&mut self) {
+        self.mouse_known = false;
         let keys: Vec<Key> = self.down.iter().copied().collect();
         for k in keys {
             self.release_key(k);
@@ -1051,6 +1054,18 @@ mod tests {
         assert!(i.gamepad_button_released(pad, GamepadButton::Start));
         assert_eq!(i.gamepad_axis(pad, GamepadAxis::RightX), 0.0);
         assert!(i.gamepad_connected(pad), "focus loss keeps pads connected");
+    }
+
+    #[test]
+    fn reset_then_new_position_is_not_movement() {
+        let mut i = InputState::new();
+        i.set_mouse_position(Vec2::new(100.0, 100.0));
+        i.end_frame();
+        i.reset();
+        i.set_mouse_position(Vec2::new(700.0, 20.0));
+        assert_eq!(i.mouse_delta(), Vec2::ZERO, "regaining focus elsewhere");
+        i.set_mouse_position(Vec2::new(702.0, 20.0));
+        assert_eq!(i.mouse_delta(), Vec2::new(2.0, 0.0));
     }
 
     #[test]

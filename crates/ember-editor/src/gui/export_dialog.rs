@@ -12,13 +12,15 @@
 //!
 //! All decisions live on [`ExportDialog`] so they are unit-tested; the
 //! drawing code only reads them. Probing the toolchain spawns `rustup`,
-//! so it happens once when the dialog opens, not every frame.
+//! which can take seconds, so it runs on a background thread
+//! ([`ToolchainProbe`]) when the dialog opens and on "Check again"; the
+//! dialog stays responsive and shows the last known answer meanwhile.
 
 use std::path::{Path, PathBuf};
 
 use egui::{RichText, Ui};
 use ember_runtime::export::ExportTarget;
-use ember_runtime::export_targets::{self, TargetStatus, Toolchain};
+use ember_runtime::export_targets::{self, TargetStatus, Toolchain, ToolchainProbe};
 
 use super::dialogs::{buttons, modal};
 use super::icons;
@@ -36,17 +38,23 @@ pub struct ExportDialog {
     pub target: ExportTarget,
     /// Player path chosen by the user (text field); empty means "find one".
     pub player: String,
-    /// What this machine can build, probed when the dialog opened.
+    /// What this machine can build (the last probe's answer).
     pub toolchain: Toolchain,
+    /// A toolchain probe still running in the background.
+    pub probe: Option<ToolchainProbe>,
     /// Readiness of `target` with `player`, refreshed on every change.
     pub status: TargetStatus,
 }
 
 impl ExportDialog {
     /// Opens the dialog on the target used last (or this system), with the
-    /// player remembered for it. Probes the toolchain.
+    /// player remembered for it, and starts probing the toolchain in the
+    /// background (the last known answer is used until it finishes).
     pub fn open(out_dir: String, prefs: &Prefs) -> Self {
-        Self::with_toolchain(out_dir, prefs, Toolchain::detect())
+        let known = Toolchain::last_known().unwrap_or_default();
+        let mut d = Self::with_toolchain(out_dir, prefs, known);
+        d.probe = Some(ToolchainProbe::start());
+        d
     }
 
     /// [`ExportDialog::open`] with a given toolchain (tests).
@@ -69,8 +77,33 @@ impl ExportDialog {
             target,
             player,
             toolchain,
+            probe: None,
             status,
         }
+    }
+
+    /// Takes the background probe's answer once it is there; returns whether
+    /// the toolchain changed hands (the caller repaints).
+    pub fn poll_toolchain(&mut self) -> bool {
+        let Some(result) = self.probe.as_ref().and_then(|p| p.result().cloned()) else {
+            return false;
+        };
+        self.probe = None;
+        self.toolchain = result;
+        self.refresh();
+        true
+    }
+
+    /// Probes the toolchain again in the background ("Check again", after
+    /// installing something).
+    pub fn check_again(&mut self) {
+        self.probe = Some(ToolchainProbe::start());
+        self.refresh();
+    }
+
+    /// A probe is running.
+    pub fn checking_tools(&self) -> bool {
+        self.probe.is_some()
     }
 
     /// The player path the user typed, if any.
@@ -155,9 +188,15 @@ fn remembered_player(prefs: &Prefs, target: ExportTarget) -> String {
         .unwrap_or_default()
 }
 
-/// A path inside a cargo `debug` profile folder.
+/// A player built by cargo's `debug` profile: it sits directly in a
+/// `debug` folder of cargo's layout (`<target dir>/debug/` or
+/// `<target dir>/<triple>/debug/`), recognised by the lock file cargo
+/// keeps there ([`export_targets::is_cargo_build_dir`]). A user's own
+/// folder called `debug` is not flagged.
 pub fn is_debug_build(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == "debug")
+    path.parent().is_some_and(|dir| {
+        dir.file_name().is_some_and(|n| n == "debug") && export_targets::is_cargo_build_dir(dir)
+    })
 }
 
 /// Splits guidance text into plain and `code` runs (commands are written
@@ -192,6 +231,10 @@ fn rich_line(u: &mut Ui, text: &str) {
 
 /// Draws the dialog and runs the export when confirmed.
 pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d: ExportDialog) {
+    d.poll_toolchain();
+    if d.checking_tools() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     let mut copy = None;
     let ((ok, cancel), esc) = modal(ctx, "export", "Export Game", icons::EXPORT, 520.0, |u| {
         widgets::row(u, "Target", |u| {
@@ -263,6 +306,15 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                     });
                 }
             }
+            (None, Some(_)) if d.checking_tools() && Toolchain::last_known().is_none() => {
+                u.horizontal(|u| {
+                    u.spinner();
+                    u.label(
+                        RichText::new("Checking which build tools are installed…")
+                            .color(PALETTE.text_dim),
+                    );
+                });
+            }
             (None, Some(g)) => {
                 u.label(
                     RichText::new(format!("{}  {}", icons::INFO, g.summary)).color(PALETTE.warning),
@@ -278,9 +330,13 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                 {
                     copy = Some(cmd.clone());
                 }
-                if u.button("Check again").clicked() {
-                    d.toolchain = Toolchain::detect();
-                    d.refresh();
+                if d.checking_tools() {
+                    u.horizontal(|u| {
+                        u.spinner();
+                        u.label(RichText::new("Checking…").color(PALETTE.text_dim).small());
+                    });
+                } else if u.button("Check again").clicked() {
+                    d.check_again();
                 }
             }
             (None, None) => {}
@@ -318,6 +374,10 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
             ember_runtime::LogLevel::Info,
             format!("Game exported to {}", rep.package.display()),
         );
+        // Signing and permission advice; also in the console.
+        for note in &rep.notes {
+            ui.toast(ember_runtime::LogLevel::Warn, note.clone());
+        }
     }
 }
 
@@ -326,17 +386,11 @@ mod tests {
     use super::*;
 
     fn pe() -> Vec<u8> {
-        let mut b = vec![0u8; 128];
-        b[..2].copy_from_slice(b"MZ");
-        b[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
-        b[0x40..0x44].copy_from_slice(b"PE\0\0");
-        b
+        export_targets::sample_header(export_targets::BinaryFormat::Pe)
     }
 
     fn elf() -> Vec<u8> {
-        let mut b = vec![0u8; 128];
-        b[..4].copy_from_slice(b"\x7fELF");
-        b
+        export_targets::sample_header(export_targets::BinaryFormat::Elf)
     }
 
     fn no_tools() -> Toolchain {
@@ -470,7 +524,8 @@ mod tests {
     fn debug_warning_names_the_release_build_for_the_target() {
         let dir = tempfile::tempdir().unwrap();
         let debug = dir.path().join("debug");
-        std::fs::create_dir(&debug).unwrap();
+        std::fs::create_dir_all(&debug).unwrap();
+        std::fs::write(debug.join(".cargo-lock"), b"").unwrap();
         let exe = debug.join("ember-player.exe");
         std::fs::write(&exe, pe()).unwrap();
         let mut d = ExportDialog::with_toolchain("out".into(), &Prefs::default(), no_tools());
@@ -489,9 +544,56 @@ mod tests {
 
     #[test]
     fn debug_players_are_flagged() {
-        assert!(is_debug_build(Path::new("/r/target/debug/ember-player")));
-        assert!(!is_debug_build(Path::new("/r/target/release/ember-player")));
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        for profile in ["debug", "release", "x86_64-pc-windows-gnu/debug"] {
+            std::fs::create_dir_all(target.join(profile)).unwrap();
+            std::fs::write(target.join(profile).join(".cargo-lock"), b"").unwrap();
+        }
+        assert!(is_debug_build(&target.join("debug/ember-player")));
+        assert!(is_debug_build(
+            &target.join("x86_64-pc-windows-gnu/debug/ember-player.exe")
+        ));
+        assert!(!is_debug_build(&target.join("release/ember-player")));
+        // Not cargo's layout: a user's folder named `debug`, or a player
+        // below a debug folder.
+        let own = dir.path().join("players/debug");
+        std::fs::create_dir_all(&own).unwrap();
+        assert!(!is_debug_build(&own.join("ember-player")));
+        assert!(!is_debug_build(&target.join("debug/deps/ember-player")));
         assert!(!is_debug_build(Path::new("/r/debugger/ember-player")));
+    }
+
+    #[test]
+    fn toolchain_probe_results_update_the_guidance() {
+        let mut d = ExportDialog::with_toolchain("out".into(), &Prefs::default(), no_tools());
+        d.set_target(ExportTarget::Windows, &Prefs::default());
+        assert!(!d.checking_tools());
+        assert!(!d.poll_toolchain(), "nothing to take");
+        let ready = Toolchain {
+            cargo: true,
+            rust_targets: Some(vec!["x86_64-pc-windows-gnu".into()]),
+            mingw: true,
+        };
+        d.probe = Some(ToolchainProbe::finished(ready.clone()));
+        assert!(d.checking_tools());
+        assert!(d.poll_toolchain());
+        assert!(!d.checking_tools());
+        assert_eq!(d.toolchain, ready);
+        if ExportTarget::host() != Some(ExportTarget::Windows) {
+            assert!(d.status.guidance.as_ref().unwrap().ready_to_build);
+        }
+    }
+
+    #[test]
+    fn a_folder_chosen_as_player_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = ExportDialog::with_toolchain("out".into(), &Prefs::default(), no_tools());
+        d.set_target(ExportTarget::Linux, &Prefs::default());
+        d.player = dir.path().display().to_string();
+        d.refresh();
+        let problem = d.status.problem.clone().unwrap();
+        assert!(problem.contains("is a folder"), "{problem}");
     }
 
     #[test]

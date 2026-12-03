@@ -1266,7 +1266,9 @@ impl EditorCore {
     // ------------------------------------------------------------ export
 
     /// Exports the project as a standalone game for `target`, shipping the
-    /// `player` executable (which must be built for that target).
+    /// `player` executable (which must be built for that target). The
+    /// report's shipping notes (signing, permissions) are logged as
+    /// warnings so the console shows them.
     pub fn export(
         &mut self,
         out_dir: &Path,
@@ -1307,6 +1309,9 @@ impl EditorCore {
                 report.asset_count
             ),
         );
+        for note in &report.notes {
+            self.log.warn("export", note.clone());
+        }
         Ok(report)
     }
 }
