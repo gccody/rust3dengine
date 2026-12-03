@@ -13,7 +13,18 @@
 //! [`InputState::disconnect_gamepad`]), and devices already connected at
 //! startup are registered immediately. While the window is unfocused,
 //! button and axis events are ignored (the focus-loss reset already
-//! released everything), but connections are still tracked.
+//! released everything), but connections are still tracked; when focus
+//! returns, stick and trigger positions are re-read from the device state
+//! ([`PadRouter::resync`]) so a stick held through the focus change does not
+//! read 0 until it moves.
+//!
+//! Values reach the engine raw. `gilrs`' default event filters include a
+//! radial deadzone (about 0.24 on XInput) that would run *before* the
+//! engine's own per-binding deadzones, so a configured deadzone of 0.15
+//! would really be about 0.35, `deadzone: 0` would be unreachable and axial
+//! deadzones would be defeated. The backend therefore disables the default
+//! filters and applies only the harmless ones itself: d-pad axes become
+//! d-pad buttons, and changes below 0.01 (sensor noise) are dropped.
 //!
 //! Rumble is best effort: requests for pads without force feedback, or on
 //! platforms `gilrs` does not support, are silently dropped.
@@ -126,6 +137,24 @@ impl PadRouter {
         self.pads.iter().find(|(_, p)| **p == pad).map(|(d, _)| *d)
     }
 
+    /// Restores the analog positions of a device after focus returns: the
+    /// focus-loss reset zeroed them and no event arrives until a control
+    /// moves. `values` are the device's current axis values (engine axes).
+    pub fn resync(
+        &self,
+        input: &mut InputState,
+        device: usize,
+        values: impl IntoIterator<Item = (GamepadAxis, f32)>,
+    ) {
+        let Some(pad) = self.pad_of(device) else {
+            return;
+        };
+        for (axis, value) in values {
+            // Non-finite device values are rejected by the input state.
+            let _ = input.set_gamepad_axis(pad, axis, value);
+        }
+    }
+
     /// Applies one device event. Button and axis events are dropped while
     /// `focused` is false and for unknown devices.
     pub fn apply(&mut self, input: &mut InputState, device: usize, event: PadEvent, focused: bool) {
@@ -186,6 +215,8 @@ pub struct GamepadBackend {
     router: PadRouter,
     effects: HashMap<u32, gilrs::ff::Effect>,
     pending_initial: Vec<(usize, String)>,
+    /// Focus at the previous poll (to resync axes when it returns).
+    was_focused: bool,
 }
 
 impl std::fmt::Debug for GamepadBackend {
@@ -201,7 +232,13 @@ impl GamepadBackend {
     /// Opens the platform gamepad API. Failure is logged and leaves a
     /// backend without pads (the game still runs with keyboard and mouse).
     pub fn new() -> Self {
-        let gilrs = match gilrs::Gilrs::new() {
+        // No default filters: their deadzone would stack with the engine's
+        // (see the module docs). State is updated by hand after filtering.
+        let gilrs = match gilrs::GilrsBuilder::new()
+            .with_default_filters(false)
+            .set_update_state(false)
+            .build()
+        {
             Ok(g) => Some(g),
             Err(gilrs::Error::NotImplemented(_)) => {
                 log::info!("gamepads are not supported on this platform");
@@ -225,6 +262,7 @@ impl GamepadBackend {
             router: PadRouter::new(),
             effects: HashMap::new(),
             pending_initial,
+            was_focused: true,
         }
     }
 
@@ -240,8 +278,22 @@ impl GamepadBackend {
                 .apply(input, device, PadEvent::Connected(name), focused);
         }
         let Some(gilrs) = &mut self.gilrs else { return };
-        while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
+        let regained = focused && !self.was_focused;
+        self.was_focused = focused;
+        while let Some(raw) = gilrs.next_event() {
             use gilrs::EventType as E;
+            use gilrs::ev::filter::{Filter, Jitter, axis_dpad_to_button};
+            let Some(filtered) = raw
+                .filter_ev(&axis_dpad_to_button, gilrs)
+                .filter_ev(&Jitter::new(), gilrs)
+            else {
+                continue;
+            };
+            if filtered.is_dropped() {
+                continue;
+            }
+            gilrs.update(&filtered);
+            let gilrs::Event { id, event, .. } = filtered;
             let ev = match event {
                 E::Connected => PadEvent::Connected(gilrs.gamepad(id).name().to_string()),
                 E::Disconnected => PadEvent::Disconnected,
@@ -257,6 +309,12 @@ impl GamepadBackend {
                 self.effects.remove(&pad);
             }
             self.router.apply(input, usize::from(id), ev, focused);
+        }
+        if regained {
+            for (id, pad) in gilrs.gamepads() {
+                self.router
+                    .resync(input, usize::from(id), current_axes(&pad));
+            }
         }
     }
 
@@ -311,6 +369,23 @@ impl GamepadBackend {
             Err(e) => log::debug!("rumble on gamepad {} failed: {e}", request.pad),
         }
     }
+}
+
+/// The current analog positions of a device, as engine axes.
+fn current_axes(pad: &gilrs::Gamepad<'_>) -> Vec<(GamepadAxis, f32)> {
+    use gilrs::Axis as A;
+    use gilrs::Button as B;
+    let mut values: Vec<(GamepadAxis, f32)> =
+        [A::LeftStickX, A::LeftStickY, A::RightStickX, A::RightStickY]
+            .into_iter()
+            .filter_map(|a| map_axis(a).map(|e| (e, pad.value(a))))
+            .collect();
+    for b in [B::LeftTrigger2, B::RightTrigger2] {
+        if let (Some(axis), Some(data)) = (trigger_axis(b), pad.button_data(b)) {
+            values.push((axis, data.value()));
+        }
+    }
+    values
 }
 
 impl Default for GamepadBackend {
@@ -446,6 +521,56 @@ mod tests {
         );
         r.apply(&mut input, 9, PadEvent::Disconnected, true);
         assert!(input.gamepads().is_empty());
+    }
+
+    #[test]
+    fn small_axis_values_pass_through_unchanged() {
+        // No hidden deadzone between the device and the engine: the
+        // engine's binding deadzones are the only ones.
+        let mut input = InputState::new();
+        let mut r = PadRouter::new();
+        r.apply(&mut input, 3, PadEvent::Connected("Pad".into()), true);
+        for v in [0.05, -0.12, 0.2, 0.0] {
+            r.apply(
+                &mut input,
+                3,
+                PadEvent::AxisChanged(gilrs::Axis::LeftStickX, v),
+                true,
+            );
+            assert_eq!(input.gamepad_axis(0, GamepadAxis::LeftX), v);
+        }
+    }
+
+    #[test]
+    fn axes_are_resynced_when_focus_returns() {
+        let mut input = InputState::new();
+        let mut r = PadRouter::new();
+        r.apply(&mut input, 7, PadEvent::Connected("Pad".into()), true);
+        r.apply(
+            &mut input,
+            7,
+            PadEvent::AxisChanged(gilrs::Axis::LeftStickY, 0.9),
+            true,
+        );
+        // Focus lost: everything is reset; the stick stays held.
+        input.reset();
+        assert_eq!(input.gamepad_axis(0, GamepadAxis::LeftY), 0.0);
+        // Focus back: the held stick reads its position right away.
+        r.resync(
+            &mut input,
+            7,
+            [
+                (GamepadAxis::LeftY, 0.9),
+                (GamepadAxis::RightTrigger, 0.5),
+                (GamepadAxis::LeftX, f32::NAN),
+            ],
+        );
+        assert_eq!(input.gamepad_axis(0, GamepadAxis::LeftY), 0.9);
+        assert_eq!(input.gamepad_axis(0, GamepadAxis::RightTrigger), 0.5);
+        assert_eq!(input.gamepad_axis(0, GamepadAxis::LeftX), 0.0);
+        // Unknown devices are ignored.
+        r.resync(&mut input, 99, [(GamepadAxis::LeftY, -1.0)]);
+        assert_eq!(input.gamepad_axis(0, GamepadAxis::LeftY), 0.9);
     }
 
     #[test]

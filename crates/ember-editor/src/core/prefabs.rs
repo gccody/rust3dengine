@@ -42,6 +42,19 @@ pub(crate) struct PrefabMode {
     changed: BTreeSet<String>,
 }
 
+impl PrefabMode {
+    /// Follows a file or folder move (see `EditorCore::follow_move`): the
+    /// prefab and the waiting scene keep their documents.
+    pub(crate) fn follow_move(&mut self, from: &str, to: &str) {
+        if let Some(n) = super::remap_path(&self.path, from, to) {
+            self.path = n;
+        }
+        if let Some(n) = super::remap_path(&self.scene.path, from, to) {
+            self.scene.path = n;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct StashedScene {
     world: World,
@@ -137,6 +150,29 @@ pub(crate) fn sync_touched(
             after.records.insert(r, rec);
         }
     }
+}
+
+/// Renames `root` to `Name (2)`, `Name (3)`, ... if an entity outside the
+/// new instance already has its name (members of the instance sharing the
+/// root's name do not count). The new name is a root-name override, which
+/// applying never writes into the prefab.
+fn name_uniquely(world: &mut World, root: EntityId) -> EditorResult<()> {
+    let name = world.name(root);
+    let own: BTreeSet<EntityId> = std::iter::once(root)
+        .chain(world.descendants(root))
+        .collect();
+    let clash = !name.is_empty()
+        && world
+            .entities()
+            .into_iter()
+            .any(|e| !own.contains(&e) && world.name(e) == name);
+    if clash {
+        let renamed = super::unique_copy_name(world, &name);
+        world
+            .insert(root, ember_runtime::core::Name(renamed))
+            .map_err(|e| invalid(e.to_string()))?;
+    }
+    Ok(())
 }
 
 impl EditorCore {
@@ -345,6 +381,19 @@ impl EditorCore {
         parent: Option<EntityId>,
         position: Option<Vec3>,
     ) -> EditorResult<EntityId> {
+        self.instantiate_prefab_named(path, parent, position, false)
+    }
+
+    /// Like [`EditorCore::instantiate_prefab`]; with `unique_name` the
+    /// instance is renamed `Name (2)`, `Name (3)`, ... when another entity
+    /// already has the prefab root's name (same undo step).
+    pub fn instantiate_prefab_named(
+        &mut self,
+        path: &str,
+        parent: Option<EntityId>,
+        position: Option<Vec3>,
+        unique_name: bool,
+    ) -> EditorResult<EntityId> {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
         if let Some(p) = position
             && !p.is_finite()
@@ -372,15 +421,24 @@ impl EditorCore {
             self.log.warn("editor", format!("{path}: {w}"));
         }
         if let Some(play) = &mut self.play {
-            return self
+            let world = &mut play.sim.state.world;
+            let root = self
                 .prefabs
-                .instantiate(&mut play.sim.state.world, &path, parent, transform, false)
-                .map_err(prefab_error);
+                .instantiate(world, &path, parent, transform, false)
+                .map_err(prefab_error)?;
+            if unique_name {
+                name_uniquely(world, root)?;
+            }
+            return Ok(root);
         }
         self.edit_assets(&format!("Instantiate {path}"), |w, prefabs, _| {
-            prefabs
+            let root = prefabs
                 .instantiate(w, &path, parent, transform, true)
-                .map_err(prefab_error)
+                .map_err(prefab_error)?;
+            if unique_name {
+                name_uniquely(w, root)?;
+            }
+            Ok(root)
         })
     }
 
@@ -586,6 +644,7 @@ impl EditorCore {
         // Instances in the scene record their overrides before it waits.
         self.prefabs.sync_all(&mut self.world);
         let name = world.name(root);
+        self.reset_lod_previews();
         let scene = StashedScene {
             world: std::mem::replace(&mut self.world, world),
             settings: self.settings.clone(),
@@ -664,6 +723,7 @@ impl EditorCore {
             return Ok(());
         };
         let s = mode.scene;
+        self.reset_lod_previews();
         self.world = s.world;
         self.settings = s.settings;
         self.scene_path = s.path;
@@ -676,25 +736,11 @@ impl EditorCore {
         self.pending = None;
         // Prefabs that changed while the scene waited (on disk, or written by
         // edits inside the prefab): its instances follow. Their overrides
-        // were recorded when the prefab was opened. This happens outside the
-        // scene's undo history, which no longer matches and is cleared.
+        // were recorded when the prefab was opened. The update is a step of
+        // the scene's history, so the earlier steps stay undoable.
         if !mode.changed.is_empty() {
-            let before = Snapshot::capture(&self.world, &self.settings);
-            for path in &mode.changed {
-                let _ = self.prefabs.rebuild_dependents(&mut self.world, path);
-            }
-            self.prefabs.sync_all(&mut self.world);
-            let after = Snapshot::capture(&self.world, &self.settings);
-            if Change::diff("", &before, &after).is_some() {
-                self.history.clear();
-                self.log.warn(
-                    "editor",
-                    format!(
-                        "{} changed while editing a prefab; the scene's instances were updated and its undo history was cleared",
-                        mode.changed.iter().cloned().collect::<Vec<_>>().join(", ")
-                    ),
-                );
-            }
+            let paths = mode.changed.iter().cloned().collect::<Vec<_>>().join(", ");
+            self.push_prefab_reload(&mode.changed, format!("Update instances of {paths}"));
         }
         self.prune_selection();
         self.log
@@ -705,13 +751,14 @@ impl EditorCore {
     // ------------------------------------------------------------ hot reload
 
     /// Hot reload: notices changed asset files and reloads them. Prefabs
-    /// that changed on disk update their instances in the edited world (the
-    /// undo history is cleared if that changed anything, since its steps no
-    /// longer match the prefab); in play mode the running game reloads its
-    /// scripts, sounds, models and prefabs. Textures and models shown in
-    /// the viewport reload in the renderer by themselves. Returns the
-    /// changed paths.
+    /// that changed on disk update their instances in the edited world as
+    /// one undo step (see [`EditorCore::push_prefab_reload`]); in play mode
+    /// the running game reloads its scripts, sounds, models and prefabs.
+    /// Textures and models shown in the viewport reload in the renderer by
+    /// themselves, and the snapping geometry forgets changed models.
+    /// Returns the changed paths.
     pub fn poll_asset_changes(&mut self) -> Vec<String> {
+        self.level.refresh();
         if let Some(play) = &mut self.play {
             let changed = play.sim.poll_asset_changes();
             self.pump_play_log();
@@ -730,28 +777,55 @@ impl EditorCore {
             self.prefabs.invalidate(p);
         }
         self.end_edit();
-        let before = Snapshot::capture(&self.world, &self.settings);
-        for p in &changed {
-            let _ = self.prefabs.rebuild_dependents(&mut self.world, p);
-        }
-        self.prefabs.sync_all(&mut self.world);
-        let after = Snapshot::capture(&self.world, &self.settings);
-        if Change::diff("", &before, &after).is_some() {
-            self.history.clear();
-            self.log.warn(
-                "editor",
-                format!(
-                    "{} changed on disk; instances were updated and the undo history was cleared",
-                    changed.join(", ")
-                ),
-            );
-        }
+        let set: BTreeSet<String> = changed.iter().cloned().collect();
+        self.push_prefab_reload(
+            &set,
+            format!("Reload {} (changed on disk)", changed.join(", ")),
+        );
         for p in &changed {
             self.log.info("editor", format!("reloaded {p}"));
         }
         self.log_prefab_warnings();
         self.prune_selection();
         changed
+    }
+
+    /// Rebuilds the edited world's instances of the prefabs `paths` (whose
+    /// documents changed) and records the result as one undo step labelled
+    /// `label`, instead of clearing the history: earlier steps stay
+    /// undoable. The step never touches the prefab files (another program
+    /// may own them). Undoing it shows the instances as they were, on top
+    /// of the prefab's current version: what differs from that version
+    /// becomes overrides of the instances (see
+    /// [`EditorCore::rebase_stale_instances`]), so what the editor shows
+    /// is what saving stores and reopening shows. Redo returns to the
+    /// file's version.
+    pub(crate) fn push_prefab_reload(&mut self, paths: &BTreeSet<String>, label: String) {
+        let before = Snapshot::capture(&self.world, &self.settings);
+        for path in paths {
+            let _ = self.prefabs.rebuild_dependents(&mut self.world, path);
+        }
+        self.prefabs.sync_all(&mut self.world);
+        let after = Snapshot::capture(&self.world, &self.settings);
+        if let Some(change) = Change::diff(label, &before, &after) {
+            let label = change.label.clone();
+            self.history.push(change);
+            self.log.info(
+                "editor",
+                format!("{label}: instances updated (Undo shows their previous version)"),
+            );
+        }
+    }
+
+    /// After undo/redo: instances restored as built from a version of
+    /// their prefab other than the current one get the current version as
+    /// their baseline, with what they show recorded as overrides.
+    pub(crate) fn rebase_stale_instances(&mut self) {
+        let stale = self.prefabs.stale_instances(&self.world);
+        if !stale.is_empty() {
+            self.prefabs.rebase_instances(&mut self.world, &stale);
+            self.log_prefab_warnings();
+        }
     }
 
     /// Writes a project file for an automation client. Writing a prefab

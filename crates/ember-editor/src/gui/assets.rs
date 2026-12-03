@@ -601,6 +601,7 @@ fn asset_context_menu(
             m.close();
         }
     }
+    super::asset_tools::context_items(m, core, ui, path);
     if m.button(format!("{}  Rename…", icons::PENCIL_SIMPLE))
         .clicked()
     {
@@ -618,7 +619,7 @@ fn asset_context_menu(
     if m.button(RichText::new(format!("{}  Delete…", icons::TRASH)).color(PALETTE.error))
         .clicked()
     {
-        ui.dialog = Some(Dialog::DeleteAsset(path.to_string()));
+        super::asset_tools::request_delete(core, ui, path);
         m.close();
     }
 }
@@ -702,7 +703,18 @@ fn tile_widget(
             open_hint(kind)
         }
     ));
-    if resp.clicked() {
+    let previewed = kind == AssetKind::Audio
+        && !is_dir
+        && (resp.contains_pointer() || super::asset_tools::is_previewing(core, path))
+        && {
+            let s = (tile * 0.3).clamp(18.0, 30.0);
+            let r = egui::Rect::from_min_size(
+                img_rect.right_bottom() - egui::vec2(s + 4.0, s + 4.0),
+                egui::vec2(s, s),
+            );
+            super::asset_tools::preview_button(u, core, ui, r, path)
+        };
+    if resp.clicked() && !previewed {
         ui.assets.selected = Some(path.to_string());
     }
     begin_drag(&resp, ui, path, is_dir);
@@ -755,7 +767,7 @@ fn list_row(
         FontId::proportional(12.5),
         PALETTE.text,
     );
-    u.painter().text(
+    let label_x = u.painter().text(
         rect.right_center() - egui::vec2(8.0, 0.0),
         Align2::RIGHT_CENTER,
         label,
@@ -767,7 +779,17 @@ fn list_row(
     } else {
         open_hint(kind)
     });
-    if resp.clicked() {
+    let previewed = kind == AssetKind::Audio
+        && !is_dir
+        && (resp.contains_pointer() || super::asset_tools::is_previewing(core, path))
+        && {
+            let r = egui::Rect::from_center_size(
+                egui::pos2(label_x.left() - 14.0, rect.center().y),
+                egui::vec2(18.0, 18.0),
+            );
+            super::asset_tools::preview_button(u, core, ui, r, path)
+        };
+    if resp.clicked() && !previewed {
         ui.assets.selected = Some(path.to_string());
     }
     begin_drag(&resp, ui, path, is_dir);

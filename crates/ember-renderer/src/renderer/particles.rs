@@ -1,0 +1,582 @@
+//! Particle billboards on the GPU: lazily created pipelines, the per-frame instance upload
+//! (validation, frustum culling, back-to-front sorting) and the instanced draws at the end
+//! of the forward pass.
+//!
+//! Particles are drawn into the HDR target after the opaque scene, the sky and alpha-blended
+//! meshes, depth tested against the scene without writing depth, so bright additive
+//! particles feed bloom and eye adaptation like emissive surfaces. The shader module is
+//! `common.wgsl + mesh.wgsl + particles.wgsl`, which lets particles reuse the view uniforms
+//! (group 0) and the analytic fog of the lighting group (group 2) instead of duplicating
+//! them; only the particle texture and sampler (group 1) are particle specific. Pipelines
+//! (one per blend mode and MSAA sample count) and the module are created the first time a
+//! frame draws particles, so scenes without particles never pay for them. All per-frame
+//! storage is reused, so a steady particle count does not allocate.
+
+use std::collections::HashMap;
+
+use glam::Vec3;
+
+use super::{GrowBuffer, Renderer};
+use crate::context::GpuContext;
+use crate::frame::{FrameDesc, TextureHandle};
+use crate::gpu_util::{self, DEPTH_FORMAT, HDR_FORMAT, float_texture, sampler_entry, src};
+use crate::math::Frustum;
+use crate::mesh::Aabb;
+use crate::particles::{
+    MAX_PARTICLE_INSTANCES, ParticleBatch, ParticleBlendMode, ParticleInstance, flipbook_rect,
+    is_drawable, sort_back_to_front,
+};
+
+/// Cached texture bind groups before the cache starts over.
+const MAX_TEXTURE_GROUPS: usize = 256;
+/// Largest color component written into an instance (half-float range).
+const MAX_COLOR: f32 = 60000.0;
+/// Largest billboard size accepted (world units).
+const MAX_SIZE: f32 = 1.0e6;
+
+/// One particle as the vertex shader reads it (instance step rate).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct GpuParticle {
+    /// xyz position, w size.
+    pos_size: [f32; 4],
+    color: [f32; 4],
+    /// Flipbook frame rectangle: offset, scale.
+    uv_rect: [f32; 4],
+    /// x rotation, y textured flag.
+    misc: [f32; 4],
+}
+
+const PARTICLE_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+    0 => Float32x4,
+    1 => Float32x4,
+    2 => Float32x4,
+    3 => Float32x4
+];
+
+/// One instanced draw: a batch's surviving particles in the instance buffer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ParticleDraw {
+    blend: ParticleBlendMode,
+    /// Valid texture handle, or `None` for the soft dot (white texture bound).
+    texture: Option<TextureHandle>,
+    first: u32,
+    count: u32,
+    /// Depth of the batch centre along the view direction (sort key).
+    depth: f32,
+}
+
+/// GPU state and reusable storage of the particle pass.
+#[derive(Debug)]
+pub(super) struct ParticleRenderer {
+    texture_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    module: Option<wgpu::ShaderModule>,
+    layout: Option<wgpu::PipelineLayout>,
+    pipelines: HashMap<(ParticleBlendMode, u32), wgpu::RenderPipeline>,
+    groups: HashMap<Option<TextureHandle>, wgpu::BindGroup>,
+    buffer: GrowBuffer,
+    gpu: Vec<GpuParticle>,
+    order: Vec<(f32, u32)>,
+    draws: Vec<ParticleDraw>,
+    warned_budget: bool,
+}
+
+impl ParticleRenderer {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let fs = wgpu::ShaderStages::FRAGMENT;
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("particle texture layout"),
+            entries: &[
+                float_texture(7, fs, true),
+                sampler_entry(8, fs, wgpu::SamplerBindingType::Filtering),
+            ],
+        });
+        // Clamped so sampling at the sheet's outer edges does not wrap around to the
+        // opposite side; the shader keeps the filter inside each flipbook frame (inner
+        // frame boundaries).
+        let sampler = gpu_util::linear_sampler(
+            device,
+            "particle sampler",
+            wgpu::AddressMode::ClampToEdge,
+            true,
+        );
+        Self {
+            texture_layout,
+            sampler,
+            module: None,
+            layout: None,
+            pipelines: HashMap::new(),
+            groups: HashMap::new(),
+            buffer: GrowBuffer::new(
+                device,
+                "particle instances",
+                wgpu::BufferUsages::VERTEX,
+                64 * size_of::<GpuParticle>() as u64,
+            ),
+            gpu: Vec::new(),
+            order: Vec::new(),
+            draws: Vec::new(),
+            warned_budget: false,
+        }
+    }
+
+    /// Forgets the bind group of a destroyed texture.
+    pub(super) fn forget_texture(&mut self, texture: TextureHandle) {
+        self.groups.remove(&Some(texture));
+    }
+
+    /// Fills this frame's instances and draws (see [`build_into`]).
+    fn build(
+        &mut self,
+        particles: &[ParticleInstance],
+        batches: &[ParticleBatch],
+        camera: (Vec3, Vec3),
+        frustum: &Frustum,
+        valid_texture: &dyn Fn(TextureHandle) -> bool,
+    ) {
+        build_into(
+            &mut BuildTargets {
+                gpu: &mut self.gpu,
+                order: &mut self.order,
+                draws: &mut self.draws,
+                warned_budget: &mut self.warned_budget,
+            },
+            particles,
+            batches,
+            camera,
+            frustum,
+            valid_texture,
+        );
+    }
+
+    /// Creates the shader module, layout and the pipeline of `blend` at `samples`.
+    fn ensure_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        groups: (&wgpu::BindGroupLayout, &wgpu::BindGroupLayout),
+        blend: ParticleBlendMode,
+        samples: u32,
+    ) {
+        if self.pipelines.contains_key(&(blend, samples)) {
+            return;
+        }
+        let module = self.module.get_or_insert_with(|| {
+            gpu_util::shader(
+                device,
+                "particle shader",
+                &[src::COMMON, src::MESH, src::PARTICLES],
+            )
+        });
+        let layout = self.layout.get_or_insert_with(|| {
+            gpu_util::layout(
+                device,
+                "particle pl",
+                &[groups.0, &self.texture_layout, groups.1],
+            )
+        });
+        let (entry, blend_state) = match blend {
+            ParticleBlendMode::Alpha => (
+                "fs_particle_alpha",
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            ),
+            ParticleBlendMode::Additive => (
+                "fs_particle_add",
+                wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                },
+            ),
+        };
+        let buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: size_of::<GpuParticle>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &PARTICLE_ATTRIBUTES,
+        })];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("particle pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_particle"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &buffers,
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: samples.max(1),
+                ..Default::default()
+            },
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(blend_state),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines.insert((blend, samples), pipeline);
+    }
+}
+
+/// The reusable storage [`build_into`] fills.
+struct BuildTargets<'a> {
+    gpu: &'a mut Vec<GpuParticle>,
+    order: &'a mut Vec<(f32, u32)>,
+    draws: &'a mut Vec<ParticleDraw>,
+    warned_budget: &'a mut bool,
+}
+
+/// Fills the instance list and the draws of this frame from the frame's batches: invalid
+/// particles are dropped, batches outside the frustum skipped, alpha batches sorted per
+/// particle, and the draws ordered back to front by their batch centre.
+fn build_into(
+    t: &mut BuildTargets<'_>,
+    particles: &[ParticleInstance],
+    batches: &[ParticleBatch],
+    camera: (Vec3, Vec3),
+    frustum: &Frustum,
+    valid_texture: &dyn Fn(TextureHandle) -> bool,
+) {
+    let (eye, forward) = camera;
+    t.gpu.clear();
+    t.draws.clear();
+    for batch in batches {
+        let instances = batch.instances(particles);
+        let mut bounds: Option<Aabb> = None;
+        for p in instances.iter().filter(|p| is_drawable(p)) {
+            let r = Vec3::splat(p.size.min(MAX_SIZE) * std::f32::consts::FRAC_1_SQRT_2);
+            let (min, max) = (p.position - r, p.position + r);
+            bounds = Some(match bounds {
+                Some(b) => Aabb {
+                    min: b.min.min(min),
+                    max: b.max.max(max),
+                },
+                None => Aabb { min, max },
+            });
+        }
+        let Some(bounds) = bounds else { continue };
+        if !frustum.intersects_aabb(&bounds) {
+            continue;
+        }
+        let remaining = MAX_PARTICLE_INSTANCES.saturating_sub(t.gpu.len());
+        if remaining == 0 {
+            if !*t.warned_budget {
+                *t.warned_budget = true;
+                log::warn!(
+                    "more than {MAX_PARTICLE_INSTANCES} particles in one frame; the rest are not drawn"
+                );
+            }
+            break;
+        }
+        let texture = batch.texture.filter(|t| valid_texture(*t));
+        let (columns, rows) = batch.grid();
+        let textured = if texture.is_some() { 1.0 } else { 0.0 };
+        let first = t.gpu.len();
+        let gpu = &mut *t.gpu;
+        let mut push = |p: &ParticleInstance| {
+            let c = p
+                .color
+                .clamp(glam::Vec4::ZERO, glam::Vec4::splat(MAX_COLOR));
+            let rotation = if p.rotation.is_finite() {
+                p.rotation
+            } else {
+                0.0
+            };
+            gpu.push(GpuParticle {
+                pos_size: [
+                    p.position.x,
+                    p.position.y,
+                    p.position.z,
+                    p.size.min(MAX_SIZE),
+                ],
+                color: c.to_array(),
+                uv_rect: flipbook_rect(p.frame, columns, rows),
+                misc: [rotation, textured, 0.0, 0.0],
+            });
+        };
+        match batch.blend {
+            ParticleBlendMode::Alpha => {
+                t.order.clear();
+                t.order.extend(
+                    instances
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| is_drawable(p))
+                        .map(|(i, p)| ((p.position - eye).dot(forward), i as u32)),
+                );
+                sort_back_to_front(t.order);
+                for &(_, i) in t.order.iter().take(remaining) {
+                    push(&instances[i as usize]);
+                }
+            }
+            ParticleBlendMode::Additive => {
+                for p in instances.iter().filter(|p| is_drawable(p)).take(remaining) {
+                    push(p);
+                }
+            }
+        }
+        let centre = (bounds.min + bounds.max) * 0.5;
+        t.draws.push(ParticleDraw {
+            blend: batch.blend,
+            texture,
+            first: first as u32,
+            count: (t.gpu.len() - first) as u32,
+            depth: (centre - eye).dot(forward),
+        });
+    }
+    // Back to front; equal depths keep submission order (`first` grows with it). Unstable
+    // sorting with that tiebreak gives the same order without a scratch allocation.
+    t.draws
+        .sort_unstable_by(|a, b| b.depth.total_cmp(&a.depth).then(a.first.cmp(&b.first)));
+}
+
+impl Renderer {
+    /// CPU side of the particle pass: builds and uploads this frame's instances and makes
+    /// sure the pipelines and texture bind groups the draws need exist. `enabled` is false
+    /// for debug views that show raw data, which draw no particles.
+    pub(super) fn prepare_particles(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        camera: (Vec3, Vec3),
+        frustum: &Frustum,
+        samples: u32,
+        enabled: bool,
+    ) {
+        if !enabled || frame.particle_batches.is_empty() {
+            self.particles.gpu.clear();
+            self.particles.draws.clear();
+            return;
+        }
+        let textures = &self.textures;
+        self.particles.build(
+            frame.particles,
+            frame.particle_batches,
+            camera,
+            frustum,
+            &|t| textures.get(t.index, t.generation).is_some(),
+        );
+        if self.particles.draws.is_empty() {
+            return;
+        }
+        let device = &ctx.device;
+        let layouts = (&self.pipelines.view_layout, &self.pipelines.lighting_layout);
+        for blend in [ParticleBlendMode::Additive, ParticleBlendMode::Alpha] {
+            if self.particles.draws.iter().any(|d| d.blend == blend) {
+                self.particles
+                    .ensure_pipeline(device, layouts, blend, samples);
+            }
+        }
+        if self.particles.groups.len() > MAX_TEXTURE_GROUPS {
+            self.particles.groups.clear();
+        }
+        for i in 0..self.particles.draws.len() {
+            let key = self.particles.draws[i].texture;
+            if self.particles.groups.contains_key(&key) {
+                continue;
+            }
+            let view = self.texture_view(key, &self.white);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("particle texture group"),
+                layout: &self.particles.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Sampler(&self.particles.sampler),
+                    },
+                ],
+            });
+            self.particles.groups.insert(key, group);
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&self.particles.gpu);
+        self.particles.buffer.ensure(device, bytes.len() as u64);
+        ctx.queue
+            .write_buffer(&self.particles.buffer.buffer, 0, bytes);
+    }
+
+    /// Records the particle draws into the forward pass (groups 0 and 2 must be bound).
+    pub(super) fn draw_particles(&self, pass: &mut wgpu::RenderPass<'_>, samples: u32) {
+        let p = &self.particles;
+        if p.draws.is_empty() {
+            return;
+        }
+        pass.set_vertex_buffer(0, p.buffer.buffer.slice(..));
+        for d in &p.draws {
+            let (Some(pipeline), Some(group)) = (
+                p.pipelines.get(&(d.blend, samples)),
+                p.groups.get(&d.texture),
+            ) else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..6, d.first..d.first + d.count);
+        }
+    }
+
+    /// Particles drawn by the last frame (after culling and the instance budget).
+    #[must_use]
+    pub fn drawn_particle_count(&self) -> usize {
+        self.particles.gpu.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec4;
+
+    use super::*;
+
+    fn frustum() -> Frustum {
+        let camera = crate::frame::CameraDesc::look_at(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::ZERO,
+            1.0,
+            0.1,
+            100.0,
+        );
+        Frustum::from_view_proj(&(camera.projection(1.0) * camera.view))
+    }
+
+    fn at(z: f32) -> ParticleInstance {
+        ParticleInstance {
+            position: Vec3::new(0.0, 0.0, z),
+            size: 0.5,
+            ..ParticleInstance::default()
+        }
+    }
+
+    fn build(
+        particles: &[ParticleInstance],
+        batches: &[ParticleBatch],
+    ) -> (Vec<GpuParticle>, Vec<ParticleDraw>) {
+        let (mut gpu, mut order, mut draws, mut warned) =
+            (Vec::new(), Vec::new(), Vec::new(), false);
+        build_into(
+            &mut BuildTargets {
+                gpu: &mut gpu,
+                order: &mut order,
+                draws: &mut draws,
+                warned_budget: &mut warned,
+            },
+            particles,
+            batches,
+            (Vec3::new(0.0, 0.0, 10.0), Vec3::NEG_Z),
+            &frustum(),
+            &|_| true,
+        );
+        (gpu, draws)
+    }
+
+    #[test]
+    fn alpha_batches_sort_back_to_front() {
+        let particles = [at(0.0), at(-5.0), at(3.0)];
+        let batch = ParticleBatch {
+            blend: ParticleBlendMode::Alpha,
+            count: 3,
+            ..ParticleBatch::default()
+        };
+        let (gpu, draws) = build(&particles, &[batch]);
+        let z: Vec<f32> = gpu.iter().map(|g| g.pos_size[2]).collect();
+        assert_eq!(z, vec![-5.0, 0.0, 3.0], "farthest first");
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].count, 3);
+        assert_eq!(gpu[0].misc[1], 0.0, "no texture: soft dot");
+    }
+
+    #[test]
+    fn additive_batches_keep_order_and_batches_sort_by_centre() {
+        let particles = [at(5.0), at(4.0), at(-20.0), at(-21.0)];
+        let near = ParticleBatch {
+            count: 2,
+            ..ParticleBatch::default()
+        };
+        let far = ParticleBatch {
+            first: 2,
+            count: 2,
+            blend: ParticleBlendMode::Alpha,
+            ..ParticleBatch::default()
+        };
+        let (gpu, draws) = build(&particles, &[near, far]);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(
+            draws[0].blend,
+            ParticleBlendMode::Alpha,
+            "the far batch first"
+        );
+        let near_draw = draws[1];
+        let z: Vec<f32> = gpu[near_draw.first as usize..][..2]
+            .iter()
+            .map(|g| g.pos_size[2])
+            .collect();
+        assert_eq!(z, vec![5.0, 4.0], "additive particles keep their order");
+    }
+
+    #[test]
+    fn invalid_and_culled_particles_are_dropped() {
+        let mut bad = at(0.0);
+        bad.position.x = f32::NAN;
+        let mut huge = at(0.0);
+        huge.color = Vec4::new(1e9, 0.5, -3.0, 2.0);
+        huge.rotation = f32::INFINITY;
+        huge.frame = 5;
+        let behind = at(50.0);
+        let particles = [bad, huge, behind];
+        let batches = [
+            ParticleBatch {
+                count: 2,
+                flipbook: (2, 2),
+                ..ParticleBatch::default()
+            },
+            ParticleBatch {
+                first: 2,
+                count: 1,
+                ..ParticleBatch::default()
+            },
+            ParticleBatch {
+                first: 99,
+                count: 5,
+                ..ParticleBatch::default()
+            },
+        ];
+        let (gpu, draws) = build(&particles, &batches);
+        assert_eq!(draws.len(), 1, "the batch behind the camera is culled");
+        assert_eq!(gpu.len(), 1);
+        assert_eq!(gpu[0].color, [MAX_COLOR, 0.5, 0.0, 2.0]);
+        assert_eq!(gpu[0].misc[0], 0.0);
+        assert_eq!(
+            gpu[0].uv_rect,
+            [0.5, 0.0, 0.5, 0.5],
+            "frame 5 wraps to frame 1"
+        );
+    }
+}

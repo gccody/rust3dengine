@@ -7,6 +7,12 @@
 //! `player.2.log`, ... and only the last few are kept ([`rotate`]), so the
 //! directory never grows without bound while a bug report can still include
 //! the run that went wrong.
+//!
+//! A single run is bounded too: a script that logs an error every frame
+//! for a week-long session would otherwise fill the player's disk. After
+//! [`MAX_LOG_BYTES`] only errors are still written (the lines that explain
+//! a crash usually come last), up to a reserve of [`ERROR_RESERVE_BYTES`];
+//! a marker line records where output was dropped.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, LineWriter, Write};
@@ -17,6 +23,68 @@ use crate::crash::{format_utc, unix_now};
 
 /// Runs whose logs are kept (the current one included).
 pub const DEFAULT_KEEP_RUNS: usize = 5;
+/// Bytes of a run's log after which only errors are written.
+pub const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+/// Bytes of errors still written after [`MAX_LOG_BYTES`].
+pub const ERROR_RESERVE_BYTES: u64 = 1024 * 1024;
+
+/// A size-capped log file (see the module docs).
+struct LogSink {
+    writer: LineWriter<File>,
+    written: u64,
+    limit: u64,
+    /// 0: everything written; 1: errors only; 2: nothing.
+    stage: u8,
+}
+
+impl LogSink {
+    fn new(file: File, limit: u64) -> Self {
+        // Appending to an existing file counts what is already there.
+        let written = file.metadata().map_or(0, |m| m.len());
+        Self {
+            writer: LineWriter::new(file),
+            written,
+            limit,
+            stage: 0,
+        }
+    }
+
+    fn marker(&mut self, text: &str) {
+        let line = format!("{} ----- {text}\n", format_utc(unix_now()));
+        if self.writer.write_all(line.as_bytes()).is_ok() {
+            self.written += line.len() as u64;
+        }
+    }
+
+    /// Writes one line unless the size cap says otherwise. Write errors
+    /// (disk full) are ignored: logging must never take the game down.
+    fn write_line(&mut self, level: log::Level, line: &str) {
+        let len = line.len() as u64 + 1;
+        if self.stage == 0 && self.written + len > self.limit {
+            self.stage = 1;
+            self.marker(&format!(
+                "log size limit of {} MiB reached: only errors are written from here on",
+                self.limit / (1024 * 1024)
+            ));
+        }
+        if self.stage == 1 {
+            if level != log::Level::Error {
+                return;
+            }
+            if self.written + len > self.limit + ERROR_RESERVE_BYTES {
+                self.stage = 2;
+                self.marker("log size limit reached: further output dropped");
+                return;
+            }
+        }
+        if self.stage == 2 {
+            return;
+        }
+        if writeln!(self.writer, "{line}").is_ok() {
+            self.written += len;
+        }
+    }
+}
 
 fn numbered(dir: &Path, base: &str, n: usize) -> PathBuf {
     if n == 0 {
@@ -53,7 +121,7 @@ pub fn rotate(dir: &Path, base: &str, keep: usize) -> io::Result<PathBuf> {
 /// with `env_logger`'s filtering and formatting) and to a file.
 pub struct TeeLogger {
     inner: env_logger::Logger,
-    file: Mutex<LineWriter<File>>,
+    file: Mutex<LogSink>,
 }
 
 impl std::fmt::Debug for TeeLogger {
@@ -63,12 +131,18 @@ impl std::fmt::Debug for TeeLogger {
 }
 
 impl TeeLogger {
-    /// Wraps `inner`, appending to the file at `path` (created if missing).
+    /// Wraps `inner`, appending to the file at `path` (created if missing)
+    /// with the default size cap ([`MAX_LOG_BYTES`]).
     pub fn new(inner: env_logger::Logger, path: &Path) -> io::Result<Self> {
+        Self::with_limit(inner, path, MAX_LOG_BYTES)
+    }
+
+    /// Like [`TeeLogger::new`] with a custom size cap in bytes.
+    pub fn with_limit(inner: env_logger::Logger, path: &Path, limit: u64) -> io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
             inner,
-            file: Mutex::new(LineWriter::new(file)),
+            file: Mutex::new(LogSink::new(file, limit)),
         })
     }
 
@@ -100,16 +174,15 @@ impl log::Log for TeeLogger {
         }
         self.inner.log(record);
         // A poisoned lock only means another thread panicked mid-write; the
-        // file handle is still usable. Write errors (disk full) must never
-        // take the game down, so they are ignored.
+        // file handle is still usable.
         let mut file = self.file.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = writeln!(file, "{}", format_line(unix_now(), record));
+        file.write_line(record.level(), &format_line(unix_now(), record));
     }
 
     fn flush(&self) {
         self.inner.flush();
         let mut file = self.file.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = file.flush();
+        let _ = file.writer.flush();
     }
 }
 
@@ -143,7 +216,7 @@ pub fn init(
         Ok((path, file)) => {
             let tee = TeeLogger {
                 inner: build(),
-                file: Mutex::new(LineWriter::new(file)),
+                file: Mutex::new(LogSink::new(file, MAX_LOG_BYTES)),
             };
             log::set_max_level(tee.filter());
             log::set_boxed_logger(Box::new(tee)).map_err(|e| e.to_string())?;
@@ -213,6 +286,46 @@ mod tests {
         assert!(text.contains("WARN  game: low health"), "{text}");
         assert!(!text.contains("filtered out"));
         assert!(text.contains(" UTC "));
+    }
+
+    #[test]
+    fn a_runaway_log_is_capped_but_keeps_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.log");
+        let inner = env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Info)
+            .is_test(true)
+            .build();
+        let tee = TeeLogger::with_limit(inner, &path, 4096).unwrap();
+        let record = |level, text: &str| {
+            tee.log(
+                &log::Record::builder()
+                    .level(level)
+                    .target("game")
+                    .args(format_args!("{text}"))
+                    .build(),
+            );
+        };
+        for i in 0..1000 {
+            record(log::Level::Warn, &format!("spam {i}"));
+        }
+        record(log::Level::Error, "the crash");
+        tee.flush();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.len() < 4096 + 512, "{} bytes", text.len());
+        assert!(text.contains("spam 0"));
+        assert!(!text.contains("spam 999"));
+        assert!(text.contains("log size limit"));
+        assert!(text.contains("the crash"), "errors still get through");
+        // Past the error reserve nothing more is written.
+        let before = std::fs::metadata(&path).unwrap().len();
+        for _ in 0..30_000 {
+            record(log::Level::Error, "error loop");
+        }
+        tee.flush();
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(after > before);
+        assert!(after < 4096 + ERROR_RESERVE_BYTES + 512, "{after}");
     }
 
     #[test]

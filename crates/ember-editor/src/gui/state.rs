@@ -31,6 +31,8 @@ pub enum Tab {
     Assets,
     /// Log output.
     Console,
+    /// Find in files and asset usages.
+    Search,
     /// A Spark script open in the code editor.
     Script(String),
     /// The script debugger: call stack, variables, watches, breakpoints.
@@ -77,7 +79,7 @@ pub enum Dialog {
         attach_to: Option<EntityId>,
     },
     /// Export a standalone build.
-    Export(String),
+    Export(Box<super::export_dialog::ExportDialog>),
     /// Save an entity subtree as a prefab.
     CreatePrefab(EntityId, String),
     /// Ask before discarding unsaved scene changes.
@@ -89,8 +91,13 @@ pub enum Dialog {
         /// New file name.
         to: String,
     },
-    /// Confirm deleting an asset file.
-    DeleteAsset(String),
+    /// Confirm deleting an asset file (warning about its usages).
+    DeleteAsset {
+        /// The file or folder.
+        path: String,
+        /// Where it is still referenced.
+        usages: Vec<crate::core::AssetUsage>,
+    },
     /// Create a folder under a directory.
     NewFolder {
         /// Parent directory (project-relative, "" for the root).
@@ -108,6 +115,13 @@ pub enum Dialog {
     PlayWithErrors(Vec<(String, usize, usize, String)>),
     /// Closing a script tab with unsaved edits.
     CloseScript(String),
+    /// Duplicate the selection several times with an offset.
+    DuplicateArray {
+        /// Number of copies.
+        count: usize,
+        /// World offset between consecutive copies.
+        offset: [f32; 3],
+    },
 }
 
 /// What to do once the user resolved the unsaved-changes question.
@@ -176,12 +190,22 @@ pub struct ScriptDoc {
     pub conflict: bool,
     /// Requested cursor position (line, column; 1-based) for the next frame.
     pub goto: Option<(usize, usize)>,
-    /// Find bar text (None when hidden).
-    pub find: Option<String>,
+    /// Find & replace bar (None when hidden).
+    pub find: Option<super::find::FindState>,
+    /// Matches of the find query, recomputed only when it or the text
+    /// changes.
+    pub find_matches: super::find::MatchCache,
+    /// Open the find bar on the next frame (Ctrl+F / Ctrl+H).
+    pub find_request: Option<super::find::FindRequest>,
     /// Move keyboard focus to the find field on the next frame.
     pub focus_find: bool,
+    /// Byte range to select (and scroll to) on the next frame.
+    pub select: Option<(usize, usize)>,
     /// Open completion list: candidates and the highlighted index.
     pub completion: Option<(Vec<super::completion::Item>, usize)>,
+    /// The last type-aware member probe, reused while the member name after
+    /// the same dot is typed.
+    pub member_probe: super::completion::ProbeCache,
     /// The user moved through the completion list with the arrow keys, so
     /// Enter accepts the highlighted item (otherwise Enter is a newline).
     pub completion_nav: bool,
@@ -222,10 +246,20 @@ pub struct Prefs {
     pub snap_rotate: f32,
     /// Scale snap increment.
     pub snap_scale: f32,
+    /// Dragging the move gizmo's centre handle places the selection on the
+    /// surface under the cursor.
+    pub surface_snap: bool,
+    /// Surface snapping also turns the selection's up axis to the surface
+    /// normal.
+    pub surface_align: bool,
     /// Clear the console when entering play mode.
     pub clear_console_on_play: bool,
     /// Recently opened projects (most recent first).
     pub recent_projects: Vec<PathBuf>,
+    /// The export target chosen last (`linux`, `windows` or `macos`).
+    pub export_target: Option<String>,
+    /// Player executables chosen in the export dialog, by target name.
+    pub export_players: BTreeMap<String, PathBuf>,
 }
 
 impl Default for Prefs {
@@ -238,8 +272,12 @@ impl Default for Prefs {
             snap_translate: 0.5,
             snap_rotate: 15.0,
             snap_scale: 0.1,
+            surface_snap: false,
+            surface_align: false,
             clear_console_on_play: false,
             recent_projects: Vec::new(),
+            export_target: None,
+            export_players: BTreeMap::new(),
         }
     }
 }
@@ -256,6 +294,12 @@ impl Prefs {
         self.snap_rotate = fix(self.snap_rotate, 0.1, 180.0, 15.0);
         self.snap_scale = fix(self.snap_scale, 0.001, 100.0, 0.1);
         self.recent_projects.truncate(12);
+        let known = |name: &str| ember_runtime::export::ExportTarget::from_name(name).is_some();
+        if self.export_target.as_deref().is_some_and(|t| !known(t)) {
+            self.export_target = None;
+        }
+        self.export_players
+            .retain(|name, path| known(name) && !path.as_os_str().is_empty());
     }
 
     /// Records a project as most recently used.
@@ -299,6 +343,11 @@ pub struct ViewOptions {
     /// Render mode of the edit view: an index into
     /// `ember_runtime::renderer::DebugView::ALL` (0 = lit).
     pub debug_view: u8,
+    /// Draw the scene's game UI in the edit view (and pick UI elements by clicking them).
+    pub game_ui: bool,
+    /// Always draw the navmesh (it is also shown while a navigation component is
+    /// selected).
+    pub navmesh: bool,
 }
 
 impl Default for ViewOptions {
@@ -310,6 +359,8 @@ impl Default for ViewOptions {
             game_camera: true,
             stats: false,
             debug_view: 0,
+            game_ui: true,
+            navmesh: false,
         }
     }
 }
@@ -422,6 +473,14 @@ pub struct UiState {
     pub maximized: Option<DockState<Tab>>,
     /// Script debugger panel state.
     pub debug: super::debugger::DebugUi,
+    /// Game UI handles in the scene view.
+    pub ui_tools: super::ui_tools::UiToolsState,
+    /// Navmesh overlay cache.
+    pub nav_tools: super::nav_tools::NavToolsState,
+    /// Vertex/surface snapping state and array-duplicate defaults.
+    pub level: super::level_tools::LevelToolState,
+    /// Search panel (find in files, usages).
+    pub search: super::search_panel::SearchPanelState,
 }
 
 /// Console filters.
@@ -435,8 +494,12 @@ pub struct ConsoleState {
     pub error: bool,
     /// Text filter.
     pub filter: String,
-    /// Collapse identical consecutive messages.
+    /// Collapse identical messages (also from different entities) into
+    /// one line with a count.
     pub collapse: bool,
+    /// Collapsed groups whose entity list is expanded: (level, source,
+    /// message).
+    pub expanded: std::collections::BTreeSet<(LogLevel, String, String)>,
     /// Keep scrolled to the newest entry.
     pub follow: bool,
     /// Log sequence number the user has seen (the tab badge counts newer
@@ -452,6 +515,7 @@ impl Default for ConsoleState {
             error: true,
             filter: String::new(),
             collapse: true,
+            expanded: Default::default(),
             follow: true,
             seen_seq: 0,
         }
@@ -551,6 +615,10 @@ impl Default for UiState {
             tab_close_requests: Vec::new(),
             maximized: None,
             debug: Default::default(),
+            ui_tools: Default::default(),
+            nav_tools: Default::default(),
+            level: Default::default(),
+            search: Default::default(),
         }
     }
 }
@@ -664,7 +732,7 @@ impl UiState {
         let near = match &tab {
             Tab::Script(_) | Tab::Scene => Some(Tab::Scene),
             Tab::Inspector | Tab::World | Tab::Debug => Some(Tab::Inspector),
-            Tab::Assets | Tab::Console => Some(Tab::Console),
+            Tab::Assets | Tab::Console | Tab::Search => Some(Tab::Console),
             Tab::Hierarchy => None,
         };
         let target = near.and_then(|n| {
@@ -859,6 +927,22 @@ mod tests {
         p.touch_recent(dir.path());
         p.touch_recent(dir.path());
         assert_eq!(p.recent_projects.len(), 1);
+    }
+
+    #[test]
+    fn prefs_drop_unknown_export_targets() {
+        let mut p: Prefs = serde_json::from_value(serde_json::json!({
+            "export_target": "beos",
+            "export_players": {"windows": "/p/ember-player.exe", "amiga": "/x", "macos": ""},
+        }))
+        .unwrap();
+        p.sanitize();
+        assert_eq!(p.export_target, None);
+        assert_eq!(p.export_players.len(), 1);
+        assert!(p.export_players.contains_key("windows"));
+        // Older prefs files without the fields still load.
+        let old: Prefs = serde_json::from_value(serde_json::json!({"ui_scale": 1.2})).unwrap();
+        assert!(old.export_players.is_empty());
     }
 
     #[test]

@@ -1,0 +1,198 @@
+//! JSON-RPC methods for level design: surface ray casts, vertex snapping,
+//! placing objects on surfaces, parametric blockout pieces and array
+//! duplication. They mirror the viewport tools (hold V to vertex-snap,
+//! surface snapping, Create > Blockout, Duplicate Array) so automation
+//! clients build levels the way a designer does. Kept in their own table
+//! like [`super::gameplay`]; `rpc.methods` and `docs/rpc.md` list it.
+
+use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::{Blockout, EntityId, Transform};
+use serde_json::{Value, json};
+
+use super::methods::{
+    MethodDoc, finite_param, from_editor, id_list, opt_bool, opt_id, param, req_id, vec3_param,
+};
+use super::server::RpcError;
+use crate::core::{EditorCore, SurfaceHit, blockout};
+
+/// The level-design methods, in documentation order.
+pub const METHODS: &[MethodDoc] = &[
+    MethodDoc {
+        name: "level.raycast",
+        params: "origin: [x,y,z], direction: [x,y,z], exclude?: [int], ground?: bool (true)",
+        doc: "Cast a ray against the triangles of the visible meshes (skipping `exclude` and their descendants) and, unless `ground: false`, the ground plane y = 0. Returns {hit: null | {entity (null for the ground), point, normal, distance}}.",
+    },
+    MethodDoc {
+        name: "level.nearest_vertex",
+        params: "point: [x,y,z], exclude?: [int], max_distance?: float (1)",
+        doc: "The mesh vertex nearest to `point` within `max_distance` (vertices of `exclude` and their descendants ignored). Returns {vertex: [x,y,z] | null}.",
+    },
+    MethodDoc {
+        name: "level.snap_vertex",
+        params: "ids: [int], target: [x,y,z], source?: [x,y,z], max_distance?: float (1)",
+        doc: "Vertex snapping: move the objects so their vertex nearest to `source` (default: nearest to `target`) lands exactly on the scene vertex nearest to `target` (within `max_distance`). One undo step. Returns {source, target, offset}.",
+    },
+    MethodDoc {
+        name: "level.place_on_surface",
+        params: "ids: [int], origin: [x,y,z], direction: [x,y,z], align?: bool (false)",
+        doc: "Surface snapping: cast the ray (ignoring the objects themselves) and rest the objects' lowest point on the surface it hits (meshes, else the ground plane); `align` turns their up axis to the surface normal. The objects move rigidly around the first one's origin. One undo step. Returns the hit.",
+    },
+    MethodDoc {
+        name: "level.blockout_create",
+        params: "blockout?: object ({shape: {Stairs: {steps, rise, run, width}}} or {shape: {Ramp: {angle_degrees, length, width, thickness}}}; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
+        doc: "Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. One undo step. Returns {id, parts}.",
+    },
+    MethodDoc {
+        name: "level.blockout_set",
+        params: "id: int, blockout: object",
+        doc: "Change a blockout piece's parameters and regenerate its parts (existing parts are reused; their material and collider settings carry over; untagged children are kept). One undo step. component.set/patch on `blockout` regenerate too. Returns {id, parts}.",
+    },
+    MethodDoc {
+        name: "entity.duplicate_array",
+        params: "ids: [int], count: int (1..=1000), offset: [x,y,z]",
+        doc: "Duplicate the objects `count` times, each copy shifted by `offset` (world space) from the previous one: duplicate with offset (count 1) or an array. One undo step. Returns {ids} grouped by copy.",
+    },
+];
+
+fn hit_json(hit: Option<SurfaceHit>) -> Value {
+    match hit {
+        None => Value::Null,
+        Some(h) => json!({
+            "entity": h.entity.map(|e| e.0),
+            "point": h.point.to_array(),
+            "normal": h.normal.to_array(),
+            "distance": h.distance,
+        }),
+    }
+}
+
+fn req_vec3(p: &Value, name: &str) -> Result<Vec3, RpcError> {
+    let v = vec3_param(p, name)?
+        .ok_or_else(|| RpcError::invalid_params(format!("missing `{name}` ([x, y, z])")))?;
+    finite3(v, name)
+}
+
+fn finite3(v: Vec3, name: &str) -> Result<Vec3, RpcError> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(RpcError::invalid_params(format!("`{name}` must be finite")))
+    }
+}
+
+fn opt_ids(p: &Value, name: &str) -> Result<Vec<EntityId>, RpcError> {
+    match param(p, name) {
+        None => Ok(Vec::new()),
+        Some(_) => id_list(p, name),
+    }
+}
+
+fn max_distance(p: &Value) -> Result<f32, RpcError> {
+    let d = finite_param(p, "max_distance")?.unwrap_or(1.0);
+    if d > 0.0 {
+        Ok(d)
+    } else {
+        Err(RpcError::invalid_params("`max_distance` must be positive"))
+    }
+}
+
+fn blockout_param(p: &Value) -> Result<Option<Blockout>, RpcError> {
+    match param(p, "blockout") {
+        None => Ok(None),
+        Some(v) => serde_json::from_value::<Blockout>(v.clone())
+            .map(Some)
+            .map_err(|e| RpcError::invalid_params(format!("`blockout`: {e}"))),
+    }
+}
+
+fn piece_json(core: &EditorCore, id: EntityId) -> Value {
+    let parts = blockout::parts(core.active_world(), id);
+    json!({"id": id.0, "parts": parts.iter().map(|p| p.0).collect::<Vec<_>>()})
+}
+
+/// Handles a level-design method; `None` when `method` is not one.
+pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
+    let result = match method {
+        "level.raycast" => (|| {
+            let origin = req_vec3(p, "origin")?;
+            let dir = req_vec3(p, "direction")?;
+            if dir.length_squared() < 1e-12 {
+                return Err(RpcError::invalid_params("`direction` must not be zero"));
+            }
+            let exclude = opt_ids(p, "exclude")?;
+            let ground = opt_bool(p, "ground")?.unwrap_or(true);
+            let hit = core.raycast_surface(origin, dir, &exclude, ground);
+            Ok(json!({"hit": hit_json(hit)}))
+        })(),
+        "level.nearest_vertex" => (|| {
+            let point = req_vec3(p, "point")?;
+            let exclude = opt_ids(p, "exclude")?;
+            let max = max_distance(p)?;
+            let v = core.nearest_scene_vertex(point, &exclude, max);
+            Ok(json!({"vertex": v.map(|v| v.to_array())}))
+        })(),
+        "level.snap_vertex" => (|| {
+            let ids = id_list(p, "ids")?;
+            let target = req_vec3(p, "target")?;
+            let source = vec3_param(p, "source")?
+                .map(|s| finite3(s, "source"))
+                .transpose()?;
+            let max = max_distance(p)?;
+            let snap = core
+                .snap_vertex(&ids, target, source, max)
+                .map_err(from_editor)?;
+            Ok(json!({
+                "source": snap.source.to_array(),
+                "target": snap.target.to_array(),
+                "offset": snap.offset.to_array(),
+            }))
+        })(),
+        "level.place_on_surface" => (|| {
+            let ids = id_list(p, "ids")?;
+            let origin = req_vec3(p, "origin")?;
+            let dir = req_vec3(p, "direction")?;
+            let align = opt_bool(p, "align")?.unwrap_or(false);
+            let hit = core
+                .place_on_surface(&ids, origin, dir, align)
+                .map_err(from_editor)?;
+            Ok(hit_json(Some(hit)))
+        })(),
+        "level.blockout_create" => (|| {
+            let b = blockout_param(p)?.unwrap_or_default();
+            let position = vec3_param(p, "position")?
+                .map(|v| finite3(v, "position"))
+                .transpose()?
+                .unwrap_or(Vec3::ZERO);
+            let yaw = finite_param(p, "yaw_degrees")?.unwrap_or(0.0);
+            let parent = opt_id(p, "parent")?;
+            let mut t = Transform::from_translation(position);
+            t.rotation = Quat::from_rotation_y(yaw.to_radians());
+            let id = core
+                .create_blockout(b.shape, parent, t)
+                .map_err(from_editor)?;
+            Ok(piece_json(core, id))
+        })(),
+        "level.blockout_set" => (|| {
+            let id = req_id(p, "id")?;
+            let b =
+                blockout_param(p)?.ok_or_else(|| RpcError::invalid_params("missing `blockout`"))?;
+            core.set_blockout(id, b.shape).map_err(from_editor)?;
+            Ok(piece_json(core, id))
+        })(),
+        "entity.duplicate_array" => (|| {
+            let ids = id_list(p, "ids")?;
+            let count = param(p, "count")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| RpcError::invalid_params("missing integer `count`"))?;
+            let count = usize::try_from(count)
+                .map_err(|_| RpcError::invalid_params("`count` is too large"))?;
+            let offset = req_vec3(p, "offset")?;
+            let copies = core
+                .duplicate_array(&ids, count, offset)
+                .map_err(from_editor)?;
+            Ok(json!({"ids": copies.iter().map(|c| c.0).collect::<Vec<_>>()}))
+        })(),
+        _ => return None,
+    };
+    Some(result)
+}

@@ -10,6 +10,8 @@ use ember_runtime::bindings::field_value;
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{ComponentKind, EntityId, World};
+use ember_runtime::export::ExportTarget;
+use ember_runtime::export_targets;
 use ember_runtime::renderer::DebugView;
 use serde_json::{Map, Value, json};
 
@@ -121,8 +123,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "asset.delete",
-        params: "path: string",
-        doc: "Delete an asset file or folder (recursively).",
+        params: "path: string, force?: bool (false)",
+        doc: "Delete an asset file or folder (recursively). Refused while scenes, prefabs or scripts reference it unless `force`. Returns {deleted, usages} (the references now broken).",
     },
     MethodDoc {
         name: "asset.mkdir",
@@ -246,8 +248,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "prefab.instantiate",
-        params: "path: string, parent?: int, position?: [x,y,z]",
-        doc: "Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}.",
+        params: "path: string, parent?: int, position?: [x,y,z], unique_name?: bool (false)",
+        doc: "Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. With `unique_name` the instance is named `Name (2)`, `Name (3)`, ... when the name is taken. Returns {id}.",
     },
     MethodDoc {
         name: "prefab.info",
@@ -512,7 +514,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "entity.move",
         params: "ids: [int], parent?: int|null, index?: int",
-        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. Same prefab rule as entity.set_parent.",
+        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. `index` counts the siblings without the moved entities. Same prefab rule as entity.set_parent.",
     },
     MethodDoc {
         name: "entity.children",
@@ -561,8 +563,13 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "export.game",
-        params: "out_dir: string, player?: string",
-        doc: "Export a standalone game (player executable + .pak bundle).",
+        params: "out_dir: string, target?: string, player?: string",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). Returns {target, package, executable, bundle, asset_count, bundle_bytes, signed, notes}; notes say what to do before sharing (macOS signing, lost executable permissions).",
+    },
+    MethodDoc {
+        name: "export.targets",
+        params: "players?: {target: path}",
+        doc: "Readiness of every export target: [{target, label, host, player, problem, guidance: {summary, steps, build_command, ready_to_build}}]. `players` checks chosen player paths instead of searching.",
     },
     MethodDoc {
         name: "nav.bake",
@@ -591,7 +598,7 @@ pub const METHODS: &[MethodDoc] = &[
     },
 ];
 
-fn from_editor(e: EditorError) -> RpcError {
+pub(super) fn from_editor(e: EditorError) -> RpcError {
     match e {
         EditorError::Invalid(m) => RpcError::invalid_params(m),
         EditorError::Script(diags) => RpcError::app(format!("script has {} error(s)", diags.len()))
@@ -610,7 +617,7 @@ fn layers_json(names: &[String]) -> Value {
     json!({"layers": names, "bits": bits})
 }
 
-fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
+pub(super) fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
     params.get(name).filter(|v| !v.is_null())
 }
 
@@ -633,7 +640,7 @@ fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcErro
 /// An optional bool parameter: absent (or null) is `None`; any other
 /// non-bool value (such as the string `"true"`) is an error instead of
 /// silently meaning `false`.
-fn opt_bool(params: &Value, name: &str) -> Result<Option<bool>, RpcError> {
+pub(super) fn opt_bool(params: &Value, name: &str) -> Result<Option<bool>, RpcError> {
     match param(params, name) {
         None => Ok(None),
         Some(v) => v
@@ -649,14 +656,14 @@ fn req_bool(params: &Value, name: &str) -> Result<bool, RpcError> {
         .ok_or_else(|| RpcError::invalid_params(format!("missing bool parameter `{name}`")))
 }
 
-fn req_id(params: &Value, name: &str) -> Result<EntityId, RpcError> {
+pub(super) fn req_id(params: &Value, name: &str) -> Result<EntityId, RpcError> {
     param(params, name)
         .and_then(Value::as_u64)
         .map(EntityId)
         .ok_or_else(|| RpcError::invalid_params(format!("missing entity id parameter `{name}`")))
 }
 
-fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
+pub(super) fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
     match param(params, name) {
         None => Ok(None),
         Some(v) => v
@@ -667,7 +674,7 @@ fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
 }
 
 /// A required array of entity ids (at most 100k, no duplicates).
-fn id_list(params: &Value, name: &str) -> Result<Vec<EntityId>, RpcError> {
+pub(super) fn id_list(params: &Value, name: &str) -> Result<Vec<EntityId>, RpcError> {
     let arr = param(params, name)
         .and_then(Value::as_array)
         .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be an array of ids")))?;
@@ -705,7 +712,7 @@ fn component_kind(params: &Value) -> Result<ComponentKind, RpcError> {
     })
 }
 
-fn vec3_param(params: &Value, name: &str) -> Result<Option<glam::Vec3>, RpcError> {
+pub(super) fn vec3_param(params: &Value, name: &str) -> Result<Option<glam::Vec3>, RpcError> {
     match param(params, name) {
         None => Ok(None),
         Some(v) => serde_json::from_value::<[f32; 3]>(v.clone())
@@ -1140,6 +1147,7 @@ pub fn dispatch(
                 } else {
                     w.set_component_json(id, kind, value)
                 };
+                // Blockout parameters rebuild their parts (`EditorCore::edit`).
                 r.map_err(|e| EditorError::Invalid(e.to_string()))
             })
             .map_err(from_editor)?;
@@ -1178,8 +1186,14 @@ pub fn dispatch(
             let path = req_str(p, "path")?;
             let parent = opt_id(p, "parent")?;
             let position = vec3_param(p, "position")?;
+            let unique = match param(p, "unique_name") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| RpcError::invalid_params("`unique_name` must be a boolean"))?,
+            };
             let id = core
-                .instantiate_prefab(path, parent, position)
+                .instantiate_prefab_named(path, parent, position, unique)
                 .map_err(from_editor)?;
             Ok(json!({"id": id.0}))
         }
@@ -1671,8 +1685,28 @@ pub fn dispatch(
         }
         "asset.delete" => {
             let path = req_str(p, "path")?;
+            let force = opt_bool(p, "force")?.unwrap_or(false);
+            let usages = core.asset_usages(path).map_err(from_editor)?;
+            if !usages.is_empty() && !force {
+                let shown: Vec<String> = usages
+                    .iter()
+                    .take(5)
+                    .map(|u| format!("{}:{}", u.file, u.line))
+                    .collect();
+                let more = if usages.len() > shown.len() {
+                    ", …"
+                } else {
+                    ""
+                };
+                return Err(RpcError::app(format!(
+                    "`{path}` is still used in {} place(s) ({}{more}); see asset.usages, \
+                     or pass force: true to delete it anyway",
+                    usages.len(),
+                    shown.join(", ")
+                )));
+            }
             core.delete_asset(path).map_err(from_editor)?;
-            Ok(json!({"deleted": path}))
+            Ok(json!({"deleted": path, "usages": usages}))
         }
         "asset.mkdir" => {
             let path = req_str(p, "path")?;
@@ -1816,14 +1850,58 @@ pub fn dispatch(
             } else {
                 core.project_dir.join(out)
             };
+            let target = match opt_str(p, "target")? {
+                Some(t) => ExportTarget::from_name(t).ok_or_else(|| {
+                    RpcError::invalid_params(format!(
+                        "unknown target `{t}` (expected one of: {})",
+                        ExportTarget::names().join(", ")
+                    ))
+                })?,
+                None => {
+                    ExportTarget::host().ok_or_else(|| RpcError::invalid_params("pass `target`"))?
+                }
+            };
             let player = match opt_str(p, "player")? {
                 Some(p) => PathBuf::from(p),
-                None => ember_runtime::export::default_player_binary().ok_or_else(|| {
-                    RpcError::app("ember-player binary not found next to the editor; pass `player`")
+                None => export_targets::find_player(target, None).ok_or_else(|| {
+                    RpcError::app(format!(
+                        "no {} player found; pass `player`. {}",
+                        target.label(),
+                        export_targets::missing_player_help(target)
+                    ))
                 })?,
             };
-            let report = core.export(&out, &player).map_err(from_editor)?;
+            let report = core.export(&out, &player, target).map_err(from_editor)?;
             serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "export.targets" => {
+            let mut players = std::collections::HashMap::new();
+            if let Some(map) = param(p, "players") {
+                let map = map
+                    .as_object()
+                    .ok_or_else(|| RpcError::invalid_params("`players` must be an object"))?;
+                for (k, v) in map {
+                    let target = ExportTarget::from_name(k)
+                        .ok_or_else(|| RpcError::invalid_params(format!("unknown target `{k}`")))?;
+                    let path = v.as_str().ok_or_else(|| {
+                        RpcError::invalid_params(format!("`players.{k}` must be a path"))
+                    })?;
+                    players.insert(target, PathBuf::from(path));
+                }
+            }
+            let toolchain = export_targets::Toolchain::cached();
+            let all: Vec<_> = ExportTarget::ALL
+                .into_iter()
+                .map(|t| {
+                    export_targets::target_status(
+                        t,
+                        players.get(&t).map(PathBuf::as_path),
+                        ExportTarget::host(),
+                        &toolchain,
+                    )
+                })
+                .collect();
+            serde_json::to_value(&all).map_err(|e| RpcError::app(e.to_string()))
         }
         "nav.bake" => {
             let report = core.nav_bake(param(p, "settings")).map_err(from_editor)?;
@@ -1875,6 +1953,9 @@ pub fn dispatch(
         }
         _ => super::gameplay::dispatch(core, method, p)
             .or_else(|| super::debug::dispatch(core, method, p))
+            .or_else(|| super::level::dispatch(core, method, p))
+            .or_else(|| super::workflow::dispatch(core, method, p))
+            .or_else(|| super::vfx::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -1885,7 +1966,7 @@ pub fn dispatch(
 }
 
 /// An optional finite number parameter.
-fn finite_param(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
+pub(super) fn finite_param(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
     match param(params, name) {
         None => Ok(None),
         Some(v) => v
@@ -1914,13 +1995,16 @@ fn ui_view(core: &EditorCore, params: &Value) -> Result<(glam::Vec2, f32), RpcEr
     Ok((glam::Vec2::new(w, h), dpi))
 }
 
-/// Every method of every table ([`METHODS`] and the subsystem tables such
-/// as [`super::gameplay::METHODS`]), in documentation order.
+/// Every method of every table ([`METHODS`] and the subsystem tables
+/// [`super::gameplay::METHODS`] and [`super::vfx::METHODS`]), in documentation order.
 pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
     METHODS
         .iter()
         .chain(super::gameplay::METHODS)
         .chain(super::debug::METHODS)
+        .chain(super::level::METHODS)
+        .chain(super::workflow::METHODS)
+        .chain(super::vfx::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

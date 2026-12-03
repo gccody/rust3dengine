@@ -4,7 +4,9 @@
 //! A bake reads the *edited* scene (also during play mode, so authors can rebake while
 //! testing), writes `<baked_path>` (default `navmesh/<scene>.navmesh`) atomically through
 //! the asset writer, and records the path in the surface component as an undoable edit.
-//! The loaded mesh is cached and reloaded when the asset file changes on disk. In play
+//! The loaded mesh is cached and reloaded when the asset file changes on disk; the
+//! scene's off-mesh links are re-applied when they change (they are not baked into the
+//! asset), so a moved link shows at once. In play
 //! mode, queries and the debug view use the running game's navmesh instead, so carving
 //! obstacles and links show live.
 
@@ -15,10 +17,12 @@ use std::time::{Instant, SystemTime};
 use ember_runtime::core::assets::{AssetSource, normalize_path};
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::{EntityId, NavAgent, NavMeshSurface};
-use ember_runtime::ember_navigation::{self, NavMesh, NavMeshBuilder, NavQuery, QueryFilter};
+use ember_runtime::ember_navigation::{
+    self, NavMesh, NavMeshBuilder, NavQuery, OffMeshLink, QueryFilter,
+};
 use ember_runtime::navigation::{
     NavDebugGeometry, QUERY_EXTENTS, bake_bounds, bake_config, bake_scene, collect_geometry,
-    debug_geometry, load_navmesh, surface_entity,
+    debug_geometry, load_navmesh, off_mesh_links, surface_entity,
 };
 use ember_runtime::physics_meshes::AssetMeshProvider;
 use serde::Serialize;
@@ -32,7 +36,18 @@ type Stamp = (u64, Option<SystemTime>);
 /// Cached navmesh of the edited scene.
 #[derive(Debug, Default)]
 pub(crate) struct NavEditorState {
-    cache: RefCell<Option<(String, Stamp, Arc<NavMesh>)>>,
+    cache: RefCell<Option<CachedMesh>>,
+}
+
+/// The loaded asset, the file it came from and the scene links applied to it.
+#[derive(Debug)]
+struct CachedMesh {
+    path: String,
+    stamp: Stamp,
+    /// The scene's links as collected (before the mesh drops invalid ones), so an unchanged
+    /// scene is recognised without touching the mesh.
+    links: Vec<OffMeshLink>,
+    mesh: Arc<NavMesh>,
 }
 
 /// What `nav.bake` did.
@@ -169,8 +184,12 @@ impl EditorCore {
             }
         }
         let links = bake.mesh.off_mesh_links().len();
-        *self.navigation.cache.borrow_mut() =
-            Some((path.clone(), self.file_stamp(&path), Arc::new(bake.mesh)));
+        *self.navigation.cache.borrow_mut() = Some(CachedMesh {
+            path: path.clone(),
+            stamp: self.file_stamp(&path),
+            links: off_mesh_links(&self.world),
+            mesh: Arc::new(bake.mesh),
+        });
         let report = NavBakeReport {
             surface: id.0,
             path: path.clone(),
@@ -219,20 +238,35 @@ impl EditorCore {
             normalize_path(&surface.baked_path).ok()?
         };
         let stamp = self.file_stamp(&path);
-        if let Some((p, s, mesh)) = self.navigation.cache.borrow().as_ref()
-            && *p == path
-            && *s == stamp
+        let links = off_mesh_links(&self.world);
+        let mut cache = self.navigation.cache.borrow_mut();
+        if let Some(c) = cache.as_mut()
+            && c.path == path
+            && c.stamp == stamp
             && stamp.1.is_some()
         {
-            return Some(mesh.clone());
+            if c.links != links {
+                // A link was added, moved or edited: re-attach the links (this bumps the
+                // mesh version, so the overlay and debug queries follow).
+                let mut mesh = (*c.mesh).clone();
+                mesh.set_off_mesh_links(links.clone());
+                c.mesh = Arc::new(mesh);
+                c.links = links;
+            }
+            return Some(c.mesh.clone());
         }
         if !self.assets.exists(&path) {
             return None;
         }
         let mut mesh = load_navmesh(self.assets.as_ref(), &path).ok()?;
-        mesh.set_off_mesh_links(ember_runtime::navigation::off_mesh_links(&self.world));
+        mesh.set_off_mesh_links(links.clone());
         let mesh = Arc::new(mesh);
-        *self.navigation.cache.borrow_mut() = Some((path, stamp, mesh.clone()));
+        *cache = Some(CachedMesh {
+            path,
+            stamp,
+            links,
+            mesh: mesh.clone(),
+        });
         Some(mesh)
     }
 

@@ -11,20 +11,39 @@ use ember_runtime::core::prefab::PrefabCache;
 use ember_runtime::core::project::{ProjectManifest, create_project};
 use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
 use ember_runtime::core::{EntityId, Name, OutsideRefs, Transform, World};
-use ember_runtime::export::{ExportOptions, ExportReport, export_game};
+use ember_runtime::export::{ExportOptions, ExportReport, ExportTarget, export_game};
 use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
 use crate::history::{Change, FileChange, History, Snapshot};
 use crate::selection::Selection;
 
+pub mod blockout;
 pub mod debugger;
 mod gameplay;
+mod level;
+mod log_groups;
+mod organize;
 mod prefabs;
+mod preview;
+mod search;
+mod usages;
 
 pub use debugger::{DebugAction, DebugSettings, DebugState, WatchResult, shift_breakpoints};
 
 pub use gameplay::{MAX_TYPED_TEXT, PlaySaveMode, PlaySaves};
+pub use level::{
+    MAX_ARRAY_COPIES, MAX_ARRAY_ENTITIES, MAX_ARRAY_OFFSET, SurfaceHit, VertexSnap, orientation,
+    top_level,
+};
+pub use log_groups::{LogGroup, entity_prefix, group_entries};
+pub use organize::{selection_center, unique_instance_name};
+pub use preview::{AUDIO_EXTENSIONS, MAX_PREVIEW_BYTES, PreviewState, is_audio_path};
+pub use search::{
+    MAX_FIND_RESULTS, MAX_QUERY_LEN, ScriptMatch, SearchOptions, find_matches, line_col,
+    replace_all,
+};
+pub use usages::{AssetUsage, MAX_USAGES, UsageKind, find_references};
 
 /// Errors from editor operations (reported to users and RPC clients).
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +129,8 @@ pub struct EditorCore {
     animation_preview: animation::PreviewState,
     /// The cached navmesh of the edited scene.
     navigation: navigation::NavEditorState,
+    /// Live particle preview of the edited scene.
+    particle_preview: vfx::ParticlePreview,
     /// Fonts, images and text measurement for UI layout queries and previews.
     ui_resources: std::cell::RefCell<ember_runtime::ui::layout::UiResources>,
     /// Display scale factor of the game view (physical pixels per logical pixel), used
@@ -129,6 +150,10 @@ pub struct EditorCore {
     debug_pauses: u64,
     /// See [`EditorCore::breakpoint_generation`].
     breakpoint_generation: u64,
+    /// Mesh geometry for vertex snapping and surface placement.
+    level: level::LevelGeometry,
+    /// The asset browser's sound preview player.
+    sound_preview: preview::SoundPreview,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -184,15 +209,18 @@ impl EditorCore {
             scene_mtime: None,
             animation_preview: animation::PreviewState::default(),
             navigation: navigation::NavEditorState::default(),
+            particle_preview: vfx::ParticlePreview::default(),
             ui_resources: Default::default(),
             ui_dpi_scale: 1.0,
             manifest,
+            level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
             prefab_mode: None,
             scene_header: String::new(),
             debug: DebugSettings::default(),
             debug_pauses: 0,
             breakpoint_generation: 0,
+            sound_preview: preview::SoundPreview::default(),
         };
         core.load_debug_settings();
         let startup = core.manifest.startup_scene.clone();
@@ -253,6 +281,7 @@ impl EditorCore {
             self.log.warn("editor", format!("{path}: {w}"));
         }
         self.world = world;
+        self.reset_lod_previews();
         self.settings = scene.settings.clone();
         self.scene_name = scene.name.clone();
         self.scene_header = scene.header.clone();
@@ -272,6 +301,7 @@ impl EditorCore {
         self.leave_prefab_mode()?;
         self.stop_play();
         self.world = World::new();
+        self.reset_lod_previews();
         self.settings = SceneSettings::default();
         self.scene_name = name.to_string();
         self.scene_header.clear();
@@ -371,8 +401,19 @@ impl EditorCore {
             None => (&mut self.world, &mut self.settings),
         };
         let before = Snapshot::capture(world, settings);
-        let result = f(world, settings);
+        let mut result = f(world, settings);
         let mut after = Snapshot::capture(world, settings);
+        if result.is_ok() {
+            // Changed blockout parameters rebuild their parts in the same
+            // step; a piece that cannot be rebuilt fails the edit.
+            let (rebuilt, failed) = blockout::sync_pieces(world, &before, &after);
+            if rebuilt > 0 {
+                after = Snapshot::capture(world, settings);
+            }
+            if let Some((_, e)) = failed.into_iter().next() {
+                result = Err(invalid(e));
+            }
+        }
         if recording && result.is_ok() {
             // Linked prefab instances the edit touched record their new
             // overrides in the same undo step.
@@ -411,6 +452,14 @@ impl EditorCore {
     pub fn end_edit(&mut self) {
         if let Some((label, before)) = self.pending.take() {
             let mut after = Snapshot::capture(&self.world, &self.settings);
+            let (rebuilt, failed) = blockout::sync_pieces(&mut self.world, &before, &after);
+            for (id, e) in &failed {
+                blockout::restore_piece(&mut self.world, *id, &before);
+                self.log.warn("editor", e.clone());
+            }
+            if rebuilt > 0 || !failed.is_empty() {
+                after = Snapshot::capture(&self.world, &self.settings);
+            }
             prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
             if let Some(change) = Change::diff(label, &before, &after) {
                 self.history.push(change);
@@ -453,9 +502,33 @@ impl EditorCore {
             }
             self.prefabs.invalidate(path);
         }
+        if let Some((from, to)) = &step.moved {
+            self.follow_move(from, to);
+        }
+        // Instances restored as built from an older version of their prefab
+        // (undoing a reload of a file changed on disk, or a step made before
+        // it) show that version on top of the current one.
+        self.rebase_stale_instances();
+        // The step rewrote the open scene's file: that is not an outside change.
+        if step.files.iter().any(|(p, _)| *p == self.scene_path) {
+            self.scene_mtime = self.assets.modified(&self.scene_path);
+        }
         self.dirty = true;
         self.prune_selection();
         Some(step.label)
+    }
+
+    /// A file or folder moved from `from` to `to` (a rename, or undoing
+    /// one): the open scene, the prefab open for editing and the scene
+    /// waiting behind it follow it, keeping their unsaved state.
+    fn follow_move(&mut self, from: &str, to: &str) {
+        if let Some(n) = remap_path(&self.scene_path, from, to) {
+            self.scene_path = n;
+            self.scene_mtime = self.assets.modified(&self.scene_path);
+        }
+        if let Some(mode) = &mut self.prefab_mode {
+            mode.follow_move(from, to);
+        }
     }
 
     /// Redoes the last undone edit.
@@ -637,8 +710,10 @@ impl EditorCore {
     }
 
     /// Moves entities under `parent` (keeping world transforms) and places
-    /// them, in the given order, at sibling position `index` (end when
-    /// `None`), as one undo step.
+    /// them as one block, in the given order, at sibling position `index`
+    /// (end when `None`), as one undo step. `index` counts the siblings
+    /// that are *not* moved, so "after the second remaining child" is
+    /// `Some(2)` however many of the moved entities were children already.
     pub fn move_entities(
         &mut self,
         ids: &[EntityId],
@@ -650,21 +725,41 @@ impl EditorCore {
         {
             return Err(invalid("cannot move an entity into itself"));
         }
-        self.check_prefab_structure(ids, parent)?;
+        let mut block: Vec<EntityId> = Vec::with_capacity(ids.len());
+        let mut moved = std::collections::BTreeSet::new();
+        for &id in ids {
+            if !self.active_world().contains(id) {
+                return Err(invalid(format!("entity {id} does not exist")));
+            }
+            if moved.insert(id) {
+                block.push(id);
+            }
+        }
+        if block.is_empty() {
+            return Ok(());
+        }
+        self.check_prefab_structure(&block, parent)?;
         self.edit("Move in hierarchy", |w, _| {
-            for &id in ids {
+            for &id in &block {
                 if w.parent(id) != parent {
                     w.set_parent_keep_world(id, parent)
                         .map_err(|e| invalid(e.to_string()))?;
                 }
             }
-            let mut at = index.unwrap_or(usize::MAX);
-            for &id in ids {
-                w.move_sibling(id, parent, at)
+            // Build the final sibling list in one go: inserting the
+            // entities one by one would count the not-yet-moved ones and
+            // scatter a multi-selection.
+            let mut list = match parent {
+                Some(p) => w.children_ordered(p),
+                None => w.roots_ordered(),
+            };
+            list.retain(|e| !moved.contains(e));
+            let at = index.unwrap_or(list.len()).min(list.len());
+            list.splice(at..at, block.iter().copied());
+            for (i, e) in list.into_iter().enumerate() {
+                let n = i32::try_from(i).unwrap_or(i32::MAX);
+                w.insert(e, ember_runtime::core::SiblingOrder(n))
                     .map_err(|e| invalid(e.to_string()))?;
-                if at != usize::MAX {
-                    at += 1;
-                }
             }
             Ok(())
         })
@@ -812,22 +907,8 @@ impl EditorCore {
         }
         std::fs::rename(&from_full, &to_full)
             .map_err(|e| EditorError::Io(format!("{}: {e}", from_full.display())))?;
-        let remap = |s: &str| -> Option<String> {
-            if s == from_n {
-                Some(to_n.clone())
-            } else {
-                s.strip_prefix(&format!("{from_n}/"))
-                    .map(|rest| format!("{to_n}/{rest}"))
-            }
-        };
-        if let Some(n) = remap(&self.scene_path) {
-            self.scene_path = n;
-        }
-        if let Some(mode) = &mut self.prefab_mode
-            && let Some(n) = remap(&mode.path)
-        {
-            mode.path = n;
-        }
+        let remap = |s: &str| remap_path(s, &from_n, &to_n);
+        self.follow_move(&from_n, &to_n);
         self.prefabs.invalidate(&from_n);
         if recording {
             let w = &mut self.world;
@@ -852,6 +933,8 @@ impl EditorCore {
         if recording {
             let after = Snapshot::capture(&self.world, &self.settings);
             let mut files = Vec::new();
+            // Undo moves the files back only when their contents were kept.
+            let tracked = moved.is_some();
             match moved {
                 Some(list) => {
                     for (old, new, bytes) in list {
@@ -877,9 +960,12 @@ impl EditorCore {
                 }
             }
             files.extend(rewrites);
-            if let Some(change) =
+            if let Some(mut change) =
                 Change::diff_with_files(format!("Rename {from_n}"), &before, &after, files)
             {
+                if tracked {
+                    change = change.with_rename(from_n.clone(), to_n.clone());
+                }
                 if change.entity_count() > 0 || before.settings != after.settings {
                     self.dirty = true;
                 }
@@ -907,8 +993,20 @@ impl EditorCore {
     /// changes made (for undo).
     fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<FileChange> {
         let mut changed = Vec::new();
-        let exact = (format!("\"{from}\""), format!("\"{to}\""));
-        let prefix = (format!("\"{from}/"), format!("\"{to}/"));
+        // Plain and escaped spellings (RON escapes `'`, `"` and `\`), like
+        // "find usages" (`usages::find_references`).
+        let mut pairs = Vec::new();
+        let (from_e, to_e) = (usages::escape_quoted(from), usages::escape_quoted(to));
+        for (f, t) in [(from, to), (from_e.as_str(), to_e.as_str())] {
+            for pair in [
+                (format!("\"{f}\""), format!("\"{t}\"")),
+                (format!("\"{f}/"), format!("\"{t}/")),
+            ] {
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+        }
         for file in self.assets.list() {
             let is_ref_file = file.ends_with(".scene.ron")
                 || file.ends_with(".prefab.ron")
@@ -922,12 +1020,12 @@ impl EditorCore {
             let Ok(text) = self.assets.read_string(&file) else {
                 continue;
             };
-            if !text.contains(&exact.0) && !text.contains(&prefix.0) {
+            if !pairs.iter().any(|(f, _)| text.contains(f.as_str())) {
                 continue;
             }
-            let new = text
-                .replace(&exact.0, &exact.1)
-                .replace(&prefix.0, &prefix.1);
+            let new = pairs
+                .iter()
+                .fold(text.clone(), |acc, (f, t)| acc.replace(f.as_str(), t));
             match self.write_asset_text(&file, &new) {
                 Ok(()) => {
                     self.prefabs.invalidate(&file);
@@ -1095,6 +1193,7 @@ impl EditorCore {
             )));
         }
         self.end_edit();
+        self.stop_sound_preview();
         // The game rebuilds linked instances from their prefabs and the
         // overrides, which must therefore be current.
         self.prefabs.sync_all(&mut self.world);
@@ -1239,8 +1338,19 @@ impl EditorCore {
         Ok(())
     }
 
+    /// Drops what the viewport forwarded to a paused game (see
+    /// `Simulation::absorb_paused_input`). The GUI calls this every frame;
+    /// RPC clients that queue input and step a paused game do not.
+    pub fn absorb_paused_input(&mut self) {
+        if let Some(play) = &mut self.play
+            && play.paused
+        {
+            play.sim.absorb_paused_input();
+        }
+    }
+
     /// Advances play mode by real time (no-op when paused, stopped in the
-    /// debugger or not playing).
+    /// debugger or not playing) and, in edit mode, the live particle preview.
     pub fn tick(&mut self, real_dt: f64) {
         let was = self.is_debug_paused();
         if let Some(play) = &mut self.play {
@@ -1252,7 +1362,9 @@ impl EditorCore {
             }
         }
         self.note_debug_pause(was);
+        self.tick_particle_preview(real_dt);
         self.pump_play_log();
+        self.update_sound_preview(real_dt);
     }
 
     /// Steps play mode by `frames` frames of `dt` seconds, even if paused.
@@ -1295,8 +1407,16 @@ impl EditorCore {
 
     // ------------------------------------------------------------ export
 
-    /// Exports the project as a standalone game.
-    pub fn export(&mut self, out_dir: &Path, player: &Path) -> EditorResult<ExportReport> {
+    /// Exports the project as a standalone game for `target`, shipping the
+    /// `player` executable (which must be built for that target). The
+    /// report's shipping notes (signing, permissions) are logged as
+    /// warnings so the console shows them.
+    pub fn export(
+        &mut self,
+        out_dir: &Path,
+        player: &Path,
+        target: ExportTarget,
+    ) -> EditorResult<ExportReport> {
         if let Some(path) = self.prefab_mode() {
             return Err(EditorError::State(format!(
                 "close the prefab `{path}` before exporting"
@@ -1311,6 +1431,7 @@ impl EditorCore {
                 project_dir: self.project_dir.clone(),
                 out_dir: out_dir.to_path_buf(),
                 player_binary: player.to_path_buf(),
+                target,
             },
             |src| {
                 checker
@@ -1321,14 +1442,29 @@ impl EditorCore {
             },
         )
         .map_err(|e| EditorError::State(e.to_string()))?;
+        if let Some(id) = &report.identifier_assigned {
+            // The export wrote it into the manifest on disk; keep the
+            // in-memory copy in sync so a later save does not drop it.
+            self.manifest.identifier = id.clone();
+            self.log.info(
+                "editor",
+                format!(
+                    "save identifier set to `{id}` in the project manifest; it keeps players' saves when the game is renamed"
+                ),
+            );
+        }
         self.log.info(
             "editor",
             format!(
-                "exported {} ({} assets)",
-                report.executable.display(),
+                "exported {} for {} ({} assets)",
+                report.package.display(),
+                target.label(),
                 report.asset_count
             ),
         );
+        for note in &report.notes {
+            self.log.warn("export", note.clone());
+        }
         Ok(report)
     }
 }
@@ -1338,6 +1474,10 @@ mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path};
 mod materials;
 pub use materials::ExtractedMaterials;
+mod vfx;
+pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
+#[cfg(test)]
+mod level_tests;
 #[cfg(test)]
 mod prefab_regression_tests;
 #[cfg(test)]
@@ -1345,8 +1485,10 @@ mod prefab_tests;
 #[cfg(test)]
 mod tests;
 mod ui;
+#[cfg(test)]
+mod vfx_tests;
 
-pub use ui::UiPreset;
+pub use ui::{UiPreset, UiSnap, apply_native_size};
 
 /// Clipboard payload for copied entities.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -1472,6 +1614,18 @@ pub fn unique_copy_name(world: &World, name: &str) -> String {
         .map(|n| format!("{base} ({n})"))
         .find(|candidate| !taken.contains(candidate))
         .unwrap_or_else(|| base.to_string())
+}
+
+/// `path` after moving `from` (a file, or a folder and everything in it)
+/// to `to`; `None` when the move does not affect it.
+pub(crate) fn remap_path(path: &str, from: &str, to: &str) -> Option<String> {
+    if path == from {
+        Some(to.to_string())
+    } else {
+        path.strip_prefix(from)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(|rest| format!("{to}/{rest}"))
+    }
 }
 
 /// Rewrites every string in `v` for which `f` returns a replacement.

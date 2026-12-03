@@ -37,8 +37,8 @@ use ember_core::assets::{AssetSource, normalize_path, resolve_relative};
 use ember_core::prefab::PrefabCache;
 use ember_core::scene::{SceneFile, SceneSettings};
 use ember_core::{
-    AudioSource, EntityId, GlobalTransform, MeshRenderer, MeshSource, OutsideRefs, Persistent,
-    Transform, World, world::Uid,
+    AudioSource, EntityId, GlobalTransform, Lod, MeshRenderer, MeshSource, OutsideRefs,
+    ParticleEmitter, Persistent, Transform, World, world::Uid,
 };
 use ember_renderer::gltf_import::GltfScene;
 use ember_renderer::image_data::{Rgba8Image, RgbaF32Image};
@@ -340,6 +340,19 @@ pub fn scene_assets(world: &World) -> SceneAssets {
     for (_, a) in world.ecs().query::<(&Uid, &AudioSource)>().iter() {
         if !a.path.is_empty() {
             out.clips.insert(a.path.clone());
+        }
+    }
+    // Coarser LOD meshes and particle textures are drawn too.
+    for (_, lod) in world.ecs().query::<(&Uid, &Lod)>().iter() {
+        for level in lod.levels.iter().take(lod.level_count()) {
+            if let MeshSource::Gltf { path, .. } = &level.mesh {
+                out.models.insert(path.clone());
+            }
+        }
+    }
+    for (_, e) in world.ecs().query::<(&Uid, &ParticleEmitter)>().iter() {
+        if let Some(t) = &e.texture {
+            out.textures.insert((t.clone(), true));
         }
     }
     out

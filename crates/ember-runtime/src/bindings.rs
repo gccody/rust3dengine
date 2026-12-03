@@ -349,6 +349,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_mesh_flags(&mut r)?;
     register_environment(&mut r)?;
     crate::bindings_input::register(&mut r)?;
+    crate::bindings_rebind::register(&mut r)?;
     crate::bindings_save::register(&mut r)?;
     crate::bindings_platform::register(&mut r)?;
     crate::bindings_physics::register(&mut r)?;
@@ -356,6 +357,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_lookdev::register(&mut r)?;
     crate::bindings_audio::register(&mut r)?;
     crate::bindings_nav::register(&mut r)?;
+    crate::bindings_particles::register(&mut r)?;
     crate::messages::register(&mut r)?;
     crate::bindings_ui::register(&mut r)?;
     crate::bindings_scene::register(&mut r)?;
@@ -1486,8 +1488,9 @@ fn register_time(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Unit,
         |s: &mut GameState, a: &[Value]| {
             let v = float(a, 0)?;
-            if !v.is_finite() || v < 0.0 {
-                return Err(format!("time scale must be >= 0, got {v}"));
+            let max = ember_core::time::MAX_TIME_SCALE;
+            if !v.is_finite() || !(0.0..=max).contains(&v) {
+                return Err(format!("time scale must be in 0..={max}, got {v}"));
             }
             s.time.time_scale = v;
             unit()

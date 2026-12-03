@@ -1,6 +1,7 @@
 (
   name: "Seedfall Orbit",
   version: "0.1.0",
+  identifier: "seedfall-orbit",
   startup_scene: "scenes/title.scene.ron",
   window: (
     title: "Seedfall Orbit",

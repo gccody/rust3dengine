@@ -972,7 +972,7 @@ impl Physics {
         self.sync_bodies(world, &inactive, &mut mass_dirty);
         self.sync_colliders(world, &inactive, &mut mass_dirty);
         self.update_mass_properties(&mass_dirty);
-        self.sync_joints(world);
+        self.sync_joints(world, &inactive);
         self.characters.retain(|id, _| world.contains(*id));
         self.diagnostics
             .reported

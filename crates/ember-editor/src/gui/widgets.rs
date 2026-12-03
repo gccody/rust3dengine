@@ -86,7 +86,7 @@ fn ellipsize(text: &str, width: f32, ui: &Ui) -> String {
 
 /// Number of decimals shown for a drag value: enough to see the value but
 /// trailing zeros are dropped, so `1.5000` displays as `1.5`.
-fn decimals(speed: f64) -> usize {
+pub fn decimals(speed: f64) -> usize {
     if speed >= 1.0 {
         1
     } else if speed >= 0.05 {

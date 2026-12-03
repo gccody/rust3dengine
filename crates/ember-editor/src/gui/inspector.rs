@@ -38,6 +38,17 @@ pub struct InspectorState {
     add_filter: String,
 }
 
+impl InspectorState {
+    /// Closes the inspector's pending edit, so a tool that opens its own undo step (a
+    /// viewport handle drag) does not merge into it or close it under the wrong label.
+    pub fn end_edit(&mut self, core: &mut EditorCore) {
+        if self.editing {
+            core.end_edit();
+            self.editing = false;
+        }
+    }
+}
+
 /// Display metadata of a component kind.
 #[derive(Debug)]
 pub struct ComponentInfo {
@@ -150,13 +161,33 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Physics",
             "Walks a character with move_and_slide: steps, slopes, ground snapping, moving platforms.",
         ),
+        "particle_emitter" => (
+            "Particle Emitter",
+            icons::FIRE,
+            "Rendering",
+            "Emits camera-facing particles: fire, smoke, sparks, dust, magic.",
+        ),
+        "lod" => (
+            "Level of Detail",
+            icons::STACK,
+            "Rendering",
+            "Swaps the mesh for coarser ones (or hides it) as it gets small on screen.",
+        ),
         "mesh_collider" => (
             "Mesh Collider",
             icons::POLYGON,
             "Physics",
             "Collision from a model's triangles, its convex hull, or a heightfield.",
         ),
-        _ => ("", icons::PUZZLE_PIECE, "Other", ""),
+        "blockout" => (
+            "Blockout",
+            icons::STACK,
+            "Level",
+            "Parametric stairs or ramp: change a parameter and the parts are rebuilt.",
+        ),
+        other => super::ui_tools::component_info(other)
+            .or_else(|| super::nav_tools::component_info(other))
+            .unwrap_or(("", icons::PUZZLE_PIECE, "Other", "")),
     };
     ComponentInfo {
         title: if title.is_empty() {
@@ -171,7 +202,8 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
 }
 
 /// Components the user never edits directly.
-fn hidden_kind(kind: ComponentKind) -> bool {
+/// Internal components that are not offered in "Add Component" menus.
+pub fn hidden_kind(kind: ComponentKind) -> bool {
     matches!(
         kind.name(),
         "name" | "tags" | "parent" | "sibling_order" | "prefab_instance" | "inactive"
@@ -200,7 +232,7 @@ fn clean_vec(v: &mut Vec3) {
     clean_zero(&mut v.z);
 }
 
-fn primitive_name(p: Primitive) -> &'static str {
+pub(super) fn primitive_name(p: Primitive) -> &'static str {
     match p {
         Primitive::Cube => "Cube",
         Primitive::Sphere => "Sphere",
@@ -396,6 +428,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         component_body(
                             u,
                             core,
+                            &ui.ui_tools,
                             id,
                             kind,
                             &mut rec,
@@ -456,6 +489,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             InspectorAction::OpenScript(_)
                 | InspectorAction::NewScript
                 | InspectorAction::LookThrough
+                | InspectorAction::Command(_)
+                | InspectorAction::Particles(_)
+                | InspectorAction::LodPreview(_)
         ) {
             continue;
         }
@@ -573,6 +609,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 _ => {}
             }
         }
+        // Blockout parameters (edited, reset or pasted) rebuild their parts
+        // right away; a piece that cannot be rebuilt keeps its parameters.
+        let blockout_touched = reset
+            .iter()
+            .chain(paste.iter().map(|(k, _)| k))
+            .any(|k| k.name() == "blockout");
+        if blockout_touched
+            || actions
+                .iter()
+                .any(|a| matches!(a, InspectorAction::RegenerateBlockout))
+        {
+            let ids: Vec<EntityId> = std::iter::once(id).chain(others.iter().copied()).collect();
+            for err in core.regenerate_blockouts(&ids) {
+                ui.error(err);
+            }
+        }
+        let world = core.active_world_mut();
         world.update_global_transforms();
         if core.play.is_none() {
             core.dirty = true;
@@ -585,7 +638,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             InspectorAction::NewScript => {
                 ui.dialog = Some(Dialog::NewScript {
                     name: commands::script_name_for(&core.active_world().name(id)),
-                    template: 1,
+                    template: super::dialogs::suggested_template(core.active_world(), id),
                     attach_to: Some(id),
                 })
             }
@@ -596,6 +649,24 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             InspectorAction::LookThrough => {
                 let g = core.active_world().global_transform(id).to_transform();
                 core.editor_camera.look_from(g.translation, g.rotation);
+            }
+            InspectorAction::Command(cmd) => {
+                // Close the inspector's own edit first so the command's undo step stands
+                // on its own.
+                if ui.inspector.editing {
+                    core.end_edit();
+                    ui.inspector.editing = false;
+                }
+                let ctx = u.ctx().clone();
+                commands::run(cmd, &ctx, core, ui);
+            }
+            InspectorAction::Particles(a) => {
+                let r = core.particle_control(id, a);
+                ui.report(r.map(|_| ()), |_| String::new());
+            }
+            InspectorAction::LodPreview(level) => {
+                let r = core.set_lod_preview(id, level);
+                ui.report(r, |_| String::new());
             }
             _ => {}
         }
@@ -687,6 +758,7 @@ fn rec_kind_known(k: ComponentKind) -> bool {
             | "audio_listener"
             | "joint"
             | "animator"
+            | "blockout"
     )
 }
 
@@ -698,6 +770,14 @@ enum InspectorAction {
     AlignWithView(Transform),
     PreviewAnimation(Option<String>, f32),
     LookThrough,
+    /// A helper button of a component (bake, native size) that runs an editor command.
+    Command(commands::Command),
+    /// Rebuild the parts of the selected blockout pieces.
+    RegenerateBlockout,
+    /// A particle preview control (not an edit).
+    Particles(crate::core::ParticleAction),
+    /// A level-of-detail preview in the editor (not an edit; `None` = automatic).
+    LodPreview(Option<u32>),
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -713,6 +793,7 @@ fn fitted_shape(world: &World, id: EntityId) -> Option<ColliderShape> {
 fn component_body(
     u: &mut Ui,
     core: &EditorCore,
+    ui_tools: &super::ui_tools::UiToolsState,
     id: EntityId,
     kind: ComponentKind,
     rec: &mut EntityRecord,
@@ -854,6 +935,7 @@ fn component_body(
                 u.label(
                     RichText::new(format!("{}  Material", icons::PALETTE)).color(PALETTE.text_dim),
                 );
+                c |= super::render_tools::material_asset_row(u, id, mr, ctx);
                 if is_model {
                     c |= row_with_tip(
                         u,
@@ -1190,10 +1272,45 @@ fn component_body(
                 c |= animator_ui(u, core, id, a, ctx, actions);
             }
         }
+        "blockout" => {
+            if let Some(b) = &mut rec.blockout {
+                let e = super::blockout_ui::edit(u, id, b);
+                c |= e.changed;
+                if e.changed || e.rebuild {
+                    actions.push(InspectorAction::RegenerateBlockout);
+                }
+            }
+        }
+        "particle_emitter" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let (changed, action) =
+                    super::inspector_vfx::particle_emitter_ui(u, core, id, j, ctx);
+                c |= changed;
+                actions.extend(action.map(InspectorAction::Particles));
+            }
+        }
+        "lod" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let (changed, preview) = super::inspector_vfx::lod_ui(u, core, id, j, ctx);
+                c |= changed;
+                actions.extend(preview.map(InspectorAction::LodPreview));
+            }
+        }
         _ => {
+            if let Some(changed) =
+                super::ui_tools::component_body(u, core, ui_tools, id, kind.name(), rec)
+            {
+                return changed;
+            }
             if let Some(j) = json.get_mut(&kind) {
                 c |= reflect::edit_object(u, kind.name(), j, ctx);
             }
+            let mut cmds = Vec::new();
+            super::ui_tools::extra_rows(u, core, id, kind.name(), &mut cmds);
+            if kind.name() == "nav_mesh_surface" {
+                super::nav_tools::surface_rows(u, core, &mut cmds);
+            }
+            actions.extend(cmds.into_iter().map(InspectorAction::Command));
         }
     }
     c
@@ -1598,6 +1715,7 @@ fn material_ui(u: &mut Ui, id: EntityId, m: &mut Material, ctx: &mut FieldCtx<'_
             "t_e",
             ctx,
         );
+        c |= super::render_tools::sampler_rows(u, id, m);
     });
     c |= widgets::bool_row(u, "Double sided", &mut m.double_sided);
     // Alpha mode.
@@ -2068,10 +2186,24 @@ fn add_component(
     kind: ComponentKind,
     original: &EntityRecord,
 ) {
-    let title = component_info(kind).title;
     let targets: Vec<EntityId> = std::iter::once(id).chain(others.iter().copied()).collect();
+    let _ = original;
+    add_component_to(core, ui, &targets, kind);
+}
+
+/// Adds a default `kind` component (with the inspector's smart defaults:
+/// fitted collider shapes, a first camera becomes primary) to every target
+/// that lacks one, as one undo step. Used by the inspector and the command
+/// palette.
+pub fn add_component_to(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    targets: &[EntityId],
+    kind: ComponentKind,
+) {
+    let title = component_info(kind).title;
     let r = core.edit(&format!("Add {title}"), |w, _| {
-        for &t in &targets {
+        for &t in targets {
             if w.has_component(t, kind) {
                 continue;
             }
@@ -2093,7 +2225,6 @@ fn add_component(
         }
         Ok(())
     });
-    let _ = original;
     ui.report(r, |_| format!("Added {title}"));
 }
 

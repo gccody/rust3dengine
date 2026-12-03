@@ -108,12 +108,17 @@ pub(crate) fn method_names(ty: &Type) -> &'static [&'static str] {
             "ends_with",
             "to_upper",
             "to_lower",
+            "find",
+            "substring",
+            "replace",
+            "split",
         ],
+        // `join` only exists on `[str]`; callers check with [`method`].
         Type::Array(_) => &[
-            "len", "push", "pop", "clear", "insert", "remove", "contains",
+            "len", "push", "pop", "clear", "insert", "remove", "contains", "join", "copy",
         ],
         Type::Map(..) => &[
-            "len", "has", "get", "set", "remove", "keys", "values", "clear",
+            "len", "has", "get", "set", "remove", "keys", "values", "clear", "copy",
         ],
         Type::Entity => &["valid", "send"],
         _ => &[],
@@ -1181,6 +1186,39 @@ mod tests {
 
     fn run(b: Builtin, args: &[Value]) -> Result<Value, String> {
         exec(b, args, &mut Rng::new(1), &mut Meter::unlimited())
+    }
+
+    #[test]
+    fn method_name_lists_match_the_resolver() {
+        // Every listed name resolves (tooling lists them as completions)...
+        let samples = [
+            Type::Vec2,
+            Type::Vec3,
+            Type::Quat,
+            Type::Str,
+            Type::array(Type::Str),
+            Type::map(Type::Str, Type::Int),
+            Type::Entity,
+        ];
+        for ty in &samples {
+            for name in method_names(ty) {
+                assert!(has_method(ty, name), "{ty}.{name}");
+            }
+        }
+        // ...and every method that resolves is listed.
+        let every: Vec<&str> = samples
+            .iter()
+            .flat_map(|t| method_names(t).iter().copied())
+            .collect();
+        for ty in &samples {
+            for name in &every {
+                if method(ty, name).is_some() {
+                    assert!(method_names(ty).contains(name), "{ty}.{name} is not listed");
+                }
+            }
+        }
+        // `join` is listed for every array but only resolves on `[str]`.
+        assert!(method(&Type::array(Type::Int), "join").is_none());
     }
 
     #[test]

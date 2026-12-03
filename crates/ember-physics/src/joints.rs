@@ -242,7 +242,15 @@ impl Physics {
 
     /// Creates, updates and removes rapier joints to match the ECS. Runs
     /// after bodies and colliders are synced.
-    pub(crate) fn sync_joints(&mut self, world: &World) {
+    ///
+    /// A joint whose entity, body or target is inactive in the hierarchy goes
+    /// dormant silently (pooled objects are deactivated routinely, which is
+    /// not a configuration error) and comes back when everything is active.
+    pub(crate) fn sync_joints(
+        &mut self,
+        world: &World,
+        inactive: &std::collections::HashSet<EntityId>,
+    ) {
         let mut joints: Vec<(EntityId, Joint)> = world
             .ecs()
             .query::<(&Uid, &Joint)>()
@@ -263,6 +271,17 @@ impl Physics {
         }
 
         for (id, authored) in joints {
+            let dormant = inactive.contains(&id)
+                || body_entity_for(world, id).is_some_and(|b| inactive.contains(&b))
+                || (authored.target.is_valid()
+                    && (inactive.contains(&authored.target)
+                        || body_entity_for(world, authored.target)
+                            .is_some_and(|b| inactive.contains(&b))));
+            if dormant {
+                self.deactivate_joint(id);
+                self.diagnostics.clear(id, "joint");
+                continue;
+            }
             if let Err(msg) = validate(&authored) {
                 self.drop_joint(id);
                 self.diagnostics

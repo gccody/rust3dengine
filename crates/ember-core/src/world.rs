@@ -10,11 +10,14 @@ use serde::{Deserialize, Serialize};
 use crate::EntityId;
 use crate::activation::Inactive;
 use crate::animation::{Animator, MorphWeights, Skin};
+use crate::blockout::Blockout;
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::hierarchy::SiblingOrder;
+use crate::lod::Lod;
 use crate::lookdev::SpotLight;
 use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle};
+use crate::particles::ParticleEmitter;
 use crate::persistent::Persistent;
 use crate::physics::{CharacterController, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
@@ -353,6 +356,9 @@ define_components! {
     UiContentFit => ui_content_fit: UiContentFit,
     UiGroup => ui_group: UiGroup,
     UiNavigation => ui_navigation: UiNavigation,
+    Blockout => blockout: Blockout,
+    ParticleEmitter => particle_emitter: ParticleEmitter,
+    Lod => lod: Lod,
 }
 
 /// What [`World::instantiate_records`] does with entity references (parent

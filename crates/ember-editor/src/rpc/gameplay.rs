@@ -36,7 +36,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "input.text",
         params: "text: string",
-        doc: "Type text into the running game (seen by input.text()/input.edit_text() next frame, or by the focused UI text field; \"\\b\" is Backspace). At most 4096 bytes.",
+        doc: "Type text into the running game (seen by input.text()/input.edit_text() next frame, or by the focused UI text field; \"\\b\" is Backspace). At most 1024 bytes per frame (the game's per-frame text buffer). Returns {typed}: characters accepted (fewer if earlier text this frame filled the buffer; control characters are dropped).",
     },
     MethodDoc {
         name: "input.action",
@@ -163,8 +163,8 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         })(),
         "input.text" => (|| {
             let text = req_str(p, "text")?;
-            core.type_text(text).map_err(from_editor)?;
-            Ok(json!({"typed": text.chars().count()}))
+            let typed = core.type_text(text).map_err(from_editor)?;
+            Ok(json!({"typed": typed}))
         })(),
         "input.action" => (|| {
             let name = req_str(p, "name")?;

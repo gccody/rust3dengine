@@ -1,0 +1,135 @@
+//! Allocation-free steady state of the per-frame particle update and extraction.
+//!
+//! This test binary installs a counting global allocator, so it lives in its own file: the
+//! counter sees every allocation of the process, and only this binary pays for it. The
+//! `unsafe` below is the `GlobalAlloc` contract itself (forwarding to the system allocator);
+//! nothing else in the engine needs it.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ember_runtime::core::glam::{Mat4, Quat, Vec3};
+use ember_runtime::core::{
+    EmitterShape, EntityId, FloatRange, ParticleBurst, ParticleEmitter, SimulationSpace, Transform,
+    World,
+};
+use ember_runtime::particles::{self, ParticleExtraction, ParticleSystem};
+
+struct Counting;
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+#[allow(unsafe_code)]
+// SAFETY: every method forwards to the system allocator with the caller's arguments, so the
+// `GlobalAlloc` contract is upheld by `System`; the counter is a relaxed atomic.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: same layout contract as the caller's.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` was allocated by `System` with `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `ptr` was allocated by `System` with `layout`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// Allocations made by `frames` particle updates plus extractions of a world with `n` looping
+/// emitters (continuous rate, repeating bursts, every shape, both spaces) moving each frame,
+/// after a warm-up long enough for every buffer to reach its final size.
+fn allocations(n: usize, frames: usize) -> usize {
+    let mut world = World::new();
+    let shapes = [
+        EmitterShape::Point,
+        EmitterShape::Sphere {
+            radius: 0.5,
+            surface: true,
+        },
+        EmitterShape::Cone {
+            angle: 30.0,
+            radius: 0.2,
+        },
+        EmitterShape::Box {
+            half_extents: Vec3::splat(0.5),
+        },
+    ];
+    let mut ids = Vec::new();
+    for i in 0..n {
+        let id = world.spawn_named(format!("Emitter{i}"));
+        world.insert(id, Transform::default()).unwrap();
+        world
+            .insert(
+                id,
+                ParticleEmitter {
+                    rate: 120.0,
+                    lifetime: FloatRange { min: 0.5, max: 1.0 },
+                    bursts: vec![ParticleBurst {
+                        time: 0.0,
+                        count: 20,
+                        cycles: 0,
+                        interval: 0.5,
+                    }],
+                    shape: shapes[i % shapes.len()],
+                    space: if i % 2 == 0 {
+                        SimulationSpace::World
+                    } else {
+                        SimulationSpace::Local
+                    },
+                    duration: 1.0,
+                    seed: i as u64 + 1,
+                    ..ParticleEmitter::default()
+                },
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    world.update_global_transforms();
+    let mut system = ParticleSystem::new();
+    let mut extraction = ParticleExtraction::default();
+    let transform = |id: EntityId| Mat4::from_translation(Vec3::X * (id.0 % 7) as f32);
+    let mut frame = |world: &mut World, t: usize| {
+        for &id in &ids {
+            if let Some(mut tr) = world.get_mut::<Transform>(id) {
+                tr.translation.x = (t as f32 * 0.05).sin();
+                tr.rotation = Quat::from_rotation_y(t as f32 * 0.02);
+            }
+        }
+        world.update_global_transforms();
+        // Only the particle work is counted (the transform update is not part of it).
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        system.update(world, 1.0 / 60.0, 1.0 / 60.0);
+        particles::extract(world, &mut extraction, &transform, &mut |_| None);
+        let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
+        (allocated, extraction.instances.len())
+    };
+    // Three seconds: every emitter has looped and its pool reached its peak.
+    for t in 0..180 {
+        frame(&mut world, t);
+    }
+    let mut total = 0;
+    for t in 180..180 + frames {
+        let (allocated, drawn) = frame(&mut world, t);
+        assert!(drawn > n * 50, "{drawn} particles from {n} emitters");
+        total += allocated;
+    }
+    total
+}
+
+#[test]
+fn steady_state_particle_update_does_not_allocate() {
+    let few = allocations(4, 120);
+    let many = allocations(64, 120);
+    eprintln!("allocations over 120 frames: 4 emitters {few}, 64 emitters {many}");
+    assert_eq!(few, 0, "4 emitters allocate {few} times in 120 frames");
+    assert_eq!(many, 0, "64 emitters allocate {many} times in 120 frames");
+}

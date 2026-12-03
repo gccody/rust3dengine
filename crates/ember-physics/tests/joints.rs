@@ -479,3 +479,49 @@ fn invalid_joints_are_reported_not_simulated() {
     assert_eq!(p.joint_count(), 1);
     assert!(pos(&w, a).length() < PI, "no explosion");
 }
+
+#[test]
+fn pooling_a_jointed_body_is_silent_and_resumes() {
+    // Pools deactivate whole objects routinely; a jointed body (or the body
+    // it hangs from) going inactive is not a configuration error.
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let anchor = bob(&mut w, Vec3::new(0.0, 5.0, 0.0), 0.1);
+    w.get_mut::<RigidBody>(anchor).unwrap().body_type = BodyType::Fixed;
+    let b = bob(&mut w, Vec3::new(1.0, 5.0, 0.0), 0.1);
+    w.insert(
+        b,
+        Joint {
+            kind: JointKind::Ball,
+            target: anchor,
+            anchor: Vec3::new(-1.0, 0.0, 0.0),
+            ..Joint::default()
+        },
+    )
+    .unwrap();
+    step(&mut p, &mut w, 5);
+    assert!(p.has_active_joint(b));
+    assert!(p.drain_diagnostics().is_empty());
+
+    // The jointed body itself goes back to the pool.
+    w.set_active(b, false).unwrap();
+    step(&mut p, &mut w, 5);
+    assert!(!p.has_active_joint(b));
+    let diagnostics = p.drain_diagnostics();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    w.set_active(b, true).unwrap();
+    step(&mut p, &mut w, 5);
+    assert!(p.has_active_joint(b), "the joint resumes on reactivation");
+
+    // The target goes inactive instead.
+    w.set_active(anchor, false).unwrap();
+    step(&mut p, &mut w, 5);
+    assert!(!p.has_active_joint(b));
+    let diagnostics = p.drain_diagnostics();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    w.set_active(anchor, true).unwrap();
+    step(&mut p, &mut w, 5);
+    assert!(p.has_active_joint(b));
+    // The rod length is kept across both pauses.
+    assert!((pos(&w, b).distance(pos(&w, anchor)) - 1.0).abs() < 0.05);
+}

@@ -6,14 +6,25 @@
 //! `save.commit(slot)` and replaced with `save.load(slot)`; `prefs.*` edits
 //! the player's preferences, written with `prefs.save()`.
 //!
-//! Programming mistakes (invalid slot names or keys, non-finite floats,
-//! reading a key as the wrong type) are script errors. Problems with the
-//! player's disk or files (I/O failure, a corrupt or truncated save) are
-//! not the script's fault: the call returns `false` and the reason is
-//! logged, so a game can show "save failed" or fall back to a new game.
+//! Programming mistakes (invalid slot names or keys, non-finite floats) are
+//! script errors. Problems with the player's disk or files (I/O failure, a
+//! corrupt or truncated save) are not the script's fault: the call returns
+//! `false` and the reason is logged, so a game can show "save failed" or
+//! fall back to a new game.
+//!
+//! Reading a key as the wrong type returns the default and logs a warning
+//! once per key: the stored type is file data, not code. A game update that
+//! changes a value's type (a score that became a float) must not abort the
+//! hook that loads an old save; the documented migration pattern is to
+//! check `save.schema_version()` after `save.load` and convert keys
+//! explicitly.
+//!
+//! Slots also carry metadata (`save.set_meta`: display name, level, play
+//! time) and a commit timestamp that a load screen reads with
+//! `save.slot_meta`/`save.slot_time` without loading the slot.
 
 use ember_core::glam::{Vec2, Vec3};
-use ember_core::save::{SaveError, SaveValue, validate_slot_name};
+use ember_core::save::{SaveError, SaveValue, SlotInfo, StoreKind, validate_slot_name};
 use spark::{HostRegistry, Type, Value};
 
 use crate::bindings::{boolean, float, int, string, unit, vec2, vec3};
@@ -36,6 +47,13 @@ impl Store {
         match self {
             Store::Save => "save",
             Store::Prefs => "prefs",
+        }
+    }
+
+    fn kind(self) -> StoreKind {
+        match self {
+            Store::Save => StoreKind::Saves,
+            Store::Prefs => StoreKind::Prefs,
         }
     }
 }
@@ -113,6 +131,20 @@ fn data(s: &GameState, store: Store) -> &ember_core::save::SaveData {
     }
 }
 
+/// A slot's summary for `save.slot_*`; I/O problems are logged and read as
+/// a missing slot.
+fn slot_info(s: &mut GameState, a: &[Value], what: &str) -> Result<Option<SlotInfo>, String> {
+    let slot = slot(a)?.to_string();
+    match s.saves.slot_info(&slot) {
+        Ok(info) => Ok(info),
+        Err(e) => {
+            s.log
+                .error("save", format!("save.{what}(\"{slot}\") failed: {e}"));
+            Ok(None)
+        }
+    }
+}
+
 fn set(s: &mut GameState, store: Store, key: &str, value: SaveValue) -> Result<(), String> {
     match store {
         Store::Save => s.saves.data.set(key, value),
@@ -170,22 +202,32 @@ fn register_values(r: &mut HostRegistry<GameState>, store: Store) -> Result<(), 
             kind.ty(),
             move |s: &mut GameState, a: &[Value]| {
                 let key = string(a, 0)?;
-                match data(s, store).get(key) {
-                    None => a
-                        .get(1)
+                let default = || {
+                    a.get(1)
                         .cloned()
-                        .ok_or_else(|| "missing default".to_string()),
-                    Some(v) => kind.to_value(v).ok_or_else(|| {
+                        .ok_or_else(|| "missing default".to_string())
+                };
+                let mismatch = match data(s, store).get(key) {
+                    None => return default(),
+                    Some(v) => match kind.to_value(v) {
+                        Some(value) => return Ok(value),
+                        None => v.type_name(),
+                    },
+                };
+                // The stored type is file data (an old save, a changed
+                // game): use the default and tell the developer once.
+                let key = key.to_string();
+                if s.saves.first_warning_for(store.kind(), &key) {
+                    let m = store.module();
+                    s.log.warn(
+                        "save",
                         format!(
-                            "{}: key `{key}` holds a {}, not a {} (use {}.get_{})",
-                            store.module(),
-                            v.type_name(),
-                            kind.suffix(),
-                            store.module(),
-                            v.type_name()
-                        )
-                    }),
+                            "{m}: key `{key}` holds a {mismatch}, not a {}; using the default (read it with {m}.get_{mismatch} or migrate it, see {m}.schema_version)",
+                            kind.suffix()
+                        ),
+                    );
                 }
+                default()
             }
         ));
     }
@@ -241,6 +283,32 @@ fn register_values(r: &mut HostRegistry<GameState>, store: Store) -> Result<(), 
     ));
     reg!(r.function(
         m,
+        "schema_version",
+        &[],
+        Type::Int,
+        move |s: &mut GameState, _a: &[Value]| { Ok(Value::Int(data(s, store).schema_version())) }
+    ));
+    reg!(r.function(
+        m,
+        "set_schema_version",
+        &[Type::Int],
+        Type::Unit,
+        move |s: &mut GameState, a: &[Value]| {
+            let version = int(a, 0)?;
+            match store {
+                Store::Save => s.saves.data.set_schema_version(version),
+                Store::Prefs => {
+                    let r = s.saves.prefs.set_schema_version(version);
+                    s.saves.mark_prefs_dirty();
+                    r
+                }
+            }
+            .map_err(|e| e.to_string())?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        m,
         "clear",
         &[],
         Type::Unit,
@@ -268,7 +336,121 @@ fn register_slots(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let slot = slot(a)?.to_string();
             let result = s.saves.commit(&slot).map(|()| true);
+            // `save.last_error` covers synchronous commits too.
+            match &result {
+                Ok(_) => s.save_error.clear(),
+                Err(e) => s.save_error = format!("{slot}: {e}"),
+            }
             Ok(reported(s, &format!("save.commit(\"{slot}\")"), result))
+        }
+    ));
+    reg!(r.function(
+        "save",
+        "commit_async",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let slot = slot(a)?.to_string();
+            let result = s.saves.commit_async(&slot).map(|()| true);
+            Ok(reported(
+                s,
+                &format!("save.commit_async(\"{slot}\")"),
+                result,
+            ))
+        }
+    ));
+    reg!(r.function(
+        "save",
+        "is_saving",
+        &[],
+        Type::Bool,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Bool(s.saves.pending_commits() > 0)) }
+    ));
+    reg!(r.function(
+        "save",
+        "last_error",
+        &[],
+        Type::Str,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::str(&s.save_error)) }
+    ));
+    reg!(r.function(
+        "save",
+        "set_meta",
+        &[Type::Str, Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let (key, value) = (string(a, 0)?.to_string(), string(a, 1)?.to_string());
+            s.saves
+                .data
+                .set_meta(&key, &value)
+                .map_err(|e| e.to_string())?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "save",
+        "get_meta",
+        &[Type::Str, Type::Str],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let key = string(a, 0)?;
+            Ok(Value::str(s.saves.data.meta(key).unwrap_or(string(a, 1)?)))
+        }
+    ));
+    reg!(r.function(
+        "save",
+        "remove_meta",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let key = string(a, 0)?.to_string();
+            Ok(Value::Bool(s.saves.data.remove_meta(&key)))
+        }
+    ));
+    reg!(r.function(
+        "save",
+        "slot_meta",
+        &[Type::Str, Type::Str, Type::Str],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let info = slot_info(s, a, "slot_meta")?;
+            let key = string(a, 1)?;
+            let value = info.as_ref().and_then(|i| i.meta.get(key));
+            Ok(Value::str(value.map_or(string(a, 2)?, String::as_str)))
+        }
+    ));
+    reg!(r.function(
+        "save",
+        "slot_time",
+        &[Type::Str],
+        Type::Int,
+        |s: &mut GameState, a: &[Value]| {
+            let info = slot_info(s, a, "slot_time")?;
+            Ok(Value::Int(info.map_or(0, |i| {
+                i64::try_from(i.saved_at).unwrap_or(i64::MAX)
+            })))
+        }
+    ));
+    reg!(r.function(
+        "save",
+        "slot_size",
+        &[Type::Str],
+        Type::Int,
+        |s: &mut GameState, a: &[Value]| {
+            let info = slot_info(s, a, "slot_size")?;
+            Ok(Value::Int(
+                info.map_or(0, |i| i64::try_from(i.size).unwrap_or(i64::MAX)),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "save",
+        "slot_version",
+        &[Type::Str],
+        Type::Int,
+        |s: &mut GameState, a: &[Value]| {
+            let info = slot_info(s, a, "slot_version")?;
+            Ok(Value::Int(info.map_or(-1, |i| i.schema_version)))
         }
     ));
     reg!(r.function(

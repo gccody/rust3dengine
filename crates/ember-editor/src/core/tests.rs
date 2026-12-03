@@ -10,6 +10,27 @@ fn project() -> (tempfile::TempDir, EditorCore) {
 }
 
 #[test]
+fn moving_nothing_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let undo = core.history.undo_len();
+    let dirty = core.dirty;
+    core.move_entities(&[], None, Some(0)).unwrap();
+    assert_eq!(core.history.undo_len(), undo);
+    assert_eq!(core.dirty, dirty);
+    // Duplicate ids move once.
+    let a = core.create_entity("A", None, None).unwrap();
+    let b = core.create_entity("B", None, None).unwrap();
+    core.move_entities(&[b, b], None, Some(0)).unwrap();
+    assert_eq!(core.world.roots_ordered()[0], b);
+    assert!(core.world.roots_ordered().contains(&a));
+    assert!(
+        core.move_entities(&[EntityId(999_999)], None, None)
+            .is_err()
+    );
+}
+
+#[test]
 fn opens_new_project_with_starter_scene() {
     let (_dir, core) = project();
     assert_eq!(core.scene_path, "scenes/main.scene.ron");
@@ -316,6 +337,62 @@ fn play_mode_delete_runs_lifecycle() {
     assert!(core.delete_entity(cube).is_err());
     core.stop_play();
     assert!(core.world.contains(cube));
+}
+
+#[test]
+fn input_given_to_a_paused_game_does_not_pile_up() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.write_script(
+        "scripts/keys.spk",
+        "export var presses: int = 0\nexport var typed: str = \"\"\n\
+         fn on_update(dt: float) {\n\
+             if input.key_pressed(\"Space\") { presses += 1 }\n\
+             typed += input.text()\n\
+         }",
+        false,
+    )
+    .unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/keys.spk"))
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    core.start_play().unwrap();
+    core.step(1, 1.0 / 60.0).unwrap();
+    core.set_paused(true).unwrap();
+    // The viewport forwards keys and text while the game is paused.
+    for _ in 0..3 {
+        let input = &mut core.play.as_mut().unwrap().sim.state.input;
+        input.press_key(ember_runtime::core::input::Key::Space);
+        input.push_text("a");
+        input.release_key(ember_runtime::core::input::Key::Space);
+        core.absorb_paused_input();
+        core.tick(1.0 / 60.0);
+    }
+    core.set_paused(false).unwrap();
+    core.tick(1.0 / 60.0);
+    assert_eq!(
+        core.script_field(cube, "presses").unwrap(),
+        spark::Value::Int(0)
+    );
+    assert_eq!(
+        core.script_field(cube, "typed").unwrap(),
+        spark::Value::str("")
+    );
+    // A scripted client that queues input and steps the paused game still
+    // gets it delivered.
+    core.set_paused(true).unwrap();
+    let input = &mut core.play.as_mut().unwrap().sim.state.input;
+    input.press_key(ember_runtime::core::input::Key::Space);
+    core.tick(1.0 / 60.0);
+    core.step(1, 1.0 / 60.0).unwrap();
+    assert_eq!(
+        core.script_field(cube, "presses").unwrap(),
+        spark::Value::Int(1)
+    );
+    core.stop_play();
 }
 
 #[test]
@@ -655,6 +732,34 @@ fn sandbox_navmesh_bakes_interactively_and_draws_debug_geometry() {
         })
         .count();
     assert!(obstacle_lines == 12, "{obstacle_lines}");
+    // Links are not baked: moving one moves it on the shown navmesh at once (and changes
+    // the revision the overlay is cached on).
+    let link = core
+        .world
+        .entities()
+        .into_iter()
+        .find(|&e| core.world.has::<ember_runtime::core::NavLink>(e))
+        .unwrap();
+    let start = |core: &EditorCore| core.with_nav_mesh(|m| m.off_mesh_links()[0].start);
+    let before = start(&core).unwrap();
+    let revision = core.nav_revision();
+    core.edit("move link", |w, _| {
+        w.get_mut::<Transform>(link).unwrap().translation.x += 2.0;
+        Ok(())
+    })
+    .unwrap();
+    let moved = start(&core).unwrap();
+    assert!((moved - before).length() > 1.0, "{before} -> {moved}");
+    assert_ne!(core.nav_revision(), revision);
+    let arcs = core.nav_debug_geometry().unwrap();
+    assert!(
+        arcs.lines
+            .iter()
+            .any(|(a, _, _)| (*a - moved).length() < 1e-3),
+        "the link arc starts at the new place"
+    );
+    assert_eq!(core.undo().unwrap().as_deref(), Some("move link"));
+    assert!((start(&core).unwrap() - before).length() < 1e-4);
     // The bake recorded the asset path (undoable) and play mode loads the asset.
     assert!(core.dirty);
     core.start_play().unwrap();
@@ -989,4 +1094,222 @@ fn play_mode_reports_the_edited_scene_file() {
     assert!(!path.is_empty());
     assert_eq!(core.play.as_ref().unwrap().sim.state.scene_path(), path);
     core.stop_play();
+}
+
+#[test]
+fn ui_layout_helpers_compute_without_editing() {
+    use ember_runtime::core::glam::Vec2;
+    use ember_runtime::core::ui::{UiImage, UiRect};
+    use ember_runtime::ui::layout::{AnchorPreset, Rect2};
+    let (dir, mut core) = project();
+    let screen = Vec2::new(1280.0, 720.0);
+    let panel = core.create_ui(UiPreset::Panel, None).unwrap();
+    let undo = core.history.undo_len();
+    let layout = core.ui_layout(screen, 1.0);
+    let target = Rect2::from_min_size(Vec2::new(40.0, 30.0), Vec2::new(200.0, 100.0));
+    // Pure: the solved rect is returned, nothing is recorded.
+    let solved = core.ui_rect_for(&layout, panel, target).unwrap();
+    assert_eq!(core.history.undo_len(), undo);
+    assert_ne!(*core.world.get::<UiRect>(panel).unwrap(), solved);
+    core.world.insert(panel, solved).unwrap();
+    let r = core.ui_layout(screen, 1.0);
+    let sr = r.screen_rect(r.index_of(panel).unwrap());
+    assert!((sr.min - target.min).length() < 0.01 && (sr.max - target.max).length() < 0.01);
+    assert!(core.ui_rect_for(&layout, EntityId(999), target).is_err());
+    assert!(
+        core.ui_rect_for(
+            &layout,
+            panel,
+            Rect2 {
+                min: Vec2::splat(f32::INFINITY),
+                max: Vec2::ONE
+            }
+        )
+        .is_err()
+    );
+    // The anchor preset rect matches the undoable operation.
+    let layout = core.ui_layout(screen, 1.0);
+    let preview = core
+        .ui_anchor_preset_rect(&layout, panel, AnchorPreset::TopRight, true, false)
+        .unwrap();
+    assert_eq!(core.history.undo_len(), undo);
+    core.ui_anchor_preset(panel, AnchorPreset::TopRight, true, false, screen, 1.0)
+        .unwrap();
+    assert_eq!(*core.world.get::<UiRect>(panel).unwrap(), preview);
+    assert_eq!(core.history.undo_label(), Some("Anchor preset"));
+    // Hits on a precomputed layout equal the convenience method.
+    let layout = core.ui_layout(screen, 1.0);
+    let p = Vec2::new(100.0, 60.0);
+    assert_eq!(
+        core.ui_hit_in(&layout, p, false),
+        core.ui_hit(p, screen, 1.0, false)
+    );
+    assert_eq!(core.ui_hit_in(&layout, p, false), vec![panel]);
+    // Native size: computed without editing, applied only to fixed axes.
+    image::RgbaImage::from_pixel(48, 24, image::Rgba([255, 255, 255, 255]))
+        .save(dir.path().join("tile.png"))
+        .unwrap();
+    let img = core.create_ui(UiPreset::Image, None).unwrap();
+    core.edit("texture", |w, _| {
+        let mut i = w.get_mut::<UiImage>(img).unwrap();
+        i.image = "tile.png".into();
+        i.uv_rect.z = 0.5;
+        Ok(())
+    })
+    .unwrap();
+    let undo = core.history.undo_len();
+    assert_eq!(core.ui_native_size_of(img).unwrap(), Vec2::new(24.0, 24.0));
+    assert_eq!(core.history.undo_len(), undo);
+    let mut rect = UiRect {
+        anchor_min: Vec2::new(0.0, 0.5),
+        anchor_max: Vec2::new(1.0, 0.5),
+        size: Vec2::new(-10.0, 5.0),
+        ..UiRect::default()
+    };
+    apply_native_size(&mut rect, Vec2::new(24.0, 24.0));
+    assert_eq!(
+        rect.size,
+        Vec2::new(-10.0, 24.0),
+        "stretched x keeps its margins"
+    );
+    assert!(core.ui_native_size_of(panel).is_err(), "no ui_image");
+}
+
+#[test]
+fn world_canvas_layout_follows_the_given_camera() {
+    use ember_runtime::core::glam::{Mat4, Vec2};
+    use ember_runtime::renderer::CameraDesc;
+    let (_dir, mut core) = project();
+    let canvas = core.create_ui(UiPreset::WorldCanvas, None).unwrap();
+    let screen = Vec2::new(800.0, 600.0);
+    let panel = core.world.children(canvas)[0];
+    let base = core.editor_camera.desc();
+    let camera_at = |eye: Vec3| CameraDesc {
+        view: Mat4::from_translation(eye).inverse(),
+        position: eye,
+        ..base
+    };
+    let width_from = |eye: Vec3| {
+        let l = core.ui_layout_with(screen, 1.0, &camera_at(eye));
+        l.index_of(panel).map(|i| l.screen_rect(i).size().x)
+    };
+    let near = width_from(Vec3::new(0.0, 2.0, 3.0)).expect("visible");
+    let far = width_from(Vec3::new(0.0, 2.0, 12.0)).expect("visible");
+    assert!(near > far * 2.0, "closer looks bigger: {near} vs {far}");
+    let cmds = core.ui_preview_commands_with(screen, 1.0, &camera_at(Vec3::new(0.0, 2.0, 3.0)));
+    assert!(!cmds.is_empty(), "the world panel is drawn");
+}
+
+#[test]
+fn handle_solving_uses_driven_anchors() {
+    use ember_runtime::core::glam::Vec2;
+    use ember_runtime::core::ui::UiSlider;
+    use ember_runtime::ui::layout::{AnchorPreset, Rect2};
+    let (_dir, mut core) = project();
+    let screen = Vec2::new(1280.0, 720.0);
+    let slider = core.create_ui(UiPreset::Slider, None).unwrap();
+    core.edit("value", |w, _| {
+        let mut s = w.get_mut::<UiSlider>(slider).unwrap();
+        s.min = 0.0;
+        s.max = 1.0;
+        s.value = 0.5;
+        Ok(())
+    })
+    .unwrap();
+    let handle = core.world.get::<UiSlider>(slider).unwrap().handle;
+    let l = core.ui_layout(screen, 1.0);
+    let before = l.screen_rect(l.index_of(handle).unwrap());
+    let target = before.translate(Vec2::new(0.0, 3.0));
+    let rect = core.ui_rect_for(&l, handle, target).unwrap();
+    let near =
+        |a: Rect2, b: Rect2| (a.min - b.min).length() < 0.01 && (a.max - b.max).length() < 0.01;
+    let predicted = core.ui_screen_rect_for(&l, handle, &rect).unwrap();
+    assert!(near(predicted, target), "{predicted:?} vs {target:?}");
+    core.world.insert(handle, rect).unwrap();
+    let l = core.ui_layout(screen, 1.0);
+    let after = l.screen_rect(l.index_of(handle).unwrap());
+    assert!(
+        near(after, target),
+        "moved without jumping or resizing: {after:?} vs {target:?}"
+    );
+    // Presets would only change anchors the slider overrides.
+    assert!(core.ui_anchors_driven(&l, handle));
+    assert!(
+        core.ui_anchor_preset_rect(&l, handle, AnchorPreset::Center, false, false)
+            .is_err()
+    );
+    assert!(!core.ui_anchors_driven(&l, slider));
+}
+
+#[test]
+fn snapped_handle_drags_round_only_what_is_dragged() {
+    use ember_runtime::core::glam::Vec2;
+    use ember_runtime::core::ui::UiRect;
+    use ember_runtime::ui::layout::Rect2;
+    let (_dir, mut core) = project();
+    let screen = Vec2::new(1280.0, 720.0);
+    let panel = core.create_ui(UiPreset::Panel, None).unwrap();
+    core.edit("size", |w, _| {
+        let mut r = w.get_mut::<UiRect>(panel).unwrap();
+        r.anchor_min = Vec2::splat(0.5);
+        r.anchor_max = Vec2::splat(0.5);
+        r.size = Vec2::new(105.0, 33.0);
+        r.position = Vec2::new(1.0, 2.0);
+        Ok(())
+    })
+    .unwrap();
+    let l = core.ui_layout(screen, 1.0);
+    let i = l.index_of(panel).unwrap();
+    let sr = l.screen_rect(i);
+    let scale = l.canvases[l.nodes[i].canvas].scale;
+    // A snapped move rounds the position and never resizes.
+    let moved = core
+        .ui_rect_for_snapped(
+            &l,
+            panel,
+            sr.translate(Vec2::new(3.0, 6.0) * scale),
+            Some(UiSnap::Move(10.0)),
+        )
+        .unwrap();
+    assert_eq!(moved.size, Vec2::new(105.0, 33.0));
+    assert_eq!(moved.position, Vec2::new(0.0, 10.0));
+    // An unsnapped move keeps fractional sizes exactly too.
+    let free = core
+        .ui_rect_for_snapped(
+            &l,
+            panel,
+            sr.translate(Vec2::new(0.37, 0.0)),
+            Some(UiSnap::Move(0.0)),
+        )
+        .unwrap();
+    assert_eq!(free.size, Vec2::new(105.0, 33.0));
+    // Dragging the right edge snaps that edge only.
+    let local = l.nodes[i].rect;
+    let wider = Rect2 {
+        min: sr.min,
+        max: sr.max + Vec2::new(7.0 * scale, 0.0),
+    };
+    let r = core
+        .ui_rect_for_snapped(
+            &l,
+            panel,
+            wider,
+            Some(UiSnap::Edges(10.0, [false, false, true, false])),
+        )
+        .unwrap();
+    core.world.insert(panel, r).unwrap();
+    let l2 = core.ui_layout(screen, 1.0);
+    let n = l2.node(panel).unwrap();
+    let (after, parent) = (n.rect, n.parent_rect);
+    assert!(
+        (after.min - local.min).length() < 1e-3,
+        "left and top stay: {after:?} vs {local:?}"
+    );
+    assert!((after.max.y - local.max.y).abs() < 1e-3, "bottom stays");
+    let right = (after.max.x - parent.min.x) / 10.0;
+    assert!(
+        (right - right.round()).abs() < 1e-3,
+        "right edge on the grid: {after:?}"
+    );
+    assert!(after.max.x > local.max.x, "it grew");
 }

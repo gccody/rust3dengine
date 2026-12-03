@@ -9,9 +9,9 @@ dependencies. Lower layers never know about higher ones.
                 └──────┬───────┘
                        │
                 ┌──────▼────────┐
-                │ ember-runtime │  game loop, Spark bindings, animation and
-                └┬───┬───┬───┬─┬┘  navigation systems, scene renderer bridge,
-                 │   │   │   │ │   player binary, export
+                │ ember-runtime │  game loop, Spark bindings, animation,
+                └┬───┬───┬───┬─┬┘  navigation and particle systems, scene
+                 │   │   │   │ │   renderer bridge (LOD), player, export
                  │   │   │   │ └───────────────────────┬────────────────────┐
    ┌─────────────┘   │   │   └──────────────┐          │                    │
    │          ┌──────┘   └──────┐           │          │                    │
@@ -31,10 +31,10 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, debug views, GPU skinning and morph targets; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, debug views, GPU skinning and morph targets, instanced particle billboards; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
-| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), `SceneRenderer`, gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
+| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
 ## Data flow of one frame (`Simulation::frame`)
@@ -69,7 +69,8 @@ dependencies. Lower layers never know about higher ones.
    despawned.
 4b. Script messages (`send`/`broadcast`, queued since the last delivery) are
    delivered to `on_message` handlers in send order, within a per-frame
-   budget (`ember_runtime::messages`); if any handler ran, a second lifecycle
+   budget (`ember_runtime::messages`); messages to inactive entities are
+   dropped like every other hook; if any handler ran, a second lifecycle
    pass applies the spawns and destructions it caused.
 5. Animation (`animation::update`): every `Animator` advances by `dt` (entity-id
    order), crossed event markers call `on_animation_event(name)`, root motion
@@ -77,7 +78,10 @@ dependencies. Lower layers never know about higher ones.
    into the bound entities' `Transform`s and `MorphWeights`; then
    `on_late_update(dt)` runs for every script and a lifecycle pass settles
    entities spawned or destroyed by those hooks.
-6. Global transforms recomputed; audio listener and entity voices follow
+6. Global transforms recomputed; particle emitters advance
+   (`particles::ParticleSystem::update`, entity-id order, active entities
+   only; game time, or real time for `unscaled_time` emitters) so particles
+   spawn where their emitters end the frame; audio listener and entity voices follow
    their entities, pausable buses pause when the time scale is 0 (or the
    host pauses), and the audio system advances by real time.
 6b. UI output (`ui::end_frame`): the layout is recomputed from the final
@@ -100,6 +104,9 @@ until the hook is resumed, and the remaining steps then run exactly as they
 would have. Work done on behalf of the editor while paused (destroying an
 entity, global initializers, hot-reload migration) runs to completion
 without pausing; script reloads wait for the paused frame to finish.
+Particles advance at the end of a frame, so they freeze while it is
+paused, and `Simulation::absorb_paused_input` leaves a paused frame's
+input alone (the rest of the frame still sees its keys and text).
 
 The window host (player) runs around `Simulation::frame`: before it, it
 polls gamepads and sets the logical `screen_size` and `scale_factor`; after
@@ -135,17 +142,35 @@ hooks and resume without a second `on_start`.
   preferences document, behind a `SaveBackend`: files in the per-user data
   directory (`userdata.rs`, keyed by the manifest's `identifier`/`name`) for
   the player, an in-memory store for tests and editor play mode. Files carry
-  a version, length and checksum; older versions are migrated on load.
+  a version, length and checksum; older versions are migrated on load. Slot
+  names are case-insensitive; every commit keeps the previous version as a
+  `.sav.bak` backup that a damaged slot falls back to; `SaveSystem`
+  (`save/system.rs`) adds background commits on one writer thread (ordered,
+  joined on exit), slot summaries (metadata, timestamp, schema version) for
+  load screens, and the documented schema-version migration pattern.
 * **Atomic writes** (`fsutil.rs`): every file the engine saves — scenes,
   scripts and assets written by the editor, the project manifest, `.pak`
   bundles, saves, crash reports — is written to a temporary file in the same
   directory, `fsync`ed and renamed over the target.
 * **Player hygiene**: no console window on Windows release builds; logs go
-  to stderr and to a rotating `logs/player.log` (last 5 runs); a panic hook
-  writes `crashes/crash-<time>-<pid>.txt` with the message, location,
-  backtrace and versions; `surface_recovery::SurfaceRecovery` escalates from
-  reconfiguring a lost swapchain to recreating the surface and finally the
-  GPU device, and wgpu errors are logged instead of panicking.
+  to stderr and to a rotating `logs/player.log` (last 5 runs, 16 MiB per
+  run, then errors only); a panic hook writes
+  `crashes/crash-<time>-<pid>.txt` with the message, location, backtrace and
+  versions, with build-machine, cargo-home, target-directory and
+  home-directory paths scrubbed (`tools/build_dist.py` additionally builds
+  distribution binaries with `--remap-path-prefix`);
+  `surface_recovery::SurfaceRecovery` escalates on wall-clock time with
+  exponential backoff from reconfiguring a lost swapchain to recreating the
+  surface and the GPU device (retried while the window stays open) and gives
+  up only after 20 s spent actually retrying (gaps such as sleep or a
+  minimized window do not count) and enough recovery steps; device losses
+  are limited per 10 minutes; wgpu errors are logged
+  instead of panicking. Frames are paced (`frame_pacing`: the game's frame
+  cap, a background rate while unfocused, 10 fps while minimized, occluded
+  or after several acquires in a row without a frame) by
+  sleeping until the next deadline, and the input method (IME) is enabled
+  only while text is typed (`text_input`). Exporting writes a missing
+  save `identifier` into the manifest so renaming the game keeps saves.
 * **HiDPI**: HUD coordinates, `ui.screen_size()` and the mouse position are
   logical pixels; the player scales HUD commands by the window's scale
   factor when rendering.
@@ -224,6 +249,36 @@ counting-allocator test enforces it). Known limits:
   the next play session (`Animations::reload_assets` drops the cache), while
   the editor's preview cache reloads when the file changes. A model is parsed
   separately by the renderer, the clip library and model instantiation.
+
+## Particles and level of detail
+
+Particles are simulated on the CPU in `ember-runtime/src/particles.rs` and
+only drawn by the renderer, which receives plain `ParticleInstance` slices
+(no ECS knowledge). The `particle_emitter` component is authored data; each
+emitter's live particles, random generator and cycle clock live in a
+runtime-only `ParticleState` ECS component that the scene format does not
+know, so saves never capture particles, play mode starts clean from the
+scene snapshot, and the `SceneRenderer` finds them during extraction without
+any extra plumbing. Randomness is a seeded xorshift per emitter (the seed
+defaults to the entity id), and emitters advance in entity-id order, so runs
+are reproducible for the same sequence of frame times (fixed stepping such as
+`play.step` or the editor's preview step; real-time frames vary). Each
+emitter's pool grows on demand up to `max_particles` and keeps its capacity,
+so the steady-state update and extraction do not allocate (a
+counting-allocator test enforces it), and the work of one update is bounded
+whatever the settings or the step (births older than the longest lifetime are
+skipped, at most `max_particles` spawns are attempted per step). The editor
+owns a second, preview `ParticleSystem` that plays every emitter in the
+edited world.
+
+Level of detail is selected in `SceneRenderer::extract` from the view's
+camera (`ember-runtime/src/lod.rs` measures screen size; `ember_core::Lod::select`
+decides with hysteresis remembered per entity and view), so the renderer only
+ever sees the chosen mesh. The editor's level preview is a transient override
+handed to `SceneRenderer::set_lod_overrides`, never component data. glTF models
+with `<name>_LOD<n>` siblings become one entity with a `lod` component at
+import. Status of the parity checklist items "particles/VFX" and
+"LOD": done (see `renderer.md` for the component fields and limitations).
 
 ## Navigation
 
@@ -331,11 +386,18 @@ is renumbered, instantiated or duplicated.
 apply, revert, unpack, prefab edit mode) in one undo step; steps carry the
 prefab files they wrote (`history::FileChange`), so undo restores the scene
 and its prefabs together; an asset rename records the moved files and the
-rewritten references the same way, so undoing it moves the file back.
-`prefab.create` never replaces an existing file unless asked to
-(`overwrite`). Prefab files changed outside the editor update
-their instances when assets are polled (and clear the undo history, whose
-steps no longer match).
+rewritten references the same way, so undoing it moves the file back
+(and the editor follows the move: undoing the rename of the open scene
+puts its path back). `prefab.create` never replaces an existing file unless
+asked to (`overwrite`). Prefab files changed outside the editor update
+their instances when assets are polled, as one undo step on top of the
+kept history. Undo never touches the file (it belongs to whoever changed
+it): instances restored as built from an older version of their prefab
+(by undoing the reload or a step before it) are rebased onto the current
+version, with what they show recorded as overrides
+(`PrefabCache::rebase_instances`), so what the editor shows is what the
+scene saves and reopens; redoing the reload returns to the file's
+version.
 
 **Runtime scene switches** (`ember_runtime::scene_manager`) are two-phase.
 *Prepare* (fallible, no side effects) parses the file, builds the world and
@@ -365,6 +427,25 @@ the new world does not use. `Simulation::poll_asset_changes` reloads scripts,
 sound clips, script-spawned models and prefabs; the player calls it twice a
 second and the editor through `EditorCore::poll_asset_changes`. Sources
 without modification times (packed games) never report changes.
+
+**Level design tools.** Vertex and surface snapping work on CPU copies of
+the meshes (the physics crate's glTF/primitive loader, cached per mesh
+source in `EditorCore` and dropped when a model file changes), not on the
+GPU, so the same operations run headless over RPC (`level.*`) and in the
+viewport. The math (ray–triangle tests, screen-space vertex picking,
+surface placement, rigid group moves, step halving) lives in
+`ember_editor::snapping` as pure functions. Parametric blockout pieces are
+a root with the `blockout` component whose children tagged `blockout_part`
+are generated from its parameters (`ember_editor::core::blockout`);
+regenerating reuses the parts, so their materials, colliders and ids
+survive a parameter change, and things parented to a part that goes away
+move to the piece. Every edit that adds or changes a `blockout` component
+rebuilds its parts in the same undo step (`EditorCore::edit` and long
+edits); pieces that cannot be rebuilt (members of linked prefab
+instances) keep their parameters. Moves made by snapping turn the local
+rotation (`snapping::turned_local_rotation`) instead of rebuilding it from
+a decomposed world matrix, so mirrored objects and children of
+non-uniformly scaled parents keep their orientation.
 
 ## Ownership & borrowing model
 

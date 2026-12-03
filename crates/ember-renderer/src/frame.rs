@@ -692,6 +692,10 @@ pub struct FrameDesc<'a> {
     /// Seconds since the previous frame of this view, used by eye adaptation. Zero (or
     /// anything not finite and positive) adapts instantly, as screenshots need.
     pub delta_time: f32,
+    /// Particle systems drawn as camera-facing billboards (see [`crate::particles`]).
+    pub particle_batches: &'a [crate::particles::ParticleBatch],
+    /// The particles the batches refer to.
+    pub particles: &'a [crate::particles::ParticleInstance],
 }
 
 impl<'a> FrameDesc<'a> {
@@ -711,6 +715,8 @@ impl<'a> FrameDesc<'a> {
             morph_weights: &[],
             debug_view: DebugView::Lit,
             delta_time: 0.0,
+            particle_batches: &[],
+            particles: &[],
         }
     }
 }

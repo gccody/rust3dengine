@@ -19,8 +19,10 @@ use ember_runtime::renderer::{CameraDesc, DebugLine};
 
 use super::commands::{self, Command};
 use super::icons;
+use super::level_tools;
 use super::state::{Action, Marquee, UiState};
 use super::theme::{self, PALETTE};
+use super::ui_tools;
 use super::widgets;
 use crate::camera::{screen_ray, world_to_screen};
 use crate::core::EditorCore;
@@ -37,6 +39,26 @@ fn map_egui_key(k: egui::Key) -> Option<Key> {
     }
 }
 
+/// Hands keyboard and mouse to the running game. The cursor position is
+/// forgotten first: the pointer has moved while the editor had input, and
+/// counting that jump as motion would kick mouse-look cameras.
+pub fn capture_game_input(core: &mut EditorCore, ui: &mut UiState) {
+    ui.game_input = true;
+    if let Some(play) = &mut core.play {
+        play.sim.state.input.forget_mouse_position();
+    }
+}
+
+/// Takes keyboard and mouse back from the game: held keys and buttons are
+/// released (so the game does not see them stuck) and the cursor position
+/// is forgotten, like [`capture_game_input`].
+pub fn release_game_input(core: &mut EditorCore, ui: &mut UiState) {
+    ui.game_input = false;
+    if let Some(play) = &mut core.play {
+        play.sim.state.input.reset();
+    }
+}
+
 fn forward_game_input(
     ctx: &egui::Context,
     core: &mut EditorCore,
@@ -47,6 +69,7 @@ fn forward_game_input(
     let game_scale = ui.game_scale.max(0.25);
     let locked = play.sim.state.cursor_locked;
     let input = &mut play.sim.state.input;
+    let mut release = false;
     ctx.input(|i| {
         for e in &i.events {
             match e {
@@ -57,8 +80,7 @@ fn forward_game_input(
                     ..
                 } if !repeat => {
                     if *key == egui::Key::Escape && i.modifiers.shift {
-                        ui.game_input = false;
-                        input.reset();
+                        release = true;
                         continue;
                     }
                     if let Some(k) = map_egui_key(*key) {
@@ -115,8 +137,14 @@ fn forward_game_input(
             } else {
                 input.set_mouse_position(pos);
             }
+        } else {
+            // The pointer left the window: re-entering elsewhere is not motion.
+            input.forget_mouse_position();
         }
     });
+    if release {
+        release_game_input(core, ui);
+    }
 }
 
 /// Menu label of a render mode.
@@ -194,7 +222,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if playing && ui.game_input {
         forward_game_input(&ctx, core, ui, rect);
         if response.clicked_elsewhere() {
-            ui.game_input = false;
+            release_game_input(core, ui);
         }
         badge(
             &painter,
@@ -209,7 +237,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     if playing && ui.view.game_camera && response.clicked_by(egui::PointerButton::Primary) {
-        ui.game_input = true;
+        capture_game_input(core, ui);
         return;
     }
 
@@ -278,8 +306,25 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         );
     }
 
-    // ---- Gizmo (edit mode only).
+    // ---- Navmesh fill (lines come from `overlay_lines` through the renderer).
     let cam = core.editor_camera.desc();
+    if super::nav_tools::overlay_visible(core, ui) {
+        // Once per frame; the renderer's overlay lines read the same cache.
+        super::nav_tools::refresh(core, &mut ui.nav_tools, std::time::Instant::now());
+        super::nav_tools::paint_fill(&painter, &mut ui.nav_tools, &cam, rect);
+    }
+
+    // ---- Game UI laid out for this view (edit mode): handles and click picking. The
+    // preview's layout is reused while it fits (see `ui_tools::ViewLayout`).
+    let ui_map = ui_tools::ViewMap::new(rect, ui.viewport_pixels, ui.game_scale);
+    ui.ui_tools.map = Some(ui_map);
+    if playing && ui.ui_tools.drag.is_some() {
+        ui.ui_tools.finish_drag(core);
+    }
+    let mut ui_view = (!playing && ui_tools::layout_needed(core))
+        .then(|| ui.ui_tools.take_view(core, ui_map, &cam));
+
+    // ---- Gizmo (edit mode only). UI elements get rect handles instead.
     let roots = if playing {
         Vec::new()
     } else {
@@ -292,25 +337,29 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let gizmo = if playing {
         None
     } else {
-        primary_id.filter(|id| core.world.contains(*id)).map(|id| {
-            let g = core.world.global_transform(id).to_transform();
-            (
-                id,
-                Gizmo::with_space(
-                    ui.gizmo_mode,
-                    ui.gizmo_space,
-                    g.translation,
-                    g.rotation,
-                    &cam,
-                    size,
+        primary_id
+            .filter(|id| core.world.contains(*id) && !ui_tools::is_ui_element(&core.world, *id))
+            .map(|id| {
+                let g = core.world.global_transform(id).to_transform();
+                (
+                    id,
+                    Gizmo::with_space(
+                        ui.gizmo_mode,
+                        ui.gizmo_space,
+                        g.translation,
+                        g.rotation,
+                        &cam,
+                        size,
+                    )
+                    .with_bounds(ui.primary_bounds.map(|(min, max)| {
+                        GizmoBounds {
+                            min,
+                            max,
+                            scale: g.scale,
+                        }
+                    })),
                 )
-                .with_bounds(ui.primary_bounds.map(|(min, max)| GizmoBounds {
-                    min,
-                    max,
-                    scale: g.scale,
-                })),
-            )
-        })
+            })
     };
     let pointer = response
         .hover_pos()
@@ -328,6 +377,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // pixels and may already be off a thin axis line.
     let (press_origin, pressed_now) =
         ctx.input(|i| (i.pointer.press_origin(), i.pointer.primary_pressed()));
+    let ui_busy = match &ui_view {
+        Some(v) if ui.drag.is_none() && ui.marquee.is_none() => {
+            let input = ui_tools::ViewInput {
+                response: &response,
+                pointer,
+                press_origin,
+                modifiers,
+                primary_down: primary,
+                snap: ui.snap || modifiers.command,
+            };
+            ui_tools::viewport_tools(&painter, core, ui, &v.layout, &ui_map, &input)
+        }
+        _ => false,
+    };
+    if ui_busy {
+        ui.hovered_axis = None;
+    }
     if pressed_now && response.hovered() {
         ui.press_axis = ui.hovered_axis;
         // Clicking the scene takes keyboard focus away from text fields and
@@ -342,13 +408,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         rotate_degrees: ui.prefs.snap_rotate,
         scale: ui.prefs.snap_scale,
     };
+    // Hold V: vertex snapping (see `level_tools`). A press anywhere then
+    // drags the selection by the vertex the hover marker shows.
+    let vertex_key = !modifiers.command
+        && ctx.memory(|m| m.focused().is_none())
+        && ctx.input(|i| i.key_down(egui::Key::V));
+    let vertex_grab = level_tools::starts_vertex_drag(vertex_key, ui.gizmo_mode, gizmo.is_some());
+    let grab_axis = if vertex_grab {
+        Some(Axis::Center)
+    } else {
+        ui.press_axis.or(ui.hovered_axis)
+    };
     if response.drag_started_by(egui::PointerButton::Primary)
         && !modifiers.alt
-        && let (Some((pid, g)), Some(axis), Some(p)) = (
-            gizmo,
-            ui.press_axis.or(ui.hovered_axis),
-            press_origin.or(pointer),
-        )
+        && let (Some((pid, g)), Some(axis), Some(p)) = (gizmo, grab_axis, press_origin.or(pointer))
     {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
@@ -399,22 +472,33 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 GizmoMode::Resize => "Resize",
             };
             core.begin_edit(label);
+            let dragged: Vec<EntityId> = drags.iter().map(|(_, id)| *id).collect();
+            if vertex_grab {
+                level_tools::begin_vertex_drag(core, ui, &dragged, &cam, size, lp);
+            } else {
+                level_tools::begin_drag(core, ui, &dragged);
+            }
             ui.drag = Some(drags);
         }
     }
     if ui.drag.is_some() && (playing || !core.is_editing()) {
         ui.drag = None;
+        level_tools::end_drag(ui);
         core.end_edit();
     }
+    level_tools::hover_marker(core, ui, &cam, size, pointer.map(to_local), vertex_key);
     // Apply only while the button is down: on the release frame modifiers
     // (Ctrl for snapping) may already be up, which would un-snap the result.
-    if primary && let (Some(drags), Some(p)) = (&ui.drag, pointer) {
+    if primary && let (Some(drags), Some(p)) = (ui.drag.clone(), pointer) {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
         if let Some((first, pid)) = drags.first()
             && core.world.contains(*pid)
         {
-            let new_primary = first.update(ray, lp, snap);
+            // Vertex and surface snapping override the gizmo's own motion.
+            let new_primary =
+                level_tools::drag_override(core, ui, &drags, ray, lp, &cam, size, vertex_key)
+                    .unwrap_or_else(|| first.update(ray, lp, snap));
             let start_world = Transform::from_affine(&first.start_world);
             // World-space change of the primary, applied to the others.
             let new_world = Transform::from_affine(&(first.parent_world * new_primary.to_affine()));
@@ -429,10 +513,24 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let mut t = dr.start_local;
                 match ui.gizmo_mode {
                     GizmoMode::Translate => {
+                        // The group moves rigidly (a surface-aligned move
+                        // also turns it around the primary).
                         let w = Transform::from_affine(&dr.start_world);
-                        let target = w.translation + dpos;
-                        let local_pos = dr.parent_world.inverse().transform_point3(target);
-                        t.translation = local_pos;
+                        let (target, _) = crate::snapping::rigid_follow(
+                            w.translation,
+                            w.rotation,
+                            start_world.translation,
+                            new_world.translation,
+                            drot,
+                        );
+                        t.translation = dr.parent_world.inverse().transform_point3(target);
+                        let parent_rot =
+                            crate::core::orientation(&core.world, core.world.parent(*id));
+                        t.rotation = crate::snapping::turned_local_rotation(
+                            dr.start_local.rotation,
+                            parent_rot,
+                            drot,
+                        );
                     }
                     GizmoMode::Rotate => {
                         let w = Transform::from_affine(&dr.start_world);
@@ -480,6 +578,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if ui.drag.is_some() && !primary {
         ui.drag = None;
+        level_tools::end_drag(ui);
         core.end_edit();
     }
     if !primary && ui.drag.is_none() {
@@ -503,7 +602,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !modifiers.alt
         && let Some(p) = pointer
     {
-        if let Some(id) = hovered_icon {
+        let ui_hit = if ui.view.game_ui && !playing {
+            let v = match ui_view.take() {
+                Some(v) => v,
+                None => ui.ui_tools.take_view(core, ui_map, &cam),
+            };
+            let hit = ui_tools::pick(
+                core.active_world(),
+                &v.layout,
+                ui_map.to_px(p),
+                core.selection.ids(),
+            );
+            ui_view = Some(v);
+            hit
+        } else {
+            None
+        };
+        if let Some(id) = hovered_icon.or(ui_hit) {
             if modifiers.command || modifiers.shift {
                 core.selection.toggle(id);
             } else {
@@ -521,6 +636,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if response.drag_started_by(egui::PointerButton::Primary)
         && ui.drag.is_none()
         && ui.press_axis.is_none()
+        && !ui_busy
+        && ui.ui_tools.drag.is_none()
         && !modifiers.alt
         && let Some(p) = press_origin.or(pointer)
     {
@@ -553,6 +670,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if let Some((_, g)) = &gizmo {
         draw_gizmo(&painter, ui, g, &cam, size, rect);
     }
+    level_tools::draw_marker(&painter, ui, &cam, size, rect);
 
     // ---- Asset drop target.
     if let Some(path) = ui.dragging_asset.clone()
@@ -611,6 +729,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             &format!("{}  Click to control the game", icons::CURSOR_CLICK),
             PALETTE.accent,
         );
+    }
+    if let Some(v) = ui_view {
+        ui.ui_tools.view = Some(v);
+    }
+    if !playing {
+        ui_tools::overlay(&ctx, core, ui, rect);
     }
     overlays(u, core, ui, rect);
     let _ = flying;
@@ -903,6 +1027,26 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                             ui.prefs_dirty = true;
                         }
                     });
+                    snap_step_field(a, ui);
+                    a.separator();
+                    let surface = widgets::icon_toggle(
+                        a,
+                        ui.prefs.surface_snap,
+                        icons::STACK_SIMPLE,
+                        "Surface snapping: dragging the move tool's centre handle places the selection on the surface under the cursor. Right-click for options. Hold V and drag from the highlighted vertex to snap it onto the vertex under the cursor.",
+                    );
+                    if surface.clicked() {
+                        commands::run(Command::ToggleSurfaceSnap, &ctx, core, ui);
+                    }
+                    surface.context_menu(|m| {
+                        m.label(RichText::new("Surface snapping").strong());
+                        if m.checkbox(&mut ui.prefs.surface_snap, "Enabled").changed()
+                            | m.checkbox(&mut ui.prefs.surface_align, "Align to surface normal")
+                                .changed()
+                        {
+                            ui.prefs_dirty = true;
+                        }
+                    });
                 });
             });
         });
@@ -919,6 +1063,8 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                         m.checkbox(&mut ui.view.icons, "Light, camera and sound icons");
                         m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
                         m.checkbox(&mut ui.view.stats, "Statistics");
+                        m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
+                        m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
                         m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
                         m.separator();
                         m.label(
@@ -980,6 +1126,32 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
     stats_overlay(&ctx, core, ui, rect);
 }
 
+/// The typed snap step of the active tool (`[` / `]` halve and double it).
+fn snap_step_field(a: &mut Ui, ui: &mut UiState) {
+    let (mut v, max, unit) = level_tools::active_step(ui);
+    let tip = format!(
+        "Snap step of the {} tool ({unit}). Click to type; drag to change. [ halves, ] doubles.",
+        match ui.gizmo_mode {
+            GizmoMode::Translate => "move",
+            GizmoMode::Rotate => "rotate",
+            GizmoMode::Scale => "scale",
+            GizmoMode::Resize => "resize",
+        }
+    );
+    let resp = a
+        .add(
+            egui::DragValue::new(&mut v)
+                .range(crate::snapping::MIN_SNAP_STEP..=max)
+                .speed(0.01)
+                .max_decimals(3)
+                .suffix(unit),
+        )
+        .on_hover_text(tip);
+    if resp.changed() {
+        level_tools::set_active_step(ui, v);
+    }
+}
+
 fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rect) {
     if ui.view.stats {
         let world = core.active_world();
@@ -1012,7 +1184,8 @@ fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rec
     }
 }
 
-fn overlay_frame() -> egui::Frame {
+/// The frame of the floating scene-view toolbars.
+pub(super) fn overlay_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(0x1f, 0x20, 0x24, 225))
         .stroke(Stroke::new(1.0, PALETTE.border))
@@ -1429,6 +1602,36 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regaining_game_input_does_not_jump_the_camera() {
+        let dir = tempfile::tempdir().unwrap();
+        ember_runtime::core::project::create_project(dir.path(), "Look").unwrap();
+        let mut core = EditorCore::open(dir.path(), false).unwrap();
+        core.set_audio_enabled(false);
+        core.start_play().unwrap();
+        let mut ui = UiState::default();
+        capture_game_input(&mut core, &mut ui);
+        assert!(ui.game_input);
+        fn input(core: &mut EditorCore) -> &mut ember_runtime::core::input::InputState {
+            &mut core.play.as_mut().unwrap().sim.state.input
+        }
+        input(&mut core).set_mouse_position(Vec2::new(10.0, 10.0));
+        input(&mut core).press_key(Key::W);
+        input(&mut core).end_frame();
+        release_game_input(&mut core, &mut ui);
+        assert!(!ui.game_input);
+        assert!(input(&mut core).keys_down().is_empty(), "keys released");
+        input(&mut core).end_frame();
+        capture_game_input(&mut core, &mut ui);
+        input(&mut core).set_mouse_position(Vec2::new(900.0, 400.0));
+        assert_eq!(input(&mut core).mouse_delta(), Vec2::ZERO);
+        // Capturing again without a release forgets the position too.
+        input(&mut core).end_frame();
+        capture_game_input(&mut core, &mut ui);
+        input(&mut core).set_mouse_position(Vec2::new(5.0, 5.0));
+        assert_eq!(input(&mut core).mouse_delta(), Vec2::ZERO);
+    }
 
     #[test]
     fn every_render_mode_has_a_distinct_label() {

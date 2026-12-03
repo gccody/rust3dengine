@@ -290,3 +290,13 @@ pub const WAVEFORM: &str = "\u{E802}";
 pub const POLYGON: &str = "\u{E6D0}";
 /// Phosphor `planet`.
 pub const PLANET: &str = "\u{E652}";
+/// Phosphor `arrow_down`.
+pub const ARROW_DOWN: &str = "\u{E03E}";
+/// Phosphor `text_aa` (match case).
+pub const TEXT_AA: &str = "\u{E6EE}";
+/// Phosphor `caret_up`.
+pub const CARET_UP: &str = "\u{E13C}";
+/// Phosphor `play_circle`.
+pub const PLAY_CIRCLE: &str = "\u{E3D2}";
+/// Phosphor `stop_circle`.
+pub const STOP_CIRCLE: &str = "\u{E46E}";

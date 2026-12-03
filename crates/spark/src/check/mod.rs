@@ -20,6 +20,9 @@
 mod data;
 mod decl;
 mod pattern;
+mod probe;
+
+pub(crate) use probe::probe_members;
 
 use crate::ast::{
     AssignOp, BinaryOp, Block, Expr, ExprKind, FnDecl, ForIter, GlobalDecl, Ident, Item, Stmt,
@@ -223,6 +226,8 @@ struct Checker<'r, C> {
     const_context: bool,
     /// Inside a method that is not `mut fn` (for the `this` hint).
     in_method: Option<bool>,
+    /// Member probe for tooling ([`crate::probe`]); `None` when compiling.
+    probe: Option<probe::Probe>,
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -309,6 +314,7 @@ impl<'r, C> Checker<'r, C> {
             fn_name: String::new(),
             const_context: false,
             in_method: None,
+            probe: None,
         }
     }
 
@@ -1798,12 +1804,18 @@ impl<'r, C> Checker<'r, C> {
     /// enum variants (`State.Idle`) and imported constants (`util.MAX`).
     fn check_field(&mut self, object: &Expr, field: &Ident, span: Span) -> TExpr {
         if let Some(res) = self.static_path(object) {
+            if self.probe.is_some() {
+                self.probe_static(&res, &expr_display(object), field.span);
+            }
             return self.check_static_member(res, object, field, span);
         }
         if let ExprKind::Ident(name) = &object.kind
             && self.is_module(name)
             && !self.is_variable(name)
         {
+            if self.probe.is_some() {
+                self.probe_module(name, field.span);
+            }
             self.error(
                 format!(
                     "`{name}` is a module; module members must be called, e.g. `{name}.{}()`",
@@ -1816,6 +1828,9 @@ impl<'r, C> Checker<'r, C> {
         let obj = self.check_expr(object, None);
         if obj.is_error() {
             return obj;
+        }
+        if self.probe.is_some() {
+            self.probe_value(&obj.ty, field.span);
         }
         let mk = |kind, ty| TExpr { kind, ty, span };
         if let Some(comp) = builtins::component_index(&obj.ty, &field.name) {
@@ -2311,12 +2326,21 @@ impl<'r, C> Checker<'r, C> {
     ) -> TExpr {
         // `util.lerp(...)`, `State.Hit(...)`, `util.State.Hit(...)`.
         if let Some(res) = self.static_path(receiver) {
+            if self.probe.is_some() {
+                self.probe_static(&res, &expr_display(receiver), method.span);
+            }
             return self.check_static_call(res, receiver, method, args, span);
         }
         // Module calls: `math.sin(x)`, `input.key_down("W")`.
         if let ExprKind::Ident(module) = &receiver.kind
             && !self.is_variable(module)
         {
+            if self.probe.is_some()
+                && (builtins::BUILTIN_MODULES.contains(&module.as_str())
+                    || self.host_modules.contains(module.as_str()))
+            {
+                self.probe_module(module, method.span);
+            }
             if builtins::BUILTIN_MODULES.contains(&module.as_str()) {
                 return self.check_builtin_module_call(module, method, args, span);
             }
@@ -2375,6 +2399,9 @@ impl<'r, C> Checker<'r, C> {
             }
             return TExpr::error(span);
         }
+        if self.probe.is_some() {
+            self.probe_value(&recv.ty, method.span);
+        }
         if let Some(m) = self.lookup_method(&recv.ty, &method.name) {
             return self.check_user_method_call(m, recv, receiver, method, args, span);
         }
@@ -2420,7 +2447,14 @@ impl<'r, C> Checker<'r, C> {
             );
         } else {
             let mut cands: Vec<&str> = self.reg.member_names(&recv.ty);
-            cands.extend(builtins::method_names(&recv.ty));
+            // The name lists cover every element type (`join` is listed for
+            // all arrays); suggest only methods this receiver has.
+            cands.extend(
+                builtins::method_names(&recv.ty)
+                    .iter()
+                    .copied()
+                    .filter(|n| builtins::method(&recv.ty, n).is_some()),
+            );
             let user = self.method_names(&recv.ty);
             cands.extend(user.iter().map(String::as_str));
             let suggestion = did_you_mean(&method.name, cands);
@@ -2573,6 +2607,16 @@ impl<'r, C> Checker<'r, C> {
         self.variant_ctors.push((Rc::clone(e), tag));
         self.ctor_index.insert(key, i);
         i
+    }
+}
+
+/// The source spelling of a static path (`util`, `util.State`) for probe
+/// results.
+fn expr_display(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Field { object, field } => format!("{}.{}", expr_display(object), field.name),
+        _ => String::new(),
     }
 }
 

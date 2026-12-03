@@ -11,7 +11,7 @@
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use ember_runtime::core::{
     AudioListener, AudioSource, Camera, Collider, DirectionalLight, EntityId, MeshRenderer,
-    MeshSource, PointLight, Primitive, RigidBody, Script, World,
+    MeshSource, ParticleEmitter, PointLight, Primitive, RigidBody, Script, World,
 };
 
 use super::commands::{self, create_menu};
@@ -36,12 +36,16 @@ struct Row {
     context: Option<String>,
 }
 
-/// Where a dragged entity would land.
+/// Where dragged entities would land.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Drop {
+pub enum Drop {
+    /// Above this entity, as its sibling.
     Before(EntityId),
+    /// Below this entity, as its sibling.
     After(EntityId),
+    /// As the last children of this entity.
     Inside(EntityId),
+    /// At the end of the scene roots.
     Root,
 }
 
@@ -53,6 +57,8 @@ pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
         icons::SUN
     } else if world.has::<PointLight>(id) {
         icons::LIGHTBULB
+    } else if world.has::<ParticleEmitter>(id) {
+        icons::FIRE
     } else if let Some(m) = world.get::<MeshRenderer>(id) {
         match &m.mesh {
             MeshSource::Primitive(Primitive::Sphere) => icons::SPHERE,
@@ -70,6 +76,10 @@ pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
         icons::ATOM
     } else if world.has::<Script>(id) {
         icons::CODE
+    } else if let Some(icon) =
+        super::ui_tools::entity_icon(world, id).or_else(|| super::nav_tools::entity_icon(world, id))
+    {
+        icon
     } else {
         icons::CROSSHAIR
     }
@@ -80,6 +90,8 @@ fn icon_color(world: &World, id: EntityId) -> Color32 {
         Color32::from_rgb(0x8f, 0xb8, 0xf0)
     } else if world.has::<DirectionalLight>(id) || world.has::<PointLight>(id) {
         Color32::from_rgb(0xf0, 0xcf, 0x6a)
+    } else if world.has::<ParticleEmitter>(id) {
+        Color32::from_rgb(0xf0, 0x9a, 0x5a)
     } else if world.has::<MeshRenderer>(id) {
         Color32::from_rgb(0x9c, 0xc8, 0xb4)
     } else if world.has::<AudioSource>(id) || world.has::<AudioListener>(id) {
@@ -607,12 +619,7 @@ fn draw_row(
 
     // Drag start.
     if resp.drag_started() && !renaming_this {
-        let ids = if core.selection.contains(id) {
-            core.selection.roots(core.active_world())
-        } else {
-            vec![id]
-        };
-        ui.hierarchy.dragging = Some(ids);
+        ui.hierarchy.dragging = Some(drag_payload(core, id));
     }
     // Drop target under the pointer.
     if let Some(dragged) = dragging
@@ -630,10 +637,7 @@ fn draw_row(
         } else {
             Drop::Inside(id)
         };
-        let valid = dragged
-            .iter()
-            .all(|&d| !is_ancestor(core.active_world(), d, id));
-        if valid {
+        if drop_allowed(core.active_world(), dragged, id) {
             out.drop = Some(drop);
             let line_x = name_x - 20.0;
             match drop {
@@ -695,9 +699,47 @@ fn is_ancestor(world: &World, maybe_ancestor: EntityId, id: EntityId) -> bool {
     false
 }
 
-fn apply_drop(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], target: Drop) {
+/// The entities a drag starting on `id` moves: the whole selection (its
+/// roots, in hierarchy order) when `id` is selected, otherwise just `id`.
+pub fn drag_payload(core: &EditorCore, id: EntityId) -> Vec<EntityId> {
+    if !core.selection.contains(id) {
+        return vec![id];
+    }
     let world = core.active_world();
-    let (parent, index) = match target {
+    let mut ids = core.selection.roots(world);
+    let order = display_order(world);
+    ids.sort_by_key(|e| order.get(e).copied().unwrap_or(usize::MAX));
+    ids
+}
+
+/// Position of every entity in the (fully expanded) hierarchy.
+fn display_order(world: &World) -> std::collections::HashMap<EntityId, usize> {
+    let mut out = std::collections::HashMap::new();
+    let mut stack: Vec<EntityId> = world.roots_ordered();
+    stack.reverse();
+    while let Some(e) = stack.pop() {
+        out.insert(e, out.len());
+        let mut kids = world.children_ordered(e);
+        kids.reverse();
+        stack.extend(kids);
+    }
+    out
+}
+
+/// Can `dragged` be dropped onto (next to or into) `target`? Not onto one
+/// of themselves or their descendants.
+pub fn drop_allowed(world: &World, dragged: &[EntityId], target: EntityId) -> bool {
+    dragged.iter().all(|&d| !is_ancestor(world, d, target))
+}
+
+/// The new parent and sibling index (counting the siblings that stay) for
+/// dropping `ids` at `target`.
+pub fn drop_plan(
+    world: &World,
+    ids: &[EntityId],
+    target: Drop,
+) -> (Option<EntityId>, Option<usize>) {
+    match target {
         Drop::Root => (None, None),
         Drop::Inside(p) => (Some(p), None),
         Drop::Before(t) | Drop::After(t) => {
@@ -720,12 +762,26 @@ fn apply_drop(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], target:
             };
             (parent, Some(pos))
         }
-    };
+    }
+}
+
+/// Moves `ids` to `target` as one undo step.
+pub fn apply_drop(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], target: Drop) {
+    if let Drop::Before(t) | Drop::After(t) | Drop::Inside(t) = target
+        && !drop_allowed(core.active_world(), ids, t)
+    {
+        ui.error("Cannot move entities into themselves");
+        return;
+    }
+    let (parent, index) = drop_plan(core.active_world(), ids, target);
     if let Some(p) = parent {
         ui.hierarchy.collapsed.remove(&p);
     }
     let r = core.move_entities(ids, parent, index);
-    ui.report(r, |_| String::new());
+    ui.report(r, |_| match ids.len() {
+        1 => String::new(),
+        n => format!("Moved {n} entities"),
+    });
 }
 
 /// The entity context menu (also used by the viewport).
@@ -777,7 +833,7 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
     {
         ui.dialog = Some(Dialog::NewScript {
             name: commands::script_name_for(&core.active_world().name(id)),
-            template: 1,
+            template: super::dialogs::suggested_template(core.active_world(), id),
             attach_to: Some(id),
         });
         m.close();
@@ -959,7 +1015,106 @@ fn keyboard(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rows: &[Row]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ember_runtime::core::{Name, Tags};
+    use ember_runtime::core::glam::Vec3;
+    use ember_runtime::core::{Name, Tags, Transform};
+
+    /// A scene with roots A..E (in that order) and T, a target with one
+    /// child K. Returns (core, [a, b, c, d, e], t, k).
+    fn drop_scene() -> (
+        tempfile::TempDir,
+        EditorCore,
+        Vec<EntityId>,
+        EntityId,
+        EntityId,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        // Start from an empty scene.
+        let existing = core.world.entities();
+        if !existing.is_empty() {
+            core.delete_entities(&existing).unwrap();
+        }
+        let mut ids = Vec::new();
+        for (i, n) in ["A", "B", "C", "D", "E"].iter().enumerate() {
+            let t = Transform::from_translation(Vec3::new(i as f32, 1.0, 0.0));
+            ids.push(core.create_entity(n, None, Some(t)).unwrap());
+        }
+        let t = core
+            .create_entity(
+                "T",
+                None,
+                Some(Transform::from_translation(Vec3::new(0.0, 5.0, 0.0))),
+            )
+            .unwrap();
+        let k = core.create_entity("K", Some(t), None).unwrap();
+        (dir, core, ids, t, k)
+    }
+
+    #[test]
+    fn dropping_a_multi_selection_onto_an_entity_parents_all_of_it() {
+        let (_d, mut core, ids, t, k) = drop_scene();
+        let mut ui = UiState::default();
+        // Select B, D and A (click order), drag from D.
+        core.selection.set_many(vec![ids[1], ids[3], ids[0]]);
+        let dragged = drag_payload(&core, ids[3]);
+        assert_eq!(dragged, vec![ids[0], ids[1], ids[3]], "hierarchy order");
+        assert!(drop_allowed(core.active_world(), &dragged, t));
+        let before: Vec<Vec3> = dragged
+            .iter()
+            .map(|&e| core.world.live_global_transform(e).translation())
+            .collect();
+        apply_drop(&mut core, &mut ui, &dragged, Drop::Inside(t));
+        let w = core.active_world();
+        assert_eq!(w.children_ordered(t), vec![k, ids[0], ids[1], ids[3]]);
+        for (e, p) in dragged.iter().zip(&before) {
+            assert!((w.live_global_transform(*e).translation() - *p).length() < 1e-4);
+        }
+        assert_eq!(w.roots_ordered(), vec![ids[2], ids[4], t]);
+        // One undo step restores everything.
+        core.undo().unwrap();
+        assert_eq!(
+            core.world.roots_ordered(),
+            vec![ids[0], ids[1], ids[2], ids[3], ids[4], t]
+        );
+    }
+
+    #[test]
+    fn multi_selection_drops_between_siblings_stay_together() {
+        let (_d, mut core, ids, t, _k) = drop_scene();
+        let mut ui = UiState::default();
+        let [a, b, c, d, e] = [ids[0], ids[1], ids[2], ids[3], ids[4]];
+        // A and B below D: C, D, A, B, E (the old one-by-one insert gave
+        // C, A, D, B, E).
+        core.selection.set_many(vec![a, b]);
+        let dragged = drag_payload(&core, a);
+        apply_drop(&mut core, &mut ui, &dragged, Drop::After(d));
+        assert_eq!(core.world.roots_ordered(), vec![c, d, a, b, e, t]);
+        // Back above C.
+        apply_drop(&mut core, &mut ui, &dragged, Drop::Before(c));
+        assert_eq!(core.world.roots_ordered(), vec![a, b, c, d, e, t]);
+        // To the end of the roots.
+        apply_drop(&mut core, &mut ui, &dragged, Drop::Root);
+        assert_eq!(core.world.roots_ordered(), vec![c, d, e, t, a, b]);
+    }
+
+    #[test]
+    fn drags_never_move_entities_into_themselves() {
+        let (_d, mut core, ids, t, k) = drop_scene();
+        let mut ui = UiState::default();
+        // Dragging an unselected row moves only that row.
+        core.selection.set_many(vec![ids[0], ids[1]]);
+        assert_eq!(drag_payload(&core, ids[2]), vec![ids[2]]);
+        // A selected parent and child: only the parent is dragged.
+        core.selection.set_many(vec![t, k]);
+        let dragged = drag_payload(&core, k);
+        assert_eq!(dragged, vec![t]);
+        assert!(!drop_allowed(core.active_world(), &dragged, k));
+        let undo = core.history.undo_len();
+        apply_drop(&mut core, &mut ui, &dragged, Drop::Inside(k));
+        assert_eq!(core.world.parent(k), Some(t));
+        assert_eq!(core.history.undo_len(), undo, "nothing recorded");
+        assert!(ui.status.as_ref().is_some_and(|s| s.1));
+    }
 
     fn world() -> (World, EntityId, EntityId, EntityId) {
         let mut w = World::new();
@@ -1029,5 +1184,8 @@ mod tests {
         let empty = w.spawn_named("e");
         assert_eq!(entity_icon(&w, cam), icons::VIDEO_CAMERA);
         assert_eq!(entity_icon(&w, empty), icons::CROSSHAIR);
+        let fire = w.spawn_named("f");
+        w.insert(fire, ParticleEmitter::default()).unwrap();
+        assert_eq!(entity_icon(&w, fire), icons::FIRE);
     }
 }

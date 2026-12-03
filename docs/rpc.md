@@ -137,6 +137,22 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 (`scene.get` / `scene.set_settings`, `environment.fog`, `environment.grading`,
 ...); spot lights are the `spot_light` component.
 
+## Particles and level of detail
+
+Particle emitters (`particle_emitter`) and LOD setups (`lod`) are components, so
+`entity.create` / `component.patch` author them. In edit mode the editor plays
+every emitter live (a preview that never reaches the scene file or the undo
+history); `particles.preview` turns it on or off and steps it deterministically
+(`{"step": 0.5}` simulates half a second in 1/60 s frames). A step pauses the
+real-time preview until `{"enabled": true}`, so automated screenshots of effects
+are reproducible. `particles.control` plays, stops, restarts, clears or bursts
+one emitter: the preview in edit mode, the running game in play mode.
+`lod.info` reports an entity's levels, culling settings and distance from the
+editor camera; `lod.preview` draws one level in the editor's views and
+screenshots (a transient override that is never saved; the component's
+authored `force_level` is untouched) or returns to automatic selection with
+`null`.
+
 ## Game UI
 
 UI elements are entities with `ui_*` components (see [ui.md](ui.md)), so the
@@ -191,6 +207,20 @@ ember-ctl -p my_game debug.evaluate '{"expr": "health"}'
 ember-ctl -p my_game debug.step_over
 ember-ctl -p my_game debug.continue
 ```
+## Level design
+
+`level.raycast` and `level.nearest_vertex` answer the questions the scene
+view's snapping asks (what surface is under the cursor, which vertex is
+closest) on the CPU copy of the meshes, so they work headless.
+`level.snap_vertex` moves objects so one of their vertices lands exactly on a
+scene vertex (in the viewport: hold **V** and drag the selection from the
+vertex it highlights), and `level.place_on_surface` rests objects on the surface under a ray,
+optionally turning them to its normal. `level.blockout_create` builds
+parametric stairs and ramps (a root with the `blockout` component plus
+generated parts); `level.blockout_set`, or `component.set`/`component.patch`
+on `blockout`, changes the parameters and rebuilds the parts.
+`entity.duplicate_array` makes `count` copies, each `offset` further along,
+as one undo step.
 
 ## Methods
 
@@ -204,9 +234,13 @@ ember-ctl -p my_game debug.continue
 | `asset.read` | `path: string` | Read a text asset. Returns {text}. |
 | `asset.write` | `path: string, text?: string, base64?: string` | Write a text or binary asset inside the project. |
 | `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. One undo step moves the file back and restores the rewritten files (folders above 64 MB are not moved back). Returns {path}. |
-| `asset.delete` | `path: string` | Delete an asset file or folder (recursively). |
+| `asset.delete` | `path: string, force?: bool (false)` | Delete an asset file or folder (recursively). Refused while scenes, prefabs or scripts reference it (the error names the first places; `asset.usages` lists them all) unless `force` is true. Returns {deleted, usages}, `usages` being the references that are now broken. References built at run time in scripts (`"audio/" + name`) cannot be detected. |
 | `asset.mkdir` | `path: string` | Create a folder in the project. Returns {path}. |
 | `asset.dirs` | — | All project folders (including empty ones). Returns {dirs}. |
+| `asset.usages` | `path: string` | Where an asset (or anything in a folder) is referenced: scenes (the open one as edited, `unsaved: true` when it differs from the file), prefabs, scripts, materials and other project files. A reference is the project-relative path as a quoted string (also `"path#part"`), the same rule `asset.rename` uses. Returns {path, count, usages: [{file, kind (scene\|prefab\|script\|material\|other), line, col, target, text, unsaved}]}. |
+| `asset.preview_sound` | `path: string` | Play a sound file (wav, ogg, mp3, flac, at most 64 MiB) without entering play mode, stopping any other preview (and stopped by `play.start`). Returns {path, duration}. |
+| `asset.stop_preview` | — | Stop the sound preview. Returns {stopped} (false if nothing was playing). |
+| `asset.preview_state` | — | The sound preview: {playing, path, position, duration} (seconds). |
 | `scene.info` | — | Scene path, name, settings and entity count. |
 | `scene.open` | `path: string` | Open a scene (stops play mode). |
 | `scene.new` | `path: string, name?: string` | Start a new empty scene at path (unsaved). |
@@ -224,11 +258,12 @@ ember-ctl -p my_game debug.continue
 | `entity.rename` | `id: int, name: string` | Rename an entity (undoable). |
 | `entity.delete_many` | `ids: [int]` | Delete several entities and their children as one undo step. Returns {removed}. |
 | `entity.duplicate_many` | `ids: [int]` | Duplicate several entity subtrees as one undo step. Returns {ids}. |
-| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. Same prefab rule as `entity.set_parent`. |
+| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. `index` counts the parent's children *without* the moved entities (so `index: 0` puts them first). Same prefab rule as `entity.set_parent`. |
 | `entity.children` | `id?: int` | Children of an entity (roots when omitted) in hierarchy display order. Returns {ids}. |
 | `entity.copy` | `ids: [int]` | Serialize entity subtrees for the clipboard. Returns {text}. |
 | `entity.paste` | `text: string, parent?: int` | Paste entities from `entity.copy` text as one undo step. Returns {ids}. |
 | `entity.find` | `name?: string, tag?: string` | Ids of entities by exact name or tag. |
+| `entity.group` | `ids: [int], name?: string ("Group")` | Group entities (descendants of other listed entities stay with their parent) under a new entity placed at the centre of their current world positions, under the first entity's parent; world transforms are kept; one undo step; selects the group. Returns {id}. |
 | `component.list` | — | All component kinds with their default values. |
 | `component.get` | `id: int, component: string` | Read one component. |
 | `component.set` | `id: int, component: string, value: object` | Replace a component (missing fields use defaults). |
@@ -236,7 +271,7 @@ ember-ctl -p my_game debug.continue
 | `component.remove` | `id: int, component: string` | Remove a component. |
 | `prefab.create` | `id: int, path: string, overwrite?: bool` | Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. An existing file is an error unless `overwrite: true`. Undoable (the file too). Returns {path}. |
 | `prefab.relink` | `id: int, path: string` | Point the instance the entity belongs to at another prefab file (a prefab renamed or moved outside the editor) and rebuild it; overrides carry over by prefab entity key. Undoable. Returns {root, path}. |
-| `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}. |
+| `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z], unique_name?: bool (false)` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. With `unique_name` the instance is named `Name (2)`, `Name (3)`, ... when the name is taken (as the editor does for instances dropped from Assets). Returns {id}. |
 | `prefab.info` | `id: int` | Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities). |
 | `prefab.overrides` | `id: int` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. The root's translation and rotation are its placement and never listed; a non-unit root scale is a normal override. |
 | `prefab.apply` | `id: int, key?: string, component?: string` | Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. The root's placement (translation, rotation) is never written into the prefab. Undoable (the prefab file too). Returns {applied}. |
@@ -250,6 +285,8 @@ ember-ctl -p my_game debug.continue
 | `script.read` | `path: string` | Read a Spark script. |
 | `script.write` | `path: string, source: string, force?: bool` | Compile and save a script (hot-reloads in play mode). Fails with diagnostics unless force. |
 | `script.check` | `path?: string, source?: string` | Compile without saving: one script, given source, or the whole project. Returns {diagnostics}. |
+| `script.find` | `query: string, case_sensitive?: bool (false), whole_word?: bool (false), limit?: int (1000, 1 to 5000; 0 is an error)` | Find text in every script of the project (literal, non-overlapping; whole words do not touch letters, digits, `_` or combining marks). Returns {matches: [{path, line, col, len, text, text_col}], truncated}; `text` is the trimmed line and `text_col` the match's character offset in it. |
+| `script.members` | `path: string, offset: int, source?: string (the file on disk)` | Type-aware completion as the script editor shows it: the members available after the `.` that ends right before byte `offset`, resolved by the type checker (fields, properties and methods of the value's static type, including inferred locals and imported types; functions of a module; variants of an enum). Returns {known, receiver, members: [{name, kind (field\|property\|method\|variant\|function\|constant\|type), detail}]}; `known` is false when the receiver's type cannot be determined. |
 | `script.fields` | `id: int` | Live exported field values of an entity's script (play mode) or its overrides. |
 | `script.set_field` | `id: int, name: string, value: any` | Set a live exported field of a running script (play mode), e.g. to stage a test. |
 | `script.api` | — | The Spark engine API reference (markdown). |
@@ -284,7 +321,7 @@ ember-ctl -p my_game debug.continue
 | `input.gamepad_disconnect` | `pad: int` | Unplug a gamepad; buttons it held are released (scripts see the release). |
 | `input.gamepad_button` | `pad: int, button: string, down: bool` | Press/release a gamepad button (`South`/`A`, `East`/`B`, `West`/`X`, `North`/`Y`, `LeftBumper`, `RightBumper`, `LeftTrigger`, `RightTrigger`, `Select`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`/`Down`/`Left`/`Right`). |
 | `input.gamepad_axis` | `pad: int, axis: string, value: float` | Set a gamepad axis (`LeftX`, `LeftY`, `RightX`, `RightY`: -1..1, +Y up; `LeftTrigger`, `RightTrigger`: 0..1). Values are clamped. |
-| `input.text` | `text: string` | Type text into the running game (seen by `input.text()` / `input.edit_text()` next frame, or by the focused UI text field, which then keeps it from scripts; `"\b"` is Backspace). At most 4096 bytes. |
+| `input.text` | `text: string` | Type text into the running game (seen by `input.text()` / `input.edit_text()` next frame, or by the focused UI text field, which then keeps it from scripts; `"\b"` is Backspace). At most 1024 bytes per frame (the game's per-frame text buffer). Returns `{typed}`: characters accepted (fewer if earlier text this frame filled the buffer; control characters are dropped). |
 | `input.action` | `name: string` | State of an input action at the last frame: {down, pressed, released, value, vector, bindings}. |
 | `save.mode` | `mode?: "memory"\|"project"\|"user"` | Where play mode keeps saves and prefs (see above). Sets it when given; applies from the next `play.start`. Returns {mode}. |
 | `save.list` | `store?: "saves"\|"prefs" (saves)` | Slot names in the play-mode store. Returns {slots}. |
@@ -292,6 +329,7 @@ ember-ctl -p my_game debug.continue
 | `save.clear` | `store?: "saves"\|"prefs" (both)` | Delete every slot of the play-mode store. Returns {deleted}. |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |
+| `log.groups` | `since?: int` | The log as the console's collapse mode shows it: identical messages grouped across the whole log, also when they come from different entities (the `entity #N:` prefix is set aside). Returns {groups: [{level, source, message, count, entities, first_seq, last_seq}]} ordered by `last_seq` (a message that keeps repeating comes last, like new console output). |
 | `history.undo` | — | Undo the last edit. |
 | `history.redo` | — | Redo. |
 | `selection.get` | — | The selection: {id: primary id or null, ids: [all selected ids]}. |
@@ -302,7 +340,8 @@ ember-ctl -p my_game debug.continue
 | `material.read` | `path: string` | Read a material asset. Returns {path, material}. |
 | `material.write` | `path: string, material: object` | Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}. |
 | `material.extract_gltf` | `path: string, out_dir?: string, overwrite?: bool` | Extract a glTF model's materials to .material.ron files and its textures to PNGs. Returns {materials, textures}. |
-| `export.game` | `out_dir: string, player?: string` | Export a standalone game (player executable + .pak bundle). |
+| `export.game` | `out_dir: string, target?: string, player?: string` | Export a standalone game for `target` (`linux`, `windows` or `macos`; default: this system): player executable + .pak bundle, or a `.app` for macOS. `player` is an ember-player built for the target (default: found next to the editor, in `players/<target>/` or in cargo's target folder under `<triple>/`); a player for another system or CPU is refused. On a Mac the `.app` is signed ad hoc. Returns `{target, package, executable, bundle, asset_count, bundle_bytes, signed, notes}`; `notes` lists what to do before sharing (signing, Gatekeeper, lost executable permissions). |
+| `export.targets` | `players?: {target: path}` | Readiness of every export target: `[{target, label, host, player, problem, guidance}]`; `guidance` (`{summary, steps, build_command, ready_to_build}`) says how to get a missing player on this machine. `players` checks chosen paths instead of searching. The toolchain probe is cached for 30 s. |
 | `nav.bake` | `settings?: object` | Bake the scene's navmesh from its `nav_mesh_surface` (the lowest-id one) into `baked_path` (default `navmesh/<scene>.navmesh`, recorded in the component as an undoable edit). `settings` overrides surface fields for this bake only, e.g. `{"cell_size": 0.1}`; unknown fields are rejected. Returns `{surface, path, bytes, polys, tiles, grid_tiles, verts, detail_tris, input_triangles, entities, links, collect_ms, bake_ms, save_ms, total_ms, warnings}`. |
 | `nav.info` | — | `{surface, baked_path, asset_exists, loaded, source ("asset"\|"play"), status, polys, tiles, links, bounds, stale, bake_at_runtime, settings, agents}`; `stale` is true when the scene's geometry or settings changed since the bake (edit mode). |
 | `nav.clear` | — | Delete the baked asset; returns `{path, deleted}`. |
@@ -323,3 +362,15 @@ ember-ctl -p my_game debug.continue
 | `debug.evaluate` | `expr: string, frame?: int (0)` | Evaluate a watch expression (a variable with .field/.x/.len/[index] accessors; no calls) in a paused frame. Returns a var tree. |
 | `debug.set_watches` | `watches: [string]` | Replace the watch list (saved per project, at most 64). Returns debug.watches. |
 | `debug.watches` | `frame?: int (0)` | The watch list evaluated in a frame: {watches: [{expr, value, error}]}. |
+| `level.raycast` | `origin: [x,y,z], direction: [x,y,z], exclude?: [int], ground?: bool (true)` | Cast a ray against the triangles of the visible meshes (skipping `exclude` and their descendants) and, unless `ground: false`, the ground plane y = 0. Returns {hit: null \| {entity (null for the ground), point, normal, distance}}. |
+| `level.nearest_vertex` | `point: [x,y,z], exclude?: [int], max_distance?: float (1)` | The mesh vertex nearest to `point` within `max_distance` (vertices of `exclude` and their descendants ignored). Returns {vertex: [x,y,z] \| null}. |
+| `level.snap_vertex` | `ids: [int], target: [x,y,z], source?: [x,y,z], max_distance?: float (1)` | Vertex snapping: move the objects so their vertex nearest to `source` (default: nearest to `target`) lands exactly on the scene vertex nearest to `target` (within `max_distance`). One undo step. Returns {source, target, offset}. |
+| `level.place_on_surface` | `ids: [int], origin: [x,y,z], direction: [x,y,z], align?: bool (false)` | Surface snapping: cast the ray (ignoring the objects themselves) and rest the objects' lowest point on the surface it hits (meshes, else the ground plane); `align` turns their up axis to the surface normal. The objects move rigidly around the first one's origin. One undo step. Returns the hit. |
+| `level.blockout_create` | `blockout?: object ({shape: {Stairs: {steps, rise, run, width}}} or {shape: {Ramp: {angle_degrees, length, width, thickness}}}; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int` | Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. One undo step. Returns {id, parts}. |
+| `level.blockout_set` | `id: int, blockout: object` | Change a blockout piece's parameters and regenerate its parts (existing parts are reused; their material and collider settings carry over; untagged children are kept). One undo step. component.set/patch on `blockout` regenerate too. Returns {id, parts}. |
+| `entity.duplicate_array` | `ids: [int], count: int (1..=1000), offset: [x,y,z]` | Duplicate the objects `count` times, each copy shifted by `offset` (world space) from the previous one: duplicate with offset (count 1) or an array. One undo step. Returns {ids} grouped by copy. |
+| `particles.info` | — | Particle emitters of the active world (edit or play) in entity order: `{preview, playing, total_particles, emitters: [{id, name, active, playing, stopped, particles, max_particles}]}` (`preview`: the real-time edit preview runs). |
+| `particles.control` | `id: int, action: "play"\|"stop"\|"clear"\|"restart"\|"burst", count?: int (burst size, 10, at most 10000)` | Drive an emitter: in edit mode its live preview, in play mode the running game. `play` does nothing while the emitter plays; `restart` stops, clears and plays. Returns the emitter's `particles.info` entry (plus `emitted` for bursts). |
+| `particles.preview` | `enabled?: bool, step?: float (seconds, at most 10)` | Edit-mode preview: turn the real-time preview on or off (off removes previewed particles) and/or advance it by `step` seconds in 1/60 s frames. A step pauses the real-time preview until `enabled: true`, so consecutive steps are reproducible. Returns `{frames}` plus the `particles.info` fields. |
+| `lod.info` | `id: int` | `{id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, force_level (authored), preview_level (editor override), camera_distance}`. |
+| `lod.preview` | `id: int, level: int\|null` | Draw one level (0 = the mesh renderer's mesh) in the editor's views and screenshots, or `null` for automatic selection. A transient editor override: `force_level` is untouched, nothing is saved or undoable, and opening another scene clears it. Returns `lod.info`. |

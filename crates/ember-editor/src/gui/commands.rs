@@ -5,8 +5,8 @@
 use egui::{Key, KeyboardShortcut, Modifiers, Ui};
 use ember_runtime::core::glam::{Quat, Vec2, Vec3};
 use ember_runtime::core::{
-    AudioSource, BodyType, Camera, Collider, ColliderShape, DirectionalLight, EntityId, Material,
-    MeshRenderer, PointLight, Primitive, RigidBody, Script, Transform,
+    AudioSource, BlockoutShape, BodyType, Camera, Collider, ColliderShape, DirectionalLight,
+    EntityId, Material, MeshRenderer, PointLight, Primitive, RigidBody, Script, Transform,
 };
 
 use ember_runtime::core::assets::AssetSource;
@@ -91,6 +91,14 @@ pub enum Command {
     ToggleSpace,
     /// Toggle snapping.
     ToggleSnap,
+    /// Halve the active tool's snap step.
+    SnapStepHalve,
+    /// Double the active tool's snap step.
+    SnapStepDouble,
+    /// Toggle surface snapping of the move gizmo's centre handle.
+    ToggleSurfaceSnap,
+    /// Duplicate the selection several times with an offset.
+    DuplicateArray,
     /// Open the command palette.
     Palette,
     /// Reset the dock layout.
@@ -103,6 +111,21 @@ pub enum Command {
     ToggleGrid,
     /// Toggle viewport statistics.
     ToggleStats,
+    /// Toggle the game UI preview in the edit view.
+    ToggleGameUi,
+    /// Toggle the navmesh overlay.
+    ToggleNavMesh,
+    /// Bake the scene's navmesh.
+    NavBake,
+    /// Delete the scene's baked navmesh.
+    NavClear,
+    /// Size the selected UI image to its texture.
+    UiNativeSize,
+    /// Apply an anchor preset to the selected UI element: `(preset, also set the pivot,
+    /// also move it onto the anchors)`. Picked from a grid, so it is not in [`Command::ALL`].
+    UiAnchorPreset(ember_runtime::ui::layout::AnchorPreset, bool, bool),
+    /// Toggle the live particle preview of the edited scene.
+    ToggleParticlePreview,
     /// Show the scene viewport.
     ShowScene,
     /// Show the hierarchy.
@@ -129,6 +152,14 @@ pub enum Command {
     DebugToggleBreakpoint,
     /// Show the Debug panel.
     ShowDebug,
+    /// Find in the active script.
+    Find,
+    /// Find and replace in the active script.
+    Replace,
+    /// Find in every project script.
+    FindInFiles,
+    /// List where the selected asset is used.
+    FindUsages,
 }
 
 impl Command {
@@ -146,6 +177,7 @@ impl Command {
         Command::Paste,
         Command::PasteAsChild,
         Command::Duplicate,
+        Command::DuplicateArray,
         Command::Delete,
         Command::SelectAll,
         Command::Deselect,
@@ -159,9 +191,9 @@ impl Command {
         Command::DistributeZ,
         Command::DropToFloor,
         Command::DebugContinue,
-        Command::DebugStepOut,
         Command::DebugStepOver,
         Command::DebugStepInto,
+        Command::DebugStepOut,
         Command::DebugPause,
         Command::DebugToggleBreakpoint,
         Command::PlayToggle,
@@ -175,8 +207,17 @@ impl Command {
         Command::ToolResize,
         Command::ToggleSpace,
         Command::ToggleSnap,
+        Command::SnapStepHalve,
+        Command::SnapStepDouble,
+        Command::ToggleSurfaceSnap,
         Command::ToggleGrid,
         Command::ToggleStats,
+        Command::ToggleGameUi,
+        Command::ToggleNavMesh,
+        Command::NavBake,
+        Command::NavClear,
+        Command::UiNativeSize,
+        Command::ToggleParticlePreview,
         Command::ShowScene,
         Command::ShowHierarchy,
         Command::ShowInspector,
@@ -184,6 +225,10 @@ impl Command {
         Command::ShowAssets,
         Command::ShowConsole,
         Command::ShowDebug,
+        Command::Find,
+        Command::Replace,
+        Command::FindInFiles,
+        Command::FindUsages,
         Command::ResetLayout,
         Command::Preferences,
         Command::Shortcuts,
@@ -230,12 +275,23 @@ impl Command {
             Command::ToolResize => "Resize Tool (drag faces)",
             Command::ToggleSpace => "Toggle Local / World Space",
             Command::ToggleSnap => "Toggle Snapping",
+            Command::SnapStepHalve => "Halve Snap Step",
+            Command::SnapStepDouble => "Double Snap Step",
+            Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
+            Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
             Command::ResetLayout => "Reset Layout",
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
+            Command::ToggleGameUi => "Toggle Game UI in Scene View",
+            Command::ToggleNavMesh => "Toggle Navigation Mesh",
+            Command::NavBake => "Bake Navigation Mesh",
+            Command::NavClear => "Clear Baked Navigation Mesh",
+            Command::UiNativeSize => "Set UI Image to Native Size",
+            Command::UiAnchorPreset(..) => "Apply Anchor Preset",
+            Command::ToggleParticlePreview => "Toggle Particle Preview",
             Command::ShowScene => "Show Scene View",
             Command::ShowHierarchy => "Show Hierarchy",
             Command::ShowInspector => "Show Inspector",
@@ -249,6 +305,10 @@ impl Command {
             Command::DebugPause => "Pause Scripts (Break)",
             Command::DebugToggleBreakpoint => "Toggle Breakpoint",
             Command::ShowDebug => "Show Debugger",
+            Command::Find => "Find in Script…",
+            Command::Replace => "Replace in Script…",
+            Command::FindInFiles => "Find in Files…",
+            Command::FindUsages => "Find Usages of Selected Asset",
         }
     }
 
@@ -284,13 +344,22 @@ impl Command {
             Command::ToolScale => icons::CORNERS_OUT,
             Command::ToolResize => icons::BOUNDING_BOX,
             Command::ToggleSpace => icons::GLOBE,
-            Command::ToggleSnap => icons::MAGNET,
+            Command::ToggleSnap | Command::SnapStepHalve | Command::SnapStepDouble => icons::MAGNET,
+            Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
+            Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
+            Command::ToggleGameUi => icons::SQUARES_FOUR,
+            Command::ToggleNavMesh => icons::MOUNTAINS,
+            Command::NavBake => icons::FIRE,
+            Command::NavClear => icons::TRASH,
+            Command::UiNativeSize => icons::FRAME_CORNERS,
+            Command::UiAnchorPreset(..) => icons::ANCHOR,
+            Command::ToggleParticlePreview => icons::FIRE,
             Command::ShowScene => icons::CUBE,
             Command::ShowHierarchy => icons::TREE_STRUCTURE,
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
@@ -304,6 +373,9 @@ impl Command {
             Command::DebugPause => icons::PAUSE,
             Command::DebugToggleBreakpoint => icons::RECORD,
             Command::ShowDebug => icons::BUG,
+            Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
+            Command::Replace => icons::ARROWS_LEFT_RIGHT,
+            Command::FindUsages => icons::LINK,
         }
     }
 
@@ -326,6 +398,9 @@ impl Command {
             Command::Paste => k(c, Key::V),
             Command::PasteAsChild => k(cs, Key::V),
             Command::Duplicate => k(c, Key::D),
+            Command::DuplicateArray => k(cs, Key::D),
+            Command::SnapStepHalve => k(n, Key::OpenBracket),
+            Command::SnapStepDouble => k(n, Key::CloseBracket),
             Command::Delete => k(n, Key::Delete),
             Command::SelectAll => k(c, Key::A),
             Command::Deselect => k(n, Key::Escape),
@@ -350,6 +425,9 @@ impl Command {
             Command::DebugStepOut => k(Modifiers::SHIFT, Key::F11),
             Command::DebugPause => k(n, Key::F6),
             Command::DebugToggleBreakpoint => k(n, Key::F9),
+            Command::Find => k(c, Key::F),
+            Command::Replace => k(c, Key::H),
+            Command::FindInFiles => k(cs, Key::F),
             _ => None,
         }
     }
@@ -416,7 +494,7 @@ impl Command {
             | Command::Duplicate
             | Command::Delete
             | Command::Frame => has_sel,
-            Command::Group | Command::DropToFloor => has_sel && !playing,
+            Command::Group | Command::DropToFloor | Command::DuplicateArray => has_sel && !playing,
             Command::AlignX
             | Command::AlignY
             | Command::AlignZ
@@ -432,6 +510,9 @@ impl Command {
             | Command::DebugStepInto
             | Command::DebugStepOut => core.is_debug_paused(),
             Command::DebugPause => playing && !core.is_debug_paused(),
+            Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
+            Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
+            Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
             _ => true,
         }
     }
@@ -462,7 +543,11 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 attach_to,
             })
         }
-        Command::Export => ui.dialog = Some(Dialog::Export(default_export_dir(core))),
+        Command::Export => {
+            ui.dialog = Some(Dialog::Export(Box::new(
+                super::export_dialog::ExportDialog::open(default_export_dir(core), &ui.prefs),
+            )))
+        }
         // Every way out asks about unsaved work (menu, Ctrl+Q, window close).
         Command::Quit => request(core, ui, PendingAction::Quit),
         Command::Undo => {
@@ -532,12 +617,36 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             }
         }
         Command::ToggleSnap => ui.snap = !ui.snap,
+        Command::SnapStepHalve => super::level_tools::step_snap(ui, false),
+        Command::SnapStepDouble => super::level_tools::step_snap(ui, true),
+        Command::ToggleSurfaceSnap => {
+            ui.prefs.surface_snap = !ui.prefs.surface_snap;
+            ui.prefs_dirty = true;
+        }
+        Command::DuplicateArray => super::level_tools::open_array_dialog(core, ui),
         Command::Palette => ui.palette = Some(Default::default()),
         Command::ResetLayout => ui.reset_layout(),
         Command::Preferences => ui.dialog = Some(Dialog::Preferences),
         Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,
+        Command::ToggleGameUi => ui.view.game_ui = !ui.view.game_ui,
+        Command::ToggleNavMesh => ui.view.navmesh = !ui.view.navmesh,
+        Command::NavBake => super::nav_tools::bake(core, ui),
+        Command::NavClear => super::nav_tools::clear(core, ui),
+        Command::UiNativeSize => super::ui_tools::set_native_size(core, ui),
+        Command::UiAnchorPreset(preset, set_pivot, snap) => {
+            super::ui_tools::apply_anchor_preset(core, ui, preset, set_pivot, snap)
+        }
+        Command::ToggleParticlePreview => {
+            let on = !core.particle_preview_enabled();
+            core.set_particle_preview(on);
+            ui.status(if on {
+                "Particle preview on: emitters play in the scene view"
+            } else {
+                "Particle preview off"
+            });
+        }
         Command::ShowScene => ui.focus_tab(Tab::Scene),
         Command::ShowHierarchy => ui.focus_tab(Tab::Hierarchy),
         Command::ShowInspector => ui.focus_tab(Tab::Inspector),
@@ -551,6 +660,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         | Command::DebugPause
         | Command::DebugToggleBreakpoint
         | Command::ShowDebug => super::debugger::run(cmd, ctx, core, ui),
+        Command::Find => super::search_panel::request_find(ui, super::find::FindRequest::Find),
+        Command::Replace => {
+            super::search_panel::request_find(ui, super::find::FindRequest::Replace)
+        }
+        Command::FindInFiles => super::search_panel::open_find_in_files(ctx, core, ui),
+        Command::FindUsages => match ui.assets.selected.clone() {
+            Some(path) => super::search_panel::show_usages(core, ui, &path),
+            None => ui.status("Select an asset in the Assets panel first"),
+        },
     }
 }
 
@@ -584,7 +702,7 @@ pub fn handle_shortcuts(
     let text_focus = ctx.memory(|m| m.focused().is_some());
     let mut fire = Vec::new();
     ctx.input_mut(|i| {
-        for &cmd in Command::ALL {
+        for (cmd, shortcut, alternate) in shortcut_order() {
             if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
                 continue;
             }
@@ -601,22 +719,16 @@ pub fn handle_shortcuts(
                             | Command::PasteAsChild
                             | Command::SelectAll
                             | Command::Duplicate
+                            | Command::DuplicateArray
                             | Command::ToggleMaximize
                     ));
             if blocked_by_text || (flying && cmd.is_plain_key()) {
                 continue;
             }
-            let mut hit = false;
-            if let Some(s) = cmd.shortcut() {
-                hit |= i.consume_shortcut(&s);
+            if alternate && text_focus && shortcut.modifiers.is_none() {
+                continue;
             }
-            for &(m, k) in cmd.alt_shortcuts() {
-                if text_focus && m.is_none() {
-                    continue;
-                }
-                hit |= i.consume_key(m, k);
-            }
-            if hit {
+            if i.consume_shortcut(&shortcut) && !fire.contains(&cmd) {
                 fire.push(cmd);
             }
         }
@@ -636,7 +748,57 @@ pub fn handle_shortcuts(
     }
 }
 
+/// Runs the shortcuts that text fields would otherwise swallow, before the
+/// panels are drawn: egui's text widgets treat Ctrl+H as Backspace, which
+/// would delete a character instead of opening Replace.
+pub fn intercept_text_shortcuts(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    if ui.game_input || ui.dialog.is_some() || ui.palette.is_some() {
+        return;
+    }
+    // Only inside a script editor: elsewhere Ctrl+H stays the text field's
+    // own (or, with nothing focused, the normal shortcut pass handles it).
+    let focused = ctx.memory(|m| m.focused());
+    let in_script = focused.is_some_and(|f| {
+        ui.scripts
+            .keys()
+            .any(|p| super::script_editor::owns_focus(p, f))
+    });
+    if !in_script {
+        return;
+    }
+    let cmd = Command::Replace;
+    if let Some(s) = cmd.shortcut()
+        && ctx.input_mut(|i| i.consume_shortcut(&s))
+    {
+        run(cmd, ctx, core, ui);
+    }
+}
+
 // ---------------------------------------------------------------- helpers
+
+/// Every shortcut of every command (`true`: an alternate one) in the order
+/// they are matched: shortcuts with more modifiers first. egui matches a
+/// shortcut while extra Shift/Alt are held, so Ctrl+D would otherwise
+/// swallow Ctrl+Shift+D (Ctrl+S Ctrl+Shift+S, Ctrl+Z Ctrl+Shift+Z).
+pub fn shortcut_order() -> Vec<(Command, KeyboardShortcut, bool)> {
+    let mut order: Vec<(Command, KeyboardShortcut, bool)> = Vec::new();
+    for &cmd in Command::ALL {
+        if let Some(s) = cmd.shortcut() {
+            order.push((cmd, s, false));
+        }
+        for &(m, k) in cmd.alt_shortcuts() {
+            order.push((cmd, KeyboardShortcut::new(m, k), true));
+        }
+    }
+    // A stable sort keeps the palette order among equals.
+    order.sort_by_key(|(_, s, _)| {
+        let m = s.modifiers;
+        std::cmp::Reverse(
+            u8::from(m.command || m.ctrl || m.mac_cmd) + u8::from(m.shift) + u8::from(m.alt),
+        )
+    });
+    order
+}
 
 /// Editor commands for the clipboard events of a frame (`Copy`, `Cut`).
 pub fn clipboard_commands(events: &[egui::Event]) -> Vec<Command> {
@@ -914,33 +1076,14 @@ pub fn delete_selection(core: &mut EditorCore, ui: &mut UiState) {
     });
 }
 
-/// Groups the selected roots under a new empty entity placed at their
-/// average position.
+/// Groups the selected roots under a new empty entity placed at the centre
+/// of their current world positions (see [`EditorCore::group_entities`]).
 pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
-    let roots = core.selection.roots(&core.world);
+    let roots = core.selection.roots(core.active_world());
     if roots.is_empty() {
         return;
     }
-    let center = roots
-        .iter()
-        .map(|&id| core.world.global_transform(id).translation())
-        .sum::<Vec3>()
-        / roots.len() as f32;
-    let parent = core.world.parent(roots[0]);
-    let r = core.edit("Group", |w, _| {
-        let g = w.spawn_named("Group");
-        w.insert(g, Transform::from_translation(center))
-            .map_err(|e| EditorError::Invalid(e.to_string()))?;
-        if let Some(p) = parent {
-            w.set_parent_keep_world(g, Some(p))
-                .map_err(|e| EditorError::Invalid(e.to_string()))?;
-        }
-        for &id in &roots {
-            w.set_parent_keep_world(id, Some(g))
-                .map_err(|e| EditorError::Invalid(e.to_string()))?;
-        }
-        Ok(g)
-    });
+    let r = core.group_entities(&roots, "Group");
     if let Some(g) = ui.report(r, |_| "Grouped".into()) {
         core.selection.set(Some(g));
         ui.renaming = Some((g, "Group".into()));
@@ -1263,8 +1406,9 @@ pub fn create_preset(
 
 /// Level blockout pieces: static, collidable, sized in whole metres and
 /// resting on the ground, so greyboxing never needs typed numbers or
-/// trigonometry. Ramps rise exactly 1 m over 4 m; stairs have 0.25 m risers
-/// and 0.4 m treads.
+/// trigonometry. Stairs (8 steps of 15 cm rise, 30 cm run) and ramps (1 m
+/// rise over 4 m) are parametric [`BlockoutShape`] pieces whose parts the
+/// inspector regenerates when a parameter changes.
 pub fn create_blockout(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -1292,6 +1436,23 @@ pub fn create_blockout(
         );
         let _ = w.insert(id, Collider::default());
     };
+    // Stairs and ramps are parametric pieces (regenerated from the
+    // inspector when a parameter changes).
+    let parametric = match preset {
+        "Stairs" => Some(BlockoutShape::DEFAULT_STAIRS),
+        "Ramp" => Some(BlockoutShape::DEFAULT_RAMP),
+        _ => None,
+    };
+    if let Some(shape) = parametric {
+        let mut t = Transform::from_translation(ground);
+        t.rotation = facing;
+        let r = core.create_blockout(shape, parent, t);
+        if let Some(id) = ui.report(r, |_| format!("Created {preset}")) {
+            core.selection.set(Some(id));
+            super::hierarchy::reveal(core.active_world(), ui, id);
+        }
+        return;
+    }
     let r = core.edit(&format!("Create {preset}"), |w, _| {
         let root = w.spawn_named(preset);
         let mut t = Transform::from_translation(ground);
@@ -1314,49 +1475,6 @@ pub fn create_blockout(
                 t.translation.y += 1.5;
                 let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.65)));
                 solid(w, root);
-            }
-            "Ramp" => {
-                // A 4 m slab tilted so it rises 1 m: its low edge touches
-                // the ground at -Z, its high edge is 1 m up at +Z.
-                let len = 4.0f32;
-                let rise = 1.0f32;
-                let angle = (rise / len).asin();
-                let thick = 0.2f32;
-                t.rotation = facing * Quat::from_rotation_x(angle);
-                t.scale = Vec3::new(2.0, thick, len);
-                t.translation.y += rise * 0.5 + thick * 0.5 * angle.cos();
-                let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.55)));
-                solid(w, root);
-            }
-            "Stairs" => {
-                // An empty parent with one box per step (a static compound).
-                let _ = w.insert(
-                    root,
-                    RigidBody {
-                        body_type: BodyType::Fixed,
-                        ..RigidBody::default()
-                    },
-                );
-                // Low, deep steps (15 cm rise, 30 cm run) that a capsule
-                // player can walk up; 8 steps reach 1.2 m.
-                const STEPS: usize = 8;
-                const RISE: f32 = 0.15;
-                const RUN: f32 = 0.3;
-                for i in 0..STEPS {
-                    let step = w.spawn_named(format!("Step {}", i + 1));
-                    let h = RISE * (i + 1) as f32;
-                    let mut st = Transform::from_translation(Vec3::new(
-                        0.0,
-                        h * 0.5,
-                        -(STEPS as f32 * RUN) * 0.5 + RUN * i as f32 + RUN * 0.5,
-                    ));
-                    st.scale = Vec3::new(2.0, h, RUN);
-                    let _ = w.insert(step, st);
-                    let _ = w.insert(step, MeshRenderer::primitive(Primitive::Cube, grey(0.6)));
-                    let _ = w.insert(step, Collider::default());
-                    w.set_parent(step, Some(root))
-                        .map_err(|e| EditorError::Invalid(e.to_string()))?;
-                }
             }
             _ => {}
         }
@@ -1489,7 +1607,8 @@ pub fn drop_asset(
         } else {
             Some(at.unwrap_or_else(|| spawn_point(core)))
         };
-        let r = core.instantiate_prefab(path, onto, pos);
+        // Dropped instances get distinct names ("Crate", "Crate (2)", ...).
+        let r = core.instantiate_prefab_named(path, onto, pos, true);
         if let Some(id) = ui.report(r, |_| format!("Instantiated {path}")) {
             core.selection.set(Some(id));
         }
@@ -1520,7 +1639,7 @@ pub fn drop_asset(
         let p = path.to_string();
         let target = onto;
         let pos = at.unwrap_or_else(|| spawn_point(core)) + Vec3::Y;
-        let name = file_title(path);
+        let name = crate::core::unique_instance_name(core.active_world(), &file_title(path));
         let r = core.edit("Add sound", move |w, _| {
             let id = match target {
                 Some(t) => t,
@@ -1642,10 +1761,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shift_shortcuts_win_over_their_unshifted_twins() {
+        // The command a key press triggers: the first in `shortcut_order`
+        // whose shortcut consumes it. Without a paused script the debugger's
+        // commands are disabled and `handle_shortcuts` skips them.
+        let fire_with = |key: Key, modifiers: Modifiers, paused: bool| {
+            let mut input = egui::InputState::default();
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            shortcut_order()
+                .into_iter()
+                .filter(|(c, _, _)| paused || !c.is_debug())
+                .find(|(_, s, _)| input.consume_shortcut(s))
+                .map(|(c, _, _)| c)
+        };
+        let fire = |key: Key, modifiers: Modifiers| fire_with(key, modifiers, false);
+        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+        assert_eq!(fire(Key::D, cs), Some(Command::DuplicateArray));
+        assert_eq!(fire(Key::D, Modifiers::COMMAND), Some(Command::Duplicate));
+        assert_eq!(fire(Key::S, cs), Some(Command::SaveAs));
+        assert_eq!(fire(Key::S, Modifiers::COMMAND), Some(Command::Save));
+        assert_eq!(fire(Key::V, cs), Some(Command::PasteAsChild));
+        // Alternate shortcuts take part too: Ctrl+Shift+Z is Redo.
+        assert_eq!(fire(Key::Z, cs), Some(Command::Redo));
+        assert_eq!(fire(Key::Z, Modifiers::COMMAND), Some(Command::Undo));
+        assert_eq!(fire(Key::F5, Modifiers::NONE), Some(Command::PlayToggle));
+        assert_eq!(fire(Key::F10, Modifiers::NONE), Some(Command::Step));
+        assert_eq!(fire(Key::F5, cs), Some(Command::PlayFromHere));
+        // While a script is paused the debugger keys win over the commands
+        // sharing them, and Shift+F11 is Step Out, not Step Into.
+        let paused = |key: Key, modifiers: Modifiers| fire_with(key, modifiers, true);
+        let none = Modifiers::NONE;
+        assert_eq!(paused(Key::F5, none), Some(Command::DebugContinue));
+        assert_eq!(paused(Key::F10, none), Some(Command::DebugStepOver));
+        assert_eq!(paused(Key::F11, none), Some(Command::DebugStepInto));
+        assert_eq!(
+            paused(Key::F11, Modifiers::SHIFT),
+            Some(Command::DebugStepOut)
+        );
+        assert_eq!(paused(Key::F6, none), Some(Command::DebugPause));
+        assert_eq!(paused(Key::F9, none), Some(Command::DebugToggleBreakpoint));
+        assert_eq!(paused(Key::F5, cs), Some(Command::PlayFromHere));
+    }
+
+    #[test]
     fn clipboard_events_map_to_copy_and_cut() {
         let evs = vec![egui::Event::Copy, egui::Event::Copy, egui::Event::Cut];
         assert_eq!(clipboard_commands(&evs), vec![Command::Copy, Command::Cut]);
         assert!(clipboard_commands(&[egui::Event::Text("c".into())]).is_empty());
+    }
+
+    #[test]
+    fn particle_preview_toggles_through_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        assert!(core.particle_preview_enabled());
+        assert!(Command::ALL.contains(&Command::ToggleParticlePreview));
+        run(Command::ToggleParticlePreview, &ctx, &mut core, &mut ui);
+        assert!(!core.particle_preview_enabled());
+        run(Command::ToggleParticlePreview, &ctx, &mut core, &mut ui);
+        assert!(core.particle_preview_enabled());
     }
 
     #[test]
@@ -1715,6 +1897,107 @@ mod tests {
     }
 
     #[test]
+    fn specific_shortcuts_are_matched_first() {
+        let order = shortcut_order();
+        let pos = |c: Command, shift: bool| {
+            order
+                .iter()
+                .position(|(x, s, _)| *x == c && s.modifiers.shift == shift)
+                .unwrap()
+        };
+        assert!(pos(Command::FindInFiles, true) < pos(Command::Find, false));
+        assert!(pos(Command::SaveAs, true) < pos(Command::Save, false));
+        assert!(pos(Command::Redo, true) < pos(Command::Undo, false));
+        assert!(pos(Command::PasteAsChild, true) < pos(Command::Paste, false));
+        // Ctrl+Shift+F runs Find in Files, not Find.
+        let ctx = egui::Context::default();
+        let mut fired = Vec::new();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.input_mut(|i| {
+                for (cmd, s, _) in shortcut_order() {
+                    if i.consume_shortcut(&s) {
+                        fired.push(cmd);
+                    }
+                }
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(fired, vec![Command::FindInFiles]);
+    }
+
+    #[test]
+    fn find_commands_target_the_script_or_the_search_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script("scripts/a.spk", "let hp = 1\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        super::super::script_editor::open(&mut core, &mut ui, "scripts/a.spk");
+        ui.apply_tab_requests();
+        run(Command::Find, &ctx, &mut core, &mut ui);
+        assert_eq!(
+            ui.scripts["scripts/a.spk"].find_request,
+            Some(super::super::find::FindRequest::Find)
+        );
+        run(Command::FindInFiles, &ctx, &mut core, &mut ui);
+        ui.apply_tab_requests();
+        assert!(ui.has_tab(&Tab::Search));
+        // Find usages works on the asset selected in the Assets panel.
+        run(Command::FindUsages, &ctx, &mut core, &mut ui);
+        assert!(ui.search.usages.is_none());
+        ui.assets.selected = Some("scripts/a.spk".into());
+        run(Command::FindUsages, &ctx, &mut core, &mut ui);
+        assert_eq!(
+            ui.search.usages.as_ref().map(|u| u.0.as_str()),
+            Some("scripts/a.spk")
+        );
+    }
+
+    #[test]
+    fn group_is_placed_at_the_selection_centre() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        // Freshly created: no cached global transforms yet.
+        let a = core
+            .create_entity(
+                "A",
+                None,
+                Some(Transform::from_translation(Vec3::new(2.0, 0.0, 0.0))),
+            )
+            .unwrap();
+        let b = core
+            .create_entity(
+                "B",
+                None,
+                Some(Transform::from_translation(Vec3::new(4.0, 2.0, 0.0))),
+            )
+            .unwrap();
+        core.selection.set_many(vec![a, b]);
+        group_selection(&mut core, &mut ui);
+        let g = core.selection.primary().unwrap();
+        assert_ne!(g, a);
+        assert_eq!(core.world.parent(a), Some(g));
+        assert_eq!(core.world.parent(b), Some(g));
+        let t = core.world.get::<Transform>(g).unwrap().translation;
+        assert!((t - Vec3::new(3.0, 1.0, 0.0)).length() < 1e-5, "{t}");
+        // Children kept their world positions.
+        let wa = core.world.live_global_transform(a).translation();
+        assert!((wa - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
     fn file_helpers() {
         assert_eq!(file_stem("Big Crate (2)"), "big_crate_2");
         assert_eq!(file_stem("   "), "untitled");
@@ -1758,7 +2041,11 @@ mod tests {
             for (name, _) in *items {
                 let before = core.world.len();
                 create_preset(&mut core, &mut ui, name, None);
-                let expected = if *name == "Stairs" { 9 } else { 1 };
+                let expected = match *name {
+                    "Stairs" => 9,
+                    "Ramp" => 2,
+                    _ => 1,
+                };
                 assert_eq!(core.world.len(), before + expected, "{name}");
                 let id = core.selection.primary().unwrap();
                 let t = core.world.get::<Transform>(id).unwrap().translation;
@@ -1810,8 +2097,9 @@ mod tests {
         let mut ui = UiState::default();
         create_preset(&mut core, &mut ui, "Ramp", None);
         let ramp = core.selection.primary().unwrap();
-        assert!(core.world.has::<Collider>(ramp));
-        let m = core.world.global_transform(ramp).matrix();
+        let slope = crate::core::blockout::parts(&core.world, ramp)[0];
+        assert!(core.world.has::<Collider>(slope));
+        let m = core.world.global_transform(slope).matrix();
         // Top surface corners of the unit cube scaled into the slab.
         let ys: Vec<f32> = [Vec3::new(0.0, 0.5, -0.5), Vec3::new(0.0, 0.5, 0.5)]
             .iter()
@@ -1821,10 +2109,7 @@ mod tests {
         let rise = (ys[0] - ys[1]).abs();
         assert!((rise - 1.0).abs() < 0.02, "rise {rise}");
         let low = ys[0].min(ys[1]) - ground;
-        assert!(
-            low > 0.0 && low < 0.25,
-            "low edge sits on the ground: {low}"
-        );
+        assert!(low.abs() < 1e-3, "low edge sits on the ground: {low}");
         create_preset(&mut core, &mut ui, "Stairs", None);
         let stairs = core.selection.primary().unwrap();
         assert_eq!(core.world.children(stairs).len(), 8);
@@ -1913,5 +2198,67 @@ mod tests {
         if core.editor_camera.forward().y < -0.05 {
             assert!(p.y.abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn ctrl_h_opens_replace_only_inside_a_script_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/a.spk";
+        core.write_script(path, "let hp = 1\n", false).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        super::super::script_editor::open(&mut core, &mut ui, path);
+        ui.apply_tab_requests();
+        // Returns whether the Ctrl+H press was consumed.
+        let mut press = |focus: egui::Id, ui: &mut UiState| {
+            ctx.memory_mut(|m| m.request_focus(focus));
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::H,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            };
+            let mut consumed = false;
+            let mut out = ctx.run_ui(input, |root| {
+                // Focus requests apply when the widget is seen; keep the
+                // id alive like a drawn widget would.
+                root.memory_mut(|m| m.request_focus(focus));
+                intercept_text_shortcuts(root.ctx(), &mut core, ui);
+                consumed = root.input(|i| i.events.is_empty());
+            });
+            out.textures_delta.clear();
+            consumed
+        };
+        // Another text field (e.g. an inspector name): left alone.
+        let other = egui::Id::NULL.with("inspector_name");
+        assert!(!press(other, &mut ui));
+        assert_eq!(ui.scripts[path].find_request, None);
+        // The script's code editor and its find field: Replace opens.
+        let editor = super::super::script_editor::editor_id(path);
+        assert!(press(editor, &mut ui));
+        assert_eq!(
+            ui.scripts[path].find_request,
+            Some(super::super::find::FindRequest::Replace)
+        );
+        ui.scripts.get_mut(path).unwrap().find_request = None;
+        assert!(press(editor.with("find_field"), &mut ui));
+        assert_eq!(
+            ui.scripts[path].find_request,
+            Some(super::super::find::FindRequest::Replace)
+        );
+        // Weights count Ctrl too: the order is most modifiers first.
+        let order = shortcut_order();
+        let count =
+            |m: &Modifiers| u8::from(m.ctrl || m.command) + u8::from(m.shift) + u8::from(m.alt);
+        assert!(
+            order
+                .windows(2)
+                .all(|w| count(&w[0].1.modifiers) >= count(&w[1].1.modifiers))
+        );
     }
 }

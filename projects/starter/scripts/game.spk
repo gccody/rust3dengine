@@ -1,0 +1,43 @@
+// The rules: collect every coin to win, don't fall off the island.
+// Lives on the "HUD" canvas and keeps its texts up to date. R restarts.
+export var player: entity
+export var fall_height: float = -6.0
+export var won: bool = false
+export var lost: bool = false
+
+var coins_text: entity
+var message_text: entity
+var total = 0
+
+fn on_start() {
+    coins_text = world.find("Coins Text")
+    message_text = world.find("Message Text")
+    total = world.find_all("coin").len()
+    ui.set_visible(message_text, false)
+}
+
+fn on_update(dt: float) {
+    if input.key_pressed("R") {
+        // Loading the running scene again restarts the game.
+        scene.load(scene.current())
+        return
+    }
+    if won or lost {
+        return
+    }
+    let left = world.find_all("coin").len()
+    ui.set_text(coins_text, f"Coins  {total - left} / {total}")
+    if left == 0 {
+        won = true
+        show_message("You win!", vec3(1.0, 0.85, 0.3))
+    } else if player.valid() and player.world_position.y < fall_height {
+        lost = true
+        show_message("You fell off!", vec3(1.0, 0.45, 0.4))
+    }
+}
+
+fn show_message(text: str, color: vec3) {
+    ui.set_text(message_text, text + "\nPress R to play again")
+    ui.set_color(message_text, color)
+    ui.set_visible(message_text, true)
+}

@@ -754,11 +754,20 @@ fn on_update(dt: float) {
 
     #[test]
     fn debug_commands_precede_the_commands_sharing_their_keys() {
-        let pos = |c: Command| Command::ALL.iter().position(|x| *x == c).unwrap();
-        assert!(pos(Command::DebugContinue) < pos(Command::PlayToggle));
-        assert!(pos(Command::DebugStepOver) < pos(Command::Step));
+        // Shortcuts are matched in `shortcut_order`: most modifiers first,
+        // then palette order, so F5/F10 reach the debugger first (and fall
+        // through to Play/Step while it is disabled).
+        let order = commands::shortcut_order();
+        let pos = |c: Command, alternate: bool| {
+            order
+                .iter()
+                .position(|(x, _, alt)| *x == c && *alt == alternate)
+                .unwrap()
+        };
+        assert!(pos(Command::DebugContinue, false) < pos(Command::PlayToggle, true));
+        assert!(pos(Command::DebugStepOver, false) < pos(Command::Step, true));
         // egui matches F11 shortcuts with Shift held too.
-        assert!(pos(Command::DebugStepOut) < pos(Command::DebugStepInto));
+        assert!(pos(Command::DebugStepOut, false) < pos(Command::DebugStepInto, false));
         assert!(Command::ALL.contains(&Command::ShowDebug));
     }
 

@@ -2,7 +2,7 @@
 
 use egui::{Align2, Color32, Key, RichText, Ui};
 use ember_runtime::core::glam::Vec3;
-use ember_runtime::core::{Script, Transform};
+use ember_runtime::core::{EntityId, Script, Transform};
 
 use super::commands::{self, Command};
 use super::icons;
@@ -26,7 +26,7 @@ pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
     (
         "Rotator",
         "Spins the entity around its up axis.",
-        "// Spins the entity around the Y axis.\nexport var degrees_per_second: float = 90.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, degrees_per_second * dt, 0))\n}\n",
+        "// Spins the entity around the Y axis.\nexport var degrees_per_second: float = 90.0\n\nfn on_update(dt: float) {\n    // quat.from_euler takes radians.\n    self.rotate(quat.from_euler(0, math.radians(degrees_per_second) * dt, 0))\n}\n",
     ),
     (
         "Follow camera",
@@ -36,11 +36,40 @@ pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
     (
         "Collectible",
         "Destroys itself when something tagged \"player\" touches it. Make its collider a trigger.",
-        "// A pickup: disappears when the player touches it.\n// Make this entity's collider a trigger (Is trigger) and tag the player \"player\".\nexport var spin: float = 120.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, spin * dt, 0))\n}\n\nfn on_collision(other: entity) {\n    if other.has_tag(\"player\") {\n        print(\"picked up \" + self.name)\n        world.destroy(self)\n    }\n}\n",
+        "// A pickup: disappears when the player touches it.\n// Make this entity's collider a trigger (Is trigger) and tag the player \"player\".\nexport var spin_degrees: float = 120.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, math.radians(spin_degrees) * dt, 0))\n}\n\nfn on_collision(other: entity) {\n    if other.has_tag(\"player\") {\n        print(\"picked up \" + self.name)\n        world.destroy(self)\n    }\n}\n",
     ),
 ];
 
-fn modal<R>(
+/// The index in [`SCRIPT_TEMPLATES`] of the template that fits the entity a
+/// new script is attached to: a trigger is a pickup (Collectible), a camera
+/// follows something, a dynamic body is a player; anything else starts
+/// empty. Newcomers keep the suggestion, so it must not be a player
+/// controller on a coin.
+pub fn suggested_template(world: &ember_runtime::core::World, id: EntityId) -> usize {
+    use ember_runtime::core::{BodyType, Camera, Collider, RigidBody};
+    let index = |name: &str| {
+        SCRIPT_TEMPLATES
+            .iter()
+            .position(|(n, _, _)| *n == name)
+            .unwrap_or(0)
+    };
+    if world.get::<Collider>(id).is_some_and(|c| c.is_sensor) {
+        index("Collectible")
+    } else if world.has::<Camera>(id) {
+        index("Follow camera")
+    } else if world
+        .get::<RigidBody>(id)
+        .is_some_and(|b| b.body_type == BodyType::Dynamic)
+    {
+        index("Player controller")
+    } else {
+        0
+    }
+}
+
+/// Draws a modal window with a title row; returns the body result and
+/// whether it was dismissed (Escape or click outside).
+pub(super) fn modal<R>(
     ctx: &egui::Context,
     id: &str,
     title: &str,
@@ -68,7 +97,9 @@ fn modal<R>(
     (resp.inner, escaped)
 }
 
-fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
+/// The OK / Cancel row (Enter confirms when OK is enabled); returns
+/// (ok, cancel).
+pub(super) fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     let mut out = (false, false);
     u.add_space(10.0);
     u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
@@ -363,87 +394,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 });
             }
         }
-        Dialog::Export(mut out) => {
-            let player = ember_runtime::export::default_player_binary();
-            // The player is built with the editor: a debug editor means a
-            // debug (huge, slow) player.
-            let debug = cfg!(debug_assertions)
-                || player
-                    .as_ref()
-                    .is_some_and(|p| p.components().any(|c| c.as_os_str() == "debug"));
-            let player_mb = player
-                .as_ref()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len() as f64 / 1_048_576.0);
-            let ((ok, cancel), esc) = modal(
-                ctx,
-                "export",
-                "Export Game",
-                icons::EXPORT,
-                480.0,
-                |u| {
-                    widgets::row(u, "Output folder", |u| {
-                        u.add(egui::TextEdit::singleline(&mut out).desired_width(f32::INFINITY))
-                    });
-                    widgets::hint(
-                        u,
-                        "Creates a standalone executable and a .pak with the game's assets. Scripts are checked first; export stops on errors.",
-                    );
-                    match &player {
-                        Some(p) => {
-                            widgets::row(u, "Player", |u| {
-                                u.label(
-                                    RichText::new(p.display().to_string())
-                                        .small()
-                                        .color(PALETTE.text_dim),
-                                )
-                            });
-                            if let Some(mb) = player_mb {
-                                widgets::row(u, "Game size", |u| {
-                                    u.label(
-                                        RichText::new(format!("about {mb:.0} MB + assets"))
-                                            .small()
-                                            .color(PALETTE.text_dim),
-                                    )
-                                });
-                            }
-                            if debug {
-                                u.label(
-                                RichText::new(format!(
-                                    "{}  This is a debug build of the player: the game will be much larger and slower. Build a release player with `cargo build --release -p ember-runtime` and export from the release editor for distribution.",
-                                    icons::WARNING
-                                ))
-                                .color(PALETTE.warning)
-                                .small(),
-                            );
-                            }
-                        }
-                        None => {
-                            u.label(RichText::new(format!("{}  ember-player was not found next to the editor. Build it with `cargo build -p ember-runtime`.", icons::WARNING_CIRCLE)).color(PALETTE.error));
-                        }
-                    }
-                    buttons(u, "Export", player.is_some() && !out.trim().is_empty())
-                },
-            );
-            if cancel || esc {
-                ui.dialog = None;
-            } else if ok {
-                ui.dialog = None;
-                if let Some(player) = player {
-                    let r = core.export(std::path::Path::new(out.trim()), &player);
-                    if let Some(rep) =
-                        ui.report(r, |rep| format!("Exported {}", rep.executable.display()))
-                    {
-                        ui.toast(
-                            ember_runtime::LogLevel::Info,
-                            format!("Game exported to {}", rep.executable.display()),
-                        );
-                    }
-                }
-            } else {
-                ui.dialog = Some(Dialog::Export(out));
-            }
-        }
+        Dialog::Export(d) => super::export_dialog::show(ctx, core, ui, *d),
         Dialog::CreatePrefab(id, mut path) => {
             let err = path_error(&path, ".prefab.ron");
             let exists = err.is_none() && core.project_dir.join(path.trim()).is_file();
@@ -524,13 +475,63 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = Some(Dialog::RenameAsset { from, to });
             }
         }
-        Dialog::DeleteAsset(path) => {
-            let ((ok, cancel), esc) = modal(ctx, "delete", "Delete", icons::TRASH, 400.0, |u| {
-                u.label(format!("Delete {path}?"));
-                u.label(RichText::new("This cannot be undone.").color(PALETTE.error));
-                buttons(u, "Delete", true)
-            });
+        Dialog::DuplicateArray {
+            mut count,
+            mut offset,
+        } => {
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "duplicate_array",
+                "Duplicate Array",
+                icons::DOTS_THREE,
+                380.0,
+                |u| {
+                    widgets::row(u, "Copies", |u| {
+                        u.add(
+                            egui::DragValue::new(&mut count)
+                                .range(1..=crate::core::MAX_ARRAY_COPIES),
+                        )
+                    });
+                    widgets::row(u, "Offset", |u| {
+                        let mut v = Vec3::from_array(offset);
+                        let changed = widgets::vec3_fields(u, &mut v, 0.05);
+                        if v.is_finite() {
+                            offset = v.to_array();
+                        }
+                        changed
+                    });
+                    widgets::hint(
+                        u,
+                        "Each copy is shifted by the offset (world metres) from the previous one; 1 copy duplicates with an offset. One undo step.",
+                    );
+                    buttons(u, "Duplicate", count >= 1)
+                },
+            );
             if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                super::level_tools::run_array_duplicate(core, ui, count, offset);
+            } else {
+                ui.dialog = Some(Dialog::DuplicateArray { count, offset });
+            }
+        }
+        Dialog::DeleteAsset { path, usages } => {
+            let mut show = false;
+            let width = if usages.is_empty() { 400.0 } else { 520.0 };
+            let ((ok, cancel), esc) = modal(ctx, "delete", "Delete", icons::TRASH, width, |u| {
+                show = super::asset_tools::delete_dialog_body(u, &path, &usages);
+                let label = if usages.is_empty() {
+                    "Delete"
+                } else {
+                    "Delete anyway"
+                };
+                buttons(u, label, true)
+            });
+            if show {
+                ui.dialog = None;
+                super::search_panel::show_usages(core, ui, &path);
+            } else if cancel || esc {
                 ui.dialog = None;
             } else if ok {
                 ui.dialog = None;
@@ -870,66 +871,17 @@ pub fn starter_content(core: &mut EditorCore) {
     let _ = Script::default();
 }
 
-/// Draws the command palette (Ctrl+K): fuzzy search over commands, scenes,
-/// scripts and entities.
+/// Draws the command palette (Ctrl+K): fuzzy search over commands, assets,
+/// entities and components to add (see [`super::palette`]).
 pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
     let Some(mut st) = ui.palette.take() else {
         return;
     };
-    #[derive(Clone)]
-    enum Item {
-        Cmd(Command),
-        Open(String),
-        Entity(ember_runtime::core::EntityId),
-    }
-    let mut items: Vec<(i32, String, String, Item)> = Vec::new();
-    for &c in Command::ALL {
-        if let Some(s) = commands::fuzzy_score(&st.query, c.label()) {
-            items.push((
-                s + 5,
-                format!("{}  {}", c.icon(), c.label()),
-                c.shortcut_text(ctx),
-                Item::Cmd(c),
-            ));
-        }
-    }
-    if !st.query.trim().is_empty() {
-        for f in &ui.assets.files {
-            let k = super::assets::kind_of(f);
-            if matches!(
-                k,
-                super::assets::AssetKind::Script
-                    | super::assets::AssetKind::Scene
-                    | super::assets::AssetKind::Prefab
-            ) && let Some(s) = commands::fuzzy_score(&st.query, f)
-            {
-                items.push((
-                    s,
-                    format!("{}  {f}", super::assets::kind_style(k).0),
-                    "open".into(),
-                    Item::Open(f.clone()),
-                ));
-            }
-        }
-        let w = core.active_world();
-        for e in w.entities() {
-            let name = w.name(e);
-            if let Some(s) = commands::fuzzy_score(&st.query, &name) {
-                items.push((
-                    s - 2,
-                    format!("{}  {name}", super::hierarchy::entity_icon(w, e)),
-                    format!("#{}", e.0),
-                    Item::Entity(e),
-                ));
-            }
-        }
-    }
-    items.sort_by_key(|it| std::cmp::Reverse(it.0));
-    items.truncate(40);
+    let items = super::palette::entries(ctx, core, ui, &st.query);
     if st.index >= items.len() {
         st.index = items.len().saturating_sub(1);
     }
-    let mut chosen: Option<Item> = None;
+    let mut chosen: Option<super::palette::PaletteAction> = None;
     let mut close = false;
     let (up, down, enter, esc) = ctx.input(|i| {
         (
@@ -946,7 +898,7 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         st.index += 1;
     }
     if enter && let Some(it) = items.get(st.index) {
-        chosen = Some(it.3.clone());
+        chosen = Some(it.action.clone());
     }
     if esc {
         close = true;
@@ -965,69 +917,60 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     let r = widgets::search_field(
                         a,
                         &mut st.query,
-                        "Type a command, scene, script or entity name…",
+                        "Type a command, asset, entity or component name…",
                     );
                     r.request_focus();
                     if r.changed() {
                         st.index = 0;
                     }
                     a.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(360.0).show(a, |a| {
-                        for (i, (_, label, right, item)) in items.iter().enumerate() {
-                            let sel = i == st.index;
-                            let resp = a
-                                .horizontal(|a| {
-                                    let r = a.selectable_label(sel, label.as_str());
-                                    a.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |a| {
-                                            a.label(
-                                                RichText::new(right)
-                                                    .small()
-                                                    .color(PALETTE.text_faint),
-                                            );
-                                        },
-                                    );
-                                    r
-                                })
-                                .inner;
-                            if sel {
-                                resp.scroll_to_me(None);
+                    // The area remembers last frame's size: ask for the
+                    // rows' height so the list grows when results appear.
+                    let rows_h = items.len() as f32 * (a.spacing().interact_size.y + 4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .min_scrolled_height(rows_h.min(360.0))
+                        .show(a, |a| {
+                            for (i, entry) in items.iter().enumerate() {
+                                let (label, right, item) =
+                                    (&entry.label, &entry.hint, &entry.action);
+                                let sel = i == st.index;
+                                let resp = a
+                                    .horizontal(|a| {
+                                        let r = a.selectable_label(sel, label.as_str());
+                                        a.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |a| {
+                                                a.label(
+                                                    RichText::new(right)
+                                                        .small()
+                                                        .color(PALETTE.text_faint),
+                                                );
+                                            },
+                                        );
+                                        r
+                                    })
+                                    .inner;
+                                if sel {
+                                    resp.scroll_to_me(None);
+                                }
+                                if resp.clicked() {
+                                    chosen = Some(item.clone());
+                                }
                             }
-                            if resp.clicked() {
-                                chosen = Some(item.clone());
+                            if items.is_empty() {
+                                a.label(RichText::new("No results").color(PALETTE.text_faint));
                             }
-                        }
-                        if items.is_empty() {
-                            a.label(RichText::new("No results").color(PALETTE.text_faint));
-                        }
-                    });
+                        });
                 });
         });
     if ctx.input(|i| i.pointer.any_pressed()) && !ctx.is_pointer_over_egui() {
         close = true;
     }
-    match chosen {
-        Some(Item::Cmd(c)) => {
-            ui.palette = None;
-            if c != Command::Palette {
-                commands::run(c, ctx, core, ui);
-            }
-            return;
-        }
-        Some(Item::Open(f)) => {
-            ui.palette = None;
-            super::assets::open_asset(core, ui, &f);
-            return;
-        }
-        Some(Item::Entity(e)) => {
-            ui.palette = None;
-            core.selection.set(Some(e));
-            super::hierarchy::reveal(core.active_world(), ui, e);
-            ui.actions.push(super::state::Action::FrameSelection);
-            return;
-        }
-        None => {}
+    if let Some(action) = chosen {
+        ui.palette = None;
+        super::palette::run(ctx, core, ui, action);
+        return;
     }
     if !close {
         ui.palette = Some(st);
@@ -1049,6 +992,54 @@ mod tests {
                 "template {name} has errors: {:?}",
                 d.iter().map(|d| d.to_string()).collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn new_scripts_suggest_a_template_for_the_entity() {
+        use ember_runtime::core::{BodyType, Camera, Collider, RigidBody, World};
+        let name = |w: &World, id| SCRIPT_TEMPLATES[suggested_template(w, id)].0;
+        let mut w = World::new();
+        let plain = w.spawn_named("Empty");
+        assert_eq!(name(&w, plain), "Empty");
+        let coin = w.spawn_named("Coin");
+        w.insert(
+            coin,
+            Collider {
+                is_sensor: true,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(name(&w, coin), "Collectible");
+        let wall = w.spawn_named("Wall");
+        w.insert(wall, Collider::default()).unwrap();
+        assert_eq!(name(&w, wall), "Empty");
+        let cam = w.spawn_named("Camera");
+        w.insert(cam, Camera::default()).unwrap();
+        assert_eq!(name(&w, cam), "Follow camera");
+        let ball = w.spawn_named("Ball");
+        w.insert(ball, RigidBody::default()).unwrap();
+        assert_eq!(name(&w, ball), "Player controller");
+        let floor = w.spawn_named("Floor");
+        w.insert(
+            floor,
+            RigidBody {
+                body_type: BodyType::Fixed,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(name(&w, floor), "Empty");
+    }
+
+    #[test]
+    fn rotating_templates_convert_degrees() {
+        // `quat.from_euler` takes radians; the templates expose degrees.
+        for (name, _, src) in SCRIPT_TEMPLATES {
+            if src.contains("from_euler") {
+                assert!(src.contains("math.radians("), "template {name}");
+            }
         }
     }
 

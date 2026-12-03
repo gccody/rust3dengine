@@ -22,6 +22,9 @@
 //!   anchors, a toggle's checkmark visibility, a scroll view's content offset and the text shown
 //!   by a text field.
 //!
+//! Entities that are not active in the hierarchy (an [`Inactive`] entity and its subtree) are
+//! left out entirely: they are not laid out, drawn or hit, like in every other system.
+//!
 //! Determinism: canvases are processed in (sort order, entity id) order and children in
 //! (z order, sibling order, entity id) order; maps are only used for lookups.
 
@@ -35,7 +38,7 @@ use ember_core::ui::{
     UiToggle,
 };
 use ember_core::world::Uid;
-use ember_core::{EntityId, Parent, SiblingOrder, World};
+use ember_core::{EntityId, Inactive, Parent, SiblingOrder, World};
 use ember_renderer::CameraDesc;
 use serde::Serialize;
 
@@ -824,14 +827,19 @@ const MAX_DEPTH: u32 = 64;
 /// Most UI nodes laid out per frame.
 pub const MAX_NODES: usize = 20_000;
 
-/// Children of every entity in authoring order (sibling order, then id).
+/// Children of every entity in authoring order (sibling order, then id). Inactive entities
+/// are left out, which removes their whole subtree from the pass (it only descends through
+/// this map).
 fn children_map(world: &World) -> HashMap<EntityId, Vec<EntityId>> {
     let mut map: HashMap<EntityId, Vec<(u8, i64, EntityId)>> = HashMap::new();
-    for (u, p, o) in world
+    for (u, p, o, inactive) in world
         .ecs()
-        .query::<(&Uid, &Parent, Option<&SiblingOrder>)>()
+        .query::<(&Uid, &Parent, Option<&SiblingOrder>, Option<&Inactive>)>()
         .iter()
     {
+        if inactive.is_some() {
+            continue;
+        }
         let key = match o {
             Some(o) => (0u8, i64::from(o.0)),
             None => (1u8, u.0.0 as i64),
@@ -860,6 +868,7 @@ pub fn compute_layout(
         .iter()
         .map(|(u, c)| (c.sort_order, u.0, c.clone()))
         .collect();
+    canvases.retain(|(_, e, _)| world.is_active(*e));
     if canvases.is_empty() {
         // Scenes without UI pay nothing.
         return ComputedLayout {

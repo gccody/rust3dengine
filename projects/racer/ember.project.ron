@@ -1,6 +1,7 @@
 (
   name: "Apex Drift",
   version: "0.1.0",
+  identifier: "apex-drift",
   startup_scene: "scenes/main.scene.ron",
   window: (title: "Apex Drift", width: 1600, height: 900, vsync: true, fullscreen: false, resizable: true),
   simulation: (

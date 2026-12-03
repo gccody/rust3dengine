@@ -1,0 +1,6 @@
+(
+  name: "Starter Game",
+  version: "0.1.0",
+  startup_scene: "scenes/main.scene.ron",
+  window: (title: "Starter Game", width: 1280, height: 720, vsync: true, fullscreen: false, resizable: true),
+)

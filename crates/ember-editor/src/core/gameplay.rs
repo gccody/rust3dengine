@@ -20,8 +20,9 @@ use ember_runtime::core::userdata;
 
 use super::{EditorCore, EditorError, EditorResult, invalid};
 
-/// Longest text accepted by [`EditorCore::type_text`].
-pub const MAX_TYPED_TEXT: usize = 4096;
+/// Longest text accepted by [`EditorCore::type_text`]: what the game keeps
+/// of one frame's typed text.
+pub const MAX_TYPED_TEXT: usize = ember_runtime::core::input::MAX_TEXT_PER_FRAME;
 
 /// Where play mode stores save games and preferences.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -177,14 +178,19 @@ impl EditorCore {
     }
 
     /// Types text into the running game (seen by `input.text()` next frame).
-    pub fn type_text(&mut self, text: &str) -> EditorResult<()> {
+    /// Returns how many characters the game accepted: control characters
+    /// are dropped, and text typed earlier in the same frame counts toward
+    /// the frame's [`MAX_TYPED_TEXT`] bytes.
+    pub fn type_text(&mut self, text: &str) -> EditorResult<usize> {
         if text.len() > MAX_TYPED_TEXT {
             return Err(invalid(format!(
-                "text is limited to {MAX_TYPED_TEXT} bytes per call"
+                "text is limited to {MAX_TYPED_TEXT} bytes per frame"
             )));
         }
-        self.play_input()?.push_text(text);
-        Ok(())
+        let input = self.play_input()?;
+        let before = input.text_stream().chars().count();
+        input.push_text(text);
+        Ok(input.text_stream().chars().count() - before)
     }
 }
 
@@ -271,11 +277,21 @@ mod tests {
                 .is_err()
         );
         assert!(core.gamepad_button(7, GamepadButton::South, true).is_err());
-        core.type_text("hi").unwrap();
+        assert_eq!(
+            core.type_text("hi\n").unwrap(),
+            2,
+            "control characters dropped"
+        );
         assert!(core.type_text(&"x".repeat(MAX_TYPED_TEXT + 1)).is_err());
+        // The frame's buffer is shared: what does not fit is reported.
+        assert_eq!(
+            core.type_text(&"x".repeat(MAX_TYPED_TEXT)).unwrap(),
+            MAX_TYPED_TEXT - 2
+        );
+        assert_eq!(core.type_text("y").unwrap(), 0);
         let input = &core.play.as_ref().unwrap().sim.state.input;
         assert!(input.gamepad_button_down(pad, GamepadButton::South));
-        assert_eq!(input.text(), "hi");
+        assert!(input.text().starts_with("hix"));
         core.disconnect_gamepad(pad).unwrap();
         assert!(core.disconnect_gamepad(pad).is_err());
     }

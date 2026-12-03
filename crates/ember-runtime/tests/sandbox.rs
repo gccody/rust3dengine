@@ -52,6 +52,18 @@ fn sandbox_scene_passes_api_test() {
     )
     .unwrap();
     sim.configure_audio(&manifest.audio);
+    // The API test is switched off in the scene so newcomers pressing Play
+    // see the sandbox without test output; the test switches it on.
+    let api = sim
+        .state
+        .world
+        .find_by_name("API Test")
+        .expect("API Test entity");
+    assert!(
+        !sim.state.world.is_active(api),
+        "the API test must be inactive in the shipped scene"
+    );
+    sim.state.world.set_active(api, true).unwrap();
     sim.start();
     sim.step_frames(150, 1.0 / 60.0);
 
@@ -70,11 +82,6 @@ fn sandbox_scene_passes_api_test() {
         prints.join("\n")
     );
 
-    let api = sim
-        .state
-        .world
-        .find_by_name("API Test")
-        .expect("API Test entity");
     let export = |name: &str| sim.state.script_export(api, name);
     assert_eq!(
         export("completed"),
@@ -90,6 +97,10 @@ fn sandbox_scene_passes_api_test() {
     );
     let checks = export("checks").and_then(|v| v.as_int()).unwrap();
     assert!(checks > 80, "only {checks} checks ran");
+    // Headless there is no monitor and no display scaling; the script
+    // itself only checks what also holds in a window.
+    assert_eq!(export("resolutions_seen"), Some(Value::Int(0)));
+    assert_eq!(export("scale_seen"), Some(Value::Float(1.0)));
 
     // Gameplay side effects: the spawner produced crates, physics ran.
     assert!(!sim.state.world.find_by_tag("crate").is_empty());
@@ -105,11 +116,90 @@ fn sandbox_scene_passes_api_test() {
     );
 }
 
+/// Pressing Play in the sandbox shows the scene, not the API test: no test
+/// output in the console, no test HUD, no errors.
+#[test]
+fn sandbox_plays_without_test_output() {
+    let dir = sandbox_dir();
+    let manifest = ProjectManifest::load(&dir).unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(&dir));
+    let mut sim = Simulation::from_scene_path(
+        &manifest.startup_scene,
+        assets,
+        Audio::silent(),
+        &manifest.simulation,
+    )
+    .unwrap();
+    sim.configure_audio(&manifest.audio);
+    sim.start();
+    sim.step_frames(90, 1.0 / 60.0);
+    let log: Vec<String> = sim
+        .state
+        .log
+        .entries()
+        .map(|e| format!("[{}] {:?} {}", e.source, e.level, e.message))
+        .collect();
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("api_test") || l.contains("FAIL")),
+        "{log:#?}"
+    );
+    assert!(
+        !sim.state.log.entries().any(|e| e.level == LogLevel::Error),
+        "{log:#?}"
+    );
+    let api = sim.state.world.find_by_name("API Test").unwrap();
+    assert!(
+        !matches!(sim.state.script_export(api, "checks"), Some(Value::Int(n)) if n > 0),
+        "the API test did not run"
+    );
+    assert!(
+        sim.state.world.find_by_name("Probe Button").is_none(),
+        "the API test's UI probe is not on screen"
+    );
+}
+
+/// Type-checks every ```spark block of a Markdown file against the engine's
+/// API and returns how many there were. Blocks without a function are API
+/// listings and are wrapped in an `on_update` hook.
+fn compile_doc_snippets(runtime: &ScriptRuntime, doc: &str) -> usize {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Normalize line endings (Windows checkouts may use CRLF).
+    let text = std::fs::read_to_string(root.join(doc))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let mut rest = text.as_str();
+    let mut checked = 0;
+    while let Some(start) = rest.find("```spark\n") {
+        let body = &rest[start + 9..];
+        let end = body.find("```").expect("unterminated code block");
+        let code = &body[..end];
+        let source = if code.contains("fn ") {
+            code.to_string()
+        } else {
+            format!("fn on_update(dt: float) {{\n{code}\n}}")
+        };
+        if let Err(diags) = runtime.compile(&format!("{doc}#{checked}"), &source) {
+            panic!(
+                "example in {doc} does not compile:\n{}\n{}",
+                source,
+                diags
+                    .iter()
+                    .map(|d| d.rendered.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        checked += 1;
+        rest = &body[end + 3..];
+    }
+    checked
+}
+
 /// Every ```spark block in the user-facing docs must compile against the
 /// real engine API, so documentation can never drift from the bindings.
 #[test]
 fn documentation_examples_compile() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let runtime = ScriptRuntime::new(1_000_000).unwrap();
     let mut checked = 0;
     for doc in [
@@ -117,37 +207,25 @@ fn documentation_examples_compile() {
         "docs/scripting-api.md",
         ".claude/skills/spark-scripting/SKILL.md",
     ] {
-        // Normalize line endings (Windows checkouts may use CRLF).
-        let text = std::fs::read_to_string(root.join(doc))
-            .unwrap()
-            .replace("\r\n", "\n");
-        let mut rest = text.as_str();
-        while let Some(start) = rest.find("```spark\n") {
-            let body = &rest[start + 9..];
-            let end = body.find("```").expect("unterminated code block");
-            let code = &body[..end];
-            // Snippets listing API calls without a hook are wrapped in one.
-            let source = if code.contains("fn ") {
-                code.to_string()
-            } else {
-                format!("fn on_update(dt: float) {{\n{code}\n}}")
-            };
-            if let Err(diags) = runtime.compile(&format!("{doc}#{checked}"), &source) {
-                panic!(
-                    "example in {doc} does not compile:\n{}\n{}",
-                    source,
-                    diags
-                        .iter()
-                        .map(|d| d.rendered.clone())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-            }
-            checked += 1;
-            rest = &body[end + 3..];
-        }
+        checked += compile_doc_snippets(&runtime, doc);
     }
     assert!(checked >= 3, "found only {checked} examples");
+}
+
+/// The tutorial's scripts are typed in by newcomers: every one must work.
+#[test]
+fn getting_started_examples_compile() {
+    let runtime = ScriptRuntime::new(1_000_000).unwrap();
+    let checked = compile_doc_snippets(&runtime, "docs/getting-started.md");
+    assert!(checked >= 4, "found only {checked} examples");
+}
+
+/// The Lua cheat sheet promises that every Spark example compiles.
+#[test]
+fn lua_cheat_sheet_examples_compile() {
+    let runtime = ScriptRuntime::new(1_000_000).unwrap();
+    let checked = compile_doc_snippets(&runtime, "docs/spark/coming-from-lua.md");
+    assert!(checked >= 12, "found only {checked} examples");
 }
 
 /// The sandbox player is driven by input actions: the left stick of any

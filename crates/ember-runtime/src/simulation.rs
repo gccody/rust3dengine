@@ -15,7 +15,15 @@
 //! `on_fixed_update` (see [`ember_core::input`]). Frames that run no fixed
 //! step carry fixed edges over to the next step, except while gameplay
 //! time is stopped (`time.set_scale(0)`): presses made in a pause menu are
-//! discarded instead of being delivered to gameplay on resume.
+//! discarded instead of being delivered to gameplay on resume, and the
+//! fixed action layer is settled every paused frame
+//! ([`ActionSet::settle`]) so a key pressed during the pause and held
+//! through the resume is not a gameplay press either. A frame that merely
+//! has a zero duration (time not stopped) keeps its edges for the next step.
+//!
+//! The frame action layer runs on unscaled time (hold and tap interactions
+//! in menus keep working while the game is paused); the fixed layer on the
+//! fixed step.
 //!
 //! ## Debugging
 //!
@@ -30,7 +38,16 @@
 //! Entities that are not active in the hierarchy
 //! ([`ember_core::activation`]) receive no hooks: their scripts are not
 //! instantiated (and `on_start` does not run) until they first become
-//! active, and running instances pause, keeping their state.
+//! active — even when an earlier `on_start` of the same lifecycle pass
+//! deactivated them — and running instances pause, keeping their state.
+//! Messages sent to inactive entities are dropped (see
+//! [`crate::messages`]).
+//!
+//! ## Hot reload of input actions
+//!
+//! The action map (`input.ron`) is watched like other assets: an edit is
+//! applied while the game runs, the player's runtime rebinding is kept on
+//! top of the new defaults, and a malformed edit is reported and ignored.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -114,6 +131,9 @@ impl Simulation {
             state.log.warn("engine", w);
         }
         state.actions = ActionSet::new(actions);
+        if !settings.input_actions.is_empty() {
+            state.watch_asset(&settings.input_actions);
+        }
         let fixed = 1.0 / settings.fixed_hz.clamp(1.0, 1000.0);
         state.time.fixed_delta = fixed;
         state.physics.set_solver_substeps(settings.physics_substeps);
@@ -200,6 +220,30 @@ impl Simulation {
     pub fn set_paused(&mut self, paused: bool) {
         self.host_paused = paused;
         self.apply_audio_pause();
+    }
+
+    /// While the host keeps the game paused (no [`Simulation::frame`]
+    /// runs), absorbs the input it forwarded: actions track what is held
+    /// without edges, and per-frame edges, typed text and mouse motion are
+    /// dropped, so nothing given to a paused game arrives as presses or text
+    /// when it resumes. Call once per host frame while paused, from
+    /// interactive hosts only (a scripted client that queues input and then
+    /// steps a paused game wants that input delivered).
+    ///
+    /// Does nothing while a script is paused in the debugger: that frame is
+    /// only suspended, and the rest of it (after the paused hook) must still
+    /// see this frame's edges and text; they are cleared when it finishes.
+    pub fn absorb_paused_input(&mut self) {
+        if self.is_debug_paused() {
+            return;
+        }
+        let state = &mut self.state;
+        state.input.set_fixed_context(true);
+        state.actions.settle(&state.input);
+        state.input.set_fixed_context(false);
+        state.actions.settle(&state.input);
+        state.input.end_frame();
+        state.input.end_fixed_step();
     }
 
     /// Paused by the host?
@@ -301,13 +345,22 @@ impl Simulation {
     /// scene switches.
     fn frame_end(&mut self, real_dt: f64) {
         self.state.world.update_global_transforms();
+        // Particles spawn where their emitters end the frame. This runs only
+        // when the frame finishes, so particles freeze while a script is
+        // paused in the debugger.
+        let (dt, unscaled) = (self.state.time.delta, self.state.time.unscaled_delta);
+        self.state
+            .particles
+            .update(&mut self.state.world, dt, unscaled);
         // Audio runs on real time, unclamped (a device kept playing through
         // a hitch): fades and menu sounds continue while the game is paused;
         // pausable buses freeze instead.
         self.sync_audio(real_dt);
         // The UI is laid out and drawn from the frame's final state.
         crate::ui::end_frame(&mut self.state);
+        self.state.release_orphaned_text_input();
         self.state.input.end_frame();
+        self.report_saves();
         if let Some(path) = self.state.requested_scene.take() {
             // A synchronous load wins over one in flight.
             self.state.cancel_scene_load();
@@ -440,12 +493,33 @@ impl Simulation {
         }
     }
 
-    /// Updates the input actions from the input the UI did not consume.
-    fn update_actions(&mut self) {
+    /// Updates the input actions from the input the UI did not consume;
+    /// `dt` is the time since the layer's previous update.
+    fn update_actions(&mut self, dt: f64) {
         let state = &mut self.state;
         match state.ui_system.unconsumed_input(&state.input) {
-            Some(view) => state.actions.update(&view),
-            None => state.actions.update(&state.input),
+            Some(view) => state.actions.update(&view, dt),
+            None => state.actions.update(&state.input, dt),
+        }
+    }
+
+    /// Logs the outcome of background save commits and recovered save
+    /// problems (a damaged slot loaded from its backup).
+    fn report_saves(&mut self) {
+        let state = &mut self.state;
+        for (slot, result) in state.saves.take_commit_results() {
+            match result {
+                Ok(()) => state.save_error.clear(),
+                Err(e) => {
+                    state
+                        .log
+                        .error("save", format!("save.commit_async(\"{slot}\") failed: {e}"));
+                    state.save_error = format!("{slot}: {e}");
+                }
+            }
+        }
+        for warning in state.saves.take_warnings() {
+            state.log.warn("save", warning);
         }
     }
 
@@ -700,6 +774,9 @@ impl Simulation {
         for &id in &doomed {
             self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
         }
+        // Text input belongs to the scene that asked for it; the new scene
+        // asks again (in `on_start`) if it wants it.
+        self.state.end_text_input();
         let doomed_set: std::collections::HashSet<EntityId> = doomed.iter().copied().collect();
         for id in doomed {
             self.state.instances.remove(&id);
@@ -883,6 +960,11 @@ impl Simulation {
         let files = self.state.asset_watch.changed(assets.as_ref());
         let mut models_changed = false;
         for path in files {
+            if path == self.settings.input_actions {
+                self.reload_input_actions();
+                changed.push(path);
+                continue;
+            }
             if self.state.model_cache.remove(&path).is_some() || path_is_model(&path) {
                 models_changed = true;
             }
@@ -916,6 +998,23 @@ impl Simulation {
         changed.sort();
         changed.dedup();
         changed
+    }
+
+    /// Re-reads the action map after its file changed (see the module docs).
+    fn reload_input_actions(&mut self) {
+        let path = self.settings.input_actions.clone();
+        match load_input_actions(self.state.assets.as_ref(), &path) {
+            Ok(map) => {
+                for warning in self.state.actions.replace_defaults(map) {
+                    self.state.log.warn("engine", format!("{path}: {warning}"));
+                }
+            }
+            Err(e) => {
+                self.state
+                    .log
+                    .error("engine", format!("{e}; keeping the previous input actions"));
+            }
+        }
     }
 
     /// Re-reads every loaded script (and every script it imports) from the

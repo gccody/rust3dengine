@@ -1,0 +1,522 @@
+//! The Search panel: "find in files" over every project script (Ctrl+Shift+F)
+//! and the results of "find usages" of an asset.
+//!
+//! Both are lists of places to jump to, so they share one dockable panel.
+//! Searches run on demand (Enter, option toggles, re-run button) rather than
+//! on every keystroke, and see unsaved editor text. Clicking a result opens
+//! the file at the match: scripts in the code editor with the match
+//! selected, scenes and prefabs the way the asset browser opens them, other
+//! files revealed in the Assets panel.
+
+use std::collections::BTreeMap;
+
+use egui::{RichText, Ui};
+
+use super::assets;
+use super::find::FindRequest;
+use super::icons;
+use super::state::{Tab, UiState};
+use super::theme::PALETTE;
+use super::widgets;
+use crate::core::{AssetUsage, EditorCore, ScriptMatch, SearchOptions, UsageKind};
+
+/// Matches shown by the panel at most.
+pub const PANEL_LIMIT: usize = 2000;
+
+/// What the panel shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SearchMode {
+    /// Find in files.
+    #[default]
+    Text,
+    /// Usages of an asset.
+    Usages,
+}
+
+/// State of the Search panel.
+#[derive(Debug, Default)]
+pub struct SearchPanelState {
+    /// Text mode or usages mode.
+    pub mode: SearchMode,
+    /// Find-in-files query.
+    pub query: String,
+    /// Matching options.
+    pub options: SearchOptions,
+    /// Results of the last search.
+    pub results: Vec<ScriptMatch>,
+    /// More matches exist than are listed.
+    pub truncated: bool,
+    /// The query and options the results belong to.
+    pub searched: Option<(String, SearchOptions)>,
+    /// Error of the last search.
+    pub error: Option<String>,
+    /// Focus the query field on the next frame.
+    pub focus: bool,
+    /// The asset whose usages are listed, and the usages.
+    pub usages: Option<(String, Vec<AssetUsage>)>,
+}
+
+/// Unsaved text of open script documents (searches see what users see).
+pub fn unsaved_scripts(ui: &UiState) -> BTreeMap<String, String> {
+    ui.scripts
+        .iter()
+        .filter(|(_, d)| d.dirty())
+        .map(|(p, d)| (p.clone(), d.text.clone()))
+        .collect()
+}
+
+/// Runs the find-in-files search for the panel's query.
+pub fn run_search(core: &EditorCore, ui: &mut UiState) {
+    let overrides = unsaved_scripts(ui);
+    let st = &mut ui.search;
+    st.mode = SearchMode::Text;
+    if st.query.is_empty() {
+        st.results.clear();
+        st.truncated = false;
+        st.searched = None;
+        st.error = None;
+        return;
+    }
+    match core.find_in_scripts(&st.query, st.options, &overrides, PANEL_LIMIT) {
+        Ok((results, truncated)) => {
+            st.results = results;
+            st.truncated = truncated;
+            st.error = None;
+        }
+        Err(e) => {
+            st.results.clear();
+            st.truncated = false;
+            st.error = Some(e.to_string());
+        }
+    }
+    st.searched = Some((st.query.clone(), st.options));
+}
+
+/// Opens the panel for a find-in-files search, pre-filled with the selected
+/// text of the active script when there is one.
+pub fn open_find_in_files(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) {
+    if let Some(path) = active_script(ui)
+        && let Some(doc) = ui.scripts.get(&path)
+        && let Some(r) = egui::TextEdit::load_state(ctx, super::script_editor::editor_id(&path))
+            .and_then(|s| s.cursor.char_range())
+    {
+        let (a, b) = (
+            r.primary.index.0.min(r.secondary.index.0),
+            r.primary.index.0.max(r.secondary.index.0),
+        );
+        let sel: String = doc.text.chars().skip(a).take(b - a).collect();
+        if !sel.is_empty() && !sel.contains('\n') {
+            ui.search.query = sel;
+            run_search(core, ui);
+        }
+    }
+    ui.search.mode = SearchMode::Text;
+    ui.search.focus = true;
+    ui.focus_tab(Tab::Search);
+}
+
+/// Lists the usages of `path` in the panel.
+pub fn show_usages(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    match core.asset_usages(path) {
+        Ok(list) => {
+            let n = list.len();
+            ui.search.usages = Some((path.to_string(), list));
+            ui.search.mode = SearchMode::Usages;
+            ui.focus_tab(Tab::Search);
+            ui.status(match n {
+                0 => format!("{path} is not used anywhere"),
+                1 => format!("{path} is used in 1 place"),
+                n => format!("{path} is used in {n} places"),
+            });
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
+/// The script shown in the focused dock leaf, if any.
+pub fn active_script(ui: &mut UiState) -> Option<String> {
+    match ui.dock.find_active_focused() {
+        Some((_, Tab::Script(p))) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// Opens the find (or find & replace) bar of the active script.
+pub fn request_find(ui: &mut UiState, request: FindRequest) {
+    match active_script(ui).and_then(|p| ui.scripts.get_mut(&p)) {
+        Some(doc) => doc.find_request = Some(request),
+        None => ui.status("Open a script to search in it (Ctrl+Shift+F searches every script)"),
+    }
+}
+
+/// Opens a find-in-files match: the script at the match, selected.
+pub fn open_match(core: &mut EditorCore, ui: &mut UiState, m: &ScriptMatch) {
+    super::script_editor::open_at(core, ui, &m.path, Some((m.line, m.col)));
+    if let Some(doc) = ui.scripts.get_mut(&m.path) {
+        let start = super::script_editor::offset_of(&doc.text, m.line, m.col);
+        let end = doc.text[start..]
+            .char_indices()
+            .nth(m.len)
+            .map_or(doc.text.len(), |(i, _)| start + i);
+        doc.select = Some((start, end));
+    }
+}
+
+/// Opens a usage: scripts at the line, scenes and prefabs as the asset
+/// browser opens them, anything else revealed in the Assets panel.
+pub fn open_usage(core: &mut EditorCore, ui: &mut UiState, u: &AssetUsage) {
+    match u.kind {
+        UsageKind::Script => {
+            super::script_editor::open_at(core, ui, &u.file, Some((u.line, u.col)))
+        }
+        UsageKind::Scene if u.file == core.scene_path => {
+            ui.status(format!("{} is the open scene", u.file));
+        }
+        UsageKind::Scene | UsageKind::Prefab => assets::open_asset(core, ui, &u.file),
+        UsageKind::Material | UsageKind::Other => assets::reveal(ui, &u.file),
+    }
+}
+
+/// Groups results by file, keeping their order.
+pub fn by_file<T>(items: &[T], file: impl Fn(&T) -> &str) -> Vec<(&str, Vec<&T>)> {
+    let mut out: Vec<(&str, Vec<&T>)> = Vec::new();
+    for it in items {
+        let f = file(it);
+        match out.last_mut() {
+            Some((last, list)) if *last == f => list.push(it),
+            _ => out.push((f, vec![it])),
+        }
+    }
+    out
+}
+
+/// Draws the Search panel.
+pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    u.horizontal(|u| {
+        let text = ui.search.mode == SearchMode::Text;
+        if u.selectable_label(text, format!("{}  Find in files", icons::MAGNIFYING_GLASS))
+            .clicked()
+        {
+            ui.search.mode = SearchMode::Text;
+        }
+        let label = match &ui.search.usages {
+            Some((p, _)) => format!("{}  Usages of {}", icons::LINK, file_name(p)),
+            None => format!("{}  Usages", icons::LINK),
+        };
+        if u.add_enabled(
+            ui.search.usages.is_some(),
+            egui::Button::selectable(!text, label),
+        )
+        .on_hover_text("Right-click an asset → Find usages")
+        .clicked()
+        {
+            ui.search.mode = SearchMode::Usages;
+        }
+    });
+    u.separator();
+    match ui.search.mode {
+        SearchMode::Text => text_view(u, core, ui),
+        SearchMode::Usages => usages_view(u, core, ui),
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let mut run = false;
+    u.horizontal(|u| {
+        let st = &mut ui.search;
+        let r = u.add(
+            egui::TextEdit::singleline(&mut st.query)
+                .hint_text("Find in every script (Enter)")
+                .desired_width((u.available_width() - 120.0).clamp(120.0, 420.0)),
+        );
+        if std::mem::take(&mut st.focus) {
+            r.request_focus();
+        }
+        if r.lost_focus() && u.input(|i| i.key_pressed(egui::Key::Enter)) {
+            run = true;
+            r.request_focus();
+        }
+        let mut toggle = |u: &mut Ui, on: &mut bool, text: RichText, tip: &str| {
+            if u.add(
+                egui::Button::new(text)
+                    .selected(*on)
+                    .frame_when_inactive(false),
+            )
+            .on_hover_text(tip)
+            .clicked()
+            {
+                *on = !*on;
+                run = true;
+            }
+        };
+        toggle(
+            u,
+            &mut st.options.case_sensitive,
+            RichText::new(icons::TEXT_AA),
+            "Match case",
+        );
+        toggle(
+            u,
+            &mut st.options.whole_word,
+            RichText::new("ab").underline().monospace(),
+            "Match whole word",
+        );
+        if widgets::icon_button(u, icons::ARROW_CLOCKWISE, "Search again").clicked() {
+            run = true;
+        }
+    });
+    if run {
+        run_search(core, ui);
+    }
+    let st = &ui.search;
+    if let Some(e) = &st.error {
+        u.label(RichText::new(e).color(PALETTE.error));
+        return;
+    }
+    let Some((q, _)) = &st.searched else {
+        widgets::empty_state(
+            u,
+            icons::MAGNIFYING_GLASS,
+            "Find in files",
+            "Type text and press Enter to search every script of the project.",
+        );
+        return;
+    };
+    let files = by_file(&st.results, |m| m.path.as_str());
+    let summary = match st.results.len() {
+        0 => format!("No results for \u{201C}{q}\u{201D}"),
+        n => format!(
+            "{n}{} match{} in {} file{}",
+            if st.truncated { "+" } else { "" },
+            if n == 1 { "" } else { "es" },
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
+        ),
+    };
+    u.label(RichText::new(summary).small().color(PALETTE.text_faint));
+    let mut open: Option<ScriptMatch> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("search_results")
+        .auto_shrink([false, false])
+        .show(u, |u| {
+            for (file, matches) in &files {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("{}  {file}  ({})", icons::FILE_CODE, matches.len()))
+                        .color(PALETTE.text),
+                )
+                .id_salt(("search_file", *file))
+                .default_open(true)
+                .show(u, |u| {
+                    for m in matches {
+                        if result_row(
+                            u,
+                            &format!("{}:{}", m.line, m.col),
+                            &m.text,
+                            m.text_col,
+                            m.len,
+                        )
+                        .clicked()
+                        {
+                            open = Some((*m).clone());
+                        }
+                    }
+                });
+            }
+        });
+    if let Some(m) = open {
+        open_match(core, ui, &m);
+    }
+}
+
+/// A clickable result row: location, then the line with the match
+/// highlighted. Returns the row's response.
+fn result_row(u: &mut Ui, location: &str, text: &str, col: usize, len: usize) -> egui::Response {
+    use egui::text::{LayoutJob, TextFormat};
+    let font = egui::FontId::monospace(12.0);
+    let mut job = LayoutJob::default();
+    job.append(
+        &format!("{location:>8}  "),
+        0.0,
+        TextFormat::simple(font.clone(), PALETTE.text_faint),
+    );
+    let before: String = text.chars().take(col).collect();
+    let hit: String = text.chars().skip(col).take(len).collect();
+    let after: String = text.chars().skip(col + len).collect();
+    job.append(
+        &before,
+        0.0,
+        TextFormat::simple(font.clone(), PALETTE.text_dim),
+    );
+    let mut hl = TextFormat::simple(font.clone(), PALETTE.text);
+    hl.background = PALETTE.accent_bg;
+    job.append(&hit, 0.0, hl);
+    job.append(&after, 0.0, TextFormat::simple(font, PALETTE.text_dim));
+    u.add(egui::Label::new(job).truncate().sense(egui::Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn usages_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let Some((path, usages)) = &ui.search.usages else {
+        widgets::empty_state(
+            u,
+            icons::LINK,
+            "Find usages",
+            "Right-click an asset and choose Find usages.",
+        );
+        return;
+    };
+    let path = path.clone();
+    let mut refresh = false;
+    u.horizontal(|u| {
+        u.label(RichText::new(&path).monospace().color(PALETTE.text));
+        u.label(
+            RichText::new(match usages.len() {
+                0 => "is not used anywhere".to_string(),
+                1 => "is used in 1 place".to_string(),
+                n => format!("is used in {n} places"),
+            })
+            .color(PALETTE.text_faint),
+        );
+        if widgets::icon_button(u, icons::ARROW_CLOCKWISE, "Search again").clicked() {
+            refresh = true;
+        }
+    });
+    let mut open: Option<AssetUsage> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("usage_results")
+        .auto_shrink([false, false])
+        .show(u, |u| {
+            for (file, list) in by_file(usages, |x| x.file.as_str()) {
+                let kind = list[0].kind;
+                let unsaved = if list[0].unsaved { "  (unsaved)" } else { "" };
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "{}  {file}{unsaved}  · {}  ({})",
+                        assets::kind_style(assets::kind_of(file)).0,
+                        kind.label(),
+                        list.len()
+                    ))
+                    .color(PALETTE.text),
+                )
+                .id_salt(("usage_file", file))
+                .default_open(true)
+                .show(u, |u| {
+                    for x in list {
+                        let col = x
+                            .text
+                            .find(x.target.as_str())
+                            .map_or(0, |b| x.text[..b].chars().count());
+                        if result_row(
+                            u,
+                            &format!("{}:{}", x.line, x.col),
+                            &x.text,
+                            col,
+                            x.target.chars().count(),
+                        )
+                        .clicked()
+                        {
+                            open = Some(x.clone());
+                        }
+                    }
+                });
+            }
+        });
+    if refresh {
+        show_usages(core, ui, &path);
+    }
+    if let Some(x) = open {
+        open_usage(core, ui, &x);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn results_group_by_file_in_order() {
+        let items = [("a", 1), ("a", 2), ("b", 3), ("a", 4)];
+        let g = by_file(&items, |x| x.0);
+        let shape: Vec<(&str, usize)> = g.iter().map(|(f, l)| (*f, l.len())).collect();
+        assert_eq!(shape, vec![("a", 2), ("b", 1), ("a", 1)]);
+    }
+
+    #[test]
+    fn find_in_files_sees_unsaved_text_and_opens_matches_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script(
+            "scripts/a.spk",
+            "fn on_start() {\n    print(\"hp\")\n}\n",
+            false,
+        )
+        .unwrap();
+        let mut ui = UiState::default();
+        super::super::script_editor::open(&mut core, &mut ui, "scripts/a.spk");
+        // Unsaved edit adds a second match.
+        ui.scripts
+            .get_mut("scripts/a.spk")
+            .unwrap()
+            .text
+            .push_str("// hp again\n");
+        ui.search.query = "hp".into();
+        run_search(&core, &mut ui);
+        assert_eq!(ui.search.results.len(), 2);
+        assert_eq!(
+            ui.search.searched.as_ref().map(|s| s.0.as_str()),
+            Some("hp")
+        );
+        let m = ui.search.results[0].clone();
+        open_match(&mut core, &mut ui, &m);
+        let doc = &ui.scripts["scripts/a.spk"];
+        let (s, e) = doc.select.unwrap();
+        assert_eq!(&doc.text[s..e], "hp");
+        // Empty query clears.
+        ui.search.query.clear();
+        run_search(&core, &mut ui);
+        assert!(ui.search.results.is_empty() && ui.search.searched.is_none());
+    }
+
+    #[test]
+    fn usages_open_the_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script(
+            "scripts/a.spk",
+            "fn on_start() {\n    print(\"audio/x.wav\")\n}\n",
+            false,
+        )
+        .unwrap();
+        let mut ui = UiState::default();
+        show_usages(&mut core, &mut ui, "audio/x.wav");
+        assert_eq!(ui.search.mode, SearchMode::Usages);
+        let (p, list) = ui.search.usages.as_ref().unwrap();
+        assert_eq!(p, "audio/x.wav");
+        assert_eq!(list.len(), 1);
+        let x = list[0].clone();
+        open_usage(&mut core, &mut ui, &x);
+        assert_eq!(ui.scripts["scripts/a.spk"].goto, Some((2, 12)));
+    }
+
+    #[test]
+    fn find_requests_go_to_the_active_script_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script("scripts/a.spk", "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        request_find(&mut ui, FindRequest::Find);
+        assert!(ui.status.is_some(), "explains what to do without a script");
+        super::super::script_editor::open(&mut core, &mut ui, "scripts/a.spk");
+        ui.apply_tab_requests();
+        request_find(&mut ui, FindRequest::Replace);
+        assert_eq!(
+            ui.scripts["scripts/a.spk"].find_request,
+            Some(FindRequest::Replace)
+        );
+    }
+}

@@ -204,7 +204,8 @@ impl Simulation {
                 // input actions) sees them, and the `on_ui_*` hooks run before this
                 // frame's updates.
                 crate::ui::begin_frame(&mut self.state);
-                self.update_actions();
+                let unscaled = self.state.time.unscaled_delta;
+                self.update_actions(unscaled);
                 if !self.state.ui_system.events().is_empty() {
                     let events = self.state.ui_system.events().to_vec();
                     self.push_front([
@@ -217,10 +218,18 @@ impl Simulation {
             Step::UiEvents { events, next } => self.ui_event(events, next),
             Step::FixedSteps => {
                 let steps = self.stepper.advance(self.state.time.delta);
-                if steps == 0 && self.state.time.delta <= 0.0 {
+                if steps == 0 && self.state.time.time_scale <= 0.0 {
                     // Gameplay time is stopped: edges belong to whatever runs in
-                    // `on_update` (a pause menu), not to the next fixed step.
+                    // `on_update` (a pause menu), not to the next fixed step, and
+                    // keys held now are not gameplay presses when time resumes.
                     self.state.input.end_fixed_step();
+                    self.state.input.set_fixed_context(true);
+                    let state = &mut self.state;
+                    match state.ui_system.unconsumed_input(&state.input) {
+                        Some(view) => state.actions.settle(&view),
+                        None => state.actions.settle(&state.input),
+                    }
+                    self.state.input.set_fixed_context(false);
                 }
                 self.push_front((0..steps).map(|_| Step::FixedBegin));
                 Flow::Done
@@ -229,7 +238,7 @@ impl Simulation {
                 let fixed = self.stepper.step();
                 // Everything in a fixed step reads the fixed-step input layer.
                 self.state.input.set_fixed_context(true);
-                self.update_actions();
+                self.update_actions(fixed);
                 self.push_front([
                     Step::CallAll {
                         hook: Hook::FixedUpdate,
@@ -540,14 +549,20 @@ impl Simulation {
                         };
                         continue;
                     };
-                    if let Some(slot) = self.state.instances.get_mut(&id) {
-                        slot.started = true;
-                    }
-                    lc.changed = true;
                     lc.phase = LcPhase::Start {
                         ids: Some(ids),
                         next: next + 1,
                     };
+                    // An earlier `on_start` of this pass may have deactivated it
+                    // (a manager hiding its panels): it starts when it is first
+                    // active instead.
+                    if !self.state.is_alive(id) || !self.state.world.is_active(id) {
+                        continue;
+                    }
+                    if let Some(slot) = self.state.instances.get_mut(&id) {
+                        slot.started = true;
+                    }
+                    lc.changed = true;
                     self.steps.push_front(Step::Lifecycle(lc));
                     return self.hook(id, Hook::Start, &[]);
                 }
@@ -661,7 +676,8 @@ impl Simulation {
                     );
                     continue;
                 }
-                if !self.state.is_alive(id) {
+                // Broadcasts skip inactive entities (see `crate::messages`).
+                if !self.state.is_alive(id) || !self.state.world.is_active(id) {
                     pump.broadcast = Some((msg, targets, next + 1));
                     continue;
                 }
@@ -699,6 +715,10 @@ impl Simulation {
                     let id = EntityId(raw);
                     if !self.state.is_alive(id) {
                         self.state.message_stats.dropped_dead += 1;
+                        continue;
+                    }
+                    if !self.state.world.is_active(id) {
+                        self.state.message_stats.dropped_inactive += 1;
                         continue;
                     }
                     let (delivery, flow) =

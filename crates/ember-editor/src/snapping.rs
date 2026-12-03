@@ -1,0 +1,405 @@
+//! Level-design snapping math: vertex snapping, surface placement, rigid
+//! group moves and snap-step stepping.
+//!
+//! Kept free of egui and of the editor state so every rule can be unit
+//! tested. [`crate::core`] gathers the geometry (mesh vertices, ray hits)
+//! and the viewport feeds the cursor in; the decisions — which vertex is
+//! "under the cursor", where an object rests on a surface, how the rest of
+//! a selection follows — are made here.
+
+use ember_runtime::core::glam::{Quat, Vec2, Vec3};
+use ember_runtime::renderer::CameraDesc;
+
+use crate::camera::world_to_screen;
+
+/// Smallest snap step any tool accepts.
+pub const MIN_SNAP_STEP: f32 = 0.001;
+/// Largest translation / scale snap step.
+pub const MAX_SNAP_STEP: f32 = 1000.0;
+/// Largest rotation snap step (degrees).
+pub const MAX_ROTATE_STEP: f32 = 180.0;
+/// Default screen radius (pixels) within which a vertex counts as "under
+/// the cursor".
+pub const VERTEX_PICK_PIXELS: f32 = 18.0;
+
+/// Intersects a ray with a triangle (both sides). Returns the ray
+/// parameter `t >= 0` and the unit face normal oriented against the ray, so
+/// it always points to the side the ray came from.
+pub fn ray_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, Vec3)> {
+    let e1 = b - a;
+    let e2 = c - a;
+    let p = d.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = o - a;
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = d.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(q) * inv;
+    if t < 0.0 || !t.is_finite() {
+        return None;
+    }
+    let mut n = e1.cross(e2).normalize_or_zero();
+    if n == Vec3::ZERO {
+        return None;
+    }
+    if n.dot(d) > 0.0 {
+        n = -n;
+    }
+    Some((t, n))
+}
+
+/// The point among `points` whose projection lies closest to `cursor`
+/// (viewport pixels), within `max_pixels`. Among points at (almost) the same
+/// screen distance the one nearest the camera wins. Points behind the
+/// camera are ignored. Returns the point and its screen distance.
+pub fn nearest_on_screen(
+    points: impl IntoIterator<Item = Vec3>,
+    camera: &CameraDesc,
+    viewport: Vec2,
+    cursor: Vec2,
+    max_pixels: f32,
+) -> Option<(Vec3, f32)> {
+    let mut best: Option<(Vec3, f32, f32)> = None;
+    for p in points {
+        let Some(s) = world_to_screen(camera, p, viewport) else {
+            continue;
+        };
+        let d = s.distance(cursor);
+        if !d.is_finite() || d > max_pixels {
+            continue;
+        }
+        let depth = (p - camera.position).length_squared();
+        let better = match best {
+            None => true,
+            Some((_, bd, bdepth)) => d < bd - 0.5 || (d <= bd + 0.5 && depth < bdepth),
+        };
+        if better {
+            best = Some((p, d, depth));
+        }
+    }
+    best.map(|(p, d, _)| (p, d))
+}
+
+/// The point among `points` nearest to `target` in world space, if any lies
+/// within `max_distance`.
+pub fn nearest_point(
+    points: impl IntoIterator<Item = Vec3>,
+    target: Vec3,
+    max_distance: f32,
+) -> Option<Vec3> {
+    let mut best: Option<(Vec3, f32)> = None;
+    for p in points {
+        let d = p.distance_squared(target);
+        if d <= max_distance * max_distance && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((p, d));
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+/// Turns `rotation` by the smallest rotation that makes its local up (+Y)
+/// point along `normal`, keeping the heading as far as possible.
+pub fn align_up_to(rotation: Quat, normal: Vec3) -> Quat {
+    let n = normal.normalize_or_zero();
+    if n == Vec3::ZERO {
+        return rotation;
+    }
+    let up = rotation * Vec3::Y;
+    (Quat::from_rotation_arc(up, n) * rotation).normalize()
+}
+
+/// Where an object goes when placed on a surface.
+///
+/// `points` are the object's vertices relative to its pivot at the start
+/// of the move (world orientation, unrotated by the move). The object is
+/// rotated (when `align`, so its up follows `normal`) and then pushed along
+/// `normal` until its lowest point along the normal touches `hit`. Without
+/// geometry the pivot itself lands on the surface. Returns the new pivot
+/// position and world rotation.
+pub fn surface_placement(
+    hit: Vec3,
+    normal: Vec3,
+    start_rotation: Quat,
+    align: bool,
+    points: &[Vec3],
+) -> (Vec3, Quat) {
+    let n = normal.normalize_or_zero();
+    let n = if n == Vec3::ZERO { Vec3::Y } else { n };
+    let rotation = if align {
+        align_up_to(start_rotation, n)
+    } else {
+        start_rotation
+    };
+    let delta = (rotation * start_rotation.inverse()).normalize();
+    let lowest = points
+        .iter()
+        .map(|p| n.dot(delta * *p))
+        .fold(f32::INFINITY, f32::min);
+    let lift = if lowest.is_finite() { -lowest } else { 0.0 };
+    (hit + n * lift, rotation)
+}
+
+/// A rigid move of a group: where a member that started at `position` /
+/// `rotation` ends up when the group's pivot moves from `pivot_start` to
+/// `pivot_end` while turning by `turn`.
+pub fn rigid_follow(
+    position: Vec3,
+    rotation: Quat,
+    pivot_start: Vec3,
+    pivot_end: Vec3,
+    turn: Quat,
+) -> (Vec3, Quat) {
+    (
+        pivot_end + turn * (position - pivot_start),
+        (turn * rotation).normalize(),
+    )
+}
+
+/// Turns smaller than this (radians) count as no turn at all.
+pub const NO_TURN: f32 = 1e-5;
+
+/// The local rotation of an object after its world placement turns by
+/// `turn`, given its current `local` rotation and its parent's world
+/// rotation. Worked out on the local rotation instead of a decomposed world
+/// matrix, so mirrored (negative) scales and non-uniformly scaled parents
+/// keep their orientation; with no turn the rotation is returned unchanged.
+pub fn turned_local_rotation(local: Quat, parent_rotation: Quat, turn: Quat) -> Quat {
+    if turn.angle_between(Quat::IDENTITY) <= NO_TURN {
+        return local;
+    }
+    (parent_rotation.inverse() * turn * parent_rotation * local).normalize()
+}
+
+/// Halves a snap step, staying within `MIN_SNAP_STEP..=max`.
+pub fn halve_step(step: f32, max: f32) -> f32 {
+    clamp_step(step * 0.5, max)
+}
+
+/// Doubles a snap step, staying within `MIN_SNAP_STEP..=max`.
+pub fn double_step(step: f32, max: f32) -> f32 {
+    clamp_step(step * 2.0, max)
+}
+
+/// Clamps a typed or computed snap step into `MIN_SNAP_STEP..=max`
+/// (non-finite values become the minimum).
+pub fn clamp_step(step: f32, max: f32) -> f32 {
+    if step.is_finite() {
+        step.clamp(MIN_SNAP_STEP, max.max(MIN_SNAP_STEP))
+    } else {
+        MIN_SNAP_STEP
+    }
+}
+
+/// World offsets of the copies an array duplicate makes: `offset`,
+/// `2 × offset`, ..., `count × offset`.
+pub fn array_offsets(count: usize, offset: Vec3) -> Vec<Vec3> {
+    (1..=count).map(|i| offset * i as f32).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_runtime::core::glam::Affine3A;
+
+    fn camera() -> CameraDesc {
+        CameraDesc::look_at(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::ZERO,
+            60f32.to_radians(),
+            0.1,
+            100.0,
+        )
+    }
+
+    #[test]
+    fn ray_hits_triangles_from_both_sides() {
+        let (a, b, c) = (
+            Vec3::new(-1.0, 0.0, -1.0),
+            Vec3::new(1.0, 0.0, -1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let (t, n) = ray_triangle(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, a, b, c).unwrap();
+        assert!((t - 5.0).abs() < 1e-5);
+        assert!(n.abs_diff_eq(Vec3::Y, 1e-5), "{n}");
+        let (_, n) = ray_triangle(Vec3::new(0.0, -5.0, 0.0), Vec3::Y, a, b, c).unwrap();
+        assert!(
+            n.abs_diff_eq(Vec3::NEG_Y, 1e-5),
+            "normal faces the ray: {n}"
+        );
+        // Misses: outside, parallel, behind the origin, degenerate.
+        assert!(ray_triangle(Vec3::new(3.0, 5.0, 0.0), Vec3::NEG_Y, a, b, c).is_none());
+        assert!(ray_triangle(Vec3::new(0.0, 5.0, 0.0), Vec3::X, a, b, c).is_none());
+        assert!(ray_triangle(Vec3::new(0.0, 5.0, 0.0), Vec3::Y, a, b, c).is_none());
+        assert!(ray_triangle(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, a, a, a).is_none());
+    }
+
+    #[test]
+    fn nearest_on_screen_prefers_closest_pixel_then_depth() {
+        let cam = camera();
+        let vp = Vec2::new(800.0, 600.0);
+        let center = Vec2::new(400.0, 300.0);
+        // The point straight ahead projects to the centre.
+        let (p, d) = nearest_on_screen(
+            [Vec3::new(2.0, 0.0, 0.0), Vec3::ZERO],
+            &cam,
+            vp,
+            center,
+            10.0,
+        )
+        .unwrap();
+        assert_eq!(p, Vec3::ZERO);
+        assert!(d < 0.01);
+        // Two points on the same line of sight: the nearer one wins.
+        let (p, _) = nearest_on_screen(
+            [Vec3::new(0.0, 0.0, -5.0), Vec3::new(0.0, 0.0, 5.0)],
+            &cam,
+            vp,
+            center,
+            10.0,
+        )
+        .unwrap();
+        assert_eq!(p, Vec3::new(0.0, 0.0, 5.0));
+        // Out of reach, or behind the camera.
+        assert!(nearest_on_screen([Vec3::new(3.0, 0.0, 0.0)], &cam, vp, center, 10.0).is_none());
+        assert!(nearest_on_screen([Vec3::new(0.0, 0.0, 20.0)], &cam, vp, center, 10.0).is_none());
+        assert!(nearest_on_screen(Vec::<Vec3>::new(), &cam, vp, center, 10.0).is_none());
+    }
+
+    #[test]
+    fn nearest_point_respects_the_radius() {
+        let pts = [Vec3::X, Vec3::new(5.0, 0.0, 0.0)];
+        assert_eq!(
+            nearest_point(pts, Vec3::new(4.0, 0.0, 0.0), 2.0),
+            Some(pts[1])
+        );
+        assert_eq!(nearest_point(pts, Vec3::ZERO, 10.0), Some(Vec3::X));
+        assert_eq!(nearest_point(pts, Vec3::new(3.0, 0.0, 0.0), 0.5), None);
+    }
+
+    #[test]
+    fn aligning_keeps_heading() {
+        let yaw = Quat::from_rotation_y(0.7);
+        let q = align_up_to(yaw, Vec3::Y);
+        assert!(q.abs_diff_eq(yaw, 1e-5));
+        let n = Vec3::new(0.0, 1.0, 1.0).normalize();
+        let q = align_up_to(Quat::IDENTITY, n);
+        assert!((q * Vec3::Y).abs_diff_eq(n, 1e-5));
+        // X stays horizontal for a tilt around X.
+        assert!((q * Vec3::X).abs_diff_eq(Vec3::X, 1e-5));
+        assert_eq!(align_up_to(yaw, Vec3::ZERO), yaw);
+    }
+
+    #[test]
+    fn placement_rests_the_lowest_point_on_the_surface() {
+        // A unit cube whose pivot is its centre.
+        let cube: Vec<Vec3> = (0..8)
+            .map(|i| {
+                Vec3::new(
+                    if i & 1 == 0 { -0.5 } else { 0.5 },
+                    if i & 2 == 0 { -0.5 } else { 0.5 },
+                    if i & 4 == 0 { -0.5 } else { 0.5 },
+                )
+            })
+            .collect();
+        let hit = Vec3::new(1.0, 2.0, 3.0);
+        let (p, r) = surface_placement(hit, Vec3::Y, Quat::IDENTITY, false, &cube);
+        assert!(p.abs_diff_eq(Vec3::new(1.0, 2.5, 3.0), 1e-5), "{p}");
+        assert_eq!(r, Quat::IDENTITY);
+        // On a wall facing +X, aligned: the cube lies against the wall.
+        let (p, r) = surface_placement(hit, Vec3::X, Quat::IDENTITY, true, &cube);
+        assert!(p.abs_diff_eq(Vec3::new(1.5, 2.0, 3.0), 1e-5), "{p}");
+        assert!((r * Vec3::Y).abs_diff_eq(Vec3::X, 1e-5));
+        // Not aligned: still pushed out of the wall by half its width.
+        let (p, r) = surface_placement(hit, Vec3::X, Quat::IDENTITY, false, &cube);
+        assert!(p.abs_diff_eq(Vec3::new(1.5, 2.0, 3.0), 1e-5));
+        assert_eq!(r, Quat::IDENTITY);
+        // Without geometry the pivot lands on the surface; a zero normal
+        // means "up".
+        let (p, _) = surface_placement(hit, Vec3::ZERO, Quat::IDENTITY, true, &[]);
+        assert_eq!(p, hit);
+        // A pivot at the bottom (e.g. stairs) needs no lift.
+        let stairs = [Vec3::ZERO, Vec3::new(1.0, 1.2, 2.0)];
+        let (p, _) = surface_placement(hit, Vec3::Y, Quat::IDENTITY, false, &stairs);
+        assert!(p.abs_diff_eq(hit, 1e-6));
+    }
+
+    #[test]
+    fn group_members_follow_rigidly() {
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let (p, r) = rigid_follow(
+            Vec3::new(2.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            turn,
+        );
+        assert!(p.abs_diff_eq(Vec3::new(0.0, 1.0, -2.0), 1e-5), "{p}");
+        assert!(r.abs_diff_eq(turn, 1e-5));
+        // Without a turn it is a plain translation.
+        let (p, _) = rigid_follow(Vec3::X, Quat::IDENTITY, Vec3::ZERO, Vec3::Z, Quat::IDENTITY);
+        assert_eq!(p, Vec3::new(1.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn snap_steps_halve_and_double_within_bounds() {
+        assert_eq!(halve_step(0.5, MAX_SNAP_STEP), 0.25);
+        assert_eq!(double_step(0.5, MAX_SNAP_STEP), 1.0);
+        assert_eq!(double_step(120.0, MAX_ROTATE_STEP), 180.0);
+        assert_eq!(halve_step(0.0015, MAX_SNAP_STEP), MIN_SNAP_STEP);
+        assert_eq!(double_step(800.0, MAX_SNAP_STEP), MAX_SNAP_STEP);
+        assert_eq!(clamp_step(f32::NAN, MAX_SNAP_STEP), MIN_SNAP_STEP);
+        assert_eq!(clamp_step(-3.0, MAX_SNAP_STEP), MIN_SNAP_STEP);
+        assert_eq!(clamp_step(2.0, MAX_SNAP_STEP), 2.0);
+    }
+
+    #[test]
+    fn array_offsets_accumulate() {
+        let o = array_offsets(3, Vec3::new(2.0, 0.0, 0.5));
+        assert_eq!(
+            o,
+            vec![
+                Vec3::new(2.0, 0.0, 0.5),
+                Vec3::new(4.0, 0.0, 1.0),
+                Vec3::new(6.0, 0.0, 1.5)
+            ]
+        );
+        assert!(array_offsets(0, Vec3::X).is_empty());
+    }
+
+    #[test]
+    fn turned_local_rotation_keeps_mirrors_and_skewed_parents() {
+        let local = Quat::from_rotation_y(0.6);
+        // No turn: the local rotation is kept bit for bit.
+        assert_eq!(
+            turned_local_rotation(local, Quat::from_rotation_x(0.3), Quat::IDENTITY),
+            local
+        );
+        // A turn under a turned parent is applied in world space.
+        let parent = Quat::from_rotation_z(0.4);
+        let turn = Quat::from_rotation_y(0.5);
+        let t = turned_local_rotation(local, parent, turn);
+        assert!((parent * t).abs_diff_eq(turn * parent * local, 1e-5));
+        // A mirrored object turned about Y keeps its mirror axis: the
+        // world matrix is the turn applied to the original one.
+        let mirrored = Affine3A::from_scale_rotation_translation(
+            Vec3::new(1.0, -1.0, 1.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+        );
+        let r = turned_local_rotation(Quat::IDENTITY, Quat::IDENTITY, turn);
+        let after =
+            Affine3A::from_scale_rotation_translation(Vec3::new(1.0, -1.0, 1.0), r, Vec3::ZERO);
+        let expected = Affine3A::from_quat(turn) * mirrored;
+        assert!(after.matrix3.abs_diff_eq(expected.matrix3, 1e-5));
+    }
+}

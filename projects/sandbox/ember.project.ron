@@ -1,6 +1,7 @@
 (
   name: "Ember Sandbox",
   version: "0.1.0",
+  identifier: "ember-sandbox",
   startup_scene: "scenes/main.scene.ron",
   window: (
     title: "Ember Sandbox",

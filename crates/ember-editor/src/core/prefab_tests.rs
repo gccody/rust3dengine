@@ -282,6 +282,7 @@ fn prefab_files_changed_on_disk_update_instances() {
     })
     .unwrap();
     assert!(core.poll_asset_changes().is_empty());
+    let depth = core.history.undo_len();
     let text = read(dir.path(), &path).unwrap();
     write_externally(dir.path(), &path, &text.replace("\"Light\"", "\"Bulb\""));
     assert_eq!(core.reload_changed_scripts(), vec![path.clone()]);
@@ -292,7 +293,17 @@ fn prefab_files_changed_on_disk_update_instances() {
         Vec3::new(0.0, 4.0, 0.0),
         "overrides survive"
     );
-    assert_eq!(core.history.undo_len(), 0, "history no longer matches");
+    // The reload is one undo step on top of the history, which is kept.
+    assert_eq!(core.history.undo_len(), depth + 1);
+    assert!(core.history.undo_label().unwrap().starts_with("Reload"));
+    assert!(core.undo().unwrap().unwrap().starts_with("Reload"));
+    assert_eq!(core.world.name(light), "Light", "previous version shown");
+    assert!(
+        read(dir.path(), &path).unwrap().contains("\"Bulb\""),
+        "the file is not touched"
+    );
+    core.redo().unwrap();
+    assert_eq!(core.world.name(light), "Bulb");
 
     // Through the automation API the same change is undoable.
     let text = read(dir.path(), &path).unwrap();
@@ -423,4 +434,173 @@ fn save_all_saves_the_prefab_and_the_waiting_scene() {
             .unwrap()
             .contains("Unsaved")
     );
+}
+
+#[test]
+fn undoing_a_reload_keeps_earlier_steps_and_never_touches_the_file() {
+    let (dir, mut core) = project();
+    let (cube, path) = lamp(&mut core);
+    core.save_scene(None).unwrap();
+    core.edit("Move", |w, _| {
+        w.insert(cube, Transform::from_translation(Vec3::new(0.0, 4.0, 0.0)))
+            .map_err(|e| invalid(e.to_string()))
+    })
+    .unwrap();
+    let light = instance(&core, cube).entities["2"];
+    let text = read(dir.path(), &path).unwrap();
+    write_externally(dir.path(), &path, &text.replace("\"Light\"", "\"Bulb\""));
+    core.poll_asset_changes();
+    assert_eq!(core.world.name(light), "Bulb");
+    assert!(warned_info(&core, "Reload"));
+    // Undo the reload, then the move made before it.
+    core.undo().unwrap();
+    assert_eq!(core.world.name(light), "Light");
+    assert_eq!(core.undo().unwrap().as_deref(), Some("Move"));
+    assert_ne!(
+        core.world.get::<Transform>(cube).unwrap().translation,
+        Vec3::new(0.0, 4.0, 0.0),
+        "the earlier step was undone"
+    );
+    // What the editor shows is what the scene saves: the previous name is
+    // an override on top of the file, which was never touched.
+    core.save_scene(None).unwrap();
+    core.open_scene("scenes/main.scene.ron").unwrap();
+    let light = instance(&core, cube).entities["2"];
+    assert_eq!(core.world.name(light), "Light");
+    assert!(read(dir.path(), &path).unwrap().contains("\"Bulb\""));
+    assert!(!core.prefab_overrides(cube).unwrap().is_empty());
+}
+
+/// Reloads `lamp` after renaming its light on disk to `name`.
+fn rename_light_externally(dir: &Path, core: &mut EditorCore, path: &str, from: &str, to: &str) {
+    let text = read(dir, path).unwrap();
+    write_externally(
+        dir,
+        path,
+        &text.replace(&format!("\"{from}\""), &format!("\"{to}\"")),
+    );
+    core.poll_asset_changes();
+}
+
+#[test]
+fn an_undone_reload_saves_what_is_shown_touched_or_not() {
+    for touch in [false, true] {
+        let (dir, mut core) = project();
+        let (cube, path) = lamp(&mut core);
+        core.save_scene(None).unwrap();
+        let light = instance(&core, cube).entities["2"];
+        rename_light_externally(dir.path(), &mut core, &path, "Light", "Bulb");
+        core.undo().unwrap();
+        assert_eq!(core.world.name(light), "Light");
+        if touch {
+            // Editing the instance afterwards keeps the shown name.
+            core.edit("Move", |w, _| {
+                w.insert(cube, Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)))
+                    .map_err(|e| invalid(e.to_string()))
+            })
+            .unwrap();
+            assert_eq!(core.world.name(light), "Light");
+        }
+        // A later change of the file keeps the override too.
+        rename_light_externally(dir.path(), &mut core, &path, "Bulb", "Lamp");
+        assert_eq!(core.world.name(light), "Light", "touch = {touch}");
+        core.save_scene(None).unwrap();
+        core.open_scene("scenes/main.scene.ron").unwrap();
+        let light = instance(&core, cube).entities["2"];
+        assert_eq!(core.world.name(light), "Light", "touch = {touch}");
+        if touch {
+            assert_eq!(
+                core.world.get::<Transform>(cube).unwrap().translation,
+                Vec3::new(1.0, 2.0, 3.0)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_redone_reload_saves_the_file_version_without_overrides() {
+    let (dir, mut core) = project();
+    let (cube, path) = lamp(&mut core);
+    core.save_scene(None).unwrap();
+    let light = instance(&core, cube).entities["2"];
+    rename_light_externally(dir.path(), &mut core, &path, "Light", "Bulb");
+    core.undo().unwrap();
+    core.redo().unwrap();
+    assert_eq!(core.world.name(light), "Bulb");
+    assert!(core.prefab_overrides(cube).unwrap().is_empty());
+    core.save_scene(None).unwrap();
+    core.open_scene("scenes/main.scene.ron").unwrap();
+    let light = instance(&core, cube).entities["2"];
+    assert_eq!(core.world.name(light), "Bulb");
+    assert!(core.prefab_overrides(cube).unwrap().is_empty());
+    // And it follows the next change of the file.
+    rename_light_externally(dir.path(), &mut core, &path, "Bulb", "Lamp");
+    assert_eq!(core.world.name(light), "Lamp");
+}
+
+#[test]
+fn prefab_changes_seen_while_editing_a_prefab_are_one_scene_step() {
+    let (dir, mut core) = project();
+    let (cube, path) = lamp(&mut core);
+    core.edit("Move", |w, _| {
+        w.insert(cube, Transform::from_translation(Vec3::new(0.0, 4.0, 0.0)))
+            .map_err(|e| invalid(e.to_string()))
+    })
+    .unwrap();
+    let scene_depth = core.history.undo_len();
+    core.open_prefab(&path).unwrap();
+    let text = read(dir.path(), &path).unwrap();
+    write_externally(dir.path(), &path, &text.replace("\"Light\"", "\"Bulb\""));
+    core.poll_asset_changes();
+    core.close_prefab(false).unwrap();
+    let light = instance(&core, cube).entities["2"];
+    assert_eq!(core.world.name(light), "Bulb");
+    assert_eq!(core.history.undo_len(), scene_depth + 1, "history kept");
+    assert!(
+        core.history
+            .undo_label()
+            .unwrap()
+            .starts_with("Update instances")
+    );
+    core.undo().unwrap();
+    assert_eq!(core.world.name(light), "Light");
+    assert_eq!(core.undo().unwrap().as_deref(), Some("Move"));
+}
+
+fn warned_info(core: &EditorCore, needle: &str) -> bool {
+    core.log.entries().any(|e| e.message.contains(needle))
+}
+
+#[test]
+fn unique_instance_names_stay_out_of_the_prefab() {
+    let (dir, mut core) = project();
+    // A prefab whose child shares the root's name.
+    let root = core.create_entity("Crate", None, None).unwrap();
+    core.create_entity("Crate", Some(root), None).unwrap();
+    core.create_prefab(root, "prefabs/crate.prefab.ron")
+        .unwrap();
+    core.delete_entities(&[root]).unwrap();
+    // The first drop keeps the name: its own child does not count.
+    let a = core
+        .instantiate_prefab_named("prefabs/crate.prefab.ron", None, None, true)
+        .unwrap();
+    assert_eq!(core.world.name(a), "Crate");
+    let b = core
+        .instantiate_prefab_named("prefabs/crate.prefab.ron", None, None, true)
+        .unwrap();
+    assert_eq!(core.world.name(b), "Crate (2)");
+    // Apply all on the renamed instance with another change.
+    core.edit("Add mesh", |w, _| {
+        w.insert(b, MeshRenderer::default())
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(())
+    })
+    .unwrap();
+    core.apply_prefab_overrides(b, None, None).unwrap();
+    let text = read(dir.path(), "prefabs/crate.prefab.ron").unwrap();
+    assert!(!text.contains("Crate (2)"), "{text}");
+    assert!(text.contains("mesh_renderer"), "{text}");
+    assert_eq!(core.world.name(a), "Crate");
+    assert_eq!(core.world.name(b), "Crate (2)");
+    assert!(core.world.get::<MeshRenderer>(a).is_some());
 }

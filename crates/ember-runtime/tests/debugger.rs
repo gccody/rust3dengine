@@ -8,12 +8,13 @@ use std::sync::Arc;
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::input::Key;
 use ember_runtime::core::pak::{PakAssetSource, PakWriter};
 use ember_runtime::core::project::SimulationSettings;
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
-use ember_runtime::core::{EntityId, Script, World};
+use ember_runtime::core::{EntityId, FloatRange, ParticleEmitter, Script, Transform, World};
 use ember_runtime::spark::{Resume, Value};
-use ember_runtime::{LogLevel, Simulation};
+use ember_runtime::{LogLevel, Simulation, particles};
 
 const DT: f64 = 1.0 / 60.0;
 
@@ -517,4 +518,127 @@ fn loaded_scene_is_logged_after_the_new_scene_started() {
         started.is_some() && loaded.is_some() && started < loaded,
         "{log:?}"
     );
+}
+
+/// Particles advance when a frame finishes: while a script is paused in
+/// the middle of one they stay frozen, and continuing advances them by
+/// exactly that frame.
+#[test]
+fn particles_freeze_while_a_script_is_paused() {
+    let mut w = World::new();
+    let id = w.spawn_named("Emitter");
+    w.insert(id, Transform::default()).unwrap();
+    w.insert(
+        id,
+        ParticleEmitter {
+            rate: 200.0,
+            lifetime: FloatRange { min: 1.0, max: 1.0 },
+            seed: 7,
+            ..ParticleEmitter::default()
+        },
+    )
+    .unwrap();
+    w.insert(id, Script::new("c.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(&sc, &[("c.spk", COUNTER)]);
+    let id = s
+        .state
+        .world
+        .entities()
+        .into_iter()
+        .find(|&e| s.state.world.has::<ParticleEmitter>(e))
+        .unwrap();
+    let count = |s: &Simulation| particles::status(&s.state.world, id).1;
+    s.step_frames(10, DT);
+    let before = count(&s);
+    assert!(before > 0);
+
+    s.set_breakpoints("c.spk", &[6]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    for _ in 0..60 {
+        s.absorb_paused_input();
+        s.frame(DT);
+    }
+    assert_eq!(count(&s), before);
+
+    s.set_breakpoints("c.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    // 200 per second: three or four in one 1/60 s frame.
+    let after = count(&s);
+    assert!(
+        (before + 3..=before + 4).contains(&after),
+        "{before} -> {after}"
+    );
+}
+
+/// Hosts call `absorb_paused_input` every frame while the game does not
+/// run; a frame stopped in the debugger is only suspended, so the rest of
+/// it still sees the keys and text it was given.
+#[test]
+fn input_of_the_paused_frame_survives_absorbing() {
+    let src = "export var presses: int = 0
+export var typed: int = 0
+fn on_update(dt: float) {
+    let first = presses
+    if input.key_pressed(\"Space\") { presses += 1 }
+    if input.text() == \"a\" { typed += 1 }
+}
+";
+    let (sc, ids) = scene(1, "k.spk");
+    let mut s = sim(&sc, &[("k.spk", src)]);
+    s.frame(DT);
+    s.set_breakpoints("k.spk", &[4]).unwrap();
+    s.state.input.press_key(Key::Space);
+    s.state.input.push_text("a");
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    for _ in 0..3 {
+        s.absorb_paused_input();
+        s.frame(DT);
+    }
+    s.set_breakpoints("k.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[0], "presses"), 1);
+    assert_eq!(int(&s, ids[0], "typed"), 1);
+    // The edges were consumed by that frame.
+    s.frame(DT);
+    assert_eq!(int(&s, ids[0], "presses"), 1);
+    assert_eq!(int(&s, ids[0], "typed"), 1);
+}
+
+/// Messages to inactive entities are dropped by the resumable frame too,
+/// and an entity deactivated by an earlier `on_start` of the same pass
+/// starts only once it is active.
+#[test]
+fn the_debuggable_frame_skips_inactive_entities() {
+    let manager = "fn on_start() {
+    let t = world.find(\"E1\")
+    t.active = false
+    t.send(1)
+}
+";
+    let panel = "export var started: int = 0
+export var hits: int = 0
+fn on_start() {
+    started += 1
+}
+fn on_message(n: int) {
+    hits += n
+}
+";
+    let mut w = World::new();
+    let m = w.spawn_named("E0");
+    w.insert(m, Script::new("m.spk")).unwrap();
+    let p = w.spawn_named("E1");
+    w.insert(p, Script::new("p.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(&sc, &[("m.spk", manager), ("p.spk", panel)]);
+    s.set_debugging(true);
+    s.frame(DT);
+    s.frame(DT);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_eq!(int(&s, p, "started"), 0);
+    assert_eq!(int(&s, p, "hits"), 0);
+    assert_eq!(s.state.message_stats().dropped_inactive, 1);
 }

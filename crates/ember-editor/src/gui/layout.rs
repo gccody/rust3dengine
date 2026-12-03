@@ -11,7 +11,8 @@ use super::icons;
 use super::state::{Action, Dialog, PendingAction, Tab, UiState};
 use super::theme::PALETTE;
 use super::{
-    console, debugger, dialogs, hierarchy, inspector, script_editor, viewport, widgets, world_panel,
+    console, debugger, dialogs, hierarchy, inspector, script_editor, search_panel, viewport,
+    widgets, world_panel,
 };
 use crate::core::EditorCore;
 
@@ -44,6 +45,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Inspector => format!("{}  Inspector", icons::SLIDERS_HORIZONTAL).into(),
             Tab::World => format!("{}  Scene Settings", icons::GLOBE_HEMISPHERE_WEST).into(),
             Tab::Assets => format!("{}  Assets", icons::FOLDER_OPEN).into(),
+            Tab::Search => format!("{}  Search", icons::MAGNIFYING_GLASS).into(),
             Tab::Console => {
                 let seen = self.ui.console.seen_seq;
                 let errors = self
@@ -90,6 +92,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Assets => assets::show(u, self.core, self.ui, self.thumbs),
             Tab::Console => console::show(u, self.core, self.ui),
             Tab::Debug => debugger::show(u, self.core, self.ui),
+            Tab::Search => search_panel::show(u, self.core, self.ui),
             Tab::Script(p) => {
                 let p = p.clone();
                 script_editor::show(u, self.core, self.ui, &p);
@@ -315,6 +318,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::Paste,
                 Command::PasteAsChild,
                 Command::Duplicate,
+                Command::DuplicateArray,
                 Command::Delete,
             ] {
                 commands::menu_item(m, c, core, ui);
@@ -342,6 +346,11 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     commands::menu_item(m, c, core, ui);
                 }
             });
+            m.menu_button(format!("{}  Navigation", icons::MOUNTAINS), |m| {
+                for c in [Command::NavBake, Command::NavClear, Command::ToggleNavMesh] {
+                    commands::menu_item(m, c, core, ui);
+                }
+            });
         });
         m.menu_button("Create", |m| {
             let parent = None;
@@ -364,6 +373,17 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.checkbox(&mut ui.view.icons, "Scene icons");
             m.checkbox(&mut ui.view.colliders, "Colliders");
             m.checkbox(&mut ui.view.stats, "Statistics");
+            m.checkbox(&mut ui.view.game_ui, "Game UI");
+            m.checkbox(&mut ui.view.navmesh, "Navigation mesh");
+            let mut particles = core.particle_preview_enabled();
+            if m
+                .checkbox(&mut particles, "Particle preview")
+                .on_hover_text("Play particle emitters in the scene view while editing")
+                .changed()
+            {
+                let ctx = m.ctx().clone();
+                commands::run(Command::ToggleParticlePreview, &ctx, core, ui);
+            }
             m.separator();
             commands::menu_item(m, Command::ToggleMaximize, core, ui);
             commands::menu_item(m, Command::ResetLayout, core, ui);
@@ -631,6 +651,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
             .show(root, |u| super::prefab_ui::mode_banner(u, core, ui));
     }
 
+    commands::intercept_text_shortcuts(&ctx, core, ui);
     let mut dock = std::mem::replace(&mut ui.dock, DockState::new(Vec::new()));
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(PALETTE.bg_deep))

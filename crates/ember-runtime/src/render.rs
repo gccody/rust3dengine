@@ -34,7 +34,7 @@
 //! not grow across scene changes.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -44,9 +44,9 @@ use ember_core::lookdev::{self, TextureFilter, TextureWrap};
 use ember_core::physics::render_transform;
 use ember_core::scene::{EnvironmentSettings, FogMode, SceneSettings, Tonemapping};
 use ember_core::{
-    Animator, Camera, DirectionalLight, EntityId, GlobalTransform, InterpolatedPose, Material,
-    MeshRenderer, MeshSource, MorphWeights, Name, Parent, PointLight, Primitive, Skin, SpotLight,
-    Transform, World, world::Uid,
+    Animator, Camera, DirectionalLight, EntityId, GlobalTransform, InterpolatedPose, Lod,
+    LodChoice, Material, MeshRenderer, MeshSource, MorphWeights, Name, Parent, PointLight,
+    Primitive, Skin, SpotLight, Transform, World, world::Uid,
 };
 use ember_renderer::color::kelvin_to_linear_rgb;
 use ember_renderer::{
@@ -337,7 +337,35 @@ pub struct SceneRenderer {
     lines: Vec<RDebugLine>,
     joint_matrices: Vec<Mat4>,
     morph_weights: Vec<f32>,
+    /// This frame's particle billboards.
+    particles: crate::particles::ParticleExtraction,
+    /// Level-of-detail hysteresis memory per view: the live view ([`Self::render`]) and
+    /// offscreen captures ([`Self::render_to_rgba`]) remember separately, so a screenshot
+    /// from another camera does not leave the viewport on a wrong level.
+    lod_views: [LodMemory; 2],
+    /// The view of the last extraction (the one [`Self::lod_choice`] reports).
+    lod_view: LodView,
+    /// Editor previews: entities that always draw one level (see
+    /// [`Self::set_lod_overrides`]).
+    lod_overrides: BTreeMap<EntityId, u32>,
+    /// Particle texture handles by path, so a textured emitter costs no key allocation per
+    /// frame; cleared whenever a cached texture is dropped.
+    particle_textures: HashMap<String, Option<TextureHandle>>,
     hud: HudRenderer,
+}
+
+/// Level of detail drawn per entity by a view's last frame (hysteresis), and this frame's.
+#[derive(Debug, Default)]
+struct LodMemory {
+    choices: HashMap<EntityId, LodChoice>,
+    next: HashMap<EntityId, LodChoice>,
+}
+
+/// Which hysteresis memory an extraction uses (see `SceneRenderer::lod_views`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LodView {
+    Live = 0,
+    Offscreen = 1,
 }
 
 impl std::fmt::Debug for SceneRenderer {
@@ -389,6 +417,11 @@ impl SceneRenderer {
             lines: Vec::new(),
             joint_matrices: Vec::new(),
             morph_weights: Vec::new(),
+            particles: crate::particles::ParticleExtraction::default(),
+            lod_views: Default::default(),
+            lod_view: LodView::Live,
+            lod_overrides: BTreeMap::new(),
+            particle_textures: HashMap::new(),
             hud: HudRenderer::new(),
         })
     }
@@ -431,8 +464,34 @@ impl SceneRenderer {
     }
 
     fn drop_texture(&mut self, key: &(String, bool)) {
+        self.particle_textures.clear();
         if let Some(t) = self.textures.remove(key).and_then(|c| c.texture) {
             self.renderer.destroy_texture(t);
+        }
+    }
+
+    /// The texture of a particle emitter (sRGB), through a cache keyed by the path alone so
+    /// the per-frame lookup does not allocate.
+    fn particle_texture(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        path: &str,
+    ) -> Option<TextureHandle> {
+        if let Some(t) = self.particle_textures.get(path) {
+            return *t;
+        }
+        let t = self.texture(ctx, assets, path, true);
+        self.particle_textures.insert(path.to_string(), t);
+        t
+    }
+
+    /// Editor level-of-detail previews: each entity in `overrides` draws that level
+    /// (clamped to its levels) instead of the automatic choice, without touching its
+    /// [`Lod`] component. Replaces the previous set; an empty map turns previews off.
+    pub fn set_lod_overrides(&mut self, overrides: &BTreeMap<EntityId, u32>) {
+        if self.lod_overrides != *overrides {
+            self.lod_overrides.clone_from(overrides);
         }
     }
 
@@ -882,7 +941,9 @@ impl SceneRenderer {
         world: &World,
         settings: &SceneSettings,
         assets: &dyn AssetSource,
+        camera: &CameraDesc,
         extra_lines: &[DebugLine],
+        view: LodView,
     ) -> Option<DirectionalLightDesc> {
         self.maintain(world, assets);
         let scene = SceneContents::gather(world);
@@ -902,63 +963,25 @@ impl SceneRenderer {
                 *transform = render_transform(world, *id).matrix();
             }
         }
+        self.lod_view = view;
+        self.lod_views[view as usize].next.clear();
         for (id, mr, transform) in renderables {
-            match &mr.mesh {
-                MeshSource::Primitive(p) => {
-                    let mesh = self.primitive(ctx, *p);
-                    let source = self
-                        .asset_material(assets, &mr)
-                        .unwrap_or_else(|| mr.material.clone());
-                    let material = self.material(ctx, assets, &source);
-                    self.draws.push(DrawItem {
-                        mesh,
-                        material,
-                        transform,
-                        cast_shadows: mr.cast_shadows,
-                        deform: None,
-                    });
-                }
-                MeshSource::Gltf { path, node } => {
-                    let Some(model) = self.model(ctx, assets, path) else {
-                        continue;
-                    };
-                    let Some(n) = model.nodes.get(*node) else {
-                        continue;
-                    };
-                    // Precedence: material asset, then the inline override, then the glTF's own.
-                    let override_material = match self.asset_material(assets, &mr) {
-                        Some(m) => Some(self.material(ctx, assets, &m)),
-                        None => mr
-                            .material
-                            .override_asset
-                            .then(|| self.material(ctx, assets, &mr.material)),
-                    };
-                    let deform = self.deformation(world, id, &model, *node, transform);
-                    for (mesh, asset_material) in &n.primitives {
-                        let material = match &override_material {
-                            Some(m) => *m,
-                            None => {
-                                let mut m = *asset_material;
-                                m.base_color *= mr.material.base_color;
-                                m.emissive += mr.material.emissive * mr.material.emissive_strength;
-                                // A non-opaque entity mode overrides the asset's (fading).
-                                if mr.material.alpha_mode != ember_core::AlphaMode::Opaque {
-                                    m.alpha_mode = alpha_mode(mr.material.alpha_mode);
-                                }
-                                m
-                            }
-                        };
-                        self.draws.push(DrawItem {
-                            mesh: *mesh,
-                            material,
-                            transform,
-                            cast_shadows: mr.cast_shadows,
-                            deform,
-                        });
+            let lod = world.get::<Lod>(id);
+            let mesh = match &lod {
+                Some(lod) => {
+                    match self.select_lod(ctx, assets, camera, id, lod, &mr.mesh, &transform) {
+                        LodChoice::Level(i) => lod.mesh(i, &mr.mesh),
+                        LodChoice::Culled => None,
                     }
                 }
+                None => Some(&mr.mesh),
+            };
+            if let Some(mesh) = mesh {
+                self.push_mesh(ctx, world, assets, id, &mr, mesh, transform);
             }
         }
+        let memory = &mut self.lod_views[view as usize];
+        std::mem::swap(&mut memory.choices, &mut memory.next);
 
         let suns = scene.suns;
         let drawn = |id: EntityId| {
@@ -1013,7 +1036,138 @@ impl SceneRenderer {
             color: l.color,
             depth_test: true,
         }));
+        // Particles of active emitters; local-space ones follow the drawn transform.
+        let mut particles = std::mem::take(&mut self.particles);
+        crate::particles::extract(
+            world,
+            &mut particles,
+            &|id| drawn(id).matrix(),
+            &mut |path| self.particle_texture(ctx, assets, path),
+        );
+        self.particles = particles;
         sun
+    }
+
+    /// Appends the draws of `mesh` (the mesh renderer's own mesh or one of its LOD levels)
+    /// with the mesh renderer's material.
+    #[allow(clippy::too_many_arguments)]
+    fn push_mesh(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        assets: &dyn AssetSource,
+        id: EntityId,
+        mr: &MeshRenderer,
+        mesh: &MeshSource,
+        transform: Mat4,
+    ) {
+        match mesh {
+            MeshSource::Primitive(p) => {
+                let mesh = self.primitive(ctx, *p);
+                let source = self
+                    .asset_material(assets, mr)
+                    .unwrap_or_else(|| mr.material.clone());
+                let material = self.material(ctx, assets, &source);
+                self.draws.push(DrawItem {
+                    mesh,
+                    material,
+                    transform,
+                    cast_shadows: mr.cast_shadows,
+                    deform: None,
+                });
+            }
+            MeshSource::Gltf { path, node } => {
+                let Some(model) = self.model(ctx, assets, path) else {
+                    return;
+                };
+                let Some(n) = model.nodes.get(*node) else {
+                    return;
+                };
+                // Precedence: material asset, then the inline override, then the glTF's own.
+                let override_material = match self.asset_material(assets, mr) {
+                    Some(m) => Some(self.material(ctx, assets, &m)),
+                    None => mr
+                        .material
+                        .override_asset
+                        .then(|| self.material(ctx, assets, &mr.material)),
+                };
+                // A coarser LOD mesh is skinned only when it uses the same skin as the mesh
+                // renderer's (the `Skin` component's joints belong to that one).
+                let deform = if same_skin(&model, &mr.mesh, path, *node) {
+                    self.deformation(world, id, &model, *node, transform)
+                } else {
+                    None
+                };
+                for (mesh, asset_material) in &n.primitives {
+                    let material = match &override_material {
+                        Some(m) => *m,
+                        None => {
+                            let mut m = *asset_material;
+                            m.base_color *= mr.material.base_color;
+                            m.emissive += mr.material.emissive * mr.material.emissive_strength;
+                            // A non-opaque entity mode overrides the asset's (fading).
+                            if mr.material.alpha_mode != ember_core::AlphaMode::Opaque {
+                                m.alpha_mode = alpha_mode(mr.material.alpha_mode);
+                            }
+                            m
+                        }
+                    };
+                    self.draws.push(DrawItem {
+                        mesh: *mesh,
+                        material,
+                        transform,
+                        cast_shadows: mr.cast_shadows,
+                        deform,
+                    });
+                }
+            }
+        }
+    }
+
+    /// What a [`Lod`] draws this frame for `camera`, with hysteresis against the previous
+    /// frame's choice of the same view (an editor preview override wins). The bounds of the
+    /// mesh renderer's own mesh `lod0` measure it; an entity whose mesh is not loaded yet
+    /// keeps full detail.
+    #[allow(clippy::too_many_arguments)]
+    fn select_lod(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        camera: &CameraDesc,
+        id: EntityId,
+        lod: &Lod,
+        lod0: &MeshSource,
+        transform: &Mat4,
+    ) -> LodChoice {
+        let memory = self.lod_view as usize;
+        let choice = if let Some(&level) = self.lod_overrides.get(&id) {
+            LodChoice::Level((level as usize).min(lod.level_count()))
+        } else {
+            let (size, distance) = match self.mesh_bounds(ctx, assets, lod0) {
+                Some(bounds) => {
+                    let (centre, radius) = crate::lod::bounding_sphere(&bounds, transform);
+                    crate::lod::screen_size(camera, centre, radius)
+                }
+                None => (f32::INFINITY, 0.0),
+            };
+            let previous = self.lod_views[memory].choices.get(&id).copied();
+            lod.select(size, distance, previous)
+        };
+        self.lod_views[memory].next.insert(id, choice);
+        choice
+    }
+
+    /// The level of detail drawn for `id` by the last frame (`None` without a [`Lod`]).
+    pub fn lod_choice(&self, id: EntityId) -> Option<LodChoice> {
+        self.lod_views[self.lod_view as usize]
+            .choices
+            .get(&id)
+            .copied()
+    }
+
+    /// Particles drawn by the last frame (after culling).
+    pub fn drawn_particle_count(&self) -> usize {
+        self.renderer.drawn_particle_count()
     }
 
     /// The skinning palette and morph weights of a glTF mesh entity, appended to the frame
@@ -1085,7 +1239,7 @@ impl SceneRenderer {
         width: u32,
         height: u32,
     ) {
-        let sun = self.extract(ctx, world, settings, assets, lines);
+        let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
         self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
         self.lines.extend_from_slice(overlay);
         let render_settings = render_settings(&settings.environment);
@@ -1107,6 +1261,8 @@ impl SceneRenderer {
             morph_weights: &self.morph_weights,
             debug_view: self.debug_view,
             delta_time,
+            particle_batches: &self.particles.batches,
+            particles: &self.particles.instances,
         };
         self.renderer.render(ctx, &frame, target, width, height);
         let format = self.renderer.output_format();
@@ -1127,7 +1283,15 @@ impl SceneRenderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
-        let sun = self.extract(ctx, world, settings, assets, lines);
+        let sun = self.extract(
+            ctx,
+            world,
+            settings,
+            assets,
+            &camera,
+            lines,
+            LodView::Offscreen,
+        );
         self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
         let render_settings = render_settings(&settings.environment);
         // Screenshots adapt instantly (no eye-adaptation history).
@@ -1144,6 +1308,8 @@ impl SceneRenderer {
             morph_weights: &self.morph_weights,
             debug_view: self.debug_view,
             delta_time: 0.0,
+            particle_batches: &self.particles.batches,
+            particles: &self.particles.instances,
         };
         let hud = &mut self.hud;
         self.renderer.render_to_rgba_with_overlay(
@@ -1165,8 +1331,18 @@ impl SceneRenderer {
         world: &World,
         id: EntityId,
     ) -> Option<Aabb> {
-        let mr = world.get::<MeshRenderer>(id)?.clone();
-        match &mr.mesh {
+        let mesh = world.get::<MeshRenderer>(id)?.mesh.clone();
+        self.mesh_bounds(ctx, assets, &mesh)
+    }
+
+    /// Local-space bounds of a mesh, if it is loaded.
+    fn mesh_bounds(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        mesh: &MeshSource,
+    ) -> Option<Aabb> {
+        match mesh {
             MeshSource::Primitive(p) => {
                 let h = self.primitive(ctx, *p);
                 self.renderer.mesh_bounds(h)
@@ -1427,6 +1603,14 @@ pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLay
 /// [`Animator`] for its clips (nothing plays until a script, the animator's
 /// `autoplay` or an RPC client starts a clip). Returns the new root entity
 /// (all model roots are parented under it).
+///
+/// Level-of-detail meshes (siblings named `<name>_LOD0`, `<name>_LOD1`, ...; see
+/// [`crate::lod::lod_groups`]) become one entity: the finest level's node gets the
+/// mesh renderer and a [`Lod`] listing the others. The coarser levels' nodes get no
+/// entity of their own unless something needs it (children, skin joints, or the
+/// animator's node bindings in animated models), in which case they stay as empty
+/// entities. Every level is drawn with the finest level's transform, so the levels'
+/// nodes should share its placement (their own node transforms are not applied).
 pub fn instantiate_model(
     world: &mut World,
     layout: &ModelLayout,
@@ -1434,13 +1618,33 @@ pub fn instantiate_model(
     name: &str,
 ) -> EntityId {
     let nodes = &layout.nodes;
+    let groups = crate::lod::lod_groups(nodes);
+    let lod_nodes = crate::lod::lod_level_nodes(&groups);
+    let joints: std::collections::BTreeSet<usize> = nodes
+        .iter()
+        .filter_map(|n| n.skin.as_ref())
+        .flatten()
+        .copied()
+        .collect();
+    let parents: std::collections::BTreeSet<usize> =
+        nodes.iter().filter_map(|n| n.parent).collect();
+    let skipped = |i: usize| {
+        lod_nodes.contains(&i)
+            && layout.animations.is_empty()
+            && !joints.contains(&i)
+            && !parents.contains(&i)
+    };
     let root = world.spawn_named(name);
     let mut ids = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter().enumerate() {
+        if skipped(i) {
+            ids.push(EntityId::INVALID);
+            continue;
+        }
         let id = world.spawn();
         let _ = world.insert(id, Name(node.name.clone()));
         let _ = world.insert(id, node.transform);
-        if node.has_mesh {
+        if node.has_mesh && !lod_nodes.contains(&i) {
             let _ = world.insert(
                 id,
                 MeshRenderer {
@@ -1455,15 +1659,24 @@ pub fn instantiate_model(
         ids.push(id);
     }
     for (i, node) in nodes.iter().enumerate() {
+        if !ids[i].is_valid() {
+            continue;
+        }
         let parent = node
             .parent
             .filter(|p| *p != i)
             .and_then(|p| ids.get(p).copied())
+            .filter(|p| p.is_valid())
             .unwrap_or(root);
         let _ = world.insert(ids[i], Parent(parent));
     }
+    for group in &groups {
+        if let Some(&id) = ids.get(group.primary) {
+            let _ = world.insert(id, crate::lod::group_component(group, path));
+        }
+    }
     for (i, node) in nodes.iter().enumerate() {
-        if let (true, Some(joints)) = (node.has_mesh, &node.skin) {
+        if let (true, Some(joints)) = (node.has_mesh && !lod_nodes.contains(&i), &node.skin) {
             let joints = joints
                 .iter()
                 .map(|&j| ids.get(j).copied().unwrap_or(EntityId::INVALID))
@@ -1485,6 +1698,18 @@ pub fn line(a: Vec3, b: Vec3, color: Vec4) -> RDebugLine {
         b,
         color,
         depth_test: false,
+    }
+}
+
+/// Whether glTF node `node` of `path` may use the skinning of the mesh renderer's mesh
+/// `lod0`: the same model and the same skin (both unskinned counts as the same).
+fn same_skin(model: &ImportedModel, lod0: &MeshSource, path: &str, node: usize) -> bool {
+    match lod0 {
+        MeshSource::Gltf { path: p, node: n } if p == path => {
+            *n == node
+                || model.nodes.get(*n).map(|a| a.skin) == model.nodes.get(node).map(|b| b.skin)
+        }
+        _ => false,
     }
 }
 

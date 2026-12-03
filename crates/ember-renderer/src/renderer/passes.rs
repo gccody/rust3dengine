@@ -218,6 +218,15 @@ impl Renderer {
             },
         );
         let post = self.upload_post_params(ctx, frame, &view);
+        let forward = -Vec3::new(view.view.x_axis.z, view.view.y_axis.z, view.view.z_axis.z);
+        self.prepare_particles(
+            ctx,
+            frame,
+            (view.position, forward.normalize_or(Vec3::NEG_Z)),
+            &view.frustum,
+            samples,
+            !debug.is_data_view(),
+        );
         let (depth_line_vertices, line_vertices) = self.upload_lines(ctx, frame, scratch);
 
         FramePlan {
@@ -1263,6 +1272,8 @@ impl Renderer {
             }
             self.draw_batch(&mut pass, batch);
         }
+        // Particle billboards over everything, back to front by system.
+        self.draw_particles(&mut pass, plan.samples);
     }
 
     fn encode_bloom(

@@ -1,8 +1,12 @@
 # Getting started: your first game in Ember
 
 This tutorial takes you from nothing to a small game you can play and share:
-a ball you roll around a platform to collect coins. No prior engine
-experience is needed. It takes about 20 minutes.
+a ball you roll around a platform to collect coins, with a score on screen,
+a way to win, a way to lose and a key to play again. No prior engine
+experience is needed. It takes about 30 minutes.
+
+Coming from Roblox, LÖVE or another Lua engine? Keep
+[spark/coming-from-lua.md](spark/coming-from-lua.md) open next to this page.
 
 ## 1. Create a project
 
@@ -12,16 +16,18 @@ Start the editor without arguments:
 ember-editor            # or: cargo run --release -p ember-editor
 ```
 
-The **project launcher** opens. Click **New Project**, type a name, and pick
-a template:
+The **project launcher** opens. Click **New Project**, type a name, choose
+where the project folder goes (**Location**), and pick a template:
 
-* **Starter game** — a finished mini game (player, camera, coins) to learn
-  from. Press **Play** to try it right away.
+* **Starter game** — a small finished game (run around an island, jump,
+  collect every coin, don't fall off) to learn from. Press **Play** to try
+  it right away, then change anything.
 * **Empty 3D** — a camera, a sun, a floor and a cube. This tutorial uses it.
 
 Click **Create & Open**. (Command line alternative:
-`ember-editor new my_game --name "My Game"` then
-`ember-editor --project my_game`.)
+`ember-editor new my_game --name "My Game" --template empty` then
+`ember-editor --project my_game`. Without `--template` you get the starter
+game, as in the launcher.)
 
 ## 2. Find your way around
 
@@ -29,19 +35,26 @@ Click **Create & Open**. (Command line alternative:
 |-------|----------------|
 | **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another. |
 | **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, the wheel zooms, **F** frames the selection. |
-| **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. |
+| **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
-| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. |
-| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line. |
+| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. |
+| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line. **Collapse** shows an error reported by many entities once, with a count; expand it to see (and select) the entities. |
+| **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. |
 
-Every command is in the menus and in the command palette (**Ctrl+K**).
+In a script, **Ctrl+F** finds and **Ctrl+H** replaces; typing `.` after a
+value lists what that value has (`len` on arrays, `get` on maps, the fields
+of your structs, …).
+
+Every command is in the menus and in the command palette (**Ctrl+K**), which
+also finds files, entities and components to add to the selection.
 **Help → Keyboard Shortcuts** lists all shortcuts.
 
 ## 3. Make the player ball
 
-1. **Create → Physics → Physics Sphere.** A ball appears on the ground in
-   front of the camera, already with a **Rigid Body** (it falls and rolls)
-   and a matching sphere **Collider** (it bumps into things).
+1. Open the **Create** menu and click **Physics Sphere** (in the *Physics*
+   group). A ball appears on the ground in front of the camera, already
+   with a **Rigid Body** (it falls and rolls) and a matching sphere
+   **Collider** (it bumps into things).
 2. In the hierarchy press **F2** and rename it to `Player`.
 3. In the inspector, in the header, type `player` into **+ add tag** and press
    Enter. Tags let scripts recognise objects.
@@ -52,13 +65,15 @@ Every command is in the menus and in the command palette (**Ctrl+K**).
 ## 4. Make it move with a script
 
 1. Right-click `Player` in the hierarchy → **Attach new script…**
-2. Name it `player`, choose the **Player controller** template, click
-   **Create**. The script opens in its own tab and is attached to the ball.
+2. The name is already `player` and the editor suggests the **Player
+   controller** template for a moving body; keep it and
+   click **Create**. The script opens in its own tab and is attached to the
+   ball.
 3. Read the script: `export var speed` values show up in the inspector, so
    you can tune them without editing code. `on_fixed_update` runs every
    physics step and sets the ball's velocity from the keyboard.
-4. In the inspector, open **Rigid Body** and tick **Lock rotation** so the
-   ball slides instead of tumbling (untick it later for a rolling ball).
+4. In the inspector, scroll to **Rigid Body** and tick **Lock rotation** so
+   the ball slides instead of tumbling (untick it later for a rolling ball).
 5. Press **Play**, then **click the Scene view** so the game receives the
    keyboard. Move with **W A S D**, jump with **Space**. Press
    **Shift+Esc** to give the mouse and keyboard back to the editor.
@@ -83,33 +98,255 @@ only logging it; errors in the console link to their line.
 
 ## 5. Add coins to collect
 
-1. **Create → 3D Object → Cylinder.** Rename it `Coin`. Set its
-   **Transform → Scale** to `0.6, 0.1, 0.6` and **Rotation** X to `90`.
-2. In **Mesh Renderer → Material**, pick a gold **Base color**, set
-   **Metallic** to `1` and give it an **Emissive** colour so it glows.
-3. **Add Component → Collider.** It is automatically a cylinder. Tick
-   **Is trigger**: triggers notice touches but don't block movement.
-4. Right-click `Coin` → **Attach new script…** → template **Collectible**.
-   It spins the coin and removes it when something tagged `player` touches it.
-5. Select the coin and press **Ctrl+D** a few times; move each copy with the
-   move gizmo (drag the arrows, or the squares to move on a plane; hold
-   **Ctrl** to snap).
-6. Press **Play** and collect them all. Each pickup prints a message in the
+1. **Create → Cylinder.** Rename it `Coin`. In **Transform**, set
+   **Scale** to `0.6`, `0.1`, `0.6` and **Rotation** X to `90` so it stands
+   up like a coin.
+2. In **Mesh Renderer → Material**, set **Base color** to `#FFC83D` (type
+   into the field next to the swatch), **Metallic** to `1` and **Emissive**
+   to `#663300` so it glows a little.
+3. Click **Add Component**, type `collider` and pick **Collider**. It is
+   automatically a cylinder. Tick **Is trigger**: triggers notice touches
+   but don't block movement.
+4. Type `coin` into **+ add tag** and press Enter. The score in step 6
+   counts the entities with this tag.
+5. Right-click `Coin` → **Attach new script…**. The editor suggests the
+   **Collectible** template for a trigger; keep it and click **Create**.
+   It spins the coin and removes it when something tagged `player` touches
+   it.
+6. Click the **Scene** tab, select the coin and press **Ctrl+D** a few
+   times; move each copy with the move gizmo (drag the arrows, or the
+   squares to move on a plane; hold **Ctrl** to snap to the step shown in
+   the viewport toolbar, which `[` and `]` halve and double). Copies keep
+   the tag, the trigger and the script. **Edit → Duplicate Array…**
+   (Ctrl+Shift+D) makes several evenly spaced copies in one go.
+7. Press **Play** and collect them all. Each pickup prints a message in the
    **Console**.
 
-## 6. Save and share
+## 6. Show the score on screen
 
-* **Ctrl+S** saves the scene. The editor asks before closing if you have
-  unsaved changes.
-* **File → Export Game…** builds a standalone game (an executable plus a
-  `.pak` file with your assets) that runs without the editor. Export a
-  release build of the editor/player for distribution — the dialog warns
-  when the player is a large debug build.
+Game UI (menus, scores, health bars) is made of UI entities under a
+**canvas**, laid out for every screen size. See [ui.md](ui.md) for
+everything it can do.
+
+1. **Create → Game UI → Text.** This adds a `Canvas` with a `Text` inside
+   it. Rename the text to `Score`.
+2. Pin it to the top-left corner. In **UI Rect**, open **Anchors, pivot &
+   rotation** and set **Anchor min** and **Anchor max** to `0`, `0` (the
+   top-left of the screen) and **Pivot** to `0`, `0` (the text's own
+   top-left); then set **Position** to `40`, `30` (a margin, in pixels of a
+   1920×1080 screen). The anchor grid at the top of **UI Rect** does the
+   same in one click: Shift+click its top-left square to set the pivot too.
+3. In **UI Text**, set **Align** to `Left`, **Outline width** to `2` (easy
+   to read on any background), **Size** to `48` and **Text** to `Coins: 0`.
+4. The text appears in the top-left corner of the Scene view, which
+   previews the game UI (**View → Game UI** toggles it), and of the game
+   when you press **Play**.
+
+Now make it count. Right-click `Canvas` → **Attach new script…**, name it
+`game`, choose the **Empty** template, click **Create** and replace the
+code with:
+
+```spark
+// Shows how many coins are collected. Lives on the Canvas.
+var score: entity
+var total = 0
+
+fn on_start() {
+    score = world.find("Score")
+    total = world.find_all("coin").len()
+}
+
+fn on_update(dt: float) {
+    let left = world.find_all("coin").len()
+    ui.set_text(score, f"Coins: {total - left} / {total}")
+}
+```
+
+Press **Ctrl+S**, then **Play**. `world.find` looks an entity up by name,
+`world.find_all` returns every entity with a tag, and `f"..."` puts values
+into a string. Collect a coin: the score goes up.
+
+## 7. Win and lose
+
+The game needs an ending: you win when every coin is collected and lose when
+you roll off the floor.
+
+1. Select `Canvas` and click **Create → Game UI → Text** again. Rename the
+   new text to `Message`. It stays in the middle of the screen.
+2. In **UI Rect**, set **Size** to `1000`, `200` so a long message fits. In
+   **UI Text**, set **Outline width** to `3` and **Size** to `72`.
+3. Replace the code of `game.spk` with:
+
+```spark
+// The rules: collect every coin to win, don't fall off the floor.
+// Lives on the Canvas and keeps the texts up to date.
+export var won: bool = false
+export var lost: bool = false
+
+var score: entity
+var message: entity
+var player: entity
+var total = 0
+
+fn on_start() {
+    score = world.find("Score")
+    message = world.find("Message")
+    player = world.find("Player")
+    total = world.find_all("coin").len()
+    ui.set_visible(message, false)
+}
+
+fn on_update(dt: float) {
+    if won or lost {
+        return
+    }
+    let left = world.find_all("coin").len()
+    ui.set_text(score, f"Coins: {total - left} / {total}")
+    if left == 0 {
+        won = true
+        show_message("You win!")
+    } else if player.world_position.y < -5.0 {
+        lost = true
+        show_message("You fell off!")
+    }
+}
+
+fn show_message(text: str) {
+    ui.set_text(message, text)
+    ui.set_visible(message, true)
+}
+```
+
+4. Press **Ctrl+S** and **Play**. Collect every coin: **You win!** appears.
+   Play again and roll off the edge of the floor: **You fell off!**
+
+`won` and `lost` are `export var`s, so you can watch them change in the
+inspector while the game runs (select `Canvas`). Once the game has ended,
+`on_update` returns early and nothing changes any more — until the player
+restarts.
+
+## 8. Play again
+
+Loading the running scene again resets everything: the player, the coins and
+the script state.
+
+1. In `game.spk`, add these lines at the start of `on_update`, before
+   `if won or lost`:
+
+```spark
+if input.key_pressed("R") {
+    // Loading the running scene again restarts the game.
+    scene.load(scene.current())
+    return
+}
+```
+
+2. Tell the player about it: in `show_message`, change the first line to
+   `ui.set_text(message, text + "\nPress R to play again")` (`\n` starts a
+   new line).
+3. Press **Ctrl+S** and **Play**. Win or fall off, press **R**, and the
+   game starts over with every coin back.
+
+The finished script:
+
+```spark
+// The rules: collect every coin to win, don't fall off the floor.
+// Lives on the Canvas and keeps the texts up to date. R restarts.
+export var won: bool = false
+export var lost: bool = false
+
+var score: entity
+var message: entity
+var player: entity
+var total = 0
+
+fn on_start() {
+    score = world.find("Score")
+    message = world.find("Message")
+    player = world.find("Player")
+    total = world.find_all("coin").len()
+    ui.set_visible(message, false)
+}
+
+fn on_update(dt: float) {
+    if input.key_pressed("R") {
+        // Loading the running scene again restarts the game.
+        scene.load(scene.current())
+        return
+    }
+    if won or lost {
+        return
+    }
+    let left = world.find_all("coin").len()
+    ui.set_text(score, f"Coins: {total - left} / {total}")
+    if left == 0 {
+        won = true
+        show_message("You win!")
+    } else if player.world_position.y < -5.0 {
+        lost = true
+        show_message("You fell off!")
+    }
+}
+
+fn show_message(text: str) {
+    ui.set_text(message, text + "\nPress R to play again")
+    ui.set_visible(message, true)
+}
+```
+
+The **Starter game** template is the same game, grown a little: an island
+with props, a follow camera, bobbing coins and a jump with a ground check.
+Create a project from it and read its `scripts/` folder next.
+
+## 9. Save and share
+
+* **Ctrl+S** saves the scene (and, in a script tab, the script). The editor
+  asks before closing if you have unsaved changes.
+* **File → Export Game…** builds a standalone game that runs without the
+  editor: an executable plus a `.pak` file with your assets (on macOS, one
+  `.app` bundle). Choose the **Target** — Windows, macOS or Linux — and an
+  output folder, then click **Export**.
+
+Every target needs an `ember-player` built for that system. The dialog shows
+the player it will ship, or exactly how to get one on your computer:
+
+| Target | Player |
+|--------|--------|
+| The system the editor runs on | Found next to the editor (`cargo build --release -p ember-runtime --bin ember-player` in the Ember source folder builds it). |
+| Windows, from Linux or macOS | Cross-compiled: `rustup target add x86_64-pc-windows-gnu`, install MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64`, `brew install mingw-w64`, …), then `cargo build --release -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu`. The dialog finds the result and can copy the command for you. |
+| macOS, from another system | Needs Apple's SDK, so build `ember-player` on a Mac and choose it in the **Player** field. |
+| Any target | A prebuilt `ember-player` for that system, chosen in the **Player** field. The editor remembers it per target and refuses a player built for another system. |
+
+The dialog warns when the player is a large, slow debug build; ship a
+release build. From the command line:
+`ember-editor export --project my_game --out dist/my_game --target windows`.
+
+After exporting, the editor's console lists anything left to do before you
+share the game:
+
+* **macOS blocks apps from unknown developers.** Exported on a Mac, the
+  `.app` is signed ad hoc automatically; players who download it still
+  confirm it once (Control-click the app → **Open**, or **System Settings →
+  Privacy & Security → Open Anyway**). Exported elsewhere, the app is not
+  signed and macOS refuses it outright: sign it on a Mac with
+  `codesign --force --deep -s - my-game.app`, or players run
+  `xattr -dr com.apple.quarantine my-game.app` and then choose **Open
+  Anyway**. Shipping without any warning needs an Apple Developer ID and
+  notarization.
+* **Exporting on Windows for Linux or macOS loses the "executable"
+  permission** (Windows does not record it). Zip the export on Linux, macOS
+  or WSL after `chmod +x my-game` (for macOS:
+  `chmod +x my-game.app/Contents/MacOS/my-game`), or tell players to run
+  that command once.
 
 ## Where next
 
+* [spark/coming-from-lua.md](spark/coming-from-lua.md) — Spark for Lua,
+  Roblox and LÖVE developers.
 * [scripting-api.md](scripting-api.md) — everything scripts can do (physics,
-  input, audio, UI text, scenes…).
+  input, audio, UI, scenes, saves…).
+* [ui.md](ui.md) — game UI: menus, buttons, sliders, layouts and HUDs.
 * [spark/spec.md](spark/spec.md) — the Spark language reference.
-* `projects/` — complete example games (Tetris, an arena shooter, a racer,
-  an orbital puzzle, a swarm strategy game) to read and modify.
+* `projects/` — complete example games (a starter game, Tetris, an arena
+  shooter, a racer, an orbital puzzle, a swarm strategy game) to read and
+  modify.

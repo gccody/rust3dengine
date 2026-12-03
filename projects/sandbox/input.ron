@@ -3,6 +3,12 @@
 // the keyboard or any connected gamepad without a settings menu.
 (
     version: 1,
+    // Contexts group actions that are only enabled some of the time; an
+    // enabled context with a higher priority takes inputs it shares with
+    // lower ones (the menu's South button does not also jump).
+    contexts: {
+        "menu": (priority: 10, enabled: false),
+    },
     actions: {
         // Walk: WASD, arrow keys, the left stick or the d-pad.
         "move": (kind: Vector, bindings: [
@@ -15,5 +21,8 @@
         // An analog trigger past half-way counts as a click.
         "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive, deadzone: 0.1)]),
         "pause": (bindings: [Key(Escape), Button(Start)]),
+        // Fires once the key has been held for 0.4 s.
+        "charge": (bindings: [Key(F), Button(West)], interaction: Hold(time: 0.4)),
+        "confirm": (bindings: [Key(Enter), Button(South)], context: "menu"),
     },
 )

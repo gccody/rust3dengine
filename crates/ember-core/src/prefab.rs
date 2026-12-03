@@ -33,6 +33,9 @@
 //!   root without a transform does not make the placed root's transform an
 //!   override. The root's scale is an ordinary override. Documents store
 //!   the placement in the root's `transform`.
+//! * **Root name.** Instances are routinely renamed (`Crate (2)`), so the
+//!   root's name is an override that applying never writes into the prefab
+//!   (that would rename every instance); reverting restores it.
 //! * The entity state is the truth while editing: [`PrefabCache::sync_instance`]
 //!   recomputes the overrides from the instance's entities, and
 //!   [`PrefabCache::rebuild_instance`] rebuilds the entities from the
@@ -1083,6 +1086,56 @@ impl PrefabCache {
             .collect()
     }
 
+    /// Instance roots of `world` built (in this session) from an expansion
+    /// other than the current one of their prefab, e.g. restored by an undo
+    /// after the prefab file changed. Instances whose prefab cannot be
+    /// expanded are not listed.
+    pub fn stale_instances(&mut self, world: &World) -> Vec<EntityId> {
+        instance_roots(world)
+            .into_iter()
+            .filter(|&root| {
+                let Ok(inst) = instance(world, root) else {
+                    return false;
+                };
+                let Some(built) = inst.built.get() else {
+                    return false;
+                };
+                self.expand(&inst.path)
+                    .is_ok_and(|current| !Arc::ptr_eq(&current, built))
+            })
+            .collect()
+    }
+
+    /// Makes the current version of each instance's prefab its baseline:
+    /// whatever the instance's entities show that differs from it is
+    /// recorded as overrides, so saving keeps exactly what is shown. Editors
+    /// use this after restoring instances as they were built from an older
+    /// version of their prefab (undoing a reload of a file changed on
+    /// disk). Instances whose prefab cannot be expanded keep their
+    /// baseline. Returns the roots whose stored data changed.
+    pub fn rebase_instances(&mut self, world: &mut World, roots: &[EntityId]) -> Vec<EntityId> {
+        let mut changed = Vec::new();
+        for &root in roots {
+            let Ok(inst) = instance(world, root) else {
+                continue;
+            };
+            let Ok(path) = normalize_path(&inst.path) else {
+                continue;
+            };
+            let Ok(exp) = self.expand(&path) else {
+                continue;
+            };
+            if self.sync_against(world, root, inst, &exp).unwrap_or(false) {
+                changed.push(root);
+            }
+            if let Ok(mut inst) = instance(world, root) {
+                inst.built = BuiltFrom(Some(exp));
+                let _ = world.insert(root, inst);
+            }
+        }
+        changed
+    }
+
     /// Lists the overrides of an instance (synced first), including
     /// entities the instance added under prefab entities.
     pub fn list_overrides(
@@ -1421,7 +1474,11 @@ impl PrefabCache {
                 let Some(kind) = ComponentKind::from_name(name) else {
                     continue;
                 };
-                if !filter.component_matches(kind) || structural(kind, is_root) {
+                // The root's name stays the instance's (see the module docs).
+                if !filter.component_matches(kind)
+                    || structural(kind, is_root)
+                    || (is_root && kind == ComponentKind::Name)
+                {
                     continue;
                 }
                 if is_root && kind == ComponentKind::Transform {

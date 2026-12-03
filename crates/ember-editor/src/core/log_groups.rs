@@ -1,0 +1,244 @@
+//! Grouping of identical log messages for the console's "collapse" mode.
+//!
+//! A script error in a prefab used by 200 entities is one problem, but the
+//! runtime reports it once per entity (`entity #12: …`, `entity #13: …`),
+//! burying everything else. Grouping strips that per-entity prefix, so the
+//! console shows the error once with a count and the list of entities it
+//! came from (each still selectable). Messages are grouped across the whole
+//! log, not only consecutive runs, and ordered by their *latest* entry, so
+//! an error that keeps repeating stays at the bottom where new output
+//! appears instead of hiding at its first occurrence.
+
+use ember_runtime::core::EntityId;
+use ember_runtime::{LogEntry, LogLevel};
+use serde::Serialize;
+
+use super::EditorCore;
+
+/// Most entity ids remembered per group (the count stays exact).
+pub const MAX_GROUP_ENTITIES: usize = 1000;
+
+/// Identical messages collapsed into one console line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LogGroup {
+    /// Severity.
+    pub level: LogLevel,
+    /// Origin (script path or subsystem).
+    pub source: String,
+    /// The message without its `entity #N:` prefix.
+    pub message: String,
+    /// Number of entries in the group.
+    pub count: usize,
+    /// Distinct entities that reported it, ascending (capped at
+    /// [`MAX_GROUP_ENTITIES`]).
+    pub entities: Vec<EntityId>,
+    /// Sequence number of the first entry.
+    pub first_seq: u64,
+    /// Sequence number of the latest entry.
+    pub last_seq: u64,
+}
+
+/// Splits `entity #12: message` into the entity and the message.
+pub fn entity_prefix(message: &str) -> Option<(EntityId, &str)> {
+    let rest = message.strip_prefix("entity #")?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let id: u64 = rest[..digits].parse().ok()?;
+    let text = rest[digits..].strip_prefix(": ")?;
+    Some((EntityId(id), text))
+}
+
+/// The grouping key of a message: without the entity prefix, and with
+/// further mentions of that same entity (`#12` in a stack trace) masked.
+fn normalized(message: &str) -> (Option<EntityId>, String) {
+    let Some((id, text)) = entity_prefix(message) else {
+        return (None, message.to_string());
+    };
+    let token = format!("#{}", id.0);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(&token) {
+        let after = &rest[i + token.len()..];
+        out.push_str(&rest[..i]);
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str(&token);
+        } else {
+            out.push_str("#…");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    (Some(id), out)
+}
+
+/// Groups log entries by level, source and normalized message, ordered by
+/// each group's latest entry (`last_seq`).
+pub fn group_entries<'a>(entries: impl IntoIterator<Item = &'a LogEntry>) -> Vec<LogGroup> {
+    let mut groups: Vec<LogGroup> = Vec::new();
+    let mut index: std::collections::HashMap<(LogLevel, String, String), usize> =
+        std::collections::HashMap::new();
+    for e in entries {
+        let (entity, key_text) = normalized(&e.message);
+        let key = (e.level, e.source.clone(), key_text);
+        match index.get(&key) {
+            Some(&i) => {
+                let g = &mut groups[i];
+                g.count += 1;
+                g.last_seq = e.seq;
+                if let Some(id) = entity
+                    && g.entities.len() < MAX_GROUP_ENTITIES
+                    && let Err(pos) = g.entities.binary_search(&id)
+                {
+                    g.entities.insert(pos, id);
+                }
+            }
+            None => {
+                let message = entity_prefix(&e.message)
+                    .map_or(e.message.as_str(), |(_, t)| t)
+                    .to_string();
+                index.insert(key, groups.len());
+                groups.push(LogGroup {
+                    level: e.level,
+                    source: e.source.clone(),
+                    message,
+                    count: 1,
+                    entities: entity.into_iter().collect(),
+                    first_seq: e.seq,
+                    last_seq: e.seq,
+                });
+            }
+        }
+    }
+    // Sequence numbers are unique, so the order is total.
+    groups.sort_by_key(|g| g.last_seq);
+    groups
+}
+
+impl EditorCore {
+    /// The log grouped as the console shows it in collapse mode (entries
+    /// after sequence number `since`).
+    pub fn log_groups(&self, since: u64) -> Vec<LogGroup> {
+        group_entries(self.log.entries().filter(|e| e.seq > since))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(seq: u64, level: LogLevel, source: &str, message: &str) -> LogEntry {
+        LogEntry {
+            seq,
+            level,
+            source: source.into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn prefixes_parse_strictly() {
+        assert_eq!(
+            entity_prefix("entity #12: boom"),
+            Some((EntityId(12), "boom"))
+        );
+        assert_eq!(entity_prefix("entity #x: boom"), None);
+        assert_eq!(entity_prefix("entity #12 boom"), None);
+        assert_eq!(entity_prefix("boom"), None);
+    }
+
+    #[test]
+    fn identical_errors_from_different_entities_collapse() {
+        let e = [
+            entry(
+                1,
+                LogLevel::Error,
+                "scripts/a.spk",
+                "entity #12: index 3 out of range\n  at scripts/a.spk:4:9 (#12)",
+            ),
+            entry(2, LogLevel::Info, "editor", "saved"),
+            entry(
+                3,
+                LogLevel::Error,
+                "scripts/a.spk",
+                "entity #7: index 3 out of range\n  at scripts/a.spk:4:9 (#7)",
+            ),
+            entry(
+                4,
+                LogLevel::Error,
+                "scripts/a.spk",
+                "entity #12: index 3 out of range\n  at scripts/a.spk:4:9 (#12)",
+            ),
+            entry(
+                5,
+                LogLevel::Error,
+                "scripts/b.spk",
+                "entity #7: index 3 out of range\n  at scripts/a.spk:4:9 (#7)",
+            ),
+            entry(
+                6,
+                LogLevel::Warn,
+                "scripts/a.spk",
+                "entity #7: index 3 out of range\n  at scripts/a.spk:4:9 (#7)",
+            ),
+            entry(
+                7,
+                LogLevel::Error,
+                "scripts/a.spk",
+                "entity #1: index 3 out of range\n  at scripts/a.spk:4:9 (#12)",
+            ),
+            entry(8, LogLevel::Info, "editor", "saved"),
+        ];
+        let g = group_entries(&e);
+        let summary: Vec<(LogLevel, &str, usize, Vec<u64>)> = g
+            .iter()
+            .map(|g| {
+                (
+                    g.level,
+                    g.source.as_str(),
+                    g.count,
+                    g.entities.iter().map(|e| e.0).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (LogLevel::Error, "scripts/a.spk", 3, vec![7, 12]),
+                // A different source, level or message stays separate.
+                (LogLevel::Error, "scripts/b.spk", 1, vec![7]),
+                (LogLevel::Warn, "scripts/a.spk", 1, vec![7]),
+                (LogLevel::Error, "scripts/a.spk", 1, vec![1]),
+                // Ordered by the latest entry: "saved" repeated last.
+                (LogLevel::Info, "editor", 2, vec![]),
+            ]
+        );
+        assert_eq!(
+            g[0].message,
+            "index 3 out of range\n  at scripts/a.spk:4:9 (#12)"
+        );
+        assert_eq!((g[0].first_seq, g[0].last_seq), (1, 4));
+    }
+
+    #[test]
+    fn masking_only_touches_the_reporting_entity() {
+        assert_eq!(
+            normalized("entity #1: #1 hit #12 and #1"),
+            (Some(EntityId(1)), "#… hit #12 and #…".to_string())
+        );
+        assert_eq!(normalized("plain"), (None, "plain".to_string()));
+    }
+
+    #[test]
+    fn core_groups_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.log.clear();
+        let first = core.log.last_seq();
+        core.log.error("scripts/a.spk", "entity #3: boom");
+        core.log.error("scripts/a.spk", "entity #4: boom");
+        let g = core.log_groups(first);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].count, 2);
+        assert_eq!(g[0].entities, vec![EntityId(3), EntityId(4)]);
+        assert!(core.log_groups(core.log.last_seq()).is_empty());
+    }
+}

@@ -11,9 +11,30 @@ use ember_editor::rpc::methods::FrameCapture;
 use ember_editor::rpc::{RpcClient, SessionInfo, codes};
 use serde_json::{Value, json};
 
-/// Runs `client` on a thread while this thread serves requests for `core`.
+/// Runs `client` on a thread while this thread serves requests for `core`
+/// (without a GPU: `render.screenshot` fails; see [`serve_with_gpu`]).
 fn serve<T: Send + 'static>(
     core: &mut EditorCore,
+    client: impl FnOnce(SessionInfo) -> T + Send + 'static,
+) -> T {
+    serve_inner(core, false, client)
+}
+
+/// [`serve`] with a headless GPU renderer for screenshots. Only one test
+/// uses it: creating and destroying several Vulkan devices at once in one
+/// process deadlocked inside the NVIDIA driver (test threads parked in
+/// `rt_mutex_schedule`, the driver's priority-inheritance locks), which
+/// made this binary hang when its tests ran in parallel under load.
+fn serve_with_gpu<T: Send + 'static>(
+    core: &mut EditorCore,
+    client: impl FnOnce(SessionInfo) -> T + Send + 'static,
+) -> T {
+    serve_inner(core, true, client)
+}
+
+fn serve_inner<T: Send + 'static>(
+    core: &mut EditorCore,
+    gpu: bool,
     client: impl FnOnce(SessionInfo) -> T + Send + 'static,
 ) -> T {
     let server = start_server(&core.project_dir, 0, true).unwrap();
@@ -21,7 +42,11 @@ fn serve<T: Send + 'static>(
         serde_json::from_str(&std::fs::read_to_string(session_file(&core.project_dir)).unwrap())
             .unwrap();
     assert_eq!(info.port, server.addr().port());
-    let mut capture = HeadlessCapture::new().ok();
+    let mut capture = if gpu {
+        HeadlessCapture::new().ok()
+    } else {
+        None
+    };
     let handle = std::thread::spawn(move || client(info));
     while !handle.is_finished() {
         pump_requests(
@@ -138,7 +163,7 @@ fn agent_builds_and_plays_a_game() {
     core.set_audio_enabled(false);
     let project = dir.path().to_path_buf();
 
-    let screenshot_ok = serve(&mut core, move |info| {
+    let screenshot_ok = serve_with_gpu(&mut core, move |info| {
         let mut c = RpcClient::connect(info.port).unwrap();
         // Unauthenticated calls are rejected.
         assert_eq!(
@@ -527,7 +552,25 @@ fn agent_organises_the_hierarchy_and_assets() {
                 .unwrap()
                 .is_err()
         );
-        call(&mut c, "asset.delete", json!({"path": "scripts/ai"}));
+        // The folder holds a script the scene still uses: deleting it needs
+        // `force`, and the result lists the references now broken.
+        let refused = c
+            .call("asset.delete", json!({"path": "scripts/ai"}))
+            .unwrap()
+            .unwrap_err();
+        assert!(refused.message.contains("force"), "{}", refused.message);
+        assert!(
+            refused.message.contains("still used in"),
+            "{}",
+            refused.message
+        );
+        let deleted = call(
+            &mut c,
+            "asset.delete",
+            json!({"path": "scripts/ai", "force": true}),
+        );
+        assert_eq!(deleted["deleted"], json!("scripts/ai"));
+        assert!(!deleted["usages"].as_array().unwrap().is_empty());
         assert!(
             !call(&mut c, "asset.dirs", json!({}))["dirs"]
                 .as_array()
@@ -1179,5 +1222,627 @@ fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
         let info = call(&mut c, "nav.info", json!({}));
         assert_eq!(info["asset_exists"], false);
         assert_eq!(info["loaded"], false);
+    });
+}
+
+#[test]
+fn agent_blocks_out_a_level_with_snapping_and_arrays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let cube = |c: &mut RpcClient, name: &str, at: [f32; 3], scale: [f32; 3]| {
+            call(
+                c,
+                "entity.create",
+                json!({"name": name, "components": {
+                    "transform": {"translation": at, "scale": scale},
+                    "mesh_renderer": {"mesh": {"Primitive": "Cube"}},
+                }}),
+            )["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let translation = |c: &mut RpcClient, id: u64| -> Vec<f64> {
+            call(c, "entity.get", json!({"id": id}))["transform"]["translation"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect()
+        };
+        let near = |a: &[f64], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        // Replace the starter scene's floor and cube with a 10 x 1 x 10
+        // floor whose top is at y = 0.5, and a crate above it.
+        for name in ["Floor", "Cube"] {
+            let found = call(&mut c, "entity.find", json!({"name": name}));
+            call(&mut c, "entity.delete", json!({"id": found[0]}));
+        }
+        let floor = cube(&mut c, "Floor", [0.0, 0.0, 0.0], [10.0, 1.0, 10.0]);
+        let crate_ = cube(&mut c, "Crate", [3.0, 5.0, 0.0], [1.0, 1.0, 1.0]);
+
+        // Raycasts see mesh triangles; excluding the floor falls to the ground.
+        let hit = call(
+            &mut c,
+            "level.raycast",
+            json!({"origin": [0.0, 10.0, 0.0], "direction": [0.0, -1.0, 0.0]}),
+        )["hit"]
+            .clone();
+        assert_eq!(hit["entity"], floor);
+        assert!((hit["point"][1].as_f64().unwrap() - 0.5).abs() < 1e-4);
+        assert!((hit["normal"][1].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        let ground = call(
+            &mut c,
+            "level.raycast",
+            json!({"origin": [0.0, 10.0, 0.0], "direction": [0.0, -1.0, 0.0], "exclude": [floor, crate_]}),
+        )["hit"]
+            .clone();
+        assert_eq!(ground["entity"], Value::Null);
+        let miss = call(
+            &mut c,
+            "level.raycast",
+            json!({"origin": [0.0, 10.0, 0.0], "direction": [0.0, 1.0, 0.0]}),
+        );
+        assert_eq!(miss["hit"], Value::Null);
+        let bad = c
+            .call(
+                "level.raycast",
+                json!({"origin": [0.0, 1.0, 0.0], "direction": [0.0, 0.0, 0.0]}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+
+        // Surface snapping rests the crate on the floor under the ray.
+        call(
+            &mut c,
+            "level.place_on_surface",
+            json!({"ids": [crate_], "origin": [2.0, 10.0, 0.0], "direction": [0.0, -1.0, 0.0]}),
+        );
+        assert!(near(&translation(&mut c, crate_), [2.0, 1.0, 0.0]));
+
+        // Vertex snapping puts the crate's corner on the floor's corner.
+        let corner = call(
+            &mut c,
+            "level.nearest_vertex",
+            json!({"point": [4.9, 0.4, 4.9], "exclude": [crate_]}),
+        )["vertex"]
+            .clone();
+        assert_eq!(corner, json!([5.0, 0.5, 5.0]));
+        let snap = call(
+            &mut c,
+            "level.snap_vertex",
+            json!({"ids": [crate_], "target": [5.0, 0.5, 5.0], "source": [2.5, 0.5, 0.5]}),
+        );
+        assert_eq!(snap["offset"], json!([2.5, 0.0, 4.5]));
+        assert!(near(&translation(&mut c, crate_), [4.5, 1.0, 4.5]));
+        let far = c
+            .call(
+                "level.snap_vertex",
+                json!({"ids": [crate_], "target": [50.0, 0.0, 0.0]}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(far.code, codes::INVALID_PARAMS);
+
+        // An array of three crates is one undo step.
+        let copies = call(
+            &mut c,
+            "entity.duplicate_array",
+            json!({"ids": [crate_], "count": 3, "offset": [0.0, 0.0, -2.0]}),
+        )["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(copies.len(), 3);
+        assert!(near(&translation(&mut c, copies[2]), [4.5, 1.0, -1.5]));
+        let too_many = c
+            .call(
+                "entity.duplicate_array",
+                json!({"ids": [crate_], "count": 100_000, "offset": [1.0, 0.0, 0.0]}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(too_many.code, codes::INVALID_PARAMS);
+        call(&mut c, "history.undo", json!({}));
+        assert!(
+            c.call("entity.get", json!({"id": copies[0]}))
+                .unwrap()
+                .is_err()
+        );
+        assert!(near(&translation(&mut c, crate_), [4.5, 1.0, 4.5]));
+
+        // Parametric stairs, regenerated with new parameters and as a ramp.
+        let stairs = call(
+            &mut c,
+            "level.blockout_create",
+            json!({"position": [-3.0, 0.0, 0.0], "yaw_degrees": 90.0}),
+        );
+        assert_eq!(stairs["parts"].as_array().unwrap().len(), 8);
+        let id = stairs["id"].as_u64().unwrap();
+        let four = call(
+            &mut c,
+            "level.blockout_set",
+            json!({"id": id, "blockout": {"shape": {"Stairs": {"steps": 4, "rise": 0.25, "run": 0.4, "width": 1.5}}}}),
+        );
+        assert_eq!(four["parts"].as_array().unwrap().len(), 4);
+        assert_eq!(four["parts"][0], stairs["parts"][0], "parts are reused");
+        // component.set regenerates too.
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": id, "component": "blockout", "value": {"shape": {"Ramp": {"angle_degrees": 30.0, "length": 3.0, "width": 2.0, "thickness": 0.2}}}}),
+        );
+        let children = call(&mut c, "entity.get", json!({"id": id}))["children"].clone();
+        assert_eq!(children.as_array().map(Vec::len), Some(1), "{children}");
+        let invalid = c
+            .call(
+                "level.blockout_set",
+                json!({"id": id, "blockout": {"shape": {"Stairs": {"steps": 0, "rise": 0.2, "run": 0.3, "width": 1.0}}}}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(invalid.code, codes::INVALID_PARAMS);
+        call(&mut c, "history.undo", json!({}));
+        let back = call(&mut c, "entity.get", json!({"id": id}));
+        assert_eq!(back["blockout"]["shape"]["Stairs"]["steps"], 4);
+        // An entity created with a blockout component gets its parts.
+        let made = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Steps", "components": {"blockout": {"shape": {"Stairs": {"steps": 3}}}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let made = call(&mut c, "entity.get", json!({"id": made}));
+        assert_eq!(made["children"].as_array().map(Vec::len), Some(3));
+    });
+}
+
+/// 0.05 s of 16-bit mono silence at 8 kHz.
+fn tiny_wav() -> Vec<u8> {
+    let data = 800u32;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    for v in [16u32, 1 | (1 << 16), 8000, 16000, 2 | (16 << 16)] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    wav.resize(wav.len() + data as usize, 0);
+    wav
+}
+
+#[test]
+fn agent_searches_finds_usages_and_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    std::fs::create_dir_all(dir.path().join("audio")).unwrap();
+    std::fs::write(dir.path().join("audio/blip.wav"), tiny_wav()).unwrap();
+    // The same script error reported by three entities, plus one other.
+    for id in [4, 9, 6] {
+        core.log.error(
+            "scripts/enemy.spk",
+            format!("entity #{id}: division by zero"),
+        );
+    }
+    core.log.warn("engine", "low memory");
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let id = |v: &Value| v["id"].as_u64().unwrap();
+
+        // Grouped log.
+        let groups = call(&mut c, "log.groups", json!({}))["groups"].clone();
+        let groups = groups.as_array().unwrap();
+        let errors: Vec<&Value> = groups
+            .iter()
+            .filter(|g| g["source"] == json!("scripts/enemy.spk"))
+            .collect();
+        assert_eq!(errors.len(), 1, "{groups:?}");
+        assert_eq!(errors[0]["level"], json!("error"));
+        assert_eq!(errors[0]["message"], json!("division by zero"));
+        assert_eq!(errors[0]["count"], json!(3));
+        assert_eq!(errors[0]["entities"], json!([4, 6, 9]));
+        assert!(groups.iter().any(|g| g["message"] == json!("low memory")));
+
+        // Find in files and type-aware members.
+        let src = "fn on_start() {\n    let hp = [1, 2]\n    print(hp.len())\n}\n";
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/hero.spk", "source": src}),
+        );
+        let found = call(&mut c, "script.find", json!({"query": "HP"}));
+        assert_eq!(found["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(found["matches"][0]["line"], json!(2));
+        assert_eq!(found["truncated"], json!(false));
+        let exact = call(
+            &mut c,
+            "script.find",
+            json!({"query": "HP", "case_sensitive": true}),
+        );
+        assert!(exact["matches"].as_array().unwrap().is_empty());
+        assert!(
+            c.call("script.find", json!({"query": "x", "whole_word": "yes"}))
+                .unwrap()
+                .is_err()
+        );
+        // A limit of 0 is an error, not "one result".
+        assert!(
+            c.call("script.find", json!({"query": "hp", "limit": 0}))
+                .unwrap()
+                .is_err()
+        );
+        let one = call(&mut c, "script.find", json!({"query": "hp", "limit": 1}));
+        assert_eq!(one["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(one["truncated"], json!(true));
+        let offset = src.find("hp.len").unwrap() + 3;
+        let members = call(
+            &mut c,
+            "script.members",
+            json!({"path": "scripts/hero.spk", "offset": offset}),
+        );
+        assert_eq!(members["known"], json!(true));
+        assert_eq!(members["receiver"], json!("[int]"));
+        let names: Vec<&str> = members["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"len") && names.contains(&"push"),
+            "{names:?}"
+        );
+        let unknown = call(
+            &mut c,
+            "script.members",
+            json!({"path": "scripts/hero.spk", "offset": 2}),
+        );
+        assert_eq!(unknown["known"], json!(false));
+        assert!(
+            c.call("script.members", json!({"path": "../x.spk", "offset": 1}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Usages of a prefab, and unique instance names.
+        let crate_id = id(&call(&mut c, "entity.create", json!({"name": "Crate"})));
+        call(
+            &mut c,
+            "prefab.create",
+            json!({"id": crate_id, "path": "prefabs/crate.prefab.ron"}),
+        );
+        let inst = id(&call(
+            &mut c,
+            "prefab.instantiate",
+            json!({"path": "prefabs/crate.prefab.ron", "unique_name": true}),
+        ));
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": inst}))["name"],
+            json!("Crate (2)")
+        );
+        let usages = call(
+            &mut c,
+            "asset.usages",
+            json!({"path": "prefabs/crate.prefab.ron"}),
+        );
+        assert!(usages["count"].as_u64().unwrap() >= 1);
+        assert_eq!(usages["usages"][0]["kind"], json!("scene"));
+        assert_eq!(usages["usages"][0]["unsaved"], json!(true));
+        assert!(
+            c.call("asset.usages", json!({"path": "../etc"}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Grouping places the group at the centre.
+        let a = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "A", "components": {"transform": {"translation": [2.0, 0.0, 0.0]}}}),
+        ));
+        let b = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "B", "components": {"transform": {"translation": [4.0, 0.0, 2.0]}}}),
+        ));
+        let g = id(&call(
+            &mut c,
+            "entity.group",
+            json!({"ids": [a, b], "name": "Pair"}),
+        ));
+        let gv = call(&mut c, "entity.get", json!({"id": g}));
+        assert_eq!(gv["name"], json!("Pair"));
+        assert_eq!(gv["transform"]["translation"], json!([3.0, 0.0, 1.0]));
+        assert_eq!(
+            call(&mut c, "entity.children", json!({"id": g}))["ids"],
+            json!([a, b])
+        );
+        assert!(
+            c.call("entity.group", json!({"ids": [999_999]}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Sound preview.
+        let started = call(
+            &mut c,
+            "asset.preview_sound",
+            json!({"path": "audio/blip.wav"}),
+        );
+        assert!(started["duration"].as_f64().unwrap() > 0.0);
+        let state = call(&mut c, "asset.preview_state", json!({}));
+        assert_eq!(state["playing"], json!(true));
+        assert_eq!(state["path"], json!("audio/blip.wav"));
+        assert_eq!(
+            call(&mut c, "asset.stop_preview", json!({}))["stopped"],
+            json!(true)
+        );
+        assert_eq!(
+            call(&mut c, "asset.preview_state", json!({}))["playing"],
+            json!(false)
+        );
+        assert!(
+            c.call("asset.preview_sound", json!({"path": "scripts/hero.spk"}))
+                .unwrap()
+                .is_err()
+        );
+    });
+}
+
+/// A file that passes the export's executable-format check.
+fn fake_player(format: &str) -> Vec<u8> {
+    use ember_runtime::export_targets::{BinaryFormat, sample_header};
+    sample_header(match format {
+        "pe" => BinaryFormat::Pe,
+        "macho" => BinaryFormat::MachO,
+        _ => BinaryFormat::Elf,
+    })
+}
+
+#[test]
+fn agent_exports_for_windows_and_macos() {
+    let dir = tempfile::tempdir().unwrap();
+    let players = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let win = players.path().join("ember-player.exe");
+    let mac = players.path().join("ember-player-mac");
+    let linux = players.path().join("ember-player-linux");
+    std::fs::write(&win, fake_player("pe")).unwrap();
+    std::fs::write(&mac, fake_player("macho")).unwrap();
+    std::fs::write(&linux, fake_player("elf")).unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let out_dir = out.path().to_path_buf();
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Readiness of every target: chosen players are checked, a player
+        // for the wrong system is refused with guidance.
+        let targets = call(
+            &mut c,
+            "export.targets",
+            json!({"players": {"windows": win, "macos": linux}}),
+        );
+        let targets = targets.as_array().unwrap();
+        assert_eq!(targets.len(), 3);
+        let by = |name: &str| {
+            targets
+                .iter()
+                .find(|t| t["target"] == name)
+                .unwrap_or_else(|| panic!("no {name} in {targets:?}"))
+                .clone()
+        };
+        let w = by("windows");
+        assert_eq!(w["label"], "Windows");
+        assert_eq!(w["player"], json!(win));
+        assert!(w["guidance"].is_null());
+        let m = by("macos");
+        assert!(m["player"].is_null());
+        assert!(
+            m["problem"]
+                .as_str()
+                .unwrap()
+                .contains("not a macOS player"),
+            "{m}"
+        );
+        let steps = m["guidance"]["steps"].as_array().unwrap();
+        assert!(!steps.is_empty());
+        assert_eq!(m["guidance"]["ready_to_build"], false);
+
+        // Windows: a folder with the .exe and the .pak.
+        let win_out = out_dir.join("win");
+        let r = call(
+            &mut c,
+            "export.game",
+            json!({"out_dir": win_out, "target": "windows", "player": win}),
+        );
+        assert_eq!(r["target"], "windows");
+        let exe = std::path::PathBuf::from(r["executable"].as_str().unwrap());
+        assert!(exe.is_file());
+        assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());
+        assert!(std::path::Path::new(r["bundle"].as_str().unwrap()).is_file());
+
+        // macOS: an .app bundle with Info.plist.
+        let mac_out = out_dir.join("mac");
+        let r = call(
+            &mut c,
+            "export.game",
+            json!({"out_dir": mac_out, "target": "mac", "player": mac}),
+        );
+        assert_eq!(r["target"], "macos");
+        let app = std::path::PathBuf::from(r["package"].as_str().unwrap());
+        assert!(app.to_string_lossy().ends_with(".app"), "{}", app.display());
+        assert!(app.join("Contents/Info.plist").is_file());
+        assert!(
+            std::path::Path::new(r["executable"].as_str().unwrap())
+                .starts_with(app.join("Contents/MacOS"))
+        );
+
+        // Errors: unknown target, and a player for another system.
+        let err = c
+            .call(
+                "export.game",
+                json!({"out_dir": out_dir.join("x"), "target": "beos"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        assert!(err.message.contains("windows"), "{}", err.message);
+        let err = c
+            .call(
+                "export.game",
+                json!({"out_dir": out_dir.join("y"), "target": "windows", "player": linux}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR);
+        assert!(err.message.contains("Windows"), "{}", err.message);
+        assert!(!out_dir.join("y").exists());
+        let err = c
+            .call("export.targets", json!({"players": {"amiga": "x"}}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+    });
+}
+
+#[test]
+fn agent_previews_particles_and_levels_of_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let fire = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Fire", "components": {
+                "transform": {"translation": [0.0, 0.5, 0.0]},
+                "particle_emitter": {"rate": 120.0, "lifetime": {"min": 2.0, "max": 2.0}, "seed": 3},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        // Deterministic preview stepping (the real-time preview runs from the host's tick).
+        let info = call(&mut c, "particles.preview", json!({"step": 0.5}));
+        assert_eq!(info["frames"], 30);
+        assert_eq!(info["preview"], false, "a step holds the real-time preview");
+        assert_eq!(info["emitters"][0]["id"], fire);
+        assert_eq!(info["total_particles"], 60);
+        let burst = call(
+            &mut c,
+            "particles.control",
+            json!({"id": fire, "action": "burst", "count": 40}),
+        );
+        assert_eq!(burst["emitted"], 40);
+        assert_eq!(burst["particles"], 100);
+        let stopped = call(
+            &mut c,
+            "particles.control",
+            json!({"id": fire, "action": "stop"}),
+        );
+        assert_eq!(stopped["playing"], false);
+        assert_eq!(stopped["stopped"], true);
+        let bad = c
+            .call(
+                "particles.control",
+                json!({"id": fire, "action": "explode"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+        let bad = c
+            .call("particles.preview", json!({"step": 100.0}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+        call(
+            &mut c,
+            "particles.control",
+            json!({"id": fire, "action": "restart"}),
+        );
+        call(&mut c, "particles.preview", json!({"step": 0.25}));
+        // The edit-mode preview renders through the headless host (when a GPU exists).
+        if let Ok(shot) = c
+            .call(
+                "render.screenshot",
+                json!({"path": "shots/particles.png", "width": 160, "height": 90, "camera": "editor"}),
+            )
+            .unwrap()
+        {
+            assert!(std::path::Path::new(shot["path"].as_str().unwrap()).is_file());
+        }
+        let off = call(&mut c, "particles.preview", json!({"enabled": false}));
+        assert_eq!(off["preview"], false);
+        assert_eq!(off["total_particles"], 0);
+
+        // Level of detail: a sphere that turns into a cube when small, culled far away.
+        let rock = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Rock", "components": {
+                "transform": {"translation": [2.0, 0.5, -3.0]},
+                "mesh_renderer": {"mesh": {"Primitive": "Sphere"}},
+                "lod": {"levels": [{"mesh": {"Primitive": "Cube"}, "screen_size": 0.3}], "cull_distance": 80.0},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let lod = call(&mut c, "lod.info", json!({"id": rock}));
+        assert_eq!(lod["levels"].as_array().unwrap().len(), 2);
+        assert_eq!(lod["cull_distance"], 80.0);
+        let previewed = call(&mut c, "lod.preview", json!({"id": rock, "level": 1}));
+        assert_eq!(previewed["preview_level"], 1);
+        assert!(
+            previewed["force_level"].is_null(),
+            "authored data untouched"
+        );
+        let bad = c
+            .call("lod.preview", json!({"id": rock, "level": 5}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+        let missing = c
+            .call("lod.preview", json!({"id": rock}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(missing.code, codes::INVALID_PARAMS);
+        let auto = call(&mut c, "lod.preview", json!({"id": rock, "level": null}));
+        assert!(auto["preview_level"].is_null());
+        assert!(auto["force_level"].is_null());
+
+        // Play mode: controls reach the running game's emitter.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 30}));
+        let running = call(&mut c, "particles.info", json!({}));
+        assert_eq!(running["playing"], true);
+        assert_eq!(running["total_particles"], 60);
+        let err = c
+            .call("particles.preview", json!({"step": 0.1}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR);
+        call(
+            &mut c,
+            "particles.control",
+            json!({"id": fire, "action": "clear"}),
+        );
+        assert_eq!(
+            call(&mut c, "particles.info", json!({}))["total_particles"],
+            0
+        );
+        call(&mut c, "play.stop", json!({}));
     });
 }

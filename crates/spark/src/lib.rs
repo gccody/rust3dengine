@@ -10,6 +10,10 @@
 //!    against the script and the [`HostRegistry`],
 //! 4. code generation — register-based, **type-specialized** bytecode.
 //!
+//! Tools reuse stages 1–3 without generating code: [`members_at`] answers
+//! "which members does the value before this `.` have?" from the checker's
+//! static types (editor completion).
+//!
 //! The resulting [`Module`] is executed by the [`Vm`] through per-entity
 //! [`Instance`]s. Values ([`Value`]) are either inline value types (numbers,
 //! `vec2`, `vec3`, `quat`, entity handles) or deterministically reference
@@ -59,6 +63,7 @@ pub mod lexer;
 mod meter;
 mod modules;
 pub mod parser;
+pub mod probe;
 mod rng;
 pub mod span;
 mod suggest;
@@ -79,6 +84,7 @@ pub use modules::{
     Dependency, ImportResolver, MAX_IMPORT_DEPTH, MAX_MODULES, MAX_TOTAL_SOURCE, ResolvedImport,
     SourceMap, source_hash,
 };
+pub use probe::{Member, MemberKind, MemberList, members_at};
 pub use rng::DEFAULT_SEED;
 pub use span::Span;
 pub use types::{EnumType, FieldDef, StructType, Type, VariantDef};

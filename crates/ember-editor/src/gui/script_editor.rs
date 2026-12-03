@@ -3,9 +3,10 @@
 //! It highlights with the real Spark lexer (so colours always agree with
 //! the compiler), shows line numbers and error markers in a gutter, lists
 //! diagnostics in a fixed strip (clicking one jumps to it), auto-indents,
-//! converts tabs to spaces, has a find bar, and never silently loses work:
-//! files changed on disk reload automatically when there are no local
-//! edits and raise a conflict banner when there are.
+//! converts tabs to spaces, has a find & replace bar (see [`super::find`])
+//! and type-aware completion (see [`super::completion`]), and never silently
+//! loses work: files changed on disk reload automatically when there are no
+//! local edits and raise a conflict banner when there are.
 //!
 //! The gutter is also the debugger's: clicking it toggles a breakpoint
 //! (saved with the project, see `core::debugger`), and while a script is
@@ -14,6 +15,7 @@
 //! disk (the code the game runs) and take the buffer's positions on save,
 //! so discarding edits never leaves them moved.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -22,6 +24,7 @@ use egui::{Color32, FontId, RichText, TextBuffer, Ui};
 use ember_runtime::core::assets::AssetSource;
 use spark::lexer::{TokenKind, tokenize};
 
+use super::find::{self, FindRequest, FindState};
 use super::icons;
 use super::state::{ScriptDoc, Tab, UiState};
 use super::theme::PALETTE;
@@ -52,9 +55,19 @@ fn is_hook(name: &str) -> bool {
     name.starts_with("on_")
 }
 
+/// Background of find matches.
+const MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0x55, 0x31, 0x0e, 90);
+/// Background of the current find match.
+const CURRENT_MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0xc2, 0x6e, 0x1f, 200);
+
 /// Builds a syntax-highlighted layout job for Spark source. `marks` are byte
-/// ranges to highlight (find matches).
-pub fn highlight(source: &str, font: FontId, marks: &[(usize, usize)]) -> LayoutJob {
+/// ranges to highlight (find matches); `current` is drawn more strongly.
+pub fn highlight(
+    source: &str,
+    font: FontId,
+    marks: &[(usize, usize)],
+    current: Option<(usize, usize)>,
+) -> LayoutJob {
     let (tokens, _) = tokenize(source);
     let mut job = LayoutJob::default();
     let fmt = |color: Color32| TextFormat::simple(font.clone(), color);
@@ -66,9 +79,12 @@ pub fn highlight(source: &str, font: FontId, marks: &[(usize, usize)]) -> Layout
         {
             return;
         }
-        // Split around find marks.
+        // Split around find marks (sorted and disjoint): only the marks
+        // overlapping `from..to` are visited, so highlighting stays linear
+        // in tokens + matches.
         let mut cur = from;
-        for &(ms, me) in marks {
+        let first = marks.partition_point(|&(_, me)| me <= from);
+        for &(ms, me) in marks[first..].iter().take_while(|&&(ms, _)| ms < to) {
             let (s, e) = (ms.max(cur), me.min(to));
             if s >= e || !source.is_char_boundary(s) || !source.is_char_boundary(e) {
                 continue;
@@ -77,7 +93,11 @@ pub fn highlight(source: &str, font: FontId, marks: &[(usize, usize)]) -> Layout
                 job.append(&source[cur..s], 0.0, fmt(color));
             }
             let mut f = fmt(color);
-            f.background = Color32::from_rgba_unmultiplied(0xf2, 0x8c, 0x28, 90);
+            f.background = if current == Some((ms, me)) {
+                CURRENT_MATCH_BG
+            } else {
+                MATCH_BG
+            };
             job.append(&source[s..e], 0.0, f);
             cur = e;
         }
@@ -165,11 +185,6 @@ fn mtime(core: &EditorCore, path: &str) -> Option<SystemTime> {
         .ok()
 }
 
-/// The widget id of a script's text editor.
-fn editor_id(path: &str) -> egui::Id {
-    egui::Id::unique(("script_editor", path))
-}
-
 /// The 1-based line of the cursor in an open script's editor.
 pub fn cursor_line(ctx: &egui::Context, ui: &UiState, path: &str) -> Option<usize> {
     let doc = ui.scripts.get(path)?;
@@ -183,8 +198,9 @@ fn line_of(text: &str, byte: usize) -> usize {
     text[..byte.min(text.len())].matches('\n').count() + 1
 }
 
-/// The line under a vertical position, given the top of every line's row
-/// (ascending) and the bottom of the last one.
+/// The line under a vertical position, given the top of every line
+/// (ascending, from [`line_tops`]) and the bottom of the last row; the
+/// inverse of looking a line's top up in `tops`.
 fn gutter_line(y: f32, tops: &[f32], bottom: f32) -> Option<usize> {
     if tops.first().is_none_or(|t| y < *t) || y >= bottom {
         return None;
@@ -487,6 +503,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         }
     }
     let mut do_save = false;
+    let mut status_after: Option<String> = None;
     let mut reload = false;
     let mut keep_mine = false;
     {
@@ -507,13 +524,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 {
                     do_save = true;
                 }
-                if widgets::icon_button(u, icons::MAGNIFYING_GLASS, "Find (Ctrl+F)").clicked() {
-                    doc.find = if doc.find.is_some() {
-                        None
+                if widgets::icon_button(
+                    u,
+                    icons::MAGNIFYING_GLASS,
+                    "Find (Ctrl+F) · Replace (Ctrl+H)",
+                )
+                .clicked()
+                {
+                    if doc.find.is_some() {
+                        doc.find = None;
                     } else {
-                        doc.focus_find = true;
-                        Some(String::new())
-                    };
+                        doc.find_request = Some(FindRequest::Find);
+                    }
                 }
                 if doc.diagnostics.is_empty() {
                     u.label(
@@ -569,12 +591,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     }
 
     let editor_id = editor_id(path);
-    let (ctrl_s, ctrl_f) = u.input(|i| {
-        (
-            i.modifiers.command && i.key_pressed(egui::Key::S),
-            i.modifiers.command && i.key_pressed(egui::Key::F),
-        )
-    });
+    let ctrl_s = u.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
     let has_focus = u.ctx().memory(|m| m.has_focus(editor_id));
     if has_focus && ctrl_s {
         do_save = true;
@@ -583,11 +600,22 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         ui.debug.last_script = Some(path.to_string());
     }
     let mut toggle_line: Option<usize> = None;
-    let doc = ui.scripts.get_mut(path).expect("document loaded");
+    // This document, and the others' text (unsaved buffers stand in for
+    // their files when completion resolves an `import`).
+    let mut this = None;
+    let mut others: Vec<(&str, &str)> = Vec::new();
+    for (p, d) in ui.scripts.iter_mut() {
+        if p == path {
+            this = Some(d);
+        } else {
+            others.push((p.as_str(), d.text.as_str()));
+        }
+    }
+    let doc = this.expect("document loaded");
     // Debugger marks: breakpoints and, while paused, the execution line
     // (the running code is the saved text; unsaved edits move it).
     let breakpoints = doc.breakpoints.clone();
-    let code_lines = doc.code_lines.as_ref();
+    let code_lines = doc.code_lines.clone();
     let mut exec = super::debugger::exec_marks(core.debug_pause().as_ref(), ui.debug.frame, path);
     if doc.dirty() && (exec.current.is_some() || exec.selected.is_some()) {
         let map = |l: Option<u32>| {
@@ -600,48 +628,34 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         exec.current = map(exec.current);
         exec.selected = map(exec.selected);
     }
-    if has_focus && ctrl_f {
-        doc.find = Some(doc.find.take().unwrap_or_default());
+    let cursor_state = egui::TextEdit::load_state(u.ctx(), editor_id)
+        .and_then(|s| s.cursor.char_range())
+        .map(|r| {
+            (
+                byte_index(&doc.text, r.primary.index.0.min(r.secondary.index.0)),
+                byte_index(&doc.text, r.primary.index.0.max(r.secondary.index.0)),
+                byte_index(&doc.text, r.primary.index.0),
+            )
+        });
+    // Ctrl+F / Ctrl+H (editor commands) open the bar, pre-filled with the
+    // selected text.
+    if let Some(req) = doc.find_request.take() {
+        let selection = cursor_state.map(|(a, b, _)| doc.text[a..b].to_string());
+        doc.find = Some(FindState::open(doc.find.take(), req, selection.as_deref()));
         doc.focus_find = true;
     }
-    // Find bar.
-    let mut marks: Vec<(usize, usize)> = Vec::new();
-    let mut find_next = false;
-    let mut doc_focus_find = std::mem::take(&mut doc.focus_find);
-    if let Some(q) = &mut doc.find {
-        u.horizontal(|u| {
-            let r = widgets::search_field(u, q, "Find in file");
-            if std::mem::take(&mut doc_focus_find) {
-                r.request_focus();
-            }
-            if r.lost_focus() && u.input(|i| i.key_pressed(egui::Key::Enter)) {
-                find_next = true;
-                r.request_focus();
-            }
-            if u.button("Next").clicked() {
-                find_next = true;
-            }
-        });
-        if !q.is_empty() {
-            let lower = doc.text.to_lowercase();
-            let ql = q.to_lowercase();
-            if lower.len() == doc.text.len() {
-                marks = lower
-                    .match_indices(&ql)
-                    .map(|(i, m)| (i, i + m.len()))
-                    .collect();
-            }
-            u.label(
-                RichText::new(format!(
-                    "{} match{}",
-                    marks.len(),
-                    if marks.len() == 1 { "" } else { "es" }
-                ))
-                .small()
-                .color(PALETTE.text_faint),
-            );
-        }
+    if has_focus
+        && doc.completion.is_none()
+        && doc.find.is_some()
+        && u.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        doc.find = None;
     }
+    let bar = find_bar(u, doc, editor_id, cursor_state.map_or(0, |c| c.2));
+    if let Some(msg) = bar.message {
+        status_after = Some(msg);
+    }
+    let (marks, current) = (bar.marks, bar.current);
 
     // Diagnostics strip (fixed height so the code never jumps).
     let strip_h = 64.0;
@@ -655,27 +669,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         .iter()
         .map(|d| (d.line as usize, d.message.clone()))
         .collect();
-    let mut goto = doc.goto.take();
-    if find_next && !marks.is_empty() {
-        let cur = egui::TextEdit::load_state(u.ctx(), editor_id)
-            .and_then(|s| s.cursor.char_range())
-            .map(|r| byte_index(&doc.text, r.primary.index.0))
-            .unwrap_or(0);
-        let next = marks
-            .iter()
-            .find(|(s, _)| *s > cur)
-            .or(marks.first())
-            .copied();
-        if let Some((s, _)) = next {
-            let line = doc.text[..s].matches('\n').count() + 1;
-            let col = doc.text[..s]
-                .rsplit('\n')
-                .next()
-                .map_or(0, |l| l.chars().count())
-                + 1;
-            goto = Some((line, col));
-        }
-    }
+    let goto = doc.goto.take();
+    let select = doc
+        .select
+        .take()
+        .filter(|&(a, b)| a <= b && b <= doc.text.len())
+        .filter(|&(a, b)| doc.text.is_char_boundary(a) && doc.text.is_char_boundary(b));
 
     // Completion list navigation (before the text widget sees the keys).
     let mut force_complete = false;
@@ -733,7 +732,6 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             .cursor
             .set_char_range(Some(CCursorRange::one(CCursor::new(nc))));
         state.store(u.ctx(), editor_id);
-        doc.last_checked.clear();
     }
     // Ctrl+/ toggles `//` comments on the selected lines.
     if has_focus
@@ -786,7 +784,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     }
     let before = doc.text.clone();
     let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _wrap: f32| -> Arc<egui::Galley> {
-        let job = highlight(buf.as_str(), font.clone(), &marks);
+        let job = highlight(buf.as_str(), font.clone(), &marks, current);
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let mut new_cursor: Option<usize> = None;
@@ -821,38 +819,31 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     let b = byte_index(&doc.text, r.primary.index.0);
                     doc.text[..b].matches('\n').count() + 1
                 });
-                // Paint the gutter aligned to the galley rows.
+                // Paint the gutter aligned to the galley rows (rows are
+                // pixel-rounded, so `line * row_h` drifts in long files).
                 let painter = u.painter_at(gutter.expand2(egui::vec2(0.0, 2.0)));
                 let top = out.galley_pos.y;
-                // Row positions come from the laid-out text (one row per
-                // line: the editor never wraps); multiples of the font's
-                // row height drift away from them on long files.
-                let tops: Vec<f32> = out
-                    .galley
-                    .rows
-                    .iter()
-                    .map(|r| top + r.rect().min.y)
-                    .collect();
-                let bottom = out
-                    .galley
-                    .rows
-                    .last()
-                    .map_or(top + row_h, |r| top + r.rect().max.y);
+                // One mapping both ways: line -> y for painting, y -> line
+                // for clicks and hovers (relative to the galley).
+                let tops = line_tops(&out.galley);
+                let bottom = out.galley.rows.last().map_or(row_h, |r| r.rect().max.y);
                 let line_y = |line: usize| {
-                    tops.get(line.saturating_sub(1))
+                    top + tops
+                        .get(line.saturating_sub(1))
                         .copied()
-                        .unwrap_or(top + line.saturating_sub(1) as f32 * row_h)
+                        .unwrap_or(line.saturating_sub(1) as f32 * row_h)
                 };
+                let line_at = |y: f32| gutter_line(y - top, &tops, bottom);
                 let mark_x = gutter.min.x + 8.0;
                 let hovered_line = u
                     .ctx()
                     .pointer_hover_pos()
                     .filter(|p| gutter.contains(*p))
-                    .and_then(|p| gutter_line(p.y, &tops, bottom));
+                    .and_then(|p| line_at(p.y));
                 if gutter_resp.clicked()
                     && let Some(p) = gutter_resp.interact_pointer_pos()
                 {
-                    toggle_line = gutter_line(p.y, &tops, bottom);
+                    toggle_line = line_at(p.y);
                 }
                 let mut bgs = Vec::new();
                 for (line, color) in [
@@ -895,7 +886,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     let mid = egui::pos2(mark_x, y + row_h / 2.0);
                     let line_no = u32::try_from(line).unwrap_or(u32::MAX);
                     let has_bp = breakpoints.contains(&line_no);
-                    if has_bp && unverified(code_lines, line_no) {
+                    if has_bp && unverified(code_lines.as_ref(), line_no) {
                         // On a line without code (the script changed, or it
                         // does not compile): it cannot stop there.
                         painter.circle_stroke(
@@ -956,7 +947,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 if let Some(p) = u.ctx().pointer_hover_pos()
                     && gutter.contains(p)
                 {
-                    let line = gutter_line(p.y, &tops, bottom).unwrap_or(0);
+                    let line = line_at(p.y).unwrap_or(0);
                     if let Some(msg) = error_lines.get(&line) {
                         egui::Tooltip::always_open(
                             u.ctx().clone(),
@@ -992,7 +983,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         let word_char =
                             last.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
                         let items = if word_char || force_complete {
-                            super::completion::complete(&doc.text, cur, force_complete)
+                            let text = &doc.text;
+                            let cache = &mut doc.member_probe;
+                            super::completion::complete_typed(text, cur, force_complete, |at| {
+                                // Parsing and checking runs once per dot,
+                                // not on every letter of the member name.
+                                cache.get(text, at, cur, || {
+                                    let overrides: HashMap<String, String> = others
+                                        .iter()
+                                        .map(|&(p, t)| (p.to_string(), t.to_string()))
+                                        .collect();
+                                    core.script_members_at(path, text, at, &overrides)
+                                        .ok()
+                                        .flatten()
+                                })
+                            })
                         } else {
                             Vec::new()
                         };
@@ -1076,6 +1081,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         u.memory_mut(|m| m.request_focus(editor_id));
                     }
                 }
+                // A find match to select (focus stays in the find bar).
+                if let Some((a, b)) = select {
+                    let (line, _) = crate::core::line_col(&doc.text, a);
+                    let mut state = out.state.clone();
+                    state.cursor.set_char_range(Some(CCursorRange::two(
+                        CCursor::new(char_index(&doc.text, a)),
+                        CCursor::new(char_index(&doc.text, b)),
+                    )));
+                    state.store(u.ctx(), editor_id);
+                    let y = line_y(line);
+                    scroll_to = Some(egui::Rect::from_min_size(
+                        egui::pos2(out.galley_pos.x, y),
+                        egui::vec2(10.0, row_h),
+                    ));
+                }
             });
             if let Some(r) = scroll_to {
                 u.scroll_to_rect(r, Some(egui::Align::Center));
@@ -1124,12 +1144,305 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if let Some(j) = jump {
         doc.goto = Some(j);
     }
+    if let Some(msg) = status_after {
+        ui.status(msg);
+    }
     if let Some(line) = toggle_line {
         super::debugger::toggle(core, ui, path, line);
     }
     if do_save {
         save(core, ui, path);
     }
+}
+
+/// The top of every logical line, relative to the galley (wrapped rows
+/// belong to the line they continue).
+pub fn line_tops(galley: &egui::Galley) -> Vec<f32> {
+    let mut out = Vec::new();
+    let mut new_line = true;
+    for row in &galley.rows {
+        if new_line {
+            out.push(row.pos.y);
+        }
+        new_line = row.ends_with_newline;
+    }
+    out
+}
+
+/// The egui id of a script's text editor.
+pub fn editor_id(path: &str) -> egui::Id {
+    egui::Id::unique(("script_editor", path))
+}
+
+/// Widget ids of the find and replace fields of the script whose editor
+/// is `editor`.
+fn find_field_ids(editor: egui::Id) -> [egui::Id; 2] {
+    [editor.with("find_field"), editor.with("replace_field")]
+}
+
+/// Is `focused` (a widget id) part of the script editor of `path`: the code
+/// editor or its find and replace fields?
+pub fn owns_focus(path: &str, focused: egui::Id) -> bool {
+    let editor = editor_id(path);
+    focused == editor || find_field_ids(editor).contains(&focused)
+}
+
+/// What the find bar produced this frame.
+#[derive(Debug, Default)]
+struct FindBarOutcome {
+    /// Matches to highlight.
+    marks: Arc<[(usize, usize)]>,
+    /// The current match.
+    current: Option<(usize, usize)>,
+    /// Status bar message (e.g. after Replace All).
+    message: Option<String>,
+}
+
+/// Draws the find & replace bar of `doc` and applies what the user did
+/// (moving between matches, replacing). `editor` is the code editor's
+/// widget id, `cursor` its cursor (byte offset).
+fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) -> FindBarOutcome {
+    let focus = std::mem::take(&mut doc.focus_find);
+    let Some(st) = doc.find.as_mut() else {
+        return FindBarOutcome::default();
+    };
+    let [field_id, replace_id] = find_field_ids(editor);
+    // Tab / Shift+Tab switch between the find and replace fields (instead
+    // of walking through the toggle buttons).
+    let tab_to = u.memory(|m| m.focused()).and_then(|f| match () {
+        _ if !st.show_replace => None,
+        _ if f == field_id => Some(replace_id),
+        _ if f == replace_id => Some(field_id),
+        _ => None,
+    });
+    if let Some(target) = tab_to
+        && u.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+    {
+        u.memory_mut(|m| {
+            m.request_focus(target);
+            // egui already queued its own Tab focus move this frame.
+            m.move_focus(egui::FocusDirection::None);
+        });
+    }
+    let mut nav: Option<bool> = None;
+    let mut replace_one = false;
+    let mut replace_every = false;
+    let mut close = false;
+    let before = st.clone();
+    let marks = doc.find_matches.get(st, &doc.text);
+    if st.current.is_some_and(|c| marks.binary_search(&c).is_err()) {
+        st.current = None;
+    }
+    let (enter, shift, esc, f3) = u.input(|i| {
+        (
+            i.key_pressed(egui::Key::Enter),
+            i.modifiers.shift,
+            i.key_pressed(egui::Key::Escape),
+            i.key_pressed(egui::Key::F3),
+        )
+    });
+    egui::Frame::new()
+        .fill(PALETTE.bg_deep)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(u, |u| {
+            u.horizontal(|u| {
+                let r = u.add(
+                    egui::TextEdit::singleline(&mut st.query)
+                        .id(field_id)
+                        .hint_text("Find")
+                        .desired_width(220.0),
+                );
+                if focus {
+                    r.request_focus();
+                }
+                if r.lost_focus() && enter {
+                    nav = Some(!shift);
+                    r.request_focus();
+                }
+                if (r.has_focus() || r.lost_focus()) && esc {
+                    close = true;
+                }
+                let toggle = |u: &mut Ui, on: &mut bool, text: RichText, tip: &str| {
+                    if u.add(
+                        egui::Button::new(text)
+                            .selected(*on)
+                            .frame_when_inactive(false),
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                    {
+                        *on = !*on;
+                    }
+                };
+                toggle(
+                    u,
+                    &mut st.case_sensitive,
+                    RichText::new(icons::TEXT_AA),
+                    "Match case",
+                );
+                toggle(
+                    u,
+                    &mut st.whole_word,
+                    RichText::new("ab").underline().monospace(),
+                    "Match whole word",
+                );
+                if widgets::icon_button(u, icons::ARROW_UP, "Previous match (Shift+Enter)")
+                    .clicked()
+                {
+                    nav = Some(false);
+                }
+                if widgets::icon_button(u, icons::ARROW_DOWN, "Next match (Enter, F3)").clicked() {
+                    nav = Some(true);
+                }
+                let label = if st.query.is_empty() {
+                    String::new()
+                } else {
+                    find::match_label(marks.len(), st.current_index(&marks))
+                };
+                u.label(RichText::new(label).small().color(
+                    if marks.is_empty() && !st.query.is_empty() {
+                        PALETTE.error
+                    } else {
+                        PALETTE.text_faint
+                    },
+                ));
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    if widgets::icon_button(u, icons::X, "Close (Esc)").clicked() {
+                        close = true;
+                    }
+                    let tip = if st.show_replace {
+                        "Hide replace"
+                    } else {
+                        "Replace (Ctrl+H)"
+                    };
+                    if u.add(
+                        egui::Button::new(RichText::new(icons::PENCIL_SIMPLE))
+                            .selected(st.show_replace)
+                            .frame_when_inactive(false),
+                    )
+                    .on_hover_text(tip)
+                    .clicked()
+                    {
+                        st.show_replace = !st.show_replace;
+                    }
+                });
+            });
+            if st.show_replace {
+                u.horizontal(|u| {
+                    let r = u.add(
+                        egui::TextEdit::singleline(&mut st.replacement)
+                            .id(replace_id)
+                            .hint_text("Replace")
+                            .desired_width(220.0),
+                    );
+                    if r.lost_focus() && enter {
+                        replace_one = true;
+                        r.request_focus();
+                    }
+                    if (r.has_focus() || r.lost_focus()) && esc {
+                        close = true;
+                    }
+                    if u.add_enabled(!marks.is_empty(), egui::Button::new("Replace"))
+                        .on_hover_text("Replace this match and go to the next (Enter)")
+                        .clicked()
+                    {
+                        replace_one = true;
+                    }
+                    if u.add_enabled(!marks.is_empty(), egui::Button::new("Replace All"))
+                        .on_hover_text("Replace every match in this script")
+                        .clicked()
+                    {
+                        replace_every = true;
+                    }
+                });
+            }
+        });
+    if close {
+        doc.find = None;
+        return FindBarOutcome::default();
+    }
+    if f3 {
+        nav = Some(!shift);
+    }
+    let mut message = None;
+    // Typing in the find field (or toggling an option) jumps to the first
+    // match at or after the current one, like an incremental search.
+    let query_changed = st.query != before.query
+        || st.case_sensitive != before.case_sensitive
+        || st.whole_word != before.whole_word;
+    if query_changed {
+        let anchor = before.current.map_or(cursor, |(a, _)| a);
+        st.current = None;
+        let marks = doc.find_matches.get(st, &doc.text);
+        if let Some(m) = find::step(&marks, anchor, None, true) {
+            st.current = Some(m);
+            doc.select = Some(m);
+        }
+    }
+    if replace_every {
+        let (text, n) = find::replace_every(&doc.text, st);
+        if n > 0 {
+            record_undo_point(u.ctx(), editor, &doc.text);
+            doc.text = text;
+            st.current = None;
+            message = Some(format!(
+                "Replaced {n} occurrence{}",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+    } else if replace_one {
+        match st
+            .current
+            .and_then(|c| find::replace_current(&doc.text, st, c))
+        {
+            Some((text, next)) => {
+                record_undo_point(u.ctx(), editor, &doc.text);
+                doc.text = text;
+                st.current = next;
+                doc.select = next;
+            }
+            None => nav = Some(true),
+        }
+    }
+    if let Some(forward) = nav {
+        let marks = doc.find_matches.get(st, &doc.text);
+        if let Some(m) = find::step(&marks, cursor, st.current, forward) {
+            st.current = Some(m);
+            doc.select = Some(m);
+        }
+    }
+    FindBarOutcome {
+        marks: doc.find_matches.get(st, &doc.text),
+        current: st.current,
+        message,
+    }
+}
+
+/// Makes a programmatic edit (Replace / Replace All, made from the find
+/// bar while the code editor is not focused, so egui's undoer never sees
+/// it) one step of the editor's own Ctrl+Z history. Call it with the text
+/// *before* the edit: that state becomes an undo point (committing any
+/// typing still in flux). No point is pushed for the text after the edit:
+/// egui adds it itself once the editor shows the new text, and a point
+/// pushed here would carry a cursor the user then moves, making the first
+/// Ctrl+Z restore only the cursor.
+fn record_undo_point(ctx: &egui::Context, editor: egui::Id, before: &str) {
+    let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
+    let n = before.chars().count();
+    let cursor = state.cursor.char_range().map_or_else(
+        || CCursorRange::one(CCursor::new(n)),
+        |r| {
+            CCursorRange::two(
+                CCursor::new(r.secondary.index.0.min(n)),
+                CCursor::new(r.primary.index.0.min(n)),
+            )
+        },
+    );
+    let mut undoer = state.undoer();
+    undoer.add_undo(&(cursor, before.to_owned()));
+    state.set_undoer(undoer);
+    state.store(ctx, editor);
 }
 
 /// Tab title for a script ("player.spk ●" when dirty).
@@ -1149,6 +1462,26 @@ pub const DISK_POLL: Duration = Duration::from_millis(800);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_tops_follow_the_galley_rows() {
+        let ctx = egui::Context::default();
+        let mut tops = Vec::new();
+        let mut rows = Vec::new();
+        let text: String = (0..300).map(|i| format!("line {i}\n")).collect();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let g = ui.fonts_mut(|f| {
+                f.layout_no_wrap(text.clone(), FontId::monospace(13.0), Color32::WHITE)
+            });
+            tops = line_tops(&g);
+            rows = g.rows.iter().map(|r| r.pos.y).collect::<Vec<f32>>();
+        });
+        out.textures_delta.clear();
+        // 300 lines plus the empty one after the last newline.
+        assert_eq!(tops.len(), 301);
+        assert_eq!(tops, rows);
+        assert!(tops.windows(2).all(|w| w[1] > w[0]));
+    }
 
     #[test]
     fn enter_is_a_newline_unless_the_list_was_navigated() {
@@ -1174,7 +1507,7 @@ mod tests {
     #[test]
     fn highlights_keywords_types_hooks_strings_and_comments() {
         let src = "// hello\nexport var speed: float = 2.0\nfn on_update(dt: float) {\n    print(\"hi\")\n    self.x = 1\n}\n";
-        let job = highlight(src, FontId::monospace(13.0), &[]);
+        let job = highlight(src, FontId::monospace(13.0), &[], None);
         let total: String = job
             .sections
             .iter()
@@ -1194,7 +1527,7 @@ mod tests {
     #[test]
     fn highlights_new_language_keywords() {
         let src = "import \"scripts/lib/u.spk\"\nstruct P { x: int }\nenum S { A, B }\nconst N = 1\nfn f(s: S) {\n    match s {\n        S.A => {}\n        S.B => {}\n    }\n}\n";
-        let job = highlight(src, FontId::monospace(13.0), &[]);
+        let job = highlight(src, FontId::monospace(13.0), &[], None);
         for kw in ["import", "struct", "enum", "const", "match"] {
             assert_eq!(colors(&job, src, kw), syntax::KEYWORD, "{kw}");
         }
@@ -1210,7 +1543,7 @@ mod tests {
             "/* open comment",
             "é = 1 // ü",
         ] {
-            let job = highlight(src, FontId::monospace(13.0), &[(0, 1)]);
+            let job = highlight(src, FontId::monospace(13.0), &[(0, 1)], None);
             let total: String = job
                 .sections
                 .iter()
@@ -1223,14 +1556,47 @@ mod tests {
     #[test]
     fn find_marks_split_sections() {
         let src = "let speed = 1\nspeed = 2\n";
-        let job = highlight(src, FontId::monospace(13.0), &[(4, 9), (14, 19)]);
-        let marked: Vec<&str> = job
+        let job = highlight(
+            src,
+            FontId::monospace(13.0),
+            &[(4, 9), (14, 19)],
+            Some((14, 19)),
+        );
+        let marked: Vec<(&str, Color32)> = job
             .sections
             .iter()
             .filter(|s| s.format.background != Color32::TRANSPARENT)
+            .map(|s| {
+                (
+                    &src[s.byte_range.start.0..s.byte_range.end.0],
+                    s.format.background,
+                )
+            })
+            .collect();
+        assert_eq!(
+            marked,
+            vec![("speed", MATCH_BG), ("speed", CURRENT_MATCH_BG)],
+            "the current match stands out"
+        );
+    }
+
+    #[test]
+    fn many_marks_and_marks_spanning_tokens_are_all_drawn() {
+        // 20k matches: every one is marked exactly once, the text is kept,
+        // and a match spanning several tokens is split across them.
+        let src = "x = y\n".repeat(10_000);
+        let marks: Vec<(usize, usize)> = (0..10_000)
+            .flat_map(|i| [(i * 6, i * 6 + 1), (i * 6 + 2, i * 6 + 5)])
+            .collect();
+        let job = highlight(&src, FontId::monospace(13.0), &marks, None);
+        assert_eq!(job.text, src);
+        let marked: String = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == MATCH_BG)
             .map(|s| &src[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
-        assert_eq!(marked, vec!["speed", "speed"]);
+        assert_eq!(marked, "x= y".repeat(10_000));
     }
 
     #[test]
@@ -1408,5 +1774,80 @@ mod tests {
         assert!(ui.scripts["scripts/b.spk"].conflict);
         assert!(ui.scripts["scripts/b.spk"].text.contains("// mine"));
         assert_eq!(dirty_scripts(&ui), vec!["scripts/b.spk".to_string()]);
+    }
+
+    #[test]
+    fn find_bar_replacements_are_single_undo_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/a.spk";
+        let original = "var hp = 1\nfn f() {\n    hp = hp + 2\n}\n";
+        core.write_script(path, original, false).unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut frame = |events: Vec<egui::Event>, time: f64, ui: &mut UiState| {
+            ctx.memory_mut(|m| m.request_focus(editor_id(path)));
+            let input = egui::RawInput {
+                events,
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |root| show(root, &mut core, ui, path));
+            out.textures_delta.clear();
+        };
+        frame(vec![], 0.0, &mut ui);
+        frame(vec![], 0.1, &mut ui);
+        // Replace one, then Replace All, as the find bar does them.
+        let st = FindState {
+            query: "hp".into(),
+            replacement: "health".into(),
+            ..Default::default()
+        };
+        let doc = ui.scripts.get_mut(path).unwrap();
+        let (one, _) = find::replace_current(&doc.text, &st, (4, 6)).unwrap();
+        record_undo_point(&ctx, editor_id(path), &doc.text);
+        doc.text = one.clone();
+        frame(vec![], 0.2, &mut ui);
+        let doc = ui.scripts.get_mut(path).unwrap();
+        let (all, n) = find::replace_every(&doc.text, &st);
+        assert_eq!(n, 2);
+        record_undo_point(&ctx, editor_id(path), &doc.text);
+        doc.text = all.clone();
+        frame(vec![], 0.3, &mut ui);
+        let text = |ui: &UiState| ui.scripts[path].text.clone();
+        assert_eq!(
+            text(&ui),
+            "var health = 1\nfn f() {\n    health = health + 2\n}\n"
+        );
+        // Each Ctrl+Z undoes exactly one replacement; redo brings it back.
+        frame(
+            vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+            0.4,
+            &mut ui,
+        );
+        assert_eq!(text(&ui), one);
+        frame(
+            vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+            0.5,
+            &mut ui,
+        );
+        assert_eq!(text(&ui), original);
+        frame(
+            vec![key(
+                egui::Key::Z,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            )],
+            0.6,
+            &mut ui,
+        );
+        assert_eq!(text(&ui), one);
     }
 }

@@ -3,22 +3,34 @@
 //! turns input into core operations and persists the user's layout and
 //! preferences.
 
+pub mod asset_tools;
 pub mod assets;
+pub mod blockout_ui;
 pub mod commands;
 pub mod completion;
 pub mod console;
 pub mod debugger;
 pub mod dialogs;
+pub mod export_dialog;
+pub mod field_hints;
+pub mod find;
 pub mod hierarchy;
 pub mod icons;
 pub mod inspector;
+pub mod inspector_vfx;
 pub mod launcher;
 pub mod layout;
+pub mod level_tools;
+pub mod nav_tools;
+pub mod palette;
 pub mod prefab_ui;
 pub mod reflect;
+pub mod render_tools;
 pub mod script_editor;
+pub mod search_panel;
 pub mod state;
 pub mod theme;
+pub mod ui_tools;
 pub mod viewport;
 pub mod widgets;
 pub mod world_panel;
@@ -604,7 +616,10 @@ impl App {
                         }
                         continue;
                     };
-                    let name = commands::file_title(&path);
+                    let name = crate::core::unique_instance_name(
+                        self.core.active_world(),
+                        &commands::file_title(&path),
+                    );
                     let pos = at.unwrap_or_else(|| commands::spawn_point(&self.core));
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
                         let root = instantiate_model(w, &model_nodes(&model), &path, &name);
@@ -718,6 +733,8 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        // Ages the cached scene-view UI layout (see `ui_tools::ViewLayout`).
+        self.ui.ui_tools.frame += 1;
         let dt = now.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = now;
         let ms = (dt * 1000.0) as f32;
@@ -744,6 +761,8 @@ impl App {
                 .get_or_insert_with(ember_runtime::gamepad::GamepadBackend::new);
             pads.poll(&mut play.sim.state.input, self.focused);
         }
+        // Input given to a paused game must not pile up until it resumes.
+        self.core.absorb_paused_input();
         self.core.tick(dt);
         self.sync_cursor_grab();
         if self
@@ -833,7 +852,7 @@ impl App {
         gpu.window.set_title(&title);
 
         // Overlay lines need renderer bounds.
-        let overlay = {
+        let mut overlay = {
             let gpu = self.gpu.as_mut().expect("gpu initialized");
             let core = &self.core;
             let scene = std::cell::RefCell::new(&mut gpu.scene);
@@ -846,6 +865,7 @@ impl App {
             };
             viewport::overlay_lines(core, &self.ui, &bounds)
         };
+        overlay.extend_from_slice(nav_tools::overlay_lines(&self.core, &self.ui));
         let gpu = self.gpu.as_mut().expect("gpu initialized");
 
         // Scene into the viewport texture (only when the Scene tab is visible).
@@ -887,15 +907,27 @@ impl App {
                         p.sim.state.screen_size,
                         Vec2::new(wanted.0 as f32, wanted.1 as f32),
                     )),
-                    // Edit mode through the game camera: the scene's retained UI as the
-                    // game will lay it out at this view's logical size.
-                    (None, true) => {
-                        let scale = self.ui.game_scale.max(0.25);
+                    // Edit mode: the scene's retained UI as the game will lay it out at
+                    // this view's logical size, world-space canvases seen through the
+                    // editor camera (the same layout the UI handles use).
+                    (None, _) if self.ui.view.game_ui => {
+                        let map = ui_tools::ViewMap::new(
+                            self.ui.viewport_rect,
+                            wanted,
+                            self.ui.game_scale,
+                        );
                         let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
+                        let (layout, cmds) =
+                            self.core.ui_preview_with(map.screen, map.dpi, &camera);
+                        // The next frame's handles, picking and inspector reuse this layout.
+                        self.ui.ui_tools.view = Some(ui_tools::ViewLayout {
+                            layout,
+                            map,
+                            camera,
+                            frame: self.ui.ui_tools.frame,
+                        });
                         std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
-                            &self.core.ui_preview_commands(view / scale, scale),
-                            view / scale,
-                            view,
+                            &cmds, map.screen, view,
                         ))
                     }
                     _ => std::borrow::Cow::Borrowed(&[][..]),
@@ -910,6 +942,7 @@ impl App {
                     .unwrap_or_default()
             };
             gpu.scene.set_debug_view(view);
+            gpu.scene.set_lod_overrides(self.core.lod_previews());
             gpu.scene.render(
                 &gpu.ctx,
                 world,
@@ -925,6 +958,13 @@ impl App {
             );
             for e in gpu.scene.take_errors() {
                 self.core.log.error("assets", e);
+            }
+            // The inspector's LOD section shows what the viewport drew.
+            if let Some(sel) = self.core.selection.primary() {
+                let drawn = gpu.scene.lod_choice(sel);
+                self.egui_ctx.data_mut(|d| {
+                    d.insert_temp(inspector_vfx::lod_drawn_key(), (sel, drawn));
+                });
             }
         }
 
