@@ -324,6 +324,8 @@ pub struct InputState {
     scroll: Vec2,
     pads: BTreeMap<u32, Pad>,
     text: String,
+    composition: String,
+    composition_cursor: Option<usize>,
     frame: Edges,
     fixed: Edges,
     fixed_context: bool,
@@ -540,6 +542,10 @@ impl InputState {
             },
         );
         self.both(|e| {
+            // A pad that reuses the id of one that disconnected in the same
+            // frame must not inherit that pad's button edges.
+            e.pad_pressed.retain(|(pad, _)| *pad != id);
+            e.pad_released.retain(|(pad, _)| *pad != id);
             e.pads_connected.insert(id);
         });
         Ok(id)
@@ -609,6 +615,11 @@ impl InputState {
     /// Ids of the connected gamepads, ascending.
     pub fn gamepads(&self) -> Vec<u32> {
         self.pads.keys().copied().collect()
+    }
+
+    /// Ids of the connected gamepads, ascending, without allocating.
+    pub fn gamepad_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pads.keys().copied()
     }
 
     /// Is a gamepad connected with this id?
@@ -703,6 +714,37 @@ impl InputState {
         &self.text
     }
 
+    /// Sets the text being composed by an input method (IME preedit: the
+    /// underlined syllables of a Chinese, Japanese or Korean word before it
+    /// is committed) and the cursor's byte offset in it. Control characters
+    /// are dropped and the text is capped at [`MAX_TEXT_PER_FRAME`] bytes;
+    /// an out-of-range or mid-character cursor is dropped. An empty string
+    /// ends the composition. Committed text arrives through
+    /// [`InputState::push_text`] instead.
+    pub fn set_composition(&mut self, text: &str, cursor: Option<usize>) {
+        self.composition.clear();
+        for c in text.chars().filter(|c| !c.is_control()) {
+            if self.composition.len() + c.len_utf8() > MAX_TEXT_PER_FRAME {
+                break;
+            }
+            self.composition.push(c);
+        }
+        self.composition_cursor = cursor.filter(|&i| self.composition.is_char_boundary(i));
+    }
+
+    /// The text being composed by an input method (`""` when none).
+    /// Unlike typed text it persists across frames until the composition
+    /// changes or ends.
+    pub fn composition(&self) -> &str {
+        &self.composition
+    }
+
+    /// The cursor's byte offset in [`InputState::composition`], if the
+    /// input method reported one.
+    pub fn composition_cursor(&self) -> Option<usize> {
+        self.composition_cursor
+    }
+
     // ------------------------------------------------------------ lifecycle
 
     /// A copy in which the given mouse buttons (and, with `keyboard`, every
@@ -727,6 +769,8 @@ impl InputState {
                 e.keys_released.clear();
             });
             out.text.clear();
+            out.composition.clear();
+            out.composition_cursor = None;
         }
         if scroll {
             out.scroll = Vec2::ZERO;
@@ -749,12 +793,15 @@ impl InputState {
     }
 
     /// Releases everything (e.g. when the window loses focus): keys, mouse
-    /// buttons and gamepad buttons produce "released" edges and gamepad
-    /// axes return to rest. Pads stay connected. The cursor position is
-    /// forgotten too, so the first position after focus returns is not
-    /// counted as a jump (see [`InputState::forget_mouse_position`]).
+    /// buttons and gamepad buttons produce "released" edges, gamepad axes
+    /// return to rest and an unfinished IME composition is dropped. Pads
+    /// stay connected. The cursor position is forgotten too, so the first
+    /// position after focus returns is not counted as a jump (see
+    /// [`InputState::forget_mouse_position`]).
     pub fn reset(&mut self) {
         self.mouse_known = false;
+        self.composition.clear();
+        self.composition_cursor = None;
         let keys: Vec<Key> = self.down.iter().copied().collect();
         for k in keys {
             self.release_key(k);
@@ -778,18 +825,27 @@ impl InputState {
 
 /// Applies a typed-text stream (as recorded by [`InputState::push_text`]) to
 /// `current`: characters are appended, [`BACKSPACE`] removes the last
-/// character. The result holds at most `max_chars` characters (further
-/// typing is ignored).
+/// user-perceived character (an extended grapheme cluster: a family emoji
+/// joined with zero-width joiners, a flag, or a letter with its combining
+/// accents goes as a whole, as in every text editor). The result holds at
+/// most `max_chars` characters (Unicode scalar values; further typing is
+/// ignored).
 pub fn apply_text_edits(current: &str, stream: &str, max_chars: usize) -> String {
-    let mut out: Vec<char> = current.chars().take(max_chars).collect();
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut out: String = current.chars().take(max_chars).collect();
+    let mut count = out.chars().count();
     for c in stream.chars() {
         if c == BACKSPACE {
-            out.pop();
-        } else if out.len() < max_chars {
+            if let Some((start, cluster)) = out.grapheme_indices(true).next_back() {
+                count -= cluster.chars().count();
+                out.truncate(start);
+            }
+        } else if count < max_chars {
             out.push(c);
+            count += 1;
         }
     }
-    out.into_iter().collect()
+    out
 }
 
 #[cfg(test)]
@@ -1088,6 +1144,57 @@ mod tests {
         assert!(i.mouse_down(MouseButton::Left) && i.key_down(Key::A));
         let same = i.without(&[], false, false);
         assert!(same.mouse_pressed(MouseButton::Left) && same.key_pressed(Key::A));
+    }
+
+    #[test]
+    fn backspace_removes_whole_graphemes() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(apply_text_edits(&format!("a{family}"), "\u{8}", 64), "a");
+        // A decomposed "é" (e + combining acute) goes as one character.
+        assert_eq!(apply_text_edits("Jose\u{301}", "\u{8}", 64), "Jos");
+        // A flag (two regional indicators).
+        assert_eq!(apply_text_edits("x\u{1F1EB}\u{1F1F7}", "\u{8}", 64), "x");
+        assert_eq!(apply_text_edits("ab", "\u{8}\u{8}\u{8}c", 64), "c");
+        // The character cap still counts scalar values after deletions.
+        assert_eq!(apply_text_edits("ab", "\u{8}cd", 3), "acd");
+    }
+
+    #[test]
+    fn reconnected_pad_does_not_inherit_edges() {
+        let mut i = InputState::new();
+        let pad = i.connect_gamepad("old").unwrap();
+        i.end_frame();
+        i.end_fixed_step();
+        i.press_gamepad_button(pad, GamepadButton::South).unwrap();
+        // Unplugged and replaced within one frame: the new pad gets id 0.
+        i.disconnect_gamepad(pad).unwrap();
+        let new = i.connect_gamepad("new").unwrap();
+        assert_eq!(new, pad);
+        assert!(!i.gamepad_button_pressed(new, GamepadButton::South));
+        assert!(!i.gamepad_button_released(new, GamepadButton::South));
+        assert!(!i.any_gamepad_button_pressed(GamepadButton::South));
+        assert!(i.gamepad_just_connected(new) && i.gamepad_just_disconnected(new));
+        i.set_fixed_context(true);
+        assert!(!i.gamepad_button_pressed(new, GamepadButton::South));
+    }
+
+    #[test]
+    fn ime_composition() {
+        let mut i = InputState::new();
+        assert_eq!(i.composition(), "");
+        i.set_composition("にほ\n", Some(3));
+        assert_eq!(i.composition(), "にほ");
+        assert_eq!(i.composition_cursor(), Some(3));
+        i.end_frame();
+        assert_eq!(i.composition(), "にほ", "persists across frames");
+        i.set_composition("にほ", Some(1));
+        assert_eq!(i.composition_cursor(), None, "mid-character cursor");
+        i.set_composition(&"x".repeat(5000), Some(4999));
+        assert_eq!(i.composition().len(), MAX_TEXT_PER_FRAME);
+        assert_eq!(i.composition_cursor(), None);
+        assert_eq!(i.without(&[], true, false).composition(), "");
+        i.reset();
+        assert_eq!(i.composition(), "");
     }
 
     #[test]

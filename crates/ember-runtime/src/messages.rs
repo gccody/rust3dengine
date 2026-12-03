@@ -17,6 +17,15 @@
 //! phase, up to a per-frame budget; the rest are dropped with a warning so a
 //! feedback loop of messages can never hang a frame. Messages to destroyed
 //! entities are dropped silently and counted.
+//!
+//! Entities that are not active in the hierarchy (a pooled bullet, a hidden
+//! menu panel) receive no messages either, consistent with every other hook:
+//! a direct message to one is dropped and counted in
+//! [`MessageStats::dropped_inactive`], and broadcasts skip them. Messages are
+//! not queued for later — an entity reactivated a minute later must not
+//! react to a minute-old "hit" — so a script that needs to reach a pooled
+//! entity reactivates it first (the hierarchy change is applied before
+//! delivery).
 
 use serde::Serialize;
 use spark::{Delivery, HostRegistry, Message, MessageTarget};
@@ -49,6 +58,8 @@ pub struct MessageStats {
     pub delivered: u64,
     /// Messages whose target entity no longer existed.
     pub dropped_dead: u64,
+    /// Messages whose target entity was inactive in the hierarchy.
+    pub dropped_inactive: u64,
     /// Messages to an entity whose script has no handler for their type.
     pub dropped_unhandled: u64,
     /// Messages dropped because a frame's message budget was used up.
@@ -114,6 +125,10 @@ impl ScriptRuntime {
                         state.message_stats.dropped_dead += 1;
                         continue;
                     }
+                    if !state.world.is_active(id) {
+                        state.message_stats.dropped_inactive += 1;
+                        continue;
+                    }
                     match self.deliver_to(state, id, &msg) {
                         Some(Delivery::Delivered) => deliveries += 1,
                         other => {
@@ -137,6 +152,7 @@ impl ScriptRuntime {
                             break;
                         }
                         if state.is_alive(id)
+                            && state.world.is_active(id)
                             && self.deliver_to(state, id, &msg) == Some(Delivery::Delivered)
                         {
                             deliveries += 1;

@@ -27,6 +27,14 @@
 //! `codesign`; everything that cannot be fixed here comes back as
 //! [`ExportReport::notes`] (see [`shipping_notes`]) so the editor, the
 //! command line and RPC clients tell the user before players find out.
+//!
+//! Exporting also freezes the game's save identifier. Without an explicit
+//! `identifier` in the manifest the per-user data directory (saves,
+//! preferences, logs) is derived from the game's *name*, so renaming the
+//! game after release would silently orphan every player's saves. The
+//! first export therefore writes the identifier the game uses right now
+//! into `ember.project.ron` (keeping existing players' data where it is)
+//! and reports it; from then on renaming the game is safe.
 
 use std::path::{Path, PathBuf};
 
@@ -122,6 +130,9 @@ pub struct ExportReport {
     pub signed: bool,
     /// What to do before sharing the game (see [`shipping_notes`]).
     pub notes: Vec<String>,
+    /// The save identifier this export wrote into the project manifest,
+    /// when the manifest had none (see the module docs).
+    pub identifier_assigned: Option<String>,
 }
 
 /// Advice for sharing an export, given what could not be done on the
@@ -239,7 +250,7 @@ pub fn export_game(
     options: &ExportOptions,
     validate: impl FnOnce(&FsAssetSource) -> Vec<String>,
 ) -> Result<ExportReport, ExportError> {
-    let manifest = ProjectManifest::load(&options.project_dir)
+    let mut manifest = ProjectManifest::load(&options.project_dir)
         .map_err(|e| ExportError::Project(e.to_string()))?;
     let source = FsAssetSource::new(&options.project_dir);
     let scene_text = ember_core::scene::read_scene_text(&source, &manifest.startup_scene).map_err(
@@ -280,6 +291,17 @@ pub fn export_game(
             found,
         });
     }
+    // Freeze the save identifier before packing, so the bundle carries it.
+    let identifier_assigned = if manifest.identifier.trim().is_empty() {
+        let identity = manifest.data_identity();
+        manifest.identifier = identity.clone();
+        manifest
+            .save(&options.project_dir)
+            .map_err(|e| ExportError::Project(e.to_string()))?;
+        Some(identity)
+    } else {
+        None
+    };
 
     let mut pak = PakWriter::new();
     let count = pak
@@ -364,6 +386,7 @@ pub fn export_game(
         bundle_bytes,
         signed,
         notes,
+        identifier_assigned,
     })
 }
 
@@ -478,6 +501,43 @@ mod tests {
         assert_eq!(
             bundle_for_executable(&report.executable),
             Some(report.bundle.clone())
+        );
+    }
+
+    #[test]
+    fn export_freezes_the_save_identifier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "Space Game").unwrap();
+        let export = |out: &str| {
+            export_game(
+                &ExportOptions {
+                    project_dir: proj.clone(),
+                    out_dir: tmp.path().join(out),
+                    player_binary: fake_player(tmp.path()),
+                    target: ExportTarget::Linux,
+                },
+                |_| Vec::new(),
+            )
+            .unwrap()
+        };
+        let first = export("out1");
+        assert_eq!(first.identifier_assigned.as_deref(), Some("space-game"));
+        let manifest = ProjectManifest::load(&proj).unwrap();
+        assert_eq!(manifest.identifier, "space-game");
+        // The shipped bundle carries it too.
+        let pak = PakAssetSource::open(&first.bundle).unwrap();
+        let shipped = ProjectManifest::from_ron(&pak.read_string(PROJECT_FILE).unwrap()).unwrap();
+        assert_eq!(shipped.identifier, "space-game");
+        // Renaming the game later keeps the players' data directory.
+        let mut renamed = manifest;
+        renamed.name = "Space Game II: Remastered".into();
+        renamed.save(&proj).unwrap();
+        let second = export("out2");
+        assert_eq!(second.identifier_assigned, None);
+        assert_eq!(
+            ProjectManifest::load(&proj).unwrap().data_identity(),
+            "space-game"
         );
     }
 

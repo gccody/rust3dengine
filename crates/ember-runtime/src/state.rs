@@ -85,6 +85,10 @@ pub struct GameState {
     pub scale_factor: f32,
     /// Scripts want the cursor hidden and locked for mouse-look.
     pub cursor_locked: bool,
+    /// Where a script is taking text input (`input.begin_text_input`); the
+    /// window host enables the input method (IME) while it is set (see
+    /// [`crate::text_input`]).
+    pub text_input: Option<crate::text_input::TextInputArea>,
     /// Scene requested via `scene.load`, applied at the end of the frame.
     pub requested_scene: Option<String>,
     /// Set by `game.quit()`.
@@ -96,9 +100,14 @@ pub struct GameState {
     pub asset_uploads: AssetUploadQueue,
     pub(crate) scenes: SceneState,
     pub(crate) asset_watch: AssetWatch,
+    /// Outcome of the last finished background commit (`""` = success).
+    pub(crate) save_error: String,
     /// The entity whose script hook is running (attributes sounds started
     /// by scripts to their entity).
     pub(crate) current_entity: Option<EntityId>,
+    /// The entity whose script called `input.begin_text_input`: the input
+    /// method closes when it is destroyed or deactivated.
+    pub(crate) text_input_owner: Option<EntityId>,
     /// The entity whose script started each voice.
     pub(crate) voice_owners: HashMap<VoiceId, EntityId>,
     pub(crate) instances: BTreeMap<EntityId, InstanceSlot>,
@@ -167,6 +176,8 @@ impl GameState {
             screen_size: Vec2::new(1280.0, 720.0),
             scale_factor: 1.0,
             cursor_locked: false,
+            text_input: None,
+            save_error: String::new(),
             requested_scene: None,
             quit_requested: false,
             prefabs,
@@ -174,6 +185,7 @@ impl GameState {
             scenes: SceneState::default(),
             asset_watch: AssetWatch::default(),
             current_entity: None,
+            text_input_owner: None,
             voice_owners: HashMap::new(),
             instances: BTreeMap::new(),
             pending_destroy: BTreeSet::new(),
@@ -254,6 +266,31 @@ impl GameState {
             .instantiate(&mut self.world, path, None, Some(t), false)
             .map_err(|e| e.to_string())?;
         Ok(id)
+    }
+
+    /// Starts text input for the entity whose hook is running.
+    pub(crate) fn begin_text_input(&mut self, area: crate::text_input::TextInputArea) {
+        self.text_input = Some(area);
+        self.text_input_owner = self.current_entity;
+    }
+
+    /// Stops text input and drops any half-composed text.
+    pub(crate) fn end_text_input(&mut self) {
+        self.text_input = None;
+        self.text_input_owner = None;
+        self.input.set_composition("", None);
+    }
+
+    /// Stops text input whose requesting entity was destroyed or
+    /// deactivated (a text field must not keep the input method open after
+    /// the menu that owned it is gone).
+    pub(crate) fn release_orphaned_text_input(&mut self) {
+        if self.text_input.is_some()
+            && let Some(owner) = self.text_input_owner
+            && !self.world.is_active(owner)
+        {
+            self.end_text_input();
+        }
     }
 
     /// Attributes a voice started by a script to the entity whose hook is

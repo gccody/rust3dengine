@@ -170,7 +170,7 @@ impl ExportDialog {
             .map(|c| format!(" with `{c}`"))
             .unwrap_or_default();
         Some(format!(
-            "This is a debug build of the player: the game will be much larger and slower. Build a release player{build} for distribution."
+            "This is a debug build of the player: the game will be much larger and slower. Build a release player{build} for distribution; `python3 tools/build_dist.py` also keeps the build machine's paths out of the binaries."
         ))
     }
 }

@@ -370,6 +370,13 @@ impl Audio {
         Ok(self.buses[self.bus_index(bus)?].volume.value())
     }
 
+    /// The linear volume a bus is fading to (its current volume when no
+    /// fade runs). Settings menus store this rather than a value caught
+    /// mid-fade.
+    pub fn bus_target_volume(&self, bus: &str) -> Result<f32, AudioError> {
+        Ok(self.buses[self.bus_index(bus)?].volume.target())
+    }
+
     /// Current volume of a bus in decibels ([`MIN_DB`] when silent).
     pub fn bus_volume_db(&self, bus: &str) -> Result<f32, AudioError> {
         self.bus_volume(bus).map(linear_to_db)

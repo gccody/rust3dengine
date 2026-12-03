@@ -1,5 +1,5 @@
 //! Runtime window settings requested by scripts (fullscreen mode,
-//! resolution, vsync, cursor visibility).
+//! resolution, vsync, frame-rate caps, cursor visibility).
 //!
 //! Scripts (`display.*`) cannot touch the OS window directly: the simulation also runs
 //! headless (tests, the editor's RPC play mode) and inside the editor's
@@ -90,6 +90,19 @@ pub struct VideoMode {
     pub refresh_millihertz: u32,
 }
 
+/// Distinct refresh rates of `modes` in whole hertz (rounded), highest
+/// first.
+pub fn distinct_refresh_rates(modes: &[VideoMode]) -> Vec<u32> {
+    let mut rates: Vec<u32> = modes
+        .iter()
+        .map(|m| (m.refresh_millihertz + 500) / 1000)
+        .filter(|r| *r > 0)
+        .collect();
+    rates.sort_unstable_by(|a, b| b.cmp(a));
+    rates.dedup();
+    rates
+}
+
 /// Distinct resolutions of `modes`, largest first (by pixel count, then
 /// width), at most [`MAX_RESOLUTIONS`].
 pub fn distinct_resolutions(modes: &[VideoMode]) -> Vec<(u32, u32)> {
@@ -100,6 +113,18 @@ pub fn distinct_resolutions(modes: &[VideoMode]) -> Vec<(u32, u32)> {
     sizes.dedup();
     sizes.truncate(MAX_RESOLUTIONS);
     sizes
+}
+
+/// The size an exclusive-fullscreen switch asks for: the size the game
+/// requested with this change, else the monitor's current resolution (so
+/// switching a 1280x720 window to exclusive fullscreen does not drop the
+/// monitor to 720p), else the window's size.
+pub fn exclusive_size(
+    requested: Option<(u32, u32)>,
+    monitor: Option<(u32, u32)>,
+    window: (u32, u32),
+) -> (u32, u32) {
+    requested.or(monitor).unwrap_or(window)
 }
 
 /// The best video mode for an exclusive-fullscreen request: an exact size
@@ -148,6 +173,12 @@ pub struct WindowState {
     /// Resolutions of the current monitor, largest first (empty without a
     /// window host).
     pub resolutions: Vec<(u32, u32)>,
+    /// Refresh rates of the current monitor in hertz, highest first (empty
+    /// without a window host).
+    pub refresh_rates: Vec<u32>,
+    /// Frame-rate limits (see [`crate::frame_pacing`]); the host reads them
+    /// every frame.
+    pub pacing: crate::frame_pacing::FramePacer,
     pending: WindowChanges,
 }
 
@@ -159,6 +190,8 @@ impl Default for WindowState {
             vsync: true,
             cursor_visible: true,
             resolutions: Vec::new(),
+            refresh_rates: Vec::new(),
+            pacing: crate::frame_pacing::FramePacer::default(),
             pending: WindowChanges::default(),
         }
     }
@@ -283,5 +316,26 @@ mod tests {
         );
         assert_eq!(choose_video_mode(&modes, 1600, 900), None);
         assert!(distinct_resolutions(&[]).is_empty());
+        assert_eq!(distinct_refresh_rates(&modes), vec![144, 60]);
+        assert_eq!(
+            distinct_refresh_rates(&[m(1920, 1080, 59_940), m(1920, 1080, 0)]),
+            vec![60]
+        );
+    }
+
+    #[test]
+    fn exclusive_fullscreen_defaults_to_the_monitor_mode() {
+        // A 1280x720 window switched to exclusive without a size keeps the
+        // monitor at its native resolution.
+        assert_eq!(
+            exclusive_size(None, Some((2560, 1440)), (1280, 720)),
+            (2560, 1440)
+        );
+        assert_eq!(
+            exclusive_size(Some((1920, 1080)), Some((2560, 1440)), (1280, 720)),
+            (1920, 1080),
+            "an explicit size wins"
+        );
+        assert_eq!(exclusive_size(None, None, (1280, 720)), (1280, 720));
     }
 }

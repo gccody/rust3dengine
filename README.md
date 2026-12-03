@@ -54,6 +54,11 @@ cargo run --release -p ember-editor -- export --project projects/sandbox --out d
 # and install MinGW-w64, e.g. sudo apt install gcc-mingw-w64-x86-64)
 cargo build --release -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu
 cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox-win --target windows
+
+# For games you ship: a release build without the build machine's paths
+# (source paths remapped), then export with that editor
+python3 tools/build_dist.py
+target/dist/release/ember-editor export --project projects/sandbox --out dist/sandbox
 ```
 
 No environment setup is needed: when the editor or player is started from

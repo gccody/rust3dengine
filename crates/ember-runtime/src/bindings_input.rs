@@ -1,10 +1,13 @@
 //! Spark bindings for gamepads (`gamepad.*`), input actions
-//! (`input.action_*`, rebinding) and typed text (`input.text`).
+//! (`input.action_*`, rebinding) and typed text (`input.text`,
+//! `input.begin_text_input`).
 //!
 //! Edge queries (`*_pressed`, `*_released`, actions) answer from the layer
 //! of the running hook: the frame layer in `on_update`, the fixed-step
 //! layer in `on_fixed_update` and collision hooks (see
-//! [`ember_core::input`]).
+//! [`ember_core::input`]). Typed text belongs to the frame: in the fixed
+//! layer `input.text()` is empty, because a frame runs zero to several
+//! fixed steps and each would otherwise see (and append) the same text.
 
 use ember_core::actions::{ActionSample, Binding, pressed_binding};
 use ember_core::glam::Vec2;
@@ -14,6 +17,7 @@ use spark::{HostRegistry, Type, Value};
 use crate::bindings::{float, int, string, unit};
 use crate::gamepad::{MAX_RUMBLE_REQUESTS, MAX_RUMBLE_SECONDS, RumbleRequest};
 use crate::state::GameState;
+use crate::text_input::TextInputArea;
 
 /// Longest string `input.edit_text` produces.
 pub const MAX_EDIT_CHARS: i64 = 4096;
@@ -386,8 +390,7 @@ fn register_text(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[],
         Type::Str,
         |s: &mut GameState, _a: &[Value]| {
-            // Text typed into a UI text field is not also typed into the game.
-            if s.ui_system.keyboard_captured() {
+            if script_text_hidden(s) {
                 return Ok(Value::str(""));
             }
             Ok(Value::str(&s.input.text()))
@@ -404,7 +407,7 @@ fn register_text(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if !(0..=MAX_EDIT_CHARS).contains(&max) {
                 return Err(format!("max_chars must be 0-{MAX_EDIT_CHARS}, got {max}"));
             }
-            let stream = if s.ui_system.keyboard_captured() {
+            let stream = if script_text_hidden(s) {
                 ""
             } else {
                 s.input.text_stream()
@@ -412,5 +415,69 @@ fn register_text(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             Ok(Value::str(&apply_text_edits(current, stream, max as usize)))
         }
     ));
+    reg!(r.function(
+        "input",
+        "begin_text_input",
+        &[Type::Float, Type::Float, Type::Float, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let mut v = [0.0f32; 4];
+            for (i, slot) in v.iter_mut().enumerate() {
+                let f = float(a, i)?;
+                if !f.is_finite() || f.abs() > 1e6 {
+                    return Err(format!("text input area must be finite pixels, got {f}"));
+                }
+                *slot = f as f32;
+            }
+            if v[2] < 0.0 || v[3] < 0.0 {
+                return Err("text input area size must not be negative".into());
+            }
+            s.begin_text_input(TextInputArea {
+                position: Vec2::new(v[0], v[1]),
+                size: Vec2::new(v[2], v[3]),
+            });
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "end_text_input",
+        &[],
+        Type::Unit,
+        |s: &mut GameState, _a: &[Value]| {
+            s.end_text_input();
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "text_input_active",
+        &[],
+        Type::Bool,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Bool(crate::text_input::ime_request(s).allowed))
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "composition",
+        &[],
+        Type::Str,
+        |s: &mut GameState, _a: &[Value]| {
+            let text = if script_text_hidden(s) {
+                ""
+            } else {
+                s.input.composition()
+            };
+            Ok(Value::str(text))
+        }
+    ));
     Ok(())
+}
+
+/// Typed text is not for scripts in the fixed-step layer (see the module
+/// docs) or while a UI text field has the keyboard (text typed there is
+/// not also typed into the game).
+fn script_text_hidden(s: &GameState) -> bool {
+    s.input.in_fixed_context() || s.ui_system.keyboard_captured()
 }

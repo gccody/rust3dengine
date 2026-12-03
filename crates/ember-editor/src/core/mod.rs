@@ -1312,6 +1312,17 @@ impl EditorCore {
         Ok(())
     }
 
+    /// Drops what the viewport forwarded to a paused game (see
+    /// `Simulation::absorb_paused_input`). The GUI calls this every frame;
+    /// RPC clients that queue input and step a paused game do not.
+    pub fn absorb_paused_input(&mut self) {
+        if let Some(play) = &mut self.play
+            && play.paused
+        {
+            play.sim.absorb_paused_input();
+        }
+    }
+
     /// Advances play mode by real time (no-op when paused or not playing).
     pub fn tick(&mut self, real_dt: f64) {
         if let Some(play) = &mut self.play {
@@ -1395,6 +1406,17 @@ impl EditorCore {
             },
         )
         .map_err(|e| EditorError::State(e.to_string()))?;
+        if let Some(id) = &report.identifier_assigned {
+            // The export wrote it into the manifest on disk; keep the
+            // in-memory copy in sync so a later save does not drop it.
+            self.manifest.identifier = id.clone();
+            self.log.info(
+                "editor",
+                format!(
+                    "save identifier set to `{id}` in the project manifest; it keeps players' saves when the game is renamed"
+                ),
+            );
+        }
         self.log.info(
             "editor",
             format!(

@@ -759,6 +759,8 @@ impl App {
                 .get_or_insert_with(ember_runtime::gamepad::GamepadBackend::new);
             pads.poll(&mut play.sim.state.input, self.focused);
         }
+        // Input given to a paused game must not pile up until it resumes.
+        self.core.absorb_paused_input();
         self.core.tick(dt);
         self.sync_cursor_grab();
         if self

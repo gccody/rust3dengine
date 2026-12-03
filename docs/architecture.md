@@ -69,7 +69,8 @@ dependencies. Lower layers never know about higher ones.
    despawned.
 4b. Script messages (`send`/`broadcast`, queued since the last delivery) are
    delivered to `on_message` handlers in send order, within a per-frame
-   budget (`ember_runtime::messages`); if any handler ran, a second lifecycle
+   budget (`ember_runtime::messages`); messages to inactive entities are
+   dropped like every other hook; if any handler ran, a second lifecycle
    pass applies the spawns and destructions it caused.
 5. Animation (`animation::update`): every `Animator` advances by `dt` (entity-id
    order), crossed event markers call `on_animation_event(name)`, root motion
@@ -124,17 +125,35 @@ hooks and resume without a second `on_start`.
   preferences document, behind a `SaveBackend`: files in the per-user data
   directory (`userdata.rs`, keyed by the manifest's `identifier`/`name`) for
   the player, an in-memory store for tests and editor play mode. Files carry
-  a version, length and checksum; older versions are migrated on load.
+  a version, length and checksum; older versions are migrated on load. Slot
+  names are case-insensitive; every commit keeps the previous version as a
+  `.sav.bak` backup that a damaged slot falls back to; `SaveSystem`
+  (`save/system.rs`) adds background commits on one writer thread (ordered,
+  joined on exit), slot summaries (metadata, timestamp, schema version) for
+  load screens, and the documented schema-version migration pattern.
 * **Atomic writes** (`fsutil.rs`): every file the engine saves — scenes,
   scripts and assets written by the editor, the project manifest, `.pak`
   bundles, saves, crash reports — is written to a temporary file in the same
   directory, `fsync`ed and renamed over the target.
 * **Player hygiene**: no console window on Windows release builds; logs go
-  to stderr and to a rotating `logs/player.log` (last 5 runs); a panic hook
-  writes `crashes/crash-<time>-<pid>.txt` with the message, location,
-  backtrace and versions; `surface_recovery::SurfaceRecovery` escalates from
-  reconfiguring a lost swapchain to recreating the surface and finally the
-  GPU device, and wgpu errors are logged instead of panicking.
+  to stderr and to a rotating `logs/player.log` (last 5 runs, 16 MiB per
+  run, then errors only); a panic hook writes
+  `crashes/crash-<time>-<pid>.txt` with the message, location, backtrace and
+  versions, with build-machine, cargo-home, target-directory and
+  home-directory paths scrubbed (`tools/build_dist.py` additionally builds
+  distribution binaries with `--remap-path-prefix`);
+  `surface_recovery::SurfaceRecovery` escalates on wall-clock time with
+  exponential backoff from reconfiguring a lost swapchain to recreating the
+  surface and the GPU device (retried while the window stays open) and gives
+  up only after 20 s spent actually retrying (gaps such as sleep or a
+  minimized window do not count) and enough recovery steps; device losses
+  are limited per 10 minutes; wgpu errors are logged
+  instead of panicking. Frames are paced (`frame_pacing`: the game's frame
+  cap, a background rate while unfocused, 10 fps while minimized, occluded
+  or after several acquires in a row without a frame) by
+  sleeping until the next deadline, and the input method (IME) is enabled
+  only while text is typed (`text_input`). Exporting writes a missing
+  save `identifier` into the manifest so renaming the game keeps saves.
 * **HiDPI**: HUD coordinates, `ui.screen_size()` and the mouse position are
   logical pixels; the player scales HUD commands by the window's scale
   factor when rendering.

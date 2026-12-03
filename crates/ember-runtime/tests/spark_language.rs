@@ -166,6 +166,7 @@ fn messages_are_delivered_in_order_after_update() {
             sent: 5,
             delivered: 4,
             dropped_dead: 0,
+            dropped_inactive: 0,
             dropped_unhandled: 0,
             dropped_budget: 0,
         }
@@ -203,6 +204,68 @@ fn on_update(dt: float) {
     assert_eq!(stats.delivered, 0);
     assert!(!log_lines(&s, LogLevel::Info).iter().any(|l| l == "got"));
     assert!(log_lines(&s, LogLevel::Error).is_empty());
+}
+
+#[test]
+fn messages_to_inactive_entities_are_dropped() {
+    // A pooled (inactive) entity gets neither direct messages nor
+    // broadcasts, and nothing is replayed when it is reactivated.
+    let sender = "\
+var frame = 0
+fn on_update(dt: float) {
+    frame += 1
+    let t = world.find(\"Target\")
+    if frame == 1 {
+        t.active = false
+        t.send(1)
+        broadcast(10)
+    }
+    if frame == 3 { t.active = true }
+    if frame == 4 { t.send(100) }
+}";
+    let target = "export var total: int = 0\nfn on_message(n: int) { total += n }";
+    let scene = scene(&[("Sender", "s.spk"), ("Target", "t.spk")]);
+    let mut s = sim_with(&scene, assets(&[("s.spk", sender), ("t.spk", target)]));
+    let t = id(&s, "Target");
+    s.step_frames(3, DT);
+    assert_eq!(export(&s, t, "total"), Value::Int(0));
+    let stats = s.state.message_stats();
+    assert_eq!(stats.dropped_inactive, 1, "{stats:?}");
+    assert_eq!(stats.delivered, 0, "{stats:?}");
+    s.step_frames(1, DT);
+    assert_eq!(
+        export(&s, t, "total"),
+        Value::Int(100),
+        "only the new message"
+    );
+    assert!(log_lines(&s, LogLevel::Error).is_empty());
+    assert!(log_lines(&s, LogLevel::Warn).is_empty());
+}
+
+#[test]
+fn on_start_skips_entities_deactivated_earlier_in_the_pass() {
+    // A manager hides its panel in `on_start`; the panel's own `on_start`
+    // must wait until the panel is shown.
+    let manager = "\
+var frame = 0
+fn on_start() { world.find(\"Panel\").active = false }
+fn on_update(dt: float) {
+    frame += 1
+    if frame == 3 { world.find(\"Panel\").active = true }
+}";
+    let panel = "export var starts: int = 0\nfn on_start() { starts += 1 }";
+    let scene = scene(&[("Manager", "m.spk"), ("Panel", "p.spk")]);
+    let mut s = sim_with(&scene, assets(&[("m.spk", manager), ("p.spk", panel)]));
+    let p = id(&s, "Panel");
+    s.step_frames(2, DT);
+    assert!(!s.state.world.is_active(p));
+    let starts = s.state.script_export(p, "starts");
+    assert!(
+        starts.is_none() || starts == Some(Value::Int(0)),
+        "started while inactive: {starts:?}"
+    );
+    s.step_frames(2, DT);
+    assert_eq!(export(&s, p, "starts"), Value::Int(1));
 }
 
 #[test]

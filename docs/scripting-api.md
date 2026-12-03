@@ -62,7 +62,9 @@ Entities that are not active in the hierarchy (see `active` below) get no
 hooks: their script is not instantiated and `on_start` does not run until
 the entity is first active; a running script pauses (keeping its
 variables) while the entity is inactive and resumes where it stopped.
-`on_destroy` still runs when an inactive entity is destroyed.
+`on_destroy` still runs when an inactive entity is destroyed. An entity
+deactivated by another script's `on_start` in the same frame does not start
+until it is active again. Inactive entities receive no messages either.
 
 Module names (`input`, `time`, `save`, `display`, ...) cannot be used as
 variable names.
@@ -159,7 +161,10 @@ fn on_message(msg: Alarm, from: entity) {
   `on_start`; entities destroyed this frame are gone), in the order they
   were sent. Broadcasts reach scripts in ascending entity order. Messages
   sent by `on_message` handlers are delivered in the same frame.
-* Messages to destroyed entities are dropped silently. The value is copied
+* Messages to destroyed entities and to entities that are not active in the
+  hierarchy are dropped silently (broadcasts skip inactive entities); they
+  are not kept for later, so reactivate a pooled entity before messaging
+  it. The value is copied
   when it is sent, so later changes by the sender are not seen, and every
   receiver of a broadcast gets its own copy (one receiver changing an array
   in the message never affects another).
@@ -310,7 +315,11 @@ Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`
 | `input.lock_cursor(locked: bool)` | Hide and lock the cursor for mouse-look (`mouse_delta` keeps reporting motion). |
 | `input.cursor_locked()` | `bool` |
 | `input.text()` | `str` — characters typed this frame (keyboard layout and IME applied; control keys excluded). |
-| `input.edit_text(current: str, max_chars: int)` | `str` — `current` with this frame's typing applied (Backspace deletes), at most `max_chars` characters (0-4096). One line makes a name-entry field: `name = input.edit_text(name, 16)`. |
+| `input.edit_text(current: str, max_chars: int)` | `str` — `current` with this frame's typing applied (Backspace deletes a whole character: an emoji sequence, a flag or a letter with its accents), at most `max_chars` characters (0-4096). One line makes a name-entry field: `name = input.edit_text(name, 16)`. |
+| `input.begin_text_input(x: float, y: float, w: float, h: float)` | Start typing into a field drawn by the script at this rectangle (logical pixels): turns on the platform input method (IME) for Chinese, Japanese and Korean and places its candidate window next to the field. Retained-UI text fields do this by themselves. Text input ends with `input.end_text_input()`, when the calling script's entity is destroyed or deactivated, and on a scene change. |
+| `input.end_text_input()` | Stop typing (the input method goes off, so letter keys reach gameplay unfiltered again). |
+| `input.text_input_active()` | `bool` — an input method is enabled (a script asked for it or a UI text field is edited). |
+| `input.composition()` | `str` — the text the input method is composing (shown underlined at the caret, not yet committed; `""` when none). Committed text arrives through `input.text()`. |
 
 **Edges in fixed steps.** `*_pressed` and `*_released` (keys, mouse
 buttons, gamepad buttons, actions) are tracked separately for rendered
@@ -321,7 +330,13 @@ since the previous fixed step. Every press is therefore seen by exactly one
 fixed step (fast displays) or several (slow ones), and even for a tap shorter
 than one step. While gameplay time is stopped (`time.set_scale(0.0)`), edges
 are only delivered to `on_update`: presses made in a pause menu do not reach
-gameplay when it resumes. `mouse_delta`, `scroll` and `text` are per frame.
+gameplay when it resumes, and neither does a key pressed during the pause
+and still held when time resumes (the key that closes the pause menu does
+not also jump). A frame that merely took no time keeps its edges for the
+next fixed step. `mouse_delta`, `scroll` and `text` are per frame:
+`input.text()`, `input.edit_text` and `input.composition()` see no typing in
+`on_fixed_update`, which would otherwise receive the same text once per
+step.
 
 ```spark
 fn on_fixed_update(dt: float) {
@@ -344,14 +359,25 @@ gamepad all work without a settings menu.
 ```ron
 (
     version: 1,
+    contexts: {
+        "menu": (priority: 10, enabled: false),
+    },
     actions: {
         "jump": (bindings: [Key(Space), Button(South)]),
         "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive, deadzone: 0.1)], threshold: 0.5),
         "steer": (kind: Axis, bindings: [KeyAxis(negative: A, positive: D), Axis(axis: LeftX, deadzone: 0.2)]),
         "move": (kind: Vector, bindings: [Keys(up: W, down: S, left: A, right: D), Stick(stick: Left, deadzone: 0.15, mode: Radial)]),
+        "reload": (bindings: [Key(R), Button(West)], interaction: Hold(time: 0.5)),
+        "save": (bindings: [Chord(modifier: Control, key: S)]),
+        "confirm": (bindings: [Key(Enter), Button(South)], context: "menu"),
     },
 )
 ```
+
+Action and context names must be unique (a name defined twice is an error
+with its location). Edits to `input.ron` apply while the game runs (the
+player's runtime rebinding is kept on top of the new file; a malformed edit
+is logged and the previous actions stay).
 
 | Binding | Meaning |
 |---------|---------|
@@ -362,6 +388,7 @@ gamepad all work without a settings menu.
 | `KeyAxis(negative: A, positive: D)` | Two keys as a -1..1 axis. |
 | `Keys(up: W, down: S, left: A, right: D)` | Four keys as a 2D vector (diagonals normalized). |
 | `Stick(stick: Left, deadzone: 0.15, mode: Radial)` | `Left`, `Right` or `DPad`; `mode: Axial` snaps small diagonals to the axes. |
+| `Chord(modifier: Control, key: S)` | A key while a modifier key is held (Ctrl+S); pressing the modifier after the key does not fire it. Actions bound to the plain key still see the key. |
 
 Kinds: `Button` (default; value 0..1, the strongest binding), `Axis`
 (-1..1, the binding with the largest magnitude) and `Vector` (2D bindings
@@ -370,7 +397,30 @@ magnitude is at least `threshold` (default 0.5); *pressed*/*released* are
 crossings of that threshold, so an analog trigger presses exactly once when
 pulled past half-way. Deadzones ignore small deflections and rescale the
 rest to start at 0; a radial deadzone works on the stick vector's length
-and keeps its direction.
+and keeps its direction. A press is never lost: releasing and pressing a
+binding again within one frame, or pressing the keyboard binding while a
+pad still holds the same action, counts as a new press.
+
+**Interactions** decide when `input.action_triggered` fires:
+`Press` (default; the same as `action_pressed`), `Hold(time: 0.5)` (once,
+after the action has been down that long), `Tap(max_time: 0.2)` (on
+release, if it was down at most that long) and `DoubleTap(max_gap: 0.3)`
+(on the second press within the gap). Times are 0-10 s. `action_down`,
+`action_pressed` and `action_released` keep reporting the raw state, so a
+tap-or-hold button can drive both.
+
+**Contexts** group actions that only apply in some situations (a menu, a
+vehicle). An action without `context` is always enabled. Actions of a
+disabled context read as up. When several enabled contexts use the same
+physical input, the highest priority context takes it (with
+`consume: false` it shares it instead), so the menu's `confirm` on South
+does not also jump. When enabling, disabling or re-prioritising a context
+(or rebinding) changes which inputs an action may use, that action is
+re-baselined: a control already held before the change does not fire a
+press (closing the menu with the Escape that also pauses does not pause
+again), and a release the change causes is not a `Tap`. Controls pressed
+after the change work normally, and actions the change does not touch keep
+their edges. Contexts are switched from scripts:
 
 | Function | Returns |
 |----------|---------|
@@ -384,25 +434,53 @@ and keeps its direction.
 | `input.clear_bindings(name: str)` | Remove all bindings of an action. |
 | `input.reset_bindings()` | Restore every action from `input.ron`. |
 | `input.pressed_binding()` | `str` — the key, mouse button or gamepad button pressed this frame (`""` if none), for "press a key" rebinding screens. |
+| `input.actions()` | `[str]` — action names, sorted. |
+| `input.action_triggered(name: str)` | `bool` — the action's interaction fired (see above). |
+| `input.action_hold_time(name: str)` | `float` — seconds the action has been down (0 while up); for charge meters. |
+| `input.contexts()` | `[str]` — declared context names. |
+| `input.action_context(name: str)` | `str` — the action's context (`""` for an always-enabled action). |
+| `input.set_context_enabled(name: str, on: bool)` / `input.context_enabled(name: str)` | Enable or disable a context / `bool`. |
+| `input.set_context_priority(name: str, priority: int)` / `input.context_priority(name: str)` | Change a context's priority (-1000..1000) / `int`. |
+| `input.binding_conflicts(binding: str)` | `[str]` — actions that already use any physical input of `binding` (keys inside composites and chords count), to warn or swap in a rebinding screen. Every context is searched, including ones that can never be enabled together with the rebound action (a menu's `confirm` on South is listed for gameplay `jump`); compare `input.action_context` to keep only the conflicts that matter. |
+| `input.pressed_binding_except(exclude: [str])` | `str` — like `pressed_binding`, ignoring the listed bindings (at most 64), e.g. `["key:Escape"]` when Escape cancels the capture. |
+| `input.export_bindings()` | `str` — the player's rebinding (only the actions that differ from `input.ron`) as a compact document; `"{}"` without changes. |
+| `input.import_bindings(doc: str)` | `bool` — restore an exported document. Actions that no longer exist or bindings that no longer fit are skipped with a warning (old preferences never break a new version); a malformed document logs an error, returns `false` and changes nothing. |
+| `input.binding_label(binding: str, family: str)` | `str` — a label for a controls menu: `"Space"`, `"Ctrl+S"`, `"W/A/S/D"`, `"Left Stick Up"`, and `button:South` as `"A"` (`xbox`), `"Cross"` (`playstation`), `"B"` (`nintendo`) or `"South"` (`generic`). |
 
 Binding text form: `key:Space`, `mouse:Left` (or `mouse:0`),
 `button:South`, `axis:LeftX`, `axis:RightTrigger+` / `axis:LeftY-` (one
 half), `axis:LeftX@0.2` (deadzone), `keyaxis:A,D`, `keys:W,S,A,D` (up, down,
 left, right), `stick:Left`, `stick:Right@0.2`, `stick:Left@0.1:axial`,
-`stick:DPad`. Unknown action names and malformed bindings are script errors.
+`stick:DPad`, `chord:Control+S`. Unknown action names, unknown contexts and
+malformed bindings are script errors. Binding the key that is being held
+(the Enter that confirmed "rebind") does not fire a press until it is
+released and pressed again.
 
 ```spark
-// A rebinding screen: wait for a key or button, then make it the only jump binding.
+// A rebinding screen: wait for a key or button (Escape cancels), take it
+// away from any action that used it, and persist the result.
 var waiting = true
 fn on_update(dt: float) {
-    let pressed = input.pressed_binding()
-    if waiting and pressed != "" {
-        input.clear_bindings("jump")
-        input.add_binding("jump", pressed)
-        prefs.set_str("bind.jump", pressed)
-        prefs.save()
+    if not waiting { return }
+    if input.key_pressed("Escape") {
         waiting = false
+        return
     }
+    let pressed = input.pressed_binding_except(["key:Escape"])
+    if pressed == "" { return }
+    let taken = input.binding_conflicts(pressed)
+    for i in 0..taken.len() {
+        // The menu may keep using the same button.
+        if input.action_context(taken[i]) != input.action_context("jump") { continue }
+        let list = input.action_bindings(taken[i])
+        for j in 0..list.len() {
+            if list[list.len() - 1 - j] == pressed { input.remove_binding(taken[i], list.len() - 1 - j) }
+        }
+    }
+    input.clear_bindings("jump")
+    input.add_binding("jump", pressed)
+    prefs.save_settings()   // stores input.export_bindings() with the other settings
+    waiting = false
 }
 ```
 
@@ -418,7 +496,10 @@ PlayStation aliases in parentheses): `South` (`A`, `Cross`), `East` (`B`,
 `LeftX`, `LeftY`, `RightX`, `RightY` (-1..1, +Y is **up**) and
 `LeftTrigger`, `RightTrigger` (0..1). Unplugging a pad while a button is
 held reports a release; when the window loses focus every button is
-released and the sticks return to rest.
+released and the sticks return to rest, and when it regains focus held
+sticks and triggers read their position again right away. Values arrive
+raw from the device (no hidden platform deadzone), so the deadzones of
+bindings and `gamepad.stick` are the only ones.
 
 | Function | Returns |
 |----------|---------|
@@ -430,6 +511,7 @@ released and the sticks return to rest.
 | `gamepad.axis(pad: int, axis: str)` | `float` — raw value, no deadzone |
 | `gamepad.stick(pad: int, stick: str, deadzone: float)` | `vec2` — `"left"` or `"right"` stick with a radial deadzone (0-0.95) |
 | `gamepad.rumble(pad: int, strength: float, seconds: float)` | Vibrate (strength 0..1, at most 10 s; 0 stops). Silently ignored for pads without force feedback. |
+| `gamepad.family(pad: int)` | `str` — `"xbox"`, `"playstation"`, `"nintendo"` or `"generic"` from the device name (`"generic"` for an empty slot); pass it to `input.binding_label` for button prompts. |
 
 Pad ids outside 0-7 and unknown button/axis names are script errors;
 querying a slot without a pad returns `false` / `0`.
@@ -1087,9 +1169,15 @@ written with `prefs.save()` (the player also saves changed preferences when
 the game exits). Exported games store both in the per-user data directory
 (`%APPDATA%\Ember\<game>`, `~/Library/Application Support/Ember/<game>`,
 `~/.local/share/ember/<game>`; the folder name comes from the manifest's
-`identifier`, or its `name`); writes are atomic, so a crash mid-save keeps
-the previous save. In the editor, play mode uses an in-memory store unless
-configured otherwise (see `save.mode` in [rpc.md](rpc.md)).
+`identifier`, or its `name` — the first export writes the identifier into
+the manifest so renaming the game later keeps players' saves); writes are
+atomic, so a crash mid-save keeps the previous save, and every commit keeps
+the slot's previous version as a backup that `save.load` falls back to
+(with a logged warning) if the slot is ever found damaged; the next commit
+then keeps that intact backup instead of the damaged file. Damaged
+preferences fall back to their backup the same way. In the editor,
+play mode uses an in-memory store unless configured otherwise (see
+`save.mode` in [rpc.md](rpc.md)).
 
 Both modules have the same typed key/value functions for `int`, `float`,
 `bool`, `str`, `vec2` and `vec3`:
@@ -1097,21 +1185,42 @@ Both modules have the same typed key/value functions for `int`, `float`,
 | Function | Description |
 |----------|-------------|
 | `save.set_int(key: str, value: int)` (`set_float`, `set_bool`, `set_str`, `set_vec2`, `set_vec3`) | Store a value. Floats must be finite; strings at most 64 KiB; at most 4096 keys. |
-| `save.get_int(key: str, default: int) -> int` (`get_float`, ...) | The value, or `default` if the key is missing. Reading a key as the wrong type is an error. |
+| `save.get_int(key: str, default: int) -> int` (`get_float`, ...) | The value, or `default` if the key is missing or holds another type (a save from an older version of the game; logged once per key). |
 | `save.has(key: str) -> bool` / `save.type_of(key: str) -> str` | Presence / stored type name (`""` if missing). |
 | `save.remove(key: str) -> bool` / `save.keys() -> [str]` / `save.clear()` | |
-| `save.commit(slot: str) -> bool` | Write the working save to a slot. |
+| `save.commit(slot: str) -> bool` | Write the working save to a slot (waits for the disk). Sets or clears `save.last_error()`. |
+| `save.commit_async(slot: str) -> bool` | Snapshot the working save and write it on a background thread; returns at once (`false` only for errors found before writing). Writes happen in order; loads, deletes and synchronous commits wait for queued writes first, and the game waits for them when it exits. |
+| `save.is_saving() -> bool` / `save.last_error() -> str` | A background write has not been reported yet (show a "saving" icon; it stays `true` until the frame after the write finished, so once it is `false`, `last_error` already tells the outcome) / the last failed commit (`""` once a later one succeeded). |
+| `save.set_meta(key: str, value: str)` / `save.get_meta(key: str, default: str) -> str` / `save.remove_meta(key: str) -> bool` | Metadata stored with the slot for load screens (display name, level, play time): at most 32 entries, keys up to 64 and values up to 1024 bytes. |
+| `save.slot_meta(slot: str, key: str, default: str) -> str` / `save.slot_time(slot: str) -> int` / `save.slot_size(slot: str) -> int` / `save.slot_version(slot: str) -> int` | A slot's metadata, commit time (Unix seconds; 0 if missing), file size in bytes and schema version (-1 if missing) without loading it, and without waiting for background writes (a slot being written reports the snapshot being written). Summaries are cached until the slot's file changes, so a load screen may call these and `save.list()` every frame. |
+| `save.schema_version() -> int` / `save.set_schema_version(version: int)` (also `prefs.*`) | The game's data-format version stored with the document (0 by default; not negative). |
 | `save.load(slot: str) -> bool` | Replace the working save with a slot; `false` if it does not exist or is damaged. |
-| `save.exists(slot: str) -> bool` / `save.delete(slot: str) -> bool` / `save.list() -> [str]` | Slot management. |
+| `save.exists(slot: str) -> bool` / `save.delete(slot: str) -> bool` / `save.list() -> [str]` | Slot management. A slot whose first background commit is still queued exists (and is listed); if that write fails, it stops existing. |
 | `prefs.set_*` / `prefs.get_*` / `prefs.has` / `prefs.type_of` / `prefs.remove` / `prefs.keys` / `prefs.clear` | Same as above, on the preferences. |
 | `prefs.save() -> bool` / `prefs.reload() -> bool` | Write the preferences / discard unsaved changes. |
 
 Slot names are 1-64 characters of ASCII letters, digits, `_` and `-` (not a
-Windows device name such as `CON`); anything else — `../x`, spaces, dots —
-is a script error, as are invalid keys and values. Problems with the
-player's disk or files (I/O errors, a truncated or corrupt slot) are not:
-the call returns `false` and the reason is logged, so the game can offer a
-new game instead.
+Windows device name such as `CON`) and case-insensitive (`Slot1` and
+`slot1` are the same slot; `save.list()` returns lowercase names);
+anything else — `../x`, spaces, dots — is a script error, as are invalid
+keys and values. Problems with the player's disk or files (I/O errors, a
+truncated or corrupt slot) are not: the call returns `false` and the reason
+is logged, so the game can offer a new game instead.
+
+**Migrating old saves.** Bump the schema version when the meaning of saved
+data changes, and convert after loading:
+
+```spark
+const SAVE_VERSION = 2
+fn load_game(slot: str) -> bool {
+    if not save.load(slot) { return false }
+    if save.schema_version() < 2 and save.type_of("score") == "int" {
+        save.set_float("score", float(save.get_int("score", 0)))
+    }
+    save.set_schema_version(SAVE_VERSION)
+    return true
+}
+```
 
 ```spark
 fn on_start() {
@@ -1136,24 +1245,35 @@ fn on_collision(other: entity) {
 
 Window settings for settings menus. Requests are validated immediately and
 applied by the player after the frame; headless and in the editor they are
-only recorded, so menus are testable. Persist the player's choice in
-`prefs` and re-apply it in `on_start`.
+only recorded, so menus are testable. `prefs.save_settings()` and
+`prefs.apply_settings()` persist and restore the whole settings menu in one
+call (see below).
 
 | Function | Returns | Description |
 |----------|---------|-------------|
-| `display.fullscreen()` / `display.set_fullscreen(mode: str)` | `str` | `"windowed"`, `"borderless"` (desktop resolution) or `"exclusive"` (the video mode matching `display.size()`; falls back to borderless when the monitor has no such mode). |
+| `display.fullscreen()` / `display.set_fullscreen(mode: str)` | `str` | `"windowed"`, `"borderless"` (desktop resolution) or `"exclusive"` (the monitor's current resolution, or the size set with `display.set_size` in the same frame; falls back to borderless when the monitor has no such mode). |
 | `display.size()` / `display.set_size(width: int, height: int)` | `vec2` | Window size (or exclusive video mode) in physical pixels, 320-16384 per side. |
 | `display.vsync()` / `display.set_vsync(on: bool)` | `bool` | Synchronize presentation with the display. |
 | `display.cursor_visible()` / `display.set_cursor_visible(visible: bool)` | `bool` | Show or hide the OS cursor (a locked cursor is always hidden). |
 | `display.resolutions()` | `[vec2]` | Resolutions of the current monitor, largest first (empty without a window). |
+| `display.refresh_rates()` | `[int]` | Refresh rates of the current monitor in Hz, highest first (empty without a window). |
+| `display.max_fps()` / `display.set_max_fps(fps: int)` | `int` | Frame cap while the window is focused: 0 (default, no cap; vsync may still limit) or 10-1000. |
+| `display.background_fps()` / `display.set_background_fps(fps: int)` | `int` | Frame cap while the window is unfocused (default 30; 0 = same as focused). While minimized or hidden the player always runs at 10 fps instead of spinning. |
+| `prefs.save_settings()` | `bool` | Store the display mode, window size (not a borderless window's monitor size), vsync, frame caps, every audio bus's volume and the player's input rebinding in the preferences and write them. All or nothing: if one value cannot be stored (a rebinding document over 64 KiB), nothing is stored and it returns `false`. |
+| `prefs.apply_settings()` | `int` | Re-apply stored settings (call it in `on_start`); returns how many were applied. Values from a hand-edited or outdated preference file that do not fit are skipped with a warning. |
+| `prefs.forget_settings()` | `int` | Remove the stored settings (keys under `settings.` in the preferences); returns how many. |
 
 ```spark
 fn on_start() {
-    display.set_fullscreen(prefs.get_str("display.mode", "windowed"))
-    let r = display.resolutions()
-    if r.len() > 0 and prefs.get_str("display.mode", "") == "exclusive" {
-        display.set_size(int(r[0].x), int(r[0].y))
-    }
+    prefs.apply_settings()
+}
+
+// Called by the settings menu's "Apply" button.
+fn apply_settings(mode: str, fps: int, music: float) {
+    display.set_fullscreen(mode)
+    display.set_max_fps(fps)
+    audio.set_bus_volume("music", music)
+    if not prefs.save_settings() { debug.warn("could not save settings") }
 }
 ```
 
