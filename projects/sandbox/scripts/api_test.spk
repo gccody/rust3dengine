@@ -1131,6 +1131,18 @@ fn lookdev_checks() {
     cam.camera_exposure = -0.5
     check(near(cam.camera_exposure, -0.5), "camera_exposure")
     cam.camera_exposure = 0.0
+    check(not cam.camera_dof, "camera_dof")
+    cam.camera_dof = true
+    check(cam.camera_dof, "set camera_dof")
+    cam.camera_focus_distance = 3.5
+    check(near(cam.camera_focus_distance, 3.5), "camera_focus_distance")
+    cam.camera_focus_distance = -2.0
+    check(near(cam.camera_focus_distance, 0.01), "camera_focus_distance clamps")
+    cam.camera_f_stop = 1.8
+    check(near(cam.camera_f_stop, 1.8), "camera_f_stop")
+    cam.camera_f_stop = 2.8
+    cam.camera_focus_distance = 10.0
+    cam.camera_dof = false
 
     check(env.fog_enabled(), "env.fog_enabled")
     env.set_fog_enabled(false)

@@ -23,6 +23,7 @@ pub(crate) mod src {
     pub const SSAO_BLUR: &str = include_str!("shaders/ssao_blur.wgsl");
     pub const BLOOM: &str = include_str!("shaders/bloom.wgsl");
     pub const TONEMAP: &str = include_str!("shaders/tonemap.wgsl");
+    pub const DOF: &str = include_str!("shaders/dof.wgsl");
     pub const MIPGEN: &str = include_str!("shaders/mipgen.wgsl");
     pub const FXAA: &str = include_str!("shaders/fxaa.wgsl");
     pub const EXPOSURE: &str = include_str!("shaders/exposure.wgsl");

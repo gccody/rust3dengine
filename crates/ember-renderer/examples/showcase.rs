@@ -343,6 +343,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         debug_view: view,
         delta_time: 0.0,
         particle_batches: &[],
+        reflection_probes: &[],
         particles: &[],
     };
     let start = std::time::Instant::now();

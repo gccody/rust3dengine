@@ -77,6 +77,8 @@ pub(crate) struct ForwardPipelines {
     pub main: [wgpu::RenderPipeline; 4],
     /// Alpha-blended materials (premultiplied, no depth writes).
     pub blend: [wgpu::RenderPipeline; 4],
+    /// Inverted-hull outlines (front faces culled), indexed by `mirrored`.
+    pub outline: [wgpu::RenderPipeline; 2],
 }
 
 /// Pipeline layouts of one vertex flavour.
@@ -102,6 +104,10 @@ pub(crate) struct Pipelines {
     pub fxaa_layout: wgpu::BindGroupLayout,
     pub exposure_layout: wgpu::BindGroupLayout,
     pub resolve_layout: wgpu::BindGroupLayout,
+    /// Depth of field: HDR color, scene depth, parameters.
+    pub dof_layout: wgpu::BindGroupLayout,
+    /// Group 3 of the particle pipelines: the scene depth (soft particles).
+    pub particle_depth_layout: wgpu::BindGroupLayout,
 
     mesh_module: wgpu::ShaderModule,
     /// `[rigid, deformed]`.
@@ -122,6 +128,7 @@ pub(crate) struct Pipelines {
     pub bloom_upsample: wgpu::RenderPipeline,
     pub exposure: wgpu::ComputePipeline,
     pub resolve: wgpu::RenderPipeline,
+    pub dof: wgpu::RenderPipeline,
 
     tonemap_module: wgpu::ShaderModule,
     tonemap_pl: wgpu::PipelineLayout,
@@ -236,6 +243,8 @@ enum VertexStage {
     /// Main output pulled slightly towards the camera (wireframe lines; WebGPU forbids
     /// depth bias on line topologies).
     Wire,
+    /// Position extruded along the screen-space normal (inverted-hull outlines).
+    Outline,
 }
 
 impl Pipelines {
@@ -266,9 +275,11 @@ impl Pipelines {
             (false, VertexStage::Main) => "vs_main",
             (false, VertexStage::Shadow) => "vs_shadow",
             (false, VertexStage::Wire) => "vs_wire",
+            (false, VertexStage::Outline) => "vs_outline",
             (true, VertexStage::Main) => "vs_main_deformed",
             (true, VertexStage::Shadow) => "vs_shadow_deformed",
             (true, VertexStage::Wire) => "vs_wire_deformed",
+            (true, VertexStage::Outline) => "vs_outline_deformed",
         };
         let targets: Vec<Option<wgpu::ColorTargetState>> = d
             .fragment
@@ -381,6 +392,14 @@ impl Pipelines {
                 wgpu::TextureViewDimension::Cube,
             )
         };
+        let cube_array = |binding| {
+            texture_entry(
+                binding,
+                FS,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::CubeArray,
+            )
+        };
         let depth_texture = |binding| {
             texture_entry(
                 binding,
@@ -409,6 +428,12 @@ impl Pipelines {
                 uniform_entry(8, FS, false),
                 // Local-light shadow atlas.
                 depth_texture(9),
+                // Reflection probes: parameters, the prefiltered and irradiance atlases (cube
+                // arrays, one cube per slot; arrays keep the fragment stage within the
+                // WebGPU limit of 16 sampled textures).
+                uniform_entry(10, FS, false),
+                cube_array(11),
+                cube_array(12),
             ],
         });
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -483,6 +508,19 @@ impl Pipelines {
                 storage_rw_entry(2, CS),
             ],
         });
+        let dof_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("depth of field layout"),
+            entries: &[
+                float_texture(0, FS, false),
+                depth_texture(1),
+                uniform_entry(2, FS, false),
+            ],
+        });
+        let particle_depth_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle depth layout"),
+                entries: &[depth_texture(1)],
+            });
         let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("msaa resolve layout"),
             entries: &[
@@ -612,6 +650,16 @@ impl Pipelines {
             },
         );
 
+        let dof_module = shader(device, "depth of field", &[src::FULLSCREEN, src::DOF]);
+        let dof = fullscreen(
+            "depth of field pipeline",
+            &layout(device, "depth of field pl", &[&dof_layout]),
+            &dof_module,
+            "fs_dof",
+            HDR_FORMAT,
+            None,
+        );
+
         let tonemap_module = shader(device, "tonemap", &[src::FULLSCREEN, src::TONEMAP]);
         let tonemap_pl = layout(device, "tonemap pl", &[&tonemap_layout]);
         let fxaa_module = shader(device, "fxaa", &[src::FULLSCREEN, src::FXAA]);
@@ -632,6 +680,8 @@ impl Pipelines {
             fxaa_layout,
             exposure_layout,
             resolve_layout,
+            dof_layout,
+            particle_depth_layout,
             mesh_module,
             mesh_layouts,
             shadow: [None, None],
@@ -649,6 +699,7 @@ impl Pipelines {
             bloom_upsample,
             exposure,
             resolve,
+            dof,
             tonemap_module,
             tonemap_pl,
             fxaa_module,
@@ -808,6 +859,29 @@ impl Pipelines {
                 Some(PREMULTIPLIED),
                 &reversed_test,
             ),
+            // The hull's back faces only (front faces culled), written into the depth so
+            // nearer geometry hides the outline.
+            outline: [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw].map(|front_face| {
+                self.mesh_pipeline(
+                    device,
+                    &MeshPipelineDesc {
+                        label: "outline pipeline",
+                        layout: &layouts.main,
+                        fragment: Some(MeshFragment {
+                            entry: "fs_outline",
+                            format: Some(HDR_FORMAT),
+                            blend: None,
+                            constants: &[],
+                        }),
+                        depth: reversed_write.clone(),
+                        raster: (Some(wgpu::Face::Front), front_face),
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        deformed,
+                        vertex: VertexStage::Outline,
+                        samples,
+                    },
+                )
+            }),
         }
     }
 

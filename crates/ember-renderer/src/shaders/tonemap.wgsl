@@ -131,6 +131,11 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
     }
 
     var hdr = textureLoad(t_hdr, px, 0).rgb;
+    let mode = u32(tonemap.params.y);
+    if mode == 3u {
+        // Reflection probe capture: raw scene radiance (no exposure, grading or encoding).
+        return vec4<f32>(clamp(hdr, vec3<f32>(0.0), vec3<f32>(65000.0)), 1.0);
+    }
     let ca = tonemap.gain.w;
     if ca > 0.0 {
         // Lateral chromatic aberration: red and blue sampled at radially offset positions.
@@ -159,7 +164,6 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
     let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     c = max(vec3<f32>(luma) + (c - vec3<f32>(luma)) * tonemap.grade.y, vec3<f32>(0.0));
 
-    let mode = u32(tonemap.params.y);
     if mode == 0u {
         c = aces_fitted(c);
     } else if mode == 1u {

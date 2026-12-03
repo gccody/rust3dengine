@@ -452,6 +452,12 @@ pub struct ParticleEmitter {
     /// Advance with real time, so the effect keeps playing while the game is paused with
     /// `time.set_scale(0)` (menu effects).
     pub unscaled_time: bool,
+    /// Soft particles: distance (world units) over which particles fade out in front of
+    /// the surface behind them, hiding hard intersection lines (0 = off).
+    pub soft_distance: f32,
+    /// How much scene lighting (sky, sun with shadows, other lights) shades the particles:
+    /// 0 unlit (emissive), 1 fully lit (smoke, dust).
+    pub lit: f32,
 }
 
 impl Default for ParticleEmitter {
@@ -489,6 +495,8 @@ impl Default for ParticleEmitter {
             space: SimulationSpace::default(),
             seed: 0,
             unscaled_time: false,
+            soft_distance: 0.0,
+            lit: 0.0,
         }
     }
 }
@@ -510,6 +518,18 @@ impl ParticleEmitter {
     #[must_use]
     pub fn start_delay_clamped(&self) -> f32 {
         finite_or(self.start_delay, 0.0).clamp(0.0, MAX_LIFETIME)
+    }
+
+    /// Soft-particle fade distance in `0..=100` world units.
+    #[must_use]
+    pub fn soft_distance_clamped(&self) -> f32 {
+        finite_or(self.soft_distance, 0.0).clamp(0.0, 100.0)
+    }
+
+    /// Lit amount in `0..=1`.
+    #[must_use]
+    pub fn lit_clamped(&self) -> f32 {
+        finite_or(self.lit, 0.0).clamp(0.0, 1.0)
     }
 
     /// Emission rate in `0..=MAX_RATE` particles per second.
@@ -689,8 +709,12 @@ mod tests {
             intensity: f32::NAN,
             lifetime: FloatRange::new(-1.0, 1e9),
             bursts: vec![ParticleBurst::default(); 100],
+            soft_distance: f32::INFINITY,
+            lit: -2.0,
             ..ParticleEmitter::default()
         };
+        assert_eq!(e.soft_distance_clamped(), 0.0);
+        assert_eq!(e.lit_clamped(), 0.0);
         assert_eq!(e.max_particles_clamped(), MAX_PARTICLES);
         assert_eq!(e.duration_clamped(), 5.0);
         assert_eq!(e.rate_clamped(), 0.0);

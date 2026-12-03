@@ -365,6 +365,87 @@ impl Default for AutoExposureSettings {
     }
 }
 
+/// Sample count of the depth-of-field gather.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DofQuality {
+    /// 16 samples per pixel (fast; visible noise on large blurs).
+    Low,
+    /// 32 samples per pixel.
+    #[default]
+    Medium,
+    /// 64 samples per pixel (smooth bokeh for hero shots).
+    High,
+}
+
+impl DofQuality {
+    /// Gather samples per pixel.
+    #[must_use]
+    pub fn samples(self) -> u32 {
+        match self {
+            Self::Low => 16,
+            Self::Medium => 32,
+            Self::High => 64,
+        }
+    }
+}
+
+/// Thin-lens depth of field.
+///
+/// The circle of confusion follows a physical lens on a 24 mm tall sensor whose focal length
+/// matches the camera's vertical field of view: lower `f_stop` values (wider apertures) and
+/// closer focus blur more. The blur radius is limited to `max_blur` pixels of a 1080-pixel
+/// tall image (scaled with the view height, so a viewport and a screenshot look alike).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DepthOfFieldSettings {
+    /// Enables the depth-of-field pass.
+    pub enabled: bool,
+    /// Distance from the camera that is perfectly sharp (world units).
+    pub focus_distance: f32,
+    /// Aperture as an f-number (`0.7..=64`; 1.4 is very shallow, 16 nearly everything sharp).
+    pub f_stop: f32,
+    /// Largest blur radius in pixels at 1080 lines (`0..=64`).
+    pub max_blur: f32,
+    /// Gather quality.
+    pub quality: DofQuality,
+}
+
+impl Default for DepthOfFieldSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            focus_distance: 10.0,
+            f_stop: 2.8,
+            max_blur: 12.0,
+            quality: DofQuality::Medium,
+        }
+    }
+}
+
+/// Height of the sensor the depth of field models (full-frame 35 mm film).
+const SENSOR_HEIGHT: f32 = 0.024;
+
+impl DepthOfFieldSettings {
+    /// `(scale, focus, max radius)` of the circle of confusion in pixels for a view
+    /// `height` pixels tall with vertical field of view `fov_y`: a point at distance `d`
+    /// blurs with radius `clamp(scale · (d − focus) / d, −max, max)` (negative in front of
+    /// the focus plane). Inputs are sanitized.
+    #[must_use]
+    pub fn coc_params(&self, fov_y: f32, height: u32) -> (f32, f32, f32) {
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let fov = finite(fov_y, 1.0).clamp(0.01, 3.1);
+        let focal = SENSOR_HEIGHT * 0.5 / (fov * 0.5).tan();
+        let focus = finite(self.focus_distance, 10.0).clamp(focal * 1.01 + 1e-3, 1e6);
+        let f_stop = finite(self.f_stop, 2.8).clamp(0.7, 64.0);
+        let aperture = focal / f_stop;
+        // Diameter on the sensor for d -> infinity is aperture * focal / (focus - focal);
+        // halve it for a radius, convert sensor metres to pixels.
+        let scale = 0.5 * aperture * focal / (focus - focal) / SENSOR_HEIGHT * height as f32;
+        let max = finite(self.max_blur, 12.0).clamp(0.0, 64.0) * height as f32 / 1080.0;
+        (scale, focus, max)
+    }
+}
+
 /// Global per-view rendering settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -403,6 +484,8 @@ pub struct RenderSettings {
     pub grading: ColorGradingSettings,
     /// Eye adaptation.
     pub auto_exposure: AutoExposureSettings,
+    /// Depth of field (cameras can override it, see `CameraDesc::depth_of_field`).
+    pub depth_of_field: DepthOfFieldSettings,
 }
 
 impl Default for RenderSettings {
@@ -424,6 +507,7 @@ impl Default for RenderSettings {
             fog: FogSettings::default(),
             grading: ColorGradingSettings::default(),
             auto_exposure: AutoExposureSettings::default(),
+            depth_of_field: DepthOfFieldSettings::default(),
         }
     }
 }
@@ -527,6 +611,13 @@ mod tests {
                 low_percent: 0.2,
                 high_percent: 0.8,
             },
+            depth_of_field: DepthOfFieldSettings {
+                enabled: true,
+                focus_distance: 4.0,
+                f_stop: 1.8,
+                max_blur: 20.0,
+                quality: DofQuality::High,
+            },
         };
         let json = serde_json_like(&settings);
         let back: RenderSettings = serde_json_like_parse(&json);
@@ -584,6 +675,38 @@ mod tests {
             ..ShadowSettings::default()
         };
         assert_eq!(huge.local_shadow_budget(), 32);
+    }
+
+    #[test]
+    fn depth_of_field_follows_a_thin_lens() {
+        let dof = DepthOfFieldSettings {
+            enabled: true,
+            focus_distance: 5.0,
+            f_stop: 2.0,
+            max_blur: 1000.0,
+            quality: DofQuality::Low,
+        };
+        let fov = 2.0 * (0.012f32 / 0.05).atan(); // a 50 mm lens on the 24 mm sensor
+        let (scale, focus, max) = dof.coc_params(fov, 1080);
+        assert_eq!(focus, 5.0);
+        assert_eq!(max, 64.0, "max blur clamps to 64 px at 1080 lines");
+        // 50 mm f/2 focused at 5 m: infinity blurs by 0.5 · 25 mm · 50 mm / 4.95 m on the
+        // 24 mm sensor, i.e. ≈ 5.7 px radius at 1080 lines.
+        let expected = 0.5 * 0.025 * 0.05 / 4.95 / 0.024 * 1080.0;
+        assert!((scale - expected).abs() < 1e-3, "{scale} vs {expected}");
+        // Wider apertures and taller views blur more; garbage is sanitized.
+        let wide = DepthOfFieldSettings { f_stop: 1.0, ..dof };
+        assert!(wide.coc_params(fov, 1080).0 > scale);
+        assert!(dof.coc_params(fov, 2160).0 > scale);
+        let bad = DepthOfFieldSettings {
+            focus_distance: f32::NAN,
+            f_stop: -3.0,
+            max_blur: f32::INFINITY,
+            ..dof
+        };
+        let (s, f, m) = bad.coc_params(f32::NAN, 100);
+        assert!(s.is_finite() && f.is_finite() && m.is_finite() && s > 0.0);
+        assert_eq!(DofQuality::High.samples(), 64);
     }
 
     #[test]

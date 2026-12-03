@@ -16,6 +16,7 @@ use crate::lookdev::{
     ColorGradingSettings, DEFAULT_TEMPERATURE, TextureFilter, TextureTransforms, TextureWrap,
     UvTransform,
 };
+use crate::render_features::{DepthOfField, StylizedShading};
 
 /// Human readable entity name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +208,8 @@ pub struct Camera {
     pub override_grading: bool,
     /// Per-camera color grading (used with `override_grading`).
     pub grading: ColorGradingSettings,
+    /// Depth of field (lens blur outside the focus distance).
+    pub depth_of_field: DepthOfField,
 }
 
 impl Default for Camera {
@@ -221,6 +224,7 @@ impl Default for Camera {
             exposure_compensation: 0.0,
             override_grading: false,
             grading: ColorGradingSettings::default(),
+            depth_of_field: DepthOfField::default(),
         }
     }
 }
@@ -354,6 +358,8 @@ pub struct Material {
     pub wrap_u: TextureWrap,
     /// Texture wrapping along V.
     pub wrap_v: TextureWrap,
+    /// Toon bands, rim light and outlines (plain PBR by default).
+    pub stylized: StylizedShading,
 }
 
 impl Default for Material {
@@ -379,6 +385,7 @@ impl Default for Material {
             filter: TextureFilter::Linear,
             wrap_u: TextureWrap::Repeat,
             wrap_v: TextureWrap::Repeat,
+            stylized: StylizedShading::default(),
         }
     }
 }

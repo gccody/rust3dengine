@@ -10,6 +10,7 @@
 
 mod particles;
 mod passes;
+mod probes;
 mod wire;
 
 use std::collections::HashMap;
@@ -31,10 +32,11 @@ use crate::pipelines::{Pipelines, Samplers};
 use crate::pool::Pool;
 use crate::shadow::MAX_CASCADES;
 use crate::targets::{Readback, ShadowAtlas, ShadowMap, TargetBuffers, Targets, bind_group};
+
 use crate::uniforms::{
-    BloomUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex,
-    MAX_SHADOW_TILES, SkyUniform, SortItem, SsaoUniform, TonemapUniform, UvTransformUniform,
-    ViewUniform,
+    BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex,
+    MAX_SHADOW_TILES, ProbesUniform, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
+    UvTransformUniform, ViewUniform,
 };
 
 /// Number of view uniform slots: main camera, one per shadow cascade and one per local
@@ -313,6 +315,8 @@ struct Scratch {
     sorted_transparent: Vec<SortItem>,
     casters: Vec<(SortItem, Aabb)>,
     cascade_items: Vec<SortItem>,
+    /// Visible opaque/masked draws with an outline.
+    outlines: Vec<SortItem>,
     /// Meshes drawn this frame (wireframe edge lists are built for them on demand).
     drawn_meshes: Vec<usize>,
     lines: Vec<LineVertex>,
@@ -382,6 +386,18 @@ pub struct Renderer {
     scratch: Scratch,
     /// Particle pipelines, instance buffer and per-frame draws.
     particles: particles::ParticleRenderer,
+    dof_buffer: wgpu::Buffer,
+    /// The tonemap bind group reading the depth-of-field output instead of the HDR target.
+    tonemap_dof_group: Option<wgpu::BindGroup>,
+    probes_buffer: wgpu::Buffer,
+    /// Captured reflection probe cubemaps.
+    probe_envs: Pool<Environment>,
+    /// The cube arrays the shader samples probes from (filled from `probe_envs`).
+    probe_atlas: probes::ProbeAtlas,
+    /// Probes bound in the lighting group's probe slots (it is rebuilt when they change).
+
+    /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
+    capturing: bool,
 }
 
 /// The loaded color LUT.
@@ -553,6 +569,16 @@ impl Renderer {
             readback: None,
             scratch: Scratch::default(),
             particles: particles::ParticleRenderer::new(device),
+            dof_buffer: uniform_buffer(device, "dof params", size_of::<DofUniform>() as u64),
+            tonemap_dof_group: None,
+            probes_buffer: uniform_buffer(
+                device,
+                "reflection probes",
+                size_of::<ProbesUniform>() as u64,
+            ),
+            probe_envs: Pool::default(),
+            probe_atlas: probes::ProbeAtlas::placeholder(device),
+            capturing: false,
             pipelines: {
                 // Pre-create the pipelines for the primary output and readback formats.
                 pipelines.output(device, output_format);
@@ -922,6 +948,7 @@ impl Renderer {
             uv_transforms: m.uv_transforms,
             uv_transform: crate::frame::UvTransform::IDENTITY,
             sampler: crate::frame::SamplerOptions::default(),
+            stylized: crate::effects::StylizedShading::default(),
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);
         let materials: Vec<MaterialParams> = scene
@@ -1201,6 +1228,7 @@ impl Renderer {
         self.lut_view = Self::upload_lut(ctx, lut.unwrap_or(&ColorLut::identity(2)));
         self.lut = info;
         self.tonemap_group = None;
+        self.tonemap_dof_group = None;
     }
 
     /// Whether a color LUT is set.
@@ -1293,12 +1321,14 @@ impl Renderer {
                 bloom: &self.bloom_buffer,
                 exposure_params: &self.exposure_params_buffer,
                 exposure_state: &self.exposure_state_buffer,
+                dof: &self.dof_buffer,
             },
             (width, height),
             samples,
         ));
         self.lighting_group = None;
         self.tonemap_group = None;
+        self.tonemap_dof_group = None;
     }
 
     fn ensure_shadow_map(&mut self, device: &wgpu::Device, resolution: u32, cascades: u32) {
@@ -1325,6 +1355,7 @@ impl Renderer {
                 .targets
                 .as_ref()
                 .expect("targets exist before lighting");
+
             self.lighting_group = Some(bind_group(
                 device,
                 "lighting bind group",
@@ -1340,6 +1371,9 @@ impl Renderer {
                     wgpu::BindingResource::TextureView(&targets.ao_view),
                     self.fog_buffer.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&self.shadow_atlas.view),
+                    self.probes_buffer.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&self.probe_atlas.specular_view),
+                    wgpu::BindingResource::TextureView(&self.probe_atlas.irradiance_view),
                 ],
             ));
         }
@@ -1357,21 +1391,25 @@ impl Renderer {
                 ],
             ));
         }
-        if self.tonemap_group.is_none() {
+        if self.tonemap_group.is_none() || self.tonemap_dof_group.is_none() {
             let targets = self.targets.as_ref().expect("targets exist before tonemap");
-            self.tonemap_group = Some(bind_group(
-                device,
-                "tonemap bind group",
-                &self.pipelines.tonemap_layout,
-                &[
-                    wgpu::BindingResource::TextureView(&targets.hdr_view),
-                    wgpu::BindingResource::TextureView(targets.bloom_source(&self.black_view)),
-                    wgpu::BindingResource::Sampler(&self.samplers.linear_clamp),
-                    self.tonemap_buffer.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(&self.lut_view),
-                    self.exposure_state_buffer.as_entire_binding(),
-                ],
-            ));
+            let group = |label: &str, source: &wgpu::TextureView| {
+                bind_group(
+                    device,
+                    label,
+                    &self.pipelines.tonemap_layout,
+                    &[
+                        wgpu::BindingResource::TextureView(source),
+                        wgpu::BindingResource::TextureView(targets.bloom_source(&self.black_view)),
+                        wgpu::BindingResource::Sampler(&self.samplers.linear_clamp),
+                        self.tonemap_buffer.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(&self.lut_view),
+                        self.exposure_state_buffer.as_entire_binding(),
+                    ],
+                )
+            };
+            self.tonemap_group = Some(group("tonemap bind group", &targets.hdr_view));
+            self.tonemap_dof_group = Some(group("tonemap (dof) bind group", &targets.dof_view));
         }
     }
 

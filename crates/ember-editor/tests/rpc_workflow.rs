@@ -1846,3 +1846,175 @@ fn agent_previews_particles_and_levels_of_detail() {
         call(&mut c, "play.stop", json!({}));
     });
 }
+
+#[test]
+fn agent_authors_stylized_rendering_probes_and_grading() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_path_buf();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Stylised material and camera depth of field are component data.
+        let hero = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Hero", "components": {
+                "transform": {},
+                "mesh_renderer": {"mesh": {"Primitive": "Sphere"}, "material": {
+                    "stylized": {"toon_bands": 3, "rim_strength": 0.8, "outline_width": 2.0}
+                }},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let mr = call(
+            &mut c,
+            "component.get",
+            json!({"id": hero, "component": "mesh_renderer"}),
+        );
+        assert_eq!(mr["material"]["stylized"]["toon_bands"], 3);
+        assert_eq!(mr["material"]["stylized"]["outline_width"], 2.0);
+        let cam = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Cam", "components": {"transform": {}, "camera": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": cam, "component": "camera",
+                   "value": {"depth_of_field": {"enabled": true, "focus_distance": 4.0, "quality": "High"}}}),
+        );
+        let camera = call(
+            &mut c,
+            "component.get",
+            json!({"id": cam, "component": "camera"}),
+        );
+        assert_eq!(camera["depth_of_field"]["enabled"], true);
+        assert_eq!(camera["depth_of_field"]["quality"], "High");
+        assert_eq!(camera["depth_of_field"]["focus_distance"], 4.0);
+
+        // Reflection probes: a bake request counts even without probes and reports them.
+        let none = call(&mut c, "render.bake_probes", json!({}));
+        assert_eq!(none["probes"], 0);
+        let probe = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Probe", "components": {
+                "transform": {"translation": [0.0, 2.0, 0.0]},
+                "reflection_probe": {"size": [8.0, 4.0, 8.0], "resolution": 64},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let baked = call(&mut c, "render.bake_probes", json!({}));
+        assert_eq!(baked["probes"], 1);
+        assert_eq!(
+            baked["generation"].as_u64().unwrap(),
+            none["generation"].as_u64().unwrap() + 1
+        );
+        let p = call(
+            &mut c,
+            "component.get",
+            json!({"id": probe, "component": "reflection_probe"}),
+        );
+        assert_eq!(p["box_projection"], true, "defaults fill in");
+        assert_eq!(p["resolution"], 64);
+
+        // Grading presets, applied to the scene (one undo step), a volume and a camera.
+        let presets = call(&mut c, "render.grading_presets", json!({}));
+        let names: Vec<&str> = presets["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"Noir") && names.contains(&"Warm"),
+            "{names:?}"
+        );
+        let noir = call(&mut c, "render.apply_grading", json!({"preset": "noir"}));
+        assert_eq!(noir["grading"]["saturation"], 0.0);
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "render.grading", json!({}))["grading"]["saturation"],
+            1.0,
+            "one undo step"
+        );
+
+        let volume = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Cave Volume", "components": {
+                "transform": {},
+                "post_process_volume": {"size": [10.0, 5.0, 10.0], "blend_distance": 2.0},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let warm = call(
+            &mut c,
+            "render.apply_grading",
+            json!({"id": volume, "grading": {"temperature": 40.0, "contrast": 1.25}}),
+        );
+        assert_eq!(warm["grading"]["temperature"], 40.0);
+        assert_eq!(warm["grading"]["saturation"], 1.0, "missing fields neutral");
+        let saved = call(
+            &mut c,
+            "render.save_grading",
+            json!({"id": volume, "path": "gradings/cave.grading.ron"}),
+        );
+        assert_eq!(saved["path"], "gradings/cave.grading.ron");
+        assert!(project.join("gradings/cave.grading.ron").is_file());
+
+        // The profile reused on the camera turns its grading override on.
+        let from_profile = call(
+            &mut c,
+            "render.apply_grading",
+            json!({"id": cam, "profile": "gradings/cave.grading.ron"}),
+        );
+        assert_eq!(from_profile["grading"]["temperature"], 40.0);
+        let camera = call(
+            &mut c,
+            "component.get",
+            json!({"id": cam, "component": "camera"}),
+        );
+        assert_eq!(camera["override_grading"], true);
+        assert_eq!(camera["grading"]["contrast"], 1.25);
+
+        // Bad requests are parameter errors; a missing profile is an application error.
+        for bad in [
+            json!({}),
+            json!({"preset": "noir", "grading": {}}),
+            json!({"preset": "sepia-ish"}),
+            json!({"profile": "../escape.grading.ron"}),
+            json!({"profile": "gradings/cave.ron"}),
+            json!({"id": hero, "preset": "noir"}),
+            json!({"id": 999_999, "preset": "noir"}),
+            json!({"grading": {"contrast": "high"}}),
+        ] {
+            let err = c
+                .call("render.apply_grading", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        let err = c
+            .call("render.save_grading", json!({"path": "/etc/x.grading.ron"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        let err = c
+            .call(
+                "render.apply_grading",
+                json!({"profile": "gradings/missing.grading.ron"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR);
+    });
+}

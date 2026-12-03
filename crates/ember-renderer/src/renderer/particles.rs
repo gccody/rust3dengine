@@ -1,16 +1,20 @@
 //! Particle billboards on the GPU: lazily created pipelines, the per-frame instance upload
-//! (validation, frustum culling, back-to-front sorting) and the instanced draws at the end
-//! of the forward pass.
+//! (validation, frustum culling, back-to-front sorting) and the instanced draws of the
+//! particle pass.
 //!
-//! Particles are drawn into the HDR target after the opaque scene, the sky and alpha-blended
-//! meshes, depth tested against the scene without writing depth, so bright additive
-//! particles feed bloom and eye adaptation like emissive surfaces. The shader module is
+//! Particles get their own pass after the forward pass: they are drawn into the resolved
+//! (single-sample) HDR target after the opaque scene, the sky and alpha-blended meshes,
+//! depth tested against the resolved scene depth, which is bound read-only so the same
+//! pass can also sample it for soft particles (the fade near intersecting geometry). Bright
+//! additive particles feed bloom and eye adaptation like emissive surfaces. Billboards are
+//! soft-edged, so they lose nothing by skipping MSAA. The shader module is
 //! `common.wgsl + mesh.wgsl + particles.wgsl`, which lets particles reuse the view uniforms
-//! (group 0) and the analytic fog of the lighting group (group 2) instead of duplicating
-//! them; only the particle texture and sampler (group 1) are particle specific. Pipelines
-//! (one per blend mode and MSAA sample count) and the module are created the first time a
-//! frame draws particles, so scenes without particles never pay for them. All per-frame
-//! storage is reused, so a steady particle count does not allocate.
+//! (group 0) and the lights, shadows, sky irradiance and fog of the lighting group (group 2,
+//! for optionally lit particles) instead of duplicating them; only the particle texture and
+//! sampler (group 1) and the scene depth (group 3) are particle specific. Pipelines (one
+//! per blend mode) and the module are created the first time a frame draws particles, so
+//! scenes without particles never pay for them. All per-frame storage is reused, so a
+//! steady particle count does not allocate.
 
 use std::collections::HashMap;
 
@@ -43,7 +47,7 @@ pub(super) struct GpuParticle {
     color: [f32; 4],
     /// Flipbook frame rectangle: offset, scale.
     uv_rect: [f32; 4],
-    /// x rotation, y textured flag.
+    /// x rotation, y textured flag, z soft fade distance, w lit amount.
     misc: [f32; 4],
 }
 
@@ -73,7 +77,7 @@ pub(super) struct ParticleRenderer {
     sampler: wgpu::Sampler,
     module: Option<wgpu::ShaderModule>,
     layout: Option<wgpu::PipelineLayout>,
-    pipelines: HashMap<(ParticleBlendMode, u32), wgpu::RenderPipeline>,
+    pipelines: HashMap<ParticleBlendMode, wgpu::RenderPipeline>,
     groups: HashMap<Option<TextureHandle>, wgpu::BindGroup>,
     buffer: GrowBuffer,
     gpu: Vec<GpuParticle>,
@@ -150,15 +154,15 @@ impl ParticleRenderer {
         );
     }
 
-    /// Creates the shader module, layout and the pipeline of `blend` at `samples`.
+    /// Creates the shader module, layout and the pipeline of `blend`. `groups` are the
+    /// view, lighting and scene depth layouts.
     fn ensure_pipeline(
         &mut self,
         device: &wgpu::Device,
-        groups: (&wgpu::BindGroupLayout, &wgpu::BindGroupLayout),
+        groups: [&wgpu::BindGroupLayout; 3],
         blend: ParticleBlendMode,
-        samples: u32,
     ) {
-        if self.pipelines.contains_key(&(blend, samples)) {
+        if self.pipelines.contains_key(&blend) {
             return;
         }
         let module = self.module.get_or_insert_with(|| {
@@ -172,7 +176,7 @@ impl ParticleRenderer {
             gpu_util::layout(
                 device,
                 "particle pl",
-                &[groups.0, &self.texture_layout, groups.1],
+                &[groups[0], &self.texture_layout, groups[1], groups[2]],
             )
         });
         let (entry, blend_state) = match blend {
@@ -222,10 +226,7 @@ impl ParticleRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState {
-                count: samples.max(1),
-                ..Default::default()
-            },
+            multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module,
                 entry_point: Some(entry),
@@ -239,7 +240,7 @@ impl ParticleRenderer {
             multiview_mask: None,
             cache: None,
         });
-        self.pipelines.insert((blend, samples), pipeline);
+        self.pipelines.insert(blend, pipeline);
     }
 }
 
@@ -296,6 +297,7 @@ fn build_into(
         let texture = batch.texture.filter(|t| valid_texture(*t));
         let (columns, rows) = batch.grid();
         let textured = if texture.is_some() { 1.0 } else { 0.0 };
+        let (soft, lit) = batch.shading();
         let first = t.gpu.len();
         let gpu = &mut *t.gpu;
         let mut push = |p: &ParticleInstance| {
@@ -316,7 +318,7 @@ fn build_into(
                 ],
                 color: c.to_array(),
                 uv_rect: flipbook_rect(p.frame, columns, rows),
-                misc: [rotation, textured, 0.0, 0.0],
+                misc: [rotation, textured, soft, lit],
             });
         };
         match batch.blend {
@@ -365,7 +367,6 @@ impl Renderer {
         frame: &FrameDesc<'_>,
         camera: (Vec3, Vec3),
         frustum: &Frustum,
-        samples: u32,
         enabled: bool,
     ) {
         if !enabled || frame.particle_batches.is_empty() {
@@ -385,11 +386,14 @@ impl Renderer {
             return;
         }
         let device = &ctx.device;
-        let layouts = (&self.pipelines.view_layout, &self.pipelines.lighting_layout);
+        let layouts = [
+            &self.pipelines.view_layout,
+            &self.pipelines.lighting_layout,
+            &self.pipelines.particle_depth_layout,
+        ];
         for blend in [ParticleBlendMode::Additive, ParticleBlendMode::Alpha] {
             if self.particles.draws.iter().any(|d| d.blend == blend) {
-                self.particles
-                    .ensure_pipeline(device, layouts, blend, samples);
+                self.particles.ensure_pipeline(device, layouts, blend);
             }
         }
         if self.particles.groups.len() > MAX_TEXTURE_GROUPS {
@@ -423,18 +427,22 @@ impl Renderer {
             .write_buffer(&self.particles.buffer.buffer, 0, bytes);
     }
 
-    /// Records the particle draws into the forward pass (groups 0 and 2 must be bound).
-    pub(super) fn draw_particles(&self, pass: &mut wgpu::RenderPass<'_>, samples: u32) {
+    /// Whether the last prepared frame has particles to draw.
+    pub(super) fn has_particle_draws(&self) -> bool {
+        !self.particles.draws.is_empty()
+    }
+
+    /// Records the particle draws (groups 0, 2 and 3 must be bound).
+    pub(super) fn draw_particles(&self, pass: &mut wgpu::RenderPass<'_>) {
         let p = &self.particles;
         if p.draws.is_empty() {
             return;
         }
         pass.set_vertex_buffer(0, p.buffer.buffer.slice(..));
         for d in &p.draws {
-            let (Some(pipeline), Some(group)) = (
-                p.pipelines.get(&(d.blend, samples)),
-                p.groups.get(&d.texture),
-            ) else {
+            let (Some(pipeline), Some(group)) =
+                (p.pipelines.get(&d.blend), p.groups.get(&d.texture))
+            else {
                 continue;
             };
             pass.set_pipeline(pipeline);
@@ -511,6 +519,14 @@ mod tests {
         assert_eq!(draws.len(), 1);
         assert_eq!(draws[0].count, 3);
         assert_eq!(gpu[0].misc[1], 0.0, "no texture: soft dot");
+        assert_eq!(gpu[0].misc[2..], [0.0, 0.0], "hard and unlit by default");
+        let soft = ParticleBatch {
+            soft_distance: 0.75,
+            lit: f32::NAN,
+            ..batch
+        };
+        let (gpu, _) = build(&particles, &[soft]);
+        assert_eq!(gpu[0].misc[2..], [0.75, 0.0]);
     }
 
     #[test]

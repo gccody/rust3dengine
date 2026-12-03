@@ -1,6 +1,6 @@
 //! Spark bindings for look development: light temperature, shadows and spot cones, material
-//! assets, orthographic cameras and the scene environment (fog, color grading, LUT, sky and
-//! eye adaptation).
+//! assets, orthographic cameras, camera depth of field (focus pulls for hero shots) and the
+//! scene environment (fog, color grading, LUT, sky and eye adaptation).
 //!
 //! Scripts animate the mood of a scene (a day/night cycle, an explosion's flash, a damage
 //! vignette) through these. Environment changes made while playing affect the running game
@@ -265,6 +265,40 @@ fn register_material_and_camera(r: &mut HostRegistry<GameState>) -> Result<(), S
         |s: &mut GameState, a: &[Value]| {
             let v = finite(a, 1, "camera_exposure")?.clamp(-16.0, 16.0);
             edit_camera(s, entity(a, 0)?, |c| c.exposure_compensation = v)
+        }
+    ));
+    reg!(r.property(
+        e.clone(),
+        "camera_dof",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| Ok(Value::Bool(
+            camera(s, entity(a, 0)?)?.depth_of_field.enabled
+        )),
+        |s: &mut GameState, a: &[Value]| {
+            let v = boolean(a, 1)?;
+            edit_camera(s, entity(a, 0)?, |c| c.depth_of_field.enabled = v)
+        }
+    ));
+    reg!(r.property(
+        e.clone(),
+        "camera_focus_distance",
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| Ok(f(
+            camera(s, entity(a, 0)?)?.depth_of_field.focus_distance
+        )),
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite(a, 1, "camera_focus_distance")?.clamp(0.01, 1.0e6);
+            edit_camera(s, entity(a, 0)?, |c| c.depth_of_field.focus_distance = v)
+        }
+    ));
+    reg!(r.property(
+        e.clone(),
+        "camera_f_stop",
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| Ok(f(camera(s, entity(a, 0)?)?.depth_of_field.f_stop)),
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite(a, 1, "camera_f_stop")?.clamp(0.7, 64.0);
+            edit_camera(s, entity(a, 0)?, |c| c.depth_of_field.f_stop = v)
         }
     ));
     Ok(())

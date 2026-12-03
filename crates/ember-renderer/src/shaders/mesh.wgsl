@@ -166,6 +166,43 @@ fn vs_shadow_deformed(in: DeformedIn) -> @builtin(position) vec4<f32> {
     return view.view_proj * (d.model * vec4<f32>(v.position, 1.0));
 }
 
+// Inverted-hull outlines: back faces pushed out along the screen-space normal by the
+// draw's outline width in pixels (constant on screen at any distance).
+struct OutlineOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) @interpolate(flat) draw: u32,
+};
+
+fn outline_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>) -> OutlineOut {
+    let d = draws[draw_index];
+    let world = d.model * vec4<f32>(position, 1.0);
+    let nm = mat3x3<f32>(d.normal_matrix[0].xyz, d.normal_matrix[1].xyz, d.normal_matrix[2].xyz);
+    var clip = view.view_proj * world;
+    let clip_n = (view.view_proj * vec4<f32>(nm * normal, 0.0)).xy;
+    let len = length(clip_n);
+    if len > 1e-8 {
+        clip = vec4<f32>(clip.xy + clip_n / len * d.outline.w * 2.0 * view.viewport.zw * clip.w, clip.zw);
+    }
+    var out: OutlineOut;
+    out.clip = clip;
+    out.world_pos = world.xyz;
+    out.draw = draw_index;
+    return out;
+}
+
+@vertex
+fn vs_outline(in: VertexIn) -> OutlineOut {
+    return outline_vertex(instance_indices[in.instance], in.position, in.normal);
+}
+
+@vertex
+fn vs_outline_deformed(in: DeformedIn) -> OutlineOut {
+    let draw_index = instance_indices[in.instance];
+    let v = deform_vertex(in, draws[draw_index]);
+    return outline_vertex(draw_index, v.position, v.normal);
+}
+
 // Depth + view-space normal prepass (feeds SSAO).
 fn prepass_normal(in: VertexOut, front: bool) -> vec4<f32> {
     var n = normalize(in.normal);
@@ -297,6 +334,96 @@ struct Fog {
 @group(2) @binding(7) var t_ssao: texture_2d<f32>;
 @group(2) @binding(8) var<uniform> fog: Fog;
 @group(2) @binding(9) var t_local_shadow: texture_depth_2d;
+
+struct Probe {
+    // World to the unit box [-1, 1]^3.
+    world_to_box: mat4x4<f32>,
+    // xyz: capture position, w: highest prefiltered mip.
+    capture_mips: vec4<f32>,
+    // xyz: world half extents, w: blend distance.
+    extents_blend: vec4<f32>,
+    // x: intensity, y: 1 with box projection.
+    params: vec4<f32>,
+};
+
+struct Probes {
+    count: vec4<u32>,
+    probes: array<Probe, 4>,
+};
+
+@group(2) @binding(10) var<uniform> probes: Probes;
+// Probe atlases: one cube per slot.
+@group(2) @binding(11) var t_probe_spec: texture_cube_array<f32>;
+@group(2) @binding(12) var t_probe_irr: texture_cube_array<f32>;
+
+fn probe_specular(slot: u32, dir: vec3<f32>, lod: f32) -> vec3<f32> {
+    return textureSampleLevel(t_probe_spec, s_ibl, dir, i32(slot), lod).rgb;
+}
+
+fn probe_irradiance(slot: u32, dir: vec3<f32>) -> vec3<f32> {
+    return textureSampleLevel(t_probe_irr, s_ibl, dir, i32(slot), 0.0).rgb;
+}
+
+// Weight of a probe at a world point: 0 outside its box, fading in over the blend distance.
+fn probe_weight(p: Probe, world_pos: vec3<f32>) -> f32 {
+    let local = (p.world_to_box * vec4<f32>(world_pos, 1.0)).xyz;
+    let a = abs(local);
+    if any(a > vec3<f32>(1.0)) {
+        return 0.0;
+    }
+    if p.extents_blend.w <= 1e-5 {
+        return 1.0;
+    }
+    let inside = (vec3<f32>(1.0) - a) * p.extents_blend.xyz;
+    let d = min(inside.x, min(inside.y, inside.z));
+    return clamp(d / p.extents_blend.w, 0.0, 1.0);
+}
+
+// Parallax-corrected lookup direction: the reflection ray leaves the box at t (the same
+// parameter in box and world space, the map is affine) and the cubemap is sampled towards
+// that exit point as seen from the capture position.
+fn probe_direction(p: Probe, world_pos: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
+    if p.params.y < 0.5 {
+        return r;
+    }
+    let lp = (p.world_to_box * vec4<f32>(world_pos, 1.0)).xyz;
+    let lr = (p.world_to_box * vec4<f32>(r, 0.0)).xyz;
+    let safe = select(lr, vec3<f32>(1e-6), abs(lr) < vec3<f32>(1e-6));
+    let exit = (select(vec3<f32>(-1.0), vec3<f32>(1.0), safe > vec3<f32>(0.0)) - lp) / safe;
+    let t = max(min(exit.x, min(exit.y, exit.z)), 0.0);
+    return world_pos + r * t - p.capture_mips.xyz;
+}
+
+// Image-based light from the probes covering a point (highest priority first), with the
+// sky lighting the uncovered remainder.
+struct Ambient {
+    radiance: vec3<f32>,
+    irradiance: vec3<f32>,
+};
+
+fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_roughness: f32) -> Ambient {
+    let tint = lights.env_tint.rgb * lights.env_params.x;
+    var remaining = 1.0;
+    var radiance = vec3<f32>(0.0);
+    var irradiance = vec3<f32>(0.0);
+    let count = min(probes.count.x, 4u);
+    for (var i = 0u; i < count; i++) {
+        let p = probes.probes[i];
+        let w = probe_weight(p, world_pos) * remaining;
+        if w > 0.0 {
+            let dir = probe_direction(p, world_pos, r);
+            radiance += w * p.params.x * probe_specular(i, dir, perceptual_roughness * p.capture_mips.w);
+            irradiance += w * p.params.x * probe_irradiance(i, n);
+            remaining -= w;
+        }
+    }
+    if remaining > 0.0 {
+        let lod = perceptual_roughness * lights.env_params.y;
+        radiance += remaining * textureSampleLevel(t_prefiltered, s_ibl, env_dir(r), lod).rgb * tint;
+        irradiance += remaining * textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
+    }
+    return Ambient(radiance, irradiance);
+}
 
 var<private> POISSON: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
     vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),
@@ -450,6 +577,31 @@ fn local_shadow(light: LocalLight, world_pos: vec3<f32>, geo_n: vec3<f32>, l: ve
     return sum / 16.0;
 }
 
+// Banded light ramp of toon materials: `bands` lit steps above the dark tone with edges
+// softened by `smoothness`.
+fn toon_ramp(x: f32, bands: f32, smoothness: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0) * bands;
+    let i = floor(t);
+    let w = max(smoothness, 1e-3) * 0.5;
+    return clamp((i + smoothstep(0.5 - w, 0.5 + w, t - i)) / bands, 0.0, 1.0);
+}
+
+// One light on a toon material: banded diffuse (shadowing and N.L share the ramp, so the
+// shadow edge is a band edge too) plus a hard highlight. Radiance per unit light color.
+fn toon_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: vec3<f32>, highlight: vec3<f32>, a: f32, visibility: f32, toon: vec4<f32>) -> vec3<f32> {
+    let lit = clamp(dot(n, l), 0.0, 1.0) * visibility;
+    let ramp = toon_ramp(lit, toon.x, toon.y);
+    var spec = vec3<f32>(0.0);
+    if toon.z > 0.0 {
+        let h = normalize(v + l);
+        let gloss = 2.0 / max(a * a, 1e-3);
+        let hl = pow(clamp(dot(n, h), 0.0, 1.0), gloss) * ramp;
+        let w = max(toon.y, 0.02) * 0.5;
+        spec = highlight * toon.z * smoothstep(0.5 - w, 0.5 + w, hl);
+    }
+    return diffuse_color / PI * ramp + spec;
+}
+
 fn range_attenuation(distance: f32, range: f32) -> f32 {
     let r = distance / max(range, 1e-4);
     let r4 = r * r * r * r;
@@ -579,6 +731,13 @@ fn fs_blend(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
     return vec4<f32>(c.rgb * c.a, c.a);
 }
 
+// Outline color, fogged like the surface it outlines.
+@fragment
+fn fs_outline(in: OutlineOut) -> @location(0) vec4<f32> {
+    let c = apply_fog(draws[in.draw].outline.rgb, in.world_pos);
+    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), 1.0);
+}
+
 // Overdraw debug view: every fragment adds one (additive blending, no depth test). Masked
 // materials still discard their cut-out texels.
 @fragment
@@ -679,6 +838,9 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let diffuse_color = base_color * (1.0 - metallic);
     let f0 = mix(vec3<f32>(0.04), base_color, metallic);
     let view_depth = -(view.view * vec4<f32>(in.world_pos, 1.0)).z;
+    let toon = d.toon;
+    let is_toon = toon.x > 0.5;
+    let highlight = mix(vec3<f32>(1.0), base_color, metallic);
 
     var direct = vec3<f32>(0.0);
 
@@ -689,7 +851,11 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
         let geo_n_dot_l = dot(geo_n, l);
         if n_dot_l > 0.0 && geo_n_dot_l > -0.2 {
             let shadow = sun_shadow(in.world_pos, geo_n, clamp(geo_n_dot_l, 0.0, 1.0), view_depth);
-            direct += brdf(n, v, l, diffuse_color, f0, a) * lights.sun_color.rgb * shadow;
+            if is_toon {
+                direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * lights.sun_color.rgb;
+            } else {
+                direct += brdf(n, v, l, diffuse_color, f0, a) * lights.sun_color.rgb * shadow;
+            }
         }
     }
 
@@ -698,7 +864,11 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     for (var i = 0u; i < dir_count; i++) {
         let dl = lights.dir_lights[i];
         if dot(n, dl.direction.xyz) > 0.0 {
-            direct += brdf(n, v, dl.direction.xyz, diffuse_color, f0, a) * dl.color.rgb;
+            if is_toon {
+                direct += toon_light(n, v, dl.direction.xyz, diffuse_color, highlight, a, 1.0, toon) * dl.color.rgb;
+            } else {
+                direct += brdf(n, v, dl.direction.xyz, diffuse_color, f0, a) * dl.color.rgb;
+            }
         }
     }
 
@@ -716,8 +886,12 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
                 reaching += 1.0;
                 if dot(n, l) > 0.0 {
                     let shadow = local_shadow(ll, in.world_pos, geo_n, l);
-                    direct += brdf(n, v, l, diffuse_color, f0, a) * ll.color_shadow.rgb
-                        * (range_attenuation(dist, ll.position_range.w) * cone * shadow);
+                    let falloff = range_attenuation(dist, ll.position_range.w) * cone;
+                    if is_toon {
+                        direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * ll.color_shadow.rgb * falloff;
+                    } else {
+                        direct += brdf(n, v, l, diffuse_color, f0, a) * ll.color_shadow.rgb * (falloff * shadow);
+                    }
                 }
             }
         }
@@ -729,12 +903,11 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     direct *= mix(1.0, ssao, clamp(lights.env_params.w, 0.0, 1.0));
 
     // Image based lighting (split sum with multiple-scattering compensation).
-    let ibl_intensity = lights.env_params.x;
+    // Reflection probes replace the sky inside their volumes.
     let r = reflect(-v, n);
-    let lod = perceptual_roughness * lights.env_params.y;
-    let tint = lights.env_tint.rgb * ibl_intensity;
-    let radiance = textureSampleLevel(t_prefiltered, s_ibl, env_dir(r), lod).rgb * tint;
-    let irradiance = textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
+    let ambient = ambient_light(in.world_pos, n, r, perceptual_roughness);
+    let radiance = ambient.radiance;
+    let irradiance = ambient.irradiance;
     let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0.0).rg;
     let fr = max(vec3<f32>(1.0 - perceptual_roughness), f0) - f0;
     let k_s = f0 + fr * pow(1.0 - n_dot_v, 5.0);
@@ -751,6 +924,10 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
 
     if debug_view != VIEW_LIGHTING_ONLY {
         color += d.emissive.rgb * emissive_tex;
+    }
+    // Rim (fresnel) light of stylised materials.
+    if any(d.rim.rgb > vec3<f32>(0.0)) {
+        color += d.rim.rgb * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), d.rim.w);
     }
     color = apply_fog(color, in.world_pos);
     // Keep the HDR target (half float) finite: inf would poison bloom and tonemapping.

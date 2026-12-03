@@ -100,6 +100,12 @@ pub(crate) struct GpuDraw {
     /// First joint matrix, joint count, first morph weight, morph target count (all zero for
     /// rigid draws).
     pub deform: [u32; 4],
+    /// Toon shading: bands (0 = PBR), band smoothness, highlight strength, unused.
+    pub toon: [f32; 4],
+    /// Rim light: rgb color × strength, w falloff power.
+    pub rim: [f32; 4],
+    /// Outline: rgb color, w width in pixels (0 = none).
+    pub outline: [f32; 4],
 }
 
 impl GpuDraw {
@@ -131,6 +137,7 @@ impl GpuDraw {
                 .map(|c| sanitize(c, 0.0, MAX_HALF, 0.0)),
         );
         let emissive = clamp_radiance(emissive * strength);
+        let stylized = m.stylized.packed();
         Self {
             model: model.to_cols_array_2d(),
             normal_matrix: Mat4::from_mat3(normal).to_cols_array_2d(),
@@ -144,6 +151,9 @@ impl GpuDraw {
             ],
             alpha: [m.alpha_mode.cutoff(), m.alpha_mode.shader_id(), 0.0, 0.0],
             deform: [0; 4],
+            toon: stylized[0],
+            rim: stylized[1],
+            outline: stylized[2],
         }
     }
 }
@@ -229,6 +239,40 @@ pub(crate) struct LightsUniform {
     pub dir_lights: [GpuDirLight; MAX_DIRECTIONAL_LIGHTS],
     pub local_lights: [GpuLocalLight; MAX_LOCAL_LIGHTS],
     pub shadow_tiles: [GpuShadowTile; MAX_SHADOW_TILES],
+}
+
+/// One reflection probe as the forward shader sees it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct GpuProbe {
+    /// World to the unit box `[-1, 1]³`.
+    pub world_to_box: [[f32; 4]; 4],
+    /// xyz: capture position, w: highest prefiltered mip.
+    pub capture_mips: [f32; 4],
+    /// xyz: world half extents, w: blend distance.
+    pub extents_blend: [f32; 4],
+    /// x: intensity, y: 1 with box projection.
+    pub params: [f32; 4],
+}
+
+/// The frame's reflection probes, highest priority first.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct ProbesUniform {
+    /// x: probe count.
+    pub count: [u32; 4],
+    pub probes: [GpuProbe; crate::effects::MAX_FRAME_PROBES],
+}
+
+/// Depth-of-field gather parameters.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct DofUniform {
+    pub inv_proj: [[f32; 4]; 4],
+    /// x: CoC scale (px), y: focus distance, z: max radius (px), w: sample count.
+    pub params: [f32; 4],
+    /// x, y: size in pixels, z, w: reciprocals.
+    pub screen: [f32; 4],
 }
 
 /// Fog parameters shared by the forward and sky shaders.
@@ -436,7 +480,7 @@ mod tests {
     #[test]
     fn layouts_match_wgsl() {
         assert_eq!(size_of::<ViewUniform>(), 352);
-        assert_eq!(size_of::<GpuDraw>(), 208);
+        assert_eq!(size_of::<GpuDraw>(), 256);
         assert_eq!(size_of::<UvTransformUniform>(), 160);
         assert_eq!(size_of::<GpuLocalLight>(), 64);
         assert_eq!(size_of::<GpuDirLight>(), 32);
@@ -460,6 +504,9 @@ mod tests {
         assert_eq!(size_of::<BloomUniform>(), 2 * 16);
         assert_eq!(size_of::<ExposureUniform>(), 2 * 16);
         assert_eq!(size_of::<LineVertex>(), 28);
+        assert_eq!(size_of::<GpuProbe>(), 112);
+        assert_eq!(size_of::<ProbesUniform>(), 16 + 4 * 112);
+        assert_eq!(size_of::<DofUniform>(), 64 + 32);
     }
 
     #[test]

@@ -6,7 +6,8 @@
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
-use crate::settings::{ColorGradingSettings, RenderSettings};
+use crate::effects::{ReflectionProbeDesc, StylizedShading};
+use crate::settings::{ColorGradingSettings, DepthOfFieldSettings, RenderSettings};
 
 /// Handle to a GPU mesh created with [`crate::Renderer::create_mesh`].
 ///
@@ -200,6 +201,8 @@ pub struct MaterialParams {
     pub uv_transform: UvTransform,
     /// Filtering and wrapping of the material's textures.
     pub sampler: SamplerOptions,
+    /// Toon bands, rim light and outline (plain PBR by default).
+    pub stylized: StylizedShading,
 }
 
 impl Default for MaterialParams {
@@ -223,6 +226,7 @@ impl Default for MaterialParams {
             uv_transforms: [UvTransform::IDENTITY; 5],
             uv_transform: UvTransform::IDENTITY,
             sampler: SamplerOptions::default(),
+            stylized: StylizedShading::default(),
         }
     }
 }
@@ -308,6 +312,8 @@ pub struct CameraDesc {
     pub exposure_compensation: f32,
     /// Per-camera color grading that replaces [`RenderSettings::grading`] for this view.
     pub grading: Option<ColorGradingSettings>,
+    /// Per-camera depth of field that replaces [`RenderSettings::depth_of_field`].
+    pub depth_of_field: Option<DepthOfFieldSettings>,
 }
 
 impl CameraDesc {
@@ -355,6 +361,7 @@ impl CameraDesc {
             ortho_half_height: None,
             exposure_compensation: 0.0,
             grading: None,
+            depth_of_field: None,
         }
     }
 
@@ -696,6 +703,9 @@ pub struct FrameDesc<'a> {
     pub particle_batches: &'a [crate::particles::ParticleBatch],
     /// The particles the batches refer to.
     pub particles: &'a [crate::particles::ParticleInstance],
+    /// Reflection probe volumes (the most relevant [`crate::effects::MAX_FRAME_PROBES`]
+    /// are shaded; outside every volume the sky lights the scene).
+    pub reflection_probes: &'a [ReflectionProbeDesc],
 }
 
 impl<'a> FrameDesc<'a> {
@@ -717,6 +727,7 @@ impl<'a> FrameDesc<'a> {
             delta_time: 0.0,
             particle_batches: &[],
             particles: &[],
+            reflection_probes: &[],
         }
     }
 }
@@ -806,6 +817,7 @@ mod tests {
             ortho_half_height: None,
             exposure_compensation: 0.0,
             grading: None,
+            depth_of_field: None,
         };
         let p = cam.projection(0.0);
         assert!(p.to_cols_array().iter().all(|v| v.is_finite()));

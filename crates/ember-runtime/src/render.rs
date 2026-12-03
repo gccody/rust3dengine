@@ -224,7 +224,27 @@ fn camera_desc_at(world: &World, id: EntityId, global: GlobalTransform) -> Optio
         ortho_half_height: cam.orthographic.then_some(cam.ortho_size),
         exposure_compensation: cam.exposure_compensation,
         grading: cam.override_grading.then(|| grading(&cam.grading)),
+        depth_of_field: crate::render_effects::depth_of_field(&cam.depth_of_field),
     })
+}
+
+/// `camera` with the post-process volumes around it applied: unless the camera overrides
+/// the grading itself, the volumes blend over the scene's grading at the camera position.
+pub fn graded_camera(world: &World, settings: &SceneSettings, camera: CameraDesc) -> CameraDesc {
+    if camera.grading.is_some() {
+        return camera;
+    }
+    match crate::render_effects::volume_grading(
+        world,
+        &settings.environment.grading,
+        camera.position,
+    ) {
+        Some(g) => CameraDesc {
+            grading: Some(grading(&g)),
+            ..camera
+        },
+        None => camera,
+    }
 }
 
 /// The game camera (see [`active_camera`]) or a default view when the scene
@@ -352,6 +372,8 @@ pub struct SceneRenderer {
     /// frame; cleared whenever a cached texture is dropped.
     particle_textures: HashMap<String, Option<TextureHandle>>,
     hud: HudRenderer,
+    /// Reflection probe captures (see [`crate::render_effects::ProbeCache`]).
+    probes: crate::render_effects::ProbeCache,
 }
 
 /// Level of detail drawn per entity by a view's last frame (hysteresis), and this frame's.
@@ -423,6 +445,7 @@ impl SceneRenderer {
             lod_overrides: BTreeMap::new(),
             particle_textures: HashMap::new(),
             hud: HudRenderer::new(),
+            probes: crate::render_effects::ProbeCache::default(),
         })
     }
 
@@ -915,6 +938,7 @@ impl SceneRenderer {
             uv_transforms: m.texture_transforms.slots().map(|t| uv_transform(&t)),
             uv_transform: uv_transform(&m.uv_transform),
             sampler: sampler_options(m),
+            stylized: crate::render_effects::stylized(&m.stylized),
         }
     }
 
@@ -1241,8 +1265,10 @@ impl SceneRenderer {
     ) {
         let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
         self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
-        self.lines.extend_from_slice(overlay);
         let render_settings = render_settings(&settings.environment);
+        self.update_probes(ctx, world, &render_settings, camera, sun);
+        let camera = graded_camera(world, settings, camera);
+        self.lines.extend_from_slice(overlay);
         let now = Instant::now();
         let delta_time = self
             .last_render
@@ -1263,6 +1289,7 @@ impl SceneRenderer {
             delta_time,
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
+            reflection_probes: self.probes.descs(),
         };
         self.renderer.render(ctx, &frame, target, width, height);
         let format = self.renderer.output_format();
@@ -1294,6 +1321,8 @@ impl SceneRenderer {
         );
         self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
         let render_settings = render_settings(&settings.environment);
+        self.update_probes(ctx, world, &render_settings, camera, sun);
+        let camera = graded_camera(world, settings, camera);
         // Screenshots adapt instantly (no eye-adaptation history).
         let frame = FrameDesc {
             camera,
@@ -1310,6 +1339,7 @@ impl SceneRenderer {
             delta_time: 0.0,
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
+            reflection_probes: self.probes.descs(),
         };
         let hud = &mut self.hud;
         self.renderer.render_to_rgba_with_overlay(
@@ -1321,6 +1351,54 @@ impl SceneRenderer {
                 hud.encode(ctx, encoder, view, format, (width, height), ui);
             },
         )
+    }
+
+    /// Captures due reflection probes from this frame's extracted draws and lights.
+    fn update_probes(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &RenderSettings,
+        camera: CameraDesc,
+        sun: Option<DirectionalLightDesc>,
+    ) {
+        let frame = FrameDesc {
+            sun,
+            directional_lights: &self.directional_lights,
+            point_lights: &self.point_lights,
+            spot_lights: &self.spot_lights,
+            draws: &self.draws,
+            joint_matrices: &self.joint_matrices,
+            morph_weights: &self.morph_weights,
+            ..FrameDesc::new(camera, settings)
+        };
+        self.probes.update(ctx, &mut self.renderer, world, &frame);
+        self.errors.extend(self.probes.take_errors());
+    }
+
+    /// Recaptures every reflection probe, starting with the next rendered frame (after
+    /// the scene around them changed). At most
+    /// [`crate::render_effects::MAX_CAPTURES_PER_FRAME`] probes are captured per frame, so a
+    /// bake of many probes completes over several frames.
+    pub fn bake_reflection_probes(&mut self) {
+        self.probes.request_bake();
+    }
+
+    /// Whether a requested bake has probes left to capture.
+    pub fn reflection_probe_bake_pending(&self) -> bool {
+        self.probes.bake_pending()
+    }
+
+    /// Requests a bake when `generation` (a host's count of bake requests) differs from
+    /// the last one seen; the first call only records it (probes capture on first sight
+    /// anyway).
+    pub fn sync_probe_bakes(&mut self, generation: u64) {
+        self.probes.sync_bake_generation(generation);
+    }
+
+    /// Number of reflection probes with a capture.
+    pub fn reflection_probe_count(&self) -> usize {
+        self.probes.captured_count()
     }
 
     /// Local-space bounds of an entity's mesh, if it has one loaded.

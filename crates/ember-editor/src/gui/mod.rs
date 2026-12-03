@@ -9,6 +9,7 @@ pub mod blockout_ui;
 pub mod commands;
 pub mod completion;
 pub mod console;
+pub mod curve_graph;
 pub mod debugger;
 pub mod dialogs;
 pub mod export_dialog;
@@ -17,6 +18,7 @@ pub mod find;
 pub mod hierarchy;
 pub mod icons;
 pub mod inspector;
+pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod launcher;
 pub mod layout;
@@ -943,6 +945,8 @@ impl App {
             };
             gpu.scene.set_debug_view(view);
             gpu.scene.set_lod_overrides(self.core.lod_previews());
+            gpu.scene
+                .sync_probe_bakes(self.core.probe_bake_generation());
             gpu.scene.render(
                 &gpu.ctx,
                 world,

@@ -154,6 +154,8 @@ pub struct EditorCore {
     level: level::LevelGeometry,
     /// The asset browser's sound preview player.
     sound_preview: preview::SoundPreview,
+    /// Reflection probe bake requests (see [`EditorCore::probe_bake_generation`]).
+    probe_bakes: u64,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -221,6 +223,7 @@ impl EditorCore {
             debug_pauses: 0,
             breakpoint_generation: 0,
             sound_preview: preview::SoundPreview::default(),
+            probe_bakes: 0,
         };
         core.load_debug_settings();
         let startup = core.manifest.startup_scene.clone();
@@ -1474,6 +1477,8 @@ mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path};
 mod materials;
 pub use materials::ExtractedMaterials;
+mod rendering;
+pub use rendering::{GradingTarget, probe_count, profile_path};
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]

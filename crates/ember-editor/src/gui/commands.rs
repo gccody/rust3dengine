@@ -126,6 +126,8 @@ pub enum Command {
     UiAnchorPreset(ember_runtime::ui::layout::AnchorPreset, bool, bool),
     /// Toggle the live particle preview of the edited scene.
     ToggleParticlePreview,
+    /// Recapture every reflection probe (after their surroundings changed).
+    BakeReflectionProbes,
     /// Show the scene viewport.
     ShowScene,
     /// Show the hierarchy.
@@ -218,6 +220,7 @@ impl Command {
         Command::NavClear,
         Command::UiNativeSize,
         Command::ToggleParticlePreview,
+        Command::BakeReflectionProbes,
         Command::ShowScene,
         Command::ShowHierarchy,
         Command::ShowInspector,
@@ -292,6 +295,7 @@ impl Command {
             Command::UiNativeSize => "Set UI Image to Native Size",
             Command::UiAnchorPreset(..) => "Apply Anchor Preset",
             Command::ToggleParticlePreview => "Toggle Particle Preview",
+            Command::BakeReflectionProbes => "Bake Reflection Probes",
             Command::ShowScene => "Show Scene View",
             Command::ShowHierarchy => "Show Hierarchy",
             Command::ShowInspector => "Show Inspector",
@@ -360,6 +364,7 @@ impl Command {
             Command::UiNativeSize => icons::FRAME_CORNERS,
             Command::UiAnchorPreset(..) => icons::ANCHOR,
             Command::ToggleParticlePreview => icons::FIRE,
+            Command::BakeReflectionProbes => icons::SPHERE,
             Command::ShowScene => icons::CUBE,
             Command::ShowHierarchy => icons::TREE_STRUCTURE,
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
@@ -511,6 +516,7 @@ impl Command {
             | Command::DebugStepOut => core.is_debug_paused(),
             Command::DebugPause => playing && !core.is_debug_paused(),
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
+            Command::BakeReflectionProbes => crate::core::probe_count(core.active_world()) > 0,
             Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
             Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
             _ => true,
@@ -637,6 +643,10 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::UiNativeSize => super::ui_tools::set_native_size(core, ui),
         Command::UiAnchorPreset(preset, set_pivot, snap) => {
             super::ui_tools::apply_anchor_preset(core, ui, preset, set_pivot, snap)
+        }
+        Command::BakeReflectionProbes => {
+            let count = core.bake_reflection_probes();
+            ui.status(format!("Baking {count} reflection probe(s)"));
         }
         Command::ToggleParticlePreview => {
             let on = !core.particle_preview_enabled();
@@ -1828,6 +1838,30 @@ mod tests {
         assert!(!core.particle_preview_enabled());
         run(Command::ToggleParticlePreview, &ctx, &mut core, &mut ui);
         assert!(core.particle_preview_enabled());
+    }
+
+    #[test]
+    fn bake_reflection_probes_runs_through_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        assert!(Command::ALL.contains(&Command::BakeReflectionProbes));
+        assert!(
+            !Command::BakeReflectionProbes.enabled(&core),
+            "nothing to bake without probes"
+        );
+        let id = core.world.spawn_named("Probe");
+        core.world
+            .insert(
+                id,
+                ember_runtime::core::render_features::ReflectionProbe::default(),
+            )
+            .unwrap();
+        assert!(Command::BakeReflectionProbes.enabled(&core));
+        let before = core.probe_bake_generation();
+        run(Command::BakeReflectionProbes, &ctx, &mut core, &mut ui);
+        assert_eq!(core.probe_bake_generation(), before + 1);
     }
 
     #[test]

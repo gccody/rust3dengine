@@ -102,6 +102,11 @@ pub(crate) struct Targets {
     /// Tonemapped image (sRGB encoded) consumed by FXAA.
     pub ldr_view: wgpu::TextureView,
     pub fxaa_group: wgpu::BindGroup,
+    /// Depth-of-field output (HDR), read by the tonemap pass when the effect is on.
+    pub dof_view: wgpu::TextureView,
+    pub dof_group: wgpu::BindGroup,
+    /// The resolved scene depth for soft particles (group 3 of the particle pipelines).
+    pub particle_depth_group: wgpu::BindGroup,
 }
 
 /// Shared buffers and views referenced by size-dependent bind groups.
@@ -110,6 +115,7 @@ pub(crate) struct TargetBuffers<'a> {
     pub bloom: &'a wgpu::Buffer,
     pub exposure_params: &'a wgpu::Buffer,
     pub exposure_state: &'a wgpu::Buffer,
+    pub dof: &'a wgpu::Buffer,
 }
 
 impl Targets {
@@ -254,10 +260,40 @@ impl Targets {
             ],
         );
 
+        let dof_view = view(&target(
+            device,
+            "depth of field target",
+            size,
+            HDR_FORMAT,
+            1,
+            1,
+        ));
+        let dof_group = bind_group(
+            device,
+            "depth of field bind group",
+            &pipelines.dof_layout,
+            &[
+                wgpu::BindingResource::TextureView(&hdr),
+                wgpu::BindingResource::TextureView(&depth),
+                buffers.dof.as_entire_binding(),
+            ],
+        );
+        let particle_depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle depth bind group"),
+            layout: &pipelines.particle_depth_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&depth),
+            }],
+        });
+
         Self {
             width,
             height,
             samples,
+            dof_view,
+            dof_group,
+            particle_depth_group,
             depth_view: depth,
             normal_view: normal,
             hdr_view: hdr,

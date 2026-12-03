@@ -137,6 +137,16 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 (`scene.get` / `scene.set_settings`, `environment.fog`, `environment.grading`,
 ...); spot lights are the `spot_light` component.
 
+Stylised materials (`material.stylized`: toon bands, rim light, outlines), camera
+depth of field (`camera.depth_of_field`), reflection probes (`reflection_probe`)
+and post-process volumes (`post_process_volume`) are component data, authored with
+`entity.create` / `component.patch`. Probes capture themselves when they appear or
+move; `render.bake_probes` recaptures them all after the surroundings changed.
+Color gradings start from built-in presets (`render.grading_presets`), are applied
+to the scene, a volume or a camera with `render.apply_grading`, and are saved and
+reused as `.grading.ron` profiles (`render.save_grading`, then
+`render.apply_grading` with `profile`).
+
 ## Particles and level of detail
 
 Particle emitters (`particle_emitter`) and LOD setups (`lod`) are components, so
@@ -374,3 +384,8 @@ as one undo step.
 | `particles.preview` | `enabled?: bool, step?: float (seconds, at most 10)` | Edit-mode preview: turn the real-time preview on or off (off removes previewed particles) and/or advance it by `step` seconds in 1/60 s frames. A step pauses the real-time preview until `enabled: true`, so consecutive steps are reproducible. Returns `{frames}` plus the `particles.info` fields. |
 | `lod.info` | `id: int` | `{id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, force_level (authored), preview_level (editor override), camera_distance}`. |
 | `lod.preview` | `id: int, level: int\|null` | Draw one level (0 = the mesh renderer's mesh) in the editor's views and screenshots, or `null` for automatic selection. A transient editor override: `force_level` is untouched, nothing is saved or undoable, and opening another scene clears it. Returns `lod.info`. |
+| `render.bake_probes` | — | Recapture every reflection probe of the shown world in the editor's renderers (viewport and screenshots) on their next frame, after the surroundings changed. Probes also capture by themselves when they appear or move. Returns `{probes, generation}` (active probes, bake request count). |
+| `render.grading_presets` | — | The built-in color grading presets: `{presets: [{name, grading}]}`. |
+| `render.grading` | `id?: int` | A color grading: the scene's, or with `id` that entity's `post_process_volume` grading (else its camera grading). Returns `{grading}`. |
+| `render.apply_grading` | `preset?: string, profile?: string, grading?: object, id?: int` | Set a color grading from exactly one of a preset name, a saved `.grading.ron` profile or a grading object (missing fields are neutral) on the scene, or with `id` on that entity's `post_process_volume` (else its camera, turning `override_grading` on). One undo step. Returns `{grading}`. |
+| `render.save_grading` | `path: string (.grading.ron), id?: int` | Save the scene's (or the entity's) color grading as a profile file, written atomically. Returns `{path}`. |

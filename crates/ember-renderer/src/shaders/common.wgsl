@@ -29,6 +29,12 @@ struct DrawData {
     // Deformed draws: x first joint matrix, y joint count (0: not skinned), z first morph
     // weight, w morph target count (0: not morphed).
     deform: vec4<u32>,
+    // Toon shading: x bands (0 = PBR), y band smoothness, z highlight strength.
+    toon: vec4<f32>,
+    // Rim light: rgb color * strength, w falloff power.
+    rim: vec4<f32>,
+    // Outline: rgb color, w width in pixels (0 = none).
+    outline: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;

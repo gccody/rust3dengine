@@ -19,6 +19,11 @@ pub(crate) const BRDF_LUT_SIZE: u32 = 256;
 const MAX_PREFILTER_SIZE: u32 = 256;
 /// Maximum number of roughness levels in the prefiltered cubemap.
 const MAX_PREFILTER_MIPS: u32 = 6;
+/// Prefiltered cubemap size of reflection probes: fixed, so every probe fits a slot of the
+/// probe atlas (a cube array) and shares its roughness-to-mip mapping.
+pub(crate) const PROBE_PREFILTER_SIZE: u32 = 128;
+/// Prefiltered mip count of reflection probes (128 down to 4 texels).
+pub(crate) const PROBE_PREFILTER_MIPS: u32 = 6;
 /// GGX samples per texel for prefiltering.
 const PREFILTER_SAMPLES: u32 = 512;
 
@@ -56,6 +61,9 @@ pub(crate) struct Environment {
     pub prefiltered_view: wgpu::TextureView,
     /// Number of mips in the prefiltered cubemap (roughness = mip / (count - 1)).
     pub prefiltered_mips: u32,
+    /// The textures behind the views (copied into the probe atlas).
+    pub irradiance_texture: wgpu::Texture,
+    pub prefiltered_texture: wgpu::Texture,
 }
 
 /// Pipelines for environment processing plus the shared BRDF LUT.
@@ -84,7 +92,9 @@ fn cube_texture(device: &wgpu::Device, label: &str, size: u32, mips: u32) -> wgp
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: HDR_FORMAT,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
@@ -281,6 +291,36 @@ impl IblGenerator {
         equirect: &RgbaF32Image,
         options: &EnvironmentOptions,
     ) -> Result<Environment, RenderError> {
+        self.generate_sized(device, queue, equirect, options, None)
+    }
+
+    /// Like [`Self::generate`], with the prefiltered cubemap of a reflection probe
+    /// ([`PROBE_PREFILTER_SIZE`], [`PROBE_PREFILTER_MIPS`]).
+    pub(crate) fn generate_probe(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        equirect: &RgbaF32Image,
+    ) -> Result<Environment, RenderError> {
+        self.generate_sized(
+            device,
+            queue,
+            equirect,
+            &EnvironmentOptions::default(),
+            Some((PROBE_PREFILTER_SIZE, PROBE_PREFILTER_MIPS)),
+        )
+    }
+
+    /// Environment processing; `prefilter` fixes the prefiltered cubemap's `(size, mips)`
+    /// instead of deriving them from the source.
+    fn generate_sized(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        equirect: &RgbaF32Image,
+        options: &EnvironmentOptions,
+        prefilter: Option<(u32, u32)>,
+    ) -> Result<Environment, RenderError> {
         let max_radiance = if options.max_radiance.is_finite() && options.max_radiance > 0.0 {
             options.max_radiance.min(65504.0)
         } else {
@@ -337,9 +377,11 @@ impl IblGenerator {
         let env_mips = mip_count(env_size, env_size);
         let env = cube_texture(device, "environment cubemap", env_size, env_mips);
         let irradiance = cube_texture(device, "irradiance cubemap", IRRADIANCE_SIZE, 1);
-        let prefilter_size = env_size.min(MAX_PREFILTER_SIZE);
-        let prefiltered_mips = (mip_count(prefilter_size, prefilter_size).saturating_sub(2))
-            .clamp(1, MAX_PREFILTER_MIPS);
+        let (prefilter_size, prefiltered_mips) = prefilter.unwrap_or_else(|| {
+            let size = env_size.min(MAX_PREFILTER_SIZE);
+            let mips = (mip_count(size, size).saturating_sub(2)).clamp(1, MAX_PREFILTER_MIPS);
+            (size, mips)
+        });
         let prefiltered = cube_texture(
             device,
             "prefiltered cubemap",
@@ -463,6 +505,8 @@ impl IblGenerator {
             irradiance_view: cube_view(&irradiance),
             prefiltered_view: cube_view(&prefiltered),
             prefiltered_mips,
+            irradiance_texture: irradiance,
+            prefiltered_texture: prefiltered,
         })
     }
 }
