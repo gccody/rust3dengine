@@ -11,8 +11,16 @@
 //! even that choice never throws the editor's version away: one undo brings
 //! it back. The comparison is by entity, named the way the hierarchy names
 //! them, which is what people can act on.
+//!
+//! Detecting a change is by content hash, never by modification time
+//! alone: a file can change without its time moving (coarse timestamps,
+//! tools that restore times), and a time can move without a change (a
+//! `touch`, a checkout of the same version). Polling hashes the file only
+//! when its time or size differs from the last hash taken, so a large
+//! scene is not read every second; saving always hashes it afresh.
 
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use ember_runtime::core::EntityId;
 use ember_runtime::core::assets::AssetSource;
@@ -20,8 +28,18 @@ use ember_runtime::core::scene::{EntityRecord, Prefab, SceneFile};
 use serde::Serialize;
 
 use super::prefabs::prefab_error;
-use super::{EditorCore, EditorError, EditorResult, invalid};
-use crate::history::{Change, Snapshot};
+use super::{EditorCore, EditorError, EditorResult, content_hash, invalid};
+use crate::history::{Change, DocState, Snapshot};
+
+/// The last hash taken of the open document's file, and the file's path,
+/// modification time and size at the time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiskProbe {
+    path: String,
+    modified: Option<SystemTime>,
+    len: u64,
+    hash: u64,
+}
 
 /// Most entity names listed per group of [`DiskDiff`].
 const MAX_LISTED: usize = 50;
@@ -45,6 +63,11 @@ pub struct DiskDiff {
     pub settings_differ: bool,
     /// Entities beyond the listed ones (each list holds at most 50 names).
     pub more: usize,
+    /// The document's name or the file's leading comments differ.
+    pub details_differ: bool,
+    /// The saved text differs at all (also when only formatting or
+    /// comments do).
+    pub text_differs: bool,
 }
 
 impl DiskDiff {
@@ -99,6 +122,120 @@ fn compare(disk: &[EntityRecord], mine: &[EntityRecord], diff: &mut DiskDiff) {
 }
 
 impl EditorCore {
+    /// Content hash of the open document's file now (`Ok(None)`: there is
+    /// no file). With `fresh` the file is always read; otherwise the last
+    /// hash is reused while the file's modification time and size are
+    /// unchanged.
+    fn disk_hash(&self, fresh: bool) -> std::io::Result<Option<u64>> {
+        let full = self
+            .assets
+            .full_path(&self.scene_path)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let meta = match std::fs::metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let (modified, len) = (meta.modified().ok(), meta.len());
+        if !fresh
+            && let Some(p) = self.disk_probe.borrow().as_ref()
+            && p.path == self.scene_path
+            && p.modified == modified
+            && p.len == len
+            && modified.is_some()
+        {
+            return Ok(Some(p.hash));
+        }
+        let hash = content_hash(&std::fs::read(&full)?);
+        *self.disk_probe.borrow_mut() = Some(DiskProbe {
+            path: self.scene_path.clone(),
+            modified,
+            len,
+            hash,
+        });
+        Ok(Some(hash))
+    }
+
+    /// Content hash of the open document's file now (`None`: no file, or
+    /// it cannot be read), cheap while the file is unchanged.
+    pub fn scene_file_hash(&self) -> Option<u64> {
+        self.disk_hash(false).ok().flatten()
+    }
+
+    /// Records the open document's file as the editor last saw it, the
+    /// reference for [`EditorCore::scene_changed_on_disk`].
+    pub(crate) fn remember_scene_on_disk(&mut self) {
+        self.scene_hash = self.disk_hash(true).ok().flatten();
+    }
+
+    /// Has the open document's file (the scene, or the prefab open for
+    /// editing) been changed on disk by something other than this editor
+    /// since it was opened or saved? Only a change of contents counts: a
+    /// newer modification time with the same bytes (a `touch`, a checkout of
+    /// the same version) is not a change. A deleted file is not one either
+    /// (saving recreates it).
+    ///
+    /// A file the editor never saw (a new scene saved over an existing
+    /// file) counts as changed, and so does a recovered document whose file
+    /// no longer has the contents the recovered version was based on.
+    ///
+    /// This is the cheap check for polling (see the module docs): a file
+    /// that cannot be read is not reported here; saving checks thoroughly
+    /// ([`EditorCore::check_unchanged_on_disk`]).
+    pub fn scene_changed_on_disk(&self) -> bool {
+        match self.disk_hash(false) {
+            Ok(Some(hash)) => self.scene_hash != Some(hash),
+            Ok(None) | Err(_) => false,
+        }
+    }
+
+    /// The check before saving over the open document's file: reads and
+    /// hashes the file whatever its time says, and refuses with
+    /// [`EditorError::Conflict`] when it changed (or with an I/O error when
+    /// it cannot be read, since then nobody knows what saving would
+    /// replace).
+    pub(crate) fn check_unchanged_on_disk(&self) -> EditorResult<()> {
+        match self.disk_hash(true) {
+            Ok(None) => Ok(()),
+            Ok(Some(hash)) if self.scene_hash == Some(hash) => Ok(()),
+            Ok(Some(_)) => Err(self.disk_conflict()),
+            Err(e) => Err(EditorError::Io(format!(
+                "{}: cannot read the file to check it for outside changes: {e}",
+                self.scene_path
+            ))),
+        }
+    }
+
+    /// The open document's name, leading comments and prefab root.
+    pub(crate) fn doc_state(&self) -> DocState {
+        match &self.prefab_mode {
+            Some(mode) => DocState {
+                name: self.scene_name.clone(),
+                header: mode.header.clone(),
+                root: Some(mode.root),
+            },
+            None => DocState {
+                name: self.scene_name.clone(),
+                header: self.scene_header.clone(),
+                root: None,
+            },
+        }
+    }
+
+    /// Applies a [`DocState`] (from an undo/redo step).
+    pub(crate) fn set_doc_state(&mut self, doc: DocState) {
+        self.scene_name = doc.name;
+        match &mut self.prefab_mode {
+            Some(mode) => {
+                mode.header = doc.header;
+                if let Some(root) = doc.root {
+                    mode.root = root;
+                }
+            }
+            None => self.scene_header = doc.header,
+        }
+    }
+
     /// Compares the open document (scene, or prefab open for editing) with
     /// its file on disk, entity by entity.
     pub fn disk_diff(&mut self) -> EditorResult<DiskDiff> {
@@ -114,16 +251,19 @@ impl EditorCore {
             unsaved: self.dirty,
             ..DiskDiff::default()
         };
+        let (_, mine_text, _) = self.document_text()?;
+        diff.text_differs = mine_text != text;
         if self.prefab_mode.is_some() {
             let disk = Prefab::from_ron(&text).map_err(|e| invalid(format!("{path}: {e}")))?;
-            let (_, mine, _) = self.document_text()?;
-            let mine = Prefab::from_ron(&mine).map_err(|e| invalid(e.to_string()))?;
+            let mine = Prefab::from_ron(&mine_text).map_err(|e| invalid(e.to_string()))?;
             compare(&disk.entities, &mine.entities, &mut diff);
+            diff.details_differ = disk.header != mine.header;
         } else {
             let disk = SceneFile::from_ron(&text).map_err(|e| invalid(format!("{path}: {e}")))?;
-            let mine = self.scene_document();
+            let mine = SceneFile::from_ron(&mine_text).map_err(|e| invalid(e.to_string()))?;
             compare(&disk.entities, &mine.entities, &mut diff);
             diff.settings_differ = disk.settings != mine.settings;
+            diff.details_differ = disk.name != mine.name || disk.header != mine.header;
         }
         Ok(diff)
     }
@@ -139,7 +279,8 @@ impl EditorCore {
         }
         self.end_edit();
         let path = self.scene_path.clone();
-        let (world, settings, root) = if self.prefab_mode.is_some() {
+        let doc_before = self.doc_state();
+        let (world, settings, doc_after) = if self.prefab_mode.is_some() {
             self.prefabs.invalidate(&path);
             // The waiting scene's instances follow the file when it returns.
             self.note_prefabs_written(std::iter::once(path.as_str()));
@@ -147,7 +288,17 @@ impl EditorCore {
             for w in warnings.into_iter().chain(self.prefabs.take_warnings()) {
                 self.log.warn("editor", format!("{path}: {w}"));
             }
-            (world, self.settings.clone(), Some(root))
+            let header = self
+                .prefabs
+                .load(&path)
+                .map(|p| p.header.clone())
+                .unwrap_or_default();
+            let doc = DocState {
+                name: world.name(root),
+                header,
+                root: Some(root),
+            };
+            (world, self.settings.clone(), doc)
         } else {
             let text = ember_runtime::core::scene::read_scene_text(self.assets.as_ref(), &path)
                 .map_err(|e| EditorError::Io(format!("{path}: {e}")))?;
@@ -164,24 +315,25 @@ impl EditorCore {
             for w in warnings.into_iter().chain(self.prefabs.take_warnings()) {
                 self.log.warn("editor", format!("{path}: {w}"));
             }
-            self.scene_name = scene.name.clone();
-            self.scene_header = scene.header.clone();
-            (world, scene.settings, None)
+            let doc = DocState {
+                name: scene.name.clone(),
+                header: scene.header.clone(),
+                root: None,
+            };
+            (world, scene.settings, doc)
         };
-        if let (Some(mode), Some(root)) = (&mut self.prefab_mode, root)
-            && mode.root != root
-        {
-            // The file's prefab has another root entity: the edited world
-            // cannot be diffed against it, so this reload starts over.
-            mode.root = root;
-            self.history.clear();
-        }
+        // One step for everything the file brings: entities, settings, the
+        // name and comments and (for a prefab) its root, which can be
+        // another entity now. Undo brings all of the editor's version back.
         let before = Snapshot::capture(&self.world, &self.settings);
         let after = Snapshot::capture(&world, &settings);
         self.world = world;
         self.settings = settings;
+        self.set_doc_state(doc_after.clone());
         self.world.update_global_transforms();
-        if let Some(change) = Change::diff("Reload from disk", &before, &after) {
+        if let Some(change) =
+            Change::diff_with_doc("Reload from disk", &before, &after, doc_before, doc_after)
+        {
             self.history.push(change);
         }
         self.history.mark_saved();

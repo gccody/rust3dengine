@@ -706,6 +706,10 @@ impl App {
     fn check_disk(&mut self) {
         script_editor::sync_with_disk(&mut self.core, &mut self.ui);
         data_safety::check_disk(&mut self.core, &mut self.ui);
+        // Script buffers a `recovery.restore` call brought back.
+        if self.core.has_restored_scripts() {
+            data_safety::open_restored_scripts(&mut self.core, &mut self.ui);
+        }
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
@@ -1200,14 +1204,9 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     save_session(&app.core, &app.ui);
     save_prefs(&app.ui.prefs);
     remove_session(&project_dir);
-    if app.core.has_unsaved_changes() {
-        // Not confirmed by the user (e.g. editor.quit over RPC): keep a
-        // recovery copy for the next start.
-        log::warn!("exiting with unsaved scene changes");
-        data_safety::autosave(&mut app.core, &mut app.ui);
-    } else if script_editor::dirty_scripts(&app.ui).is_empty() {
-        app.core.clear_recovery();
-    }
+    // Unsaved work the user did not discard (a quit over RPC, say) keeps a
+    // recovery copy for the next start.
+    data_safety::exit_recovery(&mut app.core, &mut app.ui);
     if let Some(e) = app.error {
         return Err(e);
     }

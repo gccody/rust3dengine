@@ -759,6 +759,18 @@ pub fn handle_shortcuts(
                     fire.push(cmd);
                 }
             }
+            // Ctrl+V pastes what the system clipboard holds: entities
+            // (copied here, or in another editor) replace the internal
+            // clipboard; anything else (text copied elsewhere since) is
+            // not mistaken for the entities copied before it.
+            if let Some(system) = paste_event_text(&i.events) {
+                if crate::core::is_entity_clipboard(system) {
+                    ui.clipboard = Some(system.to_string());
+                } else {
+                    fire.retain(|c| *c != Command::Paste);
+                    ui.status("The clipboard holds no entities to paste");
+                }
+            }
         }
     });
     for cmd in fire {
@@ -816,6 +828,14 @@ pub fn shortcut_order() -> Vec<(Command, KeyboardShortcut, bool)> {
         )
     });
     order
+}
+
+/// The text of the frame's paste event (Ctrl+V), if any.
+pub fn paste_event_text(events: &[egui::Event]) -> Option<&str> {
+    events.iter().find_map(|e| match e {
+        egui::Event::Paste(t) => Some(t.as_str()),
+        _ => None,
+    })
 }
 
 /// Editor commands for the clipboard events of a frame (`Copy`, `Cut`,
@@ -926,14 +946,15 @@ pub fn request(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
     }
 }
 
-/// Drops unsaved scene and prefab changes (the user chose "Don't save"):
-/// a prefab open for editing is closed without saving and the scene is
-/// marked clean, so nothing asks again.
+/// Prepares for the action the user chose "Don't save" for: a prefab open
+/// for editing is closed without saving. The scene is left as it is, still
+/// marked unsaved: the action replaces it (opening another scene, starting
+/// a new one, switching projects), and if that fails or is cancelled the
+/// unsaved work is still there and still protected.
 pub fn discard_changes(core: &mut EditorCore) {
     if core.prefab_mode().is_some() {
         let _ = core.close_prefab(false);
     }
-    core.dirty = false;
 }
 
 /// Performs a pending action without asking.
@@ -964,7 +985,11 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
                     discard_changes(core);
                     ui.actions.push(Action::Quit);
                 }
-                Err(e) => ui.error(format!("cannot start the editor: {e}")),
+                Err(e) => {
+                    // This editor stays: what it discarded is unsaved again.
+                    ui.safety.discarded = false;
+                    ui.error(format!("cannot start the editor: {e}"));
+                }
             }
         }
         PendingAction::NewScene => {
@@ -972,6 +997,8 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
                 name: "New Scene".into(),
             })
         }
+        // "Don't save" already closed it (see `discard_changes`).
+        PendingAction::ClosePrefab if core.prefab_mode().is_none() => ui.prefab.invalidate(),
         PendingAction::ClosePrefab => super::prefab_ui::close(core, ui, false),
     }
 }
@@ -1865,6 +1892,32 @@ mod tests {
             vec![Command::Copy, Command::Cut, Command::Paste]
         );
         assert!(clipboard_commands(&[egui::Event::Text("c".into())]).is_empty());
+    }
+
+    #[test]
+    fn ctrl_v_pastes_only_entities_from_the_system_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let id = core.create_entity("Crate", None, None).unwrap();
+        let copied = core.copy_entities(&[id]).unwrap();
+        let evs = [egui::Event::Paste(copied.clone())];
+        assert_eq!(paste_event_text(&evs), Some(copied.as_str()));
+        assert!(crate::core::is_entity_clipboard(&copied));
+        // Text copied in another program since is not the entities.
+        assert!(!crate::core::is_entity_clipboard("hello from a browser"));
+        assert_eq!(paste_event_text(&[egui::Event::Copy]), None);
+    }
+
+    #[test]
+    fn dont_save_keeps_the_scene_marked_unsaved_until_it_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.create_entity("Unsaved", None, None).unwrap();
+        discard_changes(&mut core);
+        // If the action that follows fails or is cancelled, the work is
+        // still protected.
+        assert!(core.dirty);
+        assert!(core.has_unsaved_changes());
     }
 
     #[test]

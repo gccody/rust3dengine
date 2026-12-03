@@ -280,8 +280,9 @@ pub fn run_headless(mut core: EditorCore, port: u16, auth: bool, gpu: bool) -> s
             }
         }
     }
-    // Unsaved work at exit keeps its recovery copy for the next start.
-    if core.has_unsaved_changes() {
+    // Unsaved work at exit (restored script buffers nobody saved included)
+    // keeps its recovery copy for the next start.
+    if core.has_unsaved_changes() || core.has_restored_scripts() {
         if let Err(e) = core.autosave(&[]) {
             log::warn!("autosave failed: {e}");
         }

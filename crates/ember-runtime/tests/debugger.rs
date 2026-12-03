@@ -367,6 +367,38 @@ fn on_update(dt: float) {
 }
 
 #[test]
+fn a_fix_that_does_not_compile_is_reported_when_the_game_continues() {
+    use ember_runtime::core::assets::FsAssetSource;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("h.spk"), COUNTER).unwrap();
+    let (sc, ids) = scene(1, "h.spk");
+    let mut s = Simulation::new(
+        &sc,
+        Arc::new(FsAssetSource::new(dir.path())),
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    s.set_breakpoints("h.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    // Another program saves a version that does not compile.
+    std::fs::write(
+        dir.path().join("h.spk"),
+        "fn on_update(dt: float) {\n    n += \n}\n",
+    )
+    .unwrap();
+    s.set_breakpoints("h.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    let errs = errors(&s);
+    assert!(
+        errs.iter().any(|e| e.contains("h.spk was not reloaded")),
+        "{errs:?}"
+    );
+    assert!(int(&s, ids[0], "n") >= 1, "the old version kept running");
+}
+
+#[test]
 fn editor_actions_while_paused_run_to_completion() {
     let src = "export var n: int = 0
 fn on_update(dt: float) {

@@ -12,6 +12,15 @@
 //! belongs to a session that ended without cleaning up, which is exactly a
 //! crash; the next editor offers to restore it. Clean exits and saves
 //! remove the session's copies, so nothing is offered after a normal day.
+//! On a file system without locks the session instead touches a
+//! `heartbeat` file with every autosave, and counts as running while that
+//! file is recent. A session folder is prepared (lock taken) under a
+//! temporary name and renamed into place, so another editor never sees a
+//! folder of a running session without its lock.
+//!
+//! The copies are named by their content and the manifest is written last
+//! (atomically), so a crash in the middle of an autosave leaves the
+//! previous manifest pointing at files that still exist.
 //!
 //! What a restore brings back:
 //! * the scene opens at its own path as an *unsaved* document that still
@@ -20,8 +29,11 @@
 //!   [`EditorCore::scene_changed_on_disk`]);
 //! * prefabs (and any further scene) are written next to their file as
 //!   `name (recovered).prefab.ron`, never over it;
-//! * script buffers are handed back to the caller (the GUI opens them as
-//!   unsaved tabs).
+//! * script buffers are handed back to the caller and kept by the editor
+//!   until a front end takes them ([`EditorCore::take_restored_scripts`];
+//!   the GUI opens them as unsaved tabs) or the script is saved, and every
+//!   autosave copies them meanwhile, so they cannot be lost between the
+//!   restore and a front end picking them up.
 //!
 //! Every file is written with [`atomic_write`], so a crash during an
 //! autosave leaves the previous copy intact. The folder is tool state like
@@ -56,6 +68,14 @@ const MAX_ENTRIES: usize = 256;
 const MANIFEST: &str = "manifest.json";
 /// The lock file's name.
 const LOCK: &str = "lock";
+/// The heartbeat file of a session on a file system without locks.
+const HEARTBEAT: &str = "heartbeat";
+/// A heartbeat older than this belongs to a session that is gone.
+const HEARTBEAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// Prefix of a session folder that is still being prepared.
+const STARTING: &str = "starting-";
+/// A folder still "starting" after this long was left by a crash.
+const STARTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// What kind of document a recovery copy is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,8 +156,10 @@ pub struct RestoreReport {
 struct OwnSession {
     id: String,
     dir: PathBuf,
-    /// Held locked while the session runs (see the module docs).
-    _lock: File,
+    /// Held locked while the session runs (see the module docs); `None`
+    /// on a file system without locks, where the session keeps a
+    /// heartbeat instead.
+    lock: Option<File>,
     /// Fingerprint of the last copies written (identical autosaves are
     /// skipped).
     written: Option<u64>,
@@ -150,9 +172,18 @@ pub(crate) struct RecoveryState {
     /// The script buffers of the last autosave, kept when a save refreshes
     /// the copies.
     scripts: Vec<UnsavedScript>,
+    /// Script buffers brought back by a restore that no front end took yet
+    /// (see [`EditorCore::take_restored_scripts`]).
+    restored: Vec<UnsavedScript>,
+    /// The documents of the last autosave and the state they were made
+    /// from, reused while the document did not change.
+    documents: Option<(u64, Vec<Doc>)>,
+    /// Script buffers that could not be copied, each reported once.
+    refused: BTreeSet<String>,
 }
 
 /// A document to copy.
+#[derive(Clone, Debug)]
 struct Doc {
     kind: RecoveredKind,
     path: String,
@@ -186,13 +217,46 @@ fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
-/// Is the session in `dir` still running (its lock is held)?
-fn session_alive(dir: &Path) -> bool {
+/// What probing a session's lock found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockProbe {
+    /// Another process holds it.
+    Held,
+    /// It could be taken: nobody holds it.
+    Free,
+    /// No lock file, or locks do not work here.
+    Unknown,
+}
+
+/// Is a session running, given its lock and the age of its heartbeat?
+fn alive(lock: LockProbe, heartbeat_age: Option<std::time::Duration>) -> bool {
+    lock == LockProbe::Held || heartbeat_age.is_some_and(|age| age < HEARTBEAT_TIMEOUT)
+}
+
+fn probe_lock(dir: &Path) -> LockProbe {
     match File::options().read(true).write(true).open(dir.join(LOCK)) {
-        Ok(f) => f.try_lock().is_err(),
-        // No lock file: an incomplete folder, not a running session.
-        Err(_) => false,
+        Ok(f) => match f.try_lock() {
+            Ok(()) => LockProbe::Free,
+            Err(std::fs::TryLockError::WouldBlock) => LockProbe::Held,
+            Err(std::fs::TryLockError::Error(_)) => LockProbe::Unknown,
+        },
+        Err(_) => LockProbe::Unknown,
     }
+}
+
+/// Time since a file was last modified (`None`: no such file).
+fn file_age(path: &Path) -> Option<std::time::Duration> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(
+        SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default(),
+    )
+}
+
+/// Is the session in `dir` still running (see the module docs)?
+fn session_alive(dir: &Path) -> bool {
+    alive(probe_lock(dir), file_age(&dir.join(HEARTBEAT)))
 }
 
 fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
@@ -237,11 +301,69 @@ impl EditorCore {
     }
 
     /// Writes recovery copies of everything unsaved: the open scene or
-    /// prefab, the scene waiting behind a prefab, and the given script
-    /// buffers (the GUI's unsaved tabs). With nothing unsaved the session's
-    /// copies are removed. Never touches the documents' own files. Returns
-    /// the number of documents copied.
+    /// prefab, the scene waiting behind a prefab, the given script buffers
+    /// (the GUI's unsaved tabs) and restored buffers no front end took
+    /// yet. With nothing unsaved the session's copies are removed. Never
+    /// touches the documents' own files. A scene that did not change since
+    /// the last autosave is not serialized again. A script buffer that
+    /// cannot be copied (not a script path, too large) is skipped with a
+    /// warning; the rest is still copied. Returns the number of documents
+    /// copied.
     pub fn autosave(&mut self, scripts: &[UnsavedScript]) -> EditorResult<usize> {
+        let key = self.document_key();
+        let mut docs = match &self.recovery.documents {
+            Some((k, docs)) if *k == key => docs.clone(),
+            _ => {
+                let docs = self.unsaved_documents_for_recovery()?;
+                self.recovery.documents = Some((key, docs.clone()));
+                docs
+            }
+        };
+        let mut kept: Vec<UnsavedScript> = Vec::new();
+        let restored = self
+            .recovery
+            .restored
+            .iter()
+            .filter(|r| !scripts.iter().any(|s| s.path == r.path))
+            .cloned()
+            .collect::<Vec<_>>();
+        for s in scripts.iter().chain(&restored) {
+            if docs.len() >= MAX_ENTRIES {
+                break;
+            }
+            let path = match normalize_path(&s.path) {
+                Ok(p) if p.ends_with(".spk") && s.text.len() as u64 <= MAX_DOCUMENT_BYTES => p,
+                _ => {
+                    if self.recovery.refused.insert(s.path.clone()) {
+                        self.log.warn(
+                            "editor",
+                            format!(
+                                "autosave skipped `{}`: not a script buffer it can copy",
+                                s.path
+                            ),
+                        );
+                    }
+                    continue;
+                }
+            };
+            docs.push(Doc {
+                kind: RecoveredKind::Script,
+                path: path.clone(),
+                base_hash: s.base_hash,
+                text: s.text.clone(),
+            });
+            if scripts.iter().any(|c| c.path == s.path) {
+                kept.push(UnsavedScript { path, ..s.clone() });
+            }
+        }
+        self.recovery.scripts = kept;
+        self.write_recovery(&docs)?;
+        Ok(docs.len())
+    }
+
+    /// The open document and the scene waiting behind a prefab, when they
+    /// have unsaved changes, as recovery copies.
+    fn unsaved_documents_for_recovery(&mut self) -> EditorResult<Vec<Doc>> {
         let mut docs = Vec::new();
         if self.dirty {
             let (path, text, base_hash) = self.document_text()?;
@@ -265,25 +387,26 @@ impl EditorCore {
                 text,
             });
         }
-        let mut kept = Vec::new();
-        for s in scripts.iter().take(MAX_ENTRIES.saturating_sub(docs.len())) {
-            let path = normalize_path(&s.path).map_err(|e| invalid(e.to_string()))?;
-            if !path.ends_with(".spk") || s.text.len() as u64 > MAX_DOCUMENT_BYTES {
-                return Err(invalid(format!(
-                    "`{path}` is not a script buffer to autosave"
-                )));
-            }
-            docs.push(Doc {
-                kind: RecoveredKind::Script,
-                path: path.clone(),
-                base_hash: s.base_hash,
-                text: s.text.clone(),
-            });
-            kept.push(UnsavedScript { path, ..s.clone() });
-        }
-        self.recovery.scripts = kept;
-        self.write_recovery(&docs)?;
-        Ok(docs.len())
+        Ok(docs)
+    }
+
+    /// Restored script buffers no front end took yet (see the module
+    /// docs). The GUI opens them as unsaved tabs; from then on they are its
+    /// buffers.
+    pub fn take_restored_scripts(&mut self) -> Vec<UnsavedScript> {
+        std::mem::take(&mut self.recovery.restored)
+    }
+
+    /// Are restored script buffers waiting for a front end (see
+    /// [`EditorCore::take_restored_scripts`])? Exiting then keeps their
+    /// recovery copies.
+    pub fn has_restored_scripts(&self) -> bool {
+        !self.recovery.restored.is_empty()
+    }
+
+    /// A script was saved: a restored buffer of it is no longer waiting.
+    pub(crate) fn script_saved(&mut self, path: &str) {
+        self.recovery.restored.retain(|s| s.path != path);
     }
 
     /// Rewrites the copies after a save: the saved document drops out, the
@@ -313,6 +436,16 @@ impl EditorCore {
             fingerprint.extend_from_slice(&content_hash(d.text.as_bytes()).to_le_bytes());
         }
         let fingerprint = content_hash(&fingerprint);
+        if let Some(own) = &self.recovery.own
+            && own.lock.is_none()
+        {
+            // No locks here: the heartbeat tells other editors this session
+            // is running.
+            let beat = own.dir.join(HEARTBEAT);
+            if let Err(e) = atomic_write(&beat, now_secs().to_string().as_bytes()) {
+                self.log.warn("editor", format!("{}: {e}", beat.display()));
+            }
+        }
         if self
             .recovery
             .own
@@ -330,14 +463,18 @@ impl EditorCore {
         };
         let io = |p: &Path, e: std::io::Error| EditorError::Io(format!("{}: {e}", p.display()));
         let mut entries = Vec::with_capacity(docs.len());
-        for (i, d) in docs.iter().enumerate() {
+        for d in docs {
             let ext = match d.kind {
                 RecoveredKind::Script => "spk",
                 RecoveredKind::Scene | RecoveredKind::Prefab => "ron",
             };
-            let file = format!("doc-{i}.{ext}");
+            // Named by content: the copies the current manifest names are
+            // never rewritten, only added to (see the module docs).
+            let file = format!("doc-{:016x}.{ext}", content_hash(d.text.as_bytes()));
             let full = own.dir.join(&file);
-            atomic_write(&full, d.text.as_bytes()).map_err(|e| io(&full, e))?;
+            if !full.is_file() {
+                atomic_write(&full, d.text.as_bytes()).map_err(|e| io(&full, e))?;
+            }
             entries.push(RecoveryEntry {
                 kind: d.kind,
                 path: d.path.clone(),
@@ -368,48 +505,93 @@ impl EditorCore {
         Ok(())
     }
 
+    /// Creates this session's folder: prepared under a temporary name with
+    /// its lock taken (or its heartbeat written, where locks do not work),
+    /// then renamed into place (see the module docs).
     fn start_session(&self) -> EditorResult<OwnSession> {
         let id = new_session_id();
-        let dir = self.recovery_root().join(&id);
-        let io = |e: std::io::Error| EditorError::Io(format!("{}: {e}", dir.display()));
-        std::fs::create_dir_all(&dir).map_err(io)?;
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(LOCK))
-            .map_err(io)?;
-        lock.try_lock()
-            .map_err(|e| EditorError::Io(format!("{}: cannot lock: {e}", dir.display())))?;
-        Ok(OwnSession {
-            id,
-            dir,
-            _lock: lock,
-            written: None,
-        })
+        let root = self.recovery_root();
+        let dir = root.join(&id);
+        let starting = root.join(format!("{STARTING}{id}"));
+        let io = |p: &Path, e: std::io::Error| EditorError::Io(format!("{}: {e}", p.display()));
+        std::fs::create_dir_all(&starting).map_err(|e| io(&starting, e))?;
+        let prepared = (|| {
+            let lock = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(starting.join(LOCK))
+                .map_err(|e| io(&starting, e))?;
+            let lock = match lock.try_lock() {
+                Ok(()) => Some(lock),
+                Err(std::fs::TryLockError::Error(_)) => {
+                    let beat = starting.join(HEARTBEAT);
+                    atomic_write(&beat, now_secs().to_string().as_bytes())
+                        .map_err(|e| io(&beat, e))?;
+                    None
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(EditorError::Io(format!(
+                        "{}: locked by another process",
+                        starting.display()
+                    )));
+                }
+            };
+            std::fs::rename(&starting, &dir).map_err(|e| io(&dir, e))?;
+            Ok(lock)
+        })();
+        match prepared {
+            Ok(lock) => Ok(OwnSession {
+                id,
+                dir,
+                lock,
+                written: None,
+            }),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&starting);
+                Err(e)
+            }
+        }
     }
 
     /// Removes crashed sessions beyond the newest
-    /// [`MAX_RECOVERY_SESSIONS`], and empty leftovers.
+    /// [`MAX_RECOVERY_SESSIONS`], empty leftovers, and folders a crash left
+    /// while they were being prepared.
     fn prune_recovery_sessions(&self) {
         let sessions = self.recovery_sessions();
         for s in sessions.iter().skip(MAX_RECOVERY_SESSIONS) {
             let _ = std::fs::remove_dir_all(self.recovery_root().join(&s.id));
+        }
+        let Ok(list) = std::fs::read_dir(self.recovery_root()) else {
+            return;
+        };
+        for entry in list.flatten() {
+            let dir = entry.path();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(STARTING)
+                && file_age(&dir).is_some_and(|age| age > STARTING_TIMEOUT)
+                && !session_alive(&dir)
+            {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 
     /// Removes this session's recovery copies (after a clean exit, or when
     /// the user chose to discard the unsaved changes).
     pub fn clear_recovery(&mut self) {
-        if let Some(own) = self.recovery.own.take()
-            && let Err(e) = std::fs::remove_dir_all(&own.dir)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            self.log.warn(
-                "editor",
-                format!("could not remove {}: {e}", own.dir.display()),
-            );
+        if let Some(mut own) = self.recovery.own.take() {
+            // Unlock first: some systems cannot delete a file held open.
+            drop(own.lock.take());
+            if let Err(e) = std::fs::remove_dir_all(&own.dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                self.log.warn(
+                    "editor",
+                    format!("could not remove {}: {e}", own.dir.display()),
+                );
+            }
         }
         self.recovery.scripts.clear();
         // Leave no empty `.ember/recovery` behind.
@@ -514,6 +696,12 @@ impl EditorCore {
             match entry.kind {
                 RecoveredKind::Script => {
                     let disk = self.assets.read(&path).ok().map(|b| content_hash(&b));
+                    self.recovery.restored.retain(|s| s.path != path);
+                    self.recovery.restored.push(UnsavedScript {
+                        path: path.clone(),
+                        text: text.clone(),
+                        base_hash: entry.base_hash,
+                    });
                     report.scripts.push(RecoveredScript {
                         changed_on_disk: disk != entry.base_hash,
                         path,
@@ -525,7 +713,6 @@ impl EditorCore {
                         Ok(()) => {
                             // Unsaved, and based on the version it was
                             // edited from: saving over a newer file asks.
-                            self.scene_mtime = None;
                             self.scene_hash = entry.base_hash;
                             self.history.mark_unsaved();
                             self.sync_dirty();
@@ -543,21 +730,10 @@ impl EditorCore {
             }
         }
         // The restored work is unsaved again: copy it into this session
-        // before the crashed one goes, so a second crash loses nothing.
-        let unsaved: Vec<UnsavedScript> = report
-            .scripts
-            .iter()
-            .map(|s| UnsavedScript {
-                path: s.path.clone(),
-                text: s.text.clone(),
-                base_hash: session
-                    .entries
-                    .iter()
-                    .find(|e| e.kind == RecoveredKind::Script && e.path == s.path)
-                    .and_then(|e| e.base_hash),
-            })
-            .collect();
-        if let Err(e) = self.autosave(&unsaved) {
+        // before the crashed one goes, so a second crash loses nothing
+        // (the restored scripts are kept until a front end takes them).
+        let scripts = self.recovery.scripts.clone();
+        if let Err(e) = self.autosave(&scripts) {
             self.log.warn(
                 "editor",
                 format!("kept recovery session {id}: could not autosave the restored work: {e}"),
@@ -623,6 +799,26 @@ mod tests {
             "main (recovered 3).scene.ron"
         );
         assert_eq!(recovered_name("a/b/notes", 1), "a/b/notes (recovered)");
+    }
+
+    #[test]
+    fn a_session_runs_while_its_lock_is_held_or_its_heartbeat_is_recent() {
+        use std::time::Duration;
+        assert!(alive(LockProbe::Held, None));
+        assert!(!alive(LockProbe::Free, None), "a free lock is a crash");
+        assert!(!alive(LockProbe::Unknown, None));
+        // Without working locks the heartbeat decides.
+        assert!(alive(LockProbe::Unknown, Some(Duration::from_secs(5))));
+        assert!(!alive(LockProbe::Unknown, Some(HEARTBEAT_TIMEOUT * 2)));
+        assert!(alive(LockProbe::Free, Some(Duration::from_secs(5))));
+    }
+
+    #[test]
+    fn a_folder_without_a_lock_but_with_a_fresh_heartbeat_is_running() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!session_alive(dir.path()));
+        std::fs::write(dir.path().join(HEARTBEAT), b"1").unwrap();
+        assert!(session_alive(dir.path()));
     }
 
     #[test]

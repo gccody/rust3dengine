@@ -11,7 +11,6 @@
 //! as an undoable step of that scene.
 
 use std::collections::BTreeSet;
-use std::time::SystemTime;
 
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, normalize_path};
 use ember_runtime::core::glam::Vec3;
@@ -35,7 +34,7 @@ pub(crate) struct PrefabMode {
     /// The prefab's root entity in the edited world.
     pub(crate) root: EntityId,
     /// The prefab file's leading comments.
-    header: String,
+    pub(crate) header: String,
     /// The scene, as it was when the prefab was opened.
     scene: StashedScene,
     /// Prefabs that changed on disk while the scene was waiting.
@@ -65,7 +64,6 @@ struct StashedScene {
     selection: Selection,
     history: History,
     dirty: bool,
-    mtime: Option<SystemTime>,
     /// Content hash of the scene file when the editor last saw it.
     hash: Option<u64>,
 }
@@ -589,6 +587,92 @@ impl EditorCore {
         Ok((self.scene_path.clone(), text, self.scene_hash))
     }
 
+    /// Identifies the state of the documents autosave copies (the open
+    /// document and the scene waiting behind a prefab): it changes with
+    /// every edit, undo, redo, save and reload (see
+    /// [`History::revision`]), so an autosave that finds it unchanged
+    /// reuses the copies it made last time instead of serializing again.
+    pub(crate) fn document_key(&self) -> u64 {
+        let mut b = Vec::new();
+        let mut put = |bytes: &[u8]| {
+            b.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            b.extend_from_slice(bytes);
+        };
+        put(&self.history.revision().to_le_bytes());
+        put(&[u8::from(self.dirty)]);
+        put(self.scene_path.as_bytes());
+        put(self.scene_name.as_bytes());
+        put(self.scene_header.as_bytes());
+        put(&self.scene_hash.unwrap_or(0).to_le_bytes());
+        if let Some(mode) = &self.prefab_mode {
+            put(mode.path.as_bytes());
+            put(&mode.root.0.to_le_bytes());
+            put(mode.header.as_bytes());
+            let s = &mode.scene;
+            put(s.path.as_bytes());
+            put(&s.history.revision().to_le_bytes());
+            put(&[u8::from(s.dirty)]);
+            put(&s.hash.unwrap_or(0).to_le_bytes());
+        }
+        super::content_hash(&b)
+    }
+
+    /// The path of the scene waiting behind a prefab open for editing.
+    pub(crate) fn waiting_scene_path(&self) -> Option<String> {
+        self.prefab_mode.as_ref().map(|m| m.scene.path.clone())
+    }
+
+    /// An asset moved from `from` to `to` while a prefab is open for
+    /// editing (a rename, or undoing one): the waiting scene's references
+    /// follow in memory, and in its file (`pairs` are the quoted spellings
+    /// to replace, see `rewrite_references_on_disk`). When the file held
+    /// the version the scene was based on, the scene now is based on the
+    /// rewritten file, so the rewrite is not taken for an outside change
+    /// and a clean scene stays clean. Returns the file's path if it was
+    /// rewritten.
+    pub(crate) fn waiting_scene_follows_rename(
+        &mut self,
+        from: &str,
+        to: &str,
+        pairs: &[(String, String)],
+    ) -> Option<String> {
+        let mode = self.prefab_mode.as_mut()?;
+        let stash = &mut mode.scene;
+        let in_memory =
+            super::remap_world_references(&mut stash.world, &mut stash.settings, from, to);
+        let mut written = None;
+        let mut failed = false;
+        if let Ok(bytes) = self.assets.read(&stash.path) {
+            let based_on_it = stash.hash == Some(super::content_hash(&bytes));
+            if let Some(new) = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|t| super::replace_references(t, pairs))
+            {
+                match write_project_file(&self.assets, &stash.path, new.as_bytes()) {
+                    Ok(()) => {
+                        if based_on_it {
+                            stash.hash = Some(super::content_hash(new.as_bytes()));
+                        }
+                        written = Some(stash.path.clone());
+                    }
+                    Err(e) => {
+                        failed = true;
+                        self.log.warn(
+                            "editor",
+                            format!("could not update references in {}: {e}", stash.path),
+                        );
+                    }
+                }
+            }
+        }
+        if in_memory && failed {
+            // The file keeps the old path: only saving the scene fixes it.
+            stash.dirty = true;
+            stash.history.mark_unsaved();
+        }
+        written
+    }
+
     /// The scene waiting behind a prefab open for editing, if it has
     /// unsaved changes, as [`EditorCore::document_text`] gives it.
     pub(crate) fn waiting_scene_text(
@@ -696,7 +780,6 @@ impl EditorCore {
             selection: std::mem::take(&mut self.selection),
             history: std::mem::replace(&mut self.history, History::new(256)),
             dirty: std::mem::replace(&mut self.dirty, false),
-            mtime: self.scene_mtime.take(),
             hash: self.scene_hash.take(),
         };
         self.selection.set(Some(root));
@@ -731,8 +814,8 @@ impl EditorCore {
         if self.prefab_mode.is_none() {
             return Err(EditorError::State("no prefab is open for editing".into()));
         }
-        if !overwrite && self.scene_changed_on_disk() {
-            return Err(self.disk_conflict());
+        if !overwrite {
+            self.check_unchanged_on_disk()?;
         }
         let Some(mode) = &mut self.prefab_mode else {
             return Err(EditorError::State("no prefab is open for editing".into()));
@@ -798,7 +881,6 @@ impl EditorCore {
         self.selection = s.selection;
         self.history = s.history;
         self.dirty = s.dirty;
-        self.scene_mtime = s.mtime;
         self.scene_hash = s.hash;
         self.pending = None;
         // Prefabs that changed while the scene waited (on disk, or written by

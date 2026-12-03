@@ -1,7 +1,9 @@
 //! Autosave and crash recovery: copies go to the recovery folder only, a
 //! crashed session is offered once, and restoring never overwrites a file.
 
-use super::recovery::{MAX_RECOVERY_SESSIONS, RECOVERY_DIR, RecoveredKind, UnsavedScript};
+use super::recovery::{
+    MAX_RECOVERY_SESSIONS, RECOVERY_DIR, RecoveredKind, RecoverySession, UnsavedScript,
+};
 use super::*;
 
 fn project() -> (tempfile::TempDir, EditorCore) {
@@ -183,15 +185,23 @@ fn script_buffers_come_back_to_the_caller() {
         "fn on_start() {\n}\n",
         "never written to the script itself"
     );
-    // Bad buffers are refused.
-    assert!(
+    // The buffer waits for a front end, and every autosave copies it
+    // meanwhile; a bad buffer is skipped, the rest is still copied.
+    assert!(core.has_restored_scripts());
+    assert_eq!(
         core.autosave(&[UnsavedScript {
             path: "../escape.spk".into(),
             text: String::new(),
             base_hash: None,
         }])
-        .is_err()
+        .unwrap(),
+        1
     );
+    let taken = core.take_restored_scripts();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].text, buffers[0].text);
+    assert_eq!(taken[0].base_hash, Some(saved));
+    assert!(!core.has_restored_scripts());
 }
 
 #[test]
@@ -227,11 +237,22 @@ fn identical_autosaves_do_not_rewrite_the_copies() {
     core.create_entity("A", None, None).unwrap();
     core.autosave(&[]).unwrap();
     let id = core.recovery_session_id().unwrap().to_string();
-    let copy = dir.path().join(RECOVERY_DIR).join(&id).join("doc-0.ron");
-    std::fs::write(&copy, b"marker").unwrap();
+    let session = dir.path().join(RECOVERY_DIR).join(&id);
+    let copy = || {
+        let m: RecoverySession =
+            serde_json::from_slice(&std::fs::read(session.join("manifest.json")).unwrap()).unwrap();
+        session.join(&m.entries[0].file)
+    };
+    let first = copy();
+    std::fs::write(&first, b"marker").unwrap();
     core.autosave(&[]).unwrap();
-    assert_eq!(std::fs::read(&copy).unwrap(), b"marker");
+    assert_eq!(std::fs::read(&first).unwrap(), b"marker");
     core.create_entity("B", None, None).unwrap();
     core.autosave(&[]).unwrap();
-    assert!(std::fs::read_to_string(&copy).unwrap().contains("\"B\""));
+    // A new copy under a new name, written before the manifest named it;
+    // the old one goes once nothing names it.
+    let second = copy();
+    assert_ne!(first, second);
+    assert!(std::fs::read_to_string(&second).unwrap().contains("\"B\""));
+    assert!(!first.exists());
 }

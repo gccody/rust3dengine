@@ -50,6 +50,9 @@ pub struct SafetyUi {
     pub autosave_error: Option<String>,
     /// Content hash of a changed file that could not be reloaded.
     pub failed_reload: Option<u64>,
+    /// The user chose "Don't save" for a quit: the recovery copies go at
+    /// exit, so the discarded work is not offered on the next start.
+    pub discarded: bool,
 }
 
 /// The relink picker's state.
@@ -82,11 +85,9 @@ pub fn check_disk(core: &mut EditorCore, ui: &mut UiState) {
         ui.safety.disk_hash = None;
         return;
     }
-    let disk_hash = core
-        .assets
-        .read(&core.scene_path)
-        .ok()
-        .map(|b| ember_runtime::core::pak::fnv1a64(&b));
+    // Cached by the core while the file's time and size stay the same: the
+    // banner does not hash the file again on every check.
+    let disk_hash = core.scene_file_hash();
     if !core.dirty {
         // A file that cannot be loaded (half written, broken) is reported
         // once per version, not on every check.
@@ -206,7 +207,17 @@ pub fn describe_diff(diff: &DiskDiff) -> Vec<String> {
         lines.push(format!("…and {} more", diff.more));
     }
     if lines.is_empty() {
-        lines.push("The entities and settings are the same.".to_string());
+        lines.push(if diff.details_differ {
+            "The entities and settings are the same; the scene name or the leading comments differ."
+                .to_string()
+        } else if diff.text_differs {
+            "The entities and settings are the same; only formatting or comments differ."
+                .to_string()
+        } else {
+            "The two versions are the same.".to_string()
+        });
+    } else if diff.details_differ {
+        lines.push("The scene name or the leading comments differ".to_string());
     }
     lines
 }
@@ -304,7 +315,8 @@ pub fn overwrite_and_continue(
     let Some(action) = then else {
         return;
     };
-    if core.has_unsaved_changes() {
+    // Closing a prefab after saving it leaves the waiting scene as it is.
+    if !matches!(action, PendingAction::ClosePrefab) && core.has_unsaved_changes() {
         let r = core.save_all();
         if report_save(core, ui, r, Some(action.clone()), |p| {
             format!("Saved {}", p.join(", "))
@@ -345,6 +357,23 @@ pub fn autosave(core: &mut EditorCore, ui: &mut UiState) {
                 ui.safety.autosave_error = Some(msg);
             }
         }
+    }
+}
+
+/// What exiting does with this session's recovery copies: keeps them
+/// (autosaving once more) while any document or script tab has unsaved
+/// changes the user did not choose to discard, removes them otherwise. A
+/// quit the user did not confirm (closed over RPC, say) therefore never
+/// loses work, and work the user discarded is not offered again.
+pub fn exit_recovery(core: &mut EditorCore, ui: &mut UiState) {
+    let unsaved = core.has_unsaved_changes()
+        || core.has_restored_scripts()
+        || !super::script_editor::dirty_scripts(ui).is_empty();
+    if unsaved && !ui.safety.discarded {
+        log::warn!("exiting with unsaved changes: keeping a recovery copy");
+        autosave(core, ui);
+    } else {
+        core.clear_recovery();
     }
 }
 
@@ -481,23 +510,13 @@ pub fn restore_session(core: &mut EditorCore, ui: &mut UiState, id: &str) {
     let Some(report) = ui.report(r, |_| String::new()) else {
         return;
     };
-    for s in &report.scripts {
-        let saved = core.assets.read_string(&s.path).unwrap_or_default();
-        let doc = ScriptDoc {
-            saved,
-            text: s.text.clone(),
-            conflict: s.changed_on_disk,
-            ..Default::default()
-        };
-        ui.scripts.insert(s.path.clone(), doc);
-        ui.open_tab(super::state::Tab::Script(s.path.clone()));
-    }
+    let opened = open_restored_scripts(core, ui);
     let mut parts = Vec::new();
     if let Some(scene) = &report.scene {
         parts.push(format!("{scene} (unsaved)"));
     }
     parts.extend(report.copies.iter().map(|(_, c)| c.clone()));
-    parts.extend(report.scripts.iter().map(|s| s.path.clone()));
+    parts.extend(opened);
     if !parts.is_empty() {
         ui.status(format!("Restored {}", parts.join(", ")));
     }
@@ -506,6 +525,91 @@ pub fn restore_session(core: &mut EditorCore, ui: &mut UiState, id: &str) {
     }
     // The restored work is unsaved: copy it into this session right away.
     autosave(core, ui);
+}
+
+/// Opens the script buffers a restore brought back (from the recovery
+/// prompt, or a `recovery.restore` call while the GUI runs) as unsaved
+/// tabs. A tab that already has unsaved edits keeps them: the recovered
+/// text then opens in a tab of its own at a free `(recovered)` path, not
+/// written to disk until the user saves it. Returns the opened tabs'
+/// paths.
+pub fn open_restored_scripts(core: &mut EditorCore, ui: &mut UiState) -> Vec<String> {
+    let mut opened = Vec::new();
+    for s in core.take_restored_scripts() {
+        let path = match ui.scripts.get(&s.path) {
+            Some(doc) if doc.text == s.text => {
+                ui.open_tab(super::state::Tab::Script(s.path.clone()));
+                continue;
+            }
+            Some(doc) if doc.dirty() => {
+                let Some(copy) = free_recovered_path(core, ui, &s.path) else {
+                    ui.error(format!(
+                        "Cannot open the recovered version of {}: no free name",
+                        s.path
+                    ));
+                    continue;
+                };
+                ui.toast(
+                    ember_runtime::LogLevel::Warn,
+                    format!(
+                        "{} has unsaved edits, so its recovered version opened as {copy}",
+                        s.path
+                    ),
+                );
+                ui.scripts.insert(
+                    copy.clone(),
+                    ScriptDoc {
+                        text: s.text.clone(),
+                        ..Default::default()
+                    },
+                );
+                copy
+            }
+            _ => {
+                let saved = core.assets.read_string(&s.path).unwrap_or_default();
+                let disk = core
+                    .assets
+                    .read(&s.path)
+                    .ok()
+                    .map(|b| ember_runtime::core::pak::fnv1a64(&b));
+                let doc = ScriptDoc {
+                    saved,
+                    text: s.text.clone(),
+                    conflict: disk != s.base_hash,
+                    ..Default::default()
+                };
+                ui.scripts.insert(s.path.clone(), doc);
+                s.path.clone()
+            }
+        };
+        ui.open_tab(super::state::Tab::Script(path.clone()));
+        opened.push(path);
+    }
+    if !opened.is_empty() {
+        // They are the GUI's buffers now: copy them right away.
+        autosave(core, ui);
+    }
+    opened
+}
+
+/// `scripts/a (recovered).spk` (or `(recovered 2)`, ...): a path no file
+/// and no open tab uses.
+fn free_recovered_path(core: &EditorCore, ui: &UiState, path: &str) -> Option<String> {
+    let (stem, ext) = path.rsplit_once('.').unwrap_or((path, ""));
+    (1..=99)
+        .map(|n| {
+            let tag = if n == 1 {
+                "(recovered)".to_string()
+            } else {
+                format!("(recovered {n})")
+            };
+            if ext.is_empty() {
+                format!("{stem} {tag}")
+            } else {
+                format!("{stem} {tag}.{ext}")
+            }
+        })
+        .find(|p| !core.assets.exists(p) && !ui.scripts.contains_key(p))
 }
 
 // ------------------------------------------------------------ missing prefabs
@@ -843,6 +947,132 @@ mod tests {
         let msg = apply_relink(&mut core, &state).unwrap();
         assert!(msg.starts_with("2 instance"), "{msg}");
         assert!(core.prefab_problems().is_empty());
+    }
+
+    /// A crashed session holding an unsaved buffer of `path`.
+    fn crashed_session_with_script(dir: &tempfile::TempDir, path: &str, text: &str) -> String {
+        let mut core = EditorCore::open(dir.path(), false).unwrap();
+        let base = core
+            .assets
+            .read(path)
+            .ok()
+            .map(|b| ember_runtime::core::pak::fnv1a64(&b));
+        core.autosave(&[UnsavedScript {
+            path: path.into(),
+            text: text.into(),
+            base_hash: base,
+        }])
+        .unwrap();
+        core.recovery_session_id().unwrap().to_string()
+    }
+
+    #[test]
+    fn restoring_never_replaces_a_tab_with_unsaved_edits() {
+        let (dir, mut core, mut ui) = project();
+        let path = "scripts/a.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let recovered = "fn on_start() {\n    print(\"recovered\")\n}\n";
+        let id = crashed_session_with_script(&dir, path, recovered);
+        // This session edits the same script before restoring.
+        super::super::script_editor::open(&mut core, &mut ui, path);
+        let mine = "fn on_start() {\n    print(\"mine\")\n}\n";
+        ui.scripts.get_mut(path).unwrap().text = mine.into();
+        restore_session(&mut core, &mut ui, &id);
+        assert_eq!(ui.scripts[path].text, mine, "the open edits are kept");
+        let copy = "scripts/a (recovered).spk";
+        assert_eq!(ui.scripts[copy].text, recovered);
+        assert!(ui.scripts[copy].dirty(), "unsaved until the user saves it");
+        assert!(!core.assets.exists(copy), "nothing written");
+        assert!(
+            ui.tab_requests
+                .contains(&super::super::state::Tab::Script(copy.into()))
+        );
+    }
+
+    #[test]
+    fn scripts_restored_over_rpc_open_as_tabs() {
+        let (dir, mut core, mut ui) = project();
+        let path = "scripts/b.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let recovered = "fn on_start() {\n    print(\"recovered\")\n}\n";
+        let id = crashed_session_with_script(&dir, path, recovered);
+        // `recovery.restore` goes to the core directly.
+        core.restore_recovery(&id).unwrap();
+        assert!(core.has_restored_scripts());
+        let opened = open_restored_scripts(&mut core, &mut ui);
+        assert_eq!(opened, vec![path.to_string()]);
+        assert_eq!(ui.scripts[path].text, recovered);
+        assert!(!ui.scripts[path].conflict);
+        assert!(!core.has_restored_scripts());
+        // They are the GUI's unsaved buffers now, autosaved as such.
+        assert_eq!(unsaved_scripts(&ui).len(), 1);
+    }
+
+    #[test]
+    fn exiting_keeps_unsaved_work_unless_the_user_discarded_it() {
+        let (dir, mut core, mut ui) = project();
+        let recovery = dir.path().join(crate::core::recovery::RECOVERY_DIR);
+        // Only a script tab is unsaved (the scene is clean): still kept.
+        core.write_script("scripts/a.spk", "fn on_start() {\n}\n", false)
+            .unwrap();
+        super::super::script_editor::open(&mut core, &mut ui, "scripts/a.spk");
+        ui.scripts.get_mut("scripts/a.spk").unwrap().text = "// unsaved\n".into();
+        exit_recovery(&mut core, &mut ui);
+        assert!(recovery.is_dir(), "a copy for the next start");
+        assert!(core.recovery_session_id().is_some());
+        // "Don't save" on quit: the copies go.
+        ui.safety.discarded = true;
+        exit_recovery(&mut core, &mut ui);
+        assert!(!recovery.exists());
+        // Nothing unsaved: nothing kept.
+        let (_dir2, mut core2, mut ui2) = project();
+        exit_recovery(&mut core2, &mut ui2);
+        assert!(core2.recovery_session_id().is_none());
+    }
+
+    #[test]
+    fn closing_a_prefab_changed_on_disk_offers_to_overwrite_then_closes() {
+        let (dir, mut core, mut ui) = project();
+        let e = core.create_entity("Crate", None, None).unwrap();
+        core.create_prefab(e, "prefabs/crate.prefab.ron").unwrap();
+        core.save_scene(None).unwrap();
+        core.create_entity("Unsaved", None, None).unwrap();
+        let root = core.open_prefab("prefabs/crate.prefab.ron").unwrap();
+        core.rename_entity(root, "Mine").unwrap();
+        let file = dir.path().join("prefabs/crate.prefab.ron");
+        let theirs = format!("{}\n// theirs\n", std::fs::read_to_string(&file).unwrap());
+        std::fs::write(&file, &theirs).unwrap();
+        super::super::prefab_ui::close(&mut core, &mut ui, true);
+        assert_eq!(
+            ui.dialog,
+            Some(Dialog::DiskConflict(Some(PendingAction::ClosePrefab)))
+        );
+        assert!(core.prefab_mode().is_some(), "still open");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+        // Overwrite saves the prefab and closes it; the waiting scene's
+        // unsaved work is left for the user to save.
+        ui.dialog = None;
+        overwrite_and_continue(&mut core, &mut ui, Some(PendingAction::ClosePrefab));
+        assert!(core.prefab_mode().is_none());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Mine"));
+        assert!(core.dirty, "the scene was not saved behind the user's back");
+        assert!(core.world.find_by_name("Unsaved").is_some());
+    }
+
+    #[test]
+    fn the_comparison_says_what_differs_when_the_entities_do_not() {
+        let mut diff = DiskDiff {
+            text_differs: true,
+            ..DiskDiff::default()
+        };
+        assert!(describe_diff(&diff)[0].contains("only formatting or comments"));
+        diff.details_differ = true;
+        assert!(describe_diff(&diff)[0].contains("name or the leading comments"));
+        diff.details_differ = false;
+        diff.text_differs = false;
+        assert!(describe_diff(&diff)[0].contains("the same"));
     }
 
     #[test]

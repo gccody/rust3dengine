@@ -1952,5 +1952,45 @@ fn agent_never_loses_work() {
             call(&mut c, "prefab.problems", json!({}))["problems"],
             json!([])
         );
+
+        // Opening another scene over unsaved work is refused unless the
+        // caller says to discard it; Save As never replaces another scene
+        // without `overwrite`.
+        assert_eq!(call(&mut c, "editor.info", json!({}))["dirty"], true);
+        let err = c
+            .call("scene.new", json!({"path": "scenes/other.scene.ron"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.data.unwrap()["unsaved"], true, "{}", err.message);
+        let err = c
+            .call("scene.open", json!({"path": scene}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.data.unwrap()["unsaved"], true, "{}", err.message);
+        assert!(
+            call(&mut c, "scene.get", json!({}))
+                .to_string()
+                .contains("Unsaved")
+        );
+        std::fs::write(
+            project.join("scenes/taken.scene.ron"),
+            "(version: 1, entities: [])",
+        )
+        .unwrap();
+        let err = c
+            .call("scene.save", json!({"path": "scenes/taken.scene.ron"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.data.unwrap()["conflict"], true, "{}", err.message);
+        assert_eq!(
+            std::fs::read_to_string(project.join("scenes/taken.scene.ron")).unwrap(),
+            "(version: 1, entities: [])"
+        );
+        call(
+            &mut c,
+            "scene.open",
+            json!({"path": scene, "discard": true}),
+        );
+        assert_eq!(call(&mut c, "editor.info", json!({}))["dirty"], false);
     });
 }

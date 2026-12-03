@@ -232,10 +232,15 @@ No editor operation discards file contents or unsaved work silently:
   contents counts, not a newer modification time). `scene.disk_diff` lists
   what differs by entity; `scene.reload` takes the file's version as one
   undo step (undo brings the editor's version back); `scene.save` with
-  `overwrite: true` replaces the file.
+  `overwrite: true` replaces the file. Saving to another path where a file
+  exists is refused the same way.
+* **Replacing the open document.** `scene.open` and `scene.new` refuse
+  (error `data.unsaved: true`) while there are unsaved changes, unless
+  called with `discard: true`.
 * **Undo of file operations.** Undoing `asset.rename` moves the file or
   folder back as it is now, so edits made after the rename survive (redo
-  likewise). Prefab files written by undoable steps are restored only if
+  likewise). The move happens first: when it fails, the undo fails and
+  nothing changes. Prefab files written by undoable steps are restored only if
   they still hold what the step wrote; a file changed since is kept and the
   log says so.
 * **Save point.** The dirty flag (`editor.info`) follows the undo history:
@@ -255,7 +260,9 @@ No editor operation discards file contents or unsaved work silently:
   listed by `recovery.list` and restored with `recovery.restore` (the scene
   as an unsaved document that still asks before overwriting a file changed
   since, prefabs as `name (recovered).prefab.ron` copies, script texts in
-  the result) or deleted with `recovery.discard`. At most five crashed
+  the result, kept in the autosave until saved) or deleted with
+  `recovery.discard`. Where file locks do not work, a session keeps a
+  heartbeat file instead. At most five crashed
   sessions are kept.
 
 ## Methods
@@ -268,7 +275,7 @@ No editor operation discards file contents or unsaved work silently:
 | `editor.quit` | `save?: bool` | Quit the editor (optionally saving the scene first). |
 | `editor.autosave` | — | Write recovery copies of the unsaved scene or prefab to `.ember/recovery/<session>/` now (the GUI does this every 30 seconds, with its unsaved script tabs). Never writes the documents' own files; with nothing unsaved the session's copies are removed. Returns {documents, session}. |
 | `recovery.list` | — | Sessions that ended without cleaning up (a crash) and left copies of unsaved work, newest first. Running editors are not listed. Returns {sessions: [{id, updated, entries: [{kind (scene\|prefab\|script), path, file, base_hash}]}]}. |
-| `recovery.restore` | `id: string` | Restore a crashed session: its scene opens at its own path as an unsaved document (saving over a file changed since asks first); prefabs and further scenes are written next to their file as `name (recovered).prefab.ron`; script buffers are returned, not written. Refuses while the open document has unsaved changes. Returns {scene, copies: [[original, copy]], scripts: [{path, text, changed_on_disk}], skipped}. |
+| `recovery.restore` | `id: string` | Restore a crashed session: its scene opens at its own path as an unsaved document (saving over a file changed since asks first); prefabs and further scenes are written next to their file as `name (recovered).prefab.ron`; script buffers are returned, not written, and kept in this session's autosave until the script is saved (a GUI opens them as unsaved tabs). Refuses while the open document has unsaved changes. Returns {scene, copies: [[original, copy]], scripts: [{path, text, changed_on_disk}], skipped}. |
 | `recovery.discard` | `id: string` | Delete a crashed session's recovery copies. Returns {}. |
 | `project.files` | `prefix?: string` | List project asset paths. |
 | `asset.read` | `path: string` | Read a text asset. Returns {text}. |
@@ -282,10 +289,10 @@ No editor operation discards file contents or unsaved work silently:
 | `asset.stop_preview` | — | Stop the sound preview. Returns {stopped} (false if nothing was playing). |
 | `asset.preview_state` | — | The sound preview: {playing, path, position, duration} (seconds). |
 | `scene.info` | — | Scene path, name, settings and entity count. |
-| `scene.open` | `path: string` | Open a scene (stops play mode). |
-| `scene.new` | `path: string, name?: string` | Start a new empty scene at path (unsaved). |
-| `scene.save` | `path?: string, overwrite?: bool (false)` | Save the edited scene (or the prefab open for editing). When its file changed on disk since the editor opened or saved it, nothing is written and the error has data {conflict: true}: compare with scene.disk_diff, take the file with scene.reload, or save again with `overwrite: true` to replace it. Returns {path}. |
-| `scene.disk_diff` | — | Compare the open document (scene, or prefab open for editing) with its file on disk, by entity. Returns {path, changed_on_disk, unsaved, only_on_disk: [name], only_in_editor: [name], different: [name], settings_differ, more} (each list holds at most 50 names; `more` counts the rest). |
+| `scene.open` | `path: string, discard?: bool (false)` | Open a scene (stops play mode). Refused while the open scene or prefab has unsaved changes (error data {unsaved: true}): save them first, or pass `discard: true` to drop them. |
+| `scene.new` | `path: string, name?: string, discard?: bool (false)` | Start a new empty scene at path (unsaved). Refused while the open scene or prefab has unsaved changes, like scene.open, unless `discard: true`. |
+| `scene.save` | `path?: string, overwrite?: bool (false)` | Save the edited scene (or the prefab open for editing). When its file changed on disk since the editor opened or saved it (by content, checked on every save), nothing is written and the error has data {conflict: true}: compare with scene.disk_diff, take the file with scene.reload, or save again with `overwrite: true` to replace it. Saving to another `path` where a file exists is refused the same way. Returns {path}. |
+| `scene.disk_diff` | — | Compare the open document (scene, or prefab open for editing) with its file on disk, by entity. Returns {path, changed_on_disk, unsaved, only_on_disk: [name], only_in_editor: [name], different: [name], settings_differ, details_differ (name or leading comments), text_differs (any difference, formatting and comments included), more} (each list holds at most 50 names; `more` counts the rest). |
 | `scene.reload` | — | Replace the open document with its file on disk as one undo step (undo brings the editor's version back); the document is clean afterwards. Returns {path}. |
 | `scene.get` | `format?: "json"\|"ron"` | The whole active scene document. |
 | `scene.set_settings` | `patch: object` | Merge a partial SceneSettings object (gravity, environment...). |

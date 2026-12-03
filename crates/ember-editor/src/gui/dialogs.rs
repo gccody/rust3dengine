@@ -10,6 +10,7 @@ use super::state::{Dialog, PendingAction, UiState};
 use super::theme::PALETTE;
 use super::widgets;
 use crate::core::EditorCore;
+use ember_runtime::core::assets::AssetSource;
 
 /// New-script templates: (name, description, source).
 pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
@@ -124,6 +125,13 @@ pub(super) fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     out
 }
 
+/// Would Save As to `path` replace an existing file other than the open
+/// scene's own?
+pub(super) fn save_as_replaces(core: &EditorCore, path: &str) -> bool {
+    ember_runtime::core::assets::normalize_path(path.trim())
+        .is_ok_and(|p| p != core.scene_path && core.assets.exists(&p))
+}
+
 fn path_error(path: &str, must_end: &str) -> Option<String> {
     let p = path.trim();
     if p.is_empty() {
@@ -203,6 +211,12 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 for s in &scripts {
                     super::script_editor::save(core, ui, s);
                 }
+                // A script that could not be saved (changed on disk, a
+                // write error) stops here: its tab says why and what to do.
+                if let Some(s) = super::script_editor::dirty_scripts(ui).first() {
+                    ui.focus_tab(super::state::Tab::Script(s.clone()));
+                    return;
+                }
                 if matches!(action, PendingAction::ClosePrefab) {
                     super::prefab_ui::close(core, ui, true);
                     return;
@@ -223,10 +237,10 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 commands::perform(core, ui, action);
             } else if discard {
                 ui.dialog = None;
-                if matches!(action, PendingAction::Quit) {
-                    // The user chose to lose the changes: no recovery
-                    // prompt for them on the next start.
-                    core.clear_recovery();
+                if matches!(action, PendingAction::Quit | PendingAction::OpenProject(_)) {
+                    // The user chose to lose the changes: the recovery
+                    // copies go at exit, so nothing offers them again.
+                    ui.safety.discarded = true;
                 }
                 // Discarding scripts: revert the buffers so nothing asks again.
                 for s in &scripts {
@@ -283,6 +297,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         }
         Dialog::SaveAs(mut path) => {
             let err = path_error(&path, ".scene.ron");
+            let replaces = err.is_none() && save_as_replaces(core, &path);
             let ((ok, cancel), esc) = modal(
                 ctx,
                 "saveas",
@@ -295,16 +310,25 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     });
                     if let Some(e) = &err {
                         u.label(RichText::new(e).color(PALETTE.error).small());
+                    } else if replaces {
+                        u.label(
+                            RichText::new(format!(
+                                "{}  A file with this name exists. Saving replaces it.",
+                                icons::WARNING
+                            ))
+                            .color(PALETTE.warning),
+                        );
                     }
-                    buttons(u, "Save", err.is_none())
+                    buttons(u, if replaces { "Replace" } else { "Save" }, err.is_none())
                 },
             );
             if cancel || esc {
                 ui.dialog = None;
             } else if ok {
                 ui.dialog = None;
-                let r = core.save_scene(Some(path.trim()));
-                ui.report(r, |p| format!("Saved {p}"));
+                // Replacing an existing file only after the dialog said so.
+                let r = core.save_scene_with(Some(path.trim()), replaces);
+                super::data_safety::report_save(core, ui, r, None, |p| format!("Saved {p}"));
             } else {
                 ui.dialog = Some(Dialog::SaveAs(path));
             }
@@ -985,6 +1009,22 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_as_onto_another_existing_file_needs_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_asset_text("scenes/other.scene.ron", "(version: 1, entities: [])")
+            .unwrap();
+        assert!(save_as_replaces(&core, "scenes/other.scene.ron"));
+        assert!(save_as_replaces(&core, " scenes/other.scene.ron "));
+        assert!(!save_as_replaces(&core, "scenes/free.scene.ron"));
+        let own = core.scene_path.clone();
+        assert!(
+            !save_as_replaces(&core, &own),
+            "its own file is a plain save"
+        );
+    }
 
     #[test]
     fn script_templates_compile() {

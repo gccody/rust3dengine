@@ -117,6 +117,32 @@ impl CutRecords {
     }
 }
 
+/// The top-level entities among `ids`, in their order, each once: an entity
+/// whose ancestor is also listed travels with that ancestor's subtree (so
+/// cutting a parent together with its child keeps the child under it).
+pub(crate) fn top_level(world: &World, ids: &[EntityId]) -> Vec<EntityId> {
+    let set: BTreeSet<EntityId> = ids.iter().copied().collect();
+    let mut seen = BTreeSet::new();
+    ids.iter()
+        .copied()
+        .filter(|&id| {
+            let mut p = world.parent(id);
+            // Bounded walk: a broken hierarchy cannot loop forever.
+            for _ in 0..=set.len().max(world.len()) {
+                let Some(pid) = p else {
+                    break;
+                };
+                if set.contains(&pid) {
+                    return false;
+                }
+                p = world.parent(pid);
+            }
+            true
+        })
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
 impl EditorCore {
     /// Cuts entity subtrees: returns clipboard text like
     /// [`EditorCore::copy_entities`] that also remembers the entities' ids,
@@ -124,9 +150,10 @@ impl EditorCore {
     /// scene restores the same entities, ids and all, so references to them
     /// stay valid (see the module docs).
     pub fn cut_entities(&mut self, ids: &[EntityId]) -> EditorResult<String> {
-        let cut = CutRecords::capture(self.active_world(), ids)?;
-        let text = self.clipboard_text(ids, Some(cut))?;
-        self.delete_entities(ids)?;
+        let ids = top_level(self.active_world(), ids);
+        let cut = CutRecords::capture(self.active_world(), &ids)?;
+        let text = self.clipboard_text(&ids, Some(cut))?;
+        self.delete_entities(&ids)?;
         Ok(text)
     }
 

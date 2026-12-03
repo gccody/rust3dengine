@@ -345,16 +345,34 @@ impl Simulation {
     fn apply_pending_reloads(&mut self) -> Vec<String> {
         let mut applied = Vec::new();
         for (path, source) in std::mem::take(&mut self.pending_reloads) {
-            if self
-                .scripts
-                .hot_reload(&mut self.state, &path, &source)
-                .is_ok()
-            {
-                self.state.log.info("engine", format!("reloaded {path}"));
+            if self.reload_or_report(&path, &source) {
                 applied.push(path);
             }
         }
         applied
+    }
+
+    /// Hot-reloads one script; a version that does not compile is reported
+    /// in the log (the previous version keeps running) instead of being
+    /// dropped silently. Returns whether it was reloaded.
+    fn reload_or_report(&mut self, path: &str, source: &str) -> bool {
+        match self.scripts.hot_reload(&mut self.state, path, source) {
+            Ok(_) => {
+                self.state.log.info("engine", format!("reloaded {path}"));
+                true
+            }
+            Err(diags) => {
+                let first = diags.first().map(|d| format!(": {d}")).unwrap_or_default();
+                self.state.log.error(
+                    "engine",
+                    format!(
+                        "{path} was not reloaded, the previous version keeps running ({} error(s){first})",
+                        diags.len()
+                    ),
+                );
+                false
+            }
+        }
     }
 
     /// The end of a frame: transforms, audio, UI drawing, input edges and
@@ -510,13 +528,7 @@ impl Simulation {
             if applied.contains(&path) {
                 continue;
             }
-            if self
-                .scripts
-                .hot_reload(&mut self.state, &path, &text)
-                .is_ok()
-            {
-                self.state.log.info("engine", format!("reloaded {path}"));
-            }
+            self.reload_or_report(&path, &text);
         }
         self.run();
         self.apply_audio_pause();

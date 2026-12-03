@@ -143,18 +143,18 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "scene.open",
-        params: "path: string",
-        doc: "Open a scene (stops play mode).",
+        params: "path: string, discard?: bool (false)",
+        doc: "Open a scene (stops play mode). Refused while the open scene or prefab has unsaved changes (error data {unsaved: true}): save them first, or pass `discard: true` to drop them.",
     },
     MethodDoc {
         name: "scene.new",
-        params: "path: string, name?: string",
-        doc: "Start a new empty scene at path (unsaved).",
+        params: "path: string, name?: string, discard?: bool (false)",
+        doc: "Start a new empty scene at path (unsaved). Refused while the open scene or prefab has unsaved changes, like scene.open, unless `discard: true`.",
     },
     MethodDoc {
         name: "scene.save",
         params: "path?: string, overwrite?: bool (false)",
-        doc: "Save the edited scene (or the prefab open for editing). When its file changed on disk since the editor opened or saved it, nothing is written and the error has data {conflict: true}: compare with scene.disk_diff, take the file with scene.reload, or save again with `overwrite: true` to replace it. Returns {path}.",
+        doc: "Save the edited scene (or the prefab open for editing). When its file changed on disk since the editor opened or saved it (by content, checked on every save), nothing is written and the error has data {conflict: true}: compare with scene.disk_diff, take the file with scene.reload, or save again with `overwrite: true` to replace it. Saving to another `path` where a file exists is refused the same way. Returns {path}.",
     },
     MethodDoc {
         name: "scene.get",
@@ -608,6 +608,26 @@ pub(super) fn from_editor(e: EditorError) -> RpcError {
     }
 }
 
+/// Refuses to replace the open document while it has unsaved changes,
+/// unless the call says `discard: true`; with it, a prefab open for editing
+/// is closed without saving so the replacement can go ahead.
+fn refuse_unsaved(core: &mut EditorCore, p: &Value) -> Result<(), RpcError> {
+    if !core.has_unsaved_changes() {
+        return Ok(());
+    }
+    if !opt_bool(p, "discard")?.unwrap_or(false) {
+        let docs = core.unsaved_documents().join(", ");
+        return Err(RpcError::app(format!(
+            "{docs} has unsaved changes; save first, or pass `discard: true` to drop them"
+        ))
+        .with_data(json!({"unsaved": true})));
+    }
+    if core.prefab_mode().is_some() {
+        core.close_prefab(false).map_err(from_editor)?;
+    }
+    Ok(())
+}
+
 /// `{layers: [name], bits: {name: bit}}` for a layer table.
 fn layers_json(names: &[String]) -> Value {
     let bits: Map<String, Value> = names
@@ -932,12 +952,15 @@ pub fn dispatch(
             }.unwrap_or(Value::Null),
         })),
         "scene.open" => {
-            core.open_scene(req_str(p, "path")?).map_err(from_editor)?;
+            let path = req_str(p, "path")?;
+            refuse_unsaved(core, p)?;
+            core.open_scene(path).map_err(from_editor)?;
             Ok(json!({"path": core.scene_path, "entities": core.world.len()}))
         }
         "scene.new" => {
             let path = req_str(p, "path")?;
             let name = opt_str(p, "name")?.unwrap_or("New Scene");
+            refuse_unsaved(core, p)?;
             core.new_scene(path, name).map_err(from_editor)?;
             Ok(json!({"path": core.scene_path}))
         }

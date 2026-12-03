@@ -103,6 +103,20 @@ impl FileWrite {
 /// The conditional writes of one step, in the order they must be made.
 pub type FileWrites = Vec<FileWrite>;
 
+/// The parts of the open document outside its entities and settings that
+/// a step can change: the scene's name and leading comments, and the root
+/// entity of a prefab open for editing (reloading a prefab from disk can
+/// bring another root).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocState {
+    /// The document's name.
+    pub name: String,
+    /// The file's leading comments.
+    pub header: String,
+    /// The prefab root (`None` for a scene).
+    pub root: Option<EntityId>,
+}
+
 /// What [`History::undo`] or [`History::redo`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
@@ -116,6 +130,9 @@ pub struct Step {
     /// the editor has open at (or under) the old path now live at the new
     /// one. Set when undoing or redoing an asset rename.
     pub moved: Option<(String, String)>,
+    /// The document state the step returns to, when it changed (see
+    /// [`DocState`]); the caller applies it.
+    pub doc: Option<DocState>,
 }
 
 /// An undoable edit.
@@ -128,6 +145,8 @@ pub struct Change {
     files: Vec<FileChange>,
     /// `(from, to)` of an asset rename this change made.
     renamed: Option<(String, String)>,
+    /// `(before, after)` of the document state, when it changed.
+    doc: Option<(DocState, DocState)>,
     /// Does the change alter the saved document (see the module docs)?
     document: bool,
     /// Identity given by [`History::push`] (0 until pushed).
@@ -148,6 +167,7 @@ impl Change {
             settings,
             files,
             renamed: None,
+            doc: None,
             document,
             id: 0,
         }
@@ -224,6 +244,29 @@ impl Change {
         change
     }
 
+    /// The change between two snapshots plus a change of the document
+    /// state (name, leading comments, prefab root); `None` if nothing
+    /// changed at all.
+    pub fn diff_with_doc(
+        label: impl Into<String>,
+        before: &Snapshot,
+        after: &Snapshot,
+        doc_before: DocState,
+        doc_after: DocState,
+    ) -> Option<Change> {
+        let (entities, settings) = Self::entity_diff(before, after);
+        let doc = (doc_before != doc_after).then_some((doc_before, doc_after));
+        if entities.is_empty() && settings.is_none() && doc.is_none() {
+            return None;
+        }
+        let mut change = Change::new(label.into(), entities, settings, Vec::new());
+        if doc.is_some() {
+            change.document = true;
+        }
+        change.doc = doc;
+        Some(change)
+    }
+
     /// Marks the change as not altering the saved document (see the module
     /// docs): undoing or redoing it leaves the dirty state alone.
     #[must_use]
@@ -235,6 +278,13 @@ impl Change {
     /// Does the change alter the saved document?
     pub fn is_document_change(&self) -> bool {
         self.document
+    }
+
+    /// The document state a step applying this change returns to.
+    fn doc_state(&self, forward: bool) -> Option<DocState> {
+        self.doc
+            .as_ref()
+            .map(|(b, a)| if forward { a.clone() } else { b.clone() })
     }
 
     /// The file move a step applying this change performs.
@@ -322,6 +372,9 @@ pub struct History {
     saved: Option<u64>,
     /// Something changed the document outside the history.
     unsaved: bool,
+    /// Counts every change of the history's state (see
+    /// [`History::revision`]).
+    revision: u64,
 }
 
 impl Default for History {
@@ -342,6 +395,7 @@ impl History {
             base: 0,
             saved: Some(0),
             unsaved: false,
+            revision: 0,
         }
     }
 
@@ -361,6 +415,7 @@ impl History {
         self.next_id += 1;
         self.redo.clear();
         self.undo.push(change);
+        self.revision += 1;
         if self.undo.len() > self.limit {
             let dropped = self.undo.remove(0);
             if dropped.document {
@@ -376,11 +431,14 @@ impl History {
         let files = change.apply(world, settings, false);
         let label = change.label.clone();
         let moved = change.moved(false);
+        let doc = change.doc_state(false);
         self.redo.push(change);
+        self.revision += 1;
         Some(Step {
             label,
             files,
             moved,
+            doc,
         })
     }
 
@@ -392,11 +450,14 @@ impl History {
         let files = change.apply(world, settings, true);
         let label = change.label.clone();
         let moved = change.moved(true);
+        let doc = change.doc_state(true);
         self.undo.push(change);
+        self.revision += 1;
         Some(Step {
             label,
             files,
             moved,
+            doc,
         })
     }
 
@@ -440,18 +501,29 @@ impl History {
         self.next_id += 1;
         self.saved = Some(self.base);
         self.unsaved = false;
+        self.revision += 1;
     }
 
     /// The current state was saved: it is the save point from now on.
     pub fn mark_saved(&mut self) {
         self.saved = Some(self.document_version());
         self.unsaved = false;
+        self.revision += 1;
     }
 
     /// The document changed outside the history (so no undo makes it match
     /// the saved file again until it is saved).
     pub fn mark_unsaved(&mut self) {
         self.unsaved = true;
+        self.revision += 1;
+    }
+
+    /// Changes whenever a step is pushed, undone or redone, the history is
+    /// cleared or the document is marked changed outside it: while it
+    /// stays the same, so does the document (autosave skips copying an
+    /// unchanged one again).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Does the document differ from the last saved state?

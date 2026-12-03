@@ -29,8 +29,8 @@ use super::icons;
 use super::state::{ScriptDoc, Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::EditorCore;
 use crate::core::debugger::shift_breakpoints;
+use crate::core::{EditorCore, EditorError};
 
 /// Code colours.
 mod syntax {
@@ -300,7 +300,10 @@ fn take_disk_text(core: &mut EditorCore, path: &str, doc: &mut ScriptDoc, text: 
 
 /// Saves a script document (compiling it; saving with errors is allowed
 /// and reported). The breakpoints shown for the buffer become the saved
-/// ones.
+/// ones. A file that changed on disk since the document was loaded or
+/// saved is not replaced: the tab raises its conflict banner (Reload from
+/// disk / Keep my version) instead, and saving again after "Keep my
+/// version" replaces the file.
 pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     let Some(doc) = ui.scripts.get_mut(path) else {
         return;
@@ -308,7 +311,26 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     refresh_doc(core, path, doc);
     let text = doc.text.clone();
     let shown: Vec<u32> = doc.breakpoints.iter().copied().collect();
-    let r = core.write_script(path, &text, true);
+    let r = core.save_script_buffer(path, &text, true, &doc.saved);
+    if let Err(EditorError::Conflict(_)) = &r {
+        if !doc.conflict {
+            // As if the disk check had noticed it: the saved breakpoints
+            // follow the file, the buffer keeps its own.
+            if let Ok(disk) = core.assets.read_string(path) {
+                core.rebase_breakpoints(path, &doc.saved, &disk);
+            }
+            doc.bp_generation = Some(core.breakpoint_generation());
+            doc.disk_mtime = mtime(core, path);
+            doc.conflict = true;
+        }
+        ui.toast(
+            ember_runtime::LogLevel::Warn,
+            format!(
+                "{path} changed on disk after you opened it, so it was not saved: choose Reload from disk or Keep my version in its tab"
+            ),
+        );
+        return;
+    }
     let playing = core.is_playing();
     // Paused on a breakpoint or error: the new code takes over when the
     // game continues, before the rest of the frame runs.
@@ -344,6 +366,20 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
             doc.bp_generation = None;
         }
     }
+}
+
+/// "Keep my version" in a conflict banner: the buffer now builds on the
+/// file's current version, so the next save replaces it (the user chose
+/// so); until then nothing is written.
+pub fn keep_my_version(core: &EditorCore, ui: &mut UiState, path: &str) {
+    let Some(doc) = ui.scripts.get_mut(path) else {
+        return;
+    };
+    if let Ok(disk) = core.assets.read_string(path) {
+        doc.saved = disk;
+    }
+    doc.disk_mtime = mtime(core, path);
+    doc.conflict = false;
 }
 
 /// Checks open documents against the files on disk: clean documents reload,
@@ -604,7 +640,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         if u.button("Reload from disk").clicked() {
                             reload = true;
                         }
-                        if u.button("Keep my version").clicked() {
+                        if u
+                            .button("Keep my version")
+                            .on_hover_text(
+                                "Keep editing your version; saving it then replaces the file on disk",
+                            )
+                            .clicked()
+                        {
                             keep_mine = true;
                         }
                     });
@@ -621,8 +663,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         doc.bp_generation = None;
         doc.conflict = false;
     }
-    if keep_mine && let Some(doc) = ui.scripts.get_mut(path) {
-        doc.conflict = false;
+    if keep_mine {
+        keep_my_version(core, ui, path);
     }
 
     let editor_id = editor_id(path);
@@ -1551,6 +1593,37 @@ mod tests {
             "fn on_start() {\n}\n",
             "nothing was saved"
         );
+    }
+
+    #[test]
+    fn saving_over_an_outside_change_asks_instead_of_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/shared.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        let mine = "fn on_start() {\n    print(\"mine\")\n}\n";
+        ui.scripts.get_mut(path).unwrap().text = mine.to_string();
+        // Changed elsewhere within one disk poll: the tab does not know yet.
+        let theirs = "fn on_start() {\n    print(\"theirs\")\n}\n";
+        std::fs::write(dir.path().join(path), theirs).unwrap();
+        save(&mut core, &mut ui, path);
+        assert_eq!(core.assets.read_string(path).unwrap(), theirs, "kept");
+        let doc = &ui.scripts[path];
+        assert!(doc.conflict, "the tab shows Reload / Keep my version");
+        assert!(doc.dirty(), "the buffer keeps the user's work");
+        // Saving again without choosing still does not overwrite.
+        save(&mut core, &mut ui, path);
+        assert_eq!(core.assets.read_string(path).unwrap(), theirs);
+        // "Keep my version", then save: replaces the file, deliberately.
+        keep_my_version(&core, &mut ui, path);
+        assert!(!ui.scripts[path].conflict);
+        assert!(ui.scripts[path].dirty());
+        save(&mut core, &mut ui, path);
+        assert_eq!(core.assets.read_string(path).unwrap(), mine);
+        assert!(!ui.scripts[path].dirty());
     }
 
     #[test]

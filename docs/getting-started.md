@@ -306,7 +306,11 @@ Create a project from it and read its `scripts/` folder next.
 * If the scene changes on disk while you have unsaved changes (another
   program, a teammate, a version-control update), a banner offers
   **Reload from disk** (Undo brings your version back), **Keep mine** or
-  **Compare…**. Saving over a newer file always asks first.
+  **Compare…**. Saving over a newer file always asks first, and so does
+  **Save Scene As…** onto a file that exists. A script tab works the same
+  way: saving a script changed elsewhere since you opened it shows **Reload
+  from disk** / **Keep my version** in the tab (keeping yours, the next save
+  replaces the file).
 * Unsaved work (scene, prefab, script tabs) is copied every 30 seconds to
   the project's `.ember/recovery` folder, never over your files. If the
   editor crashes, the next start offers to **Restore** it; **File → Recover

@@ -531,7 +531,10 @@ pub fn request_close(core: &mut EditorCore, ui: &mut UiState) {
 /// Leaves prefab edit mode (saving first if `save`).
 pub fn close(core: &mut EditorCore, ui: &mut UiState, save: bool) {
     let r = core.close_prefab(save);
-    ui.report(r, |_| format!("Back to {}", core_scene_label(core)));
+    let back = format!("Back to {}", core_scene_label(core));
+    // Saving over a prefab file changed on disk asks (Reload / Overwrite /
+    // Cancel); overwriting then closes the prefab.
+    super::data_safety::report_save(core, ui, r, Some(PendingAction::ClosePrefab), |_| back);
     ui.prefab.invalidate();
 }
 
