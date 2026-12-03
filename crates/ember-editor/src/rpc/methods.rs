@@ -567,6 +567,21 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}.",
     },
     MethodDoc {
+        name: "shader.presets",
+        params: "",
+        doc: "The built-in custom material shaders (toon ramp, triplanar, vertex colour blend, wind, dissolve). Returns {presets: [{id, name, reference, shader: {description, params, hooks, alpha_clip}}]}; a material uses one with `shader: reference`.",
+    },
+    MethodDoc {
+        name: "shader.check",
+        params: "shader: string",
+        doc: "Compile a custom shader (`builtin:<id>` or a project .wgsl path) exactly as the runtime will. Returns {reference, shader?: {description, params, hooks, alpha_clip}, error?: string, line?: int}; with an error, materials using it render magenta.",
+    },
+    MethodDoc {
+        name: "shader.create",
+        params: "path?: string, preset?: string, overwrite?: bool",
+        doc: "Write a new .wgsl shader: an editable copy of a preset, or a starter template. Without `path`, a free shaders/<preset>.wgsl is chosen. Returns {path}.",
+    },
+    MethodDoc {
         name: "material.extract_gltf",
         params: "path: string, out_dir?: string, overwrite?: bool, assign?: bool | int[]",
         doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` (true: every instance in the scene, or a list of entity ids) the model remembers them for later placements and they become the instances' per-primitive material slots (one undo step; existing files are reused unless `overwrite`). Returns {materials, textures, assigned}.",
@@ -1953,6 +1968,27 @@ pub fn dispatch(
             let material = core.write_material(path, patch).map_err(from_editor)?;
             Ok(json!({"path": path, "material": material}))
         }
+        "shader.presets" => Ok(json!({"presets": core.shader_presets()})),
+        "shader.check" => {
+            let check = core
+                .check_shader(req_str(p, "shader")?)
+                .map_err(from_editor)?;
+            Ok(json!(check))
+        }
+        "shader.create" => {
+            let preset = param(p, "preset").and_then(Value::as_str);
+            let overwrite = param(p, "overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let path = match param(p, "path").and_then(Value::as_str) {
+                Some(path) => path.to_string(),
+                None => core.unused_shader_path(preset.unwrap_or("shader")),
+            };
+            let path = core
+                .create_shader(&path, preset, overwrite)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
         "material.extract_gltf" => {
             let overwrite = param(p, "overwrite")
                 .and_then(Value::as_bool)
@@ -2711,6 +2747,74 @@ mod tests {
         ) -> Result<Vec<u8>, String> {
             Ok(vec![128; (width * height * 4) as usize])
         }
+    }
+
+    #[test]
+    fn custom_shaders_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let presets = rpc(&mut core, "shader.presets", json!({})).unwrap();
+        let ids: Vec<&str> = presets["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["ramp", "triplanar", "vertex_blend", "wind", "dissolve"]
+        );
+        let created = rpc(&mut core, "shader.create", json!({"preset": "dissolve"})).unwrap();
+        assert_eq!(created["path"], "shaders/dissolve.wgsl");
+        let check = rpc(
+            &mut core,
+            "shader.check",
+            json!({"shader": "shaders/dissolve.wgsl"}),
+        )
+        .unwrap();
+        assert!(check["error"].is_null(), "{check}");
+        assert_eq!(check["shader"]["alpha_clip"], json!(true));
+        core.write_asset_text(
+            "shaders/dissolve.wgsl",
+            "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    loop { }\n    return s;\n}\n",
+        )
+        .unwrap();
+        let check = rpc(
+            &mut core,
+            "shader.check",
+            json!({"shader": "shaders/dissolve.wgsl"}),
+        )
+        .unwrap();
+        assert_eq!(check["line"], json!(2), "{check}");
+        assert!(rpc(&mut core, "shader.check", json!({"shader": "../x.wgsl"})).is_err());
+        assert!(rpc(&mut core, "shader.create", json!({"preset": "nope"})).is_err());
+
+        // Materials carry the shader and its parameter values.
+        let made = rpc(
+            &mut core,
+            "material.create",
+            json!({"path": "m/burn.material.ron", "material": {
+                "shader": "builtin:dissolve",
+                "shader_params": {"amount": [0.5, 0.0, 0.0, 0.0]}
+            }}),
+        )
+        .unwrap();
+        let read = rpc(&mut core, "material.read", json!({"path": made["path"]})).unwrap();
+        assert_eq!(read["material"]["shader"], "builtin:dissolve");
+        assert_eq!(read["material"]["shader_params"]["amount"][0], json!(0.5));
+        assert!(
+            rpc(
+                &mut core,
+                "material.write",
+                json!({"path": "m/burn.material.ron", "material": {"shader": "../escape.wgsl"}}),
+            )
+            .is_err()
+        );
     }
 
     #[test]

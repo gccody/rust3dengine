@@ -1697,6 +1697,10 @@ mod materials;
 pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials};
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};
+mod shaders;
+pub use shaders::{
+    PresetSummary, SHADER_TEMPLATE, ShaderCheck, ShaderParamInfo, ShaderSummary, is_color,
+};
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]

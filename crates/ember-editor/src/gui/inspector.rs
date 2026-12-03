@@ -744,6 +744,22 @@ pub fn run_material_request(
             super::material_ui::extract_materials(core, ui, &model, Some(&ids));
         }
         MaterialRequest::EditAsset(path) => super::material_ui::open_asset(core, ui, &path),
+        MaterialRequest::CopyShader { id, preset } => {
+            let result = super::shader_ui::apply_copy(core, &preset).and_then(|path| {
+                core.edit("Use shader copy", |w, _| {
+                    if let Some(mut mr) = w.get_mut::<ember_runtime::core::MeshRenderer>(id) {
+                        mr.material.shader = Some(path.clone());
+                    }
+                    Ok(())
+                })
+                .map(|()| path)
+                .map_err(|e| e.to_string())
+            });
+            match result {
+                Ok(path) => ui.status(format!("Created {path}")),
+                Err(e) => ui.error(e),
+            }
+        }
     }
 }
 

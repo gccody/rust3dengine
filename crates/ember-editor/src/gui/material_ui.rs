@@ -47,6 +47,14 @@ pub enum MaterialRequest {
     },
     /// Show a material asset in the inspector.
     EditAsset(String),
+    /// Copy a built-in shader preset into the project and give the entity's material the
+    /// copy.
+    CopyShader {
+        /// The entity whose inline material uses the preset.
+        id: EntityId,
+        /// The preset id.
+        preset: String,
+    },
 }
 
 /// Extracts a model's materials and assigns them to `only` (or every instance in the
@@ -163,6 +171,22 @@ pub fn mesh_section(
             );
         }
         c |= material_fields(u, id.0, &mut mr.material, ctx);
+    }
+    // The inline shader draws inline materials and the model's own ones; a material
+    // asset brings its own.
+    if mr.material_asset.is_none() {
+        let mut copy = None;
+        c |= super::shader_ui::shader_section(
+            u,
+            core.assets.as_ref(),
+            id.0,
+            &mut mr.material,
+            ctx.files,
+            &mut copy,
+        );
+        if let Some(preset) = copy {
+            requests.push(MaterialRequest::CopyShader { id, preset });
+        }
     }
     c
 }
@@ -868,12 +892,18 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         entities: &[],
     };
     let salt = path_salt(&edit.path);
+    let assets = core.assets.clone();
+    let mut copy = None;
     if let Some(m) = &mut edit.material {
         egui::ScrollArea::vertical()
             .id_salt("material_asset_fields")
             .auto_shrink([false, false])
             .show(u, |u| {
                 if material_fields(u, salt, m, &mut ctx) {
+                    edit.pending = true;
+                }
+                if super::shader_ui::shader_section(u, assets.as_ref(), salt, m, &files, &mut copy)
+                {
                     edit.pending = true;
                 }
                 let users = core.material_users(&edit.path);
@@ -887,6 +917,18 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     },
                 );
             });
+    }
+    if let Some(preset) = copy {
+        match super::shader_ui::apply_copy(core, &preset) {
+            Ok(path) => {
+                if let Some(m) = &mut edit.material {
+                    m.shader = Some(path.clone());
+                    edit.pending = true;
+                }
+                ui.status(format!("Created {path}"));
+            }
+            Err(e) => ui.error(e),
+        }
     }
     let idle =
         u.ctx().input(|i| !i.pointer.any_down()) && u.ctx().memory(|m| m.focused().is_none());

@@ -125,8 +125,9 @@ fn check_material_json(value: &Value, shape: &Value, at: &str) -> EditorResult<(
                     )));
                 };
                 // Optional fields (null in the default) and enum values accept any shape;
-                // serde validates them below.
-                if expected.is_object() {
+                // serde validates them below. Shader parameters are a free map of names
+                // (validated when the material is parsed).
+                if expected.is_object() && !(at.is_empty() && k == "shader_params") {
                     check_material_json(child, expected, &format!("{at}{k}."))?;
                 } else {
                     check_finite(child, &format!("{at}{k}"))?;
