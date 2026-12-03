@@ -552,3 +552,96 @@ fn stepping_through_a_whole_call_matches_a_normal_run() {
     assert_eq!(ctx.log, plain_ctx.log);
     assert_eq!(ctx.log, vec!["[0, 1, 1, 2, 3, 5]"]);
 }
+
+#[test]
+fn stepping_from_an_error_pause_leaves_no_step_behind() {
+    let s = build(
+        "fn on_start() {\n    game.log(\"start\")\n}\nfn on_update(dt: float) {\n    let a = [1]\n    game.log(str(a[3]))\n}\n",
+    );
+    let mut ctx = Ctx::default();
+    let mut vm = Vm::new();
+    let mut inst = instance(&s, &mut vm, &mut ctx);
+    let mut d = Debugger::new();
+    d.set_pause_on_error(true);
+    vm.set_debugger(Some(d));
+    let args = [Value::Float(0.1)];
+    for how in [Resume::StepOver, Resume::StepInto, Resume::StepOut] {
+        assert_eq!(
+            inst.call_hook_debuggable(&mut vm, s.update, &args, &mut ctx)
+                .unwrap(),
+            CallOutcome::Paused
+        );
+        assert!(matches!(vm.pause_reason(), Some(PauseReason::Error(_))));
+        assert!(inst.resume(&mut vm, &mut ctx, how).is_err());
+        assert!(
+            !vm.debugger().unwrap().is_stepping(),
+            "{how:?} after an error left a step"
+        );
+        // An unrelated hook runs through.
+        assert_eq!(
+            inst.call_hook_debuggable(&mut vm, s.start, &[], &mut ctx)
+                .unwrap(),
+            CallOutcome::Done(Value::Unit)
+        );
+    }
+    assert_eq!(ctx.log, vec!["start", "start", "start"]);
+}
+
+#[test]
+fn recursion_steps_by_frame() {
+    let s = build(
+        "fn fact(n: int) -> int {\n    if n <= 1 {\n        return 1\n    }\n    let r = n * fact(n - 1)\n    return r\n}\nfn on_update(dt: float) {\n    game.log(str(fact(4)))\n}\n",
+    );
+    let mut ctx = Ctx::default();
+    let mut vm = Vm::new();
+    let mut inst = instance(&s, &mut vm, &mut ctx);
+    // Stop in the innermost call (n == 1).
+    vm.set_debugger(Some(debugger("main.spk", &[3])));
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &[Value::Float(0.1)], &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    let stack = inst.paused_stack(&vm);
+    let names: Vec<(&str, u32)> = stack
+        .iter()
+        .map(|f| (f.function.as_str(), f.line))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("fact", 3),
+            ("fact", 5),
+            ("fact", 5),
+            ("fact", 5),
+            ("on_update", 9)
+        ]
+    );
+    // Each frame shows its own `n`.
+    for (frame, n) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+        assert_eq!(local(&inst, &vm, frame, "n"), Some(Value::Int(n)));
+    }
+    vm.debugger_mut().unwrap().clear_breakpoints();
+    // Step out lands in the caller's frame of the same function, then step
+    // over stays in that frame until it returns.
+    inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
+    assert_eq!(inst.paused_stack(&vm).len(), 4);
+    assert_eq!(line(&inst, &vm), 6);
+    assert_eq!(local(&inst, &vm, 0, "r"), Some(Value::Int(2)));
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(inst.paused_stack(&vm).len(), 3);
+    assert_eq!(line(&inst, &vm), 6);
+    assert_eq!(local(&inst, &vm, 0, "r"), Some(Value::Int(6)));
+    inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap();
+    assert_eq!(ctx.log, vec!["24"]);
+}
+
+#[test]
+fn breakable_lines_are_the_lines_with_code() {
+    let s = build(
+        "// header\nvar total: int = start()\nfn start() -> int {\n    return 3\n}\n\nfn on_update(dt: float) {\n    let x = 1\n\n    total += x\n}\n",
+    );
+    let lines: Vec<u32> = s.module.breakable_lines("main.spk").into_iter().collect();
+    assert_eq!(lines, vec![4, 8, 10]);
+    assert!(s.module.breakable_lines("other.spk").is_empty());
+}

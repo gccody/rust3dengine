@@ -42,6 +42,9 @@ pub struct DebugUi {
     /// The script editor that last had the keyboard (F9 target when no
     /// script tab is focused).
     pub last_script: Option<String>,
+    /// The game had the keyboard when the debugger took it: it gets it back
+    /// once the script runs on.
+    pub return_game_input: bool,
 }
 
 /// Lines of one script to mark in its gutter while paused.
@@ -153,12 +156,24 @@ fn toggle_at_cursor(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState
     toggle(core, ui, &path, line);
 }
 
-/// Toggles a breakpoint and reports it in the status bar.
+/// Toggles a breakpoint at a line of the script as the editor shows it
+/// (unsaved edits included) and reports it in the status bar.
 pub fn toggle(core: &mut EditorCore, ui: &mut UiState, path: &str, line: usize) {
     let line = u32::try_from(line).unwrap_or(u32::MAX);
-    let r = core.toggle_breakpoint(path, line);
-    ui.report(r, |set| {
-        let name = location(path, line);
+    let r = match ui.scripts.get_mut(path) {
+        Some(doc) => {
+            script_editor::refresh_doc(core, path, doc);
+            core.toggle_buffer_breakpoint(path, &doc.saved, &doc.text, &doc.breakpoints, line)
+                .map(|(shown, set, line)| {
+                    doc.breakpoints = shown;
+                    doc.bp_generation = Some(core.breakpoint_generation());
+                    (set, line)
+                })
+        }
+        None => core.toggle_breakpoint(path, line),
+    };
+    ui.report(r, |(set, line)| {
+        let name = location(path, *line);
         if *set {
             format!("Breakpoint set at {name}")
         } else {
@@ -173,7 +188,12 @@ pub fn toggle(core: &mut EditorCore, ui: &mut UiState, path: &str, line: usize) 
 pub fn frame_update(core: &mut EditorCore, ui: &mut UiState) {
     let paused = core.is_debug_paused();
     if paused {
-        ui.game_input = false;
+        if ui.game_input {
+            ui.game_input = false;
+            ui.debug.return_game_input = true;
+        }
+    } else if std::mem::take(&mut ui.debug.return_game_input) && core.is_playing() {
+        ui.game_input = true;
     }
     let count = core.debug_pause_count();
     if count == ui.debug.seen_pauses {
@@ -714,6 +734,25 @@ fn on_update(dt: float) {
     }
 
     #[test]
+    fn break_reaches_the_debugger_while_the_game_has_the_keyboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = playing_core(dir.path());
+        let ctx = egui::Context::default();
+        let mut ui = UiState::default();
+        core.start_play().unwrap();
+        ui.game_input = true;
+        let none = egui::Modifiers::NONE;
+        // Other editor keys stay with the game (F5 would stop play).
+        press(&ctx, &mut core, &mut ui, egui::Key::F5, none);
+        assert!(core.is_playing());
+        press(&ctx, &mut core, &mut ui, egui::Key::F6, none);
+        core.tick(1.0 / 60.0);
+        assert_eq!(core.debug_pause().unwrap().reason, "pause");
+        // Asking again while paused is refused with a reason.
+        assert!(core.debug_request_pause().is_err());
+    }
+
+    #[test]
     fn debug_commands_precede_the_commands_sharing_their_keys() {
         let pos = |c: Command| Command::ALL.iter().position(|x| *x == c).unwrap();
         assert!(pos(Command::DebugContinue) < pos(Command::PlayToggle));
@@ -764,6 +803,9 @@ fn on_update(dt: float) {
 
         commands::run(Command::DebugContinue, &ctx, &mut core, &mut ui);
         assert!(!core.is_debug_paused());
+        frame_update(&mut core, &mut ui);
+        assert!(ui.game_input, "the game gets the keyboard back");
+        ui.game_input = false;
         // Breakpoint removed from the Debug panel: the game runs on.
         toggle(&mut core, &mut ui, "scripts/c.spk", 3);
         core.tick(1.0 / 60.0);

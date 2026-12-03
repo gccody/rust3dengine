@@ -157,7 +157,14 @@ pub(crate) fn generate<C>(
         .map(|(i, h)| (h.name.clone(), u32::try_from(i).unwrap_or(u32::MAX)))
         .collect();
 
+    let mut source_paths: Vec<Rc<str>> = Vec::new();
+    for f in &functions {
+        if !source_paths.contains(&f.path) {
+            source_paths.push(Rc::clone(&f.path));
+        }
+    }
     Ok(Module {
+        source_paths: source_paths.into_boxed_slice(),
         path: root_path,
         functions,
         root_functions: program.root_functions,

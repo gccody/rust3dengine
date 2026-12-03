@@ -18,11 +18,13 @@
 //! # Zero cost when no debugger is attached
 //!
 //! The interpreter loop is compiled twice (a `const` generic): the normal
-//! loop contains no debugger code at all, and a second copy checks for
+//! loop contains no line checks at all, and a second copy checks for
 //! breakpoints and steps whenever execution reaches a new source line. A
-//! call only runs the checking copy while a [`Debugger`] with breakpoints or
-//! a pending step (or pause-on-error) is attached, so scripts run at full
-//! speed otherwise.
+//! call only runs the checking copy while a step is pending or a file its
+//! module was compiled from has breakpoints, so scripts without
+//! breakpoints run at full speed even while others are being debugged.
+//! Pause-on-error needs no line checks: both copies hand a fault to the
+//! same out-of-line function, which parks the call instead of failing it.
 //!
 //! [`Vm`]: crate::Vm
 //! [`Instance`]: crate::Instance
@@ -33,6 +35,7 @@ use crate::value::{MapKey, Value};
 use crate::vm::RuntimeError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::rc::Rc;
 
 /// Maximum number of files with breakpoints a [`Debugger`] keeps.
 pub const MAX_BREAKPOINT_FILES: usize = 4096;
@@ -40,8 +43,15 @@ pub const MAX_BREAKPOINT_FILES: usize = 4096;
 /// Maximum number of breakpoints per file.
 pub const MAX_BREAKPOINTS_PER_FILE: usize = 4096;
 
-/// Maximum length (bytes) of a watch expression.
+/// Maximum length (characters) of a watch expression.
 pub const MAX_WATCH_LEN: usize = 256;
+
+/// Is `expr` longer than [`MAX_WATCH_LEN`] characters? (Text fields limit
+/// characters, so the limit is in characters, not bytes.)
+#[must_use]
+pub fn watch_too_long(expr: &str) -> bool {
+    expr.len() > MAX_WATCH_LEN * 4 || expr.chars().count() > MAX_WATCH_LEN
+}
 
 /// Maximum nesting depth of a [`VarNode`] tree.
 pub const MAX_VAR_DEPTH: usize = 8;
@@ -240,43 +250,28 @@ impl Debugger {
         self.step.is_some()
     }
 
-    /// Do debuggable calls need the checking interpreter (breakpoints
-    /// exist, a step is pending or pause-on-error is on)? Otherwise they run
-    /// on the normal fast path.
+    /// Is anything set that can stop a debuggable call at a line
+    /// (breakpoints or a pending step)? Pause-on-error needs no line checks:
+    /// the normal interpreter pauses at a fault by itself.
     #[must_use]
     pub fn is_armed(&self) -> bool {
-        !self.breakpoints.is_empty() || self.step.is_some() || self.pause_on_error
+        !self.breakpoints.is_empty() || self.step.is_some()
     }
 
-    /// Decides whether to pause on reaching a new line, at call depth
-    /// `depth` (number of caller frames). Clears the step when it fires.
-    pub(crate) fn should_pause(
-        &mut self,
-        path: &str,
-        line: u32,
-        depth: usize,
-    ) -> Option<PauseReason> {
-        let step_done = match self.step {
-            Some(Step::Any | Step::Requested) => true,
-            Some(Step::Over(d)) => depth <= d,
-            Some(Step::Out(d)) => depth < d,
-            None => false,
-        };
-        if step_done {
-            let requested = self.step == Some(Step::Requested);
-            self.step = None;
-            return Some(if self.has_breakpoint(path, line) {
-                PauseReason::Breakpoint
-            } else if requested {
-                PauseReason::Requested
-            } else {
-                PauseReason::Step
-            });
-        }
-        if self.has_breakpoint(path, line) {
-            return Some(PauseReason::Breakpoint);
-        }
-        None
+    /// Does a call of a module made of functions from `paths` need the
+    /// checking interpreter (a step is pending, or one of those files has
+    /// breakpoints)? Calls of other modules run at full speed even while
+    /// breakpoints exist elsewhere.
+    pub(crate) fn arms(&self, paths: &[Rc<str>]) -> bool {
+        self.step.is_some()
+            || (!self.breakpoints.is_empty()
+                && paths.iter().any(|p| self.breakpoints.contains_key(&**p)))
+    }
+
+    /// The breakpoint lines of one file (looked up once per function entry
+    /// by the checking interpreter, so line checks are integer lookups).
+    pub(crate) fn lines_in(&self, path: &str) -> Option<&BTreeSet<u32>> {
+        self.breakpoints.get(path)
     }
 
     /// A debuggable call finished while a step was pending: the step can no
@@ -286,6 +281,32 @@ impl Debugger {
         if matches!(self.step, Some(Step::Over(_) | Step::Out(_))) {
             self.step = Some(Step::Any);
         }
+    }
+}
+
+/// Decides whether to pause on reaching a new line at call depth `depth`
+/// (number of caller frames), given the pending `step` and whether the line
+/// has a breakpoint. Any pause clears the pending step (the VM does that
+/// when it parks the call).
+pub(crate) fn line_pause(
+    step: Option<Step>,
+    breakpoint: bool,
+    depth: usize,
+) -> Option<PauseReason> {
+    let step_done = match step {
+        Some(Step::Any | Step::Requested) => true,
+        Some(Step::Over(d)) => depth <= d,
+        Some(Step::Out(d)) => depth < d,
+        None => false,
+    };
+    if breakpoint {
+        Some(PauseReason::Breakpoint)
+    } else if !step_done {
+        None
+    } else if step == Some(Step::Requested) {
+        Some(PauseReason::Requested)
+    } else {
+        Some(PauseReason::Step)
     }
 }
 
@@ -567,9 +588,9 @@ pub fn summary(v: &Value) -> String {
 /// Returns a message for syntax errors, unknown names, missing fields or
 /// keys and out-of-range indices.
 pub fn eval_watch(expr: &str, lookup: &dyn Fn(&str) -> Option<Value>) -> Result<Value, String> {
-    if expr.len() > MAX_WATCH_LEN {
+    if watch_too_long(expr) {
         return Err(format!(
-            "watch expression too long (the limit is {MAX_WATCH_LEN} bytes)"
+            "watch expression too long (the limit is {MAX_WATCH_LEN} characters)"
         ));
     }
     let mut p = WatchParser {
@@ -774,7 +795,8 @@ fn member(v: &Value, name: &str) -> Option<Value> {
             Some(Value::Int(i64::try_from(a.try_borrow().ok()?.len()).ok()?))
         }
         (Value::Map(m), "len") => Some(Value::Int(i64::try_from(m.try_borrow().ok()?.len()).ok()?)),
-        (Value::Str(s), "len") => Some(Value::Int(i64::try_from(s.len()).ok()?)),
+        // Characters, like the script's `len()`.
+        (Value::Str(s), "len") => Some(Value::Int(i64::try_from(s.chars().count()).ok()?)),
         _ => None,
     }
 }
@@ -816,10 +838,13 @@ mod tests {
         let mut d = Debugger::new();
         assert!(!d.is_armed());
         d.set_pause_on_error(true);
-        assert!(d.is_armed());
+        assert!(!d.is_armed(), "pause on error needs no line checks");
         d.set_pause_on_error(false);
         d.set_breakpoints("a.spk", [3, 1, 3]).unwrap();
         assert!(d.is_armed());
+        assert!(d.arms(&[Rc::from("b.spk"), Rc::from("a.spk")]));
+        assert!(!d.arms(&[Rc::from("b.spk")]), "other files run fast");
+        assert_eq!(d.lines_in("a.spk").map(BTreeSet::len), Some(2));
         assert!(d.has_breakpoint("a.spk", 1));
         assert!(!d.has_breakpoint("a.spk", 2));
         assert_eq!(
@@ -841,17 +866,23 @@ mod tests {
 
     #[test]
     fn steps_fire_by_depth() {
+        let over = Some(Step::Over(1));
+        assert_eq!(line_pause(over, false, 2), None);
+        assert_eq!(line_pause(over, false, 1), Some(PauseReason::Step));
+        let out = Some(Step::Out(1));
+        assert_eq!(line_pause(out, false, 1), None);
+        assert_eq!(line_pause(out, false, 0), Some(PauseReason::Step));
+        assert_eq!(
+            line_pause(Some(Step::Requested), true, 9),
+            Some(PauseReason::Breakpoint)
+        );
+        assert_eq!(
+            line_pause(Some(Step::Requested), false, 9),
+            Some(PauseReason::Requested)
+        );
+        assert_eq!(line_pause(None, true, 0), Some(PauseReason::Breakpoint));
+        assert_eq!(line_pause(None, false, 0), None);
         let mut d = Debugger::new();
-        d.step = Some(Step::Over(1));
-        assert_eq!(d.should_pause("a", 1, 2), None);
-        assert_eq!(d.should_pause("a", 2, 1), Some(PauseReason::Step));
-        assert_eq!(d.step, None);
-        d.step = Some(Step::Out(1));
-        assert_eq!(d.should_pause("a", 1, 1), None);
-        assert_eq!(d.should_pause("a", 1, 0), Some(PauseReason::Step));
-        d.set_breakpoints("a", [5]).unwrap();
-        d.request_pause();
-        assert_eq!(d.should_pause("a", 5, 9), Some(PauseReason::Breakpoint));
         d.step = Some(Step::Over(0));
         d.call_finished();
         assert_eq!(d.step, Some(Step::Any));
@@ -866,11 +897,17 @@ mod tests {
             "map" => Some(map.clone()),
             "i" => Some(Value::Int(1)),
             "p" => Some(Value::Vec3(glam::Vec3::new(1.0, 2.0, 3.0))),
+            "name" => Some(Value::str("héllo")),
             _ => None,
         };
         assert_eq!(eval_watch("arr[i]", &lookup), Ok(Value::Int(20)));
         assert_eq!(eval_watch(" arr [ 0 ] ", &lookup), Ok(Value::Int(10)));
         assert_eq!(eval_watch("arr.len", &lookup), Ok(Value::Int(2)));
+        assert_eq!(
+            eval_watch("name.len", &lookup),
+            Ok(Value::Int(5)),
+            "characters"
+        );
         assert_eq!(eval_watch("map[\"bob\"]", &lookup), Ok(Value::Float(1.5)));
         assert_eq!(eval_watch("p.y", &lookup), Ok(Value::Float(2.0)));
         assert!(
@@ -893,6 +930,9 @@ mod tests {
         assert!(eval_watch("", &lookup).is_err());
         assert!(eval_watch("map[\"x", &lookup).is_err());
         assert!(eval_watch(&"a".repeat(MAX_WATCH_LEN + 1), &lookup).is_err());
+        // The limit counts characters.
+        assert!(!watch_too_long(&"é".repeat(MAX_WATCH_LEN)));
+        assert!(watch_too_long(&"é".repeat(MAX_WATCH_LEN + 1)));
         let deep = format!("{}i{}", "arr[".repeat(40), "]".repeat(40));
         assert!(eval_watch(&deep, &lookup).is_err());
     }

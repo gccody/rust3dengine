@@ -147,7 +147,7 @@ fn capture_lit(
         Some(p) => (
             &p.sim.state.world,
             &p.sim.state.settings,
-            p.sim.state.debug_lines.as_slice(),
+            p.sim.debug_lines(),
         ),
         None => (&core.world, &core.settings, &[][..]),
     };
@@ -155,7 +155,7 @@ fn capture_lit(
     // game view size to the screenshot size.
     let ui = match (&core.play, camera) {
         (Some(p), CameraChoice::Game) => scale_commands(
-            &p.sim.state.ui,
+            p.sim.hud_commands(),
             p.sim.state.screen_size,
             Vec2::new(width as f32, height as f32),
         ),

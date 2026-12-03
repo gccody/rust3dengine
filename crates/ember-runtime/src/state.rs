@@ -332,7 +332,9 @@ impl GameState {
             .collect()
     }
 
-    /// Writes a script export of a running instance.
+    /// Writes a script export of a running instance, also while one of
+    /// its hooks is paused in the debugger (the paused call continues with
+    /// the new value).
     pub fn set_script_export(
         &mut self,
         id: EntityId,
@@ -343,9 +345,17 @@ impl GameState {
             .instances
             .get_mut(&id)
             .ok_or_else(|| format!("entity {id} has no running script"))?;
-        let inst = slot.instance.as_mut().ok_or_else(|| {
-            format!("entity {id}'s script is executing; access its fields directly")
-        })?;
+        let inst = match slot.instance.as_mut() {
+            Some(inst) => inst,
+            None => match self.parked.as_mut() {
+                Some((parked, inst)) if *parked == id => inst,
+                _ => {
+                    return Err(format!(
+                        "entity {id}'s script is executing; access its fields directly"
+                    ));
+                }
+            },
+        };
         inst.set_export(name, value).map_err(|e| e.to_string())
     }
 }

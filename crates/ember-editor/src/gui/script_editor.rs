@@ -9,8 +9,10 @@
 //!
 //! The gutter is also the debugger's: clicking it toggles a breakpoint
 //! (saved with the project, see `core::debugger`), and while a script is
-//! paused the line it stopped at is highlighted. Breakpoints move with
-//! their lines as the text is edited.
+//! paused the line it stopped at is highlighted. Breakpoints shown in a
+//! buffer follow its edits; the saved ones stay relative to the file on
+//! disk (the code the game runs) and take the buffer's positions on save,
+//! so discarding edits never leaves them moved.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -25,6 +27,7 @@ use super::state::{ScriptDoc, Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
 use crate::core::EditorCore;
+use crate::core::debugger::shift_breakpoints;
 
 /// Code colours.
 mod syntax {
@@ -220,13 +223,50 @@ pub fn open(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     open_at(core, ui, path, None);
 }
 
+/// Brings a document's derived state up to date with its text: the
+/// diagnostics, and the breakpoints shown for it (they follow edits, and
+/// pick up changes of the saved breakpoints made elsewhere — the Debug
+/// panel, RPC). Cheap when nothing changed: no copies, one comparison.
+pub fn refresh_doc(core: &EditorCore, path: &str, doc: &mut ScriptDoc) {
+    if doc.text != doc.last_checked {
+        doc.breakpoints = shift_breakpoints(&doc.last_checked, &doc.text, &doc.breakpoints);
+        (doc.diagnostics, doc.code_lines) = core.check_script_lines(path, &doc.text);
+        doc.last_checked = doc.text.clone();
+    }
+    let generation = core.breakpoint_generation();
+    if doc.bp_generation != Some(generation) {
+        doc.bp_generation = Some(generation);
+        // The saved breakpoints are relative to the saved text.
+        doc.breakpoints = shift_breakpoints(&doc.saved, &doc.text, &core.breakpoints_in(path));
+    }
+}
+
+/// A breakpoint at `line` cannot stop: the script compiles and the line
+/// has no code (when it does not compile, nothing is known).
+fn unverified(code_lines: Option<&std::collections::BTreeSet<u32>>, line: u32) -> bool {
+    code_lines.is_some_and(|c| !c.contains(&line))
+}
+
+/// Replaces a document's text with the file's new content from disk
+/// (reload, external change): the saved breakpoints move with the change
+/// and the document shows them again.
+fn take_disk_text(core: &mut EditorCore, path: &str, doc: &mut ScriptDoc, text: String) {
+    core.rebase_breakpoints(path, &doc.saved, &text);
+    doc.text = text.clone();
+    doc.saved = text;
+    doc.bp_generation = None;
+}
+
 /// Saves a script document (compiling it; saving with errors is allowed
-/// and reported).
+/// and reported). The breakpoints shown for the buffer become the saved
+/// ones.
 pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
-    let Some(doc) = ui.scripts.get(path) else {
+    let Some(doc) = ui.scripts.get_mut(path) else {
         return;
     };
+    refresh_doc(core, path, doc);
     let text = doc.text.clone();
+    let shown: Vec<u32> = doc.breakpoints.iter().copied().collect();
     let r = core.write_script(path, &text, true);
     let playing = core.is_playing();
     if let Some(diags) = ui.report(r, |d| {
@@ -248,12 +288,18 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         doc.diagnostics = diags;
         doc.conflict = false;
         doc.disk_mtime = mtime(core, path);
+        if let Err(e) = core.set_breakpoints(path, &shown) {
+            ui.error(format!("Breakpoints of {path}: {e}"));
+        } else if let Some(doc) = ui.scripts.get_mut(path) {
+            doc.bp_generation = None;
+        }
     }
 }
 
 /// Checks open documents against the files on disk: clean documents reload,
-/// edited ones are flagged as conflicts. Called about once a second.
-pub fn sync_with_disk(core: &EditorCore, ui: &mut UiState) {
+/// edited ones are flagged as conflicts. Saved breakpoints follow the
+/// change on disk either way. Called about once a second.
+pub fn sync_with_disk(core: &mut EditorCore, ui: &mut UiState) {
     let mut reloaded = Vec::new();
     for (path, doc) in ui.scripts.iter_mut() {
         let now = mtime(core, path);
@@ -268,10 +314,13 @@ pub fn sync_with_disk(core: &EditorCore, ui: &mut UiState) {
             continue;
         }
         if doc.dirty() {
+            // The buffer keeps its own breakpoint positions until the user
+            // picks a version.
+            core.rebase_breakpoints(path, &doc.saved, &text);
+            doc.bp_generation = Some(core.breakpoint_generation());
             doc.conflict = true;
         } else {
-            doc.text = text.clone();
-            doc.saved = text;
+            take_disk_text(core, path, doc, text);
             reloaded.push(path.clone());
         }
     }
@@ -442,11 +491,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     let mut keep_mine = false;
     {
         let doc = ui.scripts.get_mut(path).expect("document loaded");
-        // Live diagnostics.
-        if doc.text != doc.last_checked {
-            doc.diagnostics = core.check_script_source(path, &doc.text);
-            doc.last_checked = doc.text.clone();
-        }
+        // Live diagnostics and breakpoint positions.
+        refresh_doc(core, path, doc);
         // Toolbar.
         u.horizontal(|u| {
             u.label(RichText::new(icons::FILE_CODE).color(PALETTE.text_dim));
@@ -512,8 +558,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         && let Ok(text) = core.assets.read_string(path)
         && let Some(doc) = ui.scripts.get_mut(path)
     {
+        // The saved breakpoints already follow the disk version.
         doc.text = text.clone();
         doc.saved = text;
+        doc.bp_generation = None;
         doc.conflict = false;
     }
     if keep_mine && let Some(doc) = ui.scripts.get_mut(path) {
@@ -534,12 +582,24 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if has_focus {
         ui.debug.last_script = Some(path.to_string());
     }
-    // Debugger marks: breakpoints and, while paused, the execution line.
-    let breakpoints = core.breakpoints_in(path);
-    let exec = super::debugger::exec_marks(core.debug_pause().as_ref(), ui.debug.frame, path);
     let mut toggle_line: Option<usize> = None;
     let doc = ui.scripts.get_mut(path).expect("document loaded");
-    let start_text = doc.text.clone();
+    // Debugger marks: breakpoints and, while paused, the execution line
+    // (the running code is the saved text; unsaved edits move it).
+    let breakpoints = doc.breakpoints.clone();
+    let code_lines = doc.code_lines.as_ref();
+    let mut exec = super::debugger::exec_marks(core.debug_pause().as_ref(), ui.debug.frame, path);
+    if doc.dirty() && (exec.current.is_some() || exec.selected.is_some()) {
+        let map = |l: Option<u32>| {
+            l.and_then(|l| {
+                shift_breakpoints(&doc.saved, &doc.text, &std::iter::once(l).collect())
+                    .first()
+                    .copied()
+            })
+        };
+        exec.current = map(exec.current);
+        exec.selected = map(exec.selected);
+    }
     if has_focus && ctrl_f {
         doc.find = Some(doc.find.take().unwrap_or_default());
         doc.focus_find = true;
@@ -833,8 +893,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         color,
                     );
                     let mid = egui::pos2(mark_x, y + row_h / 2.0);
-                    let has_bp = u32::try_from(line).is_ok_and(|l| breakpoints.contains(&l));
-                    if has_bp {
+                    let line_no = u32::try_from(line).unwrap_or(u32::MAX);
+                    let has_bp = breakpoints.contains(&line_no);
+                    if has_bp && unverified(code_lines, line_no) {
+                        // On a line without code (the script changed, or it
+                        // does not compile): it cannot stop there.
+                        painter.circle_stroke(
+                            mid,
+                            4.5,
+                            egui::Stroke::new(1.5, super::debugger::BREAKPOINT),
+                        );
+                    } else if has_bp {
                         painter.circle_filled(mid, 5.0, super::debugger::BREAKPOINT);
                     } else if hovered_line == Some(line) {
                         painter.circle_filled(
@@ -1055,11 +1124,6 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if let Some(j) = jump {
         doc.goto = Some(j);
     }
-    // Breakpoints stay on their statements while lines are added or
-    // removed above them.
-    if doc.text != start_text {
-        core.shift_breakpoints_for_edit(path, &start_text, &doc.text);
-    }
     if let Some(line) = toggle_line {
         super::debugger::toggle(core, ui, path, line);
     }
@@ -1239,6 +1303,84 @@ mod tests {
     }
 
     #[test]
+    fn breakpoints_follow_the_buffer_but_stay_saved_against_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let src = "fn on_update(dt: float) {\n    let a = 1\n\n    let b = 2\n}\n";
+        let path = "scripts/a.spk";
+        core.write_script(path, src, false).unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        let shown = |ui: &mut UiState, core: &EditorCore| {
+            let doc = ui.scripts.get_mut(path).unwrap();
+            refresh_doc(core, path, doc);
+            doc.breakpoints.iter().copied().collect::<Vec<u32>>()
+        };
+        let saved = |core: &EditorCore| core.breakpoints_in(path).into_iter().collect::<Vec<u32>>();
+        let file = || std::fs::read_to_string(dir.path().join(".ember/debug.json")).unwrap();
+        // The blank line 3 snaps to the next line with code.
+        super::super::debugger::toggle(&mut core, &mut ui, path, 3);
+        assert_eq!(saved(&core), [4]);
+        assert_eq!(shown(&mut ui, &core), [4]);
+        let on_disk = file();
+
+        // Unsaved edits move what is shown, not what is saved (no writes).
+        ui.scripts
+            .get_mut(path)
+            .unwrap()
+            .text
+            .insert_str(0, "// one\n// two\n");
+        assert_eq!(shown(&mut ui, &core), [6]);
+        assert_eq!(saved(&core), [4]);
+        assert_eq!(file(), on_disk);
+
+        // A breakpoint toggled in the dirty buffer maps onto the saved text.
+        super::super::debugger::toggle(&mut core, &mut ui, path, 4);
+        assert_eq!(shown(&mut ui, &core), [4, 6]);
+        assert_eq!(saved(&core), [2, 4]);
+
+        // Discarding the edits shows the saved positions again.
+        ui.scripts.remove(path);
+        open(&mut core, &mut ui, path);
+        assert_eq!(shown(&mut ui, &core), [2, 4]);
+
+        // Saving re-anchors the saved breakpoints on the buffer's positions.
+        ui.scripts
+            .get_mut(path)
+            .unwrap()
+            .text
+            .insert_str(0, "// top\n");
+        assert_eq!(shown(&mut ui, &core), [3, 5]);
+        save(&mut core, &mut ui, path);
+        assert_eq!(saved(&core), [3, 5]);
+        assert_eq!(shown(&mut ui, &core), [3, 5]);
+
+        // A change on disk moves them too.
+        let doc = ui.scripts.get_mut(path).unwrap();
+        doc.disk_mtime = Some(SystemTime::UNIX_EPOCH);
+        let changed = format!("// external\n{}", doc.saved);
+        std::fs::write(dir.path().join(path), changed).unwrap();
+        sync_with_disk(&mut core, &mut ui);
+        assert_eq!(saved(&core), [4, 6]);
+        assert_eq!(shown(&mut ui, &core), [4, 6]);
+
+        // Removing one elsewhere (Debug panel, RPC) shows up in the buffer.
+        core.set_breakpoints(path, &[6]).unwrap();
+        assert_eq!(shown(&mut ui, &core), [6]);
+
+        // A breakpoint left on a line without code is shown as unverified.
+        let doc = ui.scripts.get_mut(path).unwrap();
+        assert!(!unverified(doc.code_lines.as_ref(), 6));
+        doc.text = doc.text.replace("    let b = 2", "");
+        refresh_doc(&core, path, doc);
+        assert!(doc.breakpoints.contains(&6));
+        assert!(unverified(doc.code_lines.as_ref(), 6));
+        doc.text.push_str("nope(");
+        refresh_doc(&core, path, doc);
+        assert!(!unverified(doc.code_lines.as_ref(), 6), "unknown");
+    }
+
+    #[test]
     fn disk_sync_reloads_clean_and_flags_dirty_docs() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -1260,7 +1402,7 @@ mod tests {
         }
         std::fs::write(dir.path().join("scripts/a.spk"), "// external a\n").unwrap();
         std::fs::write(dir.path().join("scripts/b.spk"), "// external b\n").unwrap();
-        sync_with_disk(&core, &mut ui);
+        sync_with_disk(&mut core, &mut ui);
         assert_eq!(ui.scripts["scripts/a.spk"].text, "// external a\n");
         assert!(!ui.scripts["scripts/a.spk"].conflict);
         assert!(ui.scripts["scripts/b.spk"].conflict);

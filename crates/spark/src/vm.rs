@@ -9,7 +9,9 @@
 
 use crate::builtins::{self, MAX_STRING_LEN, TYPE_FAULT};
 use crate::bytecode::{Function, Instr, Module};
-use crate::debug::{CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable};
+use crate::debug::{
+    CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause,
+};
 use crate::diagnostic::render_snippet;
 use crate::meter::Meter;
 use crate::rng::{DEFAULT_SEED, Rng};
@@ -596,18 +598,22 @@ impl Vm {
             Resume::StepOver => Some(Step::Over(depth)),
             Resume::StepOut => Some(Step::Out(depth)),
         };
-        if step.is_some() || self.debugger.is_some() {
-            self.debugger.get_or_insert_with(Box::default).step = step;
-        }
-        self.regs = regs;
-        self.frames = frames;
         if let PauseReason::Error(e) = reason {
-            // A fault cannot be continued: the call fails now.
+            // A fault cannot be continued: the call fails now, and no step
+            // is left behind to stop some unrelated later call.
+            if let Some(d) = self.debugger.as_deref_mut() {
+                d.step = None;
+            }
             self.regs.clear();
             self.frames.clear();
             self.last_instructions = meter.used();
             return Err(e);
         }
+        if step.is_some() || self.debugger.is_some() {
+            self.debugger.get_or_insert_with(Box::default).step = step;
+        }
+        self.regs = regs;
+        self.frames = frames;
         self.run_debuggable(
             module,
             globals,
@@ -635,7 +641,12 @@ impl Vm {
         instance: u64,
     ) -> Result<CallOutcome<Value>, RuntimeError> {
         let pause_on_error = self.debugger.as_ref().is_some_and(|d| d.pause_on_error());
-        let armed = self.debugger.as_ref().is_some_and(|d| d.is_armed());
+        // Only calls that can reach a breakpoint (or a pending step) pay
+        // for line checks; faults pause on the normal path too.
+        let armed = self
+            .debugger
+            .as_ref()
+            .is_some_and(|d| d.arms(&module.source_paths));
         let exit = if armed {
             self.interpret::<C, true>(
                 module,
@@ -667,6 +678,10 @@ impl Vm {
                     at,
                     reason,
                 } = *point;
+                // Whatever stopped the call, a pending step is used up.
+                if let Some(d) = self.debugger.as_deref_mut() {
+                    d.step = None;
+                }
                 self.suspended = Some(Box::new(Suspended {
                     instance,
                     regs: std::mem::take(&mut self.regs),
@@ -854,6 +869,12 @@ impl Vm {
         let mut deferred: Option<String> = deferred;
         // Line of the current frame the debugger last looked at.
         let mut dbg_line = pos.line;
+        // The debugger is only read in the loop (a pause clears the step
+        // once the call is parked). The breakpoint lines of the current
+        // function's file are looked up when the function changes, so a
+        // new line costs an integer lookup.
+        let dbg: Option<&Debugger> = if DEBUG { debugger.as_deref() } else { None };
+        let step = dbg.and_then(|d| d.step);
 
         let Some(mut f) = module.functions.get(pos.cur as usize) else {
             return Err(RuntimeError::new(
@@ -869,6 +890,10 @@ impl Vm {
         let mut base = pos.base;
         let mut pc = pos.pc;
         let mut code: &[Instr] = &f.code;
+        let mut bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
+        // File of `bp_lines`: most calls stay in one file, so the lookup is
+        // repeated only when a call crosses into another (imported) file.
+        let mut bp_path: &Rc<str> = &f.path;
 
         // Raises a runtime error at the current instruction. The work is done
         // in a cold, out-of-line function to keep the dispatch loop small.
@@ -876,16 +901,14 @@ impl Vm {
             ($msg:expr) => {{
                 meter.fuel = budget;
                 *last_instructions = meter.used();
-                // Only the debugging copy of the loop can pause on faults,
-                // so the normal copy's fault path stays as small as before.
                 return raise(
                     module,
                     regs_vec,
                     frames,
                     cur,
                     pc,
-                    if DEBUG { base } else { 0 },
-                    DEBUG && pause_on_error,
+                    base,
+                    pause_on_error,
                     $msg,
                 );
             }};
@@ -987,10 +1010,8 @@ impl Vm {
                 && !(pc + 1 == code.len() && matches!(code.get(pc), Some(Instr::ReturnUnit)))
             {
                 dbg_line = span.line;
-                if let Some(reason) = debugger
-                    .as_deref_mut()
-                    .and_then(|d| d.should_pause(&f.path, dbg_line, frames.len()))
-                {
+                let breakpoint = bp_lines.is_some_and(|l| l.contains(&dbg_line));
+                if let Some(reason) = line_pause(step, breakpoint, frames.len()) {
                     meter.fuel = budget;
                     return Ok(Exit::Pause(Box::new(PausePoint {
                         pos: Pos {
@@ -1436,6 +1457,10 @@ impl Vm {
                     pc = 0;
                     if DEBUG {
                         dbg_line = 0;
+                        if !Rc::ptr_eq(bp_path, &f.path) {
+                            bp_path = &f.path;
+                            bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
+                        }
                     }
                 }
                 Instr::CallHost { import, args, dst } => {
@@ -1837,6 +1862,10 @@ impl Vm {
                         if DEBUG {
                             // The rest of the calling line does not stop again.
                             dbg_line = cf.spans.get(pc.wrapping_sub(1)).map_or(0, |s| s.line);
+                            if !Rc::ptr_eq(bp_path, &f.path) {
+                                bp_path = &f.path;
+                                bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
+                            }
                         }
                     } else {
                         meter.fuel = budget;
@@ -1858,6 +1887,10 @@ impl Vm {
                         if DEBUG {
                             // The rest of the calling line does not stop again.
                             dbg_line = cf.spans.get(pc.wrapping_sub(1)).map_or(0, |s| s.line);
+                            if !Rc::ptr_eq(bp_path, &f.path) {
+                                bp_path = &f.path;
+                                bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
+                            }
                         }
                     } else {
                         meter.fuel = budget;

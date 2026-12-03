@@ -10,13 +10,21 @@
 //! middle of that hook (see `ember_runtime::simulation`), so the editor's
 //! own loop keeps drawing and answering requests; [`EditorCore::tick`]
 //! simply does not advance the game until it is resumed.
+//!
+//! Saved breakpoints are relative to the script text **on disk**, which is
+//! what a running game executes. Unsaved edits in the script editor never
+//! move them (the editor keeps its own display positions for the buffer and
+//! re-anchors the saved set when the buffer is saved); writes of the file
+//! through the editor shift them with their statements. Breakpoints on
+//! lines without code snap to the next line that has some, so every
+//! breakpoint is one the game can actually stop at.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use ember_runtime::core::assets::normalize_path;
+use ember_runtime::core::assets::{AssetSource, normalize_path};
 use ember_runtime::core::fsutil::atomic_write;
-use ember_runtime::scripts::{DebugPause, DebugScopes, DebugVar};
+use ember_runtime::scripts::{DebugPause, DebugScopes, DebugVar, ScriptDiagnostic};
 use serde::{Deserialize, Serialize};
 use spark::Resume;
 
@@ -68,7 +76,7 @@ impl DebugSettings {
         }
         self.breakpoints = clean;
         self.watches
-            .retain(|w| !w.trim().is_empty() && w.len() <= spark::debug::MAX_WATCH_LEN);
+            .retain(|w| !w.trim().is_empty() && !spark::debug::watch_too_long(w));
         self.watches.truncate(MAX_WATCHES);
         self
     }
@@ -172,6 +180,30 @@ pub fn shift_breakpoints(before: &str, after: &str, lines: &BTreeSet<u32>) -> BT
         .collect()
 }
 
+/// The first line with code at or after `line` (or `line` itself when the
+/// lines with code are unknown or all above it).
+#[must_use]
+pub fn snap_line(line: u32, code: Option<&BTreeSet<u32>>) -> u32 {
+    code.and_then(|c| c.range(line..).next().copied())
+        .unwrap_or(line)
+}
+
+/// [`snap_line`] for every line of a set.
+fn snap_lines(lines: &BTreeSet<u32>, code: &BTreeSet<u32>) -> BTreeSet<u32> {
+    lines.iter().map(|&l| snap_line(l, Some(code))).collect()
+}
+
+/// Adds `line` to `lines`, or removes it if present. Returns whether it is
+/// in the set now.
+fn toggle_in(lines: &mut BTreeSet<u32>, line: u32) -> bool {
+    if lines.remove(&line) {
+        false
+    } else {
+        lines.insert(line);
+        true
+    }
+}
+
 /// Normalizes a script path for breakpoints.
 fn script_path(path: &str) -> EditorResult<String> {
     let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
@@ -211,6 +243,15 @@ impl EditorCore {
         }
     }
 
+    /// Saves the settings; a failure is reported as a warning (the change
+    /// is already in effect for this session).
+    fn persist_debug_settings(&mut self) {
+        if let Err(e) = self.save_debug_settings() {
+            self.log
+                .warn("editor", format!("debugger settings not saved: {e}"));
+        }
+    }
+
     fn save_debug_settings(&mut self) -> EditorResult<()> {
         let path = self.debug_settings_path();
         if let Some(dir) = path.parent() {
@@ -236,13 +277,51 @@ impl EditorCore {
             .unwrap_or_default()
     }
 
+    /// Changes whenever the saved breakpoints change (front ends showing
+    /// breakpoints refresh then).
+    pub fn breakpoint_generation(&self) -> u64 {
+        self.breakpoint_generation
+    }
+
+    /// The lines of `path` where a breakpoint can stop, compiled from
+    /// `source` (or the file on disk). `None` if it does not compile.
+    pub fn breakable_lines(&self, path: &str, source: Option<&str>) -> Option<BTreeSet<u32>> {
+        let disk;
+        let source = match source {
+            Some(s) => s,
+            None => {
+                disk = self.assets.read_string(path).ok()?;
+                &disk
+            }
+        };
+        self.checker
+            .compile_in(self.assets.as_ref(), path, source)
+            .ok()
+            .map(|m| m.breakable_lines(path))
+    }
+
+    /// Compiles one script from source (without saving), like
+    /// [`EditorCore::check_script_source`], and also returns the lines a
+    /// breakpoint can stop at when it compiles.
+    pub fn check_script_lines(
+        &self,
+        path: &str,
+        source: &str,
+    ) -> (Vec<ScriptDiagnostic>, Option<BTreeSet<u32>>) {
+        match self.checker.compile_in(self.assets.as_ref(), path, source) {
+            Ok(m) => (Vec::new(), Some(m.breakable_lines(path))),
+            Err(d) => (d, None),
+        }
+    }
+
     /// Replaces the breakpoints of a script (an empty list clears them),
-    /// saves them and applies them to the running game. Returns the sorted
-    /// lines.
+    /// applies them to the running game and saves them. Lines without code
+    /// move to the next line with code (when the script compiles). Returns
+    /// the sorted lines.
     ///
     /// # Errors
-    /// Invalid path, line 0 or above [`MAX_LINE`], too many breakpoints, or
-    /// the settings file cannot be written.
+    /// Invalid path, line 0 or above [`MAX_LINE`], or too many breakpoints.
+    /// A settings file that cannot be written is only a warning.
     pub fn set_breakpoints(&mut self, path: &str, lines: &[u32]) -> EditorResult<Vec<u32>> {
         let path = script_path(path)?;
         if let Some(bad) = lines.iter().find(|l| !(1..=MAX_LINE).contains(*l)) {
@@ -250,7 +329,12 @@ impl EditorCore {
                 "breakpoint line {bad} is out of range (1..={MAX_LINE})"
             )));
         }
-        let set: BTreeSet<u32> = lines.iter().copied().collect();
+        let mut set: BTreeSet<u32> = lines.iter().copied().collect();
+        if !set.is_empty()
+            && let Some(code) = self.breakable_lines(&path, None)
+        {
+            set = snap_lines(&set, &code);
+        }
         if set.len() > MAX_BREAKPOINTS_PER_FILE {
             return Err(invalid(format!(
                 "too many breakpoints in {path} (the limit is {MAX_BREAKPOINTS_PER_FILE})"
@@ -268,28 +352,78 @@ impl EditorCore {
             }
             self.debug.breakpoints.insert(path.clone(), set.clone());
         }
-        self.apply_breakpoints(&path);
-        self.save_debug_settings()?;
+        self.breakpoints_changed(&path);
         Ok(set.into_iter().collect())
     }
 
-    /// Adds or removes the breakpoint at `path:line`. Returns `true` if it
-    /// is set now.
+    /// Applies, saves and announces a change of one script's breakpoints.
+    fn breakpoints_changed(&mut self, path: &str) {
+        self.breakpoint_generation += 1;
+        self.apply_breakpoints(path);
+        self.persist_debug_settings();
+    }
+
+    /// Adds or removes the breakpoint at `path:line` (a line without code
+    /// means the next line with code). Returns whether it is set now and
+    /// its line.
     ///
     /// # Errors
     /// See [`EditorCore::set_breakpoints`].
-    pub fn toggle_breakpoint(&mut self, path: &str, line: u32) -> EditorResult<bool> {
+    pub fn toggle_breakpoint(&mut self, path: &str, line: u32) -> EditorResult<(bool, u32)> {
         let path = script_path(path)?;
+        let line = snap_line(line, self.breakable_lines(&path, None).as_ref());
         let mut lines = self.breakpoints_in(&path);
-        let now = if lines.remove(&line) {
-            false
-        } else {
-            lines.insert(line);
-            true
-        };
+        let now = toggle_in(&mut lines, line);
         let lines: Vec<u32> = lines.into_iter().collect();
         self.set_breakpoints(&path, &lines)?;
-        Ok(now)
+        Ok((now, line))
+    }
+
+    /// Toggles a breakpoint in an editor buffer that may have unsaved edits:
+    /// `display` are the breakpoints as shown for `buffer` (whose last saved
+    /// text is `saved`), `line` a line of `buffer`. The saved breakpoints
+    /// get the same change mapped back onto the saved text (a line that
+    /// only exists in the buffer maps to its nearest saved neighbour until
+    /// the buffer is saved). Returns the new display set, whether the
+    /// breakpoint is set now, and its line in the buffer.
+    ///
+    /// # Errors
+    /// See [`EditorCore::set_breakpoints`].
+    pub fn toggle_buffer_breakpoint(
+        &mut self,
+        path: &str,
+        saved: &str,
+        buffer: &str,
+        display: &BTreeSet<u32>,
+        line: u32,
+    ) -> EditorResult<(BTreeSet<u32>, bool, u32)> {
+        let path = script_path(path)?;
+        let line = snap_line(line, self.breakable_lines(&path, Some(buffer)).as_ref());
+        let mut shown = display.clone();
+        let now = toggle_in(&mut shown, line);
+        let on_disk = shift_breakpoints(buffer, saved, &shown);
+        let on_disk: Vec<u32> = on_disk.into_iter().collect();
+        self.set_breakpoints(&path, &on_disk)?;
+        Ok((shown, now, line))
+    }
+
+    /// The text of a script changed from `before` to `after` (a write
+    /// through the editor, a change on disk): its saved breakpoints move
+    /// with their statements.
+    pub fn rebase_breakpoints(&mut self, path: &str, before: &str, after: &str) {
+        let Some(lines) = self.debug.breakpoints.get(path) else {
+            return;
+        };
+        let moved = shift_breakpoints(before, after, lines);
+        if &moved == lines {
+            return;
+        }
+        if moved.is_empty() {
+            self.debug.breakpoints.remove(path);
+        } else {
+            self.debug.breakpoints.insert(path.to_string(), moved);
+        }
+        self.breakpoints_changed(path);
     }
 
     /// Removes the breakpoints of one script, or all of them.
@@ -304,46 +438,34 @@ impl EditorCore {
             None => {
                 let paths: Vec<String> = self.debug.breakpoints.keys().cloned().collect();
                 self.debug.breakpoints.clear();
+                self.breakpoint_generation += 1;
                 for p in paths {
                     self.apply_breakpoints(&p);
                 }
-                self.save_debug_settings()?;
+                self.persist_debug_settings();
             }
         }
         Ok(())
     }
 
-    /// Keeps breakpoints on their statements while a script's text is
-    /// edited (`before` → `after`). Saved only when something moved.
-    pub fn shift_breakpoints_for_edit(&mut self, path: &str, before: &str, after: &str) {
-        let Some(lines) = self.debug.breakpoints.get(path) else {
-            return;
-        };
-        let moved = shift_breakpoints(before, after, lines);
-        if &moved != lines {
-            let moved: Vec<u32> = moved.into_iter().collect();
-            if let Err(e) = self.set_breakpoints(path, &moved) {
-                self.log.warn("editor", format!("breakpoints: {e}"));
-            }
-        }
-    }
-
     /// Turns pause-on-error on or off (saved, applied to the running game).
     ///
     /// # Errors
-    /// The settings file cannot be written.
+    /// None today (a settings file that cannot be written is a warning).
     pub fn set_pause_on_error(&mut self, on: bool) -> EditorResult<()> {
         self.debug.pause_on_error = on;
         if let Some(play) = &mut self.play {
-            play.sim.scripts_mut().set_pause_on_error(on);
+            play.sim.set_pause_on_error(on);
         }
-        self.save_debug_settings()
+        self.persist_debug_settings();
+        Ok(())
     }
 
     /// Replaces the watch expressions (saved).
     ///
     /// # Errors
-    /// Too many or too long expressions, or the file cannot be written.
+    /// Too many or too long expressions (a settings file that cannot be
+    /// written is a warning).
     pub fn set_watches(&mut self, watches: Vec<String>) -> EditorResult<()> {
         if watches.len() > MAX_WATCHES {
             return Err(invalid(format!(
@@ -353,9 +475,9 @@ impl EditorCore {
         let mut clean = Vec::with_capacity(watches.len());
         for w in watches {
             let w = w.trim().to_string();
-            if w.len() > spark::debug::MAX_WATCH_LEN {
+            if spark::debug::watch_too_long(&w) {
                 return Err(invalid(format!(
-                    "watch expression too long (the limit is {} bytes)",
+                    "watch expression too long (the limit is {} characters)",
                     spark::debug::MAX_WATCH_LEN
                 )));
             }
@@ -364,14 +486,15 @@ impl EditorCore {
             }
         }
         self.debug.watches = clean;
-        self.save_debug_settings()
+        self.persist_debug_settings();
+        Ok(())
     }
 
     /// Pushes one script's breakpoints into the running game.
     fn apply_breakpoints(&mut self, path: &str) {
         let lines: Vec<u32> = self.breakpoints_in(path).into_iter().collect();
         if let Some(play) = &mut self.play
-            && let Err(e) = play.sim.scripts_mut().set_breakpoints(path, &lines)
+            && let Err(e) = play.sim.set_breakpoints(path, &lines)
         {
             self.log
                 .warn("editor", format!("breakpoints in {path}: {e}"));
@@ -380,12 +503,11 @@ impl EditorCore {
 
     /// Attaches the debugger with the saved settings to a new game.
     pub(super) fn configure_debugger(&self, sim: &mut ember_runtime::Simulation) {
-        let scripts = sim.scripts_mut();
-        scripts.set_debugging(true);
-        scripts.set_pause_on_error(self.debug.pause_on_error);
+        sim.set_debugging(true);
+        sim.set_pause_on_error(self.debug.pause_on_error);
         for (path, lines) in &self.debug.breakpoints {
             let lines: Vec<u32> = lines.iter().copied().collect();
-            let _ = scripts.set_breakpoints(path, &lines);
+            let _ = sim.set_breakpoints(path, &lines);
         }
     }
 
@@ -488,13 +610,18 @@ impl EditorCore {
     /// Pauses at the next script line the game executes.
     ///
     /// # Errors
-    /// Not in play mode.
+    /// Not in play mode, or a script is already paused.
     pub fn debug_request_pause(&mut self) -> EditorResult<()> {
         let play = self
             .play
             .as_mut()
             .ok_or_else(|| EditorError::State("not in play mode".into()))?;
-        play.sim.scripts_mut().request_pause();
+        if play.sim.is_debug_paused() {
+            return Err(EditorError::State(
+                "a script is already paused in the debugger".into(),
+            ));
+        }
+        play.sim.request_debug_pause();
         // A game paused with the play controls would never reach a line.
         if play.paused {
             play.paused = false;
@@ -582,6 +709,17 @@ mod tests {
         assert!(shift_breakpoints(before, "x", &BTreeSet::new()).is_empty());
         // Everything deleted: breakpoints collapse onto the remaining line.
         assert_eq!(shift_breakpoints(before, "", &set(&[2, 4])), set(&[1]));
+    }
+
+    #[test]
+    fn lines_without_code_snap_to_the_next_line_with_code() {
+        let code = set(&[3, 5, 9]);
+        assert_eq!(snap_line(1, Some(&code)), 3);
+        assert_eq!(snap_line(5, Some(&code)), 5);
+        assert_eq!(snap_line(6, Some(&code)), 9);
+        assert_eq!(snap_line(12, Some(&code)), 12, "nothing below: kept");
+        assert_eq!(snap_line(4, None), 4, "unknown code lines: kept");
+        assert_eq!(snap_lines(&set(&[1, 2, 4]), &code), set(&[3, 5]));
     }
 
     #[test]

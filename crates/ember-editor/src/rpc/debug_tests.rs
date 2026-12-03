@@ -271,3 +271,60 @@ fn bad_parameters_are_rejected() {
         json!({})
     );
 }
+
+#[test]
+fn breakpoints_snap_to_code_follow_writes_and_survive_save_failures() {
+    let (dir, mut core, _) = game();
+    // Line 6 is a closing brace, line 7 a declaration: both snap to the
+    // first statement of on_update (line 8).
+    let r = call(
+        &mut core,
+        "debug.set_breakpoints",
+        json!({"path": "scripts/c.spk", "lines": [6, 7]}),
+    );
+    assert_eq!(r["lines"], json!([8]));
+    let r = call(
+        &mut core,
+        "debug.toggle_breakpoint",
+        json!({"path": "scripts/c.spk", "line": 3}),
+    );
+    assert_eq!(
+        (r["line"].clone(), r["set"].clone()),
+        (json!(4), json!(true))
+    );
+    // Writing the script moves them with their statements.
+    call(
+        &mut core,
+        "script.write",
+        json!({"path": "scripts/c.spk", "source": format!("// header\n{SCRIPT}")}),
+    );
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["breakpoints"], json!({"scripts/c.spk": [5, 9]}));
+
+    // Asking for a pause while one is in effect gets a clear answer.
+    call(&mut core, "play.start", json!({}));
+    call(&mut core, "play.step", json!({}));
+    assert_eq!(call(&mut core, "debug.state", json!({}))["paused"], true);
+    let err = try_call(&mut core, "debug.pause", json!({})).unwrap_err();
+    assert!(format!("{err:?}").contains("already paused"), "{err:?}");
+    call(&mut core, "play.stop", json!({}));
+
+    // A settings file that cannot be written is a warning: the change
+    // still applies.
+    let settings = dir.path().join(".ember/debug.json");
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::create_dir_all(settings.join("blocked")).unwrap();
+    let r = call(
+        &mut core,
+        "debug.set_breakpoints",
+        json!({"path": "scripts/c.spk", "lines": [9]}),
+    );
+    assert_eq!(r["lines"], json!([9]));
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["breakpoints"], json!({"scripts/c.spk": [9]}));
+    let log = call(&mut core, "log.read", json!({}));
+    assert!(
+        log.to_string().contains("debugger settings not saved"),
+        "{log}"
+    );
+}

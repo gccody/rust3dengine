@@ -688,7 +688,7 @@ impl App {
     }
 
     fn check_disk(&mut self) {
-        script_editor::sync_with_disk(&self.core, &mut self.ui);
+        script_editor::sync_with_disk(&mut self.core, &mut self.ui);
         if !self.core.is_playing() && self.core.scene_changed_on_disk() {
             if !self.core.dirty {
                 let path = self.core.scene_path.clone();
@@ -869,7 +869,7 @@ impl App {
                 Some(p) => (
                     &p.sim.state.world,
                     &p.sim.state.settings,
-                    p.sim.state.debug_lines.as_slice(),
+                    p.sim.debug_lines(),
                 ),
                 None => (&self.core.world, &self.core.settings, &[][..]),
             };
@@ -883,7 +883,7 @@ impl App {
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
                 match (&self.core.play, game_view) {
                     (Some(p), true) => std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
-                        &p.sim.state.ui,
+                        p.sim.hud_commands(),
                         p.sim.state.screen_size,
                         Vec2::new(wanted.0 as f32, wanted.1 as f32),
                     )),

@@ -633,6 +633,10 @@ impl Debugger {
     pub fn is_stepping(&self) -> bool;
 }
 
+impl<C> Module<C> {
+    pub fn breakable_lines(&self, path: &str) -> BTreeSet<u32>; // lines of `path` a breakpoint can stop at
+}
+
 pub enum CallOutcome<T> { Done(T), Paused }
 pub enum Resume { Continue, StepInto, StepOver, StepOut }
 
@@ -661,7 +665,9 @@ impl<C> Instance<C> {
   imported modules work. A breakpoint fires when execution *enters* a line
   (its first instruction executed after an instruction of another line,
   so a loop body's lines fire on every iteration). Lines without code (comments,
-  closing braces) never fire. At most `MAX_BREAKPOINT_FILES` files and
+  closing braces, declarations) and global initializers never fire;
+  `Module::breakable_lines` lists the lines that can, so a host can snap a
+  breakpoint to the next line with code. At most `MAX_BREAKPOINT_FILES` files and
   `MAX_BREAKPOINTS_PER_FILE` lines per file (`BreakpointError` otherwise);
   line 0 is rejected.
 * **Stepping** (`Resume`) is relative to the paused frame: `StepOver` stops
@@ -670,6 +676,8 @@ impl<C> Instance<C> {
   of a caller. A step that runs past the end of the top-level call stays
   pending and stops at the first line of the next debuggable call on the
   VM. A breakpoint hit while stepping reports `PauseReason::Breakpoint`.
+  Any pause ends the pending step, and stepping from an error pause (which
+  fails the call) leaves no step behind.
 * **Pause on error.** With `set_pause_on_error(true)` a runtime fault
   (including budget and memory faults) pauses *before* the frames are
   unwound, with `PauseReason::Error(err)`, so the faulting frame's locals
@@ -684,20 +692,25 @@ impl<C> Instance<C> {
   later in the list). `Variable::tree()` / `VarNode::build` turn a value
   into a bounded tree for display (`MAX_VAR_DEPTH`, `MAX_VAR_CHILDREN`,
   values summarised to `MAX_VALUE_TEXT` characters).
-* **Watch expressions** (`eval_watch`, at most `MAX_WATCH_LEN` bytes) are
+* **Watch expressions** (`eval_watch`, at most `MAX_WATCH_LEN` characters) are
   side-effect free paths: a local or global name, then any number of
-  `.field`, `.x/.y/.z/.w`, `.len`, `.0`/`.1` (enum payloads) and `[index]`
+  `.field`, `.x/.y/.z/.w`, `.len` (characters for strings, like the
+  script's `len()`), `.0`/`.1` (enum payloads) and `[index]`
   accessors, where an index is an integer, a string or bool literal, or
   another path (`items[i]`, `scores["ann"]`). Calls, operators and host
   properties are not evaluated (`self.position` is not readable: host
   properties may have side effects). With `frame: None` only globals are
   visible.
 * **Zero cost when detached.** The interpreter is compiled twice; the copy
-  with debugger checks (line tracking, breakpoints, steps, pause on error)
-  runs only while a debugger with something to do (breakpoints, a pending
-  step or pause request, pause-on-error) is attached. Without a debugger,
-  or with an idle one, calls run the copy without them (the only added
-  work is one check per top-level call); `cargo bench -p spark-lang`
+  with line checks (breakpoints, steps) runs a debuggable call only when a
+  step or pause request is pending or one of the files its module was
+  compiled from (the script and its imports) has breakpoints. Calls of
+  other modules, calls without a debugger and calls with only
+  pause-on-error run the normal copy, which pauses at a fault by itself
+  (the fault path is out of line, so the loop is unchanged); the only added
+  work is one check per top-level call. Inside the checking copy a new line
+  costs an integer set lookup (the file's breakpoint lines are looked up
+  once per function entry, not per line). `cargo bench -p spark-lang`
   shows no difference.
 
 The Ember runtime (`ScriptRuntime` / `Simulation`) builds on this: a

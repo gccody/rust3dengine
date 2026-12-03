@@ -19,12 +19,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.set_breakpoints",
         params: "path: string, lines: [int]",
-        doc: "Replace the breakpoints of a script (empty list clears). Saved per project (.ember/debug.json) and applied to the running game. Returns {path, lines}.",
+        doc: "Replace the breakpoints of a script (empty list clears). Lines without code move to the next line with code. Saved per project (.ember/debug.json) and applied to the running game. Returns {path, lines}.",
     },
     MethodDoc {
         name: "debug.toggle_breakpoint",
         params: "path: string, line: int",
-        doc: "Add or remove one breakpoint. Returns {path, line, set}.",
+        doc: "Add or remove one breakpoint (a line without code means the next line with code). Returns {path, line, set} with the line actually used.",
     },
     MethodDoc {
         name: "debug.clear_breakpoints",
@@ -59,7 +59,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.pause",
         params: "",
-        doc: "Pause at the next script line the running game executes (resumes a play-paused game so it can get there).",
+        doc: "Pause at the next script line the running game executes (resumes a play-paused game so it can get there). Fails if a script is already paused.",
     },
     MethodDoc {
         name: "debug.stack",
@@ -164,7 +164,7 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let line = param(p, "line")
                 .and_then(line_value)
                 .ok_or_else(|| RpcError::invalid_params("`line` must be a line number >= 1"))?;
-            let set = core.toggle_breakpoint(path, line).map_err(from_editor)?;
+            let (set, line) = core.toggle_breakpoint(path, line).map_err(from_editor)?;
             let path = ember_runtime::core::assets::normalize_path(path)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             Ok(json!({"path": path, "line": line, "set": set}))

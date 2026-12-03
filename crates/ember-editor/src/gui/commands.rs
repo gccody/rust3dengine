@@ -575,14 +575,17 @@ pub fn handle_shortcuts(
     ui: &mut UiState,
     flying: bool,
 ) {
-    if ui.game_input || ui.dialog.is_some() || ui.palette.is_some() {
+    if ui.dialog.is_some() || ui.palette.is_some() {
         return;
     }
+    // While the game has the keyboard only the debugger's keys (Break, ...)
+    // reach the editor.
+    let game = ui.game_input;
     let text_focus = ctx.memory(|m| m.focused().is_some());
     let mut fire = Vec::new();
     ctx.input_mut(|i| {
         for &cmd in Command::ALL {
-            if cmd.is_debug() && !cmd.enabled(core) {
+            if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
                 continue;
             }
             let blocked_by_text = !cmd.is_debug()
@@ -620,7 +623,7 @@ pub fn handle_shortcuts(
         // The windowing layer turns Ctrl+C / Ctrl+X into clipboard events
         // instead of key presses; outside text fields they are the editor's
         // Copy / Cut.
-        if !text_focus {
+        if !text_focus && !game {
             for cmd in clipboard_commands(&i.events) {
                 if !fire.contains(&cmd) {
                     fire.push(cmd);

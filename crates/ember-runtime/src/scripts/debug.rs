@@ -14,6 +14,14 @@
 //! initializers, hot-reload migrations and calls made while a call is
 //! already paused (an editor action that destroys an entity, say) always
 //! run to completion; breakpoints in them are not hit.
+//!
+//! A paused call belongs to one entity's script instance. When that
+//! instance goes away while it is paused (the entity is destroyed, the
+//! scene is replaced, the slot gets another script), the call is
+//! *abandoned*: the rest of it never runs, and the parked instance only
+//! goes back into its slot if the slot still waits for it. Without that
+//! check a parked instance could land in an entity of a new scene that
+//! reuses the id.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -217,6 +225,33 @@ impl ScriptRuntime {
         self.paused.is_some()
     }
 
+    /// The entity whose hook is paused.
+    pub fn paused_entity(&self) -> Option<EntityId> {
+        self.paused.as_ref().map(|p| p.id)
+    }
+
+    /// Drops the paused call without running the rest of it (its entity's
+    /// instance is going away, or the frame it belongs to is discarded).
+    /// The instance returns to its slot only if the slot still waits for
+    /// it; what the call already did stays done. Logs why.
+    pub(crate) fn abandon_pause(&mut self, state: &mut GameState, why: &str) {
+        let Some(PausedCall { id, path, elapsed }) = self.paused.take() else {
+            return;
+        };
+        self.vm.abandon_paused();
+        if let Some(d) = self.vm.debugger_mut() {
+            d.cancel_step();
+        }
+        self.record(&path, elapsed);
+        if let Some((_, instance)) = state.parked.take() {
+            restore(state, id, &path, instance);
+        }
+        state.log.info(
+            "debugger",
+            format!("abandoned the paused call of {path} (entity {id}): {why}"),
+        );
+    }
+
     /// Allows or forbids pausing (calls made while the simulation runs
     /// nested work, e.g. for an editor action, must not pause). Returns the
     /// previous setting.
@@ -325,6 +360,19 @@ impl ScriptRuntime {
     /// [`Flow::Paused`] if it paused again. Without a paused hook this does
     /// nothing.
     pub(crate) fn resume(&mut self, state: &mut GameState, how: Resume) -> Flow {
+        let Some(p) = self.paused.as_ref() else {
+            return Flow::Done;
+        };
+        // The slot must still wait for this instance: the entity may have
+        // been destroyed or given another script while it was paused.
+        let waiting = state
+            .instances
+            .get(&p.id)
+            .is_some_and(|s| s.path == p.path && s.instance.is_none());
+        if !waiting {
+            self.abandon_pause(state, "its entity's script went away");
+            return Flow::Done;
+        }
         let Some(PausedCall { id, path, elapsed }) = self.paused.take() else {
             return Flow::Done;
         };
@@ -375,9 +423,7 @@ impl ScriptRuntime {
                 if let Err(e) = other {
                     self.report(state, id, &path, &e);
                 }
-                if let Some(slot) = state.instances.get_mut(&id) {
-                    slot.instance = Some(instance);
-                }
+                restore(state, id, &path, instance);
                 Flow::Done
             }
         }
@@ -457,5 +503,17 @@ impl ScriptRuntime {
             (Some(_), Some((_, instance))) => Ok(instance),
             _ => Err("no script is paused".to_string()),
         }
+    }
+}
+
+/// Puts a finished or abandoned call's instance back into its entity's slot
+/// if the slot still waits for it (same script, no instance). Otherwise the
+/// instance is dropped: its entity went away or runs something else now.
+fn restore(state: &mut GameState, id: EntityId, path: &str, instance: Instance<GameState>) {
+    match state.instances.get_mut(&id) {
+        Some(slot) if slot.path == path && slot.instance.is_none() => {
+            slot.instance = Some(instance);
+        }
+        _ => log::debug!("dropped the instance of {path} for entity {id}: its slot changed"),
     }
 }

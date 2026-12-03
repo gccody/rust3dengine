@@ -185,6 +185,16 @@ pub struct ScriptDoc {
     /// The user moved through the completion list with the arrow keys, so
     /// Enter accepts the highlighted item (otherwise Enter is a newline).
     pub completion_nav: bool,
+    /// Breakpoints as shown for `last_checked` (the buffer, unsaved edits
+    /// included). The saved breakpoints stay relative to the file on disk;
+    /// these follow the buffer's edits and become the saved ones on save.
+    pub breakpoints: std::collections::BTreeSet<u32>,
+    /// The editor's breakpoint generation `breakpoints` was last synced
+    /// with (`None`: not yet, take the saved ones).
+    pub bp_generation: Option<u64>,
+    /// Lines of `last_checked` a breakpoint can stop at (`None` while it
+    /// does not compile); breakpoints elsewhere are drawn as unverified.
+    pub code_lines: Option<std::collections::BTreeSet<u32>>,
 }
 
 impl ScriptDoc {

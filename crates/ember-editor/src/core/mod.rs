@@ -127,6 +127,8 @@ pub struct EditorCore {
     debug: DebugSettings,
     /// Number of debugger pauses so far (see [`EditorCore::debug_pause_count`]).
     debug_pauses: u64,
+    /// See [`EditorCore::breakpoint_generation`].
+    breakpoint_generation: u64,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -190,6 +192,7 @@ impl EditorCore {
             scene_header: String::new(),
             debug: DebugSettings::default(),
             debug_pauses: 0,
+            breakpoint_generation: 0,
         };
         core.load_debug_settings();
         let startup = core.manifest.startup_scene.clone();
@@ -1000,7 +1003,12 @@ impl EditorCore {
         if !diags.is_empty() && !force {
             return Err(EditorError::Script(diags));
         }
+        let before = self.assets.read_string(&path).ok();
         self.write_asset_text(&path, source)?;
+        // Breakpoints stay on their statements.
+        if let Some(before) = before {
+            self.rebase_breakpoints(&path, &before, source);
+        }
         if diags.is_empty()
             && let Some(play) = &mut self.play
         {

@@ -90,6 +90,8 @@ pub(super) enum Step {
     FrameEnd { real_dt: f64 },
     /// Drops an instance after its `on_destroy` ran.
     RemoveInstance { id: EntityId, forget: bool },
+    /// Logs an engine message at this point of the frame.
+    Info(String),
 }
 
 /// Cursor of one lifecycle pass (see `Simulation::process_lifecycle` in the
@@ -194,8 +196,7 @@ impl Simulation {
                 Flow::Done
             }
             Step::FrameBegin { real_dt } => {
-                self.state.debug_lines.clear();
-                self.state.ui.clear();
+                self.begin_frame_drawing();
                 self.state.rumble_requests.clear();
                 self.state.time.advance(real_dt);
                 self.state.input.set_fixed_context(false);
@@ -344,6 +345,10 @@ impl Simulation {
             }
             Step::FrameEnd { real_dt } => {
                 self.frame_end(real_dt);
+                Flow::Done
+            }
+            Step::Info(message) => {
+                self.state.log.info("engine", message);
                 Flow::Done
             }
             Step::RemoveInstance { id, forget } => {

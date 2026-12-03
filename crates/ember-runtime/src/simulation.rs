@@ -54,7 +54,7 @@ use crate::scene_manager::{PreparedScene, build_scene, carry_over, persistent_en
 use crate::scripts::{
     DebugPause, DebugScopes, DebugVar, Flow, Hook, ScriptDiagnostic, ScriptRuntime,
 };
-use crate::state::GameState;
+use crate::state::{DebugLine, GameState};
 
 mod flow;
 use flow::{Lifecycle, Step};
@@ -81,6 +81,11 @@ pub struct Simulation {
     /// Script changes saved while paused in the debugger, applied when the
     /// frame completes.
     pending_reloads: Vec<(String, String)>,
+    /// The previous frame's HUD commands and debug lines: what is shown
+    /// while a script is paused in the debugger (the paused frame has
+    /// cleared its own lists and not drawn yet).
+    shown_ui: Vec<crate::hud::UiCommand>,
+    shown_lines: Vec<DebugLine>,
 }
 
 impl std::fmt::Debug for Simulation {
@@ -133,6 +138,8 @@ impl Simulation {
             host_paused: false,
             steps: VecDeque::new(),
             pending_reloads: Vec::new(),
+            shown_ui: Vec::new(),
+            shown_lines: Vec::new(),
         })
     }
 
@@ -243,12 +250,21 @@ impl Simulation {
 
     /// Queues the work of [`Simulation::start`] in front of the step queue.
     fn queue_start(&mut self) {
+        self.queue_start_then(None);
+    }
+
+    /// [`Simulation::queue_start`], followed by `then`.
+    fn queue_start_then(&mut self, then: Option<Step>) {
         self.started = true;
-        self.push_front([
-            Step::StartBegin,
-            Step::Lifecycle(Lifecycle::new()),
-            Step::SyncAudio { dt: 0.0 },
-        ]);
+        self.push_front(
+            [
+                Step::StartBegin,
+                Step::Lifecycle(Lifecycle::new()),
+                Step::SyncAudio { dt: 0.0 },
+            ]
+            .into_iter()
+            .chain(then),
+        );
     }
 
     /// Advances one rendered frame by `real_dt` seconds of wall-clock time.
@@ -298,13 +314,7 @@ impl Simulation {
             self.switch_scene(&path);
         } else if let Some(result) = self.state.poll_scene_job() {
             match result {
-                Ok(prepared) => {
-                    let path = prepared.path.clone();
-                    self.apply_scene(prepared);
-                    self.state
-                        .log
-                        .info("engine", format!("loaded scene {path}"));
-                }
+                Ok(prepared) => self.apply_scene(prepared, true),
                 Err(e) => {
                     self.state
                         .log
@@ -314,11 +324,70 @@ impl Simulation {
         }
     }
 
+    /// The HUD commands to show: the last frame's, also while a script is
+    /// paused in the middle of the next one.
+    pub fn hud_commands(&self) -> &[crate::hud::UiCommand] {
+        if self.is_debug_paused() {
+            &self.shown_ui
+        } else {
+            &self.state.ui
+        }
+    }
+
+    /// The debug lines to show (like [`Simulation::hud_commands`]).
+    pub fn debug_lines(&self) -> &[DebugLine] {
+        if self.is_debug_paused() {
+            &self.shown_lines
+        } else {
+            &self.state.debug_lines
+        }
+    }
+
+    /// Keeps the finished frame's HUD and debug lines for display and
+    /// clears the lists for the new frame (capacity is reused).
+    pub(super) fn begin_frame_drawing(&mut self) {
+        std::mem::swap(&mut self.shown_ui, &mut self.state.ui);
+        std::mem::swap(&mut self.shown_lines, &mut self.state.debug_lines);
+        self.state.ui.clear();
+        self.state.debug_lines.clear();
+    }
+
     // ------------------------------------------------------------ debugger
 
-    /// The script runtime, mutably (debugger configuration).
-    pub fn scripts_mut(&mut self) -> &mut ScriptRuntime {
-        &mut self.scripts
+    /// Attaches or detaches the script debugger.
+    pub fn set_debugging(&mut self, on: bool) {
+        self.scripts.set_debugging(on);
+    }
+
+    /// Replaces the breakpoints of one script (attaching the debugger).
+    ///
+    /// # Errors
+    /// Fails for line 0 or too many breakpoints.
+    pub fn set_breakpoints(&mut self, path: &str, lines: &[u32]) -> Result<(), String> {
+        self.scripts.set_breakpoints(path, lines)
+    }
+
+    /// Every breakpoint, by script path.
+    pub fn breakpoints(&self) -> std::collections::BTreeMap<String, Vec<u32>> {
+        self.scripts.breakpoints()
+    }
+
+    /// Pause (instead of only logging) when a hook raises a runtime error.
+    pub fn set_pause_on_error(&mut self, on: bool) {
+        self.scripts.set_pause_on_error(on);
+    }
+
+    /// Pauses at the next script line a hook executes.
+    pub fn request_debug_pause(&mut self) {
+        self.scripts.request_pause();
+    }
+
+    /// Drops the paused call and the rest of its frame (the state they
+    /// belong to is being replaced).
+    fn abandon_paused_frame(&mut self, why: &str) {
+        self.scripts.abandon_pause(&mut self.state, why);
+        self.steps.clear();
+        self.apply_audio_pause();
     }
 
     /// Is a script paused in the debugger (the frame stopped in a hook)?
@@ -550,12 +619,7 @@ impl Simulation {
     fn switch_scene(&mut self, path: &str) {
         let prepared = crate::scene_manager::prepare_scene(&self.state.assets, path, None, &|_| {});
         match prepared {
-            Ok(prepared) => {
-                self.apply_scene(prepared);
-                self.state
-                    .log
-                    .info("engine", format!("loaded scene {path}"));
-            }
+            Ok(prepared) => self.apply_scene(prepared, true),
             Err(e) => {
                 self.state
                     .log
@@ -572,19 +636,13 @@ impl Simulation {
     pub fn load_scene(&mut self, scene: &SceneFile) -> Result<(), String> {
         match build_scene(scene, "", &mut self.state.prefabs) {
             Ok(prepared) => {
-                if self.steps.is_empty() {
-                    self.apply_scene(prepared);
-                    self.run();
-                } else {
-                    // Paused in the debugger: load without disturbing the
-                    // paused frame.
-                    let allow = self.scripts.set_allow_pause(false);
-                    let saved = std::mem::take(&mut self.steps);
-                    self.apply_scene(prepared);
-                    let _ = self.run_steps();
-                    self.steps = saved;
-                    self.scripts.set_allow_pause(allow);
+                // A frame paused in the debugger belongs to the scene being
+                // replaced: its paused call and the rest of it never run.
+                if self.is_debug_paused() || !self.steps.is_empty() {
+                    self.abandon_paused_frame("the scene was replaced");
                 }
+                self.apply_scene(prepared, false);
+                self.run();
                 Ok(())
             }
             Err(e) => {
@@ -596,8 +654,9 @@ impl Simulation {
         }
     }
 
-    /// Phase 2 of a scene switch (see [`crate::scene_manager`]).
-    fn apply_scene(&mut self, prepared: PreparedScene) {
+    /// Phase 2 of a scene switch (see [`crate::scene_manager`]). With
+    /// `announce`, "loaded scene" is logged once the new scene started.
+    fn apply_scene(&mut self, prepared: PreparedScene, announce: bool) {
         let PreparedScene {
             path,
             name,
@@ -751,13 +810,14 @@ impl Simulation {
         self.state.physics.set_gravity(self.state.settings.gravity);
         self.stepper.reset();
         self.scene_name = name;
+        let loaded = path.clone();
         self.state.scenes.current = path;
         for w in warnings {
             self.state.log.warn("engine", w);
         }
         // The new scene starts as part of whatever drains the step queue
         // (the frame, or `load_scene`).
-        self.queue_start();
+        self.queue_start_then(announce.then(|| Step::Info(format!("loaded scene {loaded}"))));
     }
 
     /// Destroys an entity and its descendants immediately: `on_destroy`
@@ -769,6 +829,17 @@ impl Simulation {
         }
         let mut removed = vec![id];
         removed.extend(self.state.world.descendants(id));
+        if self
+            .scripts
+            .paused_entity()
+            .is_some_and(|p| removed.contains(&p))
+        {
+            // Its `on_destroy` runs on the instance as the call left it; the
+            // rest of the frame runs with the next frame.
+            self.scripts
+                .abandon_pause(&mut self.state, "its entity was destroyed");
+            self.apply_audio_pause();
+        }
         self.state.destroy(id);
         self.process_lifecycle();
         self.state.world.update_global_transforms();
