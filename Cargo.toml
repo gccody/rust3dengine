@@ -80,6 +80,9 @@ thiserror = "2"
 # Grapheme clusters, so Backspace in text input deletes what the player sees
 # as one character (emoji sequences, combining accents).
 unicode-segmentation = "1.13"
+# Finds the build-info marker inside player executables (hundreds of MB for
+# debug builds) quickly, also in unoptimised editor builds.
+memchr = "2.7"
 
 # Dev
 tempfile = "3"
@@ -109,6 +112,19 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+# Binaries that ship to players and users (`tools/build_dist.py`): the
+# release profile with whole-program LTO and no debug info or symbol table.
+# Measured Linux player: 233 MB debug build, 31 MB with `release` (thin LTO,
+# symbols kept), 25 MB with `dist` (Windows player 23 MB, editor 37 MB).
+# A cold `dist` build of editor + both players took ~16 min on a busy
+# 20-core machine.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = true
 
 [profile.bench]
 debug = true

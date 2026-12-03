@@ -164,15 +164,12 @@ fn run(a: Args) -> Result<(), String> {
             let report = core
                 .export(&out, &player, target)
                 .map_err(|e| e.to_string())?;
-            println!(
-                "exported {} for {}: {} and {} ({} assets, {} bytes)",
-                report.package.display(),
-                target.label(),
-                report.executable.display(),
-                report.bundle.display(),
-                report.asset_count,
-                report.bundle_bytes
-            );
+            if let Some(id) = &report.identifier_assigned {
+                println!("{}", ember_editor::core::identifier_message(id));
+            }
+            println!("{}", ember_editor::core::export_summary(&report));
+            println!("  game:   {}", report.executable.display());
+            println!("  assets: {}", report.bundle.display());
             for note in &report.notes {
                 println!("note: {note}");
             }

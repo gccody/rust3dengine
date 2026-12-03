@@ -16,9 +16,16 @@
 //!   command line, `player` over RPC). macOS players cannot be
 //!   cross-compiled without Apple's SDK, so this is the macOS route.
 //!
-//! [`find_player`] looks in the usual places (next to the editor, a
-//! `players/<target>/` folder shipped with the editor, and cargo's
-//! `<target dir>/<triple>/{release,debug}` folders), [`detect_binary_format`]
+//! Editors packaged with `tools/build_dist.py` ship stripped release players
+//! for every target the build machine can produce in a `players/<target>/`
+//! folder next to the editor, so people who download the editor never need
+//! a Rust toolchain. [`target_status`] also reports what kind of build the
+//! player is ([`crate::build_info`]), with a warning before a debug player
+//! ships.
+//!
+//! [`find_player`] looks in the usual places (the `players/<target>/`
+//! folder, cargo's release folders, next to the editor, cargo's debug
+//! folders; see [`player_candidates`]), [`detect_binary_format`]
 //! refuses a player built for the wrong system or CPU before anything is
 //! written, and [`Toolchain::detect`] + [`guidance`] turn a missing player
 //! into concrete steps (the exact commands for what is missing on this
@@ -31,6 +38,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::build_info::{BuildInfo, player_warnings, read_build_info, this_build};
 
 /// An operating system a game can be exported for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -320,36 +329,59 @@ pub fn is_cargo_build_dir(dir: &Path) -> bool {
 /// `CARGO_TARGET_DIR` the target dir can be anywhere and called anything).
 fn is_cargo_profile_dir(dir: &Path) -> bool {
     dir.file_name()
-        .is_some_and(|n| n == "debug" || n == "release")
+        .is_some_and(|n| n == "debug" || RELEASE_PROFILES.iter().any(|p| n == *p))
         || is_cargo_build_dir(dir)
 }
 
+/// The folder next to the editor where packaged editors keep the player for
+/// `target`: `<editor folder>/players/<target>/`.
+pub fn shipped_player_dir(target: ExportTarget, exe_dir: &Path) -> PathBuf {
+    exe_dir.join("players").join(target.name())
+}
+
+/// Cargo profiles whose output ships, best first: `dist` (stripped, LTO;
+/// what `tools/build_dist.py` builds) and `release`.
+pub const RELEASE_PROFILES: [&str; 2] = ["dist", "release"];
+
 /// Places a player for `target` may be, best first, given the folder of
-/// the running editor: next to it (the host's own player), in a
-/// `players/<target>/` folder shipped with the editor, and — when the
-/// editor runs from a cargo profile folder — in cargo's target folder
-/// (its parent, whatever its name): `<triple>/release` and
-/// `<triple>/debug`.
+/// the running editor:
+///
+/// 1. the `players/<target>/` folder shipped with packaged editors;
+/// 2. when the editor runs from a cargo profile folder, the release
+///    folders ([`RELEASE_PROFILES`]) in cargo's target folder (the parent,
+///    whatever its name): `<profile>` and `<triple>/<profile>`;
+/// 3. next to the editor (the host's own player);
+/// 4. cargo's debug folders: `debug` and `<triple>/debug`.
+///
+/// Release players come before the debug player next to a development
+/// editor, so a debug player only ships when nothing better exists (and
+/// then with a warning, see [`TargetStatus::warnings`]).
 pub fn player_candidates(target: ExportTarget, exe_dir: &Path) -> Vec<PathBuf> {
     let file = target.player_file_name();
-    let mut out = Vec::new();
-    if Some(target) == ExportTarget::host() {
-        out.push(exe_dir.join(&file));
-    }
-    out.push(exe_dir.join("players").join(target.name()).join(&file));
+    let host = Some(target) == ExportTarget::host();
+    let mut out = vec![shipped_player_dir(target, exe_dir).join(&file)];
     // `<target dir>/debug` → `<target dir>`. Cross builds land in
     // `<target dir>/<triple>/<profile>`.
     let target_dir = exe_dir.parent().filter(|_| is_cargo_profile_dir(exe_dir));
-    if let Some(target_dir) = target_dir {
-        for profile in ["release", "debug"] {
-            if Some(target) == ExportTarget::host() {
-                out.push(target_dir.join(profile).join(&file));
+    let in_profile = |profile: &str| {
+        let mut paths = Vec::new();
+        if let Some(target_dir) = target_dir {
+            if host {
+                paths.push(target_dir.join(profile).join(&file));
             }
             for triple in target.triples() {
-                out.push(target_dir.join(triple).join(profile).join(&file));
+                paths.push(target_dir.join(triple).join(profile).join(&file));
             }
         }
+        paths
+    };
+    for profile in RELEASE_PROFILES {
+        out.extend(in_profile(profile));
     }
+    if host {
+        out.push(exe_dir.join(&file));
+    }
+    out.extend(in_profile("debug"));
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.clone()));
     out
@@ -362,9 +394,13 @@ pub fn find_player(target: ExportTarget, configured: Option<&Path>) -> Option<Pa
     if let Some(p) = configured {
         return p.is_file().then(|| p.to_path_buf());
     }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    player_candidates(target, dir)
+    find_player_near(target, &editor_dir()?)
+}
+
+/// The first existing [`player_candidates`] entry for an editor in
+/// `exe_dir`.
+pub fn find_player_near(target: ExportTarget, exe_dir: &Path) -> Option<PathBuf> {
+    player_candidates(target, exe_dir)
         .into_iter()
         .find(|p| p.is_file())
 }
@@ -577,15 +613,17 @@ pub fn guidance(
             steps.push(install_rust);
         }
         steps.push(
-            "In the Ember source folder, build the player: `cargo build --release -p ember-runtime --bin ember-player`.".into(),
+            "In the Ember source folder, build the player: `cargo build --profile dist -p ember-runtime --bin ember-player`.".into(),
         );
         steps.push(format!(
-            "Export from the editor built next to it, or choose `release/{file}` in cargo's target folder (`target/`, or `$CARGO_TARGET_DIR` if you set it) as the player."
+            "Export from the editor built next to it, or choose `dist/{file}` in cargo's target folder (`target/`, or `$CARGO_TARGET_DIR` if you set it) as the player."
         ));
         return PlayerGuidance {
             summary: format!("No {} player was found next to the editor.", target.label()),
             steps,
-            build_command: Some("cargo build --release -p ember-runtime --bin ember-player".into()),
+            build_command: Some(
+                "cargo build --profile dist -p ember-runtime --bin ember-player".into(),
+            ),
             ready_to_build: toolchain.cargo,
         };
     }
@@ -603,9 +641,9 @@ pub fn guidance(
             if !toolchain.mingw {
                 steps.push(mingw_install_hint(host).into());
             }
-            let command = format!("cargo build --release -p ember-runtime --bin ember-player --target {triple}");
+            let command = format!("cargo build --profile dist -p ember-runtime --bin ember-player --target {triple}");
             steps.push(format!(
-                "In the Ember source folder, build the player: `{command}` (it lands in `{triple}/release/{file}` inside cargo's target folder, `target/` or `$CARGO_TARGET_DIR` if you set it, where the export finds it)."
+                "In the Ember source folder, build the player: `{command}` (it lands in `{triple}/dist/{file}` inside cargo's target folder, `target/` or `$CARGO_TARGET_DIR` if you set it, where the export finds it)."
             ));
             steps.push(prebuilt);
             let ready = toolchain.cargo && has_target && toolchain.mingw;
@@ -623,8 +661,8 @@ pub fn guidance(
         ExportTarget::MacOs => PlayerGuidance {
             summary: "macOS players can only be built on a Mac (Apple's SDK is required).".into(),
             steps: vec![
-                format!("On a Mac with Rust installed, in the Ember source folder: `cargo build --release -p ember-runtime --bin ember-player`. It lands in `target/release/{file}`."),
-                format!("For Intel Macs, add `--target x86_64-apple-darwin` on an Apple Silicon Mac and take `target/x86_64-apple-darwin/release/{file}` instead."),
+                format!("On a Mac with Rust installed, in the Ember source folder: `cargo build --profile dist -p ember-runtime --bin ember-player`. It lands in `target/dist/{file}`."),
+                format!("For Intel Macs, add `--target x86_64-apple-darwin` on an Apple Silicon Mac and take `target/x86_64-apple-darwin/dist/{file}` instead."),
                 "Copy the player to this computer and choose it as the player for macOS.".into(),
                 "Apps exported away from a Mac are not code-signed, and macOS blocks unsigned downloads: sign the exported app on a Mac with `codesign --force --deep -s - <Game>.app`, or tell players how to open it anyway (see \"Save and share\" in docs/getting-started.md).".into(),
             ],
@@ -639,16 +677,90 @@ pub fn guidance(
             ),
             steps: vec![
                 format!(
-                    "On a {} computer{} with Rust installed, in the Ember source folder: `cargo build --release -p ember-runtime --bin ember-player`.",
+                    "On a {} computer{} with Rust installed, in the Ember source folder: `cargo build --profile dist -p ember-runtime --bin ember-player`.",
                     target.label(),
                     if target == ExportTarget::Linux { " (or WSL on Windows)" } else { "" }
                 ),
-                format!("Copy `target/release/{file}` here and choose it as the player."),
+                format!("Copy `target/dist/{file}` here and choose it as the player."),
             ],
             build_command: None,
             ready_to_build: false,
         },
     }
+}
+
+/// A player built by cargo's `debug` profile: it sits directly in a
+/// `debug` folder of cargo's layout (`<target dir>/debug/` or
+/// `<target dir>/<triple>/debug/`), recognised by the lock file cargo
+/// keeps there ([`is_cargo_build_dir`]). A user's own folder called
+/// `debug` is not flagged. Only a hint for players without a build marker
+/// (see [`crate::build_info`]).
+pub fn is_cargo_debug_build(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|dir| dir.file_name().is_some_and(|n| n == "debug") && is_cargo_build_dir(dir))
+}
+
+/// What is known about a player file: its build marker, size and the
+/// warnings about shipping it ([`crate::build_info::player_warnings`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PlayerDetails {
+    /// How the player was built, when it carries a marker.
+    pub build: Option<BuildInfo>,
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// Plain-language warnings (debug build, debug info, other version).
+    pub warnings: Vec<String>,
+}
+
+/// Inspects the player at `path` (cached; see
+/// [`crate::build_info::read_build_info`]).
+pub fn player_details(path: &Path) -> PlayerDetails {
+    let build = read_build_info(path);
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let warnings = player_warnings(
+        build.as_ref(),
+        size_bytes,
+        is_cargo_debug_build(path),
+        &this_build(),
+    );
+    PlayerDetails {
+        build,
+        size_bytes,
+        warnings,
+    }
+}
+
+/// The step that tells where a packaged editor looks for players, for the
+/// guidance shown when there is none (`exe_dir` is the editor's folder).
+pub fn shipped_player_step(target: ExportTarget, exe_dir: &Path) -> String {
+    format!(
+        "Put an `{}` built for {} into `{}` and the editor finds it automatically (editors packaged with `tools/build_dist.py` come with players there).",
+        target.player_file_name(),
+        target.label(),
+        shipped_player_dir(target, exe_dir).display()
+    )
+}
+
+/// The running editor's folder.
+fn editor_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+}
+
+/// [`guidance`] for this editor: starts with where packaged editors keep
+/// players ([`shipped_player_step`]), since that is the route that needs
+/// no toolchain.
+fn guidance_here(
+    target: ExportTarget,
+    host: Option<ExportTarget>,
+    toolchain: &Toolchain,
+) -> PlayerGuidance {
+    let mut g = guidance(target, host, toolchain);
+    if let Some(dir) = editor_dir() {
+        g.steps.insert(0, shipped_player_step(target, &dir));
+    }
+    g
 }
 
 /// Readiness of one export target: the player that would ship, or why
@@ -667,12 +779,20 @@ pub struct TargetStatus {
     pub problem: Option<String>,
     /// How to get a player, when there is no usable one.
     pub guidance: Option<PlayerGuidance>,
+    /// What kind of build the usable player is, its size and warnings
+    /// about shipping it (a debug build).
+    pub details: Option<PlayerDetails>,
 }
 
 impl TargetStatus {
     /// A usable player was found.
     pub fn ready(&self) -> bool {
         self.player.is_some()
+    }
+
+    /// Warnings about the player that would ship (empty without one).
+    pub fn warnings(&self) -> &[String] {
+        self.details.as_ref().map_or(&[], |d| d.warnings.as_slice())
     }
 }
 
@@ -724,7 +844,10 @@ pub fn target_status(
         },
         None => (None, None),
     };
-    let guidance = player.is_none().then(|| guidance(target, host, toolchain));
+    let guidance = player
+        .is_none()
+        .then(|| guidance_here(target, host, toolchain));
+    let details = player.as_deref().map(player_details);
     TargetStatus {
         target,
         label: target.label(),
@@ -732,13 +855,14 @@ pub fn target_status(
         player,
         problem,
         guidance,
+        details,
     }
 }
 
 /// An error message for a missing player, with the steps for this machine
 /// (probes the toolchain).
 pub fn missing_player_help(target: ExportTarget) -> String {
-    let g = guidance(target, ExportTarget::host(), &Toolchain::cached());
+    let g = guidance_here(target, ExportTarget::host(), &Toolchain::cached());
     let mut out = g.summary;
     for step in &g.steps {
         out.push_str("\n  - ");
@@ -1035,22 +1159,47 @@ pub(crate) mod tests {
         assert!(s.contains(
             &"/work/ember/target/x86_64-pc-windows-msvc/debug/ember-player.exe".to_string()
         ));
-        let release = s.iter().position(|p| p.contains("gnu/release")).unwrap();
-        let debug = s.iter().position(|p| p.contains("gnu/debug")).unwrap();
-        assert!(release < debug, "release players are preferred");
+        let pos = |needle: &str| s.iter().position(|p| p.contains(needle)).unwrap();
+        assert_eq!(pos("players/windows"), 0, "shipped players come first");
+        assert!(pos("gnu/dist") < pos("gnu/release"), "dist before release");
+        assert!(
+            pos("gnu/release") < pos("gnu/debug"),
+            "release before debug"
+        );
         // Outside a cargo folder only the shipped layouts are searched.
         let c = player_candidates(ExportTarget::MacOs, Path::new("/opt/ember"));
         assert!(
             c.iter()
                 .all(|p| !p.to_string_lossy().contains("apple-darwin"))
         );
-        assert!(c.contains(&PathBuf::from("/opt/ember/players/macos/ember-player")));
-        // The host's own player next to the editor comes first.
+        assert_eq!(
+            c,
+            vec![PathBuf::from("/opt/ember/players/macos/ember-player")]
+        );
+        // The host's own player: shipped, then cargo's release builds,
+        // then the (debug) one next to a development editor, then debug.
         let host = ExportTarget::host().unwrap();
+        let file = host.player_file_name();
         let c = player_candidates(host, root);
-        assert_eq!(c[0], root.join(host.player_file_name()));
+        assert_eq!(c[0], shipped_player_dir(host, root).join(&file));
+        assert_eq!(c[1], Path::new("/work/ember/target/dist").join(&file));
+        let next_to_editor = c.iter().position(|p| *p == root.join(&file)).unwrap();
+        let release = c
+            .iter()
+            .position(|p| *p == Path::new("/work/ember/target/release").join(&file))
+            .unwrap();
+        assert!(release < next_to_editor);
         let unique: std::collections::HashSet<_> = c.iter().collect();
         assert_eq!(unique.len(), c.len(), "no duplicates");
+        // A packaged editor: shipped folder first, then its own folder.
+        let c = player_candidates(host, Path::new("/opt/ember"));
+        assert_eq!(
+            c,
+            vec![
+                shipped_player_dir(host, Path::new("/opt/ember")).join(&file),
+                Path::new("/opt/ember").join(&file)
+            ]
+        );
         // A custom CARGO_TARGET_DIR with any name.
         let c = player_candidates(ExportTarget::Windows, Path::new("/cache/build/release"));
         assert!(c.contains(&PathBuf::from(
@@ -1071,6 +1220,100 @@ pub(crate) mod tests {
                     .join("ember-player.exe")
             )
         );
+    }
+
+    #[test]
+    fn packaged_editors_find_their_players_folder() {
+        // The layout tools/build_dist.py produces.
+        let dir = tempfile::tempdir().unwrap();
+        let editor = dir.path().join("ember-0.1.0-linux");
+        for (target, format) in [
+            (ExportTarget::Linux, BinaryFormat::Elf),
+            (ExportTarget::Windows, BinaryFormat::Pe),
+        ] {
+            let folder = shipped_player_dir(target, &editor);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(target.player_file_name()), fake_binary(format)).unwrap();
+        }
+        let win = find_player_near(ExportTarget::Windows, &editor).unwrap();
+        assert_eq!(win, editor.join("players/windows/ember-player.exe"));
+        assert!(check_player(ExportTarget::Windows, &win).is_ok());
+        let linux = find_player_near(ExportTarget::Linux, &editor).unwrap();
+        assert_eq!(linux, editor.join("players/linux/ember-player"));
+        assert_eq!(find_player_near(ExportTarget::MacOs, &editor), None);
+        // A shipped player wins over one next to the editor.
+        if let Some(host) = ExportTarget::host() {
+            let beside = editor.join(host.player_file_name());
+            std::fs::write(&beside, fake_binary(host.binary_format())).unwrap();
+            let shipped = shipped_player_dir(host, &editor).join(host.player_file_name());
+            let expected = if shipped.is_file() { shipped } else { beside };
+            assert_eq!(find_player_near(host, &editor), Some(expected));
+        }
+        // The missing-player guidance names the exact folder.
+        let step = shipped_player_step(ExportTarget::MacOs, &editor);
+        assert!(step.contains("players"), "{step}");
+        assert!(step.contains("macos"), "{step}");
+        assert!(step.contains("automatically"), "{step}");
+    }
+
+    #[test]
+    fn player_details_flag_debug_players() {
+        let dir = tempfile::tempdir().unwrap();
+        // A fake player without a marker in cargo's debug folder.
+        let debug = dir.path().join("target/debug");
+        std::fs::create_dir_all(&debug).unwrap();
+        std::fs::write(debug.join(".cargo-lock"), b"").unwrap();
+        let exe = debug.join("ember-player.exe");
+        std::fs::write(&exe, fake_binary(BinaryFormat::Pe)).unwrap();
+        assert!(is_cargo_debug_build(&exe));
+        let d = player_details(&exe);
+        assert_eq!(d.build, None);
+        assert_eq!(d.size_bytes, 128);
+        assert_eq!(d.warnings.len(), 1);
+        assert!(d.warnings[0].contains("debug"), "{:?}", d.warnings);
+        let status = target_status(
+            ExportTarget::Windows,
+            Some(&exe),
+            Some(ExportTarget::Linux),
+            &Toolchain::default(),
+        );
+        assert_eq!(status.warnings(), d.warnings.as_slice());
+        // The same file elsewhere, with this build's own marker: judged by
+        // the marker.
+        let shipped = dir.path().join("players/windows");
+        std::fs::create_dir_all(&shipped).unwrap();
+        let mut bytes = fake_binary(BinaryFormat::Pe);
+        bytes.extend(this_build_marker());
+        let exe = shipped.join("ember-player.exe");
+        std::fs::write(&exe, bytes).unwrap();
+        assert!(!is_cargo_debug_build(&exe));
+        let d = player_details(&exe);
+        assert_eq!(d.build.as_ref(), Some(&this_build()));
+        assert_eq!(
+            d.warnings.is_empty(),
+            !cfg!(debug_assertions),
+            "{:?}",
+            d.warnings
+        );
+        // No player, no details.
+        let none = target_status(
+            ExportTarget::MacOs,
+            Some(&dir.path().join("nope")),
+            Some(ExportTarget::Linux),
+            &Toolchain::default(),
+        );
+        assert!(none.details.is_none() && none.warnings().is_empty());
+        assert!(
+            none.guidance.unwrap().steps[0].contains("players"),
+            "the first step names the shipped folder"
+        );
+    }
+
+    /// This build's marker, as embedded in its binaries.
+    fn this_build_marker() -> Vec<u8> {
+        concat!("EMBER-BUILD-INFO{", env!("EMBER_BUILD_INFO"), "}")
+            .as_bytes()
+            .to_vec()
     }
 
     #[test]
@@ -1111,7 +1354,7 @@ pub(crate) mod tests {
         assert_eq!(
             g.build_command.as_deref(),
             Some(
-                "cargo build --release -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu"
+                "cargo build --profile dist -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu"
             )
         );
 
@@ -1139,7 +1382,7 @@ pub(crate) mod tests {
         assert!(mac.summary.contains("Mac"));
         let all = mac.steps.join("\n");
         assert!(
-            all.contains("target/x86_64-apple-darwin/release/ember-player"),
+            all.contains("target/x86_64-apple-darwin/dist/ember-player"),
             "{all}"
         );
         assert!(all.contains("codesign --force --deep -s -"), "{all}");
@@ -1148,7 +1391,7 @@ pub(crate) mod tests {
         assert!(native.ready_to_build);
         assert_eq!(
             native.build_command.as_deref(),
-            Some("cargo build --release -p ember-runtime --bin ember-player")
+            Some("cargo build --profile dist -p ember-runtime --bin ember-player")
         );
         let from_windows = guidance(ExportTarget::Linux, Some(ExportTarget::Windows), &ready);
         assert!(from_windows.steps[0].contains("WSL"));

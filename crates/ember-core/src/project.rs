@@ -105,6 +105,33 @@ impl Default for SimulationSettings {
     }
 }
 
+/// What the Escape key does in a shipped game when the game's scripts do not
+/// handle it themselves. Testers found exported games they could not leave
+/// without the window's close button, so by default the player offers a
+/// small built-in pause menu (Resume / Quit) — unless the game uses Escape
+/// for its own pause menu, which the player detects (see
+/// `ember_runtime::pause_menu`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EscapeMenu {
+    /// The built-in pause menu, unless a script mentions the Escape key,
+    /// defines `on_ui_cancel`, or an input action is bound to Escape.
+    #[default]
+    Auto,
+    /// Always the built-in pause menu; scripts never see Escape presses.
+    Always,
+    /// Never: Escape goes to the game like any other key.
+    Off,
+}
+
+/// Behaviour of the game's player executable that is not part of the
+/// game's own code.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerSettings {
+    /// What Escape does (see [`EscapeMenu`]).
+    pub escape_menu: EscapeMenu,
+}
+
 /// The project manifest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -126,6 +153,8 @@ pub struct ProjectManifest {
     pub identifier: String,
     /// Audio mixer and streaming configuration.
     pub audio: AudioProjectSettings,
+    /// Player behaviour outside the game's code (the Escape menu).
+    pub player: PlayerSettings,
 }
 
 impl Default for ProjectManifest {
@@ -138,6 +167,7 @@ impl Default for ProjectManifest {
             simulation: SimulationSettings::default(),
             identifier: String::new(),
             audio: AudioProjectSettings::default(),
+            player: PlayerSettings::default(),
         }
     }
 }
@@ -316,6 +346,24 @@ mod tests {
         assert_eq!(partial.name, "Tetris");
         assert_eq!(partial.window.width, 1280);
         assert!(ProjectManifest::from_ron("(name: 5)").is_err());
+    }
+
+    #[test]
+    fn escape_menu_defaults_to_auto_and_parses_every_choice() {
+        assert_eq!(
+            ProjectManifest::default().player.escape_menu,
+            EscapeMenu::Auto
+        );
+        for (text, want) in [
+            ("Auto", EscapeMenu::Auto),
+            ("Always", EscapeMenu::Always),
+            ("Off", EscapeMenu::Off),
+        ] {
+            let m = ProjectManifest::from_ron(&format!("(player: (escape_menu: {text}))")).unwrap();
+            assert_eq!(m.player.escape_menu, want);
+            assert_eq!(ProjectManifest::from_ron(&m.to_ron().unwrap()).unwrap(), m);
+        }
+        assert!(ProjectManifest::from_ron("(player: (escape_menu: Sometimes))").is_err());
     }
 
     #[test]

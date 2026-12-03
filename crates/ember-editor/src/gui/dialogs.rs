@@ -102,7 +102,11 @@ pub(super) fn modal<R>(
 pub(super) fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     let mut out = (false, false);
     u.add_space(10.0);
-    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+    // A fixed-height row: a right-to-left layout given the whole remaining
+    // height would claim it, and a modal sized from its last frame would
+    // then never shrink (it kept its tall size after content got shorter).
+    let row = egui::vec2(u.available_width(), 28.0);
+    u.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |u| {
         let okb = u.add_enabled(
             ok_enabled,
             egui::Button::new(RichText::new(ok).color(Color32::WHITE))
@@ -980,6 +984,45 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The height of a modal with `lines` rows above the OK / Cancel row,
+    /// after a few frames (egui sizes areas from the previous frame).
+    fn modal_height(ctx: &egui::Context, lines: usize) -> f32 {
+        let mut height = 0.0;
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                modal(&ctx, "height-test", "Test", icons::EXPORT, 400.0, |u| {
+                    for i in 0..lines {
+                        u.label(format!("line {i}"));
+                    }
+                    buttons(u, "OK", true);
+                    height = u.min_rect().height();
+                });
+            });
+            out.textures_delta.clear();
+        }
+        height
+    }
+
+    #[test]
+    fn modals_shrink_when_their_content_does() {
+        // Testers saw the Export dialog keep its tall size after switching
+        // to a target with less text.
+        let ctx = egui::Context::default();
+        let short = modal_height(&ctx, 2);
+        let tall = modal_height(&ctx, 20);
+        assert!(tall > short + 100.0, "{tall} vs {short}");
+        let again = modal_height(&ctx, 2);
+        assert!((again - short).abs() < 1.0, "{again} vs {short}");
+    }
 
     #[test]
     fn script_templates_compile() {
