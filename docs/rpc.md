@@ -137,6 +137,22 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 (`scene.get` / `scene.set_settings`, `environment.fog`, `environment.grading`,
 ...); spot lights are the `spot_light` component.
 
+## Particles and level of detail
+
+Particle emitters (`particle_emitter`) and LOD setups (`lod`) are components, so
+`entity.create` / `component.patch` author them. In edit mode the editor plays
+every emitter live (a preview that never reaches the scene file or the undo
+history); `particles.preview` turns it on or off and steps it deterministically
+(`{"step": 0.5}` simulates half a second in 1/60 s frames). A step pauses the
+real-time preview until `{"enabled": true}`, so automated screenshots of effects
+are reproducible. `particles.control` plays, stops, restarts, clears or bursts
+one emitter: the preview in edit mode, the running game in play mode.
+`lod.info` reports an entity's levels, culling settings and distance from the
+editor camera; `lod.preview` draws one level in the editor's views and
+screenshots (a transient override that is never saved; the component's
+authored `force_level` is untouched) or returns to automatic selection with
+`null`.
+
 ## Game UI
 
 UI elements are entities with `ui_*` components (see [ui.md](ui.md)), so the
@@ -300,3 +316,8 @@ as one undo step.
 | `level.blockout_create` | `blockout?: object ({shape: {Stairs: {steps, rise, run, width}}} or {shape: {Ramp: {angle_degrees, length, width, thickness}}}; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int` | Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. One undo step. Returns {id, parts}. |
 | `level.blockout_set` | `id: int, blockout: object` | Change a blockout piece's parameters and regenerate its parts (existing parts are reused; their material and collider settings carry over; untagged children are kept). One undo step. component.set/patch on `blockout` regenerate too. Returns {id, parts}. |
 | `entity.duplicate_array` | `ids: [int], count: int (1..=1000), offset: [x,y,z]` | Duplicate the objects `count` times, each copy shifted by `offset` (world space) from the previous one: duplicate with offset (count 1) or an array. One undo step. Returns {ids} grouped by copy. |
+| `particles.info` | — | Particle emitters of the active world (edit or play) in entity order: `{preview, playing, total_particles, emitters: [{id, name, active, playing, stopped, particles, max_particles}]}` (`preview`: the real-time edit preview runs). |
+| `particles.control` | `id: int, action: "play"\|"stop"\|"clear"\|"restart"\|"burst", count?: int (burst size, 10, at most 10000)` | Drive an emitter: in edit mode its live preview, in play mode the running game. `play` does nothing while the emitter plays; `restart` stops, clears and plays. Returns the emitter's `particles.info` entry (plus `emitted` for bursts). |
+| `particles.preview` | `enabled?: bool, step?: float (seconds, at most 10)` | Edit-mode preview: turn the real-time preview on or off (off removes previewed particles) and/or advance it by `step` seconds in 1/60 s frames. A step pauses the real-time preview until `enabled: true`, so consecutive steps are reproducible. Returns `{frames}` plus the `particles.info` fields. |
+| `lod.info` | `id: int` | `{id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, force_level (authored), preview_level (editor override), camera_distance}`. |
+| `lod.preview` | `id: int, level: int\|null` | Draw one level (0 = the mesh renderer's mesh) in the editor's views and screenshots, or `null` for automatic selection. A transient editor override: `force_level` is untouched, nothing is saved or undoable, and opening another scene clears it. Returns `lod.info`. |

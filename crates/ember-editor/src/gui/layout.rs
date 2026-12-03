@@ -363,6 +363,15 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.checkbox(&mut ui.view.stats, "Statistics");
             m.checkbox(&mut ui.view.game_ui, "Game UI");
             m.checkbox(&mut ui.view.navmesh, "Navigation mesh");
+            let mut particles = core.particle_preview_enabled();
+            if m
+                .checkbox(&mut particles, "Particle preview")
+                .on_hover_text("Play particle emitters in the scene view while editing")
+                .changed()
+            {
+                let ctx = m.ctx().clone();
+                commands::run(Command::ToggleParticlePreview, &ctx, core, ui);
+            }
             m.separator();
             commands::menu_item(m, Command::ToggleMaximize, core, ui);
             commands::menu_item(m, Command::ResetLayout, core, ui);

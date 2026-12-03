@@ -4,7 +4,8 @@
 //! `projects/sandbox/assets/models/textured_crate.glb`, [`rigged_arm_glb`] the skinned,
 //! animated arm and [`morph_cube_glb`] the blend-shape cube shipped next to it (all written by
 //! the `generate_sample_assets` example). Everything is generated from code, so the assets have
-//! no third-party provenance or license restrictions. The animated samples double as test
+//! no third-party provenance or license restrictions. [`lod_rock_glb`] (three `_LOD<n>` meshes)
+//! and [`smoke_flipbook_png`] (a particle flipbook sheet) exercise level of detail and particles. The animated samples double as test
 //! fixtures for skinning, morph targets, vertex colors and every animation interpolation mode.
 
 use glam::{Mat4, Quat, Vec2, Vec3};
@@ -519,6 +520,112 @@ pub fn morph_cube_glb() -> Result<Vec<u8>, RenderError> {
     b.to_glb()
 }
 
+/// Number of detail levels of the sample LOD rock.
+pub const LOD_ROCK_LEVELS: usize = 3;
+
+/// Builds the sample level-of-detail rock GLB: a `Rock` root with children `Rock_LOD0`,
+/// `Rock_LOD1` and `Rock_LOD2`, lumpy spheres of decreasing tessellation tinted red, green and
+/// blue (so the level drawn is obvious in screenshots and tests). The runtime turns the three
+/// siblings into one entity with a `Lod` component.
+pub fn lod_rock_glb() -> Result<Vec<u8>, RenderError> {
+    let mut b = GlbBuilder::new();
+    let levels: [(&str, u32, u32, [f32; 4]); LOD_ROCK_LEVELS] = [
+        ("Rock_LOD0", 48, 24, [0.85, 0.3, 0.25, 1.0]),
+        ("Rock_LOD1", 16, 8, [0.3, 0.8, 0.3, 1.0]),
+        ("Rock_LOD2", 6, 4, [0.3, 0.45, 0.9, 1.0]),
+    ];
+    let mut children = Vec::with_capacity(levels.len());
+    for (name, sectors, stacks, color) in levels {
+        let material = b.add_material(GlbMaterial {
+            name: format!("{name}_Material"),
+            base_color: color,
+            roughness: 0.85,
+            ..GlbMaterial::default()
+        });
+        let mesh = b.add_mesh(
+            name,
+            &[(
+                &rock_mesh(sectors, stacks),
+                Some(material),
+                PrimitiveAttributes::default(),
+            )],
+        );
+        children.push(b.add_node(GlbNode {
+            name: name.into(),
+            mesh: Some(mesh),
+            ..GlbNode::default()
+        }));
+    }
+    let root = b.add_node(GlbNode {
+        name: "Rock".into(),
+        children,
+        translation: [0.0, 0.5, 0.0],
+        ..GlbNode::default()
+    });
+    b.set_scene_roots(vec![root]);
+    b.to_glb()
+}
+
+/// A unit-ish sphere displaced by value noise (the same lumps at every tessellation, so the
+/// levels line up) with recomputed normals.
+fn rock_mesh(sectors: u32, stacks: u32) -> MeshData {
+    let mut mesh = MeshData::uv_sphere(0.5, sectors, stacks);
+    for v in &mut mesh.vertices {
+        let p = Vec3::from(v.position);
+        let n = p.normalize_or(Vec3::Y);
+        let lump = value_noise(n.x * 2.5 + 7.0, n.y * 2.5 + n.z * 1.7 + 3.0, 11);
+        v.position = (n * (0.42 + 0.16 * lump)).to_array();
+    }
+    mesh.generate_smooth_normals();
+    mesh
+}
+
+/// Edge length of one frame of the sample smoke flipbook.
+pub const SMOKE_FRAME_SIZE: u32 = 64;
+/// Columns and rows of the sample smoke flipbook.
+pub const SMOKE_FLIPBOOK_GRID: u32 = 4;
+
+/// RGBA8 pixels of the sample smoke flipbook: a `SMOKE_FLIPBOOK_GRID`² sheet of
+/// `SMOKE_FRAME_SIZE` frames showing a soft, noisy puff that billows out and thins over the
+/// animation (white, so emitters tint it with their colour). Frames are row-major from the top
+/// left, as particle flipbooks expect.
+#[must_use]
+pub fn smoke_flipbook_pixels() -> (u32, u32, Vec<u8>) {
+    let frame = SMOKE_FRAME_SIZE;
+    let grid = SMOKE_FLIPBOOK_GRID;
+    let size = frame * grid;
+    let frames = (grid * grid) as f32;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let index = (y / frame) * grid + x / frame;
+            let t = index as f32 / (frames - 1.0);
+            let u = (x % frame) as f32 / frame as f32 * 2.0 - 1.0;
+            let v = (y % frame) as f32 / frame as f32 * 2.0 - 1.0;
+            let radius = 0.55 + 0.35 * t;
+            let swirl = value_noise(u * 3.0 + t * 2.0, v * 3.0 - t * 1.5, 5);
+            let detail = value_noise(u * 7.0 - t, v * 7.0 + t * 3.0, 9);
+            let d = (u * u + v * v).sqrt() / radius + (swirl - 0.5) * 0.45;
+            let body = (1.0 - d).clamp(0.0, 1.0);
+            let density = body * body * (3.0 - 2.0 * body) * (0.65 + 0.35 * detail);
+            let alpha = density * (1.0 - 0.6 * t);
+            let shade = 0.78 + 0.22 * detail;
+            let i = ((y * size + x) * 4) as usize;
+            rgba[i] = (shade * 255.0) as u8;
+            rgba[i + 1] = (shade * 255.0) as u8;
+            rgba[i + 2] = (shade * 255.0) as u8;
+            rgba[i + 3] = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    }
+    (size, size, rgba)
+}
+
+/// The sample smoke flipbook ([`smoke_flipbook_pixels`]) encoded as PNG.
+pub fn smoke_flipbook_png() -> Result<Vec<u8>, RenderError> {
+    let (w, h, rgba) = smoke_flipbook_pixels();
+    encode_png(w, h, &rgba)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,9 +668,20 @@ mod tests {
             "sandbox crate model missing: run `cargo run -p ember-renderer --example generate_sample_assets`",
         );
         assert_eq!(shipped, crate_glb().unwrap(), "regenerate the sample asset");
+        let smoke = format!(
+            "{}/../../projects/sandbox/assets/textures/smoke_flipbook.png",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        assert_eq!(
+            std::fs::read(&smoke)
+                .expect("sandbox smoke flipbook missing: run generate_sample_assets"),
+            smoke_flipbook_png().unwrap(),
+            "regenerate smoke_flipbook.png"
+        );
         for (name, generated) in [
             ("rigged_arm.glb", rigged_arm_glb().unwrap()),
             ("morph_cube.glb", morph_cube_glb().unwrap()),
+            ("lod_rock.glb", lod_rock_glb().unwrap()),
         ] {
             let path = format!(
                 "{}/../../projects/sandbox/assets/models/{name}",
@@ -574,6 +692,47 @@ mod tests {
             );
             assert_eq!(shipped, generated, "regenerate {name}");
         }
+    }
+
+    #[test]
+    fn lod_rock_has_three_named_levels() {
+        let glb = lod_rock_glb().unwrap();
+        let scene = parse_gltf(&glb, &|_| None).unwrap();
+        let names: Vec<&str> = scene.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Rock_LOD0", "Rock_LOD1", "Rock_LOD2", "Rock"]);
+        assert!(scene.nodes[..3].iter().all(|n| n.parent == Some(3)));
+        let counts: Vec<usize> = scene
+            .meshes
+            .iter()
+            .map(|m| m[0].mesh.vertices.len())
+            .collect();
+        assert!(counts[0] > counts[1] && counts[1] > counts[2], "{counts:?}");
+        for m in &scene.meshes {
+            m[0].mesh.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn smoke_flipbook_thins_out() {
+        let (w, h, rgba) = smoke_flipbook_pixels();
+        assert_eq!((w, h), (256, 256));
+        assert_eq!(rgba.len(), 256 * 256 * 4);
+        let peak_alpha = |fx: u32, fy: u32| -> u8 {
+            let mut peak = 0u8;
+            for y in fy * SMOKE_FRAME_SIZE..(fy + 1) * SMOKE_FRAME_SIZE {
+                for x in fx * SMOKE_FRAME_SIZE..(fx + 1) * SMOKE_FRAME_SIZE {
+                    peak = peak.max(rgba[((y * w + x) * 4 + 3) as usize]);
+                }
+            }
+            peak
+        };
+        assert!(
+            peak_alpha(0, 0) > peak_alpha(3, 3),
+            "the last frame is thinner"
+        );
+        // Frame borders are transparent so frames never bleed into each other.
+        assert_eq!(rgba[3], 0);
+        assert!(!smoke_flipbook_png().unwrap().is_empty());
     }
 
     #[test]

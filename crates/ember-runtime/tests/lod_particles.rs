@@ -1,0 +1,427 @@
+//! Level of detail and particles from scene data to pixels: glTF `_LOD<n>` meshes become one
+//! entity with a `Lod`, the scene renderer picks the level per frame (with hysteresis and a
+//! cull distance), particle emitters simulate through the game loop (honouring time scale and
+//! inactive entities) and draw as billboards. GPU tests skip without an adapter.
+
+use std::sync::Arc;
+
+use ember_runtime::audio::Audio;
+use ember_runtime::core::assets::AssetSource;
+use ember_runtime::core::glam::{Vec3, Vec4};
+use ember_runtime::core::pak::{PakAssetSource, PakWriter};
+use ember_runtime::core::project::SimulationSettings;
+use ember_runtime::core::scene::{SceneFile, SceneSettings};
+use ember_runtime::core::{
+    DirectionalLight, EmitterShape, EntityId, FloatRange, Inactive, Lod, LodChoice, MeshRenderer,
+    MeshSource, Name, ParticleEmitter, ParticleGradient, Transform, World,
+};
+use ember_runtime::render::{SceneRenderer, instantiate_model, load_model_nodes};
+use ember_runtime::renderer::{CameraDesc, GpuContext, samples, wgpu};
+use ember_runtime::{Simulation, particles};
+
+const ROCK: &str = "models/lod_rock.glb";
+
+fn gpu() -> Option<GpuContext> {
+    match GpuContext::new_headless() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+    }
+}
+
+fn assets() -> Arc<dyn AssetSource> {
+    let mut w = PakWriter::new();
+    w.add(ROCK, samples::lod_rock_glb().unwrap()).unwrap();
+    w.add("textures/smoke.png", samples::smoke_flipbook_png().unwrap())
+        .unwrap();
+    Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap())
+}
+
+fn named(world: &World, name: &str) -> Vec<EntityId> {
+    world
+        .entities()
+        .into_iter()
+        .filter(|&id| world.get::<Name>(id).is_some_and(|n| n.0 == name))
+        .collect()
+}
+
+fn dark_settings() -> SceneSettings {
+    let mut s = SceneSettings::default();
+    s.environment.show_skybox = false;
+    s.environment.clear_color = Vec3::ZERO;
+    s.environment.bloom.enabled = false;
+    s.environment.ssao.enabled = false;
+    s
+}
+
+/// A rock instantiated from the sample model, lit from the camera's side.
+fn rock_world(assets: &dyn AssetSource) -> (World, EntityId) {
+    let mut world = World::new();
+    let layout = load_model_nodes(assets, ROCK).unwrap();
+    instantiate_model(&mut world, &layout, ROCK, "Rock");
+    let sun = world.spawn_named("Sun");
+    world.insert(sun, DirectionalLight::default()).unwrap();
+    world.update_global_transforms();
+    let lod0 = named(&world, "Rock_LOD0")[0];
+    (world, lod0)
+}
+
+#[test]
+fn lod_meshes_import_as_one_entity() {
+    let assets = assets();
+    let (world, lod0) = rock_world(assets.as_ref());
+    assert!(
+        named(&world, "Rock_LOD1").is_empty(),
+        "coarser levels need no entity"
+    );
+    assert!(named(&world, "Rock_LOD2").is_empty());
+    let mr = world.get::<MeshRenderer>(lod0).unwrap();
+    assert_eq!(
+        mr.mesh,
+        MeshSource::Gltf {
+            path: ROCK.into(),
+            node: 0
+        }
+    );
+    let lod = world.get::<Lod>(lod0).unwrap();
+    assert_eq!(lod.level_count(), 2);
+    assert_eq!(
+        lod.levels[1].mesh,
+        MeshSource::Gltf {
+            path: ROCK.into(),
+            node: 2
+        }
+    );
+    assert_eq!(lod.levels[0].screen_size, 0.5);
+    // The Lod survives a scene round trip.
+    let scene = SceneFile::from_world(&world, "Rocks", SceneSettings::default());
+    let text = scene.to_ron().unwrap();
+    let back = SceneFile::from_ron(&text).unwrap().to_world().unwrap();
+    let id = named(&back, "Rock_LOD0")[0];
+    assert_eq!(back.get::<Lod>(id).unwrap().levels, lod.levels);
+}
+
+#[test]
+fn scene_renderer_switches_levels_with_distance() {
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let (mut world, rock) = rock_world(assets.as_ref());
+    let settings = dark_settings();
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let (w, h) = (64u32, 64u32);
+    let shoot = |renderer: &mut SceneRenderer, world: &World, distance: f32| {
+        let camera = CameraDesc::look_at(
+            Vec3::new(0.0, 0.5, distance),
+            Vec3::new(0.0, 0.5, 0.0),
+            0.6,
+            0.1,
+            500.0,
+        );
+        let px = renderer
+            .render_to_rgba(
+                &ctx,
+                world,
+                &settings,
+                assets.as_ref(),
+                camera,
+                &[],
+                &[],
+                w,
+                h,
+            )
+            .unwrap();
+        let i = ((h / 2 * w + w / 2) * 4) as usize;
+        ([px[i], px[i + 1], px[i + 2]], renderer.lod_choice(rock))
+    };
+    let dominant = |p: [u8; 3]| (0..3).max_by_key(|&c| p[c]).unwrap();
+
+    let (near, choice) = shoot(&mut renderer, &world, 3.0);
+    assert_eq!(choice, Some(LodChoice::Level(0)));
+    assert_eq!(dominant(near), 0, "LOD0 is red: {near:?}");
+    let (mid, choice) = shoot(&mut renderer, &world, 9.0);
+    assert_eq!(choice, Some(LodChoice::Level(1)));
+    assert_eq!(dominant(mid), 1, "LOD1 is green: {mid:?}");
+    let (far, choice) = shoot(&mut renderer, &world, 30.0);
+    assert_eq!(choice, Some(LodChoice::Level(2)));
+    assert_eq!(dominant(far), 2, "LOD2 is blue: {far:?}");
+
+    // Hysteresis: just inside the LOD1 threshold coming from farther away stays coarse.
+    let (_, from_far) = shoot(&mut renderer, &world, 13.0);
+    assert_eq!(from_far, Some(LodChoice::Level(2)));
+    let (_, back) = shoot(&mut renderer, &world, 11.9);
+    assert_eq!(
+        back,
+        Some(LodChoice::Level(2)),
+        "within the hysteresis band"
+    );
+    let (_, closer) = shoot(&mut renderer, &world, 10.0);
+    assert_eq!(closer, Some(LodChoice::Level(1)));
+
+    // A cull distance hides the object entirely.
+    world.get_mut::<Lod>(rock).unwrap().cull_distance = 50.0;
+    let (culled, choice) = shoot(&mut renderer, &world, 60.0);
+    assert_eq!(choice, Some(LodChoice::Culled));
+    assert_eq!(culled, [0, 0, 0]);
+
+    // A forced level ignores distance (authored data, shipped with the game).
+    world.get_mut::<Lod>(rock).unwrap().force_level = Some(2);
+    let (forced, choice) = shoot(&mut renderer, &world, 3.0);
+    assert_eq!(choice, Some(LodChoice::Level(2)));
+    assert_eq!(dominant(forced), 2);
+    world.get_mut::<Lod>(rock).unwrap().force_level = None;
+
+    // The editor's preview override wins without touching the component.
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(rock, 1);
+    renderer.set_lod_overrides(&overrides);
+    let (previewed, choice) = shoot(&mut renderer, &world, 3.0);
+    assert_eq!(choice, Some(LodChoice::Level(1)));
+    assert_eq!(dominant(previewed), 1);
+    overrides.insert(rock, 99);
+    renderer.set_lod_overrides(&overrides);
+    assert_eq!(
+        shoot(&mut renderer, &world, 3.0).1,
+        Some(LodChoice::Level(2)),
+        "clamped"
+    );
+    renderer.set_lod_overrides(&Default::default());
+    assert_eq!(
+        shoot(&mut renderer, &world, 3.0).1,
+        Some(LodChoice::Level(0))
+    );
+    assert_eq!(world.get::<Lod>(rock).unwrap().force_level, None);
+
+    // Entities without a Lod report none.
+    let other = world.spawn_named("Plain");
+    assert_eq!(renderer.lod_choice(other), None);
+}
+
+#[test]
+fn level_hysteresis_is_remembered_per_view() {
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let (world, rock) = rock_world(assets.as_ref());
+    let settings = dark_settings();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = SceneRenderer::new(&ctx, format).unwrap();
+    let (w, h) = (64u32, 64u32);
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live view"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let camera = |distance: f32| {
+        CameraDesc::look_at(
+            Vec3::new(0.0, 0.5, distance),
+            Vec3::new(0.0, 0.5, 0.0),
+            0.6,
+            0.1,
+            500.0,
+        )
+    };
+    let live = |renderer: &mut SceneRenderer, distance: f32| {
+        renderer.render(
+            &ctx,
+            &world,
+            &settings,
+            assets.as_ref(),
+            camera(distance),
+            &[],
+            &[],
+            &[],
+            &view,
+            w,
+            h,
+        );
+        renderer.lod_choice(rock)
+    };
+    assert_eq!(live(&mut renderer, 30.0), Some(LodChoice::Level(2)));
+    // A close-up screenshot from another camera ...
+    renderer
+        .render_to_rgba(
+            &ctx,
+            &world,
+            &settings,
+            assets.as_ref(),
+            camera(3.0),
+            &[],
+            &[],
+            w,
+            h,
+        )
+        .unwrap();
+    assert_eq!(renderer.lod_choice(rock), Some(LodChoice::Level(0)));
+    // ... does not reset the live view's memory: within the band it stays coarse.
+    assert_eq!(live(&mut renderer, 11.9), Some(LodChoice::Level(2)));
+}
+
+fn emitter() -> ParticleEmitter {
+    ParticleEmitter {
+        rate: 200.0,
+        lifetime: FloatRange { min: 1.0, max: 1.0 },
+        speed: FloatRange { min: 0.0, max: 0.2 },
+        shape: EmitterShape::Point,
+        size: FloatRange { min: 0.6, max: 0.6 },
+        color: Vec4::new(1.0, 0.6, 0.2, 1.0),
+        color_over_lifetime: ParticleGradient::default(),
+        seed: 7,
+        ..ParticleEmitter::default()
+    }
+}
+
+#[test]
+fn particles_render_as_billboards() {
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let mut world = World::new();
+    let id = world.spawn_named("Sparks");
+    world.insert(id, Transform::default()).unwrap();
+    world.insert(id, emitter()).unwrap();
+    let smoke = world.spawn_named("Smoke");
+    world
+        .insert(smoke, Transform::from_translation(Vec3::new(1.5, 0.0, 0.0)))
+        .unwrap();
+    world
+        .insert(
+            smoke,
+            ParticleEmitter {
+                texture: Some("textures/smoke.png".into()),
+                flipbook: ember_runtime::core::Flipbook {
+                    columns: 4,
+                    rows: 4,
+                    fps: 0.0,
+                    random_start: false,
+                },
+                blend: ember_runtime::core::ParticleBlend::Alpha,
+                ..emitter()
+            },
+        )
+        .unwrap();
+    world.update_global_transforms();
+    let mut system = particles::ParticleSystem::new();
+    for _ in 0..30 {
+        system.update(&mut world, 1.0 / 60.0, 1.0 / 60.0);
+    }
+    let (playing, count) = particles::status(&world, id);
+    assert!(playing && count > 50, "{count} particles");
+
+    let settings = dark_settings();
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 0.8, 0.1, 100.0);
+    let (w, h) = (64u32, 64u32);
+    let mut shoot = |world: &World| {
+        let px = renderer
+            .render_to_rgba(
+                &ctx,
+                world,
+                &settings,
+                assets.as_ref(),
+                camera,
+                &[],
+                &[],
+                w,
+                h,
+            )
+            .unwrap();
+        let i = ((h / 2 * w + w / 2) * 4) as usize;
+        (
+            [px[i], px[i + 1], px[i + 2]],
+            renderer.drawn_particle_count(),
+        )
+    };
+    let (centre, drawn) = shoot(&world);
+    assert!(drawn >= 2 * count - 10, "both emitters draw: {drawn}");
+    assert!(
+        centre[0] > 100 && centre[0] >= centre[2],
+        "bright additive glow at the emitter: {centre:?}"
+    );
+
+    // Inactive emitters draw nothing (and keep their particles for later).
+    world.insert(id, Inactive {}).unwrap();
+    world.insert(smoke, Inactive {}).unwrap();
+    let (dark, drawn) = shoot(&world);
+    assert_eq!(drawn, 0);
+    assert_eq!(dark, [0, 0, 0]);
+}
+
+fn sim_with_emitter(emitter: ParticleEmitter) -> (Simulation, EntityId) {
+    let mut world = World::new();
+    let id = world.spawn_named("Emitter");
+    world.insert(id, Transform::default()).unwrap();
+    world.insert(id, emitter).unwrap();
+    let scene = SceneFile::from_world(&world, "Test", SceneSettings::default());
+    let sim = Simulation::new(
+        &scene,
+        assets(),
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    let id = sim
+        .state
+        .world
+        .entities()
+        .into_iter()
+        .find(|&e| sim.state.world.has::<ParticleEmitter>(e))
+        .unwrap();
+    (sim, id)
+}
+
+#[test]
+fn the_game_loop_simulates_particles_on_game_time() {
+    let (mut sim, id) = sim_with_emitter(emitter());
+    sim.step_frames(30, 1.0 / 60.0);
+    let (playing, count) = particles::status(&sim.state.world, id);
+    assert!(playing);
+    assert!((95..=105).contains(&count), "200/s for 0.5 s: {count}");
+
+    // Time scale 0 freezes the simulation: nothing spawns, nothing ages.
+    sim.state.time.time_scale = 0.0;
+    sim.step_frames(120, 1.0 / 60.0);
+    assert_eq!(particles::status(&sim.state.world, id).1, count);
+
+    // Unscaled emitters (pause-menu effects) keep running.
+    let (mut sim, id) = sim_with_emitter(ParticleEmitter {
+        unscaled_time: true,
+        ..emitter()
+    });
+    sim.state.time.time_scale = 0.0;
+    sim.step_frames(30, 1.0 / 60.0);
+    assert!(particles::status(&sim.state.world, id).1 > 90);
+}
+
+#[test]
+fn particle_state_is_deterministic_and_seeded() {
+    let run = |seed: u64| {
+        let (mut sim, id) = sim_with_emitter(ParticleEmitter {
+            seed,
+            speed: FloatRange { min: 1.0, max: 3.0 },
+            shape: EmitterShape::Sphere {
+                radius: 1.0,
+                surface: false,
+            },
+            ..emitter()
+        });
+        sim.step_frames(20, 1.0 / 60.0);
+        let state = sim.state.world.get::<particles::ParticleState>(id).unwrap();
+        state
+            .particles()
+            .iter()
+            .map(|p| p.position)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(3), run(3));
+    assert_ne!(run(3), run(4));
+}

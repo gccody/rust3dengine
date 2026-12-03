@@ -19,4 +19,11 @@ three-bone arm (with vertex colors and the clips "wave", "bend" and "walk") and 
 cube (targets "inflate" and "stretch", clip "pulse") come from `rigged_arm_glb` and
 `morph_cube_glb` in `crates/ember-renderer/src/samples.rs`; the same unit test checks them.
 
+lod_rock.glb
+============
+
+Provenance: generated procedurally by the Ember engine itself (same command). Three lumpy
+spheres of decreasing detail (Rock_LOD0 red, Rock_LOD1 green, Rock_LOD2 blue) under a "Rock"
+root, from `lod_rock_glb` in `crates/ember-renderer/src/samples.rs`; the same unit test checks it.
+
 License: same as the Ember engine (MIT OR Apache-2.0).

@@ -1,0 +1,384 @@
+//! The [`Lod`] component (level of detail) and the level selection rule.
+//!
+//! Distant objects cover few pixels, so drawing their full-detail mesh wastes vertex work
+//! and causes shimmering. A `Lod` component lists coarser meshes for an entity's
+//! [`MeshRenderer`](crate::MeshRenderer) together with the *screen size* below which each
+//! one takes over. Screen size is the fraction of the view's height covered by the mesh's
+//! bounding sphere (1 = as tall as the screen), so thresholds do not depend on resolution.
+//!
+//! Selection ([`Lod::select`]) is plain math, kept here so the renderer bridge, the editor
+//! and tests share it without a GPU. Switching levels exactly at a threshold would make an
+//! object hovering around it flicker between two meshes every frame ("popping"), so the
+//! rule has **hysteresis**: an object only switches back to a *finer* level once its screen
+//! size exceeds the threshold by `hysteresis` (10 % by default). The renderer bridge keeps
+//! the previous choice per entity and view.
+
+use serde::{Deserialize, Serialize};
+
+use crate::components::MeshSource;
+
+/// Levels beyond this many (after LOD 0) are ignored.
+pub const MAX_LOD_LEVELS: usize = 8;
+
+/// One coarser mesh of a [`Lod`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LodLevel {
+    /// The mesh drawn at this level (the mesh renderer's material applies).
+    pub mesh: MeshSource,
+    /// This level is used while the object's screen size is below this value.
+    pub screen_size: f32,
+}
+
+impl Default for LodLevel {
+    fn default() -> Self {
+        Self {
+            mesh: MeshSource::default(),
+            screen_size: 0.25,
+        }
+    }
+}
+
+/// Level of detail for the entity's mesh renderer: its own mesh is LOD 0, `levels` are
+/// coarser replacements used as the object gets smaller on screen, and it can be culled
+/// when tiny or far away.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lod {
+    /// Coarser meshes, finest first, with decreasing screen sizes.
+    pub levels: Vec<LodLevel>,
+    /// Below this screen size nothing is drawn (0 = never culled by size).
+    pub cull_screen_size: f32,
+    /// Beyond this distance from the camera nothing is drawn (m; 0 = no limit).
+    pub cull_distance: f32,
+    /// How far (as a fraction) the screen size must rise past a threshold before a finer
+    /// level comes back; prevents flickering at the boundary.
+    pub hysteresis: f32,
+    /// Always draw this level (0 = the mesh renderer's own mesh), e.g. to inspect one in
+    /// the editor; `None` selects automatically.
+    pub force_level: Option<u32>,
+}
+
+impl Default for Lod {
+    fn default() -> Self {
+        Self {
+            levels: Vec::new(),
+            cull_screen_size: 0.0,
+            cull_distance: 0.0,
+            hysteresis: 0.1,
+            force_level: None,
+        }
+    }
+}
+
+/// What a [`Lod`] draws this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LodChoice {
+    /// Draw this level: 0 is the mesh renderer's mesh, `i` is `levels[i - 1]`.
+    Level(usize),
+    /// Draw nothing.
+    Culled,
+}
+
+impl LodChoice {
+    /// Position on the detail scale: levels in order, culled last.
+    fn rank(self, levels: usize) -> usize {
+        match self {
+            Self::Level(i) => i.min(levels),
+            Self::Culled => levels + 1,
+        }
+    }
+}
+
+impl Lod {
+    /// Number of usable coarser levels (at most [`MAX_LOD_LEVELS`]).
+    #[must_use]
+    pub fn level_count(&self) -> usize {
+        self.levels.len().min(MAX_LOD_LEVELS)
+    }
+
+    /// The mesh of level `i` (0 is `lod0`, the mesh renderer's own mesh).
+    #[must_use]
+    pub fn mesh<'a>(&'a self, i: usize, lod0: &'a MeshSource) -> Option<&'a MeshSource> {
+        match i {
+            0 => Some(lod0),
+            _ if i <= self.level_count() => self.levels.get(i - 1).map(|l| &l.mesh),
+            _ => None,
+        }
+    }
+
+    /// Sanitized hysteresis fraction in `0..=1`.
+    #[must_use]
+    pub fn hysteresis_clamped(&self) -> f32 {
+        if self.hysteresis.is_finite() {
+            self.hysteresis.clamp(0.0, 1.0)
+        } else {
+            0.1
+        }
+    }
+
+    /// Threshold `b` (0-based) between choice rank `b` and `b + 1`: the level screen sizes,
+    /// then the cull size. Non-finite or negative values count as 0, and each threshold is
+    /// capped by the previous one, so the sequence never increases.
+    fn threshold(&self, b: usize) -> f32 {
+        let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let mut cap = f32::INFINITY;
+        for (i, level) in self.levels.iter().take(self.level_count()).enumerate() {
+            cap = cap.min(clean(level.screen_size));
+            if i == b {
+                return cap;
+            }
+        }
+        cap.min(clean(self.cull_screen_size))
+    }
+
+    /// Chooses what to draw for an object with the given screen size (fraction of the view
+    /// height its bounding sphere covers) at `distance` metres from the camera, given what
+    /// was drawn last frame (`None` for the first frame, which switches without hysteresis).
+    #[must_use]
+    pub fn select(
+        &self,
+        screen_size: f32,
+        distance: f32,
+        previous: Option<LodChoice>,
+    ) -> LodChoice {
+        let levels = self.level_count();
+        if let Some(forced) = self.force_level {
+            return LodChoice::Level((forced as usize).min(levels));
+        }
+        let size = if screen_size.is_nan() {
+            0.0
+        } else {
+            screen_size.max(0.0)
+        };
+        let h = 1.0 + self.hysteresis_clamped();
+        let prev_rank = previous.map(|p| p.rank(levels));
+        // Distance culling, with the same hysteresis when coming back into range.
+        if self.cull_distance.is_finite() && self.cull_distance > 0.0 && distance.is_finite() {
+            let limit = if previous == Some(LodChoice::Culled) {
+                self.cull_distance / h
+            } else {
+                self.cull_distance
+            };
+            if distance > limit {
+                return LodChoice::Culled;
+            }
+        }
+        // Count the thresholds the size is below. Thresholds that lead to a finer level
+        // than last frame's need the size to exceed them by the hysteresis.
+        let mut rank = 0;
+        for b in 0..=levels {
+            let mut threshold = self.threshold(b);
+            if prev_rank.is_some_and(|p| b < p) {
+                threshold *= h;
+            }
+            if size < threshold {
+                rank = b + 1;
+            } else {
+                break;
+            }
+        }
+        if rank > levels {
+            LodChoice::Culled
+        } else {
+            LodChoice::Level(rank)
+        }
+    }
+}
+
+/// Suffix rule for level-of-detail meshes in imported models: a node named `<base>_LOD<n>`
+/// (case-insensitive `lod`, `n` decimal) is level `n` of `<base>`. Returns `(base, n)`.
+#[must_use]
+pub fn parse_lod_suffix(name: &str) -> Option<(&str, u32)> {
+    let idx = name.rfind('_')?;
+    let (base, suffix) = (&name[..idx], &name[idx + 1..]);
+    let digits = suffix.get(3..)?;
+    if base.is_empty()
+        || !suffix.get(..3)?.eq_ignore_ascii_case("lod")
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((base, digits.parse().ok()?))
+}
+
+/// Default screen size of imported level `n` (n ≥ 1): each level takes over at half the
+/// size of the previous one (0.5, 0.25, 0.125, ...).
+#[must_use]
+pub fn default_screen_size(n: usize) -> f32 {
+    0.5f32.powi(n.clamp(1, 30) as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::Primitive;
+
+    fn lod(sizes: &[f32], cull: f32) -> Lod {
+        Lod {
+            levels: sizes
+                .iter()
+                .map(|&s| LodLevel {
+                    mesh: MeshSource::Primitive(Primitive::Cube),
+                    screen_size: s,
+                })
+                .collect(),
+            cull_screen_size: cull,
+            ..Lod::default()
+        }
+    }
+
+    #[test]
+    fn selects_by_screen_size() {
+        let l = lod(&[0.5, 0.25], 0.05);
+        assert_eq!(l.select(1.0, 1.0, None), LodChoice::Level(0));
+        assert_eq!(l.select(0.4, 1.0, None), LodChoice::Level(1));
+        assert_eq!(l.select(0.1, 1.0, None), LodChoice::Level(2));
+        assert_eq!(l.select(0.01, 1.0, None), LodChoice::Culled);
+        assert_eq!(l.select(f32::NAN, 1.0, None), LodChoice::Culled);
+        assert_eq!(l.select(f32::INFINITY, 1.0, None), LodChoice::Level(0));
+        // Without a cull size nothing is ever culled by size.
+        assert_eq!(lod(&[0.5], 0.0).select(0.0, 1.0, None), LodChoice::Level(1));
+        // Without levels the mesh renderer's mesh is always drawn.
+        assert_eq!(
+            Lod::default().select(0.0001, 1e6, None),
+            LodChoice::Level(0)
+        );
+    }
+
+    #[test]
+    fn hysteresis_prevents_popping() {
+        let l = lod(&[0.5, 0.25], 0.0);
+        // Coarsening happens exactly at the threshold...
+        assert_eq!(
+            l.select(0.49, 1.0, Some(LodChoice::Level(0))),
+            LodChoice::Level(1)
+        );
+        // ...but going back needs 10 % more.
+        assert_eq!(
+            l.select(0.52, 1.0, Some(LodChoice::Level(1))),
+            LodChoice::Level(1)
+        );
+        assert_eq!(
+            l.select(0.56, 1.0, Some(LodChoice::Level(1))),
+            LodChoice::Level(0)
+        );
+        // An object oscillating around the threshold settles instead of flickering.
+        let mut prev = None;
+        let mut switches = 0;
+        for i in 0..100 {
+            let size = 0.5 + if i % 2 == 0 { 0.02 } else { -0.02 };
+            let c = l.select(size, 1.0, prev);
+            if prev.is_some_and(|p| p != c) {
+                switches += 1;
+            }
+            prev = Some(c);
+        }
+        assert!(switches <= 1, "{switches} switches");
+        // No hysteresis: switches both ways at the threshold.
+        let strict = Lod {
+            hysteresis: 0.0,
+            ..l.clone()
+        };
+        assert_eq!(
+            strict.select(0.51, 1.0, Some(LodChoice::Level(1))),
+            LodChoice::Level(0)
+        );
+        // Jumping several levels at once still works.
+        assert_eq!(
+            l.select(2.0, 1.0, Some(LodChoice::Culled)),
+            LodChoice::Level(0)
+        );
+    }
+
+    #[test]
+    fn distance_culling_with_hysteresis() {
+        let l = Lod {
+            cull_distance: 100.0,
+            ..lod(&[0.5], 0.0)
+        };
+        assert_eq!(l.select(1.0, 99.0, None), LodChoice::Level(0));
+        assert_eq!(l.select(1.0, 101.0, None), LodChoice::Culled);
+        assert_eq!(
+            l.select(1.0, 95.0, Some(LodChoice::Culled)),
+            LodChoice::Culled,
+            "comes back only well inside the range"
+        );
+        assert_eq!(
+            l.select(1.0, 90.0, Some(LodChoice::Culled)),
+            LodChoice::Level(0)
+        );
+        let garbage = Lod {
+            cull_distance: f32::NAN,
+            ..l
+        };
+        assert_eq!(garbage.select(1.0, 1e9, None), LodChoice::Level(0));
+    }
+
+    #[test]
+    fn garbage_thresholds_are_sanitized() {
+        // Increasing thresholds are capped to keep the order.
+        let l = lod(&[0.2, 0.6], 0.1);
+        assert_eq!(l.select(0.5, 1.0, None), LodChoice::Level(0));
+        assert_eq!(l.select(0.15, 1.0, None), LodChoice::Level(2));
+        assert_eq!(l.select(0.05, 1.0, None), LodChoice::Culled);
+        // A non-finite threshold counts as 0: that level and everything after it is
+        // never reached.
+        let nan = lod(&[0.5, f32::NAN], 0.1);
+        assert_eq!(nan.select(0.01, 1.0, None), LodChoice::Level(1));
+        let mut many = lod(&[0.5; 20], 0.0);
+        assert_eq!(many.level_count(), MAX_LOD_LEVELS);
+        assert_eq!(
+            many.select(0.0, 1.0, None),
+            LodChoice::Level(MAX_LOD_LEVELS)
+        );
+        many.force_level = Some(1000);
+        assert_eq!(
+            many.select(1.0, 1.0, None),
+            LodChoice::Level(MAX_LOD_LEVELS)
+        );
+        many.hysteresis = f32::NAN;
+        assert_eq!(many.hysteresis_clamped(), 0.1);
+    }
+
+    #[test]
+    fn meshes_by_level() {
+        let l = lod(&[0.5], 0.0);
+        let lod0 = MeshSource::Primitive(Primitive::Sphere);
+        assert_eq!(l.mesh(0, &lod0), Some(&lod0));
+        assert_eq!(
+            l.mesh(1, &lod0),
+            Some(&MeshSource::Primitive(Primitive::Cube))
+        );
+        assert_eq!(l.mesh(2, &lod0), None);
+    }
+
+    #[test]
+    fn lod_suffixes() {
+        assert_eq!(parse_lod_suffix("Rock_LOD0"), Some(("Rock", 0)));
+        assert_eq!(parse_lod_suffix("big_tree_lod12"), Some(("big_tree", 12)));
+        assert_eq!(parse_lod_suffix("Rock_Lod"), None);
+        assert_eq!(parse_lod_suffix("_LOD1"), None);
+        assert_eq!(parse_lod_suffix("RockLOD1"), None);
+        assert_eq!(parse_lod_suffix("Rock_LOD1a"), None);
+        assert_eq!(parse_lod_suffix("Rock_LODé"), None);
+        assert_eq!(parse_lod_suffix("Rock_LOD99999999999"), None);
+        assert_eq!(default_screen_size(1), 0.5);
+        assert_eq!(default_screen_size(3), 0.125);
+    }
+
+    #[test]
+    fn ron_round_trip() {
+        let l = Lod {
+            force_level: Some(1),
+            cull_distance: 50.0,
+            ..lod(&[0.5, 0.2], 0.01)
+        };
+        let text = ron::to_string(&l).unwrap();
+        assert_eq!(ron::from_str::<Lod>(&text).unwrap(), l);
+        let sparse: Lod = ron::from_str("(levels: [(screen_size: 0.3)])").unwrap();
+        assert_eq!(sparse.levels[0].mesh, MeshSource::default());
+        assert_eq!(sparse.hysteresis, 0.1);
+    }
+}

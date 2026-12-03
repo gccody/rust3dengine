@@ -161,6 +161,18 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Physics",
             "Walks a character with move_and_slide: steps, slopes, ground snapping, moving platforms.",
         ),
+        "particle_emitter" => (
+            "Particle Emitter",
+            icons::FIRE,
+            "Rendering",
+            "Emits camera-facing particles: fire, smoke, sparks, dust, magic.",
+        ),
+        "lod" => (
+            "Level of Detail",
+            icons::STACK,
+            "Rendering",
+            "Swaps the mesh for coarser ones (or hides it) as it gets small on screen.",
+        ),
         "mesh_collider" => (
             "Mesh Collider",
             icons::POLYGON,
@@ -220,7 +232,7 @@ fn clean_vec(v: &mut Vec3) {
     clean_zero(&mut v.z);
 }
 
-fn primitive_name(p: Primitive) -> &'static str {
+pub(super) fn primitive_name(p: Primitive) -> &'static str {
     match p {
         Primitive::Cube => "Cube",
         Primitive::Sphere => "Sphere",
@@ -478,6 +490,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::NewScript
                 | InspectorAction::LookThrough
                 | InspectorAction::Command(_)
+                | InspectorAction::Particles(_)
+                | InspectorAction::LodPreview(_)
         ) {
             continue;
         }
@@ -646,6 +660,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let ctx = u.ctx().clone();
                 commands::run(cmd, &ctx, core, ui);
             }
+            InspectorAction::Particles(a) => {
+                let r = core.particle_control(id, a);
+                ui.report(r.map(|_| ()), |_| String::new());
+            }
+            InspectorAction::LodPreview(level) => {
+                let r = core.set_lod_preview(id, level);
+                ui.report(r, |_| String::new());
+            }
             _ => {}
         }
     }
@@ -752,6 +774,10 @@ enum InspectorAction {
     Command(commands::Command),
     /// Rebuild the parts of the selected blockout pieces.
     RegenerateBlockout,
+    /// A particle preview control (not an edit).
+    Particles(crate::core::ParticleAction),
+    /// A level-of-detail preview in the editor (not an edit; `None` = automatic).
+    LodPreview(Option<u32>),
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -1253,6 +1279,21 @@ fn component_body(
                 if e.changed || e.rebuild {
                     actions.push(InspectorAction::RegenerateBlockout);
                 }
+            }
+        }
+        "particle_emitter" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let (changed, action) =
+                    super::inspector_vfx::particle_emitter_ui(u, core, id, j, ctx);
+                c |= changed;
+                actions.extend(action.map(InspectorAction::Particles));
+            }
+        }
+        "lod" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let (changed, preview) = super::inspector_vfx::lod_ui(u, core, id, j, ctx);
+                c |= changed;
+                actions.extend(preview.map(InspectorAction::LodPreview));
             }
         }
         _ => {

@@ -169,6 +169,7 @@ fn capture_lit(
         CameraChoice::Game => game_camera(world),
         CameraChoice::Editor => core.editor_camera.desc(),
     };
+    renderer.set_lod_overrides(core.lod_previews());
     let pixels = renderer
         .render_to_rgba(
             ctx,

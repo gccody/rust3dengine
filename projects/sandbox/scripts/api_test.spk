@@ -404,6 +404,7 @@ fn on_start() {
     audio_mixer_start()
     gameplay_services_checks()
     nav_checks_start()
+    particle_checks_start()
 }
 
 // ---- audio: mixer buses, effects, voice management, music streaming,
@@ -646,6 +647,7 @@ fn on_update(dt: float) {
     animation_checks_update()
     audio_mixer_frame()
     nav_checks_update()
+    particle_checks_update()
     ui.text("API checks: " + str(checks) + "  failures: " + str(failures), vec2(16, 16), 20.0, vec3(1, 1, 1))
     if frames == 1 {
         check(dt > 0.0, "dt positive")
@@ -1026,6 +1028,47 @@ fn nav_checks_update() {
         check(not probe.has_path() and probe.nav_path().len() == 0, "stop_navigation")
         let walker = world.find("Nav Walker")
         check(walker.has_path() and walker.world_position.distance(vec3(-54, 1, 6)) > 1.0, "auto-moving nav agent walks")
+    }
+}
+
+// ======================================================================
+// ---- particles: the "Campfire" (looping additive flames, play_on_start),
+// its "Campfire Smoke" child (prewarmed alpha-blended flipbook) and the
+// "Spark Burst" emitter (no rate, play_on_start off) driven from here.
+// ======================================================================
+
+fn particle_checks_start() {
+    let fire = world.find("Campfire")
+    check(fire.particles_playing(), "particles_playing (play_on_start)")
+    let smoke = world.find("Campfire Smoke")
+    check(smoke.particle_count() > 10, "particle_count (prewarm fills the pool)")
+    let warm = smoke.particle_count()
+    smoke.play_particles()
+    check(smoke.particle_count() == warm and smoke.particles_playing(), "play_particles while playing changes nothing")
+    let sparks = world.find("Spark Burst")
+    check(not sparks.particles_playing() and sparks.particle_count() == 0, "emitter without play_on_start waits")
+    check(sparks.burst_particles(25) == 25, "burst_particles")
+    check(sparks.particle_count() == 25, "particle_count after a burst")
+    sparks.clear_particles()
+    check(sparks.particle_count() == 0, "clear_particles")
+    check(near(sparks.particle_rate, 0.0), "particle_rate")
+    sparks.particle_rate = 60.0
+    check(near(sparks.particle_rate, 60.0), "particle_rate set")
+    sparks.play_particles()
+    check(sparks.particles_playing(), "play_particles")
+}
+
+fn particle_checks_update() {
+    let sparks = world.find("Spark Burst")
+    if frames == 30 {
+        check(world.find("Campfire").particle_count() > 20, "campfire emits over time")
+        check(sparks.particle_count() > 10, "particle_rate emits after play_particles")
+        sparks.stop_particles()
+        check(not sparks.particles_playing(), "stop_particles")
+    }
+    if frames == 100 {
+        check(sparks.particle_count() == 0, "a stopped emitter's particles finish")
+        sparks.particle_rate = 0.0
     }
 }
 

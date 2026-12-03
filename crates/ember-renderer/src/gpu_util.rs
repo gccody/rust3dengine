@@ -18,6 +18,7 @@ pub(crate) mod src {
     pub const MESH: &str = include_str!("shaders/mesh.wgsl");
     pub const SKY: &str = include_str!("shaders/sky.wgsl");
     pub const LINES: &str = include_str!("shaders/lines.wgsl");
+    pub const PARTICLES: &str = include_str!("shaders/particles.wgsl");
     pub const SSAO: &str = include_str!("shaders/ssao.wgsl");
     pub const SSAO_BLUR: &str = include_str!("shaders/ssao_blur.wgsl");
     pub const BLOOM: &str = include_str!("shaders/bloom.wgsl");

@@ -70,7 +70,9 @@ Remaining after the r4-gameplay fixes:
   depth test.
 * Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not
   imported.
-* Particles/VFX and LOD are not implemented (parity checklist).
+* Particles: CPU simulation only (no collisions, trails, sub-emitters, soft
+  depth fade or lighting). LOD: instant switches with hysteresis, no
+  cross-fade.
 * GPU: creating/destroying several Vulkan devices at once in one process
   can deadlock inside the NVIDIA driver (threads parked in
   `rt_mutex_schedule`). This was the intermittent `rpc_workflow` hang
@@ -79,3 +81,12 @@ Remaining after the r4-gameplay fixes:
   several `GpuContext::new_headless()` in parallel may still hit it; a
   process-wide lock around GPU context creation and teardown in
   `ember-renderer` would close it for good.
+* Intermittent hang seen once in `crates/ember-runtime/tests/ui_render.rs`
+  (`custom_fonts_render` spinning on the CPU while `clip_rects_cut_children`
+  waited on a driver mutex) during a full workspace run under heavy load;
+  passes alone and in repeated parallel runs. A process-wide lock around GPU
+  device *creation* alone was tried (NVIDIA RTX 3080) and made
+  `rpc_workflow` segfault in 2 of 5 parallel runs (0 of 8 without it), so it
+  was not kept: creation and teardown would both have to be serialized, and
+  teardown happens wherever the last `GpuContext` clone drops (public fields,
+  no single owner).

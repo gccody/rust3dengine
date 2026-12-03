@@ -318,6 +318,11 @@ impl Simulation {
             .call_all(&mut self.state, Hook::LateUpdate, &[Value::Float(dt)]);
         self.process_lifecycle();
         self.state.world.update_global_transforms();
+        // Particles spawn where their emitters end the frame.
+        let unscaled = self.state.time.unscaled_delta;
+        self.state
+            .particles
+            .update(&mut self.state.world, dt, unscaled);
         // Audio runs on real time, unclamped (a device kept playing through
         // a hitch): fades and menu sounds continue while the game is paused;
         // pausable buses freeze instead.

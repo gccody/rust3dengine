@@ -35,6 +35,9 @@
 //!   editor regenerates from their parameters.
 //! * [`ui`] — retained game UI components (canvases, rects, images, text,
 //!   widgets, layout); laid out, drawn and made interactive by the runtime.
+//! * [`particles`] — the particle emitter component (simulated by the runtime,
+//!   drawn as billboards by the renderer).
+//! * [`lod`] — the level-of-detail component and its selection rule.
 
 pub mod actions;
 pub mod activation;
@@ -49,9 +52,11 @@ pub mod hierarchy;
 pub mod id;
 pub mod input;
 pub mod input_labels;
+pub mod lod;
 pub mod lookdev;
 pub mod navigation;
 pub mod pak;
+pub mod particles;
 pub mod persistent;
 pub mod physics;
 pub mod prefab;
@@ -70,9 +75,14 @@ pub use blockout::{BLOCKOUT_PART_TAG, Blockout, BlockoutShape};
 pub use components::*;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
+pub use lod::{Lod, LodChoice, LodLevel};
 pub use lookdev::SpotLight;
 pub use navigation::{
     NavAgent, NavArea, NavGeometrySource, NavLink, NavMeshSurface, NavObstacle, NavObstacleShape,
+};
+pub use particles::{
+    EmitterShape, Flipbook, FloatRange, ParticleBlend, ParticleBurst, ParticleCurve,
+    ParticleEmitter, ParticleGradient, SimulationSpace,
 };
 pub use persistent::Persistent;
 pub use physics::{

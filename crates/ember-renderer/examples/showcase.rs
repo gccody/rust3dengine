@@ -342,6 +342,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spot_lights: if lookdev { &spot_lights } else { &[] },
         debug_view: view,
         delta_time: 0.0,
+        particle_batches: &[],
+        particles: &[],
     };
     let start = std::time::Instant::now();
     let pixels = renderer.render_to_rgba(&ctx, &frame, width, height)?;

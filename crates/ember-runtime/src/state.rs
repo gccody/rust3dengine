@@ -124,6 +124,8 @@ pub struct GameState {
     pub animation: crate::animation::Animations,
     /// The navmesh, agents and obstacles ([`crate::navigation`]).
     pub navigation: crate::navigation::Navigation,
+    /// Simulates the particle emitters ([`crate::particles`]).
+    pub particles: crate::particles::ParticleSystem,
     /// Messages queued by scripts, delivered after the next `on_update`.
     pub(crate) messages: VecDeque<spark::Message>,
     pub(crate) message_stats: MessageStats,
@@ -196,6 +198,7 @@ impl GameState {
             model_cache: HashMap::new(),
             animation: crate::animation::Animations::default(),
             navigation: crate::navigation::Navigation::default(),
+            particles: crate::particles::ParticleSystem::new(),
             messages: VecDeque::new(),
             message_stats: MessageStats::default(),
             message_warned: BTreeSet::new(),

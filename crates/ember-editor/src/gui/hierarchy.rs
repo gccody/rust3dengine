@@ -11,7 +11,7 @@
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use ember_runtime::core::{
     AudioListener, AudioSource, Camera, Collider, DirectionalLight, EntityId, MeshRenderer,
-    MeshSource, PointLight, Primitive, RigidBody, Script, World,
+    MeshSource, ParticleEmitter, PointLight, Primitive, RigidBody, Script, World,
 };
 
 use super::commands::{self, create_menu};
@@ -57,6 +57,8 @@ pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
         icons::SUN
     } else if world.has::<PointLight>(id) {
         icons::LIGHTBULB
+    } else if world.has::<ParticleEmitter>(id) {
+        icons::FIRE
     } else if let Some(m) = world.get::<MeshRenderer>(id) {
         match &m.mesh {
             MeshSource::Primitive(Primitive::Sphere) => icons::SPHERE,
@@ -88,6 +90,8 @@ fn icon_color(world: &World, id: EntityId) -> Color32 {
         Color32::from_rgb(0x8f, 0xb8, 0xf0)
     } else if world.has::<DirectionalLight>(id) || world.has::<PointLight>(id) {
         Color32::from_rgb(0xf0, 0xcf, 0x6a)
+    } else if world.has::<ParticleEmitter>(id) {
+        Color32::from_rgb(0xf0, 0x9a, 0x5a)
     } else if world.has::<MeshRenderer>(id) {
         Color32::from_rgb(0x9c, 0xc8, 0xb4)
     } else if world.has::<AudioSource>(id) || world.has::<AudioListener>(id) {
@@ -1180,5 +1184,8 @@ mod tests {
         let empty = w.spawn_named("e");
         assert_eq!(entity_icon(&w, cam), icons::VIDEO_CAMERA);
         assert_eq!(entity_icon(&w, empty), icons::CROSSHAIR);
+        let fire = w.spawn_named("f");
+        w.insert(fire, ParticleEmitter::default()).unwrap();
+        assert_eq!(entity_icon(&w, fire), icons::FIRE);
     }
 }

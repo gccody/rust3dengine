@@ -644,6 +644,7 @@ impl EditorCore {
         // Instances in the scene record their overrides before it waits.
         self.prefabs.sync_all(&mut self.world);
         let name = world.name(root);
+        self.reset_lod_previews();
         let scene = StashedScene {
             world: std::mem::replace(&mut self.world, world),
             settings: self.settings.clone(),
@@ -722,6 +723,7 @@ impl EditorCore {
             return Ok(());
         };
         let s = mode.scene;
+        self.reset_lod_previews();
         self.world = s.world;
         self.settings = s.settings;
         self.scene_path = s.path;

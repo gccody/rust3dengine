@@ -370,6 +370,29 @@ fn quit_and_time_scale() {
 }
 
 #[test]
+fn time_scale_is_bounded() {
+    let src = r#"
+        fn on_start() { time.set_scale(100.0) }
+        fn on_update(dt: float) { time.set_scale(1000.0) }
+    "#;
+    let scene = scene_with(|w| {
+        scripted(w, "A", "a.spk");
+    });
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.step_frames(2, DT);
+    assert_eq!(
+        s.state.time.time_scale, 100.0,
+        "100 is allowed, 1000 is not"
+    );
+    let errs = errors(&s);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("time scale must be in 0..=100")),
+        "{errs:?}"
+    );
+}
+
+#[test]
 fn simulation_is_deterministic() {
     let src = r#"
         fn on_start() {
