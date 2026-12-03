@@ -6,13 +6,13 @@ feature reviews and the persona user tests (see `GameEngineDoc.md`,
 
 ## Persona scores (overall, 1–10)
 
-| Persona | Round 1 | Round 2 | Round 3 | Round 4 |
-|---------|---------|---------|---------|---------|
-| Maya — indie developer (Unity) | 5 | 6 | 7 | 7 |
-| Sam — beginner (Roblox/Scratch) | 4 | 6 | 6 | 6 |
-| Priya — power user (Godot) | 3 | 5 | 6 | 6 |
-| Kenji — level designer, 1366×768 laptop | – | 4 | 5 | 5 |
-| Dmitri — technical artist (Unreal) | 3 | 4 | – | 5 |
+| Persona | Round 1 | Round 2 | Round 3 | Round 4 | Round 5 |
+|---------|---------|---------|---------|---------|---------|
+| Maya — indie developer (Unity) | 5 | 6 | 7 | 7 | 7 |
+| Sam — beginner (Roblox/Scratch) | 4 | 6 | 6 | 6 | 7 |
+| Priya — power user (Godot) | 3 | 5 | 6 | 6 | 7 |
+| Kenji — level designer, 1366×768 laptop | – | 4 | 5 | 5 | 6 |
+| Dmitri — technical artist (Unreal) | 3 | 4 | – | 5 | 5 |
 
 Round 3 problems already fixed: Ctrl+Q without asking, Ctrl+S in a script
 tab not saving the scene, empty `scene.current()` in editor play mode, Enter
