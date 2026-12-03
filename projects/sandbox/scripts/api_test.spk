@@ -228,6 +228,9 @@ fn on_start() {
     check(not world.find("No Such Entity").valid(), "world.find missing")
     check(world.find_all("pbr").len() >= 3, "world.find_all")
     check(world.count() > 5, "world.count")
+    // beginner gameplay (r6): the first entity with a tag
+    check(world.find_tagged("pbr") == world.find_all("pbr")[0], "world.find_tagged")
+    check(not world.find_tagged("no such tag").valid(), "world.find_tagged missing")
 
     // ---- spawning & components
     spawned = world.spawn_primitive("sphere", vec3(3, 5, 0))

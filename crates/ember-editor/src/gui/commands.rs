@@ -1607,6 +1607,10 @@ pub fn free_spot(core: &EditorCore, p: Vec3) -> Vec3 {
     p
 }
 
+/// The group of [`PRESETS`] shown as a submenu of the create menus (ready-made particle
+/// effects).
+pub const EFFECTS_GROUP: &str = "Effects";
+
 /// Preset entities offered by the create menus: (label, icon).
 pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
     ("", &[("Empty", icons::CROSSHAIR)]),
@@ -1650,6 +1654,17 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        // Ready-made particle effects; the labels are `EffectPreset::label`s.
+        EFFECTS_GROUP,
+        &[
+            ("Sparkles", icons::SPARKLE),
+            ("Sparkle Burst", icons::SNOWFLAKE),
+            ("Fire", icons::FIRE),
+            ("Smoke", icons::CLOUD),
+            ("Dust", icons::WIND),
+        ],
+    ),
+    (
         "Other",
         &[
             ("Camera", icons::VIDEO_CAMERA),
@@ -1683,6 +1698,10 @@ pub fn create_menu_at(
             m.separator();
             continue;
         }
+        if *group == EFFECTS_GROUP {
+            // A submenu, like Game UI: the flat menu must fit a 768-pixel-high screen.
+            continue;
+        }
         m.label(
             egui::RichText::new(*group)
                 .small()
@@ -1696,6 +1715,16 @@ pub fn create_menu_at(
         }
     }
     m.separator();
+    if let Some((_, effects)) = PRESETS.iter().find(|(g, _)| *g == EFFECTS_GROUP) {
+        m.menu_button(format!("{}  {EFFECTS_GROUP}", icons::FIRE), |m| {
+            for (name, icon) in *effects {
+                if m.button(format!("{icon}  {name}")).clicked() {
+                    create_preset_at(core, ui, name, parent, at);
+                    m.close();
+                }
+            }
+        });
+    }
     m.menu_button(format!("{}  Game UI", icons::SQUARES_FOUR), |m| {
         for preset in crate::core::UiPreset::ALL {
             if m.button(preset.label()).clicked() {
@@ -1777,6 +1806,9 @@ pub fn create_preset_at(
     });
     if is_blockout_preset(preset) {
         return create_blockout(core, ui, preset, parent, at);
+    }
+    if let Some(effect) = ember_runtime::core::EffectPreset::from_label(preset) {
+        return create_effect(core, ui, effect, parent, at);
     }
     let ground = at.ground;
     // Objects stand off the surface along its normal (on a wall, against
@@ -1926,6 +1958,26 @@ pub fn create_preset_at(
     let id = ui.report(result, |_| format!("Created {display}"))?;
     core.selection.set(Some(id));
     super::hierarchy::reveal(core.active_world(), ui, id);
+    Some(id)
+}
+
+/// Creates a ready-made particle effect at `at`: sparkles float at chest height, fire,
+/// smoke and dust start on the surface. Selects it.
+fn create_effect(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    effect: ember_runtime::core::EffectPreset,
+    parent: Option<EntityId>,
+    at: Placement,
+) -> Option<EntityId> {
+    use ember_runtime::core::EffectPreset as E;
+    let lift = match effect {
+        E::Sparkles | E::SparkleBurst => 1.0,
+        E::Fire | E::Smoke | E::Dust => 0.05,
+    };
+    let result = core.create_effect(effect, at.ground + at.up() * lift, parent);
+    let id = ui.report(result, |_| format!("Created {}", effect.label()))?;
+    core.selection.set(Some(id));
     Some(id)
 }
 
@@ -2135,6 +2187,29 @@ pub fn drop_asset(
             core.selection.set(Some(id));
         }
     } else if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+        // Onto a player character (or its current model): the model becomes its look.
+        if let Some(character) =
+            onto.and_then(|o| crate::core::character_of(core.active_world(), o))
+        {
+            let r = core.set_character_model(character, path);
+            if ui
+                .report(r, |m| {
+                    let clips = m.clips.count();
+                    if clips == 0 {
+                        format!("{path} is now the look of {}", core.world.name(character))
+                    } else {
+                        format!(
+                            "{path} is now the look of {}, with {clips} animations wired",
+                            core.world.name(character)
+                        )
+                    }
+                })
+                .is_some()
+            {
+                core.selection.set(Some(character));
+            }
+            return;
+        }
         ui.actions.push(Action::ImportModel(
             path.to_string(),
             at.or_else(|| Some(spawn_point_snapped(core, ui.prefs.snap_translate))),
@@ -2765,6 +2840,91 @@ mod tests {
             fitted_collider(Primitive::Cube),
             ColliderShape::Box { .. }
         ));
+    }
+
+    #[test]
+    fn a_model_dropped_onto_the_player_character_becomes_its_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+        core.write_asset_bytes("assets/models/arm.glb", &glb)
+            .unwrap();
+        create_preset(&mut core, &mut ui, "Player Character", None);
+        let player = core.selection.primary().unwrap();
+        let before = core.world.len();
+        // Dropped onto the player (its hierarchy row or the capsule in the view).
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            Some(Vec3::ZERO),
+            Some(player),
+        );
+        assert!(ui.actions.is_empty(), "not imported as a separate object");
+        assert_eq!(core.selection.primary(), Some(player));
+        let model = core
+            .world
+            .children(player)
+            .into_iter()
+            .find(|c| core.world.has::<ember_runtime::core::Animator>(*c))
+            .expect("the model is the player's child");
+        assert!(core.world.len() > before);
+        assert!(!core.world.has::<MeshRenderer>(player), "the capsule hides");
+        assert_eq!(
+            core.world.get::<Script>(model).map(|s| s.path.clone()),
+            Some(crate::core::ANIMATION_SCRIPT.to_string())
+        );
+        // Dropped onto one of the model's parts: swaps the model.
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            None,
+            Some(model),
+        );
+        assert!(!core.world.contains(model));
+        // Dropped onto anything else (or nothing): imported as its own object.
+        let floor = core.world.find_by_name("Floor").unwrap();
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            None,
+            Some(floor),
+        );
+        assert!(matches!(ui.actions.last(), Some(Action::ImportModel(..))));
+    }
+
+    #[test]
+    fn the_effects_menu_creates_every_effect_preset_ready_to_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let (_, effects) = PRESETS.iter().find(|(g, _)| *g == EFFECTS_GROUP).unwrap();
+        let labels: Vec<&str> = effects.iter().map(|(n, _)| *n).collect();
+        let expected: Vec<&str> = ember_runtime::core::EffectPreset::ALL
+            .iter()
+            .map(|e| e.label())
+            .collect();
+        assert_eq!(labels, expected, "every preset is in the menu, in order");
+        for name in labels {
+            let id = create_preset_at(&mut core, &mut ui, name, None, None).unwrap();
+            assert_eq!(core.world.name(id), name);
+            let e = core
+                .world
+                .get::<ember_runtime::core::ParticleEmitter>(id)
+                .map(|e| (*e).clone());
+            let preset = ember_runtime::core::EffectPreset::from_label(name).unwrap();
+            assert_eq!(e, Some(preset.emitter()), "{name}");
+            let y = core.world.get::<Transform>(id).unwrap().translation.y;
+            assert!((0.0..=1.5).contains(&y), "{name} at height {y}");
+            assert_eq!(core.selection.primary(), Some(id));
+        }
+        // One undo step each.
+        core.undo().unwrap();
+        assert!(core.world.find_by_name("Dust").is_none());
+        assert!(core.world.find_by_name("Smoke").is_some());
     }
 
     #[test]

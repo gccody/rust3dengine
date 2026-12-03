@@ -87,6 +87,7 @@ pub use modules::{
 pub use probe::{Member, MemberKind, MemberList, members_at};
 pub use rng::DEFAULT_SEED;
 pub use span::Span;
+pub use suggest::did_you_mean;
 pub use types::{EnumType, FieldDef, StructType, Type, VariantDef};
 pub use value::{ArrayRef, EnumValue, INVALID_ENTITY, MapKey, MapRef, StructValue, Value};
 pub use vm::{

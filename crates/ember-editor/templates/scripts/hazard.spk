@@ -7,8 +7,8 @@
 export var damage: float = 1.0
 export var target_tag: str = "player"
 export var repeat_every: float = 1.0
-// Speed (m/s) a character is thrown away from (and up off) the hazard;
-// 0: none.
+// Speed (m/s) a character or physics body is thrown away from (and up
+// off) the hazard; 0: none.
 export var knockback: float = 4.0
 
 var touching: [entity] = []
@@ -55,12 +55,20 @@ fn on_update(dt: float) {
 
 fn hurt(other: entity) {
     other.send(damage)
-    if knockback > 0.0 and other.has_component("character_controller") {
-        var away = other.world_position - self.world_position
-        away.y = 0.0
-        if away.length() < 0.01 {
-            away = vec3(0, 0, 1)
-        }
-        other.character_velocity = away.normalized() * knockback + vec3(0, knockback * 0.6, 0)
+    if knockback <= 0.0 {
+        return
+    }
+    var away = other.world_position - self.world_position
+    away.y = 0.0
+    if away.length() < 0.01 {
+        away = vec3(0, 0, 1)
+    }
+    let throw = away.normalized() * knockback + vec3(0, knockback * 0.6, 0)
+    if other.has_component("character_controller") {
+        other.character_velocity = throw
+    } else if other.has_component("rigid_body") {
+        // A physics body (a rolling ball) gets the same speed from a push.
+        // Pushes only move dynamic bodies, never platforms or walls.
+        other.apply_impulse((throw - other.velocity) * other.mass)
     }
 }

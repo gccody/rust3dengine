@@ -236,7 +236,15 @@ impl std::fmt::Debug for ScriptRuntime {
     }
 }
 
-fn diagnostics_of(path: &str, source: &str, diags: &[spark::Diagnostic]) -> Vec<ScriptDiagnostic> {
+/// Converts compiler diagnostics of `source` (at `path`) into
+/// [`ScriptDiagnostic`]s. Hosts use it for checks of their own that know
+/// more than the compiler (the editor warns about `world.find` names no
+/// scene has) so their findings look and behave like the compiler's.
+pub fn script_diagnostics(
+    path: &str,
+    source: &str,
+    diags: &[spark::Diagnostic],
+) -> Vec<ScriptDiagnostic> {
     diags
         .iter()
         .map(|d| ScriptDiagnostic {
@@ -351,7 +359,7 @@ impl ScriptRuntime {
     pub fn compile(&self, path: &str, source: &str) -> Result<Rc<Module>, Vec<ScriptDiagnostic>> {
         spark::compile(source, path, &self.registry)
             .map(Rc::new)
-            .map_err(|d| diagnostics_of(path, source, &d))
+            .map_err(|d| script_diagnostics(path, source, &d))
     }
 
     /// Compiles source text without caching, resolving `import`s against
@@ -377,7 +385,7 @@ impl ScriptRuntime {
     ) -> (Option<Rc<Module>>, Vec<ScriptDiagnostic>) {
         match self.compile_in(assets, path, source) {
             Ok(m) => {
-                let warnings = diagnostics_of(path, source, m.warnings());
+                let warnings = script_diagnostics(path, source, m.warnings());
                 (Some(m), warnings)
             }
             Err(d) => (None, d),
@@ -394,7 +402,7 @@ impl ScriptRuntime {
         let mut resolver = AssetResolver { assets, overrides };
         spark::compile_with_imports(source, path, &self.registry, &mut resolver)
             .map(Rc::new)
-            .map_err(|d| diagnostics_of(path, source, &d))
+            .map_err(|d| script_diagnostics(path, source, &d))
     }
 
     /// The members available after the `.` that ends right before byte
@@ -762,7 +770,7 @@ impl ScriptRuntime {
                 return Err(diags);
             }
         };
-        let warnings = diagnostics_of(path, source, module.warnings());
+        let warnings = script_diagnostics(path, source, module.warnings());
         log_diagnostics(&mut state.log, path, &warnings);
         self.modules.insert(
             path.to_string(),

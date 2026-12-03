@@ -103,6 +103,22 @@ Remaining after the r4-gameplay fixes:
   (crash reports scrub them at run time); `tools/build_dist.py` remaps them,
   stable cargo has no per-profile path trimming.
 
+## Beginner gameplay (r6 notes)
+
+* The trigger checks (`triggers.check`, the inspector note) work on
+  world-space bounding boxes: exact for upright boxes, conservative for
+  rotated or round colliders; "buried" is only reported inside an
+  axis-aligned solid box. **Make it reach up** stretches upright box
+  triggers only.
+* The `world.find("literal")` warning knows the names of the open worlds
+  and the project's scene and prefab files, not glTF node names or names
+  built at run time (those give a warning that can be ignored).
+* A character model on a rolling ball rolls with it; the Character
+  animation script is meant for character controllers (it reads a rigid
+  body's velocity but does not counter its spin).
+* The console's "Playing …" line is per voice start: a sound that starts
+  and finishes within one editor frame (under ~16 ms) is not reported.
+
 ## Engine (from merged branches' own notes)
 
 * Navigation: links are straight lines (no jump arcs), one navmesh per scene

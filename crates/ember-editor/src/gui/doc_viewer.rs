@@ -38,6 +38,8 @@ const EMBEDDED: &[(&str, &str)] = &[
     ),
     ("rpc.md", include_str!("../../../../docs/rpc.md")),
     ("ui.md", include_str!("../../../../docs/ui.md")),
+    ("sound.md", include_str!("../../../../docs/sound.md")),
+    ("audio.md", include_str!("../../../../docs/audio.md")),
     (
         "navigation.md",
         include_str!("../../../../docs/navigation.md"),
@@ -53,6 +55,7 @@ const MAX_DOC_BYTES: u64 = 4 * 1024 * 1024;
 /// Help menu entries: (label, page).
 pub const HELP_PAGES: &[(&str, &str)] = &[
     ("Getting Started tutorial", "getting-started.md"),
+    ("Sound & Effects", "sound.md"),
     ("Scripting API reference", "scripting-api.md"),
     ("Spark language reference", "spark/spec.md"),
     ("Game UI guide", "ui.md"),
@@ -996,7 +999,19 @@ mod tests {
         }
         let mut v = DocViewer::open("getting-started.md").unwrap();
         assert!(v.title().starts_with("Getting started"));
-        assert!(v.find_anchor("#10-save-and-share").is_some());
+        assert!(v.find_anchor("#11-save-and-share").is_some());
+        assert!(v.find_anchor("#use-your-own-character").is_some());
+        // The Sound & Effects chapter links back into the tutorial and the references.
+        let mut s = DocViewer::open("sound.md").unwrap();
+        assert!(s.title().starts_with("Sound"));
+        for link in [
+            "getting-started.md",
+            "audio.md",
+            "scripting-api.md#particles",
+        ] {
+            assert!(s.follow(link).is_ok(), "{link}");
+            s.back().unwrap();
+        }
         assert_eq!(v.follow("spark/coming-from-lua.md"), Ok(None));
         assert_eq!(v.page, "spark/coming-from-lua.md");
         assert_eq!(v.history, vec!["getting-started.md".to_string()]);

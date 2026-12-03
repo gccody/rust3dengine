@@ -1,8 +1,10 @@
 //! Plays the script templates headless, the way a beginner uses them: a
 //! Player Character with the Player controller walks up 0.2 m steps and a
 //! 35° ramp and jumps; a hazard hurts and knocks it back; Health destroys a
-//! crate; a moving platform carries the player; the follow camera stays in
-//! front of walls; the timer counts down.
+//! crate; a moving platform carries the player; the follow camera finds the
+//! player by its tag and stays in front of walls; the timer counts down; a
+//! physics ball with the Rolling ball template rolls, brakes, jumps and is
+//! knocked back by a hazard.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,6 +34,7 @@ const FILES: &[(&str, &str)] = &[
     ("scripts/platform.spk", "Moving platform"),
     ("scripts/health.spk", "Health"),
     ("scripts/timer.spk", "Timer"),
+    ("scripts/ball.spk", "Rolling ball"),
 ];
 
 fn assets() -> Arc<dyn AssetSource> {
@@ -374,6 +377,9 @@ fn health_destroys_what_hazards_hurt_enough() {
                 &[
                     ("target_tag", FieldValue::Str("crate".into())),
                     ("repeat_every", FieldValue::Float(0.5)),
+                    // The crate stays on the spikes (knockback throws
+                    // physics bodies off, as it does rolling balls).
+                    ("knockback", FieldValue::Float(0.0)),
                 ],
             ),
         )
@@ -591,6 +597,157 @@ fn timer_counts_down_and_reports_time_up() {
     assert_eq!(
         sim.state.script_export(timer, "time_up"),
         Some(Value::Bool(false))
+    );
+    assert_no_errors(&sim);
+}
+
+/// What Create > Physics > Physics Sphere makes, tagged `player`, with the
+/// Rolling ball template attached (resting on the floor at `at`).
+fn ball(w: &mut World, at: Vec3) -> EntityId {
+    let b = w.spawn_named("Ball");
+    w.insert(b, Transform::from_translation(at + Vec3::Y * 0.5))
+        .unwrap();
+    w.insert(b, RigidBody::default()).unwrap();
+    w.insert(
+        b,
+        Collider {
+            shape: ColliderShape::Sphere { radius: 0.5 },
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    w.insert(b, Tags(vec!["player".into()])).unwrap();
+    w.insert(b, script("scripts/ball.spk", &[])).unwrap();
+    b
+}
+
+#[test]
+fn rolling_ball_rolls_brakes_jumps_and_is_knocked_back() {
+    let mut b = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        b = ball(w, Vec3::ZERO);
+    });
+    sim.step_frames(30, DT);
+    let rest = pos(&sim, b);
+    assert!((rest.y - 0.5).abs() < 0.05, "rests on the floor: {rest}");
+    let turned = sim.state.world.global_transform(b).to_transform().rotation;
+
+    // Right rolls it towards +x: by spinning, not by sliding.
+    hold(&mut sim, Key::Right, 90);
+    let rolled = pos(&sim, b);
+    assert!(rolled.x > 3.0, "rolled to {rolled}");
+    assert!(rolled.z.abs() < 0.3, "straight: {rolled}");
+    let spun = sim.state.world.global_transform(b).to_transform().rotation;
+    assert!(spun.angle_between(turned) > 1.0, "it rolls");
+    let v = sim
+        .state
+        .world
+        .get::<ember_runtime::core::Velocity>(b)
+        .unwrap()
+        .linear;
+    assert!(v.x > 3.0 && v.x < 7.5, "near its top speed: {v}");
+
+    // Let go: the brake stops it within a couple of seconds.
+    sim.step_frames(150, DT);
+    let v = sim
+        .state
+        .world
+        .get::<ember_runtime::core::Velocity>(b)
+        .unwrap()
+        .linear;
+    assert!(v.length() < 0.5, "braked to {v}");
+
+    // Space jumps (only on the ground).
+    let ground = pos(&sim, b).y;
+    hold(&mut sim, Key::Space, 1);
+    let mut top = ground;
+    for _ in 0..40 {
+        sim.step_frames(1, DT);
+        top = top.max(pos(&sim, b).y);
+    }
+    assert!(top > ground + 1.0, "jumped from {ground} to {top}");
+    sim.step_frames(90, DT);
+    assert!((pos(&sim, b).y - ground).abs() < 0.05, "landed");
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn hazards_hurt_and_knock_back_a_rolling_ball() {
+    let mut b = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        b = ball(w, Vec3::ZERO);
+        // A lava trigger just ahead (reaching up, as the editor suggests).
+        let lava = w.spawn_named("Lava");
+        w.insert(
+            lava,
+            Transform {
+                translation: Vec3::new(3.0, 0.5, 0.0),
+                scale: Vec3::new(2.0, 1.0, 2.0),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+        w.insert(
+            lava,
+            Collider {
+                is_sensor: true,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        w.insert(lava, script("scripts/hazard.spk", &[])).unwrap();
+    });
+    sim.step_frames(10, DT);
+    sim.state.input.press_key(Key::Right);
+    let mut hit = None;
+    for f in 0..240 {
+        sim.step_frames(1, DT);
+        if float(&sim, b, "health") < 3.0 {
+            hit = Some(f);
+            break;
+        }
+    }
+    sim.state.input.release_key(Key::Right);
+    assert!(hit.is_some(), "never hurt");
+    assert_eq!(float(&sim, b, "health"), 2.0);
+    // Thrown back, away from the lava, and up.
+    sim.step_frames(2, DT);
+    let v = sim
+        .state
+        .world
+        .get::<ember_runtime::core::Velocity>(b)
+        .unwrap()
+        .linear;
+    assert!(v.x < -1.0 && v.y > 0.5, "knocked back: {v}");
+    let printed = sim
+        .state
+        .log
+        .entries()
+        .any(|e| e.message.contains("ouch! health 2"));
+    assert!(printed, "the ball says ouch");
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn follow_camera_finds_the_player_by_its_tag() {
+    let mut cam = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        // Named "Ball", not "Player": the camera looks for the tag.
+        ball(w, Vec3::new(3.0, 0.0, 0.0));
+        cam = w.spawn_named("Camera");
+        w.insert(cam, Transform::from_translation(Vec3::new(0.0, 4.0, 8.0)))
+            .unwrap();
+        w.insert(cam, Camera::default()).unwrap();
+        w.insert(cam, script("scripts/camera.spk", &[])).unwrap();
+    });
+    sim.step_frames(90, DT);
+    let at = pos(&sim, cam);
+    assert!(
+        at.distance(Vec3::new(3.0, 4.5, 8.0)) < 0.3,
+        "follows the ball at the offset: {at}"
     );
     assert_no_errors(&sim);
 }

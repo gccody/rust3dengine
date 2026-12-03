@@ -93,6 +93,20 @@ because an edit then changes every entity.
    **Play** again (it shows a stop square while playing) or **Shift+F5** to
    stop — everything goes back to how it was.
 
+**Rather have a rolling ball?** Use **Create → Physics Sphere** instead: a
+ball with a *Dynamic* **Rigid Body**, moved by physics. Type `player` into
+**+ add tag**, and in the next step the editor suggests the **Rolling ball**
+template, which spins the ball with the keys and jumps with **Space**.
+Everything else in this tutorial works the same for the ball: coins, lava
+and the game script find the player by its `player` tag, whatever its name.
+
+**Have your own character model?** Drag a glTF or GLB file from **Assets**
+onto `Player` in the hierarchy (or onto it in the Scene view). The model
+becomes the player's look — standing on the capsule's feet, sized to it —
+the capsule hides, and if the model has animations, a **Character
+animation** script plays its idle, walk, run and jump clips from the
+controller's speed. See [Use your own character](#use-your-own-character).
+
 ## 4. Make it move with a script
 
 1. Right-click `Player` in the hierarchy → **Attach new script…**
@@ -137,7 +151,25 @@ its caller, and use **Copy stack** to paste the stack into a bug report.
 Tick **Pause on errors** to stop at a script's runtime error instead of
 only logging it; errors in the console link to their line.
 
-## 5. Add coins to collect
+## 5. Make the camera follow the player
+
+Walk a few steps and the player leaves the screen: the game shows what
+`Main Camera` sees, and the camera stays where it is. Make it follow.
+
+1. Right-click `Main Camera` in the hierarchy → **Attach new script…**. The
+   editor suggests the **Follow camera** template for a camera; keep it and
+   click **Create**.
+2. Press **Play**, click the view and walk around: the camera follows from
+   behind and above, and moves in front of walls that would hide the
+   player.
+
+The camera follows the first entity tagged `player`. To follow something
+else, drag it from the hierarchy onto the script's **Target** field in the
+inspector. **Offset** is where the camera sits relative to the player
+(`0`, `4`, `8`: 4 m up and 8 m behind) and **Smoothing** how quickly it
+catches up.
+
+## 6. Add coins to collect
 
 1. **Create → Cylinder.** Rename it `Coin`. In **Transform**, set
    **Scale** to `0.6`, `0.1`, `0.6` and **Rotation** X to `90` so it stands
@@ -148,7 +180,7 @@ only logging it; errors in the console link to their line.
 3. Click **Add Component**, type `collider` and pick **Collider**. It is
    automatically a cylinder. Tick **Is trigger**: triggers notice touches
    but don't block movement.
-4. Type `coin` into **+ add tag** and press Enter. The score in step 6
+4. Type `coin` into **+ add tag** and press Enter. The score in step 7
    counts the entities with this tag.
 5. Right-click `Coin` → **Attach new script…**. The editor suggests the
    **Collectible** template for a trigger; keep it and click **Create**.
@@ -163,7 +195,7 @@ only logging it; errors in the console link to their line.
 7. Press **Play** and collect them all. Each pickup prints a message in the
    **Console**.
 
-## 6. Show the score on screen
+## 7. Show the score on screen
 
 Game UI (menus, scores, health bars) is made of UI entities under a
 **canvas**, laid out for every screen size. See [ui.md](ui.md) for
@@ -213,16 +245,19 @@ Press **Ctrl+S**, then **Play**. `world.find` looks an entity up by name,
 `world.find_all` returns every entity with a tag, and `f"..."` puts values
 into a string. Collect a coin: the score goes up.
 
-## 7. Win and lose
+## 8. Win and lose
 
 The game needs an ending: you win when every coin is collected and lose when
 you walk off the floor.
 
 1. Select `Canvas` and click **Create → Game UI → Text** again. Rename the
-   new text to `Message`. It stays in the middle of the screen and, like
-   `Score`, stays empty: the script writes the message.
-2. In **UI Rect**, set **Size** to `1000`, `200` so a long message fits. In
-   **UI Text**, set **Outline width** to `3` and **Size** to `72`.
+   new text to `Message`. Like `Score`, it stays empty: the script writes
+   the message.
+2. In **UI Rect**, set **Size** to `1000`, `200` so a long message fits,
+   and under **Anchors, pivot & rotation** set **Anchor min** and **Anchor
+   max** to `0.5`, `0.25`: centred, a quarter of the way down the screen,
+   above the player instead of on top of it. In **UI Text**, set **Outline
+   width** to `3` and **Size** to `72`.
 3. Replace the code of `game.spk` with:
 
 ```spark
@@ -239,7 +274,7 @@ var total = 0
 fn on_start() {
     score = world.find("Score")
     message = world.find("Message")
-    player = world.find("Player")
+    player = world.find_tagged("player")
     total = world.find_all("coin").len()
     ui.set_visible(message, false)
 }
@@ -268,12 +303,19 @@ fn show_message(text: str) {
 4. Press **Ctrl+S** and **Play**. Collect every coin: **You win!** appears.
    Play again and walk off the edge of the floor: **You fell off!**
 
+`world.find_tagged("player")` finds the player by its tag, like the coins:
+rename the player (or use a ball called `Ball`) and the game still finds
+it. `world.find("Score")` looks for the *name* `Score`, so the texts must
+be called exactly that; if no entity in your scenes has a name you look up,
+the script editor warns with a yellow underline and suggests the closest
+name.
+
 `won` and `lost` are `export var`s, so you can watch them change in the
 inspector while the game runs (select `Canvas`). Once the game has ended,
 `on_update` returns early and nothing changes any more — until the player
 restarts.
 
-## 8. Avoid the lava
+## 9. Avoid the lava
 
 A game gets interesting when something can go wrong. Add a lava pit that
 hurts the player: touch it three times and you lose.
@@ -285,7 +327,14 @@ hurts the player: touch it three times and you lose.
 2. In **Mesh Renderer → Material**, set **Base color** to `#FF4A1C` and
    **Emissive** to `#FF3300` so it glows.
 3. **Add Component → Collider** (a box that fits the cube) and tick **Is
-   trigger**: the player walks into the lava instead of onto it.
+   trigger**: the player walks into the lava instead of onto it. The
+   inspector now warns that the trigger *reaches only 9 cm above the
+   floor*. A trigger fires only where shapes really overlap, and a capsule
+   or ball standing on the floor dips just its lowest few centimetres into a
+   10 cm slab — it would have to be well onto the lava first. Click **Make
+   it reach up**: the trigger (which you cannot see) now reaches 1 m above
+   the floor while the slab looks the same, so anything over the lava
+   touches it.
 4. Right-click `Lava` → **Attach new script…**. The editor suggests the
    **Hazard** template; keep it and click **Create**. A hazard sends
    `damage` to whatever tagged `player` touches it, again every
@@ -315,7 +364,7 @@ var total = 0
 fn on_start() {
     score = world.find("Score")
     message = world.find("Message")
-    player = world.find("Player")
+    player = world.find_tagged("player")
     total = world.find_all("coin").len()
     ui.set_visible(message, false)
 }
@@ -353,7 +402,7 @@ to a cube with a **Rigid Body** set to *Kinematic Position*; the player
 rides it), **Timer** (a countdown that sets `time_up` at zero) and **Health**
 (health for enemies and props, destroyed at 0).
 
-## 9. Play again
+## 10. Play again
 
 Loading the running scene again resets everything: the player, the coins and
 the script state.
@@ -394,7 +443,7 @@ var total = 0
 fn on_start() {
     score = world.find("Score")
     message = world.find("Message")
-    player = world.find("Player")
+    player = world.find_tagged("player")
     total = world.find_all("coin").len()
     ui.set_visible(message, false)
 }
@@ -434,7 +483,7 @@ with props, a follow camera, bobbing coins and a character that climbs
 steps and ramps. Create a project from it and read its `scripts/` folder
 next.
 
-## 10. Save and share
+## 11. Save and share
 
 * **Ctrl+S** saves the scene (and, in a script tab, the script). The editor
   asks before closing if you have unsaved changes. The dot after the scene
@@ -498,8 +547,10 @@ why (for example "left to the game because scripts/pause.spk line 12 calls
 `input.key_pressed("escape")`"). Only literal key names are detected: if
 your script builds the name at run time, decide yourself by adding
 `player: (escape_menu: Off)` (Escape always goes to your scripts) or
-`player: (escape_menu: Always)` to `ember.project.ron`. Quitting from the
-menu takes two steps (select **Quit game**, then Enter or a click).
+`player: (escape_menu: Always)` to `ember.project.ron`. A click on **Quit
+game** quits at once; with the keyboard it takes two steps (select **Quit
+game** with the arrow keys or Tab, then press Enter), so a stray key never
+ends the game.
 
 After exporting, the editor's console lists anything left to do before you
 share the game:
@@ -519,8 +570,39 @@ share the game:
   `chmod +x my-game.app/Contents/MacOS/my-game`), or tell players to run
   that command once.
 
+## Use your own character
+
+The blue capsule is only the player's stand-in. To give it a real look,
+import a glTF or GLB character (drag the file into **Assets**, or **File →
+Import…**), then drag it from **Assets** onto `Player` — its row in the
+hierarchy, or the capsule in the Scene view. In one undo step the editor:
+
+* puts the model under `Player` as its visual child, standing on the
+  capsule's feet and scaled to its height (the capsule's collider stays:
+  it is what bumps into things), and removes the capsule mesh;
+* if the model has animations, adds a **Character animation** script
+  (`scripts/character_animation.spk`, written the first time) to the model
+  and fills in its clips by name: **Idle clip** (a clip named *idle*,
+  *stand* or *breath*, else the first one), **Walk clip** (*walk*), **Run
+  clip** (*run*, *sprint* or *jog*), **Jump clip** (*jump*) and **Fall clip**
+  (*fall* or *air*).
+
+Press **Play**: standing still plays the idle clip, walking the walk clip,
+faster than **Run speed** (4 m/s) the run clip, and jumping or falling the
+jump and fall clips, blended over **Blend** seconds. The model turns to face
+where it walks. Pick other clips in the inspector (the script's fields on
+the model; leave one empty to skip that state). Dropping another model onto
+the player replaces the old one.
+
+The script expects the model to face +Z, as glTF models do; if yours faces
+another way, turn the model (the child of `Player`) around Y in its
+**Transform**: the script keeps that turn underneath its own. A model on a
+rolling ball rolls with it, so this is for characters.
+
 ## Where next
 
+* [Sound & Effects](sound.md) — sounds, music and particle effects (fire,
+  sparkles, smoke) for your game.
 * [spark/coming-from-lua.md](spark/coming-from-lua.md) — Spark for Lua,
   Roblox and LÖVE developers.
 * [scripting-api.md](scripting-api.md) — everything scripts can do (physics,

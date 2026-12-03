@@ -48,8 +48,10 @@ pub mod render_tools;
 pub mod script_diagnostics;
 pub mod script_editor;
 pub mod search_panel;
+pub mod sound_status;
 pub mod state;
 pub mod theme;
+pub mod trigger_note;
 #[cfg(test)]
 mod tutorial_tests;
 pub mod ui_preview;
@@ -811,7 +813,13 @@ impl App {
                         _ => o + d * 10.0,
                     };
                     let lower = path.to_lowercase();
-                    let onto = if lower.ends_with(".spk")
+                    // Models dropped onto a player character become its look.
+                    let onto_character = (lower.ends_with(".glb") || lower.ends_with(".gltf"))
+                        && hit.is_some_and(|(id, _)| {
+                            crate::core::character_of(self.core.active_world(), id).is_some()
+                        });
+                    let onto = if onto_character
+                        || lower.ends_with(".spk")
                         || [".wav", ".ogg", ".mp3", ".flac"]
                             .iter()
                             .any(|e| lower.ends_with(e))

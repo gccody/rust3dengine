@@ -636,6 +636,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 InspectorAction::AlignWithView(t) => {
                     let _ = world.insert(id, *t);
                 }
+                InspectorAction::TriggerReachUp => {
+                    let _ = crate::core::trigger_check::reach_up(
+                        world,
+                        id,
+                        crate::core::trigger_check::DEFAULT_REACH,
+                    );
+                }
                 _ => {}
             }
         }
@@ -833,6 +840,8 @@ fn rec_kind_known(k: ComponentKind) -> bool {
 enum InspectorAction {
     FitCollider,
     AddFittedCollider,
+    /// Stretch a flat trigger so things over it touch it.
+    TriggerReachUp,
     OpenScript(String),
     NewScript,
     AlignWithView(Transform),
@@ -1186,6 +1195,9 @@ fn component_body(
         "collider" => {
             if let Some(col) = &mut rec.collider {
                 c |= collider_ui(u, id, col, &core.manifest.simulation.collision_layers);
+                if col.is_sensor && super::trigger_note::show(u, core.active_world(), id) {
+                    actions.push(InspectorAction::TriggerReachUp);
+                }
                 if rec
                     .mesh_renderer
                     .as_ref()
@@ -1205,6 +1217,7 @@ fn component_body(
         }
         "audio_source" => {
             if let Some(a) = &mut rec.audio_source {
+                super::sound_status::show(u, core, id);
                 let mut p = (!a.path.is_empty()).then(|| a.path.clone());
                 if row(u, "Clip", |u| {
                     reflect::asset_field(
@@ -2159,6 +2172,11 @@ pub fn add_component_to(
             {
                 c.primary = true;
             }
+            // An emitter that reads on the default scene (the data default is the plain
+            // starting point saved scenes rely on; see `ParticleEmitter::starter`).
+            if kind.name() == "particle_emitter" {
+                let _ = w.insert(t, ember_runtime::core::ParticleEmitter::starter());
+            }
         }
         Ok(())
     });
@@ -2188,6 +2206,21 @@ fn rolloff_label(model: ember_runtime::core::AudioRolloff) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_added_particle_emitter_starts_visible_not_from_the_data_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let id = core.edit("Spawn", |w, _| Ok(w.spawn_named("Fx"))).unwrap();
+        let kind = ComponentKind::from_name("particle_emitter").unwrap();
+        add_component_to(&mut core, &mut ui, &[id], kind);
+        let e = core
+            .world
+            .get::<ember_runtime::core::ParticleEmitter>(id)
+            .map(|e| (*e).clone());
+        assert_eq!(e, Some(ember_runtime::core::ParticleEmitter::starter()));
+    }
 
     #[test]
     fn tag_edits_apply_to_the_whole_selection() {

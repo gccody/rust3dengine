@@ -2331,3 +2331,136 @@ fn agent_authors_stylized_rendering_probes_and_grading() {
         assert_eq!(err.code, codes::APP_ERROR);
     });
 }
+
+#[test]
+fn agent_adds_effects_dresses_the_player_and_fixes_a_flat_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    let b64 = ember_runtime::renderer::glb::encode_base64(&glb);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Ready-made effects.
+        let presets = call(&mut c, "effects.presets", json!({}));
+        let names: Vec<&str> = presets
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["Sparkles", "Sparkle Burst", "Fire", "Smoke", "Dust"]
+        );
+        assert!(presets[2]["emitter"]["rate"].as_f64().unwrap() > 0.0);
+        let fire = call(
+            &mut c,
+            "effects.create",
+            json!({"preset": "fire", "position": [1.0, 0.0, 2.0]}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let emitter = call(
+            &mut c,
+            "component.get",
+            json!({"id": fire, "component": "particle_emitter"}),
+        );
+        assert_eq!(emitter["rate"], presets[2]["emitter"]["rate"]);
+        let err = c
+            .call("effects.create", json!({"preset": "rain"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        assert!(err.message.contains("Sparkles"), "{}", err.message);
+
+        // A model on a player character.
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "assets/models/arm.glb", "base64": b64}),
+        );
+        let player = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Hero", "components": {
+                "transform": {"translation": [0.0, 1.0, 0.0]},
+                "rigid_body": {"body_type": "KinematicPosition"},
+                "character_controller": {},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        // A collider shape is replaced whole (a partial object would merge into the box).
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": player, "component": "collider",
+                   "value": {"shape": {"Capsule": {"half_height": 0.5, "radius": 0.5}}}}),
+        );
+        let r = call(
+            &mut c,
+            "character.set_model",
+            json!({"id": player, "model": "assets/models/arm.glb"}),
+        );
+        assert_eq!(r["clips"]["idle"], "wave");
+        assert_eq!(r["clips"]["walk"], "walk");
+        assert_eq!(r["script"], "scripts/character_animation.spk");
+        assert!(r["scale"].as_f64().unwrap() > 0.0, "{r}");
+        let err = c
+            .call(
+                "character.set_model",
+                json!({"id": fire, "model": "assets/models/arm.glb"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+
+        // A 10 cm lava slab on a floor: reported, then made to reach up.
+        call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Ground", "components": {
+                "transform": {"scale": [20.0, 1.0, 20.0]},
+                "rigid_body": {"body_type": "Fixed"},
+                "collider": {"shape": {"Box": {"half_extents": [0.5, 0.01, 0.5]}}},
+            }}),
+        );
+        let lava = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Lava", "components": {
+                "transform": {"translation": [4.0, 0.05, 0.0], "scale": [3.0, 0.1, 3.0]},
+                "collider": {"is_sensor": true},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let problems = call(&mut c, "triggers.check", json!({}));
+        assert_eq!(problems.as_array().unwrap().len(), 1, "{problems}");
+        assert_eq!(problems[0]["id"], lava);
+        assert_eq!(problems[0]["kind"], "shallow");
+        assert_eq!(problems[0]["fixable"], true);
+        assert_eq!(problems[0]["never_fires"], false);
+        let r = call(&mut c, "triggers.reach_up", json!({"id": lava}));
+        assert_eq!(r["changed"], true);
+        assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
+        let r = call(&mut c, "triggers.reach_up", json!({"id": lava}));
+        assert_eq!(r["changed"], false, "already reaches up");
+        for bad in [json!({"id": lava, "height": -1.0}), json!({"id": 99999})] {
+            let err = c.call("triggers.reach_up", bad).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS);
+        }
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "triggers.check", json!({}))
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "undone"
+        );
+    });
+}

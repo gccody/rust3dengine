@@ -1,8 +1,11 @@
-// Smoothly follows `target` (drag the player onto this field in the
-// inspector) from behind and above. When a wall or another solid object
-// comes between the target and the camera, the camera moves in front of it
-// so the view is never blocked. Put this script on the camera.
+// Smoothly follows `target` from behind and above. Leave Target empty to
+// follow the first entity tagged `target_tag` (the player), or drag any
+// entity onto the field in the inspector. When a wall or another solid
+// object comes between the target and the camera, the camera moves in front
+// of it so the view is never blocked. Put this script on the camera.
 export var target: entity
+// Followed when Target is empty (or destroyed).
+export var target_tag: str = "player"
 export var offset: vec3 = vec3(0, 4, 8)
 export var smoothing: float = 5.0
 // The camera looks at this point above the target's feet.
@@ -13,7 +16,10 @@ export var wall_margin: float = 0.3
 
 fn on_update(dt: float) {
     if not target.valid() {
-        return
+        target = world.find_tagged(target_tag)
+        if not target.valid() {
+            return
+        }
     }
     // render_position is where the target is drawn this frame (smooth even
     // when it moves in fixed physics steps).

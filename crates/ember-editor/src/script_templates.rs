@@ -2,7 +2,8 @@
 //!
 //! Beginners build their first games out of these, so each one is a small,
 //! finished, commented behaviour that works the moment it is attached: a
-//! character-controller player (steps, slopes, jumps, damage), a follow
+//! character-controller player (steps, slopes, jumps, damage), a rolling
+//! physics ball, a follow
 //! camera that keeps walls out of the view, pickups, hazards, moving
 //! platforms, health and a countdown. They talk to each other through
 //! plain `float` damage messages, so a hazard hurts both the player and
@@ -36,6 +37,11 @@ pub const SCRIPT_TEMPLATES: &[ScriptTemplate] = &[
         source: include_str!("../templates/scripts/player_controller.spk"),
     },
     ScriptTemplate {
+        name: "Rolling ball",
+        description: "WASD / arrow keys roll a physics ball, Space jumps; it rolls down slopes and bounces off walls, takes damage. For a sphere with a Dynamic rigid body (Create > Physics > Physics Sphere).",
+        source: include_str!("../templates/scripts/rolling_ball.spk"),
+    },
+    ScriptTemplate {
         name: "Follow camera",
         description: "Follows a target from behind and above and moves in front of walls that would block the view. Put it on the camera.",
         source: include_str!("../templates/scripts/follow_camera.spk"),
@@ -64,6 +70,11 @@ pub const SCRIPT_TEMPLATES: &[ScriptTemplate] = &[
         name: "Timer",
         description: "Counts down and shows m:ss in a UI text (or at the top of the screen); sets time_up at zero.",
         source: include_str!("../templates/scripts/timer.spk"),
+    },
+    ScriptTemplate {
+        name: "Character animation",
+        description: "Plays a character model's idle, walk, run and jump clips from how its parent moves, and turns it to face the way it goes. Put it on the model under the player (dropping a model onto a Player Character does that).",
+        source: include_str!("../templates/scripts/character_animation.spk"),
     },
     ScriptTemplate {
         name: "Rotator",
@@ -96,9 +107,13 @@ const HAZARD_WORDS: &[&str] = &["hazard", "lava", "spike", "trap", "laser", "aci
 /// that breaks the game (a player controller on a coin): a character is a
 /// player; a trigger is a hazard when its name says so and a pickup
 /// otherwise; a camera follows something; a kinematic body is a moving
-/// platform; a dynamic body is a player; anything else starts empty.
+/// platform; a dynamic ball is a rolling player and any other dynamic body a
+/// player; an animated model under another entity is a character's model;
+/// anything else starts empty.
 pub fn suggested(world: &ember_runtime::core::World, id: ember_runtime::core::EntityId) -> usize {
-    use ember_runtime::core::{BodyType, Camera, CharacterController, Collider, RigidBody};
+    use ember_runtime::core::{
+        Animator, BodyType, Camera, CharacterController, Collider, ColliderShape, RigidBody,
+    };
     let name = world.name(id).to_lowercase();
     let hazard = HAZARD_WORDS.iter().any(|w| name.contains(w));
     let body = world.get::<RigidBody>(id).map(|b| b.body_type);
@@ -115,8 +130,16 @@ pub fn suggested(world: &ember_runtime::core::World, id: ember_runtime::core::En
         Some(BodyType::KinematicPosition | BodyType::KinematicVelocity)
     ) {
         index("Moving platform")
+    } else if body == Some(BodyType::Dynamic)
+        && world
+            .get::<Collider>(id)
+            .is_some_and(|c| matches!(c.shape, ColliderShape::Sphere { .. }))
+    {
+        index("Rolling ball")
     } else if body == Some(BodyType::Dynamic) {
         index("Player controller")
+    } else if world.has::<Animator>(id) && world.parent(id).is_some() {
+        index("Character animation")
     } else {
         0
     }
@@ -126,7 +149,9 @@ pub fn suggested(world: &ember_runtime::core::World, id: ember_runtime::core::En
 mod tests {
     use super::*;
     use crate::core::EditorCore;
-    use ember_runtime::core::{BodyType, Camera, CharacterController, Collider, RigidBody, World};
+    use ember_runtime::core::{
+        BodyType, Camera, CharacterController, Collider, ColliderShape, RigidBody, World,
+    };
 
     #[test]
     fn every_template_compiles_cleanly() {
@@ -184,6 +209,23 @@ mod tests {
         let ball = w.spawn_named("Ball");
         w.insert(ball, RigidBody::default()).unwrap();
         assert_eq!(name(&w, ball), "Player controller");
+        // A physics sphere rolls.
+        w.insert(
+            ball,
+            Collider {
+                shape: ColliderShape::Sphere { radius: 0.5 },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(name(&w, ball), "Rolling ball");
+        // A model with animations under a player plays them.
+        let model = w.spawn_named("Knight.glb");
+        w.insert(model, ember_runtime::core::Animator::default())
+            .unwrap();
+        assert_eq!(name(&w, model), "Empty", "not on its own");
+        w.set_parent(model, Some(ball)).unwrap();
+        assert_eq!(name(&w, model), "Character animation");
         let hero = w.spawn_named("Player");
         w.insert(
             hero,
