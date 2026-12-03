@@ -310,11 +310,20 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     let shown: Vec<u32> = doc.breakpoints.iter().copied().collect();
     let r = core.write_script(path, &text, true);
     let playing = core.is_playing();
+    // Paused on a breakpoint or error: the new code takes over when the
+    // game continues, before the rest of the frame runs.
+    let paused = core.is_debug_paused();
     if let Some(diags) = ui.report(r, |d| {
         if d.is_empty() {
             format!(
                 "Saved {path}{}",
-                if playing { " (hot reloaded)" } else { "" }
+                if paused {
+                    " (applies when you continue)"
+                } else if playing {
+                    " (hot reloaded)"
+                } else {
+                    ""
+                }
             )
         } else {
             format!(

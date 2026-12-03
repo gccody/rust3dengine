@@ -9,6 +9,7 @@ pub mod blockout_ui;
 pub mod commands;
 pub mod completion;
 pub mod console;
+pub mod data_safety;
 pub mod debugger;
 pub mod dialogs;
 pub mod export_dialog;
@@ -115,13 +116,13 @@ struct App {
     last_reload_check: Instant,
     last_disk_check: Instant,
     last_session_save: Instant,
+    /// Last copy of unsaved work to the recovery folder.
+    last_autosave: Instant,
     error: Option<String>,
     /// The window cursor is grabbed for a game's mouse-look.
     cursor_grabbed: bool,
     /// Quitting was confirmed (or nothing needed saving).
     quit_confirmed: bool,
-    /// Warned about the scene changing on disk while dirty.
-    warned_scene_disk: bool,
     /// The editor window has keyboard focus.
     focused: bool,
     /// Gamepads for play mode (opened on first play).
@@ -704,31 +705,7 @@ impl App {
 
     fn check_disk(&mut self) {
         script_editor::sync_with_disk(&mut self.core, &mut self.ui);
-        if !self.core.is_playing() && self.core.scene_changed_on_disk() {
-            if !self.core.dirty {
-                let path = self.core.scene_path.clone();
-                let sel = self.core.selection.clone();
-                let cam = self.core.editor_camera;
-                let r = self.core.open_scene(&path);
-                if self
-                    .ui
-                    .report(r, |_| format!("Reloaded {path} (changed on disk)"))
-                    .is_some()
-                {
-                    self.core.selection = sel;
-                    self.core.prune_selection();
-                    self.core.editor_camera = cam;
-                }
-            } else if !self.warned_scene_disk {
-                self.warned_scene_disk = true;
-                self.ui.toast(
-                    ember_runtime::LogLevel::Warn,
-                    format!("{} changed on disk. Saving will overwrite those changes; reopen the scene to load them.", self.core.scene_path),
-                );
-            }
-        } else {
-            self.warned_scene_disk = false;
-        }
+        data_safety::check_disk(&mut self.core, &mut self.ui);
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
@@ -794,12 +771,20 @@ impl App {
         if now.duration_since(self.last_reload_check) > Duration::from_millis(500) {
             self.last_reload_check = now;
             for p in self.core.reload_changed_scripts() {
-                self.ui.status(format!("Hot reloaded {p}"));
+                let (msg, warn) = data_safety::reload_status(&self.core, &p);
+                if warn {
+                    self.ui.toast(ember_runtime::LogLevel::Warn, msg.clone());
+                }
+                self.ui.status(msg);
             }
         }
         if now.duration_since(self.last_disk_check) > script_editor::DISK_POLL {
             self.last_disk_check = now;
             self.check_disk();
+        }
+        if now.duration_since(self.last_autosave) > data_safety::AUTOSAVE_INTERVAL {
+            self.last_autosave = now;
+            data_safety::autosave(&mut self.core, &mut self.ui);
         }
         if now.duration_since(self.last_session_save) > Duration::from_secs(20) {
             self.last_session_save = now;
@@ -1191,6 +1176,8 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     ui.view = session.view;
     ui.assets.dir = session.asset_dir;
     assets::refresh(&core, &mut ui, true);
+    // Work left by an editor that crashed on this project.
+    data_safety::offer_recovery(&mut core, &mut ui);
     let mut app = App {
         core,
         server,
@@ -1202,10 +1189,10 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         last_reload_check: Instant::now(),
         last_disk_check: Instant::now(),
         last_session_save: Instant::now(),
+        last_autosave: Instant::now(),
         error: None,
         cursor_grabbed: false,
         quit_confirmed: false,
-        warned_scene_disk: false,
         focused: true,
         gamepads: None,
     };
@@ -1214,7 +1201,12 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     save_prefs(&app.ui.prefs);
     remove_session(&project_dir);
     if app.core.has_unsaved_changes() {
+        // Not confirmed by the user (e.g. editor.quit over RPC): keep a
+        // recovery copy for the next start.
         log::warn!("exiting with unsaved scene changes");
+        data_safety::autosave(&mut app.core, &mut app.ui);
+    } else if script_editor::dirty_scripts(&app.ui).is_empty() {
+        app.core.clear_recovery();
     }
     if let Some(e) = app.error {
         return Err(e);

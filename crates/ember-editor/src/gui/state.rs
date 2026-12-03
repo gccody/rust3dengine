@@ -115,6 +115,13 @@ pub enum Dialog {
     PlayWithErrors(Vec<(String, usize, usize, String)>),
     /// Closing a script tab with unsaved edits.
     CloseScript(String),
+    /// The open document changed on disk: compare, reload, overwrite or
+    /// cancel; the action runs after a successful save.
+    DiskConflict(Option<PendingAction>),
+    /// Unsaved work left by sessions that crashed (newest first).
+    Recover(Vec<crate::core::recovery::RecoverySession>),
+    /// Relink instances of a prefab that went missing.
+    RelinkPrefab(Box<super::data_safety::RelinkState>),
     /// Duplicate the selection several times with an offset.
     DuplicateArray {
         /// Number of copies.
@@ -481,6 +488,8 @@ pub struct UiState {
     pub level: super::level_tools::LevelToolState,
     /// Search panel (find in files, usages).
     pub search: super::search_panel::SearchPanelState,
+    /// Changed-on-disk banner, autosave errors (see `gui::data_safety`).
+    pub safety: super::data_safety::SafetyUi,
 }
 
 /// Console filters.
@@ -619,6 +628,7 @@ impl Default for UiState {
             nav_tools: Default::default(),
             level: Default::default(),
             search: Default::default(),
+            safety: Default::default(),
         }
     }
 }

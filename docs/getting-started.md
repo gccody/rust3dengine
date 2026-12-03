@@ -301,7 +301,19 @@ Create a project from it and read its `scripts/` folder next.
 ## 9. Save and share
 
 * **Ctrl+S** saves the scene (and, in a script tab, the script). The editor
-  asks before closing if you have unsaved changes.
+  asks before closing if you have unsaved changes. The dot after the scene
+  name means unsaved changes; undoing back to the saved state clears it.
+* If the scene changes on disk while you have unsaved changes (another
+  program, a teammate, a version-control update), a banner offers
+  **Reload from disk** (Undo brings your version back), **Keep mine** or
+  **Compare…**. Saving over a newer file always asks first.
+* Unsaved work (scene, prefab, script tabs) is copied every 30 seconds to
+  the project's `.ember/recovery` folder, never over your files. If the
+  editor crashes, the next start offers to **Restore** it; **File → Recover
+  Unsaved Work…** offers it again later.
+* A prefab moved or deleted outside the editor marks its instances with a
+  warning icon in the hierarchy; the inspector offers **Relink…** (files
+  with the same name are listed first) and **Unpack**.
 * **File → Export Game…** builds a standalone game that runs without the
   editor: an executable plus a `.pak` file with your assets (on macOS, one
   `.app` bundle). Choose the **Target** — Windows, macOS or Linux — and an

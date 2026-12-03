@@ -333,3 +333,179 @@ fn a_new_scene_is_unsaved_until_saved() {
     core.save_scene(None).unwrap();
     assert!(!core.dirty);
 }
+
+// ------------------------------------------------------------ missing prefabs
+
+/// A scene with two instances of `prefabs/pickup.prefab.ron`, saved.
+fn scene_with_pickups(core: &mut EditorCore) -> (EntityId, EntityId) {
+    let e = core.create_entity("Pickup", None, None).unwrap();
+    core.create_prefab(e, "prefabs/pickup.prefab.ron").unwrap();
+    let a = core.prefab_info(e).unwrap().root;
+    let b = core
+        .instantiate_prefab("prefabs/pickup.prefab.ron", None, None)
+        .unwrap();
+    core.save_scene(None).unwrap();
+    (a, b)
+}
+
+#[test]
+fn a_prefab_moved_outside_the_editor_is_flagged_and_can_be_relinked() {
+    let (dir, mut core) = project();
+    let (a, b) = scene_with_pickups(&mut core);
+    assert!(core.prefab_problems().is_empty());
+    std::fs::create_dir_all(dir.path().join("prefabs/items")).unwrap();
+    std::fs::rename(
+        dir.path().join("prefabs/pickup.prefab.ron"),
+        dir.path().join("prefabs/items/pickup.prefab.ron"),
+    )
+    .unwrap();
+    let seq = core.log.since(0).last().map_or(0, |l| l.seq);
+    let changed = core.poll_asset_changes();
+    assert_eq!(changed, ["prefabs/pickup.prefab.ron"]);
+    let logged: Vec<String> = core.log.since(seq).into_iter().map(|l| l.message).collect();
+    assert!(
+        logged.iter().any(|m| m.contains("is missing"))
+            && !logged.iter().any(|m| m.starts_with("reloaded")),
+        "{logged:?}"
+    );
+    let problem = core.prefab_problem(a).unwrap().clone();
+    assert!(problem.missing);
+    assert_eq!(problem.path, "prefabs/pickup.prefab.ron");
+    assert!(core.prefab_problem(b).is_some());
+    // The instances keep what they showed.
+    assert_eq!(core.world.name(a), "Pickup");
+
+    let candidates = core.relink_candidates(&problem.path);
+    assert_eq!(candidates[0], "prefabs/items/pickup.prefab.ron");
+    let relinked = core
+        .relink_prefab_all(&problem.path, &candidates[0])
+        .unwrap();
+    assert_eq!(relinked, [a, b]);
+    assert!(core.prefab_problems().is_empty());
+    assert_eq!(
+        core.prefab_info(b).unwrap().path,
+        "prefabs/items/pickup.prefab.ron"
+    );
+    // One undo step brings the broken links back (and their flags).
+    core.undo().unwrap();
+    assert_eq!(core.prefab_problems().len(), 2);
+    core.redo().unwrap();
+    assert!(core.prefab_problems().is_empty());
+    assert!(
+        core.relink_prefab_all("prefabs/nothing.prefab.ron", &candidates[0])
+            .is_err()
+    );
+}
+
+#[test]
+fn unpacking_an_instance_of_a_missing_prefab_clears_its_flag() {
+    let (dir, mut core) = project();
+    let (a, b) = scene_with_pickups(&mut core);
+    std::fs::remove_file(dir.path().join("prefabs/pickup.prefab.ron")).unwrap();
+    core.poll_asset_changes();
+    assert_eq!(core.prefab_problems().len(), 2);
+    core.unpack_prefab(a, false).unwrap();
+    assert!(core.prefab_problem(a).is_none());
+    assert!(core.prefab_problem(b).is_some());
+    assert!(core.world.contains(a), "unpacked, not deleted");
+    // Reopening the scene notices the missing prefab right away.
+    core.save_scene(None).unwrap();
+    let path = core.scene_path.clone();
+    core.open_scene(&path).unwrap();
+    assert_eq!(core.prefab_problems().len(), 1);
+}
+
+// ------------------------------------------------------------ compare and reload
+
+/// Writes a version of the open scene "from another program": the saved
+/// scene plus an entity named `Theirs`.
+fn change_scene_outside(dir: &tempfile::TempDir, core: &mut EditorCore) {
+    let path = core.scene_path.clone();
+    let mut other = EditorCore::open(dir.path(), false).unwrap();
+    // Ids are per editor: skip the one this editor gave its new entity.
+    let spacer = other.create_entity("Spacer", None, None).unwrap();
+    other.create_entity("Theirs", None, None).unwrap();
+    other.delete_entity(spacer).unwrap();
+    other.save_scene_with(Some(&path), true).unwrap();
+}
+
+#[test]
+fn the_comparison_names_what_differs() {
+    let (dir, mut core) = project();
+    core.save_scene(None).unwrap();
+    core.create_entity("Mine", None, None).unwrap();
+    change_scene_outside(&dir, &mut core);
+    let diff = core.disk_diff().unwrap();
+    assert!(diff.changed_on_disk && diff.unsaved);
+    assert!(
+        diff.only_on_disk.iter().any(|n| n.starts_with("Theirs")),
+        "{diff:?}"
+    );
+    assert!(
+        diff.only_in_editor.iter().any(|n| n.starts_with("Mine")),
+        "{diff:?}"
+    );
+    assert!(!diff.is_empty());
+}
+
+#[test]
+fn reloading_from_disk_is_undoable() {
+    let (dir, mut core) = project();
+    core.save_scene(None).unwrap();
+    core.create_entity("Mine", None, None).unwrap();
+    change_scene_outside(&dir, &mut core);
+    assert!(core.scene_changed_on_disk());
+
+    core.reload_from_disk().unwrap();
+    assert!(core.world.find_by_name("Theirs").is_some());
+    assert!(core.world.find_by_name("Mine").is_none());
+    assert!(!core.dirty, "matches the file");
+    assert!(!core.scene_changed_on_disk());
+    assert!(core.disk_diff().unwrap().is_empty());
+
+    // The editor's version is one undo away.
+    assert_eq!(core.undo().unwrap().as_deref(), Some("Reload from disk"));
+    assert!(core.world.find_by_name("Mine").is_some());
+    assert!(core.world.find_by_name("Theirs").is_none());
+    assert!(core.dirty);
+    // Saving it now is an ordinary save: the editor knows the file.
+    core.save_scene(None).unwrap();
+    let text = std::fs::read_to_string(dir.path().join(&core.scene_path)).unwrap();
+    assert!(text.contains("Mine") && !text.contains("Theirs"));
+}
+
+#[test]
+fn reloading_a_prefab_open_for_editing() {
+    let (dir, mut core) = project();
+    let e = core.create_entity("Crate", None, None).unwrap();
+    core.create_prefab(e, "prefabs/crate.prefab.ron").unwrap();
+    let root = core.open_prefab("prefabs/crate.prefab.ron").unwrap();
+    core.rename_entity(root, "Mine").unwrap();
+    let path = dir.path().join("prefabs/crate.prefab.ron");
+    let theirs = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"Crate\"", "\"Theirs\"");
+    std::fs::write(&path, &theirs).unwrap();
+    let diff = core.disk_diff().unwrap();
+    assert_eq!(diff.different.len(), 1, "{diff:?}");
+    core.reload_from_disk().unwrap();
+    assert_eq!(core.world.name(root), "Theirs");
+    assert!(!core.dirty);
+    core.undo().unwrap();
+    assert_eq!(core.world.name(root), "Mine");
+    // Back in the scene, the instance shows the file's version.
+    core.close_prefab(false).unwrap();
+    assert!(core.world.find_by_name("Theirs").is_some());
+}
+
+#[test]
+fn reloading_needs_edit_mode() {
+    let (_dir, mut core) = project();
+    core.save_scene(None).unwrap();
+    core.start_play().unwrap();
+    assert!(matches!(
+        core.reload_from_disk(),
+        Err(EditorError::State(_))
+    ));
+    core.stop_play();
+}

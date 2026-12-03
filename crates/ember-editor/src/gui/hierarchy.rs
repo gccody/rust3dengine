@@ -443,6 +443,10 @@ fn draw_row(
     let prefab = ember_runtime::core::prefab::membership_of(world, id);
     let icon_x = x0 + 18.0;
     let (icon, mut icon_col) = match &prefab {
+        // An instance whose prefab file is missing or broken.
+        Some(m) if m.is_root && core.prefab_problem(id).is_some() => {
+            (icons::WARNING, PALETTE.warning)
+        }
         Some(m) if m.is_root => (icons::PACKAGE, PALETTE.prefab),
         Some(_) => (entity_icon(world, id), PALETTE.prefab),
         None => (entity_icon(world, id), icon_color(world, id)),
@@ -612,8 +616,12 @@ fn draw_row(
         core.selection.set(Some(id));
         ui.actions.push(super::state::Action::FrameSelection);
     }
+    let problem = core
+        .prefab_problem(id)
+        .map(|p| format!("\n{}: select it to relink or unpack", p.message))
+        .unwrap_or_default();
     let resp = resp.on_hover_text_at_pointer(format!(
-        "#{}  ·  double-click to frame, F2 to rename, drag to move",
+        "#{}  ·  double-click to frame, F2 to rename, drag to move{problem}",
         id.0
     ));
 

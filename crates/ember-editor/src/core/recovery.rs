@@ -41,6 +41,8 @@ use super::{EditorCore, EditorError, EditorResult, content_hash, invalid};
 
 /// The recovery folder, relative to the project.
 pub const RECOVERY_DIR: &str = ".ember/recovery";
+/// How often front ends copy unsaved work to the recovery folder.
+pub const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 /// Crashed sessions kept for recovery; older ones are removed when a new
 /// session starts autosaving.
 pub const MAX_RECOVERY_SESSIONS: usize = 5;

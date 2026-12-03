@@ -2,6 +2,7 @@
 //! headless mode and the JSON-RPC server. Nothing in here depends on a
 //! window, so every editor feature is testable and scriptable.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,10 +22,14 @@ use crate::selection::Selection;
 pub mod blockout;
 mod clipboard;
 pub mod debugger;
+mod disk_sync;
 mod gameplay;
 mod level;
 mod log_groups;
 mod organize;
+pub use disk_sync::DiskDiff;
+mod prefab_health;
+pub use prefab_health::PrefabProblem;
 mod prefabs;
 mod preview;
 pub mod recovery;
@@ -131,6 +136,8 @@ pub struct EditorCore {
     file_moves: Vec<(String, String)>,
     /// Autosave and crash recovery (see [`recovery`]).
     recovery: recovery::RecoveryState,
+    /// See [`EditorCore::prefab_problems`].
+    prefab_problems: BTreeMap<EntityId, PrefabProblem>,
     checker: ScriptRuntime,
     /// Exports per script path, keyed by a hash of the source text and the
     /// `(path, hash)` of every module it imports.
@@ -224,6 +231,7 @@ impl EditorCore {
             scene_hash: None,
             file_moves: Vec::new(),
             recovery: recovery::RecoveryState::default(),
+            prefab_problems: BTreeMap::new(),
             animation_preview: animation::PreviewState::default(),
             navigation: navigation::NavEditorState::default(),
             particle_preview: vfx::ParticlePreview::default(),
@@ -318,6 +326,7 @@ impl EditorCore {
         self.history.clear();
         self.pending = None;
         self.dirty = false;
+        self.refresh_prefab_problems();
         Ok(())
     }
 
@@ -637,6 +646,7 @@ impl EditorCore {
         }
         self.sync_dirty();
         self.prune_selection();
+        self.refresh_prefab_problems();
         Some(step.label)
     }
 
@@ -692,6 +702,10 @@ impl EditorCore {
         }
         if let Some(mode) = &mut self.prefab_mode {
             mode.follow_move(from, to);
+        }
+        // Bounded: a front end without open documents never collects them.
+        if self.file_moves.len() >= 1024 {
+            self.file_moves.remove(0);
         }
         self.file_moves.push((from.to_string(), to.to_string()));
     }
@@ -1542,13 +1556,13 @@ impl EditorCore {
         let play = self
             .play
             .as_mut()
-            .ok_or_else(|| EditorError::State("not in play mode (call play.start first)".into()))?;
+            .ok_or_else(|| EditorError::State("not in play mode: start play mode first".into()))?;
         if !(dt.is_finite() && dt > 0.0 && dt <= 1.0) {
             return Err(invalid("dt must be in (0, 1]"));
         }
         if play.sim.is_debug_paused() {
             return Err(EditorError::State(
-                "a script is paused in the debugger (use debug.continue or a step)".into(),
+                "a script is paused in the debugger: continue or step it first".into(),
             ));
         }
         play.sim.step_frames(frames, dt);

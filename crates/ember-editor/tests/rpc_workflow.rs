@@ -1846,3 +1846,111 @@ fn agent_previews_particles_and_levels_of_detail() {
         call(&mut c, "play.stop", json!({}));
     });
 }
+
+#[test]
+fn agent_never_loses_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_path_buf();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Cut + paste keeps ids: the joint still targets the moved entity.
+        let arm = call(&mut c, "entity.create", json!({"name": "Arm"}))["id"].clone();
+        let anchor = call(&mut c, "entity.create", json!({"name": "Anchor"}))["id"].clone();
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": anchor, "component": "joint", "value": {"target": arm}}),
+        );
+        let text = call(&mut c, "entity.cut", json!({"ids": [arm]}))["text"].clone();
+        let pasted = call(&mut c, "entity.paste", json!({"text": text}));
+        assert_eq!(pasted["ids"], json!([arm]));
+        let joint = call(
+            &mut c,
+            "component.get",
+            json!({"id": anchor, "component": "joint"}),
+        );
+        assert_eq!(joint["target"], arm, "{joint}");
+
+        // The save point: undo back to the saved state is clean.
+        call(&mut c, "scene.save", json!({}));
+        call(&mut c, "entity.create", json!({"name": "Temp"}));
+        assert_eq!(call(&mut c, "editor.info", json!({}))["dirty"], true);
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(call(&mut c, "editor.info", json!({}))["dirty"], false);
+
+        // An outside change: saving asks, compare names it, reload is undoable.
+        call(&mut c, "entity.create", json!({"name": "Mine"}));
+        let info = call(&mut c, "editor.info", json!({}));
+        let scene = info["scene_path"].as_str().unwrap().to_string();
+        let file = project.join(&scene);
+        let theirs = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\"Anchor\"", "\"Their Anchor\"");
+        std::fs::write(&file, &theirs).unwrap();
+        let err = c.call("scene.save", json!({})).unwrap().unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR);
+        assert_eq!(err.data.unwrap()["conflict"], true, "{}", err.message);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+        let diff = call(&mut c, "scene.disk_diff", json!({}));
+        assert_eq!(diff["changed_on_disk"], true);
+        assert!(
+            diff["different"][0].as_str().unwrap().contains("Anchor"),
+            "{diff}"
+        );
+        call(&mut c, "scene.reload", json!({}));
+        assert_eq!(call(&mut c, "editor.info", json!({}))["dirty"], false);
+        call(&mut c, "history.undo", json!({}));
+        call(&mut c, "scene.save", json!({"overwrite": true}));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Mine"));
+
+        // Autosave goes to the recovery folder only; nothing to recover
+        // from this (running) session.
+        call(&mut c, "entity.create", json!({"name": "Unsaved"}));
+        let saved = call(&mut c, "editor.autosave", json!({}));
+        assert_eq!(saved["documents"], 1);
+        assert!(saved["session"].is_string());
+        assert_eq!(
+            call(&mut c, "recovery.list", json!({}))["sessions"],
+            json!([])
+        );
+        let bad = c
+            .call("recovery.restore", json!({"id": "../.."}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+
+        // A prefab moved outside the editor: flagged, then relinked.
+        let crate_id = call(&mut c, "entity.create", json!({"name": "Crate"}))["id"].clone();
+        call(
+            &mut c,
+            "prefab.create",
+            json!({"id": crate_id, "path": "prefabs/crate.prefab.ron"}),
+        );
+        std::fs::create_dir_all(project.join("prefabs/props")).unwrap();
+        std::fs::rename(
+            project.join("prefabs/crate.prefab.ron"),
+            project.join("prefabs/props/crate.prefab.ron"),
+        )
+        .unwrap();
+        call(&mut c, "asset.poll", json!({}));
+        let problems = call(&mut c, "prefab.problems", json!({}))["problems"].clone();
+        assert_eq!(problems[0]["missing"], true, "{problems}");
+        let lost = problems[0]["path"].clone();
+        let paths =
+            call(&mut c, "prefab.relink_candidates", json!({"path": lost}))["paths"].clone();
+        assert_eq!(paths[0], "prefabs/props/crate.prefab.ron");
+        call(
+            &mut c,
+            "prefab.relink_all",
+            json!({"from": lost, "to": paths[0]}),
+        );
+        assert_eq!(
+            call(&mut c, "prefab.problems", json!({}))["problems"],
+            json!([])
+        );
+    });
+}

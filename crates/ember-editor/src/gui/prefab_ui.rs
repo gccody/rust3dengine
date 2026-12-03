@@ -270,8 +270,11 @@ pub fn inspector_bar(
                 return;
             }
             u.horizontal_wrapped(|u| {
-                if u.button(format!("{}  Open", icons::PENCIL_SIMPLE))
+                // A missing prefab cannot be opened (see the banner above).
+                let usable = core.prefab_problem(m.root).is_none();
+                if u.add_enabled(usable, egui::Button::new(format!("{}  Open", icons::PENCIL_SIMPLE)))
                     .on_hover_text("Edit the prefab itself; saving updates every instance")
+                    .on_disabled_hover_text("The prefab file cannot be loaded; relink or unpack the instance")
                     .clicked()
                 {
                     actions.push(PrefabAction::Open(m.path.clone()));

@@ -119,7 +119,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.rename",
         params: "from: string, to: string",
-        doc: "Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. One undo step moves the file back and restores the rewritten files (folders above 64 MB are not moved back). Returns {path}.",
+        doc: "Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. Undo moves the file or folder back as it is now (edits made after the rename are kept) and points the references back; it refuses while something else occupies the old name. Returns {path}.",
     },
     MethodDoc {
         name: "asset.delete",
@@ -153,8 +153,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "scene.save",
-        params: "path?: string",
-        doc: "Save the edited scene. Returns {path}.",
+        params: "path?: string, overwrite?: bool (false)",
+        doc: "Save the edited scene (or the prefab open for editing). When its file changed on disk since the editor opened or saved it, nothing is written and the error has data {conflict: true}: compare with scene.disk_diff, take the file with scene.reload, or save again with `overwrite: true` to replace it. Returns {path}.",
     },
     MethodDoc {
         name: "scene.get",
@@ -603,6 +603,7 @@ pub(super) fn from_editor(e: EditorError) -> RpcError {
         EditorError::Invalid(m) => RpcError::invalid_params(m),
         EditorError::Script(diags) => RpcError::app(format!("script has {} error(s)", diags.len()))
             .with_data(json!({"diagnostics": diags})),
+        EditorError::Conflict(m) => RpcError::app(m).with_data(json!({"conflict": true})),
         other => RpcError::app(other.to_string()),
     }
 }
@@ -944,7 +945,10 @@ pub fn dispatch(
             if core.is_playing() {
                 return Err(RpcError::app("stop play mode before saving the scene"));
             }
-            let path = core.save_scene(opt_str(p, "path")?).map_err(from_editor)?;
+            let overwrite = opt_bool(p, "overwrite")?.unwrap_or(false);
+            let path = core
+                .save_scene_with(opt_str(p, "path")?, overwrite)
+                .map_err(from_editor)?;
             Ok(json!({"path": path}))
         }
         "scene.get" => {
@@ -1956,6 +1960,7 @@ pub fn dispatch(
             .or_else(|| super::level::dispatch(core, method, p))
             .or_else(|| super::workflow::dispatch(core, method, p))
             .or_else(|| super::vfx::dispatch(core, method, p))
+            .or_else(|| super::data_safety::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -2005,6 +2010,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::level::METHODS)
         .chain(super::workflow::METHODS)
         .chain(super::vfx::METHODS)
+        .chain(super::data_safety::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

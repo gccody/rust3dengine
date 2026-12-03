@@ -212,16 +212,22 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         core.stop_play();
                     }
                     let r = core.save_all();
-                    if ui
-                        .report(r, |p| format!("Saved {}", p.join(", ")))
-                        .is_none()
-                    {
+                    let saved =
+                        super::data_safety::report_save(core, ui, r, Some(action.clone()), |p| {
+                            format!("Saved {}", p.join(", "))
+                        });
+                    if saved.is_none() {
                         return;
                     }
                 }
                 commands::perform(core, ui, action);
             } else if discard {
                 ui.dialog = None;
+                if matches!(action, PendingAction::Quit) {
+                    // The user chose to lose the changes: no recovery
+                    // prompt for them on the next start.
+                    core.clear_recovery();
+                }
                 // Discarding scripts: revert the buffers so nothing asks again.
                 for s in &scripts {
                     if let Some(d) = ui.scripts.get_mut(s) {
@@ -574,6 +580,9 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = Some(Dialog::NewFolder { parent, name });
             }
         }
+        Dialog::DiskConflict(then) => super::data_safety::conflict_dialog(ctx, core, ui, then),
+        Dialog::Recover(sessions) => super::data_safety::recovery_dialog(ctx, core, ui, sessions),
+        Dialog::RelinkPrefab(state) => super::data_safety::relink_dialog(ctx, core, ui, *state),
         Dialog::CloseScript(path) => {
             let ((save, discard, cancel), esc) = modal(
                 ctx,

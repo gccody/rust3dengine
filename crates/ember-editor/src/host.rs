@@ -237,6 +237,7 @@ pub fn run_headless(mut core: EditorCore, port: u16, auth: bool, gpu: bool) -> s
     };
     let mut last = Instant::now();
     let mut last_reload_check = Instant::now();
+    let mut last_autosave = Instant::now();
     loop {
         if let Some(req) = server.wait(Duration::from_millis(8)) {
             let mut effects = Effects::default();
@@ -272,6 +273,20 @@ pub fn run_headless(mut core: EditorCore, port: u16, auth: bool, gpu: bool) -> s
             last_reload_check = now;
             core.reload_changed_scripts();
         }
+        if now.duration_since(last_autosave) > crate::core::recovery::AUTOSAVE_INTERVAL {
+            last_autosave = now;
+            if let Err(e) = core.autosave(&[]) {
+                log::warn!("autosave failed: {e}");
+            }
+        }
+    }
+    // Unsaved work at exit keeps its recovery copy for the next start.
+    if core.has_unsaved_changes() {
+        if let Err(e) = core.autosave(&[]) {
+            log::warn!("autosave failed: {e}");
+        }
+    } else {
+        core.clear_recovery();
     }
     remove_session(&core.project_dir);
     Ok(())

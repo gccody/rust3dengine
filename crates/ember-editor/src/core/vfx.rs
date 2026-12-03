@@ -168,7 +168,7 @@ impl EditorCore {
     pub fn step_particle_preview(&mut self, seconds: f64) -> EditorResult<u32> {
         if self.play.is_some() {
             return Err(EditorError::State(
-                "the particle preview runs in edit mode; use play.step while playing".into(),
+                "the particle preview runs in edit mode; while playing, the game runs the particles itself".into(),
             ));
         }
         if !(seconds.is_finite() && seconds > 0.0 && seconds <= MAX_PREVIEW_STEP) {

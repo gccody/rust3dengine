@@ -23,6 +23,10 @@ pub enum Command {
     Save,
     /// Save the scene under a new path.
     SaveAs,
+    /// Replace the open document with its file on disk (undoable).
+    ReloadFromDisk,
+    /// Offer the unsaved work of sessions that crashed.
+    RecoverWork,
     /// New scene.
     NewScene,
     /// New script.
@@ -167,6 +171,8 @@ impl Command {
     pub const ALL: &'static [Command] = &[
         Command::Save,
         Command::SaveAs,
+        Command::ReloadFromDisk,
+        Command::RecoverWork,
         Command::NewScene,
         Command::NewScript,
         Command::Export,
@@ -241,6 +247,8 @@ impl Command {
         match self {
             Command::Save => "Save",
             Command::SaveAs => "Save Scene As…",
+            Command::ReloadFromDisk => "Reload from Disk",
+            Command::RecoverWork => "Recover Unsaved Work…",
             Command::NewScene => "New Scene…",
             Command::NewScript => "New Script…",
             Command::Export => "Export Game…",
@@ -316,6 +324,8 @@ impl Command {
     pub fn icon(self) -> &'static str {
         match self {
             Command::Save | Command::SaveAs => icons::FLOPPY_DISK,
+            Command::ReloadFromDisk => icons::ARROW_CLOCKWISE,
+            Command::RecoverWork => icons::ARROW_COUNTER_CLOCKWISE,
             Command::NewScene => icons::FILE_PLUS,
             Command::NewScript => icons::FILE_CODE,
             Command::Export => icons::EXPORT,
@@ -503,7 +513,7 @@ impl Command {
             Command::Rename => core.selection.len() == 1,
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
-            Command::NewScene => !playing,
+            Command::NewScene | Command::ReloadFromDisk => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::DebugContinue
             | Command::DebugStepOver
@@ -526,6 +536,17 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
     match cmd {
         Command::Save => save(core, ui),
         Command::SaveAs => ui.dialog = Some(Dialog::SaveAs(core.scene_path.clone())),
+        Command::ReloadFromDisk => {
+            let r = core.reload_from_disk();
+            ui.report(r, |p| {
+                format!("Reloaded {p} from disk (Undo brings your version back)")
+            });
+        }
+        Command::RecoverWork => {
+            if !super::data_safety::offer_recovery(core, ui) {
+                ui.status("No unsaved work to recover");
+            }
+        }
         Command::NewScene => request(core, ui, PendingAction::NewScene),
         Command::NewScript => {
             // Like the inspector's button: attach to the selected entity.
@@ -878,7 +899,7 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
         // reads the file on disk).
         if core.has_unsaved_changes() && !core.is_playing() {
             let r = core.save_scene(None);
-            ui.report(r, |p| format!("Saved {path} and {p}"));
+            super::data_safety::report_save(core, ui, r, None, |p| format!("Saved {path} and {p}"));
         }
         return;
     }
@@ -887,7 +908,7 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     let r = core.save_scene(None);
-    ui.report(r, |p| format!("Saved {p}"));
+    super::data_safety::report_save(core, ui, r, None, |p| format!("Saved {p}"));
 }
 
 /// Runs `action` now, or asks first when the scene has unsaved changes.

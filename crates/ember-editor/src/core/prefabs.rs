@@ -117,7 +117,7 @@ impl<'a> FileRecorder<'a> {
     }
 }
 
-fn prefab_error(e: ember_runtime::core::prefab::PrefabError) -> EditorError {
+pub(crate) fn prefab_error(e: ember_runtime::core::prefab::PrefabError) -> EditorError {
     invalid(e.to_string())
 }
 
@@ -263,6 +263,7 @@ impl EditorCore {
         }
         self.world.update_global_transforms();
         self.prune_selection();
+        self.refresh_prefab_problems();
         result
     }
 
@@ -709,6 +710,7 @@ impl EditorCore {
         // The prefab file is the open document now: a change on disk while
         // it is edited is noticed like a scene's.
         self.remember_scene_on_disk();
+        self.refresh_prefab_problems();
         self.log.info("editor", format!("editing prefab {path}"));
         Ok(root)
     }
@@ -808,6 +810,7 @@ impl EditorCore {
             self.push_prefab_reload(&mode.changed, format!("Update instances of {paths}"));
         }
         self.prune_selection();
+        self.refresh_prefab_problems();
         self.log
             .info("editor", format!("closed prefab {}", mode.path));
         Ok(())
@@ -859,6 +862,7 @@ impl EditorCore {
         }
         self.log_prefab_warnings();
         self.prune_selection();
+        self.refresh_prefab_problems();
         changed
     }
 

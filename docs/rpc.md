@@ -59,7 +59,7 @@ Raw protocol example:
 | -32601 | Unknown method |
 | -32602 | Invalid params (missing/ill-typed parameter, unknown entity or component) |
 | -32603 | Internal error |
-| -32000 | Operation failed (e.g. script compile errors — `data.diagnostics` lists them with line/column) |
+| -32000 | Operation failed (e.g. script compile errors — `data.diagnostics` lists them with line/column; saving over a file that changed on disk — `data.conflict: true`) |
 | -32001 | Not authenticated |
 
 ## Values
@@ -222,6 +222,42 @@ on `blockout`, changes the parameters and rebuilds the parts.
 `entity.duplicate_array` makes `count` copies, each `offset` further along,
 as one undo step.
 
+## Data safety
+
+No editor operation discards file contents or unsaved work silently:
+
+* **Saving over an outside change.** `scene.save` refuses (error
+  `data.conflict: true`) when the scene, or the prefab open for editing,
+  changed on disk since the editor opened or saved it (only a change of
+  contents counts, not a newer modification time). `scene.disk_diff` lists
+  what differs by entity; `scene.reload` takes the file's version as one
+  undo step (undo brings the editor's version back); `scene.save` with
+  `overwrite: true` replaces the file.
+* **Undo of file operations.** Undoing `asset.rename` moves the file or
+  folder back as it is now, so edits made after the rename survive (redo
+  likewise). Prefab files written by undoable steps are restored only if
+  they still hold what the step wrote; a file changed since is kept and the
+  log says so.
+* **Save point.** The dirty flag (`editor.info`) follows the undo history:
+  undoing back to the saved state makes the document clean again.
+* **Cut is a move.** `entity.cut` + `entity.paste` into the same scene
+  keeps the entities' ids, so references to them stay valid. A second paste
+  of the same text makes copies with new ids.
+* **Missing prefabs.** `prefab.problems` lists instances whose prefab file
+  was moved or deleted outside the editor (they keep their last version);
+  `prefab.relink_candidates` suggests files with the same name first and
+  `prefab.relink_all` relinks every instance in one undo step
+  (`prefab.unpack` turns one into plain entities).
+* **Autosave and recovery.** The GUI copies unsaved documents (scene,
+  prefab, script tabs) every 30 seconds to `.ember/recovery/<session>/`
+  (`editor.autosave` does it on demand), never to their own files. Each
+  running editor locks its session folder; a folder left by a crash is
+  listed by `recovery.list` and restored with `recovery.restore` (the scene
+  as an unsaved document that still asks before overwriting a file changed
+  since, prefabs as `name (recovered).prefab.ron` copies, script texts in
+  the result) or deleted with `recovery.discard`. At most five crashed
+  sessions are kept.
+
 ## Methods
 
 | Method | Params | Description |
@@ -230,10 +266,14 @@ as one undo step.
 | `rpc.methods` | — | List all methods with parameters and descriptions. |
 | `editor.info` | — | Project, scene, play state, selection, dirty flag, entity count. |
 | `editor.quit` | `save?: bool` | Quit the editor (optionally saving the scene first). |
+| `editor.autosave` | — | Write recovery copies of the unsaved scene or prefab to `.ember/recovery/<session>/` now (the GUI does this every 30 seconds, with its unsaved script tabs). Never writes the documents' own files; with nothing unsaved the session's copies are removed. Returns {documents, session}. |
+| `recovery.list` | — | Sessions that ended without cleaning up (a crash) and left copies of unsaved work, newest first. Running editors are not listed. Returns {sessions: [{id, updated, entries: [{kind (scene\|prefab\|script), path, file, base_hash}]}]}. |
+| `recovery.restore` | `id: string` | Restore a crashed session: its scene opens at its own path as an unsaved document (saving over a file changed since asks first); prefabs and further scenes are written next to their file as `name (recovered).prefab.ron`; script buffers are returned, not written. Refuses while the open document has unsaved changes. Returns {scene, copies: [[original, copy]], scripts: [{path, text, changed_on_disk}], skipped}. |
+| `recovery.discard` | `id: string` | Delete a crashed session's recovery copies. Returns {}. |
 | `project.files` | `prefix?: string` | List project asset paths. |
 | `asset.read` | `path: string` | Read a text asset. Returns {text}. |
 | `asset.write` | `path: string, text?: string, base64?: string` | Write a text or binary asset inside the project. |
-| `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. One undo step moves the file back and restores the rewritten files (folders above 64 MB are not moved back). Returns {path}. |
+| `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. Undo moves the file or folder back as it is now (edits made after the rename are kept) and points the references back; it refuses while something else occupies the old name. Returns {path}. |
 | `asset.delete` | `path: string, force?: bool (false)` | Delete an asset file or folder (recursively). Refused while scenes, prefabs or scripts reference it (the error names the first places; `asset.usages` lists them all) unless `force` is true. Returns {deleted, usages}, `usages` being the references that are now broken. References built at run time in scripts (`"audio/" + name`) cannot be detected. |
 | `asset.mkdir` | `path: string` | Create a folder in the project. Returns {path}. |
 | `asset.dirs` | — | All project folders (including empty ones). Returns {dirs}. |
@@ -244,7 +284,9 @@ as one undo step.
 | `scene.info` | — | Scene path, name, settings and entity count. |
 | `scene.open` | `path: string` | Open a scene (stops play mode). |
 | `scene.new` | `path: string, name?: string` | Start a new empty scene at path (unsaved). |
-| `scene.save` | `path?: string` | Save the edited scene. Returns {path}. |
+| `scene.save` | `path?: string, overwrite?: bool (false)` | Save the edited scene (or the prefab open for editing). When its file changed on disk since the editor opened or saved it, nothing is written and the error has data {conflict: true}: compare with scene.disk_diff, take the file with scene.reload, or save again with `overwrite: true` to replace it. Returns {path}. |
+| `scene.disk_diff` | — | Compare the open document (scene, or prefab open for editing) with its file on disk, by entity. Returns {path, changed_on_disk, unsaved, only_on_disk: [name], only_in_editor: [name], different: [name], settings_differ, more} (each list holds at most 50 names; `more` counts the rest). |
+| `scene.reload` | — | Replace the open document with its file on disk as one undo step (undo brings the editor's version back); the document is clean afterwards. Returns {path}. |
 | `scene.get` | `format?: "json"\|"ron"` | The whole active scene document. |
 | `scene.set_settings` | `patch: object` | Merge a partial SceneSettings object (gravity, environment...). |
 | `physics.layers` | | The project's named collision layers: {layers: [name], bits: {name: bit}}. |
@@ -262,6 +304,7 @@ as one undo step.
 | `entity.children` | `id?: int` | Children of an entity (roots when omitted) in hierarchy display order. Returns {ids}. |
 | `entity.copy` | `ids: [int]` | Serialize entity subtrees for the clipboard. Returns {text}. |
 | `entity.paste` | `text: string, parent?: int` | Paste entities from `entity.copy` text as one undo step. Returns {ids}. |
+| `entity.cut` | `ids: [int]` | Cut entity subtrees: like entity.copy followed by deleting them (one undo step), but the text also remembers the entities' ids, so the first entity.paste of it into the same scene moves them back with their ids and every reference to them stays valid. Returns {text}. |
 | `entity.find` | `name?: string, tag?: string` | Ids of entities by exact name or tag. |
 | `entity.group` | `ids: [int], name?: string ("Group")` | Group entities (descendants of other listed entities stay with their parent) under a new entity placed at the centre of their current world positions, under the first entity's parent; world transforms are kept; one undo step; selects the group. Returns {id}. |
 | `component.list` | — | All component kinds with their default values. |
@@ -271,6 +314,9 @@ as one undo step.
 | `component.remove` | `id: int, component: string` | Remove a component. |
 | `prefab.create` | `id: int, path: string, overwrite?: bool` | Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. An existing file is an error unless `overwrite: true`. Undoable (the file too). Returns {path}. |
 | `prefab.relink` | `id: int, path: string` | Point the instance the entity belongs to at another prefab file (a prefab renamed or moved outside the editor) and rebuild it; overrides carry over by prefab entity key. Undoable. Returns {root, path}. |
+| `prefab.problems` | — | Linked instances whose prefab file is missing (moved or deleted outside the editor) or unusable. They keep their last version until relinked or unpacked. Returns {problems: [{root, path, missing, message}]}. |
+| `prefab.relink_candidates` | `path: string` | Prefabs an instance of the lost prefab `path` could be relinked to: files with the same name first, then the others (at most 200). Returns {paths}. |
+| `prefab.relink_all` | `from: string, to: string` | Relink every instance that links directly to `from` to the prefab `to`, as one undo step. Returns {ids}. |
 | `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z], unique_name?: bool (false)` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. With `unique_name` the instance is named `Name (2)`, `Name (3)`, ... when the name is taken (as the editor does for instances dropped from Assets). Returns {id}. |
 | `prefab.info` | `id: int` | Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities). |
 | `prefab.overrides` | `id: int` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. The root's translation and rotation are its placement and never listed; a non-unit root scale is a normal override. |
