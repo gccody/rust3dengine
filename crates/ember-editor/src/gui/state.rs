@@ -475,8 +475,9 @@ pub struct UiState {
     pub palette: Option<PaletteState>,
     /// Smoothed frame time in milliseconds (viewport statistics).
     pub frame_ms: f32,
-    /// Smoothed CPU time of the frame's parts in milliseconds: building
-    /// the UI, drawing the scene, drawing the UI and presenting (see
+    /// Smoothed CPU time of the frame's three parts in milliseconds:
+    /// editor work up to the scene draw (selection bounds, panels, the UI
+    /// layout), drawing the scene, and drawing the UI and presenting (see
     /// [`smooth_frame_parts`]).
     pub frame_parts: [f32; 3],
     /// Asset path being dragged (from the asset browser).
@@ -848,6 +849,18 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_parts_start_exact_then_smooth() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let first = smooth_frame_parts([0.0; 3], [ms(2), ms(8), ms(20)]);
+        assert_eq!(first, [2.0, 8.0, 20.0]);
+        let next = smooth_frame_parts(first, [ms(12), ms(8), ms(20)]);
+        assert!((next[0] - 3.0).abs() < 1e-4 && next[1] == 8.0, "{next:?}");
+        let healed = smooth_frame_parts([f32::NAN, 1.0, 1.0], [ms(5), ms(1), ms(1)]);
+        assert_eq!(healed[0], 5.0, "a broken value restarts from the sample");
+    }
 
     #[test]
     fn default_layout_has_every_panel() {

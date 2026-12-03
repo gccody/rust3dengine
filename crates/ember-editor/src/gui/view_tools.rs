@@ -329,7 +329,8 @@ impl ViewCmd {
                 ui.report(r, |_| format!("Grid height {}", fmt_m(h)));
             }
             ViewCmd::GridToSelection => {
-                if let Some((lo, _)) = ui.view_tools.selection_bounds {
+                let ids = core.selection.ids().to_vec();
+                if let Some((lo, _)) = core.world_bounds(&ids) {
                     let r = core.set_grid_height(lo.y);
                     ui.report(r, |_| format!("Grid height {}", fmt_m(lo.y)));
                 }
@@ -374,11 +375,86 @@ pub fn fmt_m(v: f32) -> String {
 
 // ------------------------------------------------------------------ state
 
+/// The selection's world bounds, recomputed only when [`selection_key`]
+/// changes. Bounds walk every mesh of the selected subtrees, far too much
+/// to redo every frame for a large selection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoundsCache {
+    key: Option<u64>,
+    bounds: Option<(Vec3, Vec3)>,
+}
+
+impl BoundsCache {
+    /// The bounds for `key`, calling `compute` only when the key changed.
+    pub fn get(
+        &mut self,
+        key: u64,
+        compute: impl FnOnce() -> Option<(Vec3, Vec3)>,
+    ) -> Option<(Vec3, Vec3)> {
+        if self.key != Some(key) {
+            self.bounds = compute();
+            self.key = Some(key);
+        }
+        self.bounds
+    }
+
+    /// Forgets the cached bounds.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// A fingerprint of everything the selection's bounds depend on: the
+/// selected ids, the scene shown, the undo history's length (component
+/// edits) and the world transform and activation of every entity in the
+/// selected subtrees (gizmo drags, scripted moves). Cheap: no mesh data.
+pub fn selection_key(core: &EditorCore) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let world = core.active_world();
+    world.generation().hash(&mut h);
+    core.history.undo_len().hash(&mut h);
+    core.history.redo_len().hash(&mut h);
+    for &root in core.selection.ids() {
+        root.hash(&mut h);
+        if !world.contains(root) {
+            continue;
+        }
+        // The root's world transform covers moved ancestors; local
+        // transforms cover edits not yet propagated to world transforms.
+        for v in world.global_transform(root).matrix().to_cols_array() {
+            v.to_bits().hash(&mut h);
+        }
+        for id in std::iter::once(root).chain(world.descendants(root)) {
+            world.is_active(id).hash(&mut h);
+            if let Some(t) = world.get::<ember_runtime::core::Transform>(id) {
+                let r = t.rotation.to_array();
+                for v in t
+                    .translation
+                    .to_array()
+                    .iter()
+                    .chain(&r)
+                    .chain(&t.scale.to_array())
+                {
+                    v.to_bits().hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
 /// Scene-view tool state (not persisted except through preferences).
 #[derive(Clone, Debug, Default)]
 pub struct ViewToolsState {
-    /// World bounds of the selection, refreshed every frame by the app.
+    /// World bounds of the selection (orbit pivot, dimension labels), kept
+    /// by the app through [`BoundsCache`] while something needs them.
     pub selection_bounds: Option<(Vec3, Vec3)>,
+    /// The cache behind `selection_bounds`.
+    pub bounds_cache: BoundsCache,
+    /// The armed prefab's measured extent (path, (min, max)) for the
+    /// placement ghost; filled while drawing.
+    pub prefab_extent: std::cell::RefCell<Option<(String, (Vec3, Vec3))>>,
     /// The pivot of the orbit in progress.
     pub orbit_pivot: Option<Vec3>,
     /// The ruler is active (drags measure instead of selecting).
@@ -481,7 +557,8 @@ pub fn view_grid_step(cam: &EditorCamera, snap: Option<f32>) -> f32 {
 /// views, which get a grid upright behind the scene so it never covers
 /// what is being looked at.
 pub fn grid_plane(cam: &EditorCamera, height: f32) -> (usize, f32) {
-    const BEHIND: f32 = 1000.0;
+    // Well inside the orthographic far plane (focus + ORTHO_DEPTH).
+    const BEHIND: f32 = crate::camera::ORTHO_DEPTH * 0.5;
     match (cam.ortho, cam.axis_view()) {
         (true, Some(AxisView::Front | AxisView::Back)) => {
             (2, cam.focus.z + cam.forward().z * BEHIND)
@@ -613,13 +690,15 @@ pub fn ruler_input(
     if !ui.view_tools.ruler_on || core.is_playing() {
         return false;
     }
-    // Escape ends the ruler; it is consumed so the selection survives
-    // (the global Deselect shortcut runs after the viewport).
+    // Escape or a right click ends the ruler (like placement). Escape is
+    // consumed so the selection survives (the global Deselect shortcut
+    // runs after the viewport); the right click opens no menu.
     let typing = response.ctx.memory(|m| m.focused().is_some());
-    if !typing
-        && response
-            .ctx
-            .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    if response.secondary_clicked()
+        || (!typing
+            && response
+                .ctx
+                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
     {
         ui.view_tools.ruler_on = false;
         ui.view_tools.ruler = None;
@@ -871,9 +950,17 @@ pub fn view_menu_rows(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 )
                 .suffix(" m"),
         );
+        // Dragging previews the height; it is saved once, on release.
         if resp.changed() {
-            let r = core.set_grid_height(h);
+            let r = if resp.dragged() {
+                core.preview_grid_height(h)
+            } else {
+                core.set_grid_height(h)
+            };
             ui.report(r, |_| String::new());
+        }
+        if resp.drag_stopped() || resp.lost_focus() {
+            core.commit_viewport_state();
         }
         resp.on_hover_text("Page Up / Page Down move the grid by one snap step");
         if m.small_button("To selection").clicked() {
@@ -1051,6 +1138,8 @@ mod tests {
         let (axis, off) = grid_plane(&cam, 2.0);
         assert_eq!(axis, 2);
         assert!(off < cam.focus.z - 100.0, "behind the scene: {off}");
+        let depth = (off - cam.eye().z) * cam.forward().z;
+        assert!(depth < cam.far() * 0.9, "inside the far plane: {depth}");
         cam.set_axis_view(AxisView::Left, true);
         let (axis, off) = grid_plane(&cam, 0.0);
         assert_eq!(axis, 0);
@@ -1286,5 +1375,81 @@ mod tests {
         }
         assert!(!ui.view_tools.ruler_on && ui.view_tools.ruler.is_none());
         assert!(ui.view_tools.placing.is_none());
+    }
+
+    #[test]
+    fn selection_bounds_are_cached_until_something_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let t = Some(ember_runtime::core::Transform::default());
+        let a = core.create_entity("A", None, t).unwrap();
+        let b = core.create_entity("B", None, t).unwrap();
+        core.selection.set(Some(a));
+        let key = selection_key(&core);
+        assert_eq!(selection_key(&core), key, "stable while nothing changes");
+        let mut cache = BoundsCache::default();
+        let mut runs = 0;
+        for _ in 0..3 {
+            cache.get(key, || {
+                runs += 1;
+                Some((Vec3::ZERO, Vec3::ONE))
+            });
+        }
+        assert_eq!(runs, 1, "computed once per key");
+        // Moving the selection, changing it, or any edit changes the key.
+        if let Some(mut t) = core.world.get_mut::<ember_runtime::core::Transform>(a) {
+            t.translation.x = 2.0;
+        }
+        let moved = selection_key(&core);
+        assert_ne!(moved, key);
+        core.selection.set(Some(b));
+        assert_ne!(selection_key(&core), moved);
+        let before = selection_key(&core);
+        core.create_entity("C", None, None).unwrap();
+        assert_ne!(selection_key(&core), before);
+        cache.get(selection_key(&core), || {
+            runs += 1;
+            None
+        });
+        assert_eq!(runs, 2);
+    }
+
+    #[test]
+    fn a_right_click_ends_the_ruler() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        ui.view_tools.ruler_on = true;
+        ui.view_tools.ruler = Some((Vec3::ZERO, Vec3::X));
+        let cam = core.editor_camera.desc();
+        let at = Pos2::new(50.0, 50.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |root| {
+                let r =
+                    root.allocate_response(egui::vec2(200.0, 200.0), egui::Sense::click_and_drag());
+                let local = |p: Pos2| Vec2::new(p.x, p.y);
+                let viewport = Vec2::new(200.0, 200.0);
+                ruler_input(
+                    &mut core, &mut ui, &r, &cam, viewport, local, None, false, None,
+                );
+            });
+            out.textures_delta.clear();
+        }
+        assert!(!ui.view_tools.ruler_on && ui.view_tools.ruler.is_none());
     }
 }

@@ -16,7 +16,6 @@ use std::path::PathBuf;
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::fsutil::atomic_write;
 use ember_runtime::core::glam::{Vec2, Vec3};
-use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{EntityId, MeshRenderer, Script, Transform, World};
 use ember_runtime::renderer::CameraDesc;
 use serde::{Deserialize, Serialize};
@@ -45,6 +44,42 @@ pub struct ViewportState {
     pub grid_height: f32,
     /// Saved camera views, slot 1 first.
     pub bookmarks: [Option<CameraBookmark>; BOOKMARK_SLOTS],
+    /// Changed since the last save (a grid-height drag saves on release).
+    #[serde(skip)]
+    unsaved: bool,
+}
+
+/// Reads `.ember/viewport.ron` field by field, so one damaged bookmark
+/// does not lose the others or the grid height. Returns the state and how
+/// many entries had to be dropped; `Err` only when the text is not RON at
+/// all.
+fn parse_viewport_state(text: &str) -> Result<(ViewportState, usize), String> {
+    let value: ron::Value = ron::from_str(text).map_err(|e| e.to_string())?;
+    let ron::Value::Map(map) = value else {
+        return Err("expected a (grid_height: …, bookmarks: […]) structure".into());
+    };
+    let field = |name: &str| map.get(&ron::Value::String(name.into())).cloned();
+    let mut state = ViewportState::default();
+    let mut dropped = 0;
+    if let Some(v) = field("grid_height") {
+        match v.into_rust::<f32>() {
+            Ok(h) => state.grid_height = h,
+            Err(_) => dropped += 1,
+        }
+    }
+    match field("bookmarks") {
+        Some(ron::Value::Seq(items)) => {
+            for (slot, item) in state.bookmarks.iter_mut().zip(items) {
+                match item.into_rust::<Option<CameraBookmark>>() {
+                    Ok(b) => *slot = b,
+                    Err(_) => dropped += 1,
+                }
+            }
+        }
+        Some(_) => dropped += 1,
+        None => {}
+    }
+    Ok((state, dropped))
 }
 
 impl ViewportState {
@@ -63,40 +98,41 @@ impl ViewportState {
     }
 }
 
-/// The scene settings an orthographic editor view is drawn with: without
-/// fog (`None` when there is none to remove). The orthographic eye sits
-/// far behind the scene so nothing is clipped, which would put the whole
-/// view deep in the fog; flat layout views are clearer without it anyway.
-/// Used by the scene view and by RPC captures through the editor camera.
-pub fn ortho_view_settings(settings: &SceneSettings) -> Option<SceneSettings> {
-    settings.environment.fog.enabled.then(|| {
-        let mut s = settings.clone();
-        s.environment.fog.enabled = false;
-        s
-    })
-}
-
-/// What a click on `id` selects: the top-level group the object belongs to
-/// (an empty root such as an imported model or a blockout piece) unless
-/// that group, or the object itself, is already selected, in which case
-/// the object itself (click again to drill down, like Unity). Roots that
-/// own a mesh or have scripts below them are not groups: their parts stay
-/// individually selectable.
-pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> EntityId {
-    let mut top = id;
+/// `id` and its ancestors, from `id` up to the root.
+fn ancestry(world: &World, id: EntityId) -> Vec<EntityId> {
+    let mut chain = vec![id];
     let mut p = world.parent(id);
-    let mut steps = 0;
     while let Some(pid) = p {
-        top = pid;
-        p = world.parent(pid);
-        steps += 1;
-        if steps > 10_000 {
+        // Hierarchies are acyclic; the bound only guards corrupt data.
+        if chain.len() > 10_000 {
             break;
         }
+        chain.push(pid);
+        p = world.parent(pid);
     }
-    if top == id || selected.contains(&top) || selected.contains(&id) {
-        id
-    } else if world.get::<MeshRenderer>(top).is_none()
+    chain
+}
+
+/// What a click on `id` selects. With nothing on its ancestry selected:
+/// the top-level group the object belongs to (an empty root such as an
+/// imported model, a blockout piece or a level folder). Once a group on
+/// the ancestry is selected, the next level down towards the object
+/// (click again to drill down one level at a time, like Unity); once the
+/// object itself is selected, the object. Roots that own a mesh or have
+/// scripts below them are not groups: their parts stay individually
+/// selectable.
+pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> EntityId {
+    let chain = ancestry(world, id);
+    if selected.contains(&id) {
+        return id;
+    }
+    // The selected ancestor closest to the object: drill one level below it.
+    if let Some(k) = chain.iter().position(|a| selected.contains(a)) {
+        return chain[k.saturating_sub(1)];
+    }
+    let top = chain[chain.len() - 1];
+    if top != id
+        && world.get::<MeshRenderer>(top).is_none()
         && world
             .descendants(top)
             .iter()
@@ -111,16 +147,20 @@ pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> Entity
 /// Entities a box selection between the viewport pixels `a` and `b`
 /// (camera `cam`, viewport `size`) selects: every visible, active object
 /// (mesh, camera, light, sound) whose origin projects into the box, mapped
-/// to what a click on it would select in an empty selection (so a box
-/// around an imported model selects the model, like clicking it). In
-/// ascending id order, without duplicates. Boxes smaller than 4 pixels
-/// select nothing (they are clicks).
+/// to what a click on it would select given the current selection
+/// `selected` (see [`pick_target`]), but a group only when all of its
+/// visible parts are inside the box: a box around a whole imported model
+/// selects the model, a box around three crates of a level folder selects
+/// the three crates (or the smallest groups wholly inside). In ascending id
+/// order, without duplicates. Boxes smaller than 4 pixels select nothing
+/// (they are clicks).
 pub fn box_select_targets(
     world: &World,
     cam: &CameraDesc,
     size: Vec2,
     a: Vec2,
     b: Vec2,
+    selected: &[EntityId],
 ) -> Vec<EntityId> {
     let lo = a.min(b);
     let hi = a.max(b);
@@ -128,18 +168,41 @@ pub fn box_select_targets(
         return Vec::new();
     }
     let inactive = world.inactive_entities();
+    let shown = |id: EntityId| !inactive.contains(&id) && selectable_in_view(world, id);
+    let inside: BTreeSet<EntityId> = world
+        .entities()
+        .into_iter()
+        .filter(|id| shown(*id))
+        .filter(|id| {
+            let p = world.global_transform(*id).translation();
+            world_to_screen(cam, p, size)
+                .is_some_and(|s| s.x >= lo.x && s.x <= hi.x && s.y >= lo.y && s.y <= hi.y)
+        })
+        .collect();
+    // Whether every visible part of a group is inside the box.
+    let mut whole: std::collections::HashMap<EntityId, bool> = std::collections::HashMap::new();
+    let mut wholly_inside = |g: EntityId| {
+        *whole.entry(g).or_insert_with(|| {
+            std::iter::once(g)
+                .chain(world.descendants(g))
+                .filter(|d| shown(*d))
+                .all(|d| inside.contains(&d))
+        })
+    };
     let mut out = BTreeSet::new();
-    for id in world.entities() {
-        if inactive.contains(&id) || !selectable_in_view(world, id) {
-            continue;
-        }
-        let p = world.global_transform(id).translation();
-        let Some(s) = world_to_screen(cam, p, size) else {
-            continue;
-        };
-        if s.x >= lo.x && s.x <= hi.x && s.y >= lo.y && s.y <= hi.y {
-            out.insert(pick_target(world, id, &[]));
-        }
+    for &id in &inside {
+        let target = pick_target(world, id, selected);
+        // From the target down towards the object: the first level whose
+        // parts all lie inside the box.
+        let chain = ancestry(world, id);
+        let from = chain.iter().position(|e| *e == target).unwrap_or(0);
+        let pick = chain[..=from]
+            .iter()
+            .rev()
+            .copied()
+            .find(|g| *g == id || wholly_inside(*g))
+            .unwrap_or(id);
+        out.insert(pick);
     }
     out.into_iter().collect()
 }
@@ -204,16 +267,37 @@ impl EditorCore {
                 .warn("editor", ".ember/viewport.ron is too large; ignored");
             return;
         }
-        match std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| ron::from_str::<ViewportState>(&t).map_err(|e| e.to_string()))
-        {
-            Ok(s) => self.viewport = s.sanitized(),
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
             Err(e) => {
                 self.log
-                    .warn("editor", format!(".ember/viewport.ron ignored: {e}"));
+                    .warn("editor", format!(".ember/viewport.ron unreadable: {e}"));
+                return;
             }
-        }
+        };
+        // Whatever cannot be read is kept in a backup before the next save
+        // rewrites the file without it.
+        let problem = match parse_viewport_state(&text) {
+            Ok((s, 0)) => {
+                self.viewport = s.sanitized();
+                return;
+            }
+            Ok((s, dropped)) => {
+                self.viewport = s.sanitized();
+                format!(
+                    "{dropped} damaged entr{} skipped",
+                    if dropped == 1 { "y" } else { "ies" }
+                )
+            }
+            Err(e) => format!("ignored: {e}"),
+        };
+        let backup = path.with_extension("ron.bak");
+        let kept = match atomic_write(&backup, text.as_bytes()) {
+            Ok(()) => "the original is kept in .ember/viewport.ron.bak".to_string(),
+            Err(e) => format!("could not back it up: {e}"),
+        };
+        self.log
+            .warn("editor", format!(".ember/viewport.ron: {problem}; {kept}"));
     }
 
     fn save_viewport_state(&mut self) -> EditorResult<()> {
@@ -230,6 +314,7 @@ impl EditorCore {
     /// Saves the state; a failure is a warning (the change is in effect
     /// for this session anyway).
     fn persist_viewport_state(&mut self) {
+        self.viewport.unsaved = false;
         if let Err(e) = self.save_viewport_state() {
             self.log
                 .warn("editor", format!("cannot save the camera views: {e}"));
@@ -295,6 +380,29 @@ impl EditorCore {
             self.persist_viewport_state();
         }
         Ok(())
+    }
+
+    /// Sets the grid height without saving it yet (while a value is being
+    /// dragged); [`EditorCore::commit_viewport_state`] saves it. Invalid
+    /// heights are rejected like [`EditorCore::set_grid_height`].
+    pub fn preview_grid_height(&mut self, height: f32) -> EditorResult<()> {
+        if !height.is_finite() || height.abs() > MAX_GRID_HEIGHT {
+            return Err(invalid(format!(
+                "grid height must be a finite number within ±{MAX_GRID_HEIGHT} m"
+            )));
+        }
+        if self.viewport.grid_height != height {
+            self.viewport.grid_height = height;
+            self.viewport.unsaved = true;
+        }
+        Ok(())
+    }
+
+    /// Saves previewed viewport changes, if any.
+    pub fn commit_viewport_state(&mut self) {
+        if self.viewport.unsaved {
+            self.persist_viewport_state();
+        }
     }
 
     /// The grid height.
@@ -406,6 +514,33 @@ impl EditorCore {
         if !point.is_finite() || !normal.is_finite() {
             return Err(invalid("the placement point and normal must be finite"));
         }
+        let (path, start, points) = self.prefab_points(path)?;
+        let (pos, _) = surface_placement(point, normal, start.rotation, false, &points);
+        self.instantiate_prefab_named(&path, None, Some(pos), true)
+    }
+
+    /// The bounding box of a prefab's geometry around its root pivot (in
+    /// world orientation, the root at the origin): what placing it covers
+    /// (the placement palette's ghost). A prefab without meshes is a point.
+    pub fn prefab_extent(&mut self, path: &str) -> EditorResult<(Vec3, Vec3)> {
+        let (_, _, points) = self.prefab_points(path)?;
+        let lo = points
+            .iter()
+            .fold(Vec3::splat(f32::INFINITY), |a, p| a.min(*p));
+        let hi = points
+            .iter()
+            .fold(Vec3::splat(f32::NEG_INFINITY), |a, p| a.max(*p));
+        Ok(if lo.is_finite() && hi.is_finite() {
+            (lo, hi)
+        } else {
+            (Vec3::ZERO, Vec3::ZERO)
+        })
+    }
+
+    /// A prefab measured in a scratch world: its normalized path, the
+    /// root's saved transform and its geometry's corner points around the
+    /// root pivot.
+    fn prefab_points(&mut self, path: &str) -> EditorResult<(String, Transform, Vec<Vec3>)> {
         let path = ember_runtime::core::assets::normalize_path(path)
             .map_err(|e| invalid(e.to_string()))?;
         if !self.assets.exists(&path) {
@@ -427,8 +562,7 @@ impl EditorCore {
         let _ = scratch.insert(root, origin);
         scratch.update_global_transforms();
         let points = subtree_corners(&scratch, &mut self.level, root);
-        let (pos, _) = surface_placement(point, normal, start.rotation, false, &points);
-        self.instantiate_prefab_named(&path, None, Some(pos), true)
+        Ok((path, start, points))
     }
 
     /// Is the entity's world position off the X/Z grid of `step` (test
@@ -520,6 +654,7 @@ mod tests {
                 distance: -2.0,
                 ortho: false,
             }); BOOKMARK_SLOTS],
+            ..Default::default()
         }
         .sanitized();
         assert_eq!(s, ViewportState::default());
@@ -529,6 +664,54 @@ mod tests {
         }
         .sanitized();
         assert_eq!(s.grid_height, MAX_GRID_HEIGHT);
+    }
+
+    #[test]
+    fn dragging_the_grid_height_saves_once_on_release() {
+        let (d, mut core) = project();
+        let file = d.path().join(".ember/viewport.ron");
+        for i in 1..=20 {
+            core.preview_grid_height(i as f32 * 0.1).unwrap();
+        }
+        assert!(!file.exists(), "nothing written while dragging");
+        assert!(core.preview_grid_height(f32::NAN).is_err());
+        core.commit_viewport_state();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("grid_height: 2.0"), "{saved}");
+        // Nothing pending: no rewrite.
+        std::fs::remove_file(&file).unwrap();
+        core.commit_viewport_state();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_damaged_viewport_file_keeps_what_it_can_and_is_backed_up() {
+        let (d, core) = project();
+        drop(core);
+        let ember = d.path().join(".ember");
+        std::fs::create_dir_all(&ember).unwrap();
+        let good =
+            "Some((focus: (1.0, 2.0, 3.0), yaw: 0.5, pitch: 0.3, distance: 8.0, ortho: true))";
+        std::fs::write(
+            ember.join("viewport.ron"),
+            format!(
+                "(grid_height: 1.5, bookmarks: [{good}, Some((focus: \"oops\")), None, {good}])"
+            ),
+        )
+        .unwrap();
+        let core = EditorCore::open(d.path(), true).unwrap();
+        assert_eq!(core.grid_height(), 1.5);
+        let b = &core.viewport_state().bookmarks;
+        assert!(b[0].is_some() && b[1].is_none() && b[3].is_some());
+        assert!(ember.join("viewport.ron.bak").exists());
+        // Not RON at all: defaults, and the text survives in the backup.
+        drop(core);
+        std::fs::write(ember.join("viewport.ron"), "{{ not ron").unwrap();
+        let mut core = EditorCore::open(d.path(), true).unwrap();
+        assert_eq!(core.grid_height(), 0.0);
+        core.set_grid_height(3.0).unwrap();
+        let bak = std::fs::read_to_string(ember.join("viewport.ron.bak")).unwrap();
+        assert_eq!(bak, "{{ not ron");
     }
 
     #[test]
@@ -553,13 +736,13 @@ mod tests {
         assert_eq!(pick_target(world, lone, &[]), lone);
         let cam = EditorCamera::default().desc();
         let size = Vec2::new(800.0, 600.0);
-        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size);
+        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[]);
         assert!(all.contains(&group) && all.contains(&lone), "{all:?}");
         assert!(!all.contains(&part), "the box picks the group like a click");
         // A tiny box is a click; an empty area selects nothing.
-        assert!(box_select_targets(world, &cam, size, Vec2::ONE, Vec2::splat(2.0)).is_empty());
+        assert!(box_select_targets(world, &cam, size, Vec2::ONE, Vec2::splat(2.0), &[]).is_empty());
         let s = world_to_screen(&cam, Vec3::new(3.0, 0.5, 0.0), size).unwrap();
-        let only = box_select_targets(world, &cam, size, s - 10.0, s + 10.0);
+        let only = box_select_targets(world, &cam, size, s - 10.0, s + 10.0, &[]);
         assert_eq!(only, vec![lone]);
         // A root with a script below it keeps its parts selectable.
         let scripted = core.create_entity("Player", None, None).unwrap();
@@ -570,6 +753,69 @@ mod tests {
         })
         .unwrap();
         assert_eq!(pick_target(&core.world, body, &[]), body);
+    }
+
+    #[test]
+    fn clicks_drill_one_level_and_boxes_pick_parts_of_a_level_folder() {
+        let (_d, mut core) = project();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        // Environment / Crates / Crate 0..3 and Environment / Wall.
+        let env = core.create_entity("Environment", None, None).unwrap();
+        let crates = core.create_entity("Crates", Some(env), None).unwrap();
+        let c: Vec<EntityId> = (0..4)
+            .map(|i| {
+                mesh(
+                    &mut core,
+                    &format!("Crate {i}"),
+                    Vec3::new(i as f32 * 1.5 - 2.0, 0.5, 0.0),
+                    Some(crates),
+                )
+            })
+            .collect();
+        let wall = mesh(&mut core, "Wall", Vec3::new(0.0, 0.5, -6.0), Some(env));
+        let world = &core.world;
+        // Clicks: top group, then one level at a time.
+        assert_eq!(pick_target(world, c[0], &[]), env);
+        assert_eq!(pick_target(world, c[0], &[env]), crates);
+        assert_eq!(pick_target(world, c[0], &[crates]), c[0]);
+        assert_eq!(pick_target(world, c[0], &[c[0]]), c[0]);
+        assert_eq!(
+            pick_target(world, wall, &[crates]),
+            env,
+            "other branch: top"
+        );
+        let cam = EditorCamera::default().desc();
+        let size = Vec2::new(800.0, 600.0);
+        let px = |p: Vec3| world_to_screen(&cam, p, size).unwrap();
+        let around = |ids: &[EntityId]| {
+            let pts: Vec<Vec2> = ids
+                .iter()
+                .map(|i| px(world.global_transform(*i).translation()))
+                .collect();
+            let lo = pts.iter().fold(Vec2::splat(f32::MAX), |a, p| a.min(*p)) - 6.0;
+            let hi = pts.iter().fold(Vec2::splat(f32::MIN), |a, p| a.max(*p)) + 6.0;
+            (lo, hi)
+        };
+        // Three crates in the box: the crates, not the whole level.
+        let (lo, hi) = around(&c[..3]);
+        assert_eq!(
+            box_select_targets(world, &cam, size, lo, hi, &[]),
+            c[..3].to_vec()
+        );
+        // All four crates: their folder.
+        let (lo, hi) = around(&c);
+        assert_eq!(
+            box_select_targets(world, &cam, size, lo, hi, &[]),
+            vec![crates]
+        );
+        // Everything: the level.
+        assert_eq!(
+            box_select_targets(world, &cam, size, Vec2::ZERO, size, &[]),
+            vec![env]
+        );
+        // With the level selected, a box around everything drills a level.
+        let drilled = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[env]);
+        assert_eq!(drilled, vec![crates, wall]);
     }
 
     #[test]
@@ -585,7 +831,7 @@ mod tests {
         .unwrap();
         let cam = EditorCamera::default().desc();
         let size = Vec2::new(800.0, 600.0);
-        assert!(!box_select_targets(&core.world, &cam, size, Vec2::ZERO, size).contains(&a));
+        assert!(!box_select_targets(&core.world, &cam, size, Vec2::ZERO, size, &[]).contains(&a));
     }
 
     #[test]
@@ -672,17 +918,6 @@ mod tests {
             core.place_prefab("prefabs/crate.prefab.ron", Vec3::NAN, Vec3::Y)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn orthographic_views_drop_the_fog() {
-        let mut s = SceneSettings::default();
-        s.environment.fog.enabled = false;
-        assert!(ortho_view_settings(&s).is_none());
-        s.environment.fog.enabled = true;
-        let flat = ortho_view_settings(&s).unwrap();
-        assert!(!flat.environment.fog.enabled);
-        assert_eq!(flat.gravity, s.gravity);
     }
 
     #[test]

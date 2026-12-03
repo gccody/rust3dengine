@@ -231,8 +231,9 @@ opposite) views (Alt+J/H/K, Alt+Shift+J/H/K; Alt+G back to perspective),
 views are saved per project in `.ember/viewport.ron`), `camera.frame` is F.
 `viewport.grid` sets the grid height, which is also where new objects land
 when nothing is under the cursor. `selection.box` selects through the editor
-camera exactly like dragging a box (whole models and blockout pieces, as a
-click selects them). `level.placement_point` and `level.place_prefab` are
+camera exactly like dragging a box (groups are selected whole only when all
+of their parts are inside; a selected group drills one level down, like
+clicking does). `level.placement_point` and `level.place_prefab` are
 the placement palette: the surface under a ray, rounded to the grid within
 the surface. `level.bounds` and `level.measure` answer what the dimension
 labels and the ruler (M) show.
@@ -404,7 +405,7 @@ ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "o
 | `camera.bookmark_clear` | `slot: int (1..=9)` | Forget a saved view. Returns `{cleared}`. |
 | `camera.bookmarks` | — | Every slot: `{bookmarks: [null \| {slot, focus, yaw, pitch, distance, ortho}]}` (index 0 is slot 1). |
 | `viewport.grid` | `height?: float (±10000)` | Get or set the grid height (also the plane objects are placed on when nothing is under the cursor). Saved per project. Returns `{height}`. |
-| `selection.box` | `min: [x,y], max: [x,y]` (viewport pixels), `viewport: [w,h], additive?: bool` | Box selection through the editor camera: every visible object whose origin projects into the rectangle, selected as a click would select it (whole models and blockout pieces). Returns `selection.get`. |
+| `selection.box` | `min: [x,y], max: [x,y]` (viewport pixels), `viewport: [w,h], additive?: bool` | Box selection through the editor camera: every visible object whose origin projects into the rectangle, selected as a click would select it given the current selection: a group (model, blockout piece, level folder) only when all its visible parts are inside, else the smallest groups or parts that are; with a group selected the box drills one level into it. Returns `selection.get`. |
 | `level.placement_point` | `origin: [x,y,z], direction: [x,y,z], snap?: float, exclude?: [int]` | Where the placement palette puts something along the ray: the nearest visible mesh, else the grid plane, else 10 m along the ray; `snap` rounds to the grid within the surface (the height on a floor is kept). Returns `{entity, point, normal, distance}`. |
 | `level.place_prefab` | `path: string, origin: [x,y,z], direction: [x,y,z], snap?: float` | Instantiate a linked prefab with its lowest point resting on `level.placement_point`, uniquely named. One undo step. Returns `{id, point}`. |
 | `level.bounds` | `ids?: [int]` (default: the selection) | World bounding box of the objects' visible meshes (objects without meshes count with their origin): `{min, max, size, center}`. |

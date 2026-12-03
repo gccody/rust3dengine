@@ -67,7 +67,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "selection.box",
         params: "min: [x,y], max: [x,y] (viewport pixels), viewport: [w,h], additive?: bool",
-        doc: "Box selection through the editor camera: selects every visible object whose origin projects into the rectangle, as a click would (an imported model or blockout piece is selected as a whole). `additive` keeps the current selection. Returns selection.get.",
+        doc: "Box selection through the editor camera: selects every visible object whose origin projects into the rectangle, as a click would given the current selection (an imported model, blockout piece or level folder is selected as a whole only when all of its visible parts are inside; with a group selected the box drills one level into it). `additive` keeps the current selection. Returns selection.get.",
     },
     MethodDoc {
         name: "level.placement_point",
@@ -294,7 +294,14 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             }
             let additive = opt_bool(p, "additive")?.unwrap_or(false);
             let cam = core.editor_camera.desc();
-            let hits = box_select_targets(core.active_world(), &cam, size, min, max);
+            let hits = box_select_targets(
+                core.active_world(),
+                &cam,
+                size,
+                min,
+                max,
+                core.selection.ids(),
+            );
             if !additive {
                 core.selection.clear();
             }

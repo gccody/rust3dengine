@@ -509,6 +509,32 @@ impl Command {
         self.shortcut().is_some_and(|s| s.modifiers.is_none())
     }
 
+    /// Commands that change the scene (and record an undo step): they wait
+    /// while another edit is open (a drag in progress).
+    pub fn edits_scene(self) -> bool {
+        matches!(
+            self,
+            Command::Undo
+                | Command::Redo
+                | Command::Cut
+                | Command::Paste
+                | Command::PasteAsChild
+                | Command::Duplicate
+                | Command::DuplicateArray
+                | Command::Delete
+                | Command::Group
+                | Command::AlignX
+                | Command::AlignY
+                | Command::AlignZ
+                | Command::DistributeX
+                | Command::DistributeZ
+                | Command::DropToFloor
+                | Command::PlayToggle
+                | Command::PlayFromHere
+                | Command::View(ViewCmd::PlaceActive)
+        )
+    }
+
     /// Debugger commands: their function keys also work while a text field
     /// (the script editor) has focus, and they leave their keys to other
     /// commands while disabled (F5 plays and F10 steps a frame unless a
@@ -766,8 +792,16 @@ pub fn handle_shortcuts(
                             | Command::Duplicate
                             | Command::DuplicateArray
                             | Command::ToggleMaximize
+                            // Alt+J types ∆ on macOS; Ctrl+1 in a script
+                            // must not overwrite a saved view.
+                            | Command::View(_)
                     ));
             if blocked_by_text || (flying && cmd.is_plain_key()) {
+                continue;
+            }
+            // A gizmo, handle or field drag has its undo step open: a
+            // second edit inside it would be recorded twice.
+            if core.is_editing() && cmd.edits_scene() {
                 continue;
             }
             if alternate && text_focus && shortcut.modifiers.is_none() {
@@ -1406,6 +1440,11 @@ pub fn create_preset(
     create_preset_at(core, ui, preset, parent, None);
 }
 
+/// Whether a Create preset is a blockout piece (always stands upright).
+pub fn is_blockout_preset(preset: &str) -> bool {
+    matches!(preset, "Wall" | "Platform" | "Ramp" | "Stairs" | "Pillar")
+}
+
 /// Creates a preset entity standing at `at` (the placement palette), or
 /// at the spawn point; selects it and returns it.
 pub fn create_preset_at(
@@ -1415,14 +1454,19 @@ pub fn create_preset_at(
     parent: Option<EntityId>,
     at: Option<Placement>,
 ) -> Option<EntityId> {
-    let at = at.unwrap_or_else(|| Placement {
-        ground: spawn_point_snapped(core, ui.prefs.snap_translate),
-        yaw: facing_yaw(&core.editor_camera),
+    let at = at.unwrap_or_else(|| {
+        Placement::upright(
+            spawn_point_snapped(core, ui.prefs.snap_translate),
+            facing_yaw(&core.editor_camera),
+        )
     });
-    if matches!(preset, "Wall" | "Platform" | "Ramp" | "Stairs" | "Pillar") {
+    if is_blockout_preset(preset) {
         return create_blockout(core, ui, preset, parent, at);
     }
     let ground = at.ground;
+    // Objects stand off the surface along its normal (on a wall, against
+    // the wall), lights a little further out.
+    let up = at.up();
     let prim = primitive_of(preset);
     // Rest primitives on the ground instead of half inside it.
     let lift = match prim {
@@ -1433,11 +1477,11 @@ pub fn create_preset_at(
     let pos = if matches!(preset, "Directional Light") {
         ground + Vec3::new(0.0, 6.0, 0.0)
     } else if matches!(preset, "Point Light") {
-        ground + Vec3::new(0.0, 2.0, 0.0)
+        ground + up * 2.0
     } else if matches!(preset, "Spot Light") {
-        ground + Vec3::new(0.0, 3.0, 0.0)
+        ground + up * 3.0
     } else {
-        ground + Vec3::Y * lift
+        ground + up * lift
     };
     let display = match preset {
         "Physics Cube" => "Crate",
@@ -1454,15 +1498,16 @@ pub fn create_preset_at(
         }
         if preset == "Trigger Zone" {
             t.scale = Vec3::splat(2.0);
-            t.translation.y = ground.y + 1.0;
+            t.translation = ground + up;
         }
         if preset == "Directional Light" {
             t = Transform::from_translation(pos)
                 .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
         }
         if preset == "Spot Light" {
-            // Shining straight down onto the spot it was placed at.
-            t.rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+            // Shining back onto the spot it was placed at (straight down on
+            // a floor); a spot light shines along its -Z.
+            t.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, -up);
         }
         w.insert(id, t)
             .map_err(|e| EditorError::Invalid(e.to_string()))?;
@@ -2399,5 +2444,63 @@ mod tests {
                 .windows(2)
                 .all(|w| count(&w[0].1.modifiers) >= count(&w[1].1.modifiers))
         );
+    }
+
+    #[test]
+    fn scene_shortcuts_wait_for_open_edits_and_view_keys_for_typing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let id = core.create_entity("Box", None, None).unwrap();
+        core.selection.set(Some(id));
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let edit_id = egui::Id::unique("field");
+        let frame = |core: &mut EditorCore, ui: &mut UiState, events, focus: bool| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |root| {
+                if focus {
+                    root.memory_mut(|m| m.request_focus(edit_id));
+                }
+                handle_shortcuts(root.ctx(), core, ui, false);
+            });
+            out.textures_delta.clear();
+        };
+        // Delete during an open drag edit does nothing; afterwards it works.
+        core.begin_edit("Move");
+        frame(
+            &mut core,
+            &mut ui,
+            vec![key(Key::Delete, Modifiers::NONE)],
+            false,
+        );
+        assert!(core.world.contains(id), "not deleted inside the drag");
+        core.end_edit();
+        // Ctrl+1 while typing does not save a view; without focus it does.
+        let save = vec![key(Key::Num1, Modifiers::COMMAND)];
+        frame(&mut core, &mut ui, vec![], true);
+        frame(&mut core, &mut ui, save.clone(), true);
+        assert!(core.viewport_state().bookmarks[0].is_none(), "typing");
+        ctx.memory_mut(|m| m.surrender_focus(edit_id));
+        frame(&mut core, &mut ui, save, false);
+        assert!(core.viewport_state().bookmarks[0].is_some());
+        frame(
+            &mut core,
+            &mut ui,
+            vec![key(Key::Delete, Modifiers::NONE)],
+            false,
+        );
+        assert!(!core.world.contains(id));
+        assert!(Command::View(ViewCmd::PlaceActive).edits_scene());
+        assert!(!Command::Save.edits_scene());
     }
 }

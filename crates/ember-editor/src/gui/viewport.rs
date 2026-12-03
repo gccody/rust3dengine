@@ -823,20 +823,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     {
         // "Create here" puts new objects on the right-clicked spot.
         ui.view_tools.menu_point = (!tool_busy)
-            .then(|| {
-                place_palette::placement_at(
-                    core,
-                    &cam,
-                    size,
-                    to_local(p),
-                    Some(ui.prefs.snap_translate),
-                )
-            })
-            .flatten()
-            .map(|h| place_palette::Placement {
-                ground: h.point,
-                yaw: commands::facing_yaw(&core.editor_camera),
-            });
+            .then(|| place_palette::placement_under(core, ui, &cam, size, to_local(p)))
+            .flatten();
         match hovered_icon {
             _ if tool_busy => {}
             Some(id) if !core.selection.contains(id) => core.selection.set(Some(id)),
@@ -1081,7 +1069,14 @@ fn box_select(
     if (a - b).abs().max_element() < 4.0 {
         return;
     }
-    let hits = crate::core::viewport::box_select_targets(core.active_world(), cam, size, a, b);
+    let hits = crate::core::viewport::box_select_targets(
+        core.active_world(),
+        cam,
+        size,
+        a,
+        b,
+        core.selection.ids(),
+    );
     if !m.additive {
         core.selection.clear();
     }

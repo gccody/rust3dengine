@@ -416,11 +416,40 @@ impl App {
             .map(|b| (b.min, b.max))
     }
 
-    /// World-space bounds of an entity subtree (meshes only).
+    /// World bounds of the whole selection from the renderer's mesh
+    /// bounds: each selected subtree's meshes, or its origin when it has
+    /// none (the same rule as [`EditorCore::world_bounds`], without
+    /// touching vertices).
+    fn selection_world_bounds(&mut self) -> Option<(Vec3, Vec3)> {
+        let roots = self.core.selection.roots(self.core.active_world());
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for root in roots {
+            let (a, b) = match self.subtree_bounds(root) {
+                Some(b) => b,
+                None => {
+                    let p = self
+                        .core
+                        .active_world()
+                        .global_transform(root)
+                        .translation();
+                    (p, p)
+                }
+            };
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+
+    /// World-space bounds of an entity subtree (active meshes only).
     fn subtree_bounds(&mut self, root: EntityId) -> Option<(Vec3, Vec3)> {
         let ids: Vec<EntityId> = {
             let w = self.core.active_world();
-            std::iter::once(root).chain(w.descendants(root)).collect()
+            std::iter::once(root)
+                .chain(w.descendants(root))
+                .filter(|id| w.is_active(*id))
+                .collect()
         };
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -808,20 +837,28 @@ impl App {
         // World bounds of the whole selection (orbit pivot, dimensions,
         // grid to selection), and the hierarchy / inspector following
         // selection changes.
-        self.ui.view_tools.selection_bounds =
-            if self.core.selection.is_empty() || self.core.is_playing() {
-                None
-            } else {
-                let ids = self.core.selection.ids().to_vec();
-                self.core.world_bounds(&ids)
-            };
+        // Only while something shows or uses them, from the renderer's
+        // cached mesh bounds, and recomputed only when the selection, its
+        // transforms or the history change.
+        let wanted = !self.core.selection.is_empty()
+            && !self.core.is_playing()
+            && (self.ui.view.dimensions || self.ui.prefs.orbit_selection);
+        self.ui.view_tools.selection_bounds = if wanted {
+            let key = view_tools::selection_key(&self.core);
+            let mut cache = self.ui.view_tools.bounds_cache;
+            let bounds = cache.get(key, || self.selection_world_bounds());
+            self.ui.view_tools.bounds_cache = cache;
+            bounds
+        } else {
+            self.ui.view_tools.bounds_cache.clear();
+            None
+        };
         view_tools::sync_selection(&self.core, &mut self.ui);
 
         // UI.
         let Some(gpu) = &mut self.gpu else { return };
         self.ui.viewport_texture = gpu.viewport.as_ref().map(|v| v.id);
         let raw = gpu.egui_state.take_egui_input(&gpu.window);
-        let ui_start = Instant::now();
         let core = &mut self.core;
         let ui_state = &mut self.ui;
         let thumbs = &mut self.thumbs;
@@ -903,10 +940,6 @@ impl App {
             } else {
                 self.core.editor_camera.desc()
             };
-            let flat = (!game_view && self.core.editor_camera.ortho)
-                .then(|| crate::core::viewport::ortho_view_settings(settings))
-                .flatten();
-            let settings = flat.as_ref().unwrap_or(settings);
             // HUD commands are in logical pixels; scale them to the view.
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
                 match (&self.core.play, game_view) {
@@ -1050,7 +1083,9 @@ impl App {
         self.ui.frame_parts = state::smooth_frame_parts(
             self.ui.frame_parts,
             [
-                scene_start.duration_since(ui_start),
+                // From the start of the frame: selection bounds, panel
+                // sync and the egui layout all count as editor UI work.
+                scene_start.duration_since(now),
                 present_start.duration_since(scene_start),
                 done.duration_since(present_start),
             ],

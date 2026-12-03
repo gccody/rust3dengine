@@ -448,13 +448,16 @@ a decomposed world matrix, so mirrored objects and children of
 non-uniformly scaled parents keep their orientation.
 
 **Scene view.** The editor camera (`ember_editor::camera`) is perspective
-or orthographic; orthographic axis views put the eye far behind the focus
-(so nothing in front of the focus is clipped) and size the view by the
-orbit distance, and they are drawn without fog for that reason. What the
+or orthographic; orthographic axis views keep the eye at the orbit
+position (shadow distance, LOD selection, fog and light importance all
+measure from it) and clip behind it with a negative near plane, which the
+renderer accepts for orthographic cameras, so nothing in front of the
+focus is cut off; the orbit distance sizes the view. What the
 scene view and automation share lives in `ember_editor::core::viewport`:
 axis views, saved views and the grid height (per project in
 `.ember/viewport.ron`, written atomically), what a click or a box selects
-(`pick_target`, so both pick group roots the same way), grid-snapped
+(`pick_target`: the top group first, then one level down per click; a box
+takes a group only when all its parts are inside), grid-snapped
 placement points and prefab placement resting on a surface, selection
 bounds and measurements; the `camera.*`, `viewport.grid`, `selection.box`
 and `level.place*`/`bounds`/`measure` RPC methods call these functions.

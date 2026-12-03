@@ -85,10 +85,12 @@ impl AxisView {
     }
 }
 
-/// How far behind the focus an orthographic view places its eye, so
-/// nothing in front of the focus is clipped by the near plane (an
-/// orthographic image does not change with the eye's distance).
-pub const ORTHO_BACKOFF: f32 = 2000.0;
+/// How far behind the eye an orthographic view still draws (its near plane
+/// is this far *behind* the eye, which reversed-Z orthographic projection
+/// allows) and how far beyond the focus it reaches. The eye itself stays at
+/// the orbit position so shadows, LOD selection, fog and light importance,
+/// which all measure from the camera position, behave as in perspective.
+pub const ORTHO_DEPTH: f32 = 1000.0;
 
 /// An orbit camera around a focus point.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,7 +160,7 @@ impl EditorCamera {
     /// Near plane scaled with distance for depth precision.
     pub fn near(&self) -> f32 {
         if self.ortho {
-            return 0.05;
+            return -ORTHO_DEPTH;
         }
         (self.distance * 0.005).clamp(0.01, 1.0)
     }
@@ -166,7 +168,7 @@ impl EditorCamera {
     /// Far plane.
     pub fn far(&self) -> f32 {
         if self.ortho {
-            return self.distance + 2.0 * ORTHO_BACKOFF;
+            return self.distance + ORTHO_DEPTH;
         }
         (self.distance * 50.0).max(1000.0)
     }
@@ -178,15 +180,11 @@ impl EditorCamera {
         self.distance * (self.fov_y_degrees.to_radians() * 0.5).tan()
     }
 
-    /// Where the renderer's eye is: the orbit position, or for an
-    /// orthographic view a point [`ORTHO_BACKOFF`] further back along the
-    /// view direction.
+    /// Where the renderer's eye is: the orbit position in both projections
+    /// (orthographic views clip behind it with a negative near plane, see
+    /// [`ORTHO_DEPTH`]).
     pub fn eye(&self) -> Vec3 {
-        if self.ortho {
-            self.focus + self.rotation() * Vec3::new(0.0, 0.0, self.distance + ORTHO_BACKOFF)
-        } else {
-            self.position()
-        }
+        self.position()
     }
 
     /// Renderer camera description.
@@ -278,12 +276,15 @@ impl EditorCamera {
         self.focus = eye + self.forward() * self.distance;
     }
 
-    /// Places the camera at `eye` looking along `rotation`'s forward axis.
+    /// Places the camera at `eye` looking along `rotation`'s forward axis,
+    /// in perspective (looking through a game camera or a light shows what
+    /// it sees, not a flat layout view).
     pub fn look_from(&mut self, eye: Vec3, rotation: Quat) {
         let fwd = (rotation * Vec3::NEG_Z).normalize_or_zero();
         if fwd == Vec3::ZERO || !eye.is_finite() {
             return;
         }
+        self.ortho = false;
         self.yaw = (-fwd.x).atan2(-fwd.z);
         self.pitch = (-fwd.y)
             .clamp(-1.0, 1.0)
@@ -426,9 +427,11 @@ mod tests {
     #[test]
     fn look_from_matches_rotation() {
         let mut c = EditorCamera::default();
+        c.set_axis_view(AxisView::Top, true);
         let rot = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.3);
         let eye = Vec3::new(3.0, 2.0, 1.0);
         c.look_from(eye, rot);
+        assert!(!c.ortho, "looking through a camera is perspective");
         assert!(c.position().abs_diff_eq(eye, 1e-3));
         assert!(c.forward().abs_diff_eq(rot * Vec3::NEG_Z, 1e-4));
         c.look_from(Vec3::splat(f32::NAN), rot);
@@ -546,9 +549,13 @@ mod tests {
         assert_eq!(d.ortho_half_height, Some(c.ortho_half_height()));
         let ortho = world_to_screen(&d, p, size).unwrap();
         assert!(persp.abs_diff_eq(ortho, 0.5), "{persp} vs {ortho}");
-        // The eye sits far behind the focus so nothing in front is clipped,
-        // and rays are parallel to the view direction.
-        assert!((d.position - c.focus).length() > ORTHO_BACKOFF);
+        // The eye stays at the orbit position (shadows, LOD and fog measure
+        // from it); the near plane lies behind it so nothing in front of
+        // the focus is clipped, and rays are parallel to the view direction.
+        assert!((d.position - c.position()).length() < 1e-4);
+        assert!(d.near < -c.distance);
+        let (behind, _) = screen_ray(&d, size * 0.5, size);
+        assert!((behind - c.position()).dot(c.forward()) < -c.distance);
         let (o1, d1) = screen_ray(&d, Vec2::new(10.0, 10.0), size);
         let (o2, d2) = screen_ray(&d, Vec2::new(700.0, 500.0), size);
         assert!(d1.abs_diff_eq(d2, 1e-4));
@@ -559,7 +566,9 @@ mod tests {
         let f0 = c.focus;
         c.pan(Vec2::new(100.0, 0.0), 600.0);
         assert!(((c.focus - f0).length() - 100.0 * wpp).abs() < 1e-4);
-        assert!(c.near() > 0.0 && c.far() > c.distance + ORTHO_BACKOFF);
+        assert!(c.near() < 0.0 && c.far() > c.distance + ORTHO_DEPTH * 0.5);
+        c.ortho = false;
+        assert!(c.near() > 0.0);
     }
 
     #[test]

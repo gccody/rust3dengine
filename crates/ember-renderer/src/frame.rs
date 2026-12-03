@@ -297,7 +297,10 @@ pub struct CameraDesc {
     pub position: Vec3,
     /// Vertical field of view in radians (perspective cameras).
     pub fov_y_radians: f32,
-    /// Near clip distance (> 0).
+    /// Near clip distance (> 0). Orthographic cameras may use a negative
+    /// near plane to also draw what lies behind the eye (an editor top view
+    /// keeps its eye at the orbit position, so lighting distances stay
+    /// right, yet must not clip tall objects).
     pub near: f32,
     /// Far clip distance (> near).
     pub far: f32,
@@ -361,15 +364,17 @@ impl CameraDesc {
     /// Near/far/fov sanitized so projection math never produces NaN or infinities.
     #[must_use]
     pub(crate) fn sanitized(&self) -> (f32, f32, f32) {
-        let near = if self.near.is_finite() && self.near > 1e-4 {
+        let ortho = self.ortho_half_height.is_some();
+        let near = if self.near.is_finite() && (self.near > 1e-4 || (ortho && self.near > -1e7)) {
             self.near
         } else {
             1e-4
         };
-        let far = if self.far.is_finite() && self.far > near * 1.001 {
+        let span = near.abs().max(1e-4);
+        let far = if self.far.is_finite() && self.far > near + span * 1e-3 {
             self.far
         } else {
-            near * 1000.0
+            near + span * 999.0
         };
         let fov = if self.fov_y_radians.is_finite() {
             self.fov_y_radians.clamp(0.01, 3.1)
@@ -818,6 +823,25 @@ mod tests {
         };
         assert_eq!(ortho.ortho_half_extent(), Some(1.0));
         assert!(ortho.projection(f32::NAN).is_finite());
+        // Orthographic cameras keep a negative near plane (they draw what
+        // is behind the eye); perspective ones never do.
+        let behind = CameraDesc {
+            near: -50.0,
+            far: 100.0,
+            ortho_half_height: Some(5.0),
+            ..cam
+        };
+        assert_eq!(behind.sanitized().0, -50.0);
+        let p = behind.projection(1.0);
+        let z = |d: f32| p.project_point3(Vec3::new(0.0, 0.0, -d)).z;
+        assert!((z(-50.0) - 1.0).abs() < 1e-5 && z(100.0).abs() < 1e-5);
+        assert!(z(-10.0) > z(0.0) && z(0.0) > z(10.0), "reversed Z");
+        let persp = CameraDesc {
+            near: -50.0,
+            far: 100.0,
+            ..cam
+        };
+        assert!(persp.sanitized().0 > 0.0);
     }
 
     #[test]

@@ -33,6 +33,31 @@ pub struct Placement {
     pub ground: Vec3,
     /// Rotation about +Y in radians (blockout pieces rise along local +Z).
     pub yaw: f32,
+    /// The surface normal at `ground` (+Y on the grid). Objects stand off
+    /// the surface along it (a cube placed on a wall sits against the
+    /// wall); blockout pieces always stand upright.
+    pub normal: Vec3,
+}
+
+impl Placement {
+    /// A placement on level ground.
+    pub fn upright(ground: Vec3, yaw: f32) -> Self {
+        Self {
+            ground,
+            yaw,
+            normal: Vec3::Y,
+        }
+    }
+
+    /// The normal as a unit vector (+Y when degenerate).
+    pub fn up(&self) -> Vec3 {
+        let n = self.normal.normalize_or_zero();
+        if n == Vec3::ZERO || !n.is_finite() {
+            Vec3::Y
+        } else {
+            n
+        }
+    }
 }
 
 /// One entry of the palette.
@@ -124,6 +149,25 @@ pub fn placement_at(
     core.placement_point(o, d, snap, &[]).ok()
 }
 
+/// Where "Create here" (the scene view's right-click menu) puts a new
+/// object for a click at `cursor`: the surface under it, on the grid when
+/// the palette places on the grid ([`placement_snap`]), facing away from
+/// the camera.
+pub fn placement_under(
+    core: &mut EditorCore,
+    ui: &UiState,
+    cam: &CameraDesc,
+    viewport: Vec2,
+    cursor: Vec2,
+) -> Option<Placement> {
+    let hit = placement_at(core, cam, viewport, cursor, placement_snap(ui))?;
+    Some(Placement {
+        ground: hit.point,
+        yaw: facing_yaw(&core.editor_camera),
+        normal: hit.normal,
+    })
+}
+
 /// Places `item` on `hit`: presets stand on the point facing away from the
 /// camera, prefabs rest on the surface. Selects and returns the new object
 /// (one undo step); errors go to the status bar.
@@ -142,6 +186,7 @@ pub fn place(
             let at = Placement {
                 ground: hit.point,
                 yaw: facing_yaw(&core.editor_camera),
+                normal: hit.normal,
             };
             commands::create_preset_at(core, ui, name, None, Some(at))?
         }
@@ -253,8 +298,35 @@ pub fn draw_ghost(
     let Some(hit) = placement_at(core, cam, size, local, placement_snap(ui)) else {
         return;
     };
-    let yaw = facing_yaw(&core.editor_camera);
-    let corners = footprint_corners(hit.point + Vec3::Y * 0.01, item.footprint(), yaw);
+    let (center, size, yaw, normal) = match item {
+        PaletteItem::Preset(name) => {
+            // Blockout pieces stand upright; other presets follow the surface.
+            let n = if commands::is_blockout_preset(name) {
+                Vec3::Y
+            } else {
+                Placement {
+                    ground: hit.point,
+                    yaw: 0.0,
+                    normal: hit.normal,
+                }
+                .up()
+            };
+            (
+                hit.point,
+                item.footprint(),
+                facing_yaw(&core.editor_camera),
+                n,
+            )
+        }
+        PaletteItem::Prefab(path) => {
+            // Prefabs keep their own orientation: their real extent, flat.
+            let (lo, hi) = prefab_extent_cached(core, ui, path);
+            let c = (lo + hi) * 0.5;
+            let size = Vec2::new(hi.x - lo.x, hi.z - lo.z).max(Vec2::splat(0.2));
+            (hit.point + Vec3::new(c.x, 0.0, c.z), size, 0.0, Vec3::Y)
+        }
+    };
+    let corners = footprint_corners(center + normal * 0.01, size, yaw, normal);
     let to_screen = |q: Vec3| {
         world_to_screen(cam, q, size).map(|s| Pos2::new(s.x + rect.min.x, s.y + rect.min.y))
     };
@@ -289,9 +361,16 @@ pub fn draw_ghost(
 }
 
 /// The four corners of a `size` (X × Z) footprint centred on `center`,
-/// turned by `yaw`; the last two are the +Z edge.
-pub fn footprint_corners(center: Vec3, size: Vec2, yaw: f32) -> [Vec3; 4] {
-    let r = Quat::from_rotation_y(yaw);
+/// turned by `yaw` and tilted so its up follows `normal` (it lies flat on
+/// the surface); the last two are the +Z edge.
+pub fn footprint_corners(center: Vec3, size: Vec2, yaw: f32, normal: Vec3) -> [Vec3; 4] {
+    let n = normal.normalize_or_zero();
+    let tilt = if n == Vec3::ZERO || !n.is_finite() {
+        Quat::IDENTITY
+    } else {
+        Quat::from_rotation_arc(Vec3::Y, n)
+    };
+    let r = tilt * Quat::from_rotation_y(yaw);
     let h = size * 0.5;
     [
         center + r * Vec3::new(-h.x, 0.0, -h.y),
@@ -299,6 +378,21 @@ pub fn footprint_corners(center: Vec3, size: Vec2, yaw: f32) -> [Vec3; 4] {
         center + r * Vec3::new(h.x, 0.0, h.y),
         center + r * Vec3::new(-h.x, 0.0, h.y),
     ]
+}
+
+/// A prefab's extent for the ghost, measured once per armed prefab.
+fn prefab_extent_cached(core: &mut EditorCore, ui: &UiState, path: &str) -> (Vec3, Vec3) {
+    let mut cache = ui.view_tools.prefab_extent.borrow_mut();
+    if let Some((p, e)) = cache.as_ref()
+        && p == path
+    {
+        return *e;
+    }
+    let e = core
+        .prefab_extent(path)
+        .unwrap_or((Vec3::splat(-0.5), Vec3::splat(0.5)));
+    *cache = Some((path.to_string(), e));
+    e
 }
 
 /// The strip along the bottom of the scene view.
@@ -522,11 +616,123 @@ mod tests {
     }
 
     #[test]
+    fn presets_placed_on_a_wall_stand_off_it_along_its_normal() {
+        let (_d, mut core) = project();
+        let mut ui = UiState::default();
+        let wall = SurfaceHit {
+            entity: None,
+            point: Vec3::new(5.0, 1.5, 0.0),
+            normal: Vec3::X,
+            distance: 1.0,
+        };
+        let cube = place(&mut core, &mut ui, &PaletteItem::Preset("Cube"), &wall).unwrap();
+        let p = core.world.global_transform(cube).translation();
+        assert!(
+            p.abs_diff_eq(Vec3::new(5.5, 1.5, 0.0), 1e-4),
+            "against the wall, not inside it: {p}"
+        );
+        let spot = place(
+            &mut core,
+            &mut ui,
+            &PaletteItem::Preset("Spot Light"),
+            &wall,
+        )
+        .unwrap();
+        let t = *core
+            .world
+            .get::<ember_runtime::core::Transform>(spot)
+            .unwrap();
+        assert!(t.translation.abs_diff_eq(Vec3::new(8.0, 1.5, 0.0), 1e-4));
+        assert!(
+            (t.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_X, 1e-4),
+            "shines back at the spot"
+        );
+        // On the floor a cube still rests on top.
+        let floor = place(
+            &mut core,
+            &mut ui,
+            &PaletteItem::Preset("Cube"),
+            &ground_hit(Vec3::new(0.0, 0.0, 4.0)),
+        )
+        .unwrap();
+        let p = core.world.global_transform(floor).translation();
+        assert!(p.abs_diff_eq(Vec3::new(0.0, 0.5, 4.0), 1e-4), "{p}");
+    }
+
+    #[test]
+    fn the_prefab_ghost_uses_the_prefab_size() {
+        let (_d, mut core) = project();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        let id = core
+            .create_entity(
+                "Bench",
+                None,
+                Some(ember_runtime::core::Transform {
+                    scale: Vec3::new(3.0, 0.5, 1.0),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(
+                id,
+                ember_runtime::core::MeshRenderer::primitive(
+                    ember_runtime::core::Primitive::Cube,
+                    ember_runtime::core::Material::default(),
+                ),
+            )
+            .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+        let path = core.create_prefab(id, "prefabs/bench.prefab.ron").unwrap();
+        let ui = UiState::default();
+        let (lo, hi) = prefab_extent_cached(&mut core, &ui, &path);
+        assert!(
+            (hi - lo).abs_diff_eq(Vec3::new(3.0, 0.5, 1.0), 1e-3),
+            "{lo} {hi}"
+        );
+        // Cached per path.
+        assert_eq!(
+            ui.view_tools
+                .prefab_extent
+                .borrow()
+                .as_ref()
+                .map(|(p, _)| p.clone()),
+            Some(path)
+        );
+    }
+
+    #[test]
+    fn create_here_follows_the_palette_grid_setting() {
+        let (_d, mut core) = project();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        core.editor_camera
+            .set_axis_view(crate::camera::AxisView::Top, true);
+        let cam = core.editor_camera.desc();
+        let size = Vec2::new(800.0, 600.0);
+        let off = world_to_screen(&cam, Vec3::new(1.3, 0.0, 0.0), size).unwrap();
+        let mut ui = UiState::default();
+        ui.prefs.snap_translate = 1.0;
+        let snapped = placement_under(&mut core, &ui, &cam, size, off).unwrap();
+        assert!((snapped.ground.x - 1.0).abs() < 1e-4, "{}", snapped.ground);
+        ui.view_tools.palette_free = true;
+        let free = placement_under(&mut core, &ui, &cam, size, off).unwrap();
+        assert!((free.ground.x - 1.3).abs() < 1e-3, "{}", free.ground);
+    }
+
+    #[test]
     fn footprints_turn_with_the_yaw() {
-        let c = footprint_corners(Vec3::ZERO, Vec2::new(4.0, 2.0), 0.0);
+        let c = footprint_corners(Vec3::ZERO, Vec2::new(4.0, 2.0), 0.0, Vec3::Y);
         assert_eq!(c[2], Vec3::new(2.0, 0.0, 1.0));
-        let turned =
-            footprint_corners(Vec3::ZERO, Vec2::new(4.0, 2.0), std::f32::consts::FRAC_PI_2);
+        // On a wall facing +X the footprint stands in the wall's plane.
+        let wall = footprint_corners(Vec3::new(3.0, 1.0, 0.0), Vec2::ONE, 0.0, Vec3::X);
+        assert!(wall.iter().all(|p| (p.x - 3.0).abs() < 1e-5), "{wall:?}");
+        let turned = footprint_corners(
+            Vec3::ZERO,
+            Vec2::new(4.0, 2.0),
+            std::f32::consts::FRAC_PI_2,
+            Vec3::Y,
+        );
         assert!(
             turned[2].abs_diff_eq(Vec3::new(1.0, 0.0, -2.0), 1e-5),
             "{}",
