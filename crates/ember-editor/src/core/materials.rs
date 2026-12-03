@@ -17,9 +17,7 @@ use std::time::SystemTime;
 use ember_runtime::core::assets::{AssetSource, normalize_path, resolve_relative};
 use ember_runtime::core::lookdev::{self, TextureTransforms, UvTransform};
 use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
-use ember_runtime::renderer::gltf_import::{
-    GltfMaterial, ParseOptions, parse_gltf, parse_gltf_with_options,
-};
+use ember_runtime::renderer::gltf_import::{GltfMaterial, parse_gltf};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -391,19 +389,15 @@ impl EditorCore {
             .assets
             .read(&model)
             .map_err(|e| invalid(e.to_string()))?;
-        let assets = self.assets.clone();
-        let loader = |uri: &str| -> Option<Vec<u8>> {
-            let p = resolve_relative(&model, uri).ok()?;
-            assets.read(&p).ok()
-        };
-        let scene = parse_gltf_with_options(
-            &bytes,
-            &loader,
-            ParseOptions {
-                decode_textures: false,
-            },
+        // Parsed with the model's import settings, so the per-node slots cover generated
+        // level-of-detail nodes too.
+        let scene = ember_runtime::asset_import::parse_model(
+            self.assets.as_ref(),
+            &model,
+            ember_runtime::asset_import::ModelDetail::Layout,
         )
-        .map_err(|e| invalid(format!("{model}: {e}")))?;
+        .map_err(invalid)?
+        .scene;
         let slots = gltf_texture_slots(&bytes);
         Ok(ModelMaterials {
             names: scene

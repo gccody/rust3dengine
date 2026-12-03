@@ -532,9 +532,17 @@ functions and every operation is a `gui::commands` command.
 dropped on the window, `asset.import`) copies outside files into the
 project; a `.gltf` brings the buffers and images it references (unsafe URIs
 are skipped). Models keep *import settings* next to them
-(`<model>.import.ron`: scale, up axis, extracted materials), which every
-later placement applies to the instance root and its primitives; they move
-and are deleted with the model and are hidden in the asset browser.
+(`<model>.import.ron`: scale, up axis, extracted materials and generated
+colliders, which every later placement applies to the instance; normals,
+tangents, optimisation and generated levels of detail, which every load
+applies), and textures keep theirs too (`<image>.import.ron`: colour space,
+largest size, mipmaps). The settings types live in
+`ember_core::import_settings` and `ember_runtime::asset_import` applies them
+wherever assets load (renderer cache, asynchronous loader, layouts, clip
+libraries, physics meshes, previews), so all of them agree; the files move
+and are deleted with their asset and are hidden in the asset browser. The
+inspector shows an image's settings, sizes and previews (HDRI panoramas, LUT
+before/after) when it is clicked (`gui::texture_ui`).
 Extraction writes a model's materials as `.material.ron` assets (embedded
 textures as PNG files) and assigns them as per-primitive `material_slots`.
 `EditorCore::effective_materials` resolves what each primitive renders with

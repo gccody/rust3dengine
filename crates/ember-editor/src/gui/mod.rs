@@ -51,6 +51,7 @@ pub mod script_editor;
 pub mod search_panel;
 pub mod shader_ui;
 pub mod state;
+pub mod texture_ui;
 pub mod theme;
 #[cfg(test)]
 mod tutorial_tests;

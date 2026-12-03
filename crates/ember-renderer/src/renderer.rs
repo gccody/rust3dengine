@@ -29,7 +29,7 @@ use crate::frame::{FrameDesc, MaterialKey, MaterialParams, MeshHandle, TextureHa
 use crate::gltf_import::{GltfAnimation, GltfMaterial, GltfSkin, parse_gltf};
 use crate::gpu_util::{self, GpuTexture, MipGenerator};
 use crate::ibl::{Environment, EnvironmentOptions, IblGenerator};
-use crate::image_data::{ProceduralSky, RgbaF32Image, decode_hdr, decode_rgba8};
+use crate::image_data::{ProceduralSky, Rgba8Image, RgbaF32Image, decode_hdr, decode_rgba8};
 use crate::lut::ColorLut;
 use crate::mesh::{Aabb, MeshData, SkinVertex};
 use crate::pipelines::{Pipelines, Samplers};
@@ -38,6 +38,7 @@ use crate::shadow::MAX_CASCADES;
 use crate::targets::{
     Readback, ShadowAtlas, ShadowMap, TargetBuffers, Targets, bind_group, bind_group_with,
 };
+use crate::texture_options::TextureOptions;
 
 use crate::uniforms::{
     BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex,
@@ -837,8 +838,38 @@ impl Renderer {
         bytes: &[u8],
         srgb: bool,
     ) -> Result<TextureHandle, RenderError> {
+        self.create_texture_from_bytes_with(ctx, bytes, &TextureOptions::new(srgb))
+    }
+
+    /// Decodes a PNG/JPEG and uploads it with `options` (colour space, largest edge,
+    /// mipmaps; see [`TextureOptions`]).
+    pub fn create_texture_from_bytes_with(
+        &mut self,
+        ctx: &GpuContext,
+        bytes: &[u8],
+        options: &TextureOptions,
+    ) -> Result<TextureHandle, RenderError> {
         let image = decode_rgba8(bytes)?;
-        self.create_texture_rgba8(ctx, image.width, image.height, &image.pixels, srgb)
+        self.create_texture_image_with(ctx, image, options)
+    }
+
+    /// Uploads a decoded image with `options`, downscaling it first when it is larger than
+    /// [`TextureOptions::max_size`] (see [`crate::texture_options::fit_image`]).
+    pub fn create_texture_image_with(
+        &mut self,
+        ctx: &GpuContext,
+        image: Rgba8Image,
+        options: &TextureOptions,
+    ) -> Result<TextureHandle, RenderError> {
+        let image = crate::texture_options::fit_image(image, options);
+        self.upload_texture(
+            ctx,
+            image.width,
+            image.height,
+            &image.pixels,
+            options.srgb,
+            options.mipmaps,
+        )
     }
 
     /// Uploads tightly packed RGBA8 pixels with a full mip chain.
@@ -850,6 +881,18 @@ impl Renderer {
         pixels: &[u8],
         srgb: bool,
     ) -> Result<TextureHandle, RenderError> {
+        self.upload_texture(ctx, width, height, pixels, srgb, true)
+    }
+
+    fn upload_texture(
+        &mut self,
+        ctx: &GpuContext,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        srgb: bool,
+        mipmaps: bool,
+    ) -> Result<TextureHandle, RenderError> {
         let texture = gpu_util::upload_rgba8(
             &ctx.device,
             &ctx.queue,
@@ -858,6 +901,7 @@ impl Renderer {
             height,
             pixels,
             srgb,
+            mipmaps,
             "user texture",
         )?;
         let (index, generation) = self.textures.insert(texture);

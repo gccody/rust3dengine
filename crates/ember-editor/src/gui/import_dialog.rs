@@ -19,8 +19,8 @@ use super::state::{Dialog, UiState};
 use super::theme::PALETTE;
 use super::widgets;
 use crate::core::{
-    EditorCore, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelImportSettings, UpAxis,
-    is_model_path,
+    CollisionImport, EditorCore, ImportOptions, ImportReport, MAX_IMPORT_FILES,
+    ModelImportSettings, NormalsImport, TangentsImport, UpAxis, is_model_path,
 };
 
 /// Entries listed per folder at most by the browser.
@@ -434,6 +434,24 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
     }
 }
 
+/// What generated levels of detail keep, e.g. "LOD1 50% · LOD2 25% of the triangles".
+pub fn lod_summary(count: u32, reduction: f32) -> String {
+    let (lo, hi) = ModelImportSettings::LOD_REDUCTION_RANGE;
+    let r = if reduction.is_finite() {
+        reduction.clamp(lo, hi)
+    } else {
+        0.5
+    };
+    let levels: Vec<String> = (1..=count.min(4))
+        .map(|i| format!("LOD{i} {:.0}%", r.powi(i as i32) * 100.0))
+        .collect();
+    if levels.is_empty() {
+        "No generated levels".to_string()
+    } else {
+        format!("{} of the triangles", levels.join(" · "))
+    }
+}
+
 /// State of the Import settings dialog of one model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportSettingsDialog {
@@ -508,9 +526,102 @@ pub fn show_settings(
                     d.settings.materials.clear();
                 }
             });
+            let mut collision = CollisionImport::ALL
+                .iter()
+                .position(|c| *c == d.settings.collision)
+                .unwrap_or(0);
+            let names: Vec<&str> = CollisionImport::ALL.iter().map(|c| c.label()).collect();
+            if widgets::combo_row(
+                u,
+                "Collision",
+                ("settings_collision", 0u64),
+                &mut collision,
+                &names,
+            ) {
+                d.settings.collision = CollisionImport::ALL[collision];
+            }
             widgets::hint(
                 u,
-                "Applies to instances placed from now on; existing instances keep their transform.",
+                "Placement: applies to instances placed from now on; existing instances keep their transform and colliders.",
+            );
+            u.add_space(6.0);
+            u.label(RichText::new("Geometry").strong());
+            let mut normals = NormalsImport::ALL
+                .iter()
+                .position(|n| *n == d.settings.normals)
+                .unwrap_or(0);
+            let names: Vec<&str> = NormalsImport::ALL.iter().map(|n| n.label()).collect();
+            if widgets::combo_row(
+                u,
+                "Normals",
+                ("settings_normals", 0u64),
+                &mut normals,
+                &names,
+            ) {
+                d.settings.normals = NormalsImport::ALL[normals];
+            }
+            if d.settings.normals == NormalsImport::Smooth {
+                widgets::row_with_tip(
+                    u,
+                    "Smoothing angle",
+                    Some("Faces meeting at a sharper angle keep a hard edge (degrees)."),
+                    |u| {
+                        u.add(
+                            widgets::slider(&mut d.settings.smoothing_angle, 0.0..=180.0)
+                                .suffix("°"),
+                        )
+                    },
+                );
+            }
+            let mut generate = d.settings.tangents == TangentsImport::Generate;
+            if widgets::bool_row(u, "Generate tangents", &mut generate) {
+                d.settings.tangents = if generate {
+                    TangentsImport::Generate
+                } else {
+                    TangentsImport::Import
+                };
+            }
+            widgets::row_with_tip(
+                u,
+                "Optimize meshes",
+                Some(
+                    "Merge duplicate vertices, drop degenerate triangles and reorder for the GPU's vertex cache.",
+                ),
+                |u| u.checkbox(&mut d.settings.optimize, ""),
+            );
+            let mut lods = d.settings.lod_count as usize;
+            let lod_names = ["None", "1 level", "2 levels", "3 levels", "4 levels"];
+            if widgets::combo_row(
+                u,
+                "Generate LODs",
+                ("settings_lods", 0u64),
+                &mut lods,
+                &lod_names,
+            ) {
+                d.settings.lod_count = lods as u32;
+            }
+            if d.settings.lod_count > 0 {
+                let (lo, hi) = ModelImportSettings::LOD_REDUCTION_RANGE;
+                widgets::row_with_tip(
+                    u,
+                    "Triangles per level",
+                    Some("Each level keeps this share of the previous level's triangles."),
+                    |u| {
+                        let mut pct = d.settings.lod_reduction * 100.0;
+                        let r =
+                            u.add(widgets::slider(&mut pct, lo * 100.0..=hi * 100.0).suffix("%"));
+                        d.settings.lod_reduction = pct / 100.0;
+                        r
+                    },
+                );
+                widgets::hint(
+                    u,
+                    &lod_summary(d.settings.lod_count, d.settings.lod_reduction),
+                );
+            }
+            widgets::hint(
+                u,
+                "Geometry: applies every time the model loads, so placed instances update too (new levels of detail need the model placed again).",
             );
             buttons(u, "Save", true)
         },
@@ -580,6 +691,17 @@ mod tests {
         assert_eq!(o.dest_dir.as_deref(), Some("art/props"));
         assert_eq!(o.up_axis, UpAxis::Z);
         assert!(o.extract_materials);
+    }
+
+    #[test]
+    fn lod_summaries_list_each_level() {
+        assert_eq!(lod_summary(0, 0.5), "No generated levels");
+        assert_eq!(lod_summary(2, 0.5), "LOD1 50% · LOD2 25% of the triangles");
+        assert_eq!(
+            lod_summary(9, f32::NAN),
+            "LOD1 50% · LOD2 25% · LOD3 12% · LOD4 6% of the triangles"
+        );
+        assert!(lod_summary(1, 5.0).starts_with("LOD1 90%"));
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod lights;
 pub mod lut;
 pub mod math;
 pub mod mesh;
+pub mod mesh_process;
 pub mod particles;
 mod pipelines;
 mod pool;
@@ -41,6 +42,7 @@ pub mod samples;
 pub mod settings;
 pub mod shadow;
 mod targets;
+pub mod texture_options;
 mod uniforms;
 
 pub use context::{GpuContext, SurfaceFrame, WindowSurface};
@@ -50,6 +52,7 @@ pub use ibl::EnvironmentOptions;
 pub use image_data::ProceduralSky;
 pub use lut::ColorLut;
 pub use renderer::{ImportedModel, ImportedNode, MAX_DECALS, Renderer, srgb_to_linear};
+pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
 /// Re-export of the wgpu version the renderer is built against.
 pub use wgpu;

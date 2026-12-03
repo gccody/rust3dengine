@@ -18,15 +18,19 @@ use std::time::SystemTime;
 use ember_runtime::animation::{
     ClipLibrary, apply_pose, load_library, rest_pose, sample_clip_pose, seek, snapshot,
 };
-use ember_runtime::core::assets::normalize_path;
+use ember_runtime::core::assets::{AssetSource, normalize_path};
+use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::import_settings::{CollisionImport, settings_path};
 use ember_runtime::core::{Animator, EntityId, Transform};
-use ember_runtime::render::{instantiate_model, load_model_nodes};
+use ember_runtime::render::{ModelLayout, instantiate_model, load_model_nodes};
 use serde_json::{Value, json};
 
 use super::{EditorCore, EditorError, EditorResult, invalid};
 
-/// File identity used to invalidate a cached library.
-type FileStamp = (u64, Option<SystemTime>);
+/// File identity used to invalidate a cached library: the model's size and modification
+/// time, and the modification time of its import settings (generated levels of detail add
+/// nodes).
+type FileStamp = (u64, Option<SystemTime>, Option<SystemTime>);
 
 /// Editor-side preview state (see the module docs).
 #[derive(Debug, Default)]
@@ -39,12 +43,13 @@ pub(crate) struct PreviewState {
 impl EditorCore {
     /// The clip library of `path`, cached until the file changes.
     fn preview_library(&self, path: &str) -> EditorResult<Arc<ClipLibrary>> {
-        let stamp: FileStamp = self
+        let (size, modified) = self
             .assets
             .full_path(path)
             .ok()
             .and_then(|p| std::fs::metadata(p).ok())
             .map_or((0, None), |m| (m.len(), m.modified().ok()));
+        let stamp: FileStamp = (size, modified, self.assets.modified(&settings_path(path)));
         if let Some((cached, library)) = self.animation_preview.libraries.borrow().get(path)
             && *cached == stamp
             && stamp.1.is_some()
@@ -130,6 +135,9 @@ impl EditorCore {
                         mr.material_slots = s.clone();
                     }
                 }
+            }
+            if settings.collision != CollisionImport::None {
+                add_model_colliders(w, root, &path, &layout, settings.collision)?;
             }
             if let Some(p) = parent {
                 w.set_parent(root, Some(p))
@@ -253,4 +261,71 @@ impl EditorCore {
             })),
         }
     }
+}
+
+/// Adds the generated colliders of a model's import settings to a newly placed instance
+/// (`root` and its descendants): one per entity drawing a mesh node of `path`. Skinned
+/// meshes get none (their shape follows the animation, a collider would not), and neither
+/// do entities that already have a collider.
+fn add_model_colliders(
+    w: &mut ember_runtime::core::World,
+    root: EntityId,
+    path: &str,
+    layout: &ModelLayout,
+    collision: CollisionImport,
+) -> EditorResult<()> {
+    use ember_runtime::core::physics::{MeshCollider, MeshColliderShape};
+    use ember_runtime::core::{Collider, ColliderShape, MeshRenderer, MeshSource, Skin};
+
+    let mut ids = vec![root];
+    ids.extend(w.descendants(root));
+    ids.sort();
+    for id in ids {
+        let node = match w.get::<MeshRenderer>(id).map(|m| m.mesh.clone()) {
+            Some(MeshSource::Gltf { path: p, node }) if p == path => node,
+            _ => continue,
+        };
+        if w.has::<Skin>(id) || w.has::<Collider>(id) || w.has::<MeshCollider>(id) {
+            continue;
+        }
+        let mesh = MeshSource::Gltf {
+            path: path.to_string(),
+            node,
+        };
+        match collision {
+            CollisionImport::None => {}
+            CollisionImport::Box => {
+                let Some((min, max)) = layout.nodes.get(node).and_then(|n| n.bounds) else {
+                    continue;
+                };
+                // Flat meshes (a ground plane) still get a thin box.
+                let half = ((max - min) * 0.5).max(Vec3::splat(0.005));
+                let collider = Collider {
+                    shape: ColliderShape::Box { half_extents: half },
+                    offset: (min + max) * 0.5,
+                    ..Collider::default()
+                };
+                w.insert(id, collider).map_err(|e| invalid(e.to_string()))?;
+            }
+            CollisionImport::ConvexHull => {
+                w.insert(
+                    id,
+                    MeshCollider {
+                        shape: MeshColliderShape::ConvexHull { mesh },
+                    },
+                )
+                .map_err(|e| invalid(e.to_string()))?;
+            }
+            CollisionImport::Mesh => {
+                w.insert(
+                    id,
+                    MeshCollider {
+                        shape: MeshColliderShape::TriMesh { mesh },
+                    },
+                )
+                .map_err(|e| invalid(e.to_string()))?;
+            }
+        }
+    }
+    Ok(())
 }

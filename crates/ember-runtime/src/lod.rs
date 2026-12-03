@@ -151,6 +151,7 @@ mod tests {
             transform: Transform::default(),
             has_mesh,
             skin: None,
+            bounds: None,
         }
     }
 

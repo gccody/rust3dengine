@@ -572,6 +572,8 @@ pub struct UiState {
     pub previews: super::previews::Previews,
     /// The material asset the inspector shows instead of the entity selection.
     pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
+    /// The image, HDRI or LUT the inspector shows instead of the entity selection.
+    pub texture_asset: Option<super::texture_ui::TextureAssetView>,
 }
 
 /// Console filters.
@@ -718,6 +720,7 @@ impl Default for UiState {
             doc_viewer: None,
             previews: Default::default(),
             material_asset: None,
+            texture_asset: None,
         }
     }
 }

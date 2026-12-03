@@ -386,7 +386,9 @@ impl MipGenerator {
     }
 }
 
-/// Uploads RGBA8 pixels into a new mipmapped texture (mips generated on the GPU).
+/// Uploads RGBA8 pixels into a new texture, with a mip chain generated on the GPU when
+/// `mipmaps` is set (otherwise a single level).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn upload_rgba8(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -395,6 +397,7 @@ pub(crate) fn upload_rgba8(
     height: u32,
     pixels: &[u8],
     srgb: bool,
+    mipmaps: bool,
     label: &str,
 ) -> Result<GpuTexture, RenderError> {
     if width == 0 || height == 0 {
@@ -420,7 +423,7 @@ pub(crate) fn upload_rgba8(
     } else {
         wgpu::TextureFormat::Rgba8Unorm
     };
-    let mips = mip_count(width, height);
+    let mips = if mipmaps { mip_count(width, height) } else { 1 };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
