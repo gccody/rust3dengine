@@ -18,6 +18,14 @@
 //! is, how big it is, anything left to do before sharing it) with buttons
 //! to open the folder and, for this computer's system, to play the game
 //! right away — testers otherwise hunted for the folder in a file manager.
+//! The page says what to send to friends and makes the zip to send
+//! ([`ember_runtime::export_zip`], on a background thread).
+//!
+//! The dialog opens on this computer's system (a remembered Windows target
+//! confused Linux users), and each system gets its own folder,
+//! `<project>-build/<system>`: exports for different systems used to land
+//! in one folder, mixing a Windows `.exe`, a Linux executable and one shared
+//! `.pak` that friends then received together.
 //!
 //! All decisions live on [`ExportDialog`] so they are unit-tested; the
 //! drawing code only reads them. Probing the toolchain spawns `rustup`,
@@ -26,18 +34,20 @@
 //! dialog stays responsive and shows the last known answer meanwhile.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use egui::{RichText, Ui};
 use ember_runtime::build_info::format_size;
 use ember_runtime::export::{ExportReport, ExportTarget};
 use ember_runtime::export_targets::{self, TargetStatus, Toolchain, ToolchainProbe};
+use ember_runtime::export_zip::{ZipReport, default_zip_path, zip_export};
 
 use super::dialogs::{buttons, modal};
 use super::icons;
 use super::state::{Dialog, Prefs, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::{EditorCore, export_summary, identifier_message};
+use crate::core::{EditorCore, export_summary};
 
 /// What a finished export left behind, for the result page.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,29 +61,105 @@ pub struct ExportOutcome {
     pub executable: PathBuf,
     /// The game runs on this computer (exported for its system).
     pub playable_here: bool,
-    /// Good to know, nothing to do (a newly fixed save name, what Escape
-    /// does in the game).
+    /// Good to know, nothing to do (what Escape does in the game; the new
+    /// save name is only logged to the console, it asks nothing of a
+    /// beginner).
     pub info: Vec<String>,
     /// Things to act on before sharing: player warnings, signing and
     /// permission advice.
     pub notes: Vec<String>,
+    /// How to share the game, in one sentence.
+    pub share: String,
+    /// The export, for zipping it.
+    pub report: ExportReport,
+    /// Where "Create .zip" writes the zip.
+    pub zip_path: PathBuf,
+    /// The zip being made or made.
+    pub zip: Option<ZipJob>,
+    /// The finished zip was announced in the console.
+    pub zip_reported: bool,
+}
+
+/// Zips an export on a background thread (a debug player is hundreds of
+/// megabytes; the dialog stays responsive meanwhile).
+#[derive(Clone, Debug)]
+pub struct ZipJob {
+    slot: Arc<OnceLock<Result<ZipReport, String>>>,
+}
+
+impl ZipJob {
+    /// Starts zipping `report` into `path`. If no thread can be spawned it
+    /// runs here.
+    pub fn start(report: ExportReport, path: PathBuf) -> ZipJob {
+        let slot = Arc::new(OnceLock::new());
+        let worker = Arc::clone(&slot);
+        let run = move || zip_export(&report, &path).map_err(|e| e.to_string());
+        let job = std::thread::Builder::new()
+            .name("export-zip".into())
+            .spawn(move || {
+                let _ = worker.set(run());
+            });
+        if let Err(e) = job {
+            let _ = slot.set(Err(format!("cannot start zipping: {e}")));
+        }
+        ZipJob { slot }
+    }
+
+    /// The result once zipping has finished.
+    pub fn result(&self) -> Option<&Result<ZipReport, String>> {
+        self.slot.get()
+    }
+}
+
+impl PartialEq for ZipJob {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+    }
+}
+
+/// What to tell people about sharing an export.
+pub fn share_text(report: &ExportReport, zip: &Path) -> String {
+    let zip_name = zip
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match report.target {
+        ExportTarget::MacOs => format!(
+            "To share the game, send your friends the app zipped: \"Create .zip\" makes {zip_name}; they unzip it and open the app."
+        ),
+        t => {
+            let exe = report
+                .executable
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!(
+                "To share the game, send your friends this whole folder, zipped: \"Create .zip\" makes {zip_name}. They unzip it on {} and start {exe}.",
+                t.label()
+            )
+        }
+    }
 }
 
 impl ExportOutcome {
     /// The result page for `report`, exported into `out_dir`.
     pub fn from_report(report: &ExportReport, out_dir: &Path) -> ExportOutcome {
+        let zip_path = default_zip_path(report, out_dir);
         ExportOutcome {
             summary: export_summary(report),
             folder: out_dir.to_path_buf(),
             executable: report.executable.clone(),
             playable_here: Some(report.target) == ExportTarget::host(),
-            info: report
-                .identifier_assigned
-                .iter()
-                .map(|id| identifier_message(id))
-                .chain(std::iter::once(report.escape.clone()))
+            info: (!report.escape.is_empty())
+                .then(|| report.escape.clone())
+                .into_iter()
                 .collect(),
             notes: report.notes.clone(),
+            share: share_text(report, &zip_path),
+            report: report.clone(),
+            zip_path,
+            zip: None,
+            zip_reported: false,
         }
     }
 }
@@ -83,6 +169,9 @@ impl ExportOutcome {
 pub struct ExportDialog {
     /// Output folder (text field).
     pub out_dir: String,
+    /// The folder each system's export goes into a subfolder of
+    /// (`<project>-build`).
+    pub base_dir: String,
     /// The operating system to export for.
     pub target: ExportTarget,
     /// Player path chosen by the user (text field); empty means "find one".
@@ -100,24 +189,29 @@ pub struct ExportDialog {
 }
 
 impl ExportDialog {
-    /// Opens the dialog on the target used last (or this system), with the
-    /// player remembered for it, and starts probing the toolchain in the
-    /// background (the last known answer is used until it finishes).
-    pub fn open(out_dir: String, prefs: &Prefs) -> Self {
+    /// Opens the dialog on this computer's system (the target used last
+    /// when the editor runs on a system it cannot export for), exporting
+    /// into `<base_dir>/<system>` with the player remembered for it, and
+    /// starts probing the toolchain in the background (the last known
+    /// answer is used until it finishes).
+    pub fn open(base_dir: String, prefs: &Prefs) -> Self {
         let known = Toolchain::last_known().unwrap_or_default();
-        let mut d = Self::with_toolchain(out_dir, prefs, known);
+        let mut d = Self::with_toolchain(base_dir, prefs, known);
         d.probe = Some(ToolchainProbe::start());
         d
     }
 
     /// [`ExportDialog::open`] with a given toolchain (tests).
-    pub fn with_toolchain(out_dir: String, prefs: &Prefs, toolchain: Toolchain) -> Self {
-        let target = prefs
-            .export_target
-            .as_deref()
-            .and_then(ExportTarget::from_name)
-            .or_else(ExportTarget::host)
+    pub fn with_toolchain(base_dir: String, prefs: &Prefs, toolchain: Toolchain) -> Self {
+        let target = ExportTarget::host()
+            .or_else(|| {
+                prefs
+                    .export_target
+                    .as_deref()
+                    .and_then(ExportTarget::from_name)
+            })
             .unwrap_or(ExportTarget::Windows);
+        let out_dir = target_dir(&base_dir, target);
         let player = remembered_player(prefs, target);
         let status = export_targets::target_status(
             target,
@@ -127,6 +221,7 @@ impl ExportDialog {
         );
         Self {
             out_dir,
+            base_dir,
             target,
             player,
             toolchain,
@@ -177,10 +272,14 @@ impl ExportDialog {
         );
     }
 
-    /// Switches to `target`, restoring the player remembered for it.
+    /// Switches to `target`, restoring the player remembered for it. The
+    /// output folder follows the target unless the user typed another one.
     pub fn set_target(&mut self, target: ExportTarget, prefs: &Prefs) {
         if target == self.target {
             return;
+        }
+        if self.out_dir.trim() == target_dir(&self.base_dir, self.target) {
+            self.out_dir = target_dir(&self.base_dir, target);
         }
         self.target = target;
         self.player = remembered_player(prefs, target);
@@ -238,6 +337,16 @@ impl ExportDialog {
             Path::new(self.out_dir.trim()),
         ));
     }
+}
+
+/// The default output folder for `target`: a subfolder of `base` named
+/// after the system (empty when there is no base).
+pub fn target_dir(base: &str, target: ExportTarget) -> String {
+    let base = base.trim();
+    if base.is_empty() {
+        return String::new();
+    }
+    Path::new(base).join(target.name()).display().to_string()
 }
 
 fn configured(text: &str) -> Option<PathBuf> {
@@ -315,11 +424,23 @@ fn play_command(executable: &Path) -> std::io::Result<std::process::Command> {
 enum ResultAction {
     OpenFolder,
     Play,
+    Zip,
+    ShowZip,
     Close,
 }
 
 /// Draws the result page; returns whether the dialog stays open.
-fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &ExportOutcome) -> bool {
+fn show_result(
+    ctx: &egui::Context,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    outcome: &mut ExportOutcome,
+) -> bool {
+    report_zip(core, ui, outcome);
+    let zip_state = outcome.zip.as_ref().map(|j| j.result().cloned());
+    if let Some(None) = zip_state {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     let (action, esc) = modal(
         ctx,
         "export-done",
@@ -338,9 +459,43 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &ExportOutcome) -
             for note in &outcome.notes {
                 warning_line(u, note);
             }
+            u.add_space(6.0);
+            u.horizontal_top(|u| {
+                u.label(RichText::new(icons::PACKAGE).color(PALETTE.accent));
+                rich_line(u, &outcome.share);
+            });
+            match &zip_state {
+                Some(None) => {
+                    u.horizontal(|u| {
+                        u.spinner();
+                        u.label(RichText::new("Creating the zip…").color(PALETTE.text_dim));
+                    });
+                }
+                Some(Some(Ok(z))) => {
+                    u.label(
+                        RichText::new(format!(
+                            "{}  Created {} ({})",
+                            icons::CHECK_CIRCLE,
+                            z.path.display(),
+                            format_size(z.bytes)
+                        ))
+                        .color(PALETTE.success),
+                    );
+                }
+                Some(Some(Err(e))) => {
+                    u.label(
+                        RichText::new(format!(
+                            "{}  Could not create the zip: {e}",
+                            icons::WARNING_CIRCLE
+                        ))
+                        .color(PALETTE.error),
+                    );
+                }
+                None => {}
+            }
             u.add_space(10.0);
             let mut action = None;
-            u.horizontal(|u| {
+            u.horizontal_wrapped(|u| {
                 if widgets::icon_text_button(u, icons::FOLDER_OPEN, "Open Folder").clicked() {
                     action = Some(ResultAction::OpenFolder);
                 }
@@ -348,6 +503,28 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &ExportOutcome) -
                     && widgets::icon_text_button(u, icons::PLAY, "Play").clicked()
                 {
                     action = Some(ResultAction::Play);
+                }
+                match &zip_state {
+                    Some(Some(Ok(_))) => {
+                        if widgets::icon_text_button(u, icons::FOLDER_OPEN, "Show Zip")
+                            .on_hover_text(outcome.zip_path.display().to_string())
+                            .clicked()
+                        {
+                            action = Some(ResultAction::ShowZip);
+                        }
+                    }
+                    Some(None) => {}
+                    _ => {
+                        if widgets::icon_text_button(u, icons::PACKAGE, "Create .zip")
+                            .on_hover_text(format!(
+                                "Zip the game into {}",
+                                outcome.zip_path.display()
+                            ))
+                            .clicked()
+                        {
+                            action = Some(ResultAction::Zip);
+                        }
+                    }
                 }
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Min), |u| {
                     if widgets::primary_button(u, "Close").clicked() {
@@ -375,15 +552,59 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &ExportOutcome) -
             }
             true
         }
+        Some(ResultAction::Zip) => {
+            outcome.zip = Some(ZipJob::start(
+                outcome.report.clone(),
+                outcome.zip_path.clone(),
+            ));
+            outcome.zip_reported = false;
+            true
+        }
+        Some(ResultAction::ShowZip) => {
+            let dir = outcome
+                .zip_path
+                .parent()
+                .map_or_else(|| outcome.folder.clone(), Path::to_path_buf);
+            if let Err(e) = super::commands::open_external(&dir.display().to_string()) {
+                ui.error(format!("Cannot open {}: {e}", dir.display()));
+            }
+            true
+        }
         Some(ResultAction::Close) => false,
         None => !esc,
     }
 }
 
+/// Tells the console and the status bar when a zip has finished (once).
+fn report_zip(core: &mut EditorCore, ui: &mut UiState, outcome: &mut ExportOutcome) {
+    if outcome.zip_reported {
+        return;
+    }
+    let Some(result) = outcome.zip.as_ref().and_then(ZipJob::result) else {
+        return;
+    };
+    match result {
+        Ok(z) => {
+            let msg = format!(
+                "Created {} ({}); send this file to share the game",
+                z.path.display(),
+                format_size(z.bytes)
+            );
+            core.log.info("editor", msg.clone());
+            ui.status(msg);
+        }
+        Err(e) => {
+            core.log.warn("export", format!("zip failed: {e}"));
+            ui.error(format!("Could not create the zip: {e}"));
+        }
+    }
+    outcome.zip_reported = true;
+}
+
 /// Draws the dialog and runs the export when confirmed.
 pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d: ExportDialog) {
-    if let Some(outcome) = &d.result {
-        if show_result(ctx, ui, outcome) {
+    if let Some(outcome) = &mut d.result {
+        if show_result(ctx, core, ui, outcome) {
             ui.dialog = Some(Dialog::Export(Box::new(d)));
         } else {
             ui.dialog = None;
@@ -562,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn opens_on_the_remembered_target_and_player() {
+    fn opens_on_this_system_and_remembers_players() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("game.exe");
         std::fs::write(&exe, pe()).unwrap();
@@ -571,8 +792,14 @@ mod tests {
             ..Prefs::default()
         };
         prefs.export_players.insert("windows".into(), exe.clone());
-        let d = ExportDialog::with_toolchain("out".into(), &prefs, no_tools());
-        assert_eq!(d.target, ExportTarget::Windows);
+        let mut d = ExportDialog::with_toolchain("out".into(), &prefs, no_tools());
+        // The last export was for Windows, but the dialog starts on this
+        // computer's system.
+        assert_eq!(
+            d.target,
+            ExportTarget::host().unwrap_or(ExportTarget::Windows)
+        );
+        d.set_target(ExportTarget::Windows, &prefs);
         assert_eq!(d.configured_player(), Some(exe.clone()));
         assert!(d.status.ready(), "{:?}", d.status);
         assert_eq!(d.status.player, Some(exe));
@@ -589,6 +816,23 @@ mod tests {
             ExportTarget::host().or(Some(ExportTarget::Windows))
         );
         assert!(d.player.is_empty());
+    }
+
+    #[test]
+    fn each_system_exports_into_its_own_folder() {
+        let base = Path::new("/games/coinrun-build");
+        let prefs = Prefs::default();
+        let mut d = ExportDialog::with_toolchain(base.display().to_string(), &prefs, no_tools());
+        assert_eq!(d.out_dir, base.join(d.target.name()).display().to_string());
+        d.set_target(ExportTarget::Windows, &prefs);
+        assert_eq!(d.out_dir, base.join("windows").display().to_string());
+        d.set_target(ExportTarget::MacOs, &prefs);
+        assert_eq!(d.out_dir, base.join("macos").display().to_string());
+        // A folder the user typed stays.
+        d.out_dir = "/tmp/my-build".into();
+        d.set_target(ExportTarget::Linux, &prefs);
+        assert_eq!(d.out_dir, "/tmp/my-build");
+        assert_eq!(target_dir("  ", ExportTarget::Linux), "");
     }
 
     #[test]
@@ -772,8 +1016,8 @@ mod tests {
 
     #[test]
     fn a_finished_export_shows_its_result_page() {
-        let mut d =
-            ExportDialog::with_toolchain(" /out/game ".into(), &Prefs::default(), no_tools());
+        let mut d = ExportDialog::with_toolchain("/out".into(), &Prefs::default(), no_tools());
+        d.out_dir = " /out/game ".into();
         d.error = Some("earlier failure".into());
         d.finish(&report(ExportTarget::Windows, Path::new("/out/game")));
         assert_eq!(d.error, None);
@@ -784,10 +1028,19 @@ mod tests {
             "{}",
             r.summary
         );
-        assert_eq!(r.info.len(), 2);
-        assert!(r.info[0].contains("\"space-game\""), "{:?}", r.info);
-        assert!(r.info[1].contains("pause menu"), "{:?}", r.info);
+        // The new save name is the console's business, not the page's.
+        assert_eq!(r.info.len(), 1, "{:?}", r.info);
+        assert!(r.info[0].contains("pause menu"), "{:?}", r.info);
         assert_eq!(r.notes, vec!["a note".to_string()]);
+        assert_eq!(r.zip_path, PathBuf::from("/out/space-game-windows.zip"));
+        assert!(
+            r.share.contains("send your friends this whole folder")
+                && r.share.contains("space-game-windows.zip")
+                && r.share.contains("space-game.exe"),
+            "{}",
+            r.share
+        );
+        assert!(r.zip.is_none());
         assert_eq!(
             r.playable_here,
             ExportTarget::host() == Some(ExportTarget::Windows)
@@ -799,6 +1052,48 @@ mod tests {
         };
         let r = ExportOutcome::from_report(&mac, Path::new("/out/game"));
         assert_eq!(r.folder, PathBuf::from("/out/game"));
+    }
+
+    #[test]
+    fn the_result_page_zips_the_game_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("linux");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut r = report(ExportTarget::Linux, &out);
+        r.executable = out.join("space-game");
+        std::fs::write(&r.executable, b"player").unwrap();
+        std::fs::write(&r.bundle, b"assets").unwrap();
+        let outcome = ExportOutcome::from_report(&r, &out);
+        assert_eq!(outcome.zip_path, dir.path().join("space-game-linux.zip"));
+        assert!(outcome.share.contains("on Linux"), "{}", outcome.share);
+        let job = ZipJob::start(r.clone(), outcome.zip_path.clone());
+        let start = std::time::Instant::now();
+        let done = loop {
+            if let Some(res) = job.result() {
+                break res.clone();
+            }
+            assert!(start.elapsed().as_secs() < 60, "zip never finished");
+            std::thread::yield_now();
+        };
+        let z = done.unwrap();
+        assert_eq!(z.files, 2);
+        assert!(outcome.zip_path.is_file());
+        // A failure comes back as a message.
+        std::fs::remove_file(&r.bundle).unwrap();
+        let job = ZipJob::start(r, dir.path().join("x.zip"));
+        let err = loop {
+            if let Some(res) = job.result() {
+                break res.clone();
+            }
+            std::thread::yield_now();
+        };
+        assert!(err.unwrap_err().contains("space-game.pak"));
+        let mac = ExportReport {
+            package: PathBuf::from("/out/game/space-game.app"),
+            ..report(ExportTarget::MacOs, Path::new("/out/game"))
+        };
+        let text = share_text(&mac, Path::new("/out/space-game-macos.zip"));
+        assert!(text.contains("open the app"), "{text}");
     }
 
     #[test]

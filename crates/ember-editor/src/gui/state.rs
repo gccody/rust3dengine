@@ -229,6 +229,10 @@ pub struct ScriptDoc {
     /// The user moved through the completion list with the arrow keys, so
     /// Enter accepts the highlighted item (otherwise Enter is a newline).
     pub completion_nav: bool,
+    /// Indentation the editor inserted after Enter and the user has not
+    /// touched yet: indentation they type there replaces it (see
+    /// [`super::code_input`]).
+    pub auto_indent: Option<super::code_input::AutoIndent>,
     /// Breakpoints as shown for `last_checked` (the buffer, unsaved edits
     /// included). The saved breakpoints stay relative to the file on disk;
     /// these follow the buffer's edits and become the saved ones on save.

@@ -13,6 +13,7 @@ use ember_runtime::core::project::{ProjectManifest, create_project};
 use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
 use ember_runtime::core::{EntityId, Name, OutsideRefs, Transform, World};
 use ember_runtime::export::{ExportOptions, ExportReport, ExportTarget, export_game};
+use ember_runtime::export_zip::{ZipReport, default_zip_path, zip_export};
 use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
@@ -164,6 +165,9 @@ pub struct EditorCore {
     prefabs: PrefabCache,
     /// The prefab open for editing (the scene waits inside).
     prefab_mode: Option<prefabs::PrefabMode>,
+    /// Where the viewport camera was when each prefab was last closed (this
+    /// session), so reopening one shows it as it was left.
+    prefab_views: BTreeMap<String, EditorCamera>,
     /// The open scene file's leading comments (kept when saving).
     scene_header: String,
     /// Script debugger settings saved with the project (breakpoints...).
@@ -248,6 +252,7 @@ impl EditorCore {
             level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
             prefab_mode: None,
+            prefab_views: Default::default(),
             scene_header: String::new(),
             debug: DebugSettings::default(),
             debug_pauses: 0,
@@ -1680,6 +1685,22 @@ impl EditorCore {
             self.log.warn("export", note.clone());
         }
         Ok(report)
+    }
+
+    /// Zips the game `report` describes (exported into `out_dir`) for
+    /// sharing, next to `out_dir` (see `ember_runtime::export_zip`).
+    pub fn zip_export(&mut self, report: &ExportReport, out_dir: &Path) -> EditorResult<ZipReport> {
+        let path = default_zip_path(report, out_dir);
+        let z = zip_export(report, &path).map_err(|e| EditorError::Io(e.to_string()))?;
+        self.log.info(
+            "editor",
+            format!(
+                "Created {} ({}); send this file to share the game",
+                z.path.display(),
+                ember_runtime::build_info::format_size(z.bytes)
+            ),
+        );
+        Ok(z)
     }
 }
 

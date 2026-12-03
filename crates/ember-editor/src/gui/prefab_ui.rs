@@ -511,9 +511,14 @@ pub fn open(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         ui.error("Save or close the open prefab first");
         return;
     }
+    // A prefab opened before shows the view it was left with; a new one is
+    // framed. Closing it returns to the scene's view (see `core::prefabs`).
+    let remembered = core.has_prefab_view(path);
     let r = core.open_prefab(path);
     if let Some(root) = ui.report(r, |_| format!("Editing prefab {path}")) {
-        ui.actions.push(super::state::Action::FrameSelection);
+        if !remembered {
+            ui.actions.push(super::state::Action::FrameSelection);
+        }
         super::hierarchy::reveal(core.active_world(), ui, root);
     }
 }
@@ -670,6 +675,40 @@ mod tests {
         assert!(core.prefab_mode().is_none());
         assert_eq!(core.scene_path, scene);
         assert!(commands::Command::PlayToggle.enabled(&core));
+    }
+
+    #[test]
+    fn coming_back_from_a_prefab_keeps_the_scene_view() {
+        use super::super::state::Action;
+        let (_dir, mut core, mut ui, _id) = project_with_instance();
+        let scene_view = crate::camera::EditorCamera {
+            focus: glam::Vec3::new(25.0, 0.0, 8.0),
+            distance: 40.0,
+            ..Default::default()
+        };
+        core.editor_camera = scene_view;
+        open(&mut core, &mut ui, "prefabs/crate.prefab.ron");
+        assert!(
+            ui.actions
+                .iter()
+                .any(|a| matches!(a, Action::FrameSelection)),
+            "a prefab opened the first time is framed"
+        );
+        ui.actions.clear();
+        core.editor_camera.distance = 2.5;
+        let prefab_view = core.editor_camera;
+        close(&mut core, &mut ui, false);
+        assert_eq!(core.editor_camera, scene_view);
+        // Reopened: its own view again, not framed anew.
+        open(&mut core, &mut ui, "prefabs/crate.prefab.ron");
+        assert_eq!(core.editor_camera, prefab_view);
+        assert!(
+            !ui.actions
+                .iter()
+                .any(|a| matches!(a, Action::FrameSelection))
+        );
+        close(&mut core, &mut ui, false);
+        assert_eq!(core.editor_camera, scene_view);
     }
 
     #[test]

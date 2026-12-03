@@ -47,6 +47,14 @@ tab; typing `.` after a value lists what that value has (`len` on arrays,
 **Tab** always takes the highlighted entry; **Enter** takes it when you have
 typed the start of a longer name (`ret` → `return`) or picked it with the
 arrow keys, and is a plain new line when the word is already complete.
+A new line starts at the indentation of the one above (one step further
+after `{`); if you type your own indentation there (spaces or Tab) it
+replaces that, so code typed from this tutorial keeps its shape, and a `}`
+on such a line moves back a step. Pasted code keeps its indentation, moved
+as a block to where you paste it. **Tab** and **Shift+Tab** indent or
+outdent the selected lines. Code blocks in the documentation window have a
+**Copy** button, and Spark examples a **New script** button that puts the
+example in a new script and opens it.
 Prefer VS Code, Rider or another editor? **File → Preferences → External
 script editor** opens scripts there instead (double-click in Assets, console
 errors, the inspector's script button).
@@ -456,8 +464,11 @@ next.
   with the same name are listed first) and **Unpack**.
 * **File → Export Game…** builds a standalone game that runs without the
   editor: an executable plus a `.pak` file with your assets (on macOS, one
-  `.app` bundle). Choose the **Target** — Windows, macOS or Linux — and an
-  output folder, then click **Export**.
+  `.app` bundle). Choose the **Target** — Windows, macOS or Linux; the
+  dialog starts on the system you are using — and click **Export**. Each
+  system gets its own output folder next to the project,
+  `<project>-build/linux`, `<project>-build/windows`, …, so exports for
+  different systems never mix.
 
 Every target needs an `ember-player` built for that system. Editors
 downloaded as a package (built with `tools/build_dist.py`) bring players
@@ -487,8 +498,12 @@ same sources as the editor wins, and a stale one (say, an old
 
 When the export is done the dialog shows where the game is, its size and
 anything left to do, with **Open Folder** and, for the system the editor
-runs on, **Play**. From the command line:
-`ember-editor export --project my_game --out dist/my_game --target windows`.
+runs on, **Play**. To share the game, send your friends the whole folder,
+zipped: **Create .zip** writes `<game>-<system>.zip` next to the folder
+(for example `my_game-build/my-game-windows.zip`), with the executable
+permission Linux and macOS need recorded inside, whichever system you
+export on. They unzip it and start the game. From the command line:
+`ember-editor export --project my_game --out dist/my_game --target windows --zip`.
 
 **Escape in your game.** Exported games pause on Escape with a small
 Resume / Quit menu, so players can always leave, unless your scripts use
@@ -514,8 +529,9 @@ share the game:
   Anyway**. Shipping without any warning needs an Apple Developer ID and
   notarization.
 * **Exporting on Windows for Linux or macOS loses the "executable"
-  permission** (Windows does not record it). Zip the export on Linux, macOS
-  or WSL after `chmod +x my-game` (for macOS:
+  permission** in the folder (Windows does not record it). Share the zip
+  from **Create .zip** (or `--zip`), which records it; otherwise zip the
+  export on Linux, macOS or WSL after `chmod +x my-game` (for macOS:
   `chmod +x my-game.app/Contents/MacOS/my-game`), or tell players to run
   that command once.
 

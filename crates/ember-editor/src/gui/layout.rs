@@ -783,7 +783,9 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     {
         ui.hierarchy.dragging = None;
     }
-    super::doc_viewer::show(&ctx, ui);
+    if let Some(code) = super::doc_viewer::show(&ctx, ui) {
+        super::doc_viewer::new_script(core, ui, &code);
+    }
     dialogs::show(&ctx, core, ui);
     dialogs::palette(&ctx, core, ui);
     toasts(&ctx, ui);

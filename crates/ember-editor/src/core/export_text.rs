@@ -13,7 +13,7 @@ use ember_runtime::export::ExportReport;
 /// `ember_runtime::export`).
 pub fn identifier_message(id: &str) -> String {
     format!(
-        "Your game now has a permanent save name, \"{id}\" (stored as `identifier` in ember.project.ron). Players keep their saves and settings even if you rename the game later."
+        "Players' saved progress and settings are kept under the name \"{id}\" from now on, so they are not lost if you rename the game later."
     )
 }
 
@@ -40,6 +40,8 @@ mod tests {
         assert!(m.contains("\"space-game\""), "{m}");
         assert!(m.contains("rename"), "{m}");
         assert!(!m.contains("save identifier set"), "{m}");
+        // No file formats or field names for beginners.
+        assert!(!m.contains("identifier") && !m.contains(".ron"), "{m}");
         let report = ExportReport {
             target: ExportTarget::Windows,
             package: PathBuf::from("/out/game"),

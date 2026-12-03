@@ -1696,9 +1696,18 @@ fn agent_exports_for_windows_and_macos() {
         let r = call(
             &mut c,
             "export.game",
-            json!({"out_dir": win_out, "target": "windows", "player": win}),
+            json!({"out_dir": win_out, "target": "windows", "player": win, "zip": true}),
         );
         assert_eq!(r["target"], "windows");
+        // Zipped for sharing next to the output folder.
+        let zip = std::path::PathBuf::from(r["zip"]["path"].as_str().unwrap());
+        assert_eq!(zip.parent(), Some(out_dir.as_path()));
+        assert!(zip.to_string_lossy().ends_with("-windows.zip"), "{r}");
+        assert_eq!(r["zip"]["files"], 2);
+        assert_eq!(
+            r["zip"]["bytes"].as_u64(),
+            Some(std::fs::metadata(&zip).unwrap().len())
+        );
         assert_eq!(r["executable_bytes"], 128);
         assert!(r["identifier_assigned"].is_string(), "first export: {r}");
         assert!(

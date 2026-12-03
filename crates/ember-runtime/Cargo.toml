@@ -35,6 +35,7 @@ thiserror.workspace = true
 pollster.workspace = true
 gilrs.workspace = true
 memchr.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
