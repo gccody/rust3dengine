@@ -131,7 +131,7 @@ strip parsing).
 | 3 | SSAO | `R8Unorm` raw | 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
 | 3b | SSAO blur | `R8Unorm` ×2 | Separable 7-tap bilateral Gaussian (horizontal then vertical) weighted by linear-depth and normal similarity, so noise disappears without bleeding across silhouettes or creases. With SSAO disabled the target is cleared to 1 |
 | 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*) |
-| 4a | Particles and trails | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth bound read-only (attachment and sampled) | Billboards and trail strips in one pass, interleaved back to front. With MSAA they draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased; the soft fade reads each pixel's farthest depth sample. Without MSAA the depth attachment is read-only, which lets the pass sample it too (see *Particles*). Skipped when there are no particle or trail draws and in the overdraw view |
+| 4a | Particles and trails | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth as a load/store attachment (never written: the pipelines have depth writes off) | A fullscreen pass first copies the scene depth into an `R32Float` image (each pixel's farthest sample with MSAA) for the soft fade, so the particle pass never samples its own depth attachment. Billboards and trail strips then draw in one pass, interleaved back to front. With MSAA they draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased (see *Particles*). Skipped when there are no particle or trail draws and in the overdraw view |
 | 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
 | 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
 | 5b | Depth of field | `R16Float` near-blur tiles (1/16 size) ×2, full-resolution `Rgba16Float`; all allocated on first use | Only when the view's depth of field is enabled, the camera is perspective and the view is not a data debug view (see *Depth of field*). Three passes: near-field tile maximum, tile dilation, gather. Tonemapping then reads this image instead of the forward result; bloom is built from the sharp image |
@@ -473,10 +473,12 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
   skipped by the data debug views (normals, roughness, ...); the overdraw view ignores them.
 - **Soft particles.** With `ParticleBatch::soft_distance > 0` (clamped to
   `MAX_SOFT_DISTANCE`), each fragment fades with `smoothstep(0, 1, (scene depth − particle
-  depth) / soft_distance)` in view depth, read from the depth that is bound to the same
-  pass read-only (with MSAA, the farthest sample of the pixel: the per-sample depth test
-  already hides the particle behind a silhouette, so the fade must not also fade the whole
-  edge pixel). Billboards that cut into the floor or a wall lose their hard
+  depth) / soft_distance)` in view depth, read from an `R32Float` copy of the scene depth
+  made right before the pass (with MSAA, the farthest sample of the pixel: the per-sample
+  depth test already hides the particle behind a silhouette, so the fade must not also fade
+  the whole edge pixel). The pass does not sample its depth attachment, even read-only:
+  wgpu records read-only depth attachments with a store operation, which Vulkan's
+  synchronisation validation reports as SYNC-HAZARD-WRITE-AFTER-WRITE. Billboards that cut into the floor or a wall lose their hard
   intersection line. Both depths are linearized with the inverse projection, so
   perspective and orthographic views fade alike.
 - **Lit particles.** `ParticleBatch::lit` (0–1) blends the particle colour from emissive
@@ -852,6 +854,15 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 
 ## Testing
 
+- Synchronisation check: run GPU tests on Vulkan with the Khronos validation layer's
+  synchronisation validation, e.g. `WGPU_BACKEND=vulkan WGPU_VALIDATION=1
+  VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
+  VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG
+  VK_KHRONOS_VALIDATION_LOG_FILENAME=/path/vk.log cargo test -p ember-renderer --tests`, then
+  look for `SYNC-HAZARD` in the log (none as of round 6). The layer also reports
+  `VUID-StandaloneSpirv-None-10684` for naga's SPIR-V of the shared fullscreen vertex
+  shader (an explicit-layout decoration on a function-local struct): a naga code
+  generation issue unrelated to any one pass, which drivers accept.
 - Look-dev GPU tests (`tests/lookdev.rs`) check the spot cone falloff against the analytic
   value, spot and point shadows on vs off, the shadow budget, extra directional lights, fog at a
   known distance (all modes, height fog, opacity cap) and on the sky, identity and inverting

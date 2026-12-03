@@ -4,11 +4,13 @@
 //!
 //! Particles get their own pass after the forward pass, after the opaque scene, the sky
 //! and alpha-blended meshes, depth tested without writing depth. Soft particles (the fade
-//! near intersecting geometry) sample the single-sample scene depth in the same pass: with
-//! MSAA the pass draws into the multisampled color and depth (so silhouettes in front of
-//! particles and hard intersections stay anti-aliased) and the fade reads each pixel's
-//! farthest sample of the multisampled depth; the depth attachment is bound read-only,
-//! which lets the pass sample it too.
+//! near intersecting geometry) sample a copy of the scene depth: with MSAA the pass draws
+//! into the multisampled color and depth (so silhouettes in front of particles and hard
+//! intersections stay anti-aliased) and the fade reads each pixel's farthest sample, which a
+//! small fullscreen pass copies into an `R32Float` image right before the particle pass
+//! ([`crate::targets::ParticleDepth`]). The pass never samples the depth attachment it
+//! tests against: wgpu stores read-only depth attachments, which Vulkan's synchronisation
+//! validation reports as a hazard against the sampled reads.
 //! Bright additive particles feed bloom and eye adaptation like emissive surfaces. The
 //! shader module is
 //! `common.wgsl + mesh.wgsl + particles.wgsl`, which lets particles reuse the view uniforms
@@ -39,6 +41,7 @@ use crate::particles::{
     MAX_PARTICLE_INSTANCES, ParticleBatch, ParticleBlendMode, ParticleInstance, flipbook_rect,
     is_drawable, sort_back_to_front,
 };
+use crate::targets::ParticleDepth;
 
 /// Cached texture bind groups before the cache starts over.
 const MAX_TEXTURE_GROUPS: usize = 256;
@@ -79,24 +82,41 @@ pub(super) struct ParticleDraw {
     depth: f32,
 }
 
-/// Scene depth access of the single-sample particle pipelines.
-const SCENE_DEPTH_SINGLE: &str = "
-@group(3) @binding(1) var t_scene_depth: texture_depth_2d;
+/// Scene depth access of the particle pipelines: the `R32Float` copy of
+/// [`crate::targets::ParticleDepth`].
+const SCENE_DEPTH: &str = "
+@group(3) @binding(1) var t_scene_depth: texture_2d<f32>;
 fn scene_depth(px: vec2<i32>) -> f32 {
-    return textureLoad(t_scene_depth, px, 0);
+    return textureLoad(t_scene_depth, px, 0).r;
 }
 ";
 
-/// Scene depth access of the MSAA particle pipelines: the farthest sample of the pixel
-/// (reversed Z: the smallest value). The hardware depth test already hides the particle
-/// per sample behind a silhouette, so the soft fade must not also fade it out over the
-/// whole edge pixel because the nearest sample is the occluder.
-const SCENE_DEPTH_MSAA: &str = "
-@group(3) @binding(1) var t_scene_depth: texture_depth_multisampled_2d;
-fn scene_depth(px: vec2<i32>) -> f32 {
-    var d = textureLoad(t_scene_depth, px, 0);
-    for (var s = 1; s < i32(textureNumSamples(t_scene_depth)); s++) {
-        d = min(d, textureLoad(t_scene_depth, px, s));
+/// Fragment shader of the depth copy (after `fullscreen.wgsl` and a source prelude).
+const DEPTH_COPY: &str = "
+@fragment
+fn fs_particle_depth(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(source_depth(vec2<i32>(position.xy)), 0.0, 0.0, 1.0);
+}
+";
+
+/// Depth copy source without MSAA.
+const DEPTH_SOURCE_SINGLE: &str = "
+@group(0) @binding(1) var t_source_depth: texture_depth_2d;
+fn source_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(t_source_depth, px, 0);
+}
+";
+
+/// Depth copy source with MSAA: the farthest sample of the pixel (reversed Z: the smallest
+/// value). The hardware depth test already hides the particle per sample behind a
+/// silhouette, so the soft fade must not also fade it out over the whole edge pixel because
+/// the nearest sample is the occluder.
+const DEPTH_SOURCE_MSAA: &str = "
+@group(0) @binding(1) var t_source_depth: texture_depth_multisampled_2d;
+fn source_depth(px: vec2<i32>) -> f32 {
+    var d = textureLoad(t_source_depth, px, 0);
+    for (var s = 1; s < i32(textureNumSamples(t_source_depth)); s++) {
+        d = min(d, textureLoad(t_source_depth, px, s));
     }
     return d;
 }
@@ -116,9 +136,13 @@ enum DrawKind {
 pub(super) struct ParticleRenderer {
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Shader modules and pipeline layouts, single-sample (`false`) and MSAA (`true`).
-    modules: HashMap<bool, wgpu::ShaderModule>,
-    layouts: HashMap<bool, wgpu::PipelineLayout>,
+    /// Group 3 of the particle pipelines: the scene depth copy.
+    scene_layout: wgpu::BindGroupLayout,
+    /// The particle shader module and pipeline layout.
+    module: Option<wgpu::ShaderModule>,
+    layout: Option<wgpu::PipelineLayout>,
+    /// Depth copy pipelines, single-sample source (`false`) and MSAA source (`true`).
+    depth_copies: HashMap<bool, wgpu::RenderPipeline>,
     pipelines: HashMap<(DrawKind, ParticleBlendMode, u32), wgpu::RenderPipeline>,
     /// Trails and ribbons of this frame.
     trails: TrailRenderer,
@@ -154,8 +178,13 @@ impl ParticleRenderer {
         Self {
             texture_layout,
             sampler,
-            modules: HashMap::new(),
-            layouts: HashMap::new(),
+            scene_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle scene depth layout"),
+                entries: &[float_texture(1, fs, false)],
+            }),
+            module: None,
+            layout: None,
+            depth_copies: HashMap::new(),
             pipelines: HashMap::new(),
             samples: 1,
             groups: HashMap::new(),
@@ -203,13 +232,56 @@ impl ParticleRenderer {
         );
     }
 
+    /// Creates the depth copy pipeline reading the scene depth through `source_layout`
+    /// (multisampled when `msaa`).
+    fn ensure_depth_copy(
+        &mut self,
+        device: &wgpu::Device,
+        source_layout: &wgpu::BindGroupLayout,
+        msaa: bool,
+    ) {
+        self.depth_copies.entry(msaa).or_insert_with(|| {
+            let module = gpu_util::shader(
+                device,
+                "particle depth copy",
+                &[
+                    src::FULLSCREEN,
+                    if msaa {
+                        DEPTH_SOURCE_MSAA
+                    } else {
+                        DEPTH_SOURCE_SINGLE
+                    },
+                    DEPTH_COPY,
+                ],
+            );
+            gpu_util::fullscreen_pipeline(
+                device,
+                &gpu_util::FullscreenPipeline {
+                    label: "particle depth copy pipeline",
+                    layout: &gpu_util::layout(device, "particle depth copy pl", &[source_layout]),
+                    module: &module,
+                    fragment: "fs_particle_depth",
+                    format: ParticleDepth::FORMAT,
+                    blend: None,
+                    depth: None,
+                    samples: 1,
+                    constants: &[],
+                },
+            )
+        });
+    }
+
+    /// The depth copy pipeline for a single-sample (`false`) or MSAA (`true`) scene depth.
+    pub(super) fn depth_copy(&self, msaa: bool) -> Option<&wgpu::RenderPipeline> {
+        self.depth_copies.get(&msaa)
+    }
+
     /// Creates the shader module, layout and the pipeline of `kind` and `blend` at
-    /// `samples`. `groups` are the view, lighting and scene depth layouts (the multisampled
-    /// depth layout with MSAA).
+    /// `samples`. `groups` are the view and lighting layouts.
     fn ensure_pipeline(
         &mut self,
         device: &wgpu::Device,
-        groups: [&wgpu::BindGroupLayout; 3],
+        groups: [&wgpu::BindGroupLayout; 2],
         kind: DrawKind,
         blend: ParticleBlendMode,
         samples: u32,
@@ -217,29 +289,29 @@ impl ParticleRenderer {
         if self.pipelines.contains_key(&(kind, blend, samples)) {
             return;
         }
-        let msaa = samples > 1;
-        let module = self.modules.entry(msaa).or_insert_with(|| {
+        let module = self.module.get_or_insert_with(|| {
             gpu_util::shader(
                 device,
                 "particle shader",
                 &[
                     // The mesh module brings the lighting functions of lit particles.
                     &crate::custom_shader::builtin_mesh_source(),
-                    if msaa {
-                        SCENE_DEPTH_MSAA
-                    } else {
-                        SCENE_DEPTH_SINGLE
-                    },
+                    SCENE_DEPTH,
                     src::PARTICLES,
                     src::TRAILS,
                 ],
             )
         });
-        let layout = self.layouts.entry(msaa).or_insert_with(|| {
+        let layout = self.layout.get_or_insert_with(|| {
             gpu_util::layout(
                 device,
                 "particle pl",
-                &[groups[0], &self.texture_layout, groups[1], groups[2]],
+                &[
+                    groups[0],
+                    &self.texture_layout,
+                    groups[1],
+                    &self.scene_layout,
+                ],
             )
         });
         let (entry, blend_state) = match blend {
@@ -496,15 +568,26 @@ impl Renderer {
         }
         self.particles.samples = samples;
         let device = &ctx.device;
-        let layouts = [
-            &self.pipelines.view_layout,
-            &self.pipelines.lighting_layout,
-            if samples > 1 {
+        let layouts = [&self.pipelines.view_layout, &self.pipelines.lighting_layout];
+        let msaa = samples > 1;
+        self.particles.ensure_depth_copy(
+            device,
+            if msaa {
                 &self.pipelines.particle_depth_ms_layout
             } else {
                 &self.pipelines.particle_depth_layout
             },
-        ];
+            msaa,
+        );
+        if let Some(targets) = self.targets.as_mut()
+            && targets.particle_depth.is_none()
+        {
+            targets.particle_depth = Some(ParticleDepth::new(
+                device,
+                &self.particles.scene_layout,
+                (targets.width, targets.height),
+            ));
+        }
         for blend in [ParticleBlendMode::Additive, ParticleBlendMode::Alpha] {
             if self.particles.draws.iter().any(|d| d.blend == blend) {
                 self.particles.ensure_pipeline(

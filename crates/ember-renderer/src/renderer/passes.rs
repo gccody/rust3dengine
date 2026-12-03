@@ -1094,17 +1094,33 @@ impl Renderer {
         self.encode_output(encoder, plan, targets, target);
     }
 
-    /// Particle billboards over the resolved HDR image, depth tested against (and fading
-    /// near) the resolved scene depth, which is bound read-only.
+    /// Particle billboards over the resolved HDR image, depth tested against the scene
+    /// depth and fading near a copy of it (see [`crate::targets::ParticleDepth`]).
     fn encode_particles(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets) {
         let lighting_group = self
             .lighting_group
             .as_ref()
             .expect("lighting group created");
+        let (Some(depth_copy), Some(copy)) = (
+            targets.particle_depth.as_ref(),
+            self.particles.depth_copy(targets.msaa.is_some()),
+        ) else {
+            return;
+        };
+        // The soft fade reads a copy of the depth (each pixel's farthest sample with MSAA),
+        // written here, so the particle pass never samples its own depth attachment.
+        fullscreen_pass(
+            encoder,
+            "particle depth copy",
+            &depth_copy.view,
+            Some((copy, &targets.particle_depth_group)),
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
         // With MSAA: into the multisampled color, depth tested per sample against the
         // multisampled depth (so silhouettes in front of particles stay anti-aliased),
-        // resolving the color at the end. The soft fade samples that depth too (each
-        // pixel's farthest sample); the attachment is read-only, which allows it.
+        // resolving the color at the end. The pipelines never write depth; the attachment
+        // is load/store rather than read-only because wgpu stores read-only attachments
+        // anyway, without the write access in its barriers.
         let (color_view, resolve_target, depth_view, store) = match &targets.msaa {
             Some(ms) => (
                 &ms.hdr_view,
@@ -1132,7 +1148,10 @@ impl Renderer {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
-                depth_ops: None,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
@@ -1141,7 +1160,7 @@ impl Renderer {
         });
         pass.set_bind_group(0, &self.view_group, &[0]);
         pass.set_bind_group(2, lighting_group, &[]);
-        pass.set_bind_group(3, &targets.particle_depth_group, &[]);
+        pass.set_bind_group(3, &depth_copy.group, &[]);
         self.draw_particles(&mut pass);
     }
 
