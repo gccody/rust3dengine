@@ -244,6 +244,13 @@ impl Change {
         change
     }
 
+    /// A change that only writes files (e.g. saving a material asset); `None`
+    /// when no file actually changed. It does not alter the scene document.
+    pub fn files_only(label: impl Into<String>, files: Vec<FileChange>) -> Option<Change> {
+        let files: Vec<FileChange> = files.into_iter().filter(|f| f.before != f.after).collect();
+        (!files.is_empty()).then(|| Change::new(label.into(), Vec::new(), None, files))
+    }
+
     /// The change between two snapshots plus a change of the document
     /// state (name, leading comments, prefab root); `None` if nothing
     /// changed at all.

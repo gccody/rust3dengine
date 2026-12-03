@@ -33,6 +33,10 @@ pub enum Command {
     NewScript,
     /// Export the game.
     Export,
+    /// Import files from outside the project.
+    Import,
+    /// New material asset.
+    NewMaterial,
     /// Quit.
     Quit,
     /// Undo.
@@ -57,6 +61,8 @@ pub enum Command {
     Deselect,
     /// Rename the primary selection.
     Rename,
+    /// Hide or show the selected entities' meshes.
+    ToggleVisibility,
     /// Frame the selection.
     Frame,
     /// Group the selection under a new empty entity.
@@ -79,6 +85,8 @@ pub enum Command {
     ToggleMaximize,
     /// Toggle play mode.
     PlayToggle,
+    /// Stop play mode.
+    Stop,
     /// Pause / resume.
     Pause,
     /// Advance one frame.
@@ -156,6 +164,10 @@ pub enum Command {
     DebugToggleBreakpoint,
     /// Show the Debug panel.
     ShowDebug,
+    /// Close the active script tab (asking about unsaved edits).
+    CloseTab,
+    /// Open the Getting Started tutorial in the documentation viewer.
+    GettingStarted,
     /// Find in the active script.
     Find,
     /// Find and replace in the active script.
@@ -175,6 +187,8 @@ impl Command {
         Command::RecoverWork,
         Command::NewScene,
         Command::NewScript,
+        Command::NewMaterial,
+        Command::Import,
         Command::Export,
         Command::Undo,
         Command::Redo,
@@ -188,6 +202,7 @@ impl Command {
         Command::SelectAll,
         Command::Deselect,
         Command::Rename,
+        Command::ToggleVisibility,
         Command::Frame,
         Command::Group,
         Command::AlignX,
@@ -203,6 +218,7 @@ impl Command {
         Command::DebugPause,
         Command::DebugToggleBreakpoint,
         Command::PlayToggle,
+        Command::Stop,
         Command::PlayFromHere,
         Command::ToggleMaximize,
         Command::Pause,
@@ -235,9 +251,11 @@ impl Command {
         Command::Replace,
         Command::FindInFiles,
         Command::FindUsages,
+        Command::CloseTab,
         Command::ResetLayout,
         Command::Preferences,
         Command::Shortcuts,
+        Command::GettingStarted,
         Command::Palette,
         Command::Quit,
     ];
@@ -252,6 +270,8 @@ impl Command {
             Command::NewScene => "New Scene…",
             Command::NewScript => "New Script…",
             Command::Export => "Export Game…",
+            Command::Import => "Import…",
+            Command::NewMaterial => "New Material…",
             Command::Quit => "Quit",
             Command::Undo => "Undo",
             Command::Redo => "Redo",
@@ -264,6 +284,7 @@ impl Command {
             Command::SelectAll => "Select All",
             Command::Deselect => "Deselect",
             Command::Rename => "Rename",
+            Command::ToggleVisibility => "Hide / Show Selection",
             Command::Frame => "Frame Selection",
             Command::Group => "Group Selection",
             Command::AlignX => "Align X to Active",
@@ -275,6 +296,7 @@ impl Command {
             Command::PlayFromHere => "Play From Here",
             Command::ToggleMaximize => "Maximize Scene View",
             Command::PlayToggle => "Play / Stop",
+            Command::Stop => "Stop Playing",
             Command::Pause => "Pause / Resume",
             Command::Step => "Step One Frame",
             Command::ToolMove => "Move Tool",
@@ -317,6 +339,8 @@ impl Command {
             Command::Replace => "Replace in Script…",
             Command::FindInFiles => "Find in Files…",
             Command::FindUsages => "Find Usages of Selected Asset",
+            Command::CloseTab => "Close Script Tab",
+            Command::GettingStarted => "Getting Started Tutorial",
         }
     }
 
@@ -329,6 +353,8 @@ impl Command {
             Command::NewScene => icons::FILE_PLUS,
             Command::NewScript => icons::FILE_CODE,
             Command::Export => icons::EXPORT,
+            Command::Import => icons::DOWNLOAD_SIMPLE,
+            Command::NewMaterial => icons::PALETTE,
             Command::Quit => icons::X,
             Command::Undo => icons::ARROW_U_UP_LEFT,
             Command::Redo => icons::ARROW_U_UP_RIGHT,
@@ -339,6 +365,7 @@ impl Command {
             Command::SelectAll => icons::SELECTION_ALL,
             Command::Deselect => icons::SELECTION,
             Command::Rename => icons::PENCIL_SIMPLE,
+            Command::ToggleVisibility => icons::EYE_SLASH,
             Command::Frame => icons::FRAME_CORNERS,
             Command::Group => icons::FOLDER_SIMPLE,
             Command::AlignX | Command::AlignY | Command::AlignZ => icons::ARROWS_LEFT_RIGHT,
@@ -347,6 +374,7 @@ impl Command {
             Command::PlayFromHere => icons::PERSON_SIMPLE_RUN,
             Command::ToggleMaximize => icons::CORNERS_OUT,
             Command::PlayToggle => icons::PLAY,
+            Command::Stop => icons::STOP,
             Command::Pause => icons::PAUSE,
             Command::Step => icons::SKIP_FORWARD,
             Command::ToolMove => icons::ARROWS_OUT_CARDINAL,
@@ -386,6 +414,8 @@ impl Command {
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
             Command::Replace => icons::ARROWS_LEFT_RIGHT,
             Command::FindUsages => icons::LINK,
+            Command::CloseTab => icons::X,
+            Command::GettingStarted => icons::BOOK_OPEN,
         }
     }
 
@@ -400,6 +430,7 @@ impl Command {
             Command::SaveAs => k(cs, Key::S),
             Command::NewScene => k(c, Key::N),
             Command::Export => k(cs, Key::B),
+            Command::Import => k(cs, Key::I),
             Command::Quit => k(c, Key::Q),
             Command::Undo => k(c, Key::Z),
             Command::Redo => k(c, Key::Y),
@@ -415,12 +446,14 @@ impl Command {
             Command::SelectAll => k(c, Key::A),
             Command::Deselect => k(n, Key::Escape),
             Command::Rename => k(n, Key::F2),
+            Command::ToggleVisibility => k(n, Key::H),
             Command::Frame => k(n, Key::F),
             Command::Group => k(c, Key::G),
             Command::DropToFloor => k(n, Key::End),
             Command::ToggleMaximize => k(Modifiers::SHIFT, Key::Space),
             Command::PlayFromHere => k(Modifiers::COMMAND | Modifiers::SHIFT, Key::F5),
             Command::PlayToggle => k(c, Key::P),
+            Command::Stop => k(Modifiers::SHIFT, Key::F5),
             Command::Pause => k(cs, Key::P),
             Command::Step => k(Modifiers::COMMAND | Modifiers::ALT, Key::P),
             Command::ToolMove => k(n, Key::W),
@@ -438,6 +471,7 @@ impl Command {
             Command::Find => k(c, Key::F),
             Command::Replace => k(c, Key::H),
             Command::FindInFiles => k(cs, Key::F),
+            Command::CloseTab => k(c, Key::W),
             _ => None,
         }
     }
@@ -463,17 +497,70 @@ impl Command {
         }
     }
 
-    /// Shortcut text for menus.
+    /// Text of the command's effective bindings for menus and tooltips
+    /// (`"Ctrl+P, F5"`; empty when unbound). Reads the keymap installed in
+    /// `ctx` (see [`super::keymap`]), so remapped keys show everywhere.
     pub fn shortcut_text(self, ctx: &egui::Context) -> String {
-        match self.shortcut() {
-            Some(s) => ctx.format_shortcut(&s),
-            None => String::new(),
+        super::keymap::current(ctx).text(ctx, self)
+    }
+
+    /// `text` followed by the command's keys in brackets (`"Save (Ctrl+S)"`),
+    /// or just `text` when the command is unbound: for tooltips of buttons
+    /// that run the command.
+    pub fn tip(self, ctx: &egui::Context, text: &str) -> String {
+        let keys = self.shortcut_text(ctx);
+        if keys.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{text} ({keys})")
         }
     }
 
-    /// Single-key shortcuts must not fire while typing or flying.
-    fn is_plain_key(self) -> bool {
-        self.shortcut().is_some_and(|s| s.modifiers.is_none())
+    /// A menu button with `text` showing the command's effective keys on
+    /// the right (for menus that run the command their own way).
+    pub fn button(
+        self,
+        ctx: &egui::Context,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Button<'static> {
+        egui::Button::new(text).shortcut_text(self.shortcut_text(ctx))
+    }
+
+    /// Where the command's keyboard shortcuts work (see [`CommandScope`]).
+    pub fn scope(self) -> CommandScope {
+        match self {
+            Command::Copy
+            | Command::Cut
+            | Command::Paste
+            | Command::PasteAsChild
+            | Command::Duplicate
+            | Command::DuplicateArray
+            | Command::Delete
+            | Command::SelectAll
+            | Command::Deselect
+            | Command::Rename
+            | Command::ToggleVisibility
+            | Command::Frame
+            | Command::Group
+            | Command::AlignX
+            | Command::AlignY
+            | Command::AlignZ
+            | Command::DistributeX
+            | Command::DistributeZ
+            | Command::DropToFloor
+            | Command::ToolMove
+            | Command::ToolRotate
+            | Command::ToolScale
+            | Command::ToolResize
+            | Command::ToggleSpace
+            | Command::ToggleSnap
+            | Command::SnapStepHalve
+            | Command::SnapStepDouble
+            | Command::ToggleSurfaceSnap
+            | Command::UiNativeSize
+            | Command::UiAnchorPreset(..) => CommandScope::Scene,
+            _ => CommandScope::Global,
+        }
     }
 
     /// Debugger commands: their function keys also work while a text field
@@ -511,10 +598,13 @@ impl Command {
             | Command::DistributeX
             | Command::DistributeZ => core.selection.len() > 1 && !playing,
             Command::Rename => core.selection.len() == 1,
+            Command::ToggleVisibility => !playing && has_sel,
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
             Command::NewScene | Command::ReloadFromDisk => !playing,
+            Command::Import | Command::NewMaterial => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
+            Command::Stop => playing,
             Command::DebugContinue
             | Command::DebugStepOver
             | Command::DebugStepInto
@@ -564,6 +654,17 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 attach_to,
             })
         }
+        Command::Import => {
+            ui.dialog = Some(Dialog::Import(Box::new(
+                super::import_dialog::ImportDialog::new(Vec::new(), &ui.assets.dir),
+            )))
+        }
+        Command::NewMaterial => {
+            ui.dialog = Some(Dialog::NewMaterial {
+                dir: ui.assets.dir.clone(),
+                name: "New Material".into(),
+            })
+        }
         Command::Export => {
             ui.dialog = Some(Dialog::Export(Box::new(
                 super::export_dialog::ExportDialog::open(default_export_dir(core), &ui.prefs),
@@ -592,10 +693,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::Duplicate => duplicate_selection(core, ui),
         Command::Delete => delete_selection(core, ui),
-        Command::SelectAll => {
-            let ids = core.active_world().entities();
-            core.selection.set_many(ids);
-        }
+        Command::SelectAll => super::focus::select_all(core, ui),
         Command::Deselect => core.selection.clear(),
         Command::Rename => {
             if let Some(id) = core.selection.primary() {
@@ -604,6 +702,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 super::hierarchy::reveal(core.active_world(), ui, id);
             }
         }
+        Command::ToggleVisibility => toggle_visibility(core, ui),
         Command::Frame => ui.actions.push(Action::FrameSelection),
         Command::Group => group_selection(core, ui),
         Command::AlignX => align_selection(core, ui, Align::X),
@@ -615,6 +714,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::PlayFromHere => play_from_here(core, ui),
         Command::ToggleMaximize => ui.toggle_maximize(),
         Command::PlayToggle => toggle_play(core, ui),
+        Command::Stop => stop_play(core, ui),
         Command::Pause => {
             let paused = core.play.as_ref().is_some_and(|p| p.paused);
             let _ = core.set_paused(!paused);
@@ -687,6 +787,31 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             Some(path) => super::search_panel::show_usages(core, ui, &path),
             None => ui.status("Select an asset in the Assets panel first"),
         },
+        Command::CloseTab => match active_script(ui) {
+            Some(path) => super::script_editor::request_close(ui, &path),
+            None => ui.status("No script tab is active"),
+        },
+        Command::GettingStarted => super::doc_viewer::open(ui, "getting-started.md"),
+    }
+}
+
+/// Where a command's keyboard shortcuts work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandScope {
+    /// From every panel (Save, Undo, Play, the palette).
+    Global,
+    /// Acts on the scene selection or the viewport: only while the Scene
+    /// view or the Hierarchy owns the keyboard or is under the pointer
+    /// (see [`super::focus`]), so a key pressed in the inspector never
+    /// changes the scene.
+    Scene,
+}
+
+/// The script of the active tab in the focused dock leaf.
+pub fn active_script(ui: &mut UiState) -> Option<String> {
+    match ui.dock.find_active_focused() {
+        Some((_, Tab::Script(p))) => Some(p.clone()),
+        _ => None,
     }
 }
 
@@ -701,10 +826,15 @@ pub fn menu_item(m: &mut Ui, cmd: Command, core: &mut EditorCore, ui: &mut UiSta
     }
 }
 
-/// Handles global keyboard shortcuts. `text_focus` disables plain-key and
-/// editing shortcuts while a text field has focus; `code_focus` means the
-/// focused widget is the script editor (which handles its own Ctrl+S, undo
-/// and clipboard).
+/// Handles the keyboard shortcuts of every command, with the effective
+/// keymap (see [`super::keymap`]):
+///
+/// * While a text field has focus, plain keys and text-editing chords
+///   (Ctrl+A/C/V/X/Z, …) belong to the field; function keys of global
+///   commands still work (F5 plays from the script editor).
+/// * Scene commands only run while the Scene view or the Hierarchy owns
+///   the keyboard or is under the pointer ([`super::focus`]).
+/// * Flying the camera (right mouse held) keeps the plain keys for WASD.
 pub fn handle_shortcuts(
     ctx: &egui::Context,
     core: &mut EditorCore,
@@ -718,69 +848,114 @@ pub fn handle_shortcuts(
     // reach the editor.
     let game = ui.game_input;
     let text_focus = ctx.memory(|m| m.focused().is_some());
+    let scene_ok = super::focus::scene_keys_active(ctx, ui);
+    let keymap = super::keymap::current(ctx);
     let mut fire = Vec::new();
+    let mut refused: Option<(Command, KeyboardShortcut)> = None;
     ctx.input_mut(|i| {
-        for (cmd, shortcut, alternate) in shortcut_order() {
+        for (cmd, shortcut, _) in keymap.match_order() {
             if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
                 continue;
             }
-            let blocked_by_text = !cmd.is_debug()
-                && text_focus
-                && (cmd.is_plain_key()
-                    || matches!(
-                        cmd,
-                        Command::Undo
-                            | Command::Redo
-                            | Command::Copy
-                            | Command::Cut
-                            | Command::Paste
-                            | Command::PasteAsChild
-                            | Command::SelectAll
-                            | Command::Duplicate
-                            | Command::DuplicateArray
-                            | Command::ToggleMaximize
-                    ));
-            if blocked_by_text || (flying && cmd.is_plain_key()) {
+            if (text_focus && blocked_by_text(cmd, &shortcut))
+                || (flying && shortcut.modifiers.is_none())
+            {
                 continue;
             }
-            if alternate && text_focus && shortcut.modifiers.is_none() {
+            if cmd.scope() == CommandScope::Scene && !scene_ok {
+                // Swallow the key so nothing else acts on it, and explain
+                // chords (a stray letter needs no message).
+                if super::keymap::consume_exact(i, &shortcut)
+                    && (!shortcut.modifiers.is_none() || cmd == Command::Delete)
+                {
+                    refused = Some((cmd, shortcut));
+                }
                 continue;
             }
-            if i.consume_shortcut(&shortcut) && !fire.contains(&cmd) {
+            if super::keymap::consume_exact(i, &shortcut) && !fire.contains(&cmd) {
                 fire.push(cmd);
             }
         }
         // The windowing layer turns Ctrl+C / Ctrl+X / Ctrl+V into clipboard
-        // events instead of key presses; outside text fields they are the
-        // editor's Copy / Cut / Paste.
-        if !text_focus && !game {
-            for cmd in clipboard_commands(&i.events) {
+        // events instead of key presses; outside text fields they run what
+        // the keymap binds to those chords (nothing when unbound).
+        if !text_focus {
+            for (cmd, op) in clipboard_commands(&i.events, &keymap) {
+                if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
+                    continue;
+                }
+                if cmd.scope() == CommandScope::Scene && !scene_ok {
+                    refused = Some((cmd, op.chords()[0]));
+                    continue;
+                }
+                // A paste event carries the system clipboard: entities
+                // (copied here, or in another editor) replace the internal
+                // clipboard; anything else (text copied elsewhere since) is
+                // not mistaken for the entities copied before it.
+                if op == super::keymap::ClipboardOp::Paste
+                    && let Some(system) = paste_event_text(&i.events)
+                {
+                    if !paste_allowed(cmd, system) {
+                        ui.status("The clipboard holds no entities to paste");
+                        continue;
+                    }
+                    if crate::core::is_entity_clipboard(system) {
+                        ui.clipboard = Some(system.to_string());
+                    }
+                }
                 if !fire.contains(&cmd) {
                     fire.push(cmd);
                 }
             }
-            // Ctrl+V pastes what the system clipboard holds: entities
-            // (copied here, or in another editor) replace the internal
-            // clipboard; anything else (text copied elsewhere since) is
-            // not mistaken for the entities copied before it.
-            if let Some(system) = paste_event_text(&i.events) {
-                if crate::core::is_entity_clipboard(system) {
-                    ui.clipboard = Some(system.to_string());
-                } else {
-                    fire.retain(|c| *c != Command::Paste);
-                    ui.status("The clipboard holds no entities to paste");
-                }
-            }
         }
     });
+    if let Some((cmd, shortcut)) = refused {
+        ui.status(format!(
+            "{} ({}) works in the Scene view or the Hierarchy; the {} has the keyboard. Click the scene or the hierarchy first.",
+            cmd.label(),
+            ctx.format_shortcut(&shortcut),
+            super::focus::scope_name(ui)
+        ));
+    }
     for cmd in fire {
         run(cmd, ctx, core, ui);
     }
 }
 
+/// Does a focused text field own this key? Plain keys and the text-editing
+/// chords do; function keys of global commands (F5, F1, …) type nothing and
+/// stay the editor's, and a chord bound to Close Script Tab (Ctrl+W)
+/// closes the tab from its code.
+pub fn blocked_by_text(cmd: Command, shortcut: &KeyboardShortcut) -> bool {
+    if cmd.scope() == CommandScope::Global
+        && super::keymap::is_function_key(shortcut.logical_key)
+        && !shortcut.modifiers.command
+    {
+        return false;
+    }
+    if cmd == Command::CloseTab && !shortcut.modifiers.is_none() {
+        return false;
+    }
+    shortcut.modifiers.is_none()
+        || matches!(
+            cmd,
+            Command::Undo
+                | Command::Redo
+                | Command::Copy
+                | Command::Cut
+                | Command::Paste
+                | Command::PasteAsChild
+                | Command::SelectAll
+                | Command::Duplicate
+                | Command::DuplicateArray
+                | Command::ToggleMaximize
+        )
+}
+
 /// Runs the shortcuts that text fields would otherwise swallow, before the
-/// panels are drawn: egui's text widgets treat Ctrl+H as Backspace, which
-/// would delete a character instead of opening Replace.
+/// panels are drawn: egui's text widgets treat Ctrl+H as Backspace and
+/// Ctrl+W as "delete word", which would edit the script instead of opening
+/// Replace or closing the tab. The user's keymap decides the keys.
 pub fn intercept_text_shortcuts(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
     if ui.game_input || ui.dialog.is_some() || ui.palette.is_some() {
         return;
@@ -796,38 +971,27 @@ pub fn intercept_text_shortcuts(ctx: &egui::Context, core: &mut EditorCore, ui: 
     if !in_script {
         return;
     }
-    let cmd = Command::Replace;
-    if let Some(s) = cmd.shortcut()
-        && ctx.input_mut(|i| i.consume_shortcut(&s))
-    {
-        run(cmd, ctx, core, ui);
+    let keymap = super::keymap::current(ctx);
+    for cmd in [Command::Replace, Command::CloseTab] {
+        // Exact modifiers (Ctrl+Shift+W is not Ctrl+W), and the text-field
+        // rule: a plain key bound here types into the script instead.
+        let hit = keymap
+            .bindings(cmd)
+            .iter()
+            .filter(|s| !blocked_by_text(cmd, s))
+            .any(|s| ctx.input_mut(|i| super::keymap::consume_exact(i, s)));
+        if hit && cmd.enabled(core) {
+            run(cmd, ctx, core, ui);
+        }
     }
 }
 
 // ---------------------------------------------------------------- helpers
 
-/// Every shortcut of every command (`true`: an alternate one) in the order
-/// they are matched: shortcuts with more modifiers first. egui matches a
-/// shortcut while extra Shift/Alt are held, so Ctrl+D would otherwise
-/// swallow Ctrl+Shift+D (Ctrl+S Ctrl+Shift+S, Ctrl+Z Ctrl+Shift+Z).
+/// Every default binding of every command (`true`: not its first one) in
+/// the order they are matched (see [`super::keymap::Keymap::match_order`]).
 pub fn shortcut_order() -> Vec<(Command, KeyboardShortcut, bool)> {
-    let mut order: Vec<(Command, KeyboardShortcut, bool)> = Vec::new();
-    for &cmd in Command::ALL {
-        if let Some(s) = cmd.shortcut() {
-            order.push((cmd, s, false));
-        }
-        for &(m, k) in cmd.alt_shortcuts() {
-            order.push((cmd, KeyboardShortcut::new(m, k), true));
-        }
-    }
-    // A stable sort keeps the palette order among equals.
-    order.sort_by_key(|(_, s, _)| {
-        let m = s.modifiers;
-        std::cmp::Reverse(
-            u8::from(m.command || m.ctrl || m.mac_cmd) + u8::from(m.shift) + u8::from(m.alt),
-        )
-    });
-    order
+    super::keymap::Keymap::default().match_order()
 }
 
 /// The text of the frame's paste event (Ctrl+V), if any.
@@ -838,62 +1002,99 @@ pub fn paste_event_text(events: &[egui::Event]) -> Option<&str> {
     })
 }
 
+/// May the command the keymap binds to the paste chord run for a paste
+/// event carrying `system` (the system clipboard)? The entity pastes only
+/// when it holds entities; any other command bound there runs as usual.
+pub fn paste_allowed(cmd: Command, system: &str) -> bool {
+    !matches!(cmd, Command::Paste | Command::PasteAsChild)
+        || crate::core::is_entity_clipboard(system)
+}
+
 /// Editor commands for the clipboard events of a frame (`Copy`, `Cut`,
-/// `Paste`: the windowing layer turns Ctrl+V into a paste event carrying
-/// the system clipboard, never a key press; the editor pastes its own
-/// clipboard).
-pub fn clipboard_commands(events: &[egui::Event]) -> Vec<Command> {
-    let mut out = Vec::new();
+/// `Paste`): the commands the keymap binds to the chords that produce them
+/// (by default Copy, Cut and Paste; nothing when the user unbound them).
+pub fn clipboard_commands(
+    events: &[egui::Event],
+    keymap: &super::keymap::Keymap,
+) -> Vec<(Command, super::keymap::ClipboardOp)> {
+    let mut out: Vec<(Command, super::keymap::ClipboardOp)> = Vec::new();
     for e in events {
-        let cmd = match e {
-            egui::Event::Copy => Command::Copy,
-            egui::Event::Cut => Command::Cut,
-            egui::Event::Paste(_) => Command::Paste,
-            _ => continue,
+        let Some(op) = super::keymap::ClipboardOp::of_event(e) else {
+            continue;
         };
-        if !out.contains(&cmd) {
-            out.push(cmd);
+        if let Some(cmd) = keymap.clipboard_command(op)
+            && !out.iter().any(|(c, _)| *c == cmd)
+        {
+            out.push((cmd, op));
         }
     }
     out
 }
 
-/// Opens a documentation page: the local copy next to the editor when one
-/// exists (development builds and packaged editors ship `docs/`), else the
-/// online version.
-pub fn open_doc(file: &str) -> Result<(), String> {
-    let local = std::env::current_exe().ok().and_then(|exe| {
-        exe.ancestors()
-            .skip(1)
-            .take(5)
-            .map(|d| d.join("docs").join(file))
-            .find(|p| p.is_file())
-    });
-    let target = match local {
-        Some(p) => p.display().to_string(),
-        None => format!("https://github.com/gccody/rust3dengine/blob/main/docs/{file}"),
+/// Opens a file, folder or URL with the desktop's default application.
+pub fn open_external(target: &str) -> Result<(), String> {
+    let os = if cfg!(windows) {
+        DesktopOs::Windows
+    } else if cfg!(target_os = "macos") {
+        DesktopOs::MacOs
+    } else {
+        DesktopOs::Other
     };
-    open_external(&target)
+    let (program, args) = open_command_for(os, target);
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    spawn_detached(cmd).map_err(|e| format!("cannot open {target}: {e}"))
 }
 
-/// Opens a file or URL with the desktop's default application.
-pub fn open_external(target: &str) -> Result<(), String> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    cmd.arg(target)
+/// The desktop family [`open_command_for`] builds a command for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopOs {
+    /// Windows: Explorer.
+    Windows,
+    /// macOS: `open`.
+    MacOs,
+    /// Linux and other freedesktop systems: `xdg-open`.
+    Other,
+}
+
+/// The program and arguments that open `target` on `os`. On Windows this is
+/// `explorer.exe <target>`, never `cmd /C start`: cmd re-parses the line,
+/// so a path with `&`, `^` or `%` would run something else or be split.
+/// Explorer gets the path with backslashes (it does not accept `/`); URLs
+/// pass unchanged and open in the default browser.
+pub fn open_command_for(os: DesktopOs, target: &str) -> (&'static str, Vec<String>) {
+    match os {
+        DesktopOs::Windows => {
+            let is_url = target.contains("://");
+            let arg = if is_url {
+                target.to_string()
+            } else {
+                target.replace('/', "\\")
+            };
+            ("explorer.exe", vec![arg])
+        }
+        DesktopOs::MacOs => ("open", vec![target.to_string()]),
+        DesktopOs::Other => ("xdg-open", vec![target.to_string()]),
+    }
+}
+
+/// Starts `cmd` without its standard streams and without waiting for it;
+/// a background thread waits for it to exit so it does not linger as a
+/// zombie process.
+pub fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<()> {
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("cannot open {target}: {e}"))
+        .spawn()?;
+    std::thread::Builder::new()
+        .name("reap-child".into())
+        .spawn(move || {
+            if let Err(e) = child.wait() {
+                log::warn!("waiting for a started program failed: {e}");
+            }
+        })?;
+    Ok(())
 }
 
 /// Default export folder: next to the project (`<project>-build`), so
@@ -1006,9 +1207,7 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
 /// Starts or stops play mode. Starting with script errors asks first.
 pub fn toggle_play(core: &mut EditorCore, ui: &mut UiState) {
     if core.is_playing() {
-        core.stop_play();
-        ui.game_input = false;
-        ui.status("Stopped");
+        stop_play(core, ui);
         return;
     }
     // Only scripts the scene actually uses can break play mode.
@@ -1036,6 +1235,16 @@ pub fn toggle_play(core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     start_play(core, ui);
+}
+
+/// Leaves play mode (the scene returns to its edited state).
+pub fn stop_play(core: &mut EditorCore, ui: &mut UiState) {
+    if !core.is_playing() {
+        return;
+    }
+    core.stop_play();
+    ui.game_input = false;
+    ui.status("Stopped");
 }
 
 /// Enters play mode unconditionally.
@@ -1157,6 +1366,22 @@ pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
     if let Some(g) = ui.report(r, |_| "Grouped".into()) {
         core.selection.set(Some(g));
         ui.renaming = Some((g, "Group".into()));
+    }
+}
+
+/// Hides the selection's meshes when the primary entity's mesh is shown,
+/// shows them otherwise (the Hide / Show Selection command, H).
+pub fn toggle_visibility(core: &mut EditorCore, ui: &mut UiState) {
+    let Some(primary) = core.selection.primary() else {
+        return;
+    };
+    let vis = core
+        .active_world()
+        .get::<MeshRenderer>(primary)
+        .map(|m| m.visible);
+    if let Some(v) = vis {
+        let ids = core.selection.ids().to_vec();
+        set_visible(core, ui, &ids, !v);
     }
 }
 
@@ -1661,8 +1886,8 @@ pub fn play_from_here(core: &mut EditorCore, ui: &mut UiState) {
 }
 
 /// Handles an asset dropped onto the scene (viewport, hierarchy) or an
-/// entity: prefabs and models are instantiated, scripts attached, HDRIs set
-/// as the sky, audio clips become sound sources.
+/// entity: prefabs and models are instantiated, scripts attached, materials
+/// assigned, HDRIs set as the sky, audio clips become sound sources.
 pub fn drop_asset(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -1693,6 +1918,12 @@ pub fn drop_asset(
             return;
         };
         attach_script(core, ui, target, path);
+    } else if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
+        let Some(target) = onto.or(core.selection.primary()) else {
+            ui.error("Drop the material onto a mesh to use it");
+            return;
+        };
+        assign_material(core, ui, target, path);
     } else if lower.ends_with(".hdr") {
         let p = path.to_string();
         let r = core.edit("Set sky", move |_, s| {
@@ -1735,6 +1966,35 @@ pub fn drop_asset(
     } else {
         ui.status(format!("Nothing to do with {path} here"));
     }
+}
+
+/// Makes a material asset the material of an entity's mesh renderer. Per-primitive
+/// material slots (from "Extract materials") would win over it, so they are cleared in the
+/// same undo step: the dropped material is what the mesh shows.
+pub fn assign_material(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
+    let Some(slots) = core
+        .active_world()
+        .get::<MeshRenderer>(id)
+        .map(|mr| mr.material_slots.iter().flatten().count())
+    else {
+        ui.error(format!(
+            "{} has no mesh to put a material on",
+            core.active_world().name(id)
+        ));
+        return;
+    };
+    let p = path.to_string();
+    let r = core.edit("Assign material", move |w, _| {
+        if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
+            mr.material_asset = Some(p);
+            mr.material_slots.clear();
+        }
+        Ok(())
+    });
+    ui.report(r, |_| match slots {
+        0 => format!("{path} assigned"),
+        n => format!("{path} assigned (replaces {n} material slot(s))"),
+    });
 }
 
 /// Attaches (or replaces) the script of an entity.
@@ -1831,6 +2091,110 @@ mod tests {
     use super::*;
 
     #[test]
+    fn external_paths_open_without_a_shell() {
+        let path = r"C:\Games\Tom & Jerry\build";
+        let (program, args) = open_command_for(DesktopOs::Windows, path);
+        assert_eq!(program, "explorer.exe");
+        assert_eq!(args, vec![path.to_string()], "passed as one argument");
+        let (_, args) = open_command_for(DesktopOs::Windows, "C:/Games/a&b");
+        assert_eq!(args, vec![r"C:\Games\a&b".to_string()]);
+        let url = "https://example.com/docs/a.md";
+        assert_eq!(
+            open_command_for(DesktopOs::Windows, url).1,
+            vec![url.to_string()]
+        );
+        assert_eq!(open_command_for(DesktopOs::MacOs, "/x y").0, "open");
+        assert_eq!(
+            open_command_for(DesktopOs::Other, "/x & y"),
+            ("xdg-open", vec!["/x & y".to_string()])
+        );
+    }
+
+    #[test]
+    fn detached_programs_are_reaped() {
+        // A program that exits at once (this test binary listing its
+        // tests); the reaper thread collects it.
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--list", "--exact", "no-such-test"]);
+        spawn_detached(cmd).unwrap();
+        let missing = std::process::Command::new("/nonexistent/ember-no-such-program");
+        assert!(spawn_detached(missing).is_err());
+    }
+
+    #[test]
+    fn import_and_new_material_open_their_dialogs_and_materials_drop_onto_meshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        ui.assets.dir = "art".into();
+        run(Command::Import, &ctx, &mut core, &mut ui);
+        assert!(
+            matches!(&ui.dialog, Some(Dialog::Import(d)) if d.dest_dir == "art" && d.files.is_empty())
+        );
+        run(Command::NewMaterial, &ctx, &mut core, &mut ui);
+        assert!(matches!(&ui.dialog, Some(Dialog::NewMaterial { dir, .. }) if dir == "art"));
+        assert!(Command::ALL.contains(&Command::Import));
+        assert!(Command::ALL.contains(&Command::NewMaterial));
+
+        core.create_material("art/red.material.ron", None, false)
+            .unwrap();
+        let cube = core
+            .edit("cube", |w, _| {
+                let id = w.spawn_named("Cube");
+                w.insert(
+                    id,
+                    MeshRenderer::primitive(Primitive::Cube, Material::default()),
+                )
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+                Ok(id)
+            })
+            .unwrap();
+        let empty = core
+            .edit("empty", |w, _| Ok(w.spawn_named("Empty")))
+            .unwrap();
+        drop_asset(&mut core, &mut ui, "art/red.material.ron", None, Some(cube));
+        assert_eq!(
+            core.world
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some("art/red.material.ron")
+        );
+        assert_eq!(core.material_users("art/red.material.ron"), 1);
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "art/red.material.ron",
+            None,
+            Some(empty),
+        );
+        assert!(
+            core.world.get::<MeshRenderer>(empty).is_none(),
+            "no mesh: nothing is added"
+        );
+        // Slots would win over the dropped material: they go, in the same undo step.
+        core.edit("slots", |w, _| {
+            if let Some(mut mr) = w.get_mut::<MeshRenderer>(cube) {
+                mr.material_asset = None;
+                mr.material_slots = vec![Some("art/old.material.ron".into())];
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop_asset(&mut core, &mut ui, "art/red.material.ron", None, Some(cube));
+        let mr = (*core.world.get::<MeshRenderer>(cube).unwrap()).clone();
+        assert!(mr.material_slots.is_empty());
+        assert_eq!(mr.material_asset.as_deref(), Some("art/red.material.ron"));
+        core.undo().unwrap();
+        let mr = (*core.world.get::<MeshRenderer>(cube).unwrap()).clone();
+        assert_eq!(mr.material_slots.len(), 1, "one undo step restores both");
+        assert!(mr.material_asset.is_none());
+    }
+
+    #[test]
     fn shift_shortcuts_win_over_their_unshifted_twins() {
         // The command a key press triggers: the first in `shortcut_order`
         // whose shortcut consumes it. Without a paused script the debugger's
@@ -1880,18 +2244,28 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_events_map_to_copy_cut_and_paste() {
+    fn clipboard_events_map_through_the_keymap() {
+        use super::super::keymap::{ClipboardOp, Keymap, KeymapPrefs};
+        let map = Keymap::default();
         let evs = vec![
             egui::Event::Copy,
             egui::Event::Copy,
             egui::Event::Cut,
-            egui::Event::Paste("anything".into()),
+            egui::Event::Paste("x".into()),
         ];
         assert_eq!(
-            clipboard_commands(&evs),
-            vec![Command::Copy, Command::Cut, Command::Paste]
+            clipboard_commands(&evs, &map),
+            vec![
+                (Command::Copy, ClipboardOp::Copy),
+                (Command::Cut, ClipboardOp::Cut),
+                (Command::Paste, ClipboardOp::Paste)
+            ]
         );
-        assert!(clipboard_commands(&[egui::Event::Text("c".into())]).is_empty());
+        assert!(clipboard_commands(&[egui::Event::Text("c".into())], &map).is_empty());
+        let mut prefs = KeymapPrefs::default();
+        prefs.set(Command::Copy, &[]);
+        let unbound = Keymap::new(&prefs);
+        assert!(clipboard_commands(&[egui::Event::Copy], &unbound).is_empty());
     }
 
     #[test]
@@ -1902,9 +2276,14 @@ mod tests {
         let copied = core.copy_entities(&[id]).unwrap();
         let evs = [egui::Event::Paste(copied.clone())];
         assert_eq!(paste_event_text(&evs), Some(copied.as_str()));
-        assert!(crate::core::is_entity_clipboard(&copied));
+        assert!(paste_allowed(Command::Paste, &copied));
+        assert!(paste_allowed(Command::PasteAsChild, &copied));
         // Text copied in another program since is not the entities.
-        assert!(!crate::core::is_entity_clipboard("hello from a browser"));
+        let text = "hello from a browser";
+        assert!(!paste_allowed(Command::Paste, text));
+        assert!(!paste_allowed(Command::PasteAsChild, text));
+        // Another command bound to the paste chord runs as bound.
+        assert!(paste_allowed(Command::Duplicate, text));
         assert_eq!(paste_event_text(&[egui::Event::Copy]), None);
     }
 

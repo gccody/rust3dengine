@@ -59,6 +59,16 @@ pub trait FrameCapture {
             ))
         }
     }
+
+    /// Renders an asset preview (see [`crate::asset_preview`]): RGBA8, `job.size`² pixels.
+    /// Hosts that cannot render previews keep this default.
+    fn preview(
+        &mut self,
+        _core: &EditorCore,
+        _job: &crate::asset_preview::PreviewJob,
+    ) -> Result<Vec<u8>, String> {
+        Err("this editor host cannot render asset previews".into())
+    }
 }
 
 /// Side effects a method can request from the host loop.
@@ -558,8 +568,33 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "material.extract_gltf",
-        params: "path: string, out_dir?: string, overwrite?: bool",
-        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. Returns {materials, textures}.",
+        params: "path: string, out_dir?: string, overwrite?: bool, assign?: bool | int[]",
+        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` (true: every instance in the scene, or a list of entity ids) the model remembers them for later placements and they become the instances' per-primitive material slots (one undo step; existing files are reused unless `overwrite`). Returns {materials, textures, assigned}.",
+    },
+    MethodDoc {
+        name: "asset.preview",
+        params: "path: string, size?: int, out?: string",
+        doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
+    },
+    MethodDoc {
+        name: "material.effective",
+        params: "id: int",
+        doc: "The material each primitive of an entity's mesh renderer renders with: [{source: slot|asset|inline|model, label, material, warning}] (values after overrides and tint).",
+    },
+    MethodDoc {
+        name: "asset.import",
+        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool",
+        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings}.",
+    },
+    MethodDoc {
+        name: "model.import_settings",
+        params: "path: string",
+        doc: "A model's import settings: {scale, up_axis, materials} (applied when it is placed in a scene).",
+    },
+    MethodDoc {
+        name: "model.set_import_settings",
+        params: "path: string, settings: {scale?, up_axis?, materials?}",
+        doc: "Change a model's import settings (missing fields keep their values). Affects placements made afterwards. Returns the stored settings.",
     },
     MethodDoc {
         name: "export.game",
@@ -999,9 +1034,21 @@ pub fn dispatch(
             };
             let mut value =
                 serde_json::to_value(&current).map_err(|e| RpcError::app(e.to_string()))?;
+            // An old client setting the linear `exposure` multiplier means
+            // "this multiplier": the current `exposure_ev` is dropped so the
+            // migration converts it instead of ignoring it (a patch setting
+            // both keeps `exposure_ev`).
+            let env_patch = patch.get("environment");
+            if env_patch.is_some_and(|e| e.get("exposure").is_some())
+                && env_patch.is_some_and(|e| e.get("exposure_ev").is_none())
+                && let Some(env) = value.get_mut("environment").and_then(Value::as_object_mut)
+            {
+                env.remove("exposure_ev");
+            }
             merge(&mut value, patch);
-            let settings: SceneSettings = serde_json::from_value(value)
+            let mut settings: SceneSettings = serde_json::from_value(value)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            settings.environment.migrate_legacy_exposure();
             if let Some(play) = &mut core.play {
                 play.sim.state.physics.set_gravity(settings.gravity);
             }
@@ -1835,6 +1882,50 @@ pub fn dispatch(
             write_png(&path, width, height, &pixels).map_err(RpcError::app)?;
             Ok(json!({"path": path.display().to_string(), "width": width, "height": height}))
         }
+        "asset.preview" => {
+            let size = match param(p, "size") {
+                None | Some(Value::Null) => 256,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|s| (16..=1024).contains(s))
+                    .ok_or_else(|| RpcError::invalid_params("`size` must be 16-1024"))?
+                    as u32,
+            };
+            let job = crate::asset_preview::PreviewJob::for_asset(core, req_str(p, "path")?, size)
+                .map_err(from_editor)?;
+            let capture =
+                capture.ok_or_else(|| RpcError::app("no GPU renderer available for previews"))?;
+            let out = opt_str(p, "out")?;
+            if out.is_some_and(|o| !o.to_ascii_lowercase().ends_with(".png")) {
+                return Err(RpcError::invalid_params("`out` must name a .png file"));
+            }
+            let pixels = capture.preview(core, &job).map_err(RpcError::app)?;
+            let png = encode_png(job.size, job.size, &pixels).map_err(RpcError::app)?;
+            let path = match out {
+                // Project files go through the editor's checks (no hidden paths) and are
+                // replaced atomically.
+                Some(rel) if !std::path::Path::new(rel).is_absolute() => {
+                    crate::core::write_project_file(&core.assets, rel, &png)
+                        .map_err(from_editor)?;
+                    core.assets
+                        .full_path(rel)
+                        .map_err(|e| RpcError::invalid_params(e.to_string()))?
+                }
+                other => {
+                    let path = other.map_or_else(
+                        || core.project_dir.join(".ember").join("preview.png"),
+                        PathBuf::from,
+                    );
+                    if let Some(dir) = path.parent() {
+                        std::fs::create_dir_all(dir).map_err(|e| RpcError::app(e.to_string()))?;
+                    }
+                    ember_runtime::core::fsutil::atomic_write(&path, &png)
+                        .map_err(|e| RpcError::app(format!("{}: {e}", path.display())))?;
+                    path
+                }
+            };
+            Ok(json!({"path": path.display().to_string(), "width": job.size, "height": job.size}))
+        }
         "render.debug_views" => Ok(json!({
             "views": DebugView::ALL.iter().map(|v| v.name()).collect::<Vec<_>>()
         })),
@@ -1865,10 +1956,110 @@ pub fn dispatch(
             let overwrite = param(p, "overwrite")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let out = core
-                .extract_gltf_materials(req_str(p, "path")?, opt_str(p, "out_dir")?, overwrite)
+            let path = req_str(p, "path")?;
+            let out_dir = opt_str(p, "out_dir")?;
+            let only: Option<Vec<EntityId>> = match param(p, "assign") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {
+                    let out = core
+                        .extract_gltf_materials(path, out_dir, overwrite)
+                        .map_err(from_editor)?;
+                    return Ok(json!({
+                        "materials": out.materials,
+                        "textures": out.textures,
+                        "assigned": [],
+                    }));
+                }
+                Some(Value::Bool(true)) => None,
+                Some(Value::Array(ids)) => Some(
+                    ids.iter()
+                        .map(|v| {
+                            v.as_u64().map(EntityId).ok_or_else(|| {
+                                RpcError::invalid_params("`assign` ids must be entity ids")
+                            })
+                        })
+                        .collect::<Result<_, _>>()?,
+                ),
+                Some(_) => {
+                    return Err(RpcError::invalid_params(
+                        "`assign` must be true or a list of entity ids",
+                    ));
+                }
+            };
+            let (out, assigned) = core
+                .extract_and_assign_materials(path, out_dir, overwrite, only.as_deref())
                 .map_err(from_editor)?;
-            serde_json::to_value(&out).map_err(|e| RpcError::app(e.to_string()))
+            Ok(json!({
+                "materials": out.materials,
+                "textures": out.textures,
+                "assigned": assigned.iter().map(|e| e.0).collect::<Vec<_>>(),
+            }))
+        }
+        "material.effective" => {
+            let id = req_id(p, "id")?;
+            let list = core.effective_materials(id).map_err(from_editor)?;
+            serde_json::to_value(&list).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "asset.import" => {
+            let files: Vec<PathBuf> = param(p, "files")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::invalid_params("`files` must be an array of paths"))?
+                .iter()
+                .map(|v| {
+                    v.as_str().map(PathBuf::from).ok_or_else(|| {
+                        RpcError::invalid_params("`files` must be an array of paths")
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let scale = match param(p, "scale") {
+                None | Some(Value::Null) => 1.0,
+                Some(v) => v
+                    .as_f64()
+                    .map(|x| x as f32)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| RpcError::invalid_params("`scale` must be a positive number"))?,
+            };
+            let up_axis = match opt_str(p, "up_axis")? {
+                None | Some("Y") | Some("y") => crate::core::UpAxis::Y,
+                Some("Z") | Some("z") => crate::core::UpAxis::Z,
+                Some(other) => {
+                    return Err(RpcError::invalid_params(format!(
+                        "`up_axis` must be \"Y\" or \"Z\", not `{other}`"
+                    )));
+                }
+            };
+            let options = crate::core::ImportOptions {
+                dest_dir: opt_str(p, "dir")?.map(str::to_string),
+                scale,
+                up_axis,
+                extract_materials: param(p, "extract_materials")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let report = core.import_files(&files, &options).map_err(from_editor)?;
+            serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "model.import_settings" => {
+            let s = core
+                .model_import_settings(req_str(p, "path")?)
+                .map_err(from_editor)?;
+            serde_json::to_value(&s).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "model.set_import_settings" => {
+            let path = req_str(p, "path")?;
+            let patch = param(p, "settings")
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| RpcError::invalid_params("`settings` must be an object"))?;
+            let current = core.model_import_settings(path).map_err(from_editor)?;
+            let mut value =
+                serde_json::to_value(&current).map_err(|e| RpcError::app(e.to_string()))?;
+            merge(&mut value, patch);
+            let settings: crate::core::ModelImportSettings = serde_json::from_value(value)
+                .map_err(|e| RpcError::invalid_params(format!("invalid settings: {e}")))?;
+            let stored = core
+                .set_model_import_settings(path, settings)
+                .map_err(from_editor)?;
+            serde_json::to_value(&stored).map_err(|e| RpcError::app(e.to_string()))
         }
         "export.game" => {
             let out = PathBuf::from(req_str(p, "out_dir")?);
@@ -2062,6 +2253,16 @@ fn merge(target: &mut Value, patch: Value) {
     }
 }
 
+/// Encodes RGBA8 pixels as a PNG file in memory.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "pixel buffer size does not match dimensions".to_string())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
 /// Writes RGBA8 pixels as a PNG.
 pub fn write_png(
     path: &std::path::Path,
@@ -2110,6 +2311,208 @@ mod tests {
                 m.name
             );
         }
+    }
+
+    /// An old client's linear `exposure` alone means that multiplier; next to
+    /// `exposure_ev` it is ignored (never added on top).
+    #[test]
+    fn legacy_exposure_patches_convert_or_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut set = |core: &mut EditorCore, env: Value| {
+            dispatch(
+                core,
+                None,
+                "scene.set_settings",
+                &json!({"patch": {"environment": env}}),
+                &mut fx,
+            )
+            .unwrap()
+        };
+        set(&mut core, json!({"exposure_ev": 3.0}));
+        let r = set(&mut core, json!({"exposure": 4.0}));
+        assert_eq!(r["environment"]["exposure_ev"], json!(2.0));
+        assert!(r["environment"].get("exposure").is_none());
+        let r = set(&mut core, json!({"exposure_ev": 1.0, "exposure": 4.0}));
+        assert_eq!(r["environment"]["exposure_ev"], json!(1.0));
+        assert_eq!(core.settings.environment.exposure_ev, 1.0);
+        let r = set(&mut core, json!({"bloom": {"enabled": false}}));
+        assert_eq!(r["environment"]["exposure_ev"], json!(1.0), "kept");
+    }
+
+    #[test]
+    fn import_extract_and_effective_materials_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/sandbox/assets/models/textured_crate.glb");
+        let report = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [src.to_str().unwrap()], "dir": "art", "scale": 2.0, "up_axis": "Z"}),
+        )
+        .unwrap();
+        assert_eq!(report["imported"], json!(["art/textured_crate.glb"]));
+        let settings = rpc(
+            &mut core,
+            "model.import_settings",
+            json!({"path": "art/textured_crate.glb"}),
+        )
+        .unwrap();
+        assert_eq!(settings["scale"], json!(2.0));
+        assert_eq!(settings["up_axis"], json!("Z"));
+        let changed = rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "art/textured_crate.glb", "settings": {"scale": 0.5}}),
+        )
+        .unwrap();
+        assert_eq!(changed["scale"], json!(0.5));
+        assert_eq!(changed["up_axis"], json!("Z"), "unchanged fields kept");
+        assert!(
+            rpc(
+                &mut core,
+                "model.set_import_settings",
+                json!({"path": "art/textured_crate.glb", "settings": {"up_axis": "W"}}),
+            )
+            .is_err()
+        );
+        assert!(rpc(&mut core, "asset.import", json!({"files": "x"})).is_err());
+        assert!(
+            rpc(
+                &mut core,
+                "asset.import",
+                json!({"files": [src.to_str().unwrap()], "scale": -1})
+            )
+            .is_err()
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "asset.import",
+                json!({"files": [src.to_str().unwrap()], "up_axis": "X"})
+            )
+            .is_err()
+        );
+
+        // Place it: the import settings scale the root.
+        let root = rpc(
+            &mut core,
+            "model.import",
+            json!({"path": "art/textured_crate.glb"}),
+        )
+        .unwrap();
+        let root = EntityId(root["id"].as_u64().unwrap());
+        let t = *core
+            .world
+            .get::<ember_runtime::core::Transform>(root)
+            .unwrap();
+        assert!((t.scale.x - 0.5).abs() < 1e-6, "{t:?}");
+        let mesh = core
+            .world
+            .entities()
+            .into_iter()
+            .find(|e| {
+                core.world
+                    .get::<ember_runtime::core::MeshRenderer>(*e)
+                    .is_some_and(|m| {
+                        matches!(&m.mesh, ember_runtime::core::MeshSource::Gltf { path, .. } if path == "art/textured_crate.glb")
+                    })
+            })
+            .unwrap();
+        let before = rpc(&mut core, "material.effective", json!({"id": mesh.0})).unwrap();
+        assert_eq!(before[0]["source"], json!("model"));
+        let out = rpc(
+            &mut core,
+            "material.extract_gltf",
+            json!({"path": "art/textured_crate.glb", "assign": true}),
+        )
+        .unwrap();
+        assert!(out["assigned"].as_array().unwrap().contains(&json!(mesh.0)));
+        let after = rpc(&mut core, "material.effective", json!({"id": mesh.0})).unwrap();
+        assert_eq!(after[0]["source"], json!("slot"));
+        assert_eq!(after[0]["label"], out["materials"][0]);
+        assert!(after[0]["material"]["base_color_texture"].is_string());
+        assert!(
+            rpc(
+                &mut core,
+                "material.extract_gltf",
+                json!({"path": "art/textured_crate.glb", "assign": "all"}),
+            )
+            .is_err()
+        );
+        assert!(rpc(&mut core, "material.effective", json!({"id": 999_999})).is_err());
+
+        // Previews: validated before rendering, and need a GPU host.
+        let preview = json!({"path": "art/textured_crate.glb", "size": 32});
+        assert!(
+            rpc(&mut core, "asset.preview", preview.clone()).is_err(),
+            "no GPU"
+        );
+        assert!(rpc(&mut core, "asset.preview", json!({"path": "a.png"})).is_err());
+        assert!(
+            rpc(
+                &mut core,
+                "asset.preview",
+                json!({"path": "art/textured_crate.glb", "size": 4})
+            )
+            .is_err()
+        );
+        struct Previewer;
+        impl FrameCapture for Previewer {
+            fn capture(
+                &mut self,
+                _: &EditorCore,
+                _: u32,
+                _: u32,
+                _: CameraChoice,
+            ) -> Result<Vec<u8>, String> {
+                Err("screenshots not needed".into())
+            }
+            fn preview(
+                &mut self,
+                _: &EditorCore,
+                job: &crate::asset_preview::PreviewJob,
+            ) -> Result<Vec<u8>, String> {
+                assert_eq!(job.kind, crate::asset_preview::PreviewKind::Model);
+                Ok(vec![200; (job.size * job.size * 4) as usize])
+            }
+        }
+        let out = dispatch(
+            &mut core,
+            Some(&mut Previewer),
+            "asset.preview",
+            &json!({"path": "art/textured_crate.glb", "size": 32, "out": "shots/crate.png"}),
+            &mut fx,
+        )
+        .unwrap();
+        assert_eq!(out["width"], json!(32));
+        let png = image::open(dir.path().join("shots/crate.png")).unwrap();
+        assert_eq!((png.width(), png.height()), (32, 32));
+        // Only .png outputs, and never hidden project paths.
+        let refused = |core: &mut EditorCore, fx: &mut Effects, out: &str| {
+            dispatch(
+                core,
+                Some(&mut Previewer),
+                "asset.preview",
+                &json!({"path": "art/textured_crate.glb", "size": 32, "out": out}),
+                fx,
+            )
+            .is_err()
+        };
+        std::fs::write(dir.path().join("main.scene.ron"), b"scene").unwrap();
+        assert!(refused(&mut core, &mut fx, "main.scene.ron"));
+        assert_eq!(
+            std::fs::read(dir.path().join("main.scene.ron")).unwrap(),
+            b"scene"
+        );
+        assert!(refused(&mut core, &mut fx, ".git/hooks/x.png"));
+        assert!(!dir.path().join(".git/hooks/x.png").exists());
     }
 
     /// A mono 16-bit PCM WAV of `seconds` of silence.

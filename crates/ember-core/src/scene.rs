@@ -390,8 +390,24 @@ pub struct EnvironmentSettings {
     /// Equirectangular HDRI asset path used for the skybox and image-based
     /// lighting. `None` uses a procedural sky.
     pub hdri: Option<String>,
-    /// Exposure multiplier applied before tonemapping.
-    pub exposure: f32,
+    /// Exposure in stops (EV) relative to Ember's reference: 0 is a camera
+    /// at EV100 15 (a sunny day), +1 doubles the image brightness, +8 is a
+    /// lit interior (EV100 7). See [`crate::lookdev::ev100_of_exposure`] and
+    /// the light units in `docs/renderer.md`.
+    ///
+    /// A document without the field deserializes it as NaN ("absent") so
+    /// [`Self::migrate_legacy_exposure`], which every loader calls, can tell
+    /// an old file (legacy `exposure` only) from one that sets both; the
+    /// migration always leaves a finite value.
+    #[serde(default = "absent_exposure_ev")]
+    pub exposure_ev: f32,
+    /// The linear exposure multiplier of files written before
+    /// [`Self::exposure_ev`] existed (`exposure: 0.8`). Read for migration
+    /// only and never written: [`Self::migrate_legacy_exposure`] folds it
+    /// into `exposure_ev` (scene loads do this), and renderers multiply it in
+    /// until then so an unmigrated value never changes the look.
+    #[serde(rename = "exposure", skip_serializing)]
+    pub legacy_exposure: Option<f32>,
     /// Tonemapping operator.
     pub tonemapping: Tonemapping,
     /// Scale of image-based (ambient) lighting.
@@ -430,7 +446,8 @@ impl Default for EnvironmentSettings {
     fn default() -> Self {
         Self {
             hdri: None,
-            exposure: 1.0,
+            exposure_ev: 0.0,
+            legacy_exposure: None,
             tonemapping: Tonemapping::Aces,
             ibl_intensity: 1.0,
             sky_intensity: 1.0,
@@ -447,6 +464,77 @@ impl Default for EnvironmentSettings {
             auto_exposure: AutoExposureSettings::default(),
             msaa_samples: 1,
             fxaa: true,
+        }
+    }
+}
+
+/// Serde default of [`EnvironmentSettings::exposure_ev`] when a document
+/// does not have the field (see its docs).
+fn absent_exposure_ev() -> f32 {
+    f32::NAN
+}
+
+/// What [`EnvironmentSettings::migrate_legacy_exposure`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExposureMigration {
+    /// An old file's linear `exposure` became `exposure_ev` (an info note).
+    Converted(String),
+    /// The file set both; `exposure_ev` won and the legacy value was dropped
+    /// (a warning for the user).
+    LegacyIgnored(String),
+}
+
+impl EnvironmentSettings {
+    /// The exposure in stops including a not yet migrated legacy multiplier:
+    /// `exposure_ev` when it is set (finite), else the legacy multiplier in
+    /// stops (non-finite or non-positive legacy values count as 0 EV).
+    pub fn effective_exposure_ev(&self) -> f32 {
+        let ev = if self.exposure_ev.is_finite() {
+            self.exposure_ev
+        } else {
+            self.legacy_exposure
+                .filter(|e| e.is_finite() && *e > 0.0)
+                .map_or(0.0, f32::log2)
+        };
+        ev.clamp(
+            -crate::lookdev::MAX_EXPOSURE_EV,
+            crate::lookdev::MAX_EXPOSURE_EV,
+        )
+    }
+
+    /// Linear multiplier of the exposure (`2^effective_exposure_ev`), what the
+    /// renderer applies before tonemapping.
+    pub fn exposure_multiplier(&self) -> f32 {
+        self.effective_exposure_ev().exp2()
+    }
+
+    /// Folds a legacy linear `exposure` into [`Self::exposure_ev`] so the
+    /// image stays the same, and resolves an absent `exposure_ev` (see its
+    /// docs). A document that sets both keeps `exposure_ev` and drops the
+    /// legacy value. Returns what happened, or `None` when there was nothing
+    /// to migrate.
+    pub fn migrate_legacy_exposure(&mut self) -> Option<ExposureMigration> {
+        let present = self.exposure_ev.is_finite();
+        let legacy = self.legacy_exposure.take();
+        match (present, legacy) {
+            (true, None) => None,
+            (false, None) => {
+                self.exposure_ev = 0.0;
+                None
+            }
+            (false, Some(legacy)) => {
+                self.legacy_exposure = Some(legacy);
+                self.exposure_ev = self.effective_exposure_ev();
+                self.legacy_exposure = None;
+                Some(ExposureMigration::Converted(format!(
+                    "exposure multiplier {legacy} converted to {:.3} EV",
+                    self.exposure_ev
+                )))
+            }
+            (true, Some(legacy)) => Some(ExposureMigration::LegacyIgnored(format!(
+                "both `exposure_ev: {}` and the old `exposure: {legacy}` are set; the old value is ignored",
+                self.exposure_ev
+            ))),
         }
     }
 }
@@ -570,6 +658,13 @@ impl SceneFile {
         let (mut scene, mut warnings): (SceneFile, Vec<String>) = parse_with_warnings(text)?;
         let version = scene.version;
         check_version(&mut scene, version, SCENE_MIGRATIONS, &mut warnings)?;
+        // Not a format version step: the old field keeps loading in every
+        // version and is rewritten as `exposure_ev` on the next save.
+        match scene.settings.environment.migrate_legacy_exposure() {
+            Some(ExposureMigration::Converted(note)) => log::info!("scene: {note}"),
+            Some(ExposureMigration::LegacyIgnored(note)) => warnings.push(note),
+            None => {}
+        }
         scene.version = FORMAT_VERSION;
         scene.header = leading_comments(text);
         validate_ids(&scene.entities)?;
@@ -769,6 +864,77 @@ impl Prefab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_exposure_multiplier_migrates_to_ev() {
+        // A scene written before exposure_ev: the multiplier becomes stops,
+        // the image brightness (the multiplier) stays the same.
+        let text = "(version: 2, settings: (environment: (exposure: 0.8)), entities: [])";
+        let (scene, _) = SceneFile::from_ron_with_warnings(text).unwrap();
+        let env = &scene.settings.environment;
+        assert_eq!(env.legacy_exposure, None);
+        assert!((env.exposure_ev - 0.8f32.log2()).abs() < 1e-6);
+        assert!((env.exposure_multiplier() - 0.8).abs() < 1e-5);
+        // Saved as exposure_ev only; reloading keeps the value.
+        let saved = scene.to_ron().unwrap();
+        assert!(
+            saved.contains("exposure_ev") && !saved.contains("exposure:"),
+            "{saved}"
+        );
+        let (back, _) = SceneFile::from_ron_with_warnings(&saved).unwrap();
+        assert!((back.settings.environment.exposure_ev - env.exposure_ev).abs() < 1e-6);
+        // An unmigrated value (e.g. from JSON) still renders the same.
+        let raw: EnvironmentSettings = serde_json::from_str(r#"{"exposure": 2.0}"#).unwrap();
+        assert!((raw.exposure_multiplier() - 2.0).abs() < 1e-5);
+        assert!(
+            !serde_json::to_string(&raw)
+                .unwrap()
+                .contains("\"exposure\"")
+        );
+        // Nonsense legacy values are ignored, extreme ones clamped.
+        let mut bad = EnvironmentSettings {
+            exposure_ev: f32::NAN,
+            legacy_exposure: Some(-3.0),
+            ..EnvironmentSettings::default()
+        };
+        assert_eq!(bad.effective_exposure_ev(), 0.0);
+        assert!(bad.migrate_legacy_exposure().is_some());
+        assert_eq!(bad.exposure_ev, 0.0);
+        // A file without either field gets 0 EV, finite after loading.
+        let (plain, w) = SceneFile::from_ron_with_warnings(
+            "(version: 2, settings: (environment: ()), entities: [])",
+        )
+        .unwrap();
+        assert_eq!(plain.settings.environment.exposure_ev, 0.0);
+        assert!(w.is_empty());
+        // Both set: exposure_ev wins (not added), with a warning.
+        let (both, w) = SceneFile::from_ron_with_warnings(
+            "(version: 2, settings: (environment: (exposure_ev: 1.5, exposure: 4.0)), entities: [])",
+        )
+        .unwrap();
+        let env = &both.settings.environment;
+        assert_eq!(env.exposure_ev, 1.5);
+        assert_eq!(env.legacy_exposure, None);
+        assert!(w.iter().any(|w| w.contains("ignored")), "{w:?}");
+        let explicit_zero = EnvironmentSettings {
+            exposure_ev: 0.0,
+            legacy_exposure: Some(4.0),
+            ..EnvironmentSettings::default()
+        };
+        assert_eq!(explicit_zero.effective_exposure_ev(), 0.0);
+        let huge = EnvironmentSettings {
+            exposure_ev: 1e9,
+            ..EnvironmentSettings::default()
+        };
+        assert_eq!(
+            huge.effective_exposure_ev(),
+            crate::lookdev::MAX_EXPOSURE_EV
+        );
+        assert_eq!(
+            EnvironmentSettings::default().migrate_legacy_exposure(),
+            None
+        );
+    }
     use crate::components::*;
     use glam::{Quat, Vec4};
 

@@ -432,3 +432,104 @@ fn edits_made_while_a_prefab_was_missing_survive_the_relink() {
     assert_eq!(x, Some(42.0));
     assert!(core.prefab_problems().is_empty());
 }
+
+// ------------------------------------------------- merged material saves
+
+/// A fresh project with a texture referenced by a material asset.
+fn material_project() -> (tempfile::TempDir, EditorCore) {
+    let (d, mut core) = project();
+    std::fs::write(d.path().join("t.png"), b"png").unwrap();
+    core.create_material(
+        "m.material.ron",
+        Some(serde_json::json!({"base_color_texture": "t.png", "roughness": 0.5})),
+        false,
+    )
+    .unwrap();
+    (d, core)
+}
+
+fn texture_of(core: &EditorCore) -> Option<String> {
+    core.read_material("m.material.ron")
+        .unwrap()
+        .base_color_texture
+}
+
+#[test]
+fn undoing_a_texture_rename_keeps_a_later_outside_edit_of_the_material() {
+    let (d, mut core) = material_project();
+    core.rename_asset("t.png", "u.png").unwrap();
+    assert_eq!(texture_of(&core).as_deref(), Some("u.png"));
+    // Another tool edits the rewritten material after the rename.
+    let path = d.path().join("m.material.ron");
+    let edited = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("roughness: 0.5", "roughness: 0.75");
+    assert!(edited.contains("0.75"));
+    std::fs::write(&path, &edited).unwrap();
+    core.undo().unwrap();
+    assert!(d.path().join("t.png").is_file());
+    let m = core.read_material("m.material.ron").unwrap();
+    assert_eq!(m.base_color_texture.as_deref(), Some("t.png"));
+    assert_eq!(m.roughness, 0.75, "the newer edit survives the undo");
+    core.redo().unwrap();
+    let m = core.read_material("m.material.ron").unwrap();
+    assert_eq!(m.base_color_texture.as_deref(), Some("u.png"));
+    assert_eq!(m.roughness, 0.75);
+}
+
+#[test]
+fn material_edits_and_texture_renames_undo_and_redo_in_order() {
+    let (d, mut core) = material_project();
+    core.rename_asset("t.png", "u.png").unwrap();
+    core.write_material("m.material.ron", serde_json::json!({"roughness": 0.25}))
+        .unwrap();
+    core.undo().unwrap();
+    let m = core.read_material("m.material.ron").unwrap();
+    assert_eq!(
+        (m.base_color_texture.as_deref(), m.roughness),
+        (Some("u.png"), 0.5)
+    );
+    core.undo().unwrap();
+    assert!(d.path().join("t.png").is_file());
+    assert_eq!(texture_of(&core).as_deref(), Some("t.png"));
+    core.redo().unwrap();
+    core.redo().unwrap();
+    let m = core.read_material("m.material.ron").unwrap();
+    assert_eq!(
+        (m.base_color_texture.as_deref(), m.roughness),
+        (Some("u.png"), 0.25)
+    );
+    assert!(d.path().join("u.png").is_file());
+}
+
+#[test]
+fn a_material_edit_is_saved_already_and_leaves_the_scene_clean() {
+    let (_d, mut core) = material_project();
+    assert!(!core.dirty);
+    core.write_material("m.material.ron", serde_json::json!({"roughness": 0.25}))
+        .unwrap();
+    assert!(
+        !core.dirty,
+        "the material file is written; the scene is unchanged"
+    );
+    core.undo().unwrap();
+    assert!(!core.dirty);
+    assert_eq!(core.read_material("m.material.ron").unwrap().roughness, 0.5);
+}
+
+#[test]
+fn undoing_a_model_rename_moves_its_edited_import_settings_back() {
+    let (d, mut core) = project();
+    std::fs::write(d.path().join("a.glb"), b"glb").unwrap();
+    std::fs::write(d.path().join("a.glb.import.ron"), "(scale: 2.0)").unwrap();
+    core.rename_asset("a.glb", "b.glb").unwrap();
+    // The settings are edited at their new place after the rename.
+    std::fs::write(d.path().join("b.glb.import.ron"), "(scale: 3.0)").unwrap();
+    core.undo().unwrap();
+    assert!(d.path().join("a.glb").is_file());
+    assert_eq!(
+        read(&d, "a.glb.import.ron").as_deref(),
+        Some("(scale: 3.0)")
+    );
+    assert!(read(&d, "b.glb.import.ron").is_none());
+}

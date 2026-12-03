@@ -175,6 +175,8 @@ pub struct EditorCore {
     level: level::LevelGeometry,
     /// The asset browser's sound preview player.
     sound_preview: preview::SoundPreview,
+    /// Parsed glTF materials for the inspector (see [`EditorCore::model_materials`]).
+    model_materials: std::cell::RefCell<materials::ModelMaterialCache>,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -246,6 +248,7 @@ impl EditorCore {
             debug_pauses: 0,
             breakpoint_generation: 0,
             sound_preview: preview::SoundPreview::default(),
+            model_materials: Default::default(),
         };
         core.load_debug_settings();
         let startup = core.manifest.startup_scene.clone();
@@ -599,7 +602,10 @@ impl EditorCore {
                 EditorError::Io(format!(
                     "cannot {what} the rename: moving `{from}` to `{to}` failed ({e}); nothing was changed"
                 ))
-            })
+            })?;
+        // A model's import settings go with it, as they are now.
+        self.move_import_settings(&from, &to);
+        Ok(())
     }
 
     /// Refuses an undo or redo whose file move cannot happen: something
@@ -1112,6 +1118,9 @@ impl EditorCore {
         }
         std::fs::rename(&from_full, &to_full)
             .map_err(|e| EditorError::Io(format!("{}: {e}", from_full.display())))?;
+        // A model's import settings move with it (see `import`); undo and
+        // redo move them along with the model (see `move_for_step`).
+        self.move_import_settings(&from_n, &to_n);
         self.follow_move(&from_n, &to_n);
         self.prefabs.invalidate(&from_n);
         if recording {
@@ -1142,14 +1151,16 @@ impl EditorCore {
     }
 
     /// Replaces quoted references to `from` (a file, or a folder prefix) by
-    /// `to` in every scene, prefab and script file except the open document
-    /// (which is updated in memory). The scene waiting behind a prefab open
-    /// for editing is updated in memory *and* in its file, and keeps
-    /// knowing which version of the file it matches, so it neither points
-    /// at the old path nor mistakes the rewrite for an outside change.
-    /// Text-level replacement of the exact quoted path keeps each file's
-    /// formatting and comments, and works on whatever the files contain
-    /// now. Returns the rewritten paths.
+    /// `to` in every scene, prefab, script, material asset (its textures) and
+    /// model import settings file (its extracted materials) except the open
+    /// document (which is updated in memory). The scene waiting behind a
+    /// prefab open for editing is updated in memory *and* in its file, and
+    /// keeps knowing which version of the file it matches, so it neither
+    /// points at the old path nor mistakes the rewrite for an outside
+    /// change. Text-level replacement of the exact quoted path keeps each
+    /// file's formatting and comments, and works on whatever the files
+    /// contain now (so undoing a rename, which rewrites them back, never
+    /// loses edits made since). Returns the rewritten paths.
     fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<String> {
         let mut changed = Vec::new();
         // Plain and escaped spellings (RON escapes `'`, `"` and `\`), like
@@ -1170,7 +1181,9 @@ impl EditorCore {
         for file in self.assets.list() {
             let is_ref_file = file.ends_with(".scene.ron")
                 || file.ends_with(".prefab.ron")
-                || file.ends_with(".spk");
+                || file.ends_with(".spk")
+                || file.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
+                || is_import_settings(&file);
             if !is_ref_file
                 || file == self.scene_path
                 || Some(&file) == waiting.as_ref()
@@ -1214,6 +1227,10 @@ impl EditorCore {
             std::fs::remove_file(&full)
         }
         .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))?;
+        if meta.is_file() && is_model_path(&normalized) {
+            // The model's import settings mean nothing without it.
+            remove_project_file(&self.assets, &import::settings_path(&normalized))?;
+        }
         self.log.info("editor", format!("deleted {normalized}"));
         Ok(())
     }
@@ -1632,22 +1649,9 @@ impl EditorCore {
             // The export wrote it into the manifest on disk; keep the
             // in-memory copy in sync so a later save does not drop it.
             self.manifest.identifier = id.clone();
-            self.log.info(
-                "editor",
-                format!(
-                    "save identifier set to `{id}` in the project manifest; it keeps players' saves when the game is renamed"
-                ),
-            );
+            self.log.info("editor", identifier_message(id));
         }
-        self.log.info(
-            "editor",
-            format!(
-                "exported {} for {} ({} assets)",
-                report.package.display(),
-                target.label(),
-                report.asset_count
-            ),
-        );
+        self.log.info("editor", export_summary(&report));
         for note in &report.notes {
             self.log.warn("export", note.clone());
         }
@@ -1656,10 +1660,17 @@ impl EditorCore {
 }
 
 mod animation;
+mod export_text;
+pub use export_text::{export_summary, identifier_message};
 mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path};
+mod import;
+pub use import::{
+    IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelImportSettings, UpAxis,
+    gltf_dependencies, is_import_settings, is_model_path,
+};
 mod materials;
-pub use materials::ExtractedMaterials;
+pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials};
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]

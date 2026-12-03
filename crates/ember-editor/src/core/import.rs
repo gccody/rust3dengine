@@ -1,0 +1,1055 @@
+//! Importing files from outside the project (File → Import, files dragged in from the OS
+//! file manager, `asset.import` over RPC) and the per-model import settings.
+//!
+//! An import copies each file into the project, choosing a sensible folder by type when no
+//! destination is given and a free name on collision. A `.gltf` keeps working after the
+//! copy: the buffers and images it references by relative URI are copied along, into a
+//! folder of their own so two models with a `texture.png` each never clash. Unsafe URIs
+//! (absolute, or leaving the model's folder) are skipped with a warning rather than
+//! followed.
+//!
+//! Models get *import settings* stored next to them in `<model>.import.ron`: a uniform
+//! scale (centimetre models), the source's up axis (Z-up exports from CAD and some DCC
+//! tools) and the material assets extracted from the model. The file is the model's memory:
+//! every later placement of the model in a scene (drag and drop, `model.import`) applies
+//! the scale and axis fix to the instance's root and assigns the extracted materials to its
+//! primitives, so the settings are chosen once, at import time, not every time it is
+//! placed. The asset browser hides these files and moves or deletes them with their model.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ember_runtime::core::assets::{AssetSource, normalize_path, resolve_relative};
+use ember_runtime::core::fsutil::atomic_create_with;
+use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::lookdev;
+use serde::{Deserialize, Serialize};
+
+use super::{EditorCore, EditorError, EditorResult, invalid};
+
+/// Suffix of a model's import settings file (`models/crate.glb.import.ron`).
+pub const IMPORT_SUFFIX: &str = ".import.ron";
+/// Largest file accepted by an import.
+pub const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Most files one import accepts (dependencies of `.gltf` files not counted).
+pub const MAX_IMPORT_FILES: usize = 256;
+/// Most external files a `.gltf` may pull in.
+const MAX_DEPENDENCIES: usize = 512;
+/// Largest import settings file read.
+const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+/// Largest `.gltf` JSON parsed for its dependencies.
+const MAX_GLTF_JSON_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The axis that points up in a model file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpAxis {
+    /// Y up (glTF's convention, nothing to fix).
+    #[default]
+    Y,
+    /// Z up: instances are turned −90° about X so the model stands upright.
+    Z,
+}
+
+/// What a model's `.import.ron` stores (see the module docs).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelImportSettings {
+    /// Uniform scale applied to every placed instance (0.01 for centimetre files).
+    pub scale: f32,
+    /// The model's up axis.
+    pub up_axis: UpAxis,
+    /// Material asset per glTF material index (written by material extraction); placed
+    /// instances get them as per-primitive material slots.
+    pub materials: Vec<Option<String>>,
+}
+
+impl Default for ModelImportSettings {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            up_axis: UpAxis::Y,
+            materials: Vec::new(),
+        }
+    }
+}
+
+impl ModelImportSettings {
+    /// Smallest and largest accepted scale.
+    pub const SCALE_RANGE: (f32, f32) = (1e-4, 1e4);
+
+    /// Clamps the scale into [`Self::SCALE_RANGE`] (1 when not finite) and drops material
+    /// paths that are not valid material asset paths.
+    pub fn sanitized(mut self) -> Self {
+        let (lo, hi) = Self::SCALE_RANGE;
+        self.scale = if self.scale.is_finite() {
+            self.scale.clamp(lo, hi)
+        } else {
+            1.0
+        };
+        for m in &mut self.materials {
+            *m = m.take().and_then(|p| lookdev::material_path(&p).ok());
+        }
+        self
+    }
+
+    /// Whether these are the defaults (no file needs to be kept).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The rotation fixing the up axis.
+    pub fn rotation(&self) -> Quat {
+        match self.up_axis {
+            UpAxis::Y => Quat::IDENTITY,
+            UpAxis::Z => Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+        }
+    }
+
+    /// Whether placing the model changes its root transform.
+    pub fn changes_transform(&self) -> bool {
+        self.scale != 1.0 || self.up_axis != UpAxis::Y
+    }
+}
+
+/// Options of one import.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportOptions {
+    /// Destination folder (project path); `None` picks a folder per file type.
+    pub dest_dir: Option<String>,
+    /// Scale stored in imported models' settings.
+    pub scale: f32,
+    /// Up axis stored in imported models' settings.
+    pub up_axis: UpAxis,
+    /// Extract imported models' materials (and textures) into material assets.
+    pub extract_materials: bool,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            dest_dir: None,
+            scale: 1.0,
+            up_axis: UpAxis::Y,
+            extract_materials: false,
+        }
+    }
+}
+
+/// What an import did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ImportReport {
+    /// Project paths of the imported files, in the order given.
+    pub imported: Vec<String>,
+    /// Buffers and images copied along with `.gltf` files.
+    pub dependencies: Vec<String>,
+    /// Material assets extracted from imported models.
+    pub materials: Vec<String>,
+    /// Textures extracted from imported models.
+    pub textures: Vec<String>,
+    /// Problems that did not stop the import (skipped URIs, failed extraction).
+    pub warnings: Vec<String>,
+}
+
+/// The import settings path of a model.
+pub fn settings_path(model: &str) -> String {
+    format!("{model}{IMPORT_SUFFIX}")
+}
+
+/// Whether a project path is a model's import settings file.
+pub fn is_import_settings(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(IMPORT_SUFFIX)
+}
+
+/// Whether a path names a glTF model.
+pub fn is_model_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.ends_with(".glb") || p.ends_with(".gltf")
+}
+
+/// The folder a file of this name goes to when the import names none.
+pub fn default_import_dir(file_name: &str) -> &'static str {
+    let lower = file_name.to_ascii_lowercase();
+    let ends = |exts: &[&str]| exts.iter().any(|e| lower.ends_with(e));
+    if ends(&[".spk"]) {
+        "scripts"
+    } else if ends(&[".glb", ".gltf"]) {
+        "assets/models"
+    } else if ends(&[".png", ".jpg", ".jpeg"]) {
+        "assets/textures"
+    } else if ends(&[".hdr"]) {
+        "assets/hdri"
+    } else if ends(super::AUDIO_EXTENSIONS) {
+        "assets/audio"
+    } else if ends(&[lookdev::MATERIAL_EXTENSION]) {
+        "assets/materials"
+    } else if ends(&[".scene.ron"]) {
+        "scenes"
+    } else if ends(&[".prefab.ron"]) {
+        "prefabs"
+    } else {
+        "assets"
+    }
+}
+
+/// `name.ext` -> `name (n).ext` (the first dot starts the extension, so
+/// `a.scene.ron` -> `a (2).scene.ron`).
+fn numbered(name: &str, n: usize) -> String {
+    match name.split_once('.') {
+        Some((stem, ext)) => format!("{stem} ({n}).{ext}"),
+        None => format!("{name} ({n})"),
+    }
+}
+
+/// The file name an outside file gets in the project: characters that project paths treat
+/// as separators or reject (`\`, `/`, `:`, control characters) become `_`, so the name stays
+/// one path component (`\bricks.png` becomes `_bricks.png`, never `bricks.png`).
+pub fn project_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// `name` without its last extension (`tree.v1.glb` -> `tree.v1`; `model` when nothing is
+/// left).
+pub fn file_stem(name: &str) -> &str {
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    if stem.is_empty() { "model" } else { stem }
+}
+
+/// A free project path `dir/name`, numbering the name on collision (`taken` also counts as
+/// occupied). Collisions are checked on the normalized path, the one that is written.
+fn free_path(
+    core: &EditorCore,
+    dir: &str,
+    name: &str,
+    taken: &BTreeSet<String>,
+) -> EditorResult<String> {
+    let name = project_file_name(name);
+    let expected_dir = if dir.is_empty() {
+        None
+    } else {
+        Some(normalize_path(dir).map_err(|e| invalid(e.to_string()))?)
+    };
+    let join = |n: &str| -> EditorResult<String> {
+        let rel = match &expected_dir {
+            Some(d) => normalize_path(&format!("{d}/{n}")),
+            None => normalize_path(n),
+        }
+        .map_err(|e| invalid(e.to_string()))?;
+        // The name must stay one component of the folder it was meant for (`..`, `.`).
+        if rel.rsplit_once('/').map(|(d, _)| d) != expected_dir.as_deref() {
+            return Err(invalid(format!("`{n}` is not a valid file name")));
+        }
+        Ok(rel)
+    };
+    let occupied =
+        |p: &str| std::fs::symlink_metadata(core.project_dir.join(p)).is_ok() || taken.contains(p);
+    let mut rel = join(&name)?;
+    let mut n = 2;
+    while occupied(&rel) {
+        rel = join(&numbered(&name, n))?;
+        n += 1;
+        if n > 10_000 {
+            return Err(invalid(format!("too many files named {name}")));
+        }
+    }
+    Ok(rel)
+}
+
+/// Decodes `%XX` escapes of a URI (invalid escapes are kept as written).
+fn percent_decode(uri: &str) -> String {
+    let bytes = uri.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| uri.to_string())
+}
+
+/// The relative file URIs (buffers and images, not `data:`) of a glTF JSON document, or of
+/// the JSON chunk of a `.glb`. Each is decoded and checked to stay inside the model's
+/// folder; unsafe ones are returned separately.
+pub fn gltf_dependencies(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
+    let Some(doc) = gltf_json(bytes) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut safe = Vec::new();
+    let mut unsafe_uris = Vec::new();
+    for list in ["buffers", "images"] {
+        let Some(items) = doc.get(list).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in items {
+            let Some(uri) = item.get("uri").and_then(|u| u.as_str()) else {
+                continue;
+            };
+            if uri.starts_with("data:") {
+                continue;
+            }
+            let decoded = percent_decode(uri);
+            let ok = !decoded.contains(':')
+                && !decoded.starts_with(['/', '\\'])
+                && !decoded.split(['/', '\\']).any(|s| s == "..");
+            match (ok, resolve_relative("model.gltf", &decoded)) {
+                (true, Ok(p)) => {
+                    if !safe.contains(&p) {
+                        safe.push(p);
+                    }
+                }
+                _ => unsafe_uris.push(uri.to_string()),
+            }
+        }
+    }
+    (safe, unsafe_uris)
+}
+
+/// The JSON document of a `.gltf`, or the JSON chunk of a `.glb` (no buffers or images are
+/// read or decoded).
+pub(crate) fn gltf_json(bytes: &[u8]) -> Option<serde_json::Value> {
+    let json: &[u8] = if bytes.starts_with(b"glTF") && bytes.len() >= 20 {
+        let len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        bytes.get(20..20usize.checked_add(len)?)?
+    } else {
+        bytes
+    };
+    serde_json::from_slice(json).ok()
+}
+
+/// Copies `src` to the new file `dest` through a temporary file, so a crash never leaves
+/// half a file; fails instead of replacing an existing `dest`.
+fn copy_new(src: &Path, dest: &Path) -> io::Result<()> {
+    if let Some(d) = dest.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut input = std::fs::File::open(src)?;
+    atomic_create_with(dest, |file| io::copy(&mut input, file).map(|_| ()))
+}
+
+/// Whether a `.gltf` dependency is a regular file (not a symbolic link) inside the model's
+/// source folder, so an import never copies files from elsewhere on disk into the project.
+fn dependency_ok(src_dir: &Path, from: &Path) -> bool {
+    let regular = std::fs::symlink_metadata(from)
+        .is_ok_and(|m| m.file_type().is_file() && m.len() <= MAX_IMPORT_BYTES);
+    // A symlinked folder on the way is caught by comparing the real paths.
+    let inside = match (src_dir.canonicalize(), from.canonicalize()) {
+        (Ok(dir), Ok(file)) => file.starts_with(dir),
+        _ => false,
+    };
+    regular && inside
+}
+
+/// Checks that `src` is a regular, visible file of an accepted size; returns its name.
+fn source_file_name(src: &Path) -> EditorResult<String> {
+    let meta = std::fs::metadata(src).map_err(|e| invalid(format!("{}: {e}", src.display())))?;
+    if !meta.is_file() {
+        return Err(invalid(format!("{} is not a file", src.display())));
+    }
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err(invalid(format!(
+            "{} is larger than {} GB",
+            src.display(),
+            MAX_IMPORT_BYTES >> 30
+        )));
+    }
+    let name = src.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        invalid(format!(
+            "{}: the file name is not valid UTF-8",
+            src.display()
+        ))
+    })?;
+    if name.starts_with('.') {
+        return Err(invalid(format!("{name}: hidden files cannot be imported")));
+    }
+    if is_import_settings(name) {
+        return Err(invalid(format!(
+            "{name}: import settings are created by the editor, not imported"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+impl EditorCore {
+    /// The import settings of a model (defaults when it has none or they do not parse).
+    pub fn model_import_settings(&self, model: &str) -> EditorResult<ModelImportSettings> {
+        let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
+        if !is_model_path(&model) {
+            return Err(invalid(format!("`{model}` is not a .glb or .gltf model")));
+        }
+        let path = settings_path(&model);
+        if !self.assets.exists(&path) {
+            return Ok(ModelImportSettings::default());
+        }
+        let bytes = self
+            .assets
+            .read(&path)
+            .map_err(|e| invalid(e.to_string()))?;
+        if bytes.len() > MAX_SETTINGS_BYTES {
+            return Err(invalid(format!("{path} is too large")));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| invalid(format!("{path} is not UTF-8")))?;
+        let settings: ModelImportSettings = ron::Options::default()
+            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+            .from_str(&text)
+            .map_err(|e| invalid(format!("{path}: {e}")))?;
+        Ok(settings.sanitized())
+    }
+
+    /// Stores a model's import settings (deleting the file when they are the defaults).
+    /// Instances already in scenes keep their transforms; the settings apply to placements
+    /// made afterwards.
+    pub fn set_model_import_settings(
+        &mut self,
+        model: &str,
+        settings: ModelImportSettings,
+    ) -> EditorResult<ModelImportSettings> {
+        let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
+        if !is_model_path(&model) {
+            return Err(invalid(format!("`{model}` is not a .glb or .gltf model")));
+        }
+        if !self.assets.exists(&model) {
+            return Err(invalid(format!("`{model}` does not exist")));
+        }
+        let settings = settings.sanitized();
+        let path = settings_path(&model);
+        if settings.is_default() {
+            super::remove_project_file(&self.assets, &path)?;
+        } else {
+            let config = ron::ser::PrettyConfig::default()
+                .struct_names(false)
+                .indentor("  ".to_string());
+            let body = ron::ser::to_string_pretty(&settings, config)
+                .map_err(|e| EditorError::Io(e.to_string()))?;
+            let text = format!(
+                "// Import settings of {model}, applied when it is placed in a scene.\n{body}\n"
+            );
+            self.write_asset_text(&path, &text)?;
+        }
+        Ok(settings)
+    }
+
+    /// Imports files from outside the project (see the module docs). Each file is imported
+    /// independently: one that fails is reported as an error only when nothing could be
+    /// imported, otherwise as a warning.
+    pub fn import_files(
+        &mut self,
+        sources: &[PathBuf],
+        options: &ImportOptions,
+    ) -> EditorResult<ImportReport> {
+        if sources.is_empty() {
+            return Err(invalid("no files to import"));
+        }
+        if sources.len() > MAX_IMPORT_FILES {
+            return Err(invalid(format!(
+                "at most {MAX_IMPORT_FILES} files can be imported at once"
+            )));
+        }
+        let dest_dir = match &options.dest_dir {
+            Some(d) if !d.trim().is_empty() => {
+                let d = normalize_path(d).map_err(|e| invalid(e.to_string()))?;
+                if d.split('/').any(|s| s.starts_with('.')) {
+                    return Err(invalid(format!("cannot import into hidden folder `{d}`")));
+                }
+                Some(d)
+            }
+            _ => None,
+        };
+        let mut report = ImportReport::default();
+        let mut errors = Vec::new();
+        let mut taken = BTreeSet::new();
+        for src in sources {
+            match self.import_one(src, dest_dir.as_deref(), options, &mut report, &mut taken) {
+                Ok(()) => {}
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        if report.imported.is_empty() {
+            return Err(invalid(errors.join("; ")));
+        }
+        report.warnings.extend(errors);
+        self.log
+            .info("editor", format!("imported {}", report.imported.join(", ")));
+        for w in &report.warnings {
+            self.log.warn("editor", format!("import: {w}"));
+        }
+        Ok(report)
+    }
+
+    fn import_one(
+        &mut self,
+        src: &Path,
+        dest_dir: Option<&str>,
+        options: &ImportOptions,
+        report: &mut ImportReport,
+        taken: &mut BTreeSet<String>,
+    ) -> EditorResult<()> {
+        let name = source_file_name(src)?;
+        let dir = dest_dir
+            .unwrap_or_else(|| default_import_dir(&name))
+            .to_string();
+        let lower = name.to_ascii_lowercase();
+        // A .gltf with external files goes into a folder of its own with them.
+        let deps = if lower.ends_with(".gltf") {
+            let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+            if size > MAX_GLTF_JSON_BYTES {
+                return Err(invalid(format!("{name}: the glTF JSON is too large")));
+            }
+            let bytes =
+                std::fs::read(src).map_err(|e| invalid(format!("{}: {e}", src.display())))?;
+            let (deps, rejected) = gltf_dependencies(&bytes);
+            for uri in rejected {
+                report.warnings.push(format!(
+                    "{name}: skipped `{uri}` (outside the model's folder or not a relative path)"
+                ));
+            }
+            if deps.len() > MAX_DEPENDENCIES {
+                return Err(invalid(format!("{name} references too many files")));
+            }
+            deps
+        } else {
+            Vec::new()
+        };
+        let model_path = if deps.is_empty() {
+            free_path(self, &dir, &name, taken)?
+        } else {
+            let folder = free_path(self, &dir, file_stem(&name), taken)?;
+            taken.insert(folder.clone());
+            format!("{folder}/{}", project_file_name(&name))
+        };
+        let src_dir = src.parent().unwrap_or(Path::new("."));
+        let mut copied_deps = Vec::new();
+        let model_dir = model_path
+            .rsplit_once('/')
+            .map_or("", |(d, _)| d)
+            .to_string();
+        for dep in &deps {
+            let from = src_dir.join(dep);
+            let rel = if model_dir.is_empty() {
+                dep.clone()
+            } else {
+                format!("{model_dir}/{dep}")
+            };
+            let rel = normalize_path(&rel).map_err(|e| invalid(e.to_string()))?;
+            if !dependency_ok(src_dir, &from) {
+                report.warnings.push(format!(
+                    "{name}: skipped `{dep}` (missing, too large, a symbolic link or outside \
+                     the model's folder)"
+                ));
+                continue;
+            }
+            let (_, full) = super::writable_path(&self.assets, &rel)?;
+            copy_new(&from, &full).map_err(|e| EditorError::Io(format!("{rel}: {e}")))?;
+            copied_deps.push(rel);
+        }
+        let (_, full) = super::writable_path(&self.assets, &model_path)?;
+        copy_new(src, &full).map_err(|e| EditorError::Io(format!("{model_path}: {e}")))?;
+        taken.insert(model_path.clone());
+        report.dependencies.extend(copied_deps);
+        report.imported.push(model_path.clone());
+
+        if is_model_path(&model_path) {
+            let mut settings = ModelImportSettings {
+                scale: options.scale,
+                up_axis: options.up_axis,
+                materials: Vec::new(),
+            };
+            if options.extract_materials {
+                match self.extract_gltf_materials(&model_path, None, false) {
+                    Ok(extracted) => {
+                        settings.materials =
+                            extracted.materials.iter().cloned().map(Some).collect();
+                        report.materials.extend(extracted.materials);
+                        report.textures.extend(extracted.textures);
+                    }
+                    Err(e) => report
+                        .warnings
+                        .push(format!("{model_path}: materials not extracted: {e}")),
+                }
+            }
+            self.set_model_import_settings(&model_path, settings)?;
+        }
+        Ok(())
+    }
+
+    /// The root transform a placed instance of `model` gets from its import settings:
+    /// `base` (where it is placed) turned and scaled by the settings.
+    pub(crate) fn imported_root_transform(
+        settings: &ModelImportSettings,
+        base: ember_runtime::core::Transform,
+    ) -> ember_runtime::core::Transform {
+        ember_runtime::core::Transform {
+            translation: base.translation,
+            rotation: base.rotation * settings.rotation(),
+            scale: base.scale * Vec3::splat(settings.scale),
+        }
+    }
+
+    /// Moves a model's import settings along when the model file moves (`from` and `to`
+    /// are normalized project paths). Renames call it, and so do their undo and redo
+    /// (which move the model back and forth), so the settings always sit beside the
+    /// model with whatever they contain by then. Settings already at `to` are kept.
+    pub(crate) fn move_import_settings(&mut self, from: &str, to: &str) {
+        if !is_model_path(from) {
+            return;
+        }
+        let (old, new) = (settings_path(from), settings_path(to));
+        let (Ok(old_full), Ok(new_full)) =
+            (self.assets.full_path(&old), self.assets.full_path(&new))
+        else {
+            return;
+        };
+        if !old_full.is_file() || new_full.exists() {
+            return;
+        }
+        if let Err(e) = std::fs::rename(&old_full, &new_full) {
+            self.log.warn(
+                "editor",
+                format!("could not move {old} along with its model: {e}"),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn core() -> (tempfile::TempDir, EditorCore) {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        (dir, core)
+    }
+
+    fn crate_glb() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/sandbox/assets/models/textured_crate.glb")
+    }
+
+    #[test]
+    fn files_go_to_typed_folders_with_free_names() {
+        let (_d, mut core) = core();
+        let src_dir = tempfile::tempdir().unwrap();
+        let wav = src_dir.path().join("Hit Sound.wav");
+        std::fs::write(&wav, b"RIFF").unwrap();
+        let png = src_dir.path().join("bricks.png");
+        std::fs::write(&png, b"png").unwrap();
+        let r = core
+            .import_files(&[wav.clone(), png], &ImportOptions::default())
+            .unwrap();
+        assert_eq!(
+            r.imported,
+            vec!["assets/audio/Hit Sound.wav", "assets/textures/bricks.png"]
+        );
+        let again = core
+            .import_files(std::slice::from_ref(&wav), &ImportOptions::default())
+            .unwrap();
+        assert_eq!(again.imported, vec!["assets/audio/Hit Sound (2).wav"]);
+        let into = ImportOptions {
+            dest_dir: Some("sfx".into()),
+            ..ImportOptions::default()
+        };
+        assert_eq!(
+            core.import_files(&[wav], &into).unwrap().imported,
+            vec!["sfx/Hit Sound.wav"]
+        );
+        assert_eq!(
+            std::fs::read(core.project_dir.join("sfx/Hit Sound.wav")).unwrap(),
+            b"RIFF"
+        );
+    }
+
+    #[test]
+    fn bad_sources_are_refused() {
+        let (_d, mut core) = core();
+        let src_dir = tempfile::tempdir().unwrap();
+        let o = ImportOptions::default();
+        assert!(core.import_files(&[], &o).is_err());
+        assert!(
+            core.import_files(&[src_dir.path().to_path_buf()], &o)
+                .is_err(),
+            "folder"
+        );
+        let hidden = src_dir.path().join(".secret");
+        std::fs::write(&hidden, b"x").unwrap();
+        assert!(core.import_files(&[hidden], &o).is_err());
+        let settings = src_dir.path().join("a.glb.import.ron");
+        std::fs::write(&settings, b"()").unwrap();
+        assert!(core.import_files(&[settings], &o).is_err());
+        assert!(
+            core.import_files(&[src_dir.path().join("missing.png")], &o)
+                .is_err()
+        );
+        let ok = src_dir.path().join("ok.png");
+        std::fs::write(&ok, b"x").unwrap();
+        let hidden_dest = ImportOptions {
+            dest_dir: Some(".git/hooks".into()),
+            ..ImportOptions::default()
+        };
+        assert!(
+            core.import_files(std::slice::from_ref(&ok), &hidden_dest)
+                .is_err()
+        );
+        let escape = ImportOptions {
+            dest_dir: Some("../outside".into()),
+            ..ImportOptions::default()
+        };
+        assert!(
+            core.import_files(std::slice::from_ref(&ok), &escape)
+                .is_err()
+        );
+        // One bad file among good ones is a warning, not a failure.
+        let r = core
+            .import_files(&[ok, src_dir.path().join("missing.png")], &o)
+            .unwrap();
+        assert_eq!(r.imported.len(), 1);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn gltf_dependencies_are_found_and_checked() {
+        let doc = br#"{"buffers":[{"uri":"mesh.bin"},{"uri":"data:application/octet-stream;base64,AAAA"}],
+            "images":[{"uri":"tex/My%20Wood.png"},{"uri":"../../etc/passwd"},{"uri":"/abs.png"},
+            {"uri":"C:/win.png"},{"uri":"mesh.bin"},{"bufferView":0}]}"#;
+        let (safe, rejected) = gltf_dependencies(doc);
+        assert_eq!(safe, vec!["mesh.bin", "tex/My Wood.png"]);
+        assert_eq!(rejected.len(), 3, "{rejected:?}");
+        assert_eq!(gltf_dependencies(b"not json"), (vec![], vec![]));
+        // A .glb's JSON chunk is read too (the repository's crate embeds everything).
+        let (glb, _) = gltf_dependencies(&std::fs::read(crate_glb()).unwrap());
+        assert!(glb.is_empty());
+        assert_eq!(percent_decode("a%2Fb%zz%"), "a/b%zz%");
+    }
+
+    #[test]
+    fn gltf_files_bring_their_buffers_and_images() {
+        let (_d, mut core) = core();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("tex")).unwrap();
+        std::fs::write(src.path().join("mesh.bin"), b"bin").unwrap();
+        std::fs::write(src.path().join("tex/wood.png"), b"png").unwrap();
+        let gltf = src.path().join("chair.gltf");
+        std::fs::write(
+            &gltf,
+            br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"mesh.bin","byteLength":3}],
+                "images":[{"uri":"tex/wood.png"},{"uri":"gone.png"}]}"#,
+        )
+        .unwrap();
+        let r = core
+            .import_files(std::slice::from_ref(&gltf), &ImportOptions::default())
+            .unwrap();
+        assert_eq!(r.imported, vec!["assets/models/chair/chair.gltf"]);
+        assert_eq!(
+            r.dependencies,
+            vec![
+                "assets/models/chair/mesh.bin",
+                "assets/models/chair/tex/wood.png"
+            ]
+        );
+        assert!(
+            r.warnings.iter().any(|w| w.contains("gone.png")),
+            "{:?}",
+            r.warnings
+        );
+        // A second copy gets its own folder: nothing is overwritten.
+        let r2 = core
+            .import_files(&[gltf], &ImportOptions::default())
+            .unwrap();
+        assert_eq!(r2.imported, vec!["assets/models/chair (2)/chair.gltf"]);
+    }
+
+    /// A file name with a backslash (a valid name on Unix; built at run time because the
+    /// literal looks like an absolute path).
+    #[cfg(unix)]
+    fn backslashed(dir: &Path, name: &str) -> PathBuf {
+        dir.join(format!("{}{name}", '\\'))
+    }
+
+    /// A name that normalizes to an existing path never replaces it (a `\` in a file name
+    /// used to become a folder separator after the collision check).
+    #[cfg(unix)]
+    #[test]
+    fn backslash_names_never_overwrite_project_files() {
+        let (d, mut core) = core();
+        std::fs::create_dir_all(d.path().join("assets/textures")).unwrap();
+        std::fs::write(d.path().join("assets/textures/bricks.png"), b"mine").unwrap();
+        std::fs::create_dir_all(d.path().join("scenes")).unwrap();
+        std::fs::write(d.path().join("scenes/main.scene.ron"), b"scene").unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let bricks = backslashed(src.path(), "bricks.png");
+        std::fs::write(&bricks, b"theirs").unwrap();
+        let scene = backslashed(src.path(), "main.scene.ron");
+        std::fs::write(&scene, b"other").unwrap();
+        let r = core
+            .import_files(&[bricks, scene], &ImportOptions::default())
+            .unwrap();
+        assert_eq!(
+            r.imported,
+            vec!["assets/textures/_bricks.png", "scenes/_main.scene.ron"]
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("assets/textures/bricks.png")).unwrap(),
+            b"mine"
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("scenes/main.scene.ron")).unwrap(),
+            b"scene"
+        );
+        assert_eq!(project_file_name("a\\b/c:d\u{7}.png"), "a_b_c_d_.png");
+    }
+
+    /// A `.gltf` whose folder name exists as a file, or a name colliding with an existing
+    /// folder, gets a fresh place; files are never replaced.
+    #[cfg(unix)]
+    #[test]
+    fn gltf_folders_use_the_full_stem_and_never_replace_files() {
+        let (d, mut core) = core();
+        std::fs::create_dir_all(d.path().join("assets/models/chair")).unwrap();
+        std::fs::write(d.path().join("assets/models/chair/mesh.bin"), b"old").unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("mesh.bin"), b"new").unwrap();
+        let body = br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"mesh.bin","byteLength":3}]}"#;
+        let v1 = src.path().join("chair.v1.gltf");
+        std::fs::write(&v1, body).unwrap();
+        let slash = backslashed(src.path(), "chair.gltf");
+        std::fs::write(&slash, body).unwrap();
+        let r = core
+            .import_files(&[v1, slash], &ImportOptions::default())
+            .unwrap();
+        assert_eq!(
+            r.imported,
+            vec![
+                "assets/models/chair.v1/chair.v1.gltf",
+                "assets/models/_chair/_chair.gltf"
+            ]
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("assets/models/chair/mesh.bin")).unwrap(),
+            b"old"
+        );
+        assert_eq!(file_stem("tree.v2.glb"), "tree.v2");
+        assert_eq!(file_stem(".glb"), "model");
+        assert_eq!(file_stem("plain"), "plain");
+    }
+
+    /// Dependencies that are symbolic links (or reached through one) are not copied: the
+    /// import must not pull files from elsewhere on disk into the project.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dependencies_are_refused() {
+        let (d, mut core) = core();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.png"), b"secret").unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.png"),
+            src.path().join("tex.png"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), src.path().join("linked")).unwrap();
+        std::fs::write(src.path().join("mesh.bin"), b"bin").unwrap();
+        let gltf = src.path().join("door.gltf");
+        std::fs::write(
+            &gltf,
+            br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"mesh.bin","byteLength":3}],
+                "images":[{"uri":"tex.png"},{"uri":"linked/secret.png"}]}"#,
+        )
+        .unwrap();
+        let r = core
+            .import_files(&[gltf], &ImportOptions::default())
+            .unwrap();
+        assert_eq!(r.dependencies, vec!["assets/models/door/mesh.bin"]);
+        assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+        assert!(!d.path().join("assets/models/door/tex.png").exists());
+        assert!(!d.path().join("assets/models/door/linked").exists());
+    }
+
+    #[test]
+    fn model_imports_store_settings_and_extract_materials() {
+        let (_d, mut core) = core();
+        let options = ImportOptions {
+            scale: 0.01,
+            up_axis: UpAxis::Z,
+            extract_materials: true,
+            ..ImportOptions::default()
+        };
+        let r = core.import_files(&[crate_glb()], &options).unwrap();
+        let model = &r.imported[0];
+        assert_eq!(model, "assets/models/textured_crate.glb");
+        assert_eq!(r.materials.len(), 1, "{r:?}");
+        assert!(!r.textures.is_empty(), "embedded textures extracted");
+        assert!(core.assets.exists(&settings_path(model)));
+        let s = core.model_import_settings(model).unwrap();
+        assert_eq!(s.scale, 0.01);
+        assert_eq!(s.up_axis, UpAxis::Z);
+        assert_eq!(s.materials, vec![Some(r.materials[0].clone())]);
+        // The extracted material keeps the model's textures.
+        let m = core.read_material(&r.materials[0]).unwrap();
+        assert!(m.base_color_texture.is_some() && m.metallic_roughness_texture.is_some());
+    }
+
+    #[test]
+    fn settings_are_validated_and_defaults_remove_the_file() {
+        let (_d, mut core) = core();
+        let r = core
+            .import_files(&[crate_glb()], &ImportOptions::default())
+            .unwrap();
+        let model = r.imported[0].clone();
+        assert!(
+            !core.assets.exists(&settings_path(&model)),
+            "defaults need no file"
+        );
+        let s = core
+            .set_model_import_settings(
+                &model,
+                ModelImportSettings {
+                    scale: f32::NAN,
+                    up_axis: UpAxis::Z,
+                    materials: vec![Some("../x.material.ron".into()), None],
+                },
+            )
+            .unwrap();
+        assert_eq!(s.scale, 1.0);
+        assert_eq!(s.materials, vec![None, None]);
+        assert!(core.assets.exists(&settings_path(&model)));
+        core.set_model_import_settings(&model, ModelImportSettings::default())
+            .unwrap();
+        assert!(!core.assets.exists(&settings_path(&model)));
+        assert!(core.model_import_settings("a.png").is_err());
+        assert!(
+            core.set_model_import_settings("missing.glb", ModelImportSettings::default())
+                .is_err()
+        );
+        // A broken file is an error, not silently the defaults.
+        std::fs::write(
+            core.project_dir.join(settings_path(&model)),
+            "(scale: \"x\")",
+        )
+        .unwrap();
+        assert!(core.model_import_settings(&model).is_err());
+        let huge = ModelImportSettings {
+            scale: 1e9,
+            ..ModelImportSettings::default()
+        };
+        assert_eq!(huge.sanitized().scale, 1e4);
+    }
+
+    /// A model's import settings follow it through a rename and its undo and
+    /// redo, however large the model (renames undo by moving it, never by
+    /// keeping its bytes), so they never end up beside a missing file.
+    #[test]
+    fn settings_follow_a_large_model_through_undo_and_redo() {
+        let (d, mut core) = core();
+        let big = std::fs::File::create(d.path().join("big.glb")).unwrap();
+        big.set_len(200 << 20).unwrap();
+        drop(big);
+        std::fs::write(d.path().join("big.glb.import.ron"), "(scale: 2.0)").unwrap();
+        core.rename_asset("big.glb", "moved.glb").unwrap();
+        assert!(d.path().join("moved.glb.import.ron").is_file());
+        core.undo().unwrap();
+        assert!(d.path().join("big.glb").is_file(), "moved back");
+        assert!(d.path().join("big.glb.import.ron").is_file());
+        assert!(!d.path().join("moved.glb.import.ron").exists());
+        core.redo().unwrap();
+        assert!(d.path().join("moved.glb").is_file());
+        assert!(d.path().join("moved.glb.import.ron").is_file());
+        assert!(!d.path().join("big.glb.import.ron").exists());
+    }
+
+    /// Moving extracted materials or their textures rewrites the references in import
+    /// settings and material assets, so slots placed later still resolve.
+    #[test]
+    fn moves_rewrite_import_settings_and_materials() {
+        let (d, mut core) = core();
+        std::fs::create_dir_all(d.path().join("m")).unwrap();
+        std::fs::write(d.path().join("m/t.png"), b"png").unwrap();
+        core.create_material(
+            "m/a.material.ron",
+            Some(serde_json::json!({"base_color_texture": "m/t.png"})),
+            false,
+        )
+        .unwrap();
+        std::fs::write(d.path().join("x.glb"), b"glb").unwrap();
+        core.set_model_import_settings(
+            "x.glb",
+            ModelImportSettings {
+                materials: vec![Some("m/a.material.ron".into())],
+                ..ModelImportSettings::default()
+            },
+        )
+        .unwrap();
+        core.rename_asset("m/t.png", "m/tex.png").unwrap();
+        assert_eq!(
+            core.read_material("m/a.material.ron")
+                .unwrap()
+                .base_color_texture
+                .as_deref(),
+            Some("m/tex.png")
+        );
+        core.rename_asset("m", "mats").unwrap();
+        assert_eq!(
+            core.model_import_settings("x.glb").unwrap().materials,
+            vec![Some("mats/a.material.ron".to_string())]
+        );
+        assert_eq!(
+            core.read_material("mats/a.material.ron")
+                .unwrap()
+                .base_color_texture
+                .as_deref(),
+            Some("mats/tex.png")
+        );
+        // One undo step puts both back.
+        core.undo().unwrap();
+        assert_eq!(
+            core.model_import_settings("x.glb").unwrap().materials,
+            vec![Some("m/a.material.ron".to_string())]
+        );
+        assert_eq!(
+            core.read_material("m/a.material.ron")
+                .unwrap()
+                .base_color_texture
+                .as_deref(),
+            Some("m/tex.png")
+        );
+    }
+
+    #[test]
+    fn up_axis_and_scale_transform_the_root() {
+        let s = ModelImportSettings {
+            scale: 0.5,
+            up_axis: UpAxis::Z,
+            materials: Vec::new(),
+        };
+        assert!(s.changes_transform());
+        let base = ember_runtime::core::Transform::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        let t = EditorCore::imported_root_transform(&s, base);
+        assert_eq!(t.translation, base.translation);
+        assert_eq!(t.scale, Vec3::splat(0.5));
+        // Z-up content: the model's +Z becomes the world's +Y.
+        let up = t.rotation * Vec3::Z;
+        assert!((up - Vec3::Y).length() < 1e-5, "{up}");
+        assert!(!ModelImportSettings::default().changes_transform());
+        assert_eq!(numbered("a.scene.ron", 3), "a (3).scene.ron");
+        assert_eq!(numbered("README", 2), "README (2)");
+        assert!(is_import_settings("m/a.GLB.import.ron"));
+        assert_eq!(default_import_dir("x.material.ron"), "assets/materials");
+        assert_eq!(default_import_dir("Song.OGG"), "assets/audio");
+    }
+}

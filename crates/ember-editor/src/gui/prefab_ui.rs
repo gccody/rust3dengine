@@ -580,7 +580,7 @@ pub fn mode_banner(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 core.dirty,
                 egui::Button::new(format!("{}  {label}", icons::FLOPPY_DISK)),
             )
-            .on_hover_text("Ctrl+S")
+            .on_hover_text(commands::Command::Save.tip(u.ctx(), "Save the prefab"))
             .clicked()
             {
                 let ctx = u.ctx().clone();

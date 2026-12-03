@@ -41,13 +41,38 @@ game, as in the launcher.)
 | **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line. **Collapse** shows an error reported by many entities once, with a count; expand it to see (and select) the entities. |
 | **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. |
 
-In a script, **Ctrl+F** finds and **Ctrl+H** replaces; typing `.` after a
-value lists what that value has (`len` on arrays, `get` on maps, the fields
-of your structs, …).
+In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the
+tab; typing `.` after a value lists what that value has (`len` on arrays,
+`get` on maps, the fields of your structs, …). In the suggestion list
+**Tab** always takes the highlighted entry; **Enter** takes it when you have
+typed the start of a longer name (`ret` → `return`) or picked it with the
+arrow keys, and is a plain new line when the word is already complete.
+Prefer VS Code, Rider or another editor? **File → Preferences → External
+script editor** opens scripts there instead (double-click in Assets, console
+errors, the inspector's script button).
 
 Every command is in the menus and in the command palette (**Ctrl+K**), which
 also finds files, entities and components to add to the selection.
-**Help → Keyboard Shortcuts** lists all shortcuts.
+**Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
+click a key to record a new one, **+** adds a second key, and a key that
+another command already uses asks before it moves. Presets make the editor
+feel like **Unity** (Ctrl+P plays) or **Godot** (F5 plays, F8 stops); each
+preset keeps its own changes, so trying another one loses nothing. Your
+changes are saved with your preferences and every menu shows the keys you
+chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be
+recorded (they run whatever is bound to them, Copy, Cut and Paste by
+default); the hierarchy's arrow keys and the script editor's Ctrl+Space and
+Ctrl+/ are fixed. The **Help** menu also opens this tutorial and the other guides in a
+documentation window inside the editor.
+
+The panel you last clicked owns the keyboard, and an undocked panel is no
+different. Scene commands — Select All, Delete, Duplicate, the W/E/R/T
+tools, F to frame, H to hide — work while the Scene view or the Hierarchy
+has it (or the mouse is over them), so a stray Ctrl+A after clicking next
+to an inspector field, or inside a window floating over the scene, cannot
+select the whole scene. When
+Select All did select everything, the inspector says so in a yellow banner,
+because an edit then changes every entity.
 
 ## 3. Make the player ball
 
@@ -58,9 +83,10 @@ also finds files, entities and components to add to the selection.
 2. In the hierarchy press **F2** and rename it to `Player`.
 3. In the inspector, in the header, type `player` into **+ add tag** and press
    Enter. Tags let scripts recognise objects.
-4. Press **Play** (or **Ctrl+P** / **F5**). The ball drops onto the floor.
-   Press **Play** again (it shows a stop square while playing) to stop —
-   everything goes back to how it was.
+4. Press **Play** (or **Ctrl+P** / **F5**, which also work while you type in
+   a script). The ball drops onto the floor. Press **Play** again (it shows
+   a stop square while playing) or **Shift+F5** to stop — everything goes
+   back to how it was.
 
 ## 4. Make it move with a script
 
@@ -75,7 +101,8 @@ also finds files, entities and components to add to the selection.
 4. In the inspector, scroll to **Rigid Body** and tick **Lock rotation** so
    the ball slides instead of tumbling (untick it later for a rolling ball).
 5. Press **Play**, then **click the Scene view** so the game receives the
-   keyboard. Move with **W A S D**, jump with **Space**. Press
+   keyboard (that click also reaches the game, so it can press a menu
+   button right away). Move with **W A S D**, jump with **Space**. Press
    **Shift+Esc** to give the mouse and keyboard back to the editor.
 
 Change `speed` in the inspector while playing — the change applies
@@ -323,19 +350,47 @@ Create a project from it and read its `scripts/` folder next.
   `.app` bundle). Choose the **Target** — Windows, macOS or Linux — and an
   output folder, then click **Export**.
 
-Every target needs an `ember-player` built for that system. The dialog shows
-the player it will ship, or exactly how to get one on your computer:
+Every target needs an `ember-player` built for that system. Editors
+downloaded as a package (built with `tools/build_dist.py`) bring players
+for Linux and Windows in their `players/` folder, and the dialog finds them
+automatically: choose a target and click **Export** — no Rust toolchain
+needed. The dialog shows the player it will ship, what kind of build it is
+and how big the game will be, or exactly how to get a player on your
+computer:
 
 | Target | Player |
 |--------|--------|
-| The system the editor runs on | Found next to the editor (`cargo build --release -p ember-runtime --bin ember-player` in the Ember source folder builds it). |
-| Windows, from Linux or macOS | Cross-compiled: `rustup target add x86_64-pc-windows-gnu`, install MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64`, `brew install mingw-w64`, …), then `cargo build --release -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu`. The dialog finds the result and can copy the command for you. |
+| Any target the editor package includes | Found in `players/<target>/` next to the editor. |
+| The system the editor runs on, from the Ember sources | Found in cargo's target folder (`cargo build --profile dist -p ember-runtime --bin ember-player` builds it). |
+| Windows, from Linux or macOS, from the Ember sources | Cross-compiled: `rustup target add x86_64-pc-windows-gnu`, install MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64`, `brew install mingw-w64`, …), then `cargo build --profile dist -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu`. The dialog finds the result and can copy the command for you. |
 | macOS, from another system | Needs Apple's SDK, so build `ember-player` on a Mac and choose it in the **Player** field. |
 | Any target | A prebuilt `ember-player` for that system, chosen in the **Player** field. The editor remembers it per target and refuses a player built for another system. |
 
-The dialog warns when the player is a large, slow debug build; ship a
-release build. From the command line:
+**Game size.** A release player (cargo's `dist` profile: whole-program
+optimisation, no debug information, stripped) is about 25 MB; a debug build
+of the same player is about 233 MB and much slower. Every player records
+how it was built, and the dialog (like `ember-editor export` and the
+`export.game` RPC) warns before shipping a debug player, says how big it
+is and where to get a release one. It also records which engine sources it
+was built from: when several players are around, the one built from the
+same sources as the editor wins, and a stale one (say, an old
+`target/release` build) gets a warning.
+
+When the export is done the dialog shows where the game is, its size and
+anything left to do, with **Open Folder** and, for the system the editor
+runs on, **Play**. From the command line:
 `ember-editor export --project my_game --out dist/my_game --target windows`.
+
+**Escape in your game.** Exported games pause on Escape with a small
+Resume / Quit menu, so players can always leave, unless your scripts use
+Escape themselves (for example `input.key_pressed("escape")` for your own
+pause menu); then Escape is yours. The export result says which it is and
+why (for example "left to the game because scripts/pause.spk line 12 calls
+`input.key_pressed("escape")`"). Only literal key names are detected: if
+your script builds the name at run time, decide yourself by adding
+`player: (escape_menu: Off)` (Escape always goes to your scripts) or
+`player: (escape_menu: Always)` to `ember.project.ron`. Quitting from the
+menu takes two steps (select **Quit game**, then Enter or a click).
 
 After exporting, the editor's console lists anything left to do before you
 share the game:

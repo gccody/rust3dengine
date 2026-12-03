@@ -424,6 +424,17 @@ pub fn dirty_scripts(ui: &UiState) -> Vec<String> {
         .collect()
 }
 
+/// Closes a script tab like its close button does (Ctrl+W): a document
+/// with unsaved edits asks first, a clean one closes now.
+pub fn request_close(ui: &mut UiState, path: &str) {
+    if ui.scripts.get(path).is_some_and(|d| d.dirty()) {
+        ui.dialog = Some(super::state::Dialog::CloseScript(path.to_string()));
+        return;
+    }
+    // The document is dropped with the tab (`UiState::apply_tab_requests`).
+    ui.tab_close_requests.push(Tab::Script(path.to_string()));
+}
+
 /// Toggles `// ` line comments on the lines touched by the char range
 /// `a..b`: comments them all unless they already all are. Returns the new
 /// text and the adjusted range.
@@ -554,12 +565,107 @@ pub fn post_edit(before: &str, text: &mut String, cursor: usize) -> usize {
     cursor
 }
 
-/// Does a key accept the highlighted completion? Tab always does; Enter
-/// only reaches here after the user navigated the list (see
-/// `ScriptDoc::completion_nav`), so typing a word and pressing Enter never
-/// replaces it with a suggestion.
-pub fn completion_accepts(enter_after_navigation: bool, tab: bool) -> bool {
-    enter_after_navigation || tab
+/// Does Enter accept the highlighted completion (`label`) rather than
+/// insert a newline? Two groups of users want opposite things: people from
+/// VS Code or Rider type a few letters and press Enter to take the
+/// suggestion, while others finish a word and press Enter for a new line.
+/// The rule serves both:
+///
+/// * after picking an item with the arrow keys, Enter accepts it;
+/// * Enter accepts when the typed `partial` is a strict prefix of the
+///   item's name (case-insensitive), so there is something left to
+///   complete;
+/// * Enter is a newline when the word is already complete (equal to the
+///   item), when nothing was typed (a list that popped up after `.` or
+///   Ctrl+Space), or when the item only matched loosely (not a prefix).
+///
+/// Tab always accepts. Neither key accepts when text was typed earlier in
+/// the same frame ([`text_before_key`]): the list then describes the word
+/// before those letters.
+pub fn enter_accepts(partial: &str, label: &str, navigated: bool) -> bool {
+    if navigated {
+        return true;
+    }
+    let name: String = label
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    !partial.is_empty()
+        && partial.chars().count() < name.chars().count()
+        && name.to_lowercase().starts_with(&partial.to_lowercase())
+}
+
+/// Did this frame's events type text before pressing `key`? egui hands a
+/// frame's events over together, so a fast typist's last letter and Enter
+/// can arrive in one frame, before the document holds that letter.
+pub fn text_before_key(events: &[egui::Event], key: egui::Key) -> bool {
+    let mut typed = false;
+    for e in events {
+        match e {
+            egui::Event::Text(t) if !t.is_empty() => typed = true,
+            egui::Event::Key {
+                key: k,
+                pressed: true,
+                ..
+            } if *k == key => return typed,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Takes the text typed before the frame's first Enter or Tab press out of
+/// `events`, when only plain typing precedes that key (other edits, such as
+/// Backspace or a paste, must keep their order and stay with the text
+/// widget). `None` when there is nothing to take.
+pub fn take_text_before_confirm(events: &mut Vec<egui::Event>) -> Option<String> {
+    use egui::{Event, Key};
+    let k = events.iter().position(|e| {
+        matches!(
+            e,
+            Event::Key {
+                key: Key::Enter | Key::Tab,
+                pressed: true,
+                ..
+            }
+        )
+    })?;
+    let mut typed = String::new();
+    for e in &events[..k] {
+        match e {
+            Event::Text(t) => typed.push_str(t),
+            // Letter keys arrive next to their text and edit nothing.
+            Event::Key { key, modifiers, .. }
+                if !modifiers.command
+                    && !modifiers.ctrl
+                    && !matches!(
+                        key,
+                        Key::Backspace
+                            | Key::Delete
+                            | Key::ArrowLeft
+                            | Key::ArrowRight
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::Home
+                            | Key::End
+                            | Key::PageUp
+                            | Key::PageDown
+                            | Key::Escape
+                    ) => {}
+            Event::PointerMoved(_) | Event::ModifiersChanged(_) => {}
+            _ => return None,
+        }
+    }
+    if typed.is_empty() || typed.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut i = 0;
+    events.retain(|e| {
+        let keep = i >= k || !matches!(e, Event::Text(_));
+        i += 1;
+        keep
+    });
+    Some(typed)
 }
 
 /// Draws one script tab.
@@ -590,7 +696,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             }
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                 if widgets::icon_text_button(u, icons::FLOPPY_DISK, "Save")
-                    .on_hover_text("Save and compile (Ctrl+S)")
+                    .on_hover_text(super::commands::Command::Save.tip(u.ctx(), "Save and compile"))
                     .clicked()
                 {
                     do_save = true;
@@ -598,7 +704,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 if widgets::icon_button(
                     u,
                     icons::MAGNIFYING_GLASS,
-                    "Find (Ctrl+F) · Replace (Ctrl+H)",
+                    &format!(
+                        "{} · {}",
+                        super::commands::Command::Find.tip(u.ctx(), "Find"),
+                        super::commands::Command::Replace.tip(u.ctx(), "Replace")
+                    ),
                 )
                 .clicked()
                 {
@@ -668,11 +778,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     }
 
     let editor_id = editor_id(path);
-    let ctrl_s = u.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+    // Saving from the keyboard is the keymap's Save command (it saves the
+    // focused script), so a remapped Save works here too.
     let has_focus = u.ctx().memory(|m| m.has_focus(editor_id));
-    if has_focus && ctrl_s {
-        do_save = true;
-    }
     if has_focus {
         ui.debug.last_script = Some(path.to_string());
     }
@@ -704,6 +812,28 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         };
         exec.current = map(exec.current);
         exec.selected = map(exec.selected);
+    }
+    // Letters typed before Enter or Tab in this same frame reach the
+    // document first, so the completion rule and the newline below see the
+    // finished word (and the letters land before the newline, not after).
+    let mut flushed = false;
+    if has_focus
+        && let Some(typed) = u.input_mut(|i| take_text_before_confirm(&mut i.events))
+        && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
+        && let Some(r) = state.cursor.char_range()
+    {
+        let (a, b) = (
+            r.primary.index.0.min(r.secondary.index.0),
+            r.primary.index.0.max(r.secondary.index.0),
+        );
+        let (ba, bb) = (byte_index(&doc.text, a), byte_index(&doc.text, b));
+        doc.text.replace_range(ba..bb, &typed);
+        flushed = true;
+        let nc = a + typed.chars().count();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(nc))));
+        state.store(u.ctx(), editor_id);
     }
     let cursor_state = egui::TextEdit::load_state(u.ctx(), editor_id)
         .and_then(|s| s.cursor.char_range())
@@ -767,19 +897,38 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         }
         if let Some((items, index)) = &mut doc.completion {
             let n = items.len();
-            let navigated = doc.completion_nav;
+            let partial = cursor_state
+                .map(|c| super::completion::word_at(&doc.text, c.2).2)
+                .unwrap_or_default();
+            // Text typed earlier in this same frame (a fast typist on a
+            // busy frame) has not reached the document yet: `partial` and
+            // the list are stale, so Enter and Tab are left to the text
+            // (accepting would complete the old word and then append the
+            // new letters, `retur` + `n` giving `returnn`).
+            let (stale_enter, stale_tab) = u.input(|i| {
+                (
+                    text_before_key(&i.events, egui::Key::Enter),
+                    text_before_key(&i.events, egui::Key::Tab),
+                )
+            });
+            let enter_ok = !stale_enter
+                && items
+                    .get(*index)
+                    .is_some_and(|it| enter_accepts(&partial, &it.label, doc.completion_nav));
             let (down, up, enter, tab, esc) = u.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    // Enter only belongs to the list once the user picked an
-                    // item with the arrows; otherwise it stays a newline.
-                    navigated && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                    // Enter belongs to the list only when it completes
+                    // something (see `enter_accepts`); otherwise it stays a
+                    // newline.
+                    enter_ok && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    !stale_tab && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 )
             });
-            let typed_enter = !enter && u.input(|i| i.key_pressed(egui::Key::Enter));
+            let typed_enter = (!enter && u.input(|i| i.key_pressed(egui::Key::Enter)))
+                || (stale_tab && u.input(|i| i.key_pressed(egui::Key::Tab)));
             if (down || up) && n > 0 {
                 doc.completion_nav = true;
             }
@@ -789,10 +938,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             if up && n > 0 {
                 *index = (*index + n - 1) % n;
             }
-            if completion_accepts(enter, tab) && n > 0 {
+            // After letters typed in this frame the list was built for the
+            // word before them: Tab takes the item only if it still fits.
+            let tab_key = tab;
+            let tab = tab
+                && (!flushed
+                    || items.get(*index).is_some_and(|it| {
+                        it.label.to_lowercase().starts_with(&partial.to_lowercase())
+                    }));
+            if (enter || tab) && n > 0 {
                 accept = items.get(*index).cloned();
             }
-            if esc || enter || tab || typed_enter {
+            if esc || enter || tab_key || typed_enter {
                 doc.completion = None;
             }
         }
@@ -1389,9 +1546,9 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) ->
                         close = true;
                     }
                     let tip = if st.show_replace {
-                        "Hide replace"
+                        "Hide replace".to_owned()
                     } else {
-                        "Replace (Ctrl+H)"
+                        super::commands::Command::Replace.tip(u.ctx(), "Replace")
                     };
                     if u.add(
                         egui::Button::new(RichText::new(icons::PENCIL_SIMPLE))
@@ -1658,15 +1815,66 @@ mod tests {
     }
 
     #[test]
-    fn enter_is_a_newline_unless_the_list_was_navigated() {
-        assert!(completion_accepts(false, true), "Tab accepts");
-        assert!(
-            completion_accepts(true, false),
-            "Enter after arrows accepts"
-        );
-        assert!(!completion_accepts(false, false));
+    fn enter_accepts_only_when_it_completes_something() {
+        // A typed partial that is a strict prefix: accept (VS Code habit).
+        assert!(enter_accepts("pri", "print", false));
+        assert!(enter_accepts("Vec", "vec3", false), "case-insensitive");
+        assert!(enter_accepts("set_p", "set_position(x, y, z)", false));
+        // The word is complete: newline.
+        assert!(!enter_accepts("print", "print", false));
+        assert!(!enter_accepts("speed", "speed", false));
+        // The list appeared without typing (after `.` or Ctrl+Space).
+        assert!(!enter_accepts("", "position", false));
+        // A loose match is not completed by Enter.
+        assert!(!enter_accepts("pos", "set_position", false));
+        // Picking with the arrows always accepts.
+        assert!(enter_accepts("", "position", true));
+        assert!(enter_accepts("print", "print", true));
         // A fresh list starts un-navigated.
         assert!(!ScriptDoc::default().completion_nav);
+    }
+
+    #[test]
+    fn letters_typed_before_enter_in_one_frame_are_taken_first() {
+        use egui::{Event, Key, Modifiers};
+        let key = |k| Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut events = vec![
+            key(Key::N),
+            Event::Text("n".into()),
+            key(Key::Enter),
+            Event::Text("x".into()),
+        ];
+        assert!(text_before_key(&events, Key::Enter));
+        assert_eq!(take_text_before_confirm(&mut events), Some("n".into()));
+        // The letter is gone; Enter and what follows it stay in order.
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            events[1],
+            Event::Key {
+                key: Key::Enter,
+                ..
+            }
+        ));
+        assert!(!text_before_key(&events, Key::Enter));
+        // Other edits before Enter keep their order: nothing is taken.
+        let mut events = vec![
+            Event::Text("n".into()),
+            key(Key::Backspace),
+            key(Key::Enter),
+        ];
+        assert_eq!(take_text_before_confirm(&mut events), None);
+        assert_eq!(events.len(), 3);
+        // No Enter or Tab: nothing to do.
+        let mut events = vec![Event::Text("n".into())];
+        assert_eq!(take_text_before_confirm(&mut events), None);
+        let mut events = vec![Event::Text("a".into()), key(Key::Tab)];
+        assert_eq!(take_text_before_confirm(&mut events), Some("a".into()));
     }
 
     fn colors(job: &LayoutJob, source: &str, needle: &str) -> Color32 {

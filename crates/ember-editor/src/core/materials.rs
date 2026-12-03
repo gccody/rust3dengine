@@ -1,22 +1,30 @@
-//! Material assets in the editor: creating, reading and patching `.material.ron` files, and
+//! Material assets in the editor: creating, reading and patching `.material.ron` files,
 //! extracting a glTF model's materials (and embedded textures, as PNG files) into material
-//! assets that scenes can reference and artists can edit.
+//! assets that scenes can reference and artists can edit, assigning extracted materials to
+//! the model's instances (per-primitive material slots), and computing the material an
+//! entity effectively renders with, so the inspector can show the values that apply instead
+//! of inline fields that a material asset or the model's own material overrides.
 //!
 //! Material JSON coming from clients is validated before anything is written: unknown
 //! fields are rejected (typos would otherwise be silently ignored by serde defaults), numbers
 //! must be finite, and texture paths must be project paths. Running renderers pick up the
 //! written files through their material hot reload.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use ember_runtime::core::assets::{AssetSource, normalize_path, resolve_relative};
 use ember_runtime::core::lookdev::{self, TextureTransforms, UvTransform};
-use ember_runtime::core::{AlphaMode, Material};
-use ember_runtime::renderer::gltf_import::{GltfMaterial, parse_gltf};
+use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
+use ember_runtime::renderer::gltf_import::{
+    GltfMaterial, ParseOptions, parse_gltf, parse_gltf_with_options,
+};
 use serde::Serialize;
 use serde_json::Value;
 
 use super::{EditorCore, EditorError, EditorResult, invalid};
+use crate::history::{Change, FileChange};
 
 /// Files written by [`EditorCore::extract_gltf_materials`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -25,6 +33,71 @@ pub struct ExtractedMaterials {
     pub materials: Vec<String>,
     /// PNG texture paths (each distinct embedded image once).
     pub textures: Vec<String>,
+}
+
+/// The materials of a glTF model as the editor shows them (see
+/// [`EditorCore::model_materials`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelMaterials {
+    /// glTF material names in document order (`material{i}` when unnamed).
+    pub names: Vec<String>,
+    /// The materials as scene materials. Texture slots name the model's image
+    /// (`"<model texture 2>"`); they are labels for display, not asset paths.
+    pub materials: Vec<Material>,
+    /// For every node: the glTF material index of each of its mesh's primitives, in
+    /// primitive order (`None`: the glTF default material). Empty for nodes without a mesh.
+    pub nodes: Vec<Vec<Option<usize>>>,
+}
+
+/// Cache of [`ModelMaterials`] and parsed material assets by path, invalidated by the
+/// files' modification times. The inspector asks every frame, so failures are cached too
+/// (a broken model is not parsed again until it changes).
+#[derive(Debug, Default)]
+pub(crate) struct ModelMaterialCache {
+    map: HashMap<String, (Option<SystemTime>, Result<Arc<ModelMaterials>, String>)>,
+    assets: HashMap<String, (Option<SystemTime>, Result<Material, String>)>,
+}
+
+/// Entries kept per cache map before it is emptied (bounded memory).
+const CACHE_ENTRIES: usize = 64;
+
+/// Where a primitive's material comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialSource {
+    /// A per-primitive slot asset ([`MeshRenderer::material_slots`]).
+    Slot,
+    /// The mesh renderer's material asset.
+    Asset,
+    /// The inline material (primitives, or glTF meshes with Override on).
+    Inline,
+    /// The glTF model's own material.
+    Model,
+}
+
+/// The material one primitive of an entity renders with.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EffectiveMaterial {
+    /// Where the base material comes from.
+    pub source: MaterialSource,
+    /// The asset path (slot or material asset) or the glTF material name, for display.
+    pub label: String,
+    /// The values after overrides and tint ([`lookdev::layer_material`]); for inline
+    /// materials, the inline material with the overrides applied.
+    pub material: Material,
+    /// The source material before overrides and tint (the slot or material asset, the
+    /// glTF material, or the inline material): what an override starts from when it is
+    /// switched on, so enabling one never changes the look.
+    pub base: Material,
+    /// Problems resolving it (an asset that does not load, so another rule applied).
+    pub warning: Option<String>,
+}
+
+/// Maps glTF material indices to extracted assets for each primitive of `node`.
+fn slots_for_node(node: &[Option<usize>], extracted: &[Option<String>]) -> Vec<Option<String>> {
+    node.iter()
+        .map(|m| m.and_then(|i| extracted.get(i).cloned().flatten()))
+        .collect()
 }
 
 /// Recursively merges `patch` into `target` (objects key by key, other values replace).
@@ -152,7 +225,420 @@ fn gltf_to_material(m: &GltfMaterial, textures: &[Option<String>]) -> Material {
     }
 }
 
+/// A scene-material view of a glTF material whose texture slots are display labels.
+/// glTF texture indices of a material's base color, metal/rough, normal, occlusion and
+/// emissive slots, in that order.
+type TextureSlots = [Option<usize>; 5];
+
+/// The texture slots of every material of a glTF document, read from its JSON (no image is
+/// decoded).
+fn gltf_texture_slots(bytes: &[u8]) -> Vec<TextureSlots> {
+    let Some(doc) = super::import::gltf_json(bytes) else {
+        return Vec::new();
+    };
+    let index = |v: Option<&Value>| {
+        v.and_then(|t| t.get("index"))
+            .and_then(Value::as_u64)
+            .map(|i| i as usize)
+    };
+    doc.get("materials")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|m| {
+                    let pbr = m.get("pbrMetallicRoughness");
+                    [
+                        index(pbr.and_then(|p| p.get("baseColorTexture"))),
+                        index(pbr.and_then(|p| p.get("metallicRoughnessTexture"))),
+                        index(m.get("normalTexture")),
+                        index(m.get("occlusionTexture")),
+                        index(m.get("emissiveTexture")),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A glTF material as a scene material whose texture slots name the model's textures
+/// (`"<model texture 2>"`, labels for display).
+fn labelled_material(m: &GltfMaterial, slots: TextureSlots) -> Material {
+    let label = |i: Option<usize>| i.map(|i| format!("<model texture {i}>"));
+    let mut out = gltf_to_material(m, &[]);
+    out.base_color_texture = label(slots[0]);
+    out.metallic_roughness_texture = label(slots[1]);
+    out.normal_texture = label(slots[2]);
+    out.occlusion_texture = label(slots[3]);
+    out.emissive_texture = label(slots[4]);
+    out
+}
+
 impl EditorCore {
+    /// The materials of a glTF model and which primitives use them (cached until the file
+    /// changes). The model's textures are not decoded (the inspector asks for this when a
+    /// mesh is selected; texture slots are read from the glTF JSON as labels).
+    pub fn model_materials(&self, model: &str) -> EditorResult<Arc<ModelMaterials>> {
+        let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
+        let modified = self.assets.modified(&model);
+        if let Some((t, info)) = self.model_materials.borrow().map.get(&model)
+            && *t == modified
+        {
+            return info.clone().map_err(invalid);
+        }
+        let result = self
+            .parse_model_materials(&model)
+            .map(Arc::new)
+            .map_err(|e| e.to_string());
+        let mut cache = self.model_materials.borrow_mut();
+        if cache.map.len() >= CACHE_ENTRIES {
+            cache.map.clear();
+        }
+        cache.map.insert(model, (modified, result.clone()));
+        result.map_err(invalid)
+    }
+
+    /// A material asset as [`EditorCore::read_material`] returns it, cached until the file
+    /// changes (the inspector shows effective values every frame).
+    pub fn cached_material(&self, path: &str) -> EditorResult<Material> {
+        let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
+        let modified = self.assets.modified(&path);
+        if let Some((t, m)) = self.model_materials.borrow().assets.get(&path)
+            && *t == modified
+        {
+            return m.clone().map_err(invalid);
+        }
+        let result = self.read_material(&path).map_err(|e| e.to_string());
+        let mut cache = self.model_materials.borrow_mut();
+        if cache.assets.len() >= CACHE_ENTRIES {
+            cache.assets.clear();
+        }
+        cache.assets.insert(path, (modified, result.clone()));
+        result.map_err(invalid)
+    }
+
+    /// How many entities of the active world use the material asset `path` (as their
+    /// material asset or in a material slot).
+    pub fn material_users(&self, path: &str) -> usize {
+        let Ok(path) = normalize_path(path) else {
+            return 0;
+        };
+        let w = self.active_world();
+        let uses = |p: &Option<String>| {
+            p.as_deref()
+                .is_some_and(|p| normalize_path(p).is_ok_and(|p| p == path))
+        };
+        w.entities()
+            .into_iter()
+            .filter(|e| {
+                w.get::<MeshRenderer>(*e).is_some_and(|mr| {
+                    uses(&mr.material_asset) || mr.material_slots.iter().any(uses)
+                })
+            })
+            .count()
+    }
+
+    /// The mesh entities of the model instance `id` belongs to: every entity drawing the
+    /// model below its instance root (the nearest ancestor without a mesh named after the
+    /// model file, as placing a model creates it; when it was renamed, the highest ancestor
+    /// whose subtree draws only this model). Ascending ids; empty when `id` does not draw a glTF model.
+    pub fn model_instance_meshes(&self, id: EntityId) -> Vec<EntityId> {
+        let w = self.active_world();
+        let model_of = |e: EntityId| -> Option<String> {
+            match &w.get::<MeshRenderer>(e)?.mesh {
+                MeshSource::Gltf { path, .. } => normalize_path(path).ok(),
+                _ => None,
+            }
+        };
+        let Some(model) = model_of(id) else {
+            return Vec::new();
+        };
+        let file = model.rsplit('/').next().unwrap_or(&model).to_string();
+        // Climb to the instance root: the ancestor without a mesh named after the file (as
+        // placing a model creates it), or, when it was renamed, the highest ancestor whose
+        // subtree draws nothing but this model.
+        let only_this_model = |e: EntityId| {
+            std::iter::once(e).chain(w.descendants(e)).all(|d| {
+                w.get::<MeshRenderer>(d).is_none() || model_of(d).as_deref() == Some(model.as_str())
+            })
+        };
+        let mut top = id;
+        for _ in 0..1024 {
+            let Some(parent) = w.parent(top) else {
+                break;
+            };
+            let is_root = w.get::<MeshRenderer>(parent).is_none() && w.name(parent) == file;
+            if !is_root && !only_this_model(parent) {
+                break;
+            }
+            top = parent;
+            if is_root {
+                break;
+            }
+        }
+        let mut out: Vec<EntityId> = std::iter::once(top)
+            .chain(w.descendants(top))
+            .filter(|e| model_of(*e).as_deref() == Some(model.as_str()))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn parse_model_materials(&self, model: &str) -> EditorResult<ModelMaterials> {
+        let model = model.to_string();
+        let bytes = self
+            .assets
+            .read(&model)
+            .map_err(|e| invalid(e.to_string()))?;
+        let assets = self.assets.clone();
+        let loader = |uri: &str| -> Option<Vec<u8>> {
+            let p = resolve_relative(&model, uri).ok()?;
+            assets.read(&p).ok()
+        };
+        let scene = parse_gltf_with_options(
+            &bytes,
+            &loader,
+            ParseOptions {
+                decode_textures: false,
+            },
+        )
+        .map_err(|e| invalid(format!("{model}: {e}")))?;
+        let slots = gltf_texture_slots(&bytes);
+        Ok(ModelMaterials {
+            names: scene
+                .materials
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    if m.name.is_empty() {
+                        format!("material{i}")
+                    } else {
+                        m.name.clone()
+                    }
+                })
+                .collect(),
+            materials: scene
+                .materials
+                .iter()
+                .enumerate()
+                .map(|(i, m)| labelled_material(m, slots.get(i).copied().unwrap_or_default()))
+                .collect(),
+            nodes: scene
+                .nodes
+                .iter()
+                .map(|n| {
+                    n.mesh
+                        .and_then(|m| scene.meshes.get(m))
+                        .map(|prims| prims.iter().map(|p| p.material).collect())
+                        .unwrap_or_default()
+                })
+                .collect(),
+        })
+    }
+
+    /// Sets the material slots of every mesh renderer of the active world that draws a node
+    /// of `model` (or only of `only`, when given) from extracted materials (`materials[i]`
+    /// is the asset for glTF material `i`). One undo step. Returns the entities changed.
+    pub fn assign_model_materials(
+        &mut self,
+        model: &str,
+        materials: &[Option<String>],
+        only: Option<&[EntityId]>,
+    ) -> EditorResult<Vec<EntityId>> {
+        let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
+        for p in materials.iter().flatten() {
+            lookdev::material_path(p).map_err(|e| invalid(e.to_string()))?;
+        }
+        let info = self.model_materials(&model)?;
+        if let Some(ids) = only {
+            for id in ids {
+                if !self.active_world().contains(*id) {
+                    return Err(invalid(format!("entity {id} does not exist")));
+                }
+            }
+        }
+        let targets: Vec<(EntityId, Vec<Option<String>>)> = {
+            let w = self.active_world();
+            let mut ids = w.entities();
+            ids.sort();
+            ids.into_iter()
+                .filter(|id| only.is_none_or(|o| o.contains(id)))
+                .filter_map(|id| {
+                    let mr = w.get::<MeshRenderer>(id)?;
+                    let MeshSource::Gltf { path, node } = &mr.mesh else {
+                        return None;
+                    };
+                    if normalize_path(path).ok()? != model {
+                        return None;
+                    }
+                    let slots = slots_for_node(info.nodes.get(*node)?, materials);
+                    (mr.material_slots != slots).then_some((id, slots))
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let name = model.rsplit('/').next().unwrap_or(&model).to_string();
+        self.edit(&format!("Assign materials of {name}"), |w, _| {
+            for (id, slots) in &targets {
+                if let Some(mut mr) = w.get_mut::<MeshRenderer>(*id) {
+                    mr.material_slots = slots.clone();
+                }
+            }
+            Ok(())
+        })?;
+        Ok(targets.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Extracts a model's materials (see [`EditorCore::extract_gltf_materials`]), remembers
+    /// them in the model's import settings (so instances placed later get them) and assigns
+    /// them to instances in the active scene: every instance, or only `only`. When the
+    /// extracted files already exist and `overwrite` is false they are reused instead of
+    /// failing (extracting twice is how a user re-applies them).
+    pub fn extract_and_assign_materials(
+        &mut self,
+        model: &str,
+        out_dir: Option<&str>,
+        overwrite: bool,
+        only: Option<&[EntityId]>,
+    ) -> EditorResult<(ExtractedMaterials, Vec<EntityId>)> {
+        let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
+        let mut settings = self.model_import_settings(&model).unwrap_or_default();
+        let (extracted, fresh) = match self.extract_gltf_materials(&model, out_dir, overwrite) {
+            Ok(x) => (x, true),
+            Err(e) if !overwrite && !settings.materials.is_empty() => {
+                // Already extracted: reuse what the settings remember if it still exists.
+                let existing: Vec<String> = settings.materials.iter().flatten().cloned().collect();
+                if existing.is_empty() || existing.iter().any(|p| !self.assets.exists(p)) {
+                    return Err(e);
+                }
+                let reused = ExtractedMaterials {
+                    materials: existing,
+                    textures: Vec::new(),
+                };
+                (reused, false)
+            }
+            Err(e) => return Err(e),
+        };
+        // A successful extraction (possibly into another folder) is what the model uses now.
+        if fresh {
+            settings.materials = extracted.materials.iter().cloned().map(Some).collect();
+            self.set_model_import_settings(&model, settings.clone())?;
+        }
+        let assigned = self.assign_model_materials(&model, &settings.materials, only)?;
+        Ok((extracted, assigned))
+    }
+
+    /// The material each primitive of an entity's mesh renderer renders with, with where it
+    /// comes from (the same rules as the renderer, see `ember_runtime::render`).
+    pub fn effective_materials(&self, id: EntityId) -> EditorResult<Vec<EffectiveMaterial>> {
+        let w = self.active_world();
+        if !w.contains(id) {
+            return Err(invalid(format!("entity {id} does not exist")));
+        }
+        let mr = w
+            .get::<MeshRenderer>(id)
+            .map(|m| (*m).clone())
+            .ok_or_else(|| invalid(format!("entity {id} has no mesh renderer")))?;
+        let asset = |path: &Option<String>| -> Option<(String, Result<Material, String>)> {
+            let p = path.as_deref().filter(|p| !p.is_empty())?;
+            Some((
+                p.to_string(),
+                self.cached_material(p).map_err(|e| e.to_string()),
+            ))
+        };
+        let layered =
+            |base: &Material| lookdev::layer_material(base, &mr.material, &mr.material_overrides);
+        let inline = || {
+            let mut m = mr.material.clone();
+            mr.material_overrides.apply(&mut m);
+            m
+        };
+        let mut warning = None;
+        let whole = match asset(&mr.material_asset) {
+            Some((p, Ok(m))) => Some(EffectiveMaterial {
+                source: MaterialSource::Asset,
+                label: p,
+                material: layered(&m),
+                base: m,
+                warning: None,
+            }),
+            Some((p, Err(e))) => {
+                warning = Some(format!("material asset {p} does not load: {e}"));
+                None
+            }
+            None => None,
+        };
+        let (path, node) = match &mr.mesh {
+            MeshSource::Gltf { path, node } => (path.clone(), *node),
+            _ => {
+                return Ok(vec![whole.unwrap_or(EffectiveMaterial {
+                    source: MaterialSource::Inline,
+                    label: String::new(),
+                    material: inline(),
+                    base: mr.material.clone(),
+                    warning,
+                })]);
+            }
+        };
+        let info = self.model_materials(&path)?;
+        let prims = info.nodes.get(node).cloned().unwrap_or_default();
+        let mut out = Vec::with_capacity(prims.len());
+        for (i, gltf_index) in prims.iter().enumerate() {
+            let slot = mr.material_slots.get(i).cloned().flatten();
+            let mut warn = warning.clone();
+            if let Some((p, result)) = asset(&slot) {
+                match result {
+                    Ok(m) => {
+                        out.push(EffectiveMaterial {
+                            source: MaterialSource::Slot,
+                            label: p,
+                            material: layered(&m),
+                            base: m,
+                            warning: None,
+                        });
+                        continue;
+                    }
+                    Err(e) => warn = Some(format!("slot material {p} does not load: {e}")),
+                }
+            }
+            let entry = match &whole {
+                Some(w) => EffectiveMaterial {
+                    warning: warn,
+                    ..w.clone()
+                },
+                None if mr.material.override_asset => EffectiveMaterial {
+                    source: MaterialSource::Inline,
+                    label: String::new(),
+                    material: inline(),
+                    base: mr.material.clone(),
+                    warning: warn,
+                },
+                None => {
+                    let (label, base) = match gltf_index.and_then(|g| {
+                        Some((info.names.get(g)?.clone(), info.materials.get(g)?.clone()))
+                    }) {
+                        Some(x) => x,
+                        None => (
+                            "default material".to_string(),
+                            labelled_material(&GltfMaterial::default(), [None; 5]),
+                        ),
+                    };
+                    EffectiveMaterial {
+                        source: MaterialSource::Model,
+                        label,
+                        material: layered(&base),
+                        base,
+                        warning: warn,
+                    }
+                }
+            };
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
     /// Creates a `.material.ron` asset from optional material JSON (missing fields use
     /// defaults). Fails if the file exists unless `overwrite`. Returns the normalized path.
     pub fn create_material(
@@ -192,12 +678,27 @@ impl EditorCore {
     }
 
     /// Patches an existing material asset with material JSON (only the given fields
-    /// change) and returns the result.
+    /// change) and returns the result. The write is an undo step (undo restores the
+    /// previous file); a patch that changes nothing writes nothing.
     pub fn write_material(&mut self, path: &str, patch: Value) -> EditorResult<Material> {
         let current = self.read_material(path)?;
         let material = material_from_json(&current, patch)?;
         let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
-        self.save_material(&path, &material)?;
+        if material == current {
+            return Ok(material);
+        }
+        let before = self.assets.read(&path).ok();
+        let text = lookdev::material_to_ron(&material).map_err(|e| invalid(e.to_string()))?;
+        self.write_asset_text(&path, &text)?;
+        let file = FileChange {
+            path: path.clone(),
+            before,
+            after: Some(text.into_bytes()),
+        };
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        if let Some(change) = Change::files_only(format!("Edit material {name}"), vec![file]) {
+            self.history.push(change);
+        }
         Ok(material)
     }
 
@@ -228,11 +729,9 @@ impl EditorCore {
         };
         let scene = parse_gltf(&bytes, &loader).map_err(|e| invalid(format!("{model}: {e}")))?;
         let file = model.rsplit('/').next().unwrap_or(&model);
-        let stem = file
-            .split('.')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("model");
+        // The whole name before the extension: `tree.v1.glb` and `tree.v2.glb` must not
+        // share a folder.
+        let stem = super::import::file_stem(file);
         let out_dir = match out_dir {
             Some(d) => normalize_path(d).map_err(|e| invalid(e.to_string()))?,
             None => match model.rsplit_once('/') {
@@ -345,6 +844,340 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.alpha_mode, AlphaMode::Mask(0.3));
+    }
+
+    /// Entities with a mesh renderer below (and including) `root`, ascending.
+    fn mesh_entities(core: &EditorCore, root: EntityId) -> Vec<EntityId> {
+        let w = core.active_world();
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(e) = stack.pop() {
+            if w.get::<MeshRenderer>(e).is_some() {
+                out.push(e);
+            }
+            stack.extend(w.children(e));
+        }
+        out.sort();
+        out
+    }
+
+    fn crate_project() -> (tempfile::TempDir, EditorCore, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/sandbox/assets/models/textured_crate.glb");
+        let r = core
+            .import_files(&[src], &crate::core::ImportOptions::default())
+            .unwrap();
+        let model = r.imported[0].clone();
+        (dir, core, model)
+    }
+
+    #[test]
+    fn model_materials_are_listed_and_cached() {
+        let (_d, core, model) = crate_project();
+        let info = core.model_materials(&model).unwrap();
+        assert_eq!(info.names, vec!["CrateWood"]);
+        assert_eq!(info.nodes[0], vec![Some(0)]);
+        assert!(info.nodes.iter().all(|n| n.iter().all(|m| *m == Some(0))));
+        let m = &info.materials[0];
+        assert_eq!(m.base_color_texture.as_deref(), Some("<model texture 0>"));
+        assert!(m.metallic_roughness_texture.is_some());
+        assert!(
+            Arc::ptr_eq(&info, &core.model_materials(&model).unwrap()),
+            "cached"
+        );
+        assert!(core.model_materials("missing.glb").is_err());
+    }
+
+    #[test]
+    fn instances_are_found_and_materials_cached() {
+        let (_d, mut core, model) = crate_project();
+        let a = core.import_model(&model, None, None).unwrap();
+        let b = core.import_model(&model, None, None).unwrap();
+        let (ma, mb) = (mesh_entities(&core, a), mesh_entities(&core, b));
+        assert_eq!(core.model_instance_meshes(ma[0]), ma, "one instance only");
+        assert_eq!(core.model_instance_meshes(mb[0]), mb);
+        assert!(
+            core.model_instance_meshes(a).is_empty(),
+            "the root draws nothing"
+        );
+        // A renamed root inside a group with other meshes: the group is not the instance.
+        let group = core
+            .edit("group", |w, _| {
+                let g = w.spawn_named("Props");
+                let cube = w.spawn_named("Cube");
+                w.insert(
+                    cube,
+                    MeshRenderer::primitive(
+                        ember_runtime::core::Primitive::Cube,
+                        Material::default(),
+                    ),
+                )
+                .map_err(|e| invalid(e.to_string()))?;
+                w.insert(cube, ember_runtime::core::Parent(g))
+                    .map_err(|e| invalid(e.to_string()))?;
+                w.insert(b, ember_runtime::core::Parent(g))
+                    .map_err(|e| invalid(e.to_string()))?;
+                w.insert(b, ember_runtime::core::Name("Stack".into()))
+                    .map_err(|e| invalid(e.to_string()))?;
+                Ok(g)
+            })
+            .unwrap();
+        assert_eq!(core.model_instance_meshes(mb[0]), mb, "renamed root found");
+        assert!(core.active_world().parent(b) == Some(group));
+        // Extraction limited to one instance leaves the other alone.
+        let (_, assigned) = core
+            .extract_and_assign_materials(&model, None, false, Some(&ma))
+            .unwrap();
+        assert_eq!(assigned, ma);
+        for e in &mb {
+            let w = core.active_world();
+            assert!(w.get::<MeshRenderer>(*e).unwrap().material_slots.is_empty());
+        }
+        let slot = core
+            .active_world()
+            .get::<MeshRenderer>(ma[0])
+            .unwrap()
+            .material_slots[0]
+            .clone()
+            .unwrap();
+        assert_eq!(core.material_users(&slot), ma.len());
+        // Cached reads follow the file.
+        assert_eq!(
+            core.cached_material(&slot).unwrap().roughness,
+            core.read_material(&slot).unwrap().roughness
+        );
+        core.write_material(&slot, serde_json::json!({"roughness": 0.125}))
+            .unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(core.project_dir.join(&slot))
+            .unwrap();
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(core.cached_material(&slot).unwrap().roughness, 0.125);
+        assert!(core.cached_material("missing.material.ron").is_err());
+        assert!(core.model_materials("missing.glb").is_err());
+        assert!(
+            core.model_materials("missing.glb").is_err(),
+            "failures are cached too"
+        );
+    }
+
+    #[test]
+    fn extracting_assigns_slots_that_keep_textures() {
+        let (_d, mut core, model) = crate_project();
+        let a = core.import_model(&model, None, None).unwrap();
+        let meshes = mesh_entities(&core, a);
+        assert!(!meshes.is_empty());
+        let mesh = meshes[0];
+        // Before: the model's own material, textures labelled.
+        let before = core.effective_materials(mesh).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].source, MaterialSource::Model);
+        assert_eq!(before[0].label, "CrateWood");
+        let undo_len = core.history.undo_len();
+        let (extracted, assigned) = core
+            .extract_and_assign_materials(&model, None, false, None)
+            .unwrap();
+        assert_eq!(assigned, meshes);
+        assert_eq!(core.history.undo_len(), undo_len + 1, "one undo step");
+        let after = core.effective_materials(mesh).unwrap();
+        assert_eq!(after[0].source, MaterialSource::Slot);
+        assert_eq!(after[0].label, extracted.materials[0]);
+        let tex = after[0].material.base_color_texture.clone().unwrap();
+        assert!(
+            core.assets.exists(&tex),
+            "extracted texture {tex} referenced"
+        );
+        // The model remembers them: a new instance gets the slots right away.
+        let b = core.import_model(&model, None, None).unwrap();
+        for e in mesh_entities(&core, b) {
+            assert_eq!(
+                core.active_world()
+                    .get::<MeshRenderer>(e)
+                    .unwrap()
+                    .material_slots,
+                vec![Some(extracted.materials[0].clone())]
+            );
+        }
+        // Extracting again reuses the files instead of failing.
+        let (again, changed) = core
+            .extract_and_assign_materials(&model, None, false, None)
+            .unwrap();
+        assert_eq!(again.materials, extracted.materials);
+        assert!(changed.is_empty(), "already assigned");
+        // Undo restores the model's own material on the first instance.
+        core.undo().unwrap();
+        core.undo().unwrap();
+        assert!(
+            core.active_world()
+                .get::<MeshRenderer>(mesh)
+                .is_none_or(|m| m.material_slots.is_empty())
+        );
+    }
+
+    /// Overrides are seeded from `base`, the source material before layering: switching on
+    /// the emissive or glow override must keep the look (the layered value has the glow
+    /// strength multiplied in already).
+    #[test]
+    fn the_base_material_is_the_unlayered_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = core
+            .create_material(
+                "glow.material.ron",
+                Some(json!({"emissive": [1.0, 0.0, 0.0], "emissive_strength": 4.0})),
+                false,
+            )
+            .unwrap();
+        let id = core
+            .edit("spawn", |w, _| {
+                let id = w.spawn_named("Lamp");
+                w.insert(
+                    id,
+                    MeshRenderer {
+                        material_asset: Some(path.clone()),
+                        ..MeshRenderer::default()
+                    },
+                )
+                .unwrap();
+                Ok(id)
+            })
+            .unwrap();
+        let e = core.effective_materials(id).unwrap();
+        assert_eq!(e[0].base.emissive, glam::Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(e[0].base.emissive_strength, 4.0);
+        // Seeding both overrides from the base renders exactly as before.
+        let seeded = lookdev::MaterialOverrides {
+            emissive: Some(e[0].base.emissive),
+            emissive_strength: Some(e[0].base.emissive_strength),
+            ..lookdev::MaterialOverrides::default()
+        };
+        let mr = MeshRenderer {
+            material_overrides: seeded,
+            ..MeshRenderer::default()
+        };
+        let relayered = lookdev::layer_material(&e[0].base, &mr.material, &mr.material_overrides);
+        assert_eq!(relayered.emissive, e[0].material.emissive);
+        assert_eq!(relayered.emissive_strength, e[0].material.emissive_strength);
+    }
+
+    /// Re-extracting into another folder points the settings and slots there even when
+    /// the model has no textures; folders use the whole file stem.
+    #[test]
+    fn re_extraction_follows_the_new_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/sandbox/assets/models/morph_cube.glb");
+        let copy = dir.path().join("cube.v1.glb");
+        std::fs::copy(&src, &copy).unwrap();
+        let model = "cube.v1.glb".to_string();
+        let root = core.import_model(&model, None, None).unwrap();
+        let meshes = mesh_entities(&core, root);
+        let (first, _) = core
+            .extract_and_assign_materials(&model, None, false, None)
+            .unwrap();
+        assert!(first.textures.is_empty(), "the model has no textures");
+        assert!(
+            first.materials[0].starts_with("cube.v1_materials/"),
+            "{:?}",
+            first.materials
+        );
+        let (second, _) = core
+            .extract_and_assign_materials(&model, Some("other"), false, None)
+            .unwrap();
+        assert!(second.materials[0].starts_with("other/"));
+        let settings = core.model_import_settings(&model).unwrap();
+        assert_eq!(
+            settings.materials[0].as_deref(),
+            Some(second.materials[0].as_str())
+        );
+        let slots = &core
+            .active_world()
+            .get::<MeshRenderer>(meshes[0])
+            .unwrap()
+            .material_slots
+            .clone();
+        assert_eq!(slots[0].as_deref(), Some(second.materials[0].as_str()));
+    }
+
+    #[test]
+    fn effective_values_follow_the_renderer_rules() {
+        let (_d, mut core, model) = crate_project();
+        let path = core
+            .create_material(
+                "m/red.material.ron",
+                Some(serde_json::json!({"roughness": 0.2, "base_color": [1.0, 0.0, 0.0, 1.0]})),
+                false,
+            )
+            .unwrap();
+        let id = core
+            .edit("spawn", |w, _| {
+                let id = w.spawn_named("Ball");
+                w.insert(
+                    id,
+                    MeshRenderer {
+                        material_asset: Some(path.clone()),
+                        ..MeshRenderer::default()
+                    },
+                )
+                .unwrap();
+                Ok(id)
+            })
+            .unwrap();
+        let set = |core: &mut EditorCore, f: &dyn Fn(&mut MeshRenderer)| {
+            core.edit("set", |w, _| {
+                f(&mut w.get_mut::<MeshRenderer>(id).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        };
+        let e = core.effective_materials(id).unwrap();
+        assert_eq!(e[0].source, MaterialSource::Asset);
+        assert_eq!(
+            e[0].material.roughness, 0.2,
+            "the asset's, not the inline 0.5"
+        );
+        set(&mut core, &|mr| {
+            mr.material.metallic = 1.0; // inline: ignored under an asset
+            mr.material.base_color = glam::Vec4::new(0.5, 1.0, 1.0, 1.0);
+            mr.material_overrides.roughness = Some(0.7);
+        });
+        let e = core.effective_materials(id).unwrap();
+        assert_eq!(e[0].material.metallic, 0.0);
+        assert_eq!(e[0].material.roughness, 0.7, "override");
+        assert_eq!(e[0].material.base_color.x, 0.5, "tint");
+        // A broken asset falls back to the inline material, with a warning.
+        set(&mut core, &|mr| {
+            mr.material_asset = Some("m/missing.material.ron".into())
+        });
+        let e = core.effective_materials(id).unwrap();
+        assert_eq!(e[0].source, MaterialSource::Inline);
+        assert!(e[0].warning.as_deref().unwrap().contains("missing"));
+        assert_eq!(
+            e[0].material.roughness, 0.7,
+            "overrides apply to inline too"
+        );
+        // glTF: a slot for a model primitive; a bad slot falls back to the model's material.
+        set(&mut core, &|mr| {
+            mr.material_asset = None;
+            mr.mesh = MeshSource::Gltf {
+                path: model.clone(),
+                node: 0,
+            };
+            mr.material_slots = vec![Some("m/nope.material.ron".into())];
+        });
+        let e = core.effective_materials(id).unwrap();
+        assert_eq!(e[0].source, MaterialSource::Model);
+        assert!(e[0].warning.is_some());
+        assert!(core.effective_materials(EntityId(999_999)).is_err());
+        assert!(
+            core.assign_model_materials(&model, &[Some("../bad.material.ron".into())], None)
+                .is_err()
+        );
     }
 
     #[test]

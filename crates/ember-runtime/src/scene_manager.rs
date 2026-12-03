@@ -34,10 +34,11 @@ use std::time::SystemTime;
 
 use ember_audio::DecodedClip;
 use ember_core::assets::{AssetSource, normalize_path, resolve_relative};
+use ember_core::lookdev;
 use ember_core::prefab::PrefabCache;
 use ember_core::scene::{SceneFile, SceneSettings};
 use ember_core::{
-    AudioSource, EntityId, GlobalTransform, Lod, MeshRenderer, MeshSource, OutsideRefs,
+    AudioSource, EntityId, GlobalTransform, Lod, Material, MeshRenderer, MeshSource, OutsideRefs,
     ParticleEmitter, Persistent, Transform, World, world::Uid,
 };
 use ember_renderer::gltf_import::GltfScene;
@@ -308,6 +309,52 @@ pub struct SceneAssets {
     pub models: BTreeSet<String>,
     /// Audio clips.
     pub clips: BTreeSet<String>,
+    /// Material asset files drawn meshes use (`material_asset` and glTF
+    /// material slots). Their textures are found by reading them
+    /// ([`material_asset_textures`]).
+    pub materials: BTreeSet<String>,
+}
+
+/// Adds the textures a material samples, with their color space, to `out`.
+pub fn add_material_textures(m: &Material, out: &mut BTreeSet<(String, bool)>) {
+    for (p, srgb) in [
+        (&m.base_color_texture, true),
+        (&m.metallic_roughness_texture, false),
+        (&m.normal_texture, false),
+        (&m.occlusion_texture, false),
+        (&m.emissive_texture, true),
+    ] {
+        if let Some(p) = p.as_deref().filter(|p| !p.is_empty()) {
+            out.insert((p.to_string(), srgb));
+        }
+    }
+}
+
+/// The textures of material asset files (bounded reads; files that do not load
+/// are skipped here, the renderer reports them when it draws).
+pub fn material_asset_textures(
+    assets: &dyn AssetSource,
+    materials: &BTreeSet<String>,
+) -> BTreeSet<(String, bool)> {
+    let mut out = BTreeSet::new();
+    for path in materials {
+        let Ok(path) = lookdev::material_path(path) else {
+            continue;
+        };
+        let Ok(bytes) = assets.read(&path) else {
+            continue;
+        };
+        if bytes.len() > lookdev::MAX_MATERIAL_BYTES {
+            continue;
+        }
+        if let Some(m) = String::from_utf8(bytes)
+            .ok()
+            .and_then(|t| lookdev::parse_material(&t).ok())
+        {
+            add_material_textures(&m, &mut out);
+        }
+    }
+    out
 }
 
 /// Collects the assets `world` uses (mirrors what the renderer and the
@@ -323,18 +370,14 @@ pub fn scene_assets(world: &World) -> SceneAssets {
             }
         };
         if material_used {
-            let m = &mr.material;
-            for (p, srgb) in [
-                (&m.base_color_texture, true),
-                (&m.metallic_roughness_texture, false),
-                (&m.normal_texture, false),
-                (&m.occlusion_texture, false),
-                (&m.emissive_texture, true),
-            ] {
-                if let Some(p) = p {
-                    out.textures.insert((p.clone(), srgb));
-                }
-            }
+            add_material_textures(&mr.material, &mut out.textures);
+        }
+        let assets = mr
+            .material_asset
+            .iter()
+            .chain(mr.material_slots.iter().flatten());
+        for p in assets.filter(|p| !p.is_empty()) {
+            out.materials.insert(p.clone());
         }
     }
     for (_, a) in world.ecs().query::<(&Uid, &AudioSource)>().iter() {
@@ -367,7 +410,10 @@ fn decode_assets(
     progress: &dyn Fn(f32),
     cancelled: &dyn Fn() -> bool,
 ) -> Decoded {
-    let used = scene_assets(&scene.world);
+    let mut used = scene_assets(&scene.world);
+    // Textures of material assets are decoded ahead too, like inline ones.
+    used.textures
+        .extend(material_asset_textures(assets, &used.materials));
     let hdri = scene.settings.environment.hdri.clone();
     let total = (used.textures.len() + used.models.len() + used.clips.len() + 1) as f32;
     let mut step = 0.0;
@@ -868,5 +914,72 @@ impl GameState {
     pub(crate) fn watch_asset(&mut self, path: &str) {
         let assets = self.assets.clone();
         self.asset_watch.watch(assets.as_ref(), path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Material assets and glTF slots are collected, and their textures decoded ahead
+    /// like inline ones.
+    #[test]
+    fn material_asset_textures_are_collected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.material.ron"),
+            "(base_color_texture: \"t/a.png\", normal_texture: \"t/n.png\")",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b.material.ron"),
+            "(emissive_texture: \"t/glow.png\")",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("broken.material.ron"), "(((").unwrap();
+        let mut world = World::new();
+        let a = world.spawn_named("A");
+        world
+            .insert(
+                a,
+                MeshRenderer {
+                    material_asset: Some("a.material.ron".into()),
+                    ..MeshRenderer::default()
+                },
+            )
+            .unwrap();
+        let b = world.spawn_named("B");
+        world
+            .insert(
+                b,
+                MeshRenderer {
+                    mesh: MeshSource::Gltf {
+                        path: "m.glb".into(),
+                        node: 0,
+                    },
+                    material_slots: vec![
+                        None,
+                        Some("b.material.ron".into()),
+                        Some("broken.material.ron".into()),
+                    ],
+                    ..MeshRenderer::default()
+                },
+            )
+            .unwrap();
+        let used = scene_assets(&world);
+        assert_eq!(
+            used.materials.iter().cloned().collect::<Vec<_>>(),
+            vec!["a.material.ron", "b.material.ron", "broken.material.ron"]
+        );
+        let assets = ember_core::assets::FsAssetSource::new(dir.path());
+        let textures = material_asset_textures(&assets, &used.materials);
+        assert_eq!(
+            textures.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("t/a.png".to_string(), true),
+                ("t/glow.png".to_string(), true),
+                ("t/n.png".to_string(), false),
+            ]
+        );
     }
 }

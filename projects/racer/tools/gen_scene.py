@@ -187,7 +187,7 @@ def scene():
         "    gravity: (0.0, -12.0, 0.0),",
         "    environment: (",
         '      hdri: "assets/hdri/kloofendal_48d_partly_cloudy_puresky_1k.hdr",',
-        "      exposure: 0.85,",
+        "      exposure_ev: -0.2345,",
         "      tonemapping: AgX,",
         "      ibl_intensity: 0.75,",
         "      show_skybox: true,",

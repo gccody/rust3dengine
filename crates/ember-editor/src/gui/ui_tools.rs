@@ -540,6 +540,9 @@ pub struct ViewInput<'a> {
     pub primary_down: bool,
     /// Snapping on (toolbar toggle or Ctrl).
     pub snap: bool,
+    /// The current press belongs to the view (false: it began on, or
+    /// closed, a popup above it, so it must not start a handle drag).
+    pub press_ok: bool,
 }
 
 /// Draws the selection's UI outlines, anchors and handles and runs handle drags. Returns
@@ -644,6 +647,7 @@ pub fn viewport_tools(
 
     // Start a drag.
     if ui.ui_tools.drag.is_none()
+        && input.press_ok
         && input.response.drag_started_by(egui::PointerButton::Primary)
         && !input.modifiers.alt
         && let (Some(r), Some(origin)) = (rect, input.press_origin.or(input.pointer))
@@ -1408,7 +1412,7 @@ pub fn overlay(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rec
     let preset_enabled = Command::UiAnchorPreset(AnchorPreset::Center, false, false).enabled(core);
     let mut picked = None;
     let mut native = false;
-    egui::Area::new(egui::Id::unique("viewport_ui_tools"))
+    let overlay = egui::Area::new(egui::Id::unique("viewport_ui_tools"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min + egui::vec2(8.0, 46.0))
         .show(ctx, |a| {
@@ -1447,6 +1451,7 @@ pub fn overlay(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rec
                 });
             });
         });
+    super::focus::record_scene_overlay(ui, overlay.response.layer_id);
     if let Some((preset, set_pivot, snap)) = picked {
         super::commands::run(
             Command::UiAnchorPreset(preset, set_pivot, snap),
