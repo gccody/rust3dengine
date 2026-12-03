@@ -158,6 +158,22 @@ to the scene, a volume or a camera with `render.apply_grading`, and are saved an
 reused as `.grading.ron` profiles (`render.save_grading`, then
 `render.apply_grading` with `profile`).
 
+Area lights (`area_light`: rectangle or disc panels) and irradiance volumes
+(`irradiance_volume`: a box of baked light probes for bounce light) are components
+too. A volume does nothing until it is baked: `lighting.bake` queues the bake,
+`lighting.bake_status` reports its progress (the editor's renderer captures a few
+probes per frame, so poll it), and the result lands in an `.irradiance` file next to
+the scene that the volume's `data` then points to. Volumetric fog and screen-space
+reflections are scene settings (`environment.volumetric_fog`, `environment.ssr`),
+also reachable with `lighting.environment` / `lighting.set_environment`:
+
+```sh
+ember-ctl -p my_game entity.create '{"name": "Room GI", "components": {"irradiance_volume": {"size": [8, 3, 8], "probe_counts": [6, 2, 6]}}}'
+ember-ctl -p my_game lighting.bake
+ember-ctl -p my_game lighting.bake_status      # until "state": "finished"
+ember-ctl -p my_game lighting.set_environment '{"volumetric_fog": {"enabled": true, "density": 0.03}}'
+```
+
 ## Particles and level of detail
 
 Particle emitters (`particle_emitter`) and LOD setups (`lod`) are components, so
@@ -495,3 +511,8 @@ ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "o
 | `render.grading` | `id?: int` | A color grading: the scene's, or with `id` that entity's `post_process_volume` grading (else its camera grading). Returns `{grading}`, plus `{overrides}` (the fields the volume blends) for a `post_process_volume`. |
 | `render.apply_grading` | `preset?: string, profile?: string, grading?: object, id?: int` | Set a color grading from exactly one of a preset name, a saved `.grading.ron` profile or a grading object (missing fields are neutral) on the scene, or with `id` on that entity's `post_process_volume` (else its camera, turning `override_grading` on). On a volume a preset or profile overrides every field and a grading object overrides exactly the fields it names. One undo step. Returns what `render.grading` returns. |
 | `render.save_grading` | `path: string (.grading.ron), id?: int` | Save the scene's (or the entity's) color grading as a profile file, written atomically. Returns `{path}`. |
+| `lighting.bake` | `id?: int` | Bake the irradiance volume entity `id`, or every active `irradiance_volume` of the scene (in entity order); replaces a bake in progress. The editor's renderer (viewport, or the headless screenshot renderer) captures a few probes per frame; poll `lighting.bake_status`. Each finished volume is written atomically to its `data` path (or `<scene>.<id>.irradiance` next to the scene, which then becomes its `data`: one undo step). Not while playing. Returns `{queued: [ids]}` and the `lighting.bake_status` fields. |
+| `lighting.bake_status` | — | `{state: "idle"\|"queued"\|"running"\|"finished"\|"failed"\|"cancelled", entity?, done?, total?` (probe captures, while running)`, fraction?, path?` (finished)`, message?` (failed)`, waiting: [ids]}` (volumes queued after the current one). |
+| `lighting.cancel_bake` | — | Cancel the running irradiance bake and the queue (files already written stay). Returns `{cancelled}` and the `lighting.bake_status` fields. |
+| `lighting.environment` | — | The scene's (or the running game's) volumetric fog and screen-space reflection settings: `{volumetric_fog, ssr}`. |
+| `lighting.set_environment` | `volumetric_fog?: object, ssr?: object` | Change volumetric fog and/or screen-space reflections: each object's fields replace the current ones (fields not given are kept), values are clamped to their ranges, unknown fields are errors. One undo step. Returns `lighting.environment`. |

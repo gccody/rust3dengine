@@ -182,6 +182,8 @@ pub struct EditorCore {
     model_materials: std::cell::RefCell<materials::ModelMaterialCache>,
     /// Reflection probe bake requests (see [`EditorCore::probe_bake_generation`]).
     probe_bakes: u64,
+    /// The irradiance bake queue (see [`lighting`]).
+    light_bake: lighting::LightBake,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -256,6 +258,7 @@ impl EditorCore {
             viewport: viewport::ViewportState::default(),
             model_materials: Default::default(),
             probe_bakes: 0,
+            light_bake: lighting::LightBake::default(),
         };
         core.load_debug_settings();
         core.load_viewport_state();
@@ -1697,6 +1700,8 @@ mod materials;
 pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials};
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};
+pub mod lighting;
+pub use lighting::{BakeState, BakeStep};
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]

@@ -95,7 +95,8 @@ pub(crate) struct GpuDraw {
     pub emissive: [f32; 4],
     pub params: [f32; 4],
     /// Alpha cutoff, alpha mode id, per-vertex facing flag (deformed draws whose joints mix
-    /// mirrored and unmirrored transforms), unused.
+    /// mirrored and unmirrored transforms), double-sided material (irradiance bakes flag
+    /// the back faces of the others).
     pub alpha: [f32; 4],
     /// First joint matrix, joint count, first morph weight, morph target count (all zero for
     /// rigid draws).
@@ -149,7 +150,12 @@ impl GpuDraw {
                 sanitize(m.normal_scale, -10.0, 10.0, 1.0),
                 sanitize(m.occlusion_strength, 0.0, 1.0, 1.0),
             ],
-            alpha: [m.alpha_mode.cutoff(), m.alpha_mode.shader_id(), 0.0, 0.0],
+            alpha: [
+                m.alpha_mode.cutoff(),
+                m.alpha_mode.shader_id(),
+                0.0,
+                if m.double_sided { 1.0 } else { 0.0 },
+            ],
             deform: [0; 4],
             toon: stylized[0],
             rim: stylized[1],

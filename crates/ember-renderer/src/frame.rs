@@ -711,6 +711,12 @@ pub struct FrameDesc<'a> {
     /// Reflection probe volumes (the most relevant [`crate::effects::MAX_FRAME_PROBES`]
     /// are shaded; outside every volume the sky lights the scene).
     pub reflection_probes: &'a [ReflectionProbeDesc],
+    /// Baked irradiance volumes (the most relevant [`crate::lighting::MAX_FRAME_VOLUMES`]
+    /// are shaded; outside every volume the sky and reflection probes light the scene).
+    pub irradiance_volumes: &'a [crate::lighting::IrradianceVolumeDesc],
+    /// Rectangle and disc area lights (the most relevant
+    /// [`crate::lighting::MAX_AREA_LIGHTS`] are shaded).
+    pub area_lights: &'a [crate::lighting::AreaLightDesc],
 }
 
 impl<'a> FrameDesc<'a> {
@@ -733,6 +739,8 @@ impl<'a> FrameDesc<'a> {
             particle_batches: &[],
             particles: &[],
             reflection_probes: &[],
+            irradiance_volumes: &[],
+            area_lights: &[],
         }
     }
 }

@@ -1,0 +1,246 @@
+//! Spark bindings for the indirect, area and volumetric lighting: area light shape and size,
+//! the brightness of baked irradiance volumes, and the scene's volumetric fog and
+//! screen-space reflections.
+//!
+//! Gameplay drives these for mood and for graphics options: a power cut dims a room's
+//! bounce light, a door opening onto a dusty hall thickens its fog, an options menu turns
+//! reflections off on slow machines. Area lights also answer the generic `light_color`,
+//! `light_intensity` and `light_range` properties. Environment changes made while playing
+//! affect the running game only. Every value is validated: entities must be alive and
+//! carry the right component, floats must be finite and are clamped to their documented
+//! ranges.
+
+use ember_core::EntityId;
+use ember_core::glam::{Vec2, Vec3};
+use ember_core::lighting::{
+    AreaLight, AreaLightShape, IrradianceVolume, LightingQuality, MAX_LIGHT_SIZE,
+};
+use spark::{HostRegistry, Type, Value};
+
+use crate::bindings::{
+    alive, boolean, entity, finite_f32, finite3, float, string, unit, vec2, vec3,
+};
+use crate::state::GameState;
+
+type R = Result<Value, String>;
+
+macro_rules! reg {
+    ($e:expr) => {
+        $e.map_err(|e| e.to_string())?
+    };
+}
+
+/// Registers the lighting bindings.
+pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    register_entities(r)?;
+    register_environment(r)?;
+    Ok(())
+}
+
+fn f(v: f32) -> Value {
+    Value::Float(f64::from(v))
+}
+
+fn finite(a: &[Value], i: usize, what: &str) -> Result<f32, String> {
+    finite_f32(float(a, i)?, what)
+}
+
+/// Reads the area light of the live entity in argument 0.
+fn area_light(s: &GameState, a: &[Value]) -> Result<(EntityId, AreaLight), String> {
+    let id = entity(a, 0)?;
+    alive(s, id)?;
+    let light = s
+        .world
+        .get::<AreaLight>(id)
+        .map(|l| *l)
+        .ok_or_else(|| format!("entity {id} has no area_light"))?;
+    Ok((id, light))
+}
+
+fn edit_area_light(s: &mut GameState, a: &[Value], edit: impl FnOnce(&mut AreaLight)) -> R {
+    let (id, _) = area_light(s, a)?;
+    if let Some(mut l) = s.world.get_mut::<AreaLight>(id) {
+        edit(&mut l);
+    }
+    unit()
+}
+
+fn edit_volume(s: &mut GameState, a: &[Value], edit: impl FnOnce(&mut IrradianceVolume)) -> R {
+    let id = entity(a, 0)?;
+    alive(s, id)?;
+    let mut v = s
+        .world
+        .get_mut::<IrradianceVolume>(id)
+        .ok_or_else(|| format!("entity {id} has no irradiance_volume"))?;
+    edit(&mut v);
+    unit()
+}
+
+fn quality(name: &str) -> Result<LightingQuality, String> {
+    LightingQuality::from_name(name)
+        .ok_or_else(|| format!("unknown quality `{name}` (low, medium, high)"))
+}
+
+fn register_entities(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    let e = Type::Entity;
+    reg!(r.property(
+        e.clone(),
+        "area_light_size",
+        Type::Vec2,
+        |s: &mut GameState, a: &[Value]| {
+            let (_, l) = area_light(s, a)?;
+            Ok(Value::Vec2(Vec2::new(l.width, l.height)))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let v = vec2(a, 1)?;
+            if !v.is_finite() {
+                return Err("area_light_size must be finite".into());
+            }
+            let v = v
+                .abs()
+                .clamp(Vec2::splat(1e-3), Vec2::splat(MAX_LIGHT_SIZE));
+            edit_area_light(s, a, |l| {
+                l.width = v.x;
+                l.height = v.y;
+            })
+        }
+    ));
+    reg!(r.property(
+        e.clone(),
+        "area_light_shape",
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let (_, l) = area_light(s, a)?;
+            Ok(Value::Str(l.shape.name().into()))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let name = string(a, 1)?;
+            let shape = AreaLightShape::from_name(name)
+                .ok_or_else(|| format!("unknown area light shape `{name}` (rectangle, disc)"))?;
+            edit_area_light(s, a, |l| l.shape = shape)
+        }
+    ));
+    reg!(r.property(
+        e.clone(),
+        "area_light_two_sided",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let (_, l) = area_light(s, a)?;
+            Ok(Value::Bool(l.two_sided))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let v = boolean(a, 1)?;
+            edit_area_light(s, a, |l| l.two_sided = v)
+        }
+    ));
+    reg!(r.property(
+        e,
+        "irradiance_intensity",
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            s.world
+                .get::<IrradianceVolume>(id)
+                .map(|v| f(v.intensity))
+                .ok_or_else(|| format!("entity {id} has no irradiance_volume"))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite(a, 1, "irradiance_intensity")?.clamp(0.0, 64.0);
+            edit_volume(s, a, |vol| vol.intensity = v)
+        }
+    ));
+    Ok(())
+}
+
+/// Registers `env.<get>()` / `env.<set>(v)` over a field of the environment.
+macro_rules! env_pair {
+    ($r:expr, $get:literal, $set:literal, $ty:expr, |$env:ident| $read:expr, |$env2:ident, $a:ident| $write:block) => {
+        reg!($r.function(
+            "env",
+            $get,
+            &[],
+            $ty,
+            |s: &mut GameState, _a: &[Value]| {
+                let $env = &s.settings.environment;
+                Ok($read)
+            }
+        ));
+        reg!($r.function(
+            "env",
+            $set,
+            &[$ty],
+            Type::Unit,
+            |s: &mut GameState, $a: &[Value]| {
+                let $env2 = &mut s.settings.environment;
+                $write
+                unit()
+            }
+        ));
+    };
+}
+
+fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    env_pair!(
+        r,
+        "volumetric_fog_enabled",
+        "set_volumetric_fog_enabled",
+        Type::Bool,
+        |e| Value::Bool(e.volumetric_fog.enabled),
+        |e, a| {
+            e.volumetric_fog.enabled = boolean(a, 0)?;
+        }
+    );
+    env_pair!(
+        r,
+        "volumetric_fog_density",
+        "set_volumetric_fog_density",
+        Type::Float,
+        |e| f(e.volumetric_fog.density),
+        |e, a| {
+            e.volumetric_fog.density = finite(a, 0, "volumetric_fog_density")?.clamp(0.0, 10.0);
+        }
+    );
+    env_pair!(
+        r,
+        "volumetric_fog_color",
+        "set_volumetric_fog_color",
+        Type::Vec3,
+        |e| Value::Vec3(e.volumetric_fog.albedo),
+        |e, a| {
+            e.volumetric_fog.albedo =
+                finite3(vec3(a, 0)?, "volumetric_fog_color")?.clamp(Vec3::ZERO, Vec3::ONE);
+        }
+    );
+    env_pair!(
+        r,
+        "volumetric_fog_quality",
+        "set_volumetric_fog_quality",
+        Type::Str,
+        |e| Value::Str(e.volumetric_fog.quality.name().into()),
+        |e, a| {
+            e.volumetric_fog.quality = quality(string(a, 0)?)?;
+        }
+    );
+    env_pair!(
+        r,
+        "ssr_enabled",
+        "set_ssr_enabled",
+        Type::Bool,
+        |e| Value::Bool(e.ssr.enabled),
+        |e, a| {
+            e.ssr.enabled = boolean(a, 0)?;
+        }
+    );
+    env_pair!(
+        r,
+        "ssr_quality",
+        "set_ssr_quality",
+        Type::Str,
+        |e| Value::Str(e.ssr.quality.name().into()),
+        |e, a| {
+            e.ssr.quality = quality(string(a, 0)?)?;
+        }
+    );
+    Ok(())
+}

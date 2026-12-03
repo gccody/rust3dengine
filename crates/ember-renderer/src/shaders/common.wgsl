@@ -24,7 +24,8 @@ struct DrawData {
     // metallic, roughness, normal scale, occlusion strength.
     params: vec4<f32>,
     // x: alpha cutoff (mask mode), y: alpha mode (0 opaque, 1 mask, 2 blend), z: 1 when facing
-    // must be decided per vertex (skinned draws whose joints mix mirrored and unmirrored).
+    // must be decided per vertex (skinned draws whose joints mix mirrored and unmirrored),
+    // w: 1 for double-sided materials.
     alpha: vec4<f32>,
     // Deformed draws: x first joint matrix, y joint count (0: not skinned), z first morph
     // weight, w morph target count (0: not morphed).

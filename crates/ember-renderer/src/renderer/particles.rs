@@ -200,20 +200,14 @@ impl ParticleRenderer {
         }
         let msaa = samples > 1;
         let module = self.modules.entry(msaa).or_insert_with(|| {
-            gpu_util::shader(
-                device,
-                "particle shader",
-                &[
-                    src::COMMON,
-                    src::MESH,
-                    if msaa {
-                        SCENE_DEPTH_MSAA
-                    } else {
-                        SCENE_DEPTH_SINGLE
-                    },
-                    src::PARTICLES,
-                ],
-            )
+            let mut parts = src::LIT.to_vec();
+            parts.push(if msaa {
+                SCENE_DEPTH_MSAA
+            } else {
+                SCENE_DEPTH_SINGLE
+            });
+            parts.push(src::PARTICLES);
+            gpu_util::shader(device, "particle shader", &parts)
         });
         let layout = self.layouts.entry(msaa).or_insert_with(|| {
             gpu_util::layout(

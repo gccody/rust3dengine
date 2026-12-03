@@ -36,6 +36,7 @@ pub mod launcher;
 pub mod layout;
 pub mod level_tools;
 pub mod light_units;
+pub mod lighting_ui;
 pub mod material_ui;
 pub mod nav_tools;
 pub mod palette;
@@ -1161,6 +1162,14 @@ impl App {
                 });
             }
         }
+
+        // A few probes of a running irradiance bake per frame (see `lighting_bake`).
+        crate::lighting_bake::drive(
+            &gpu.ctx,
+            &mut gpu.scene,
+            &mut self.core,
+            crate::lighting_bake::GUI_FRAME_BUDGET,
+        );
 
         // egui into the window.
         let present_start = Instant::now();

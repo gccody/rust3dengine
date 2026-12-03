@@ -199,6 +199,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
         ),
         other => super::ui_tools::component_info(other)
             .or_else(|| super::nav_tools::component_info(other))
+            .or_else(|| super::lighting_ui::component_info(other))
             .unwrap_or(("", icons::PUZZLE_PIECE, "Other", "")),
     };
     ComponentInfo {
@@ -1353,6 +1354,18 @@ fn component_body(
                 let (changed, cmd) = super::inspector_render::reflection_probe_ui(u, id, j, ctx);
                 c |= changed;
                 actions.extend(cmd.map(InspectorAction::Command));
+            }
+        }
+        "irradiance_volume" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let (changed, cmd) = super::lighting_ui::irradiance_volume_ui(u, core, id, j, ctx);
+                c |= changed;
+                actions.extend(cmd.map(InspectorAction::Command));
+            }
+        }
+        "area_light" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::lighting_ui::area_light_ui(u, id, j, ctx);
             }
         }
         "post_process_volume" => {

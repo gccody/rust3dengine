@@ -36,10 +36,48 @@ use crate::ibl::{
     IRRADIANCE_SIZE, PROBE_PREFILTER_MIPS, PROBE_PREFILTER_SIZE, ProbeMaps, cube_bytes,
 };
 use crate::math::Frustum;
+use crate::settings::RenderSettings;
 use crate::uniforms::{GpuProbe, MAX_HALF, ProbesUniform};
 
 /// Near plane of the capture cameras.
 const CAPTURE_NEAR: f32 = 0.05;
+
+/// The settings of capture frames: radiance only, so no eye adaptation, bloom, FXAA, depth
+/// of field or MSAA, and none of the view-dependent screen effects (reflections and
+/// volumetric fog read the regular view's previous frames).
+pub(super) fn capture_settings(base: &RenderSettings) -> RenderSettings {
+    let mut settings = base.clone();
+    settings.auto_exposure.enabled = false;
+    settings.bloom.enabled = false;
+    settings.fxaa = false;
+    settings.msaa_samples = 1;
+    settings.depth_of_field.enabled = false;
+    settings.ssr.enabled = false;
+    settings.volumetric_fog.enabled = false;
+    settings
+}
+
+/// A six-layer HDR texture the capture faces render into.
+pub(super) fn capture_faces_texture(
+    device: &wgpu::Device,
+    label: &str,
+    size: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
 
 /// The cube arrays the shader reads probes from: slot `i` is layers `6i..6i + 6`.
 #[derive(Debug)]
@@ -244,92 +282,100 @@ impl Renderer {
             .clamp(PROBE_RESOLUTION_RANGE.0, PROBE_RESOLUTION_RANGE.1)
             .next_power_of_two()
             .min(PROBE_RESOLUTION_RANGE.1);
-        let mut settings = frame.settings.clone();
-        settings.auto_exposure.enabled = false;
-        settings.bloom.enabled = false;
-        settings.fxaa = false;
-        settings.msaa_samples = 1;
-        settings.depth_of_field.enabled = false;
-        let (_, far, _) = frame.camera.sanitized();
-        let faces = ctx.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("probe capture faces"),
-            size: wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 6,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-
+        let settings = capture_settings(frame.settings);
+        let faces = capture_faces_texture(&ctx.device, "probe capture faces", size);
         // Set the regular view's targets aside; capture-sized ones are created on demand.
-        let saved_targets = self.targets.take();
+        let saved = self.begin_capture();
+        for face in 0..6 {
+            self.capture_face(ctx, frame, &settings, position, face, &faces);
+        }
+        self.end_capture(saved);
+        Ok(self
+            .ibl
+            .generate_probe(&ctx.device, &ctx.queue, &faces, size))
+    }
+
+    /// Enters capture mode: the regular view's size-dependent targets are set aside (and
+    /// returned, to hand to [`Self::end_capture`]) and every frame encoded until then
+    /// outputs raw radiance.
+    pub(super) fn begin_capture(&mut self) -> Option<crate::targets::Targets> {
+        let saved = self.targets.take();
         self.lighting_group = None;
         self.tonemap_group = None;
         self.tonemap_dof_group = None;
         self.capturing = true;
-        for face in 0..6 {
-            {
-                let (forward, up) = cube_face_basis(face);
-                let camera = CameraDesc {
-                    view: glam::camera::rh::view::look_at_mat4(position, position + forward, up),
-                    position,
-                    fov_y_radians: std::f32::consts::FRAC_PI_2,
-                    near: CAPTURE_NEAR,
-                    far: far.max(CAPTURE_NEAR * 2.0),
-                    ortho_half_height: None,
-                    exposure_compensation: 0.0,
-                    grading: None,
-                    depth_of_field: None,
-                };
-                let face_frame = FrameDesc {
-                    camera,
-                    settings: &settings,
-                    debug_lines: &[],
-                    debug_view: DebugView::Lit,
-                    delta_time: 0.0,
-                    particle_batches: &[],
-                    particles: &[],
-                    reflection_probes: &[],
-                    ..*frame
-                };
-                let view = faces.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("probe capture face"),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_array_layer: face as u32,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                });
-                let mut encoder =
-                    ctx.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("probe capture face"),
-                        });
-                self.encode_frame(
-                    ctx,
-                    &mut encoder,
-                    &face_frame,
-                    &view,
-                    HDR_FORMAT,
-                    size,
-                    size,
-                );
-                // Submitted per face: every face rewrites the same uniform buffers.
-                ctx.queue.submit([encoder.finish()]);
-            }
-        }
+        saved
+    }
+
+    /// Leaves capture mode and restores the regular view's targets.
+    pub(super) fn end_capture(&mut self, saved: Option<crate::targets::Targets>) {
         self.capturing = false;
-        self.targets = saved_targets;
+        self.targets = saved;
         self.lighting_group = None;
         self.tonemap_group = None;
         self.tonemap_dof_group = None;
-        Ok(self
-            .ibl
-            .generate_probe(&ctx.device, &ctx.queue, &faces, size))
+    }
+
+    /// Renders cube face `face` of the view from `position` into layer `face` of `faces`
+    /// (between [`Self::begin_capture`] and [`Self::end_capture`]) and submits it.
+    pub(super) fn capture_face(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        settings: &RenderSettings,
+        position: Vec3,
+        face: usize,
+        faces: &wgpu::Texture,
+    ) {
+        let size = faces.width();
+        let (_, far, _) = frame.camera.sanitized();
+        let (forward, up) = cube_face_basis(face);
+        let camera = CameraDesc {
+            view: glam::camera::rh::view::look_at_mat4(position, position + forward, up),
+            position,
+            fov_y_radians: std::f32::consts::FRAC_PI_2,
+            near: CAPTURE_NEAR,
+            far: far.max(CAPTURE_NEAR * 2.0),
+            ortho_half_height: None,
+            exposure_compensation: 0.0,
+            grading: None,
+            depth_of_field: None,
+        };
+        let face_frame = FrameDesc {
+            camera,
+            settings,
+            debug_lines: &[],
+            debug_view: DebugView::Lit,
+            delta_time: 0.0,
+            particle_batches: &[],
+            particles: &[],
+            reflection_probes: &[],
+            irradiance_volumes: &[],
+            ..*frame
+        };
+        let view = faces.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("probe capture face"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: face as u32,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("probe capture face"),
+            });
+        self.encode_frame(
+            ctx,
+            &mut encoder,
+            &face_frame,
+            &view,
+            HDR_FORMAT,
+            size,
+            size,
+        );
+        // Submitted per face: every face rewrites the same uniform buffers.
+        ctx.queue.submit([encoder.finish()]);
     }
 
     /// Picks this frame's probes, uploads their parameters and copies newly bound probes

@@ -9,15 +9,16 @@ frames apart from GPU resources (meshes, textures, environment).
 runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_lights, spot_lights,
                                 draws, debug_lines, settings, joint_matrices, morph_weights,
                                 debug_view, delta_time, particle_batches, particles,
-                                reflection_probes }
+                                reflection_probes, irradiance_volumes, area_lights }
                           │
                           ▼
                 Renderer::render(ctx, &frame, &target_view, w, h)
                           │  (one CommandEncoder, one queue.submit per call)
                           ▼
    (probe atlas copies) → sun cascades + local shadow atlas → depth/normal prepass (→ MSAA
-   resolve) → SSAO + bilateral blur → forward PBR + outlines + fog + sky + transparents (MSAA)
-   → particles (MSAA, then resolve) → eye adaptation → bloom chain → depth of field (tiles,
+   resolve) → SSAO + bilateral blur (→ linear depth → volumetric fog inject + integrate)
+   → forward PBR + area lights + irradiance volumes + reflections + outlines + fog + sky
+   + transparents (MSAA) → particles (MSAA, then resolve) (→ reflection history) → eye adaptation → bloom chain → depth of field (tiles,
    dilate, gather) → tonemap + grading + LUT
    (→ FXAA) → wireframe overlay + debug lines → target view
 ```
@@ -51,6 +52,10 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `capture_reflection_probe(ctx, frame, position, resolution)` / `destroy_reflection_probe` / `reflection_probe_count` / `is_reflection_probe` / `reflection_probe_memory` | Render the scene of `frame` around `position` into a prefiltered cubemap → `ProbeHandle`; GPU bytes held by probes and their atlas (see *Reflection probes*) |
 | `depth_of_field_allocated()` | Whether the depth-of-field targets exist (they are created on first use) |
 | `FrameDesc::reflection_probes` | `ReflectionProbeDesc` volumes of this frame (box transform, capture position, box projection, blend distance, intensity, priority) |
+| `create_irradiance_volume(ctx, &IrradianceVolumeData)` / `destroy_irradiance_volume` / `is_irradiance_volume` / `irradiance_volume_counts` / `irradiance_volume_count` / `irradiance_volume_memory` | Upload a baked probe grid → `IrradianceVolumeHandle` (see *Indirect, area and volumetric lighting*) |
+| `start_irradiance_bake(..)` / `step_irradiance_bake(ctx, frame, max_probes)` / `irradiance_bake_progress` / `is_baking_irradiance` / `cancel_irradiance_bake` | Bake a volume over many calls without waiting on the GPU; `BakeStatus::Finished` carries the `IrradianceVolumeData` (`to_bytes` / `from_bytes`: the `.irradiance` file format) |
+| `FrameDesc::{irradiance_volumes, area_lights}` | `IrradianceVolumeDesc` volumes (box transform, handle, blend distance, intensity, priority, normal bias) and `AreaLightDesc` rectangles and discs of this frame |
+| `RenderSettings::{volumetric_fog, ssr}` | `VolumetricFogSettings` and `ScreenSpaceReflectionSettings`, both off by default; `screen_effects_memory()` reports what they allocated |
 
 The CPU building blocks are public and usable without a GPU: `mesh` (generators, tangent and
 normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf` /
@@ -265,6 +270,17 @@ best of 10 interleaved rounds; `cargo test --release -p ember-runtime --test loo
 LUT +0.10 ms; local shadows for one spot and one point light (7 tiles of 512²) +0.04 ms; eye
 adaptation +0.01 ms; MSAA 4× instead of FXAA +0.18 ms (3.52 ms in total).
 
+Lighting features, sandbox game camera at 1920×1080 on the same GPU (live frames waited for
+on the GPU, best of 10 interleaved rounds; `cargo test --release -p ember-runtime --test
+lighting_perf -- --ignored --nocapture`): 1.52 ms with all of them off; volumetric fog Low
++0.16 ms, Medium +0.22 ms, High +0.44 ms; screen-space reflections Low +0.22 ms, Medium
++0.26 ms, High +0.30 ms. The sandbox's area light and baked irradiance volume are part of
+the baseline (each costs a uniform or storage-buffer read per pixel). Baking the sandbox's
+4×2×4-probe volume with 2 bounces at 32² per face took 89 ms in 12 steps of the editor's
+8 ms budget (median step 6.7 ms, worst 18 ms: the first step compiles the capture
+pipelines). Expect several times these figures on integrated GPUs; both screen effects are
+off by default.
+
 ### Transparency
 
 `MaterialParams::alpha_mode` (`AlphaMode::{Opaque, Mask(cutoff), Blend}`, imported from glTF
@@ -378,6 +394,59 @@ image-based lighting inside a box.
   line up with the walls instead of sliding with the viewer. Without it the captured
   surroundings are treated as infinitely far away (right for open areas). Diffuse light
   uses the irradiance cube unprojected.
+
+### Indirect, area and volumetric lighting
+
+The module docs of `lighting.rs` explain the choices; in short:
+
+- **Irradiance volumes.** An `IrradianceVolumeData` is a grid of up to 64 probes per axis
+  (65,536 in all, 4 MiB), each four RGB L1 spherical-harmonic coefficients plus a validity
+  flag. Inside the volume's box (fading out over `blend_distance`) the forward shader
+  interpolates the surrounding valid probes, offset along the normal by `normal_bias` and
+  weighted against probes behind the surface, and uses the result instead of the sky's
+  diffuse light. The sky's specular light inside a volume is scaled by the volume's diffuse
+  brightness relative to the sky's, so a dark room does not mirror a bright sky. At most four
+  volumes shade a frame (`MAX_FRAME_VOLUMES`, ranked like reflection probes); a scene
+  without volumes binds a 256-byte placeholder and writes nothing per frame.
+- **Baking.** `start_irradiance_bake` takes the volume's box, probe counts, bounces (1–4)
+  and capture resolution (8–64 per cube face). Each `step_irradiance_bake` call renders the
+  six faces of up to `max_probes` probes with the regular frame graph (shadows included,
+  screen effects off) and projects them onto spherical harmonics in a compute pass. The
+  first bounce sees the volume black, so a closed room gets no sky light; each later bounce
+  sees the previous one. Back faces of one-sided surfaces mark probes inside geometry as
+  invalid. The result is read back with `map_async` and picked up by a later call: nothing
+  in a bake waits for the GPU. One probe costs about six renders of the scene at the capture
+  size, so its cost follows the scene's draw and shadow work, not its pixel count.
+- **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
+  range. Diffuse light is the exact form factor of the polygon (a disc is an octagon of the
+  same area), integrated edge by edge and clipped at the shaded surface's horizon; specular
+  light uses the representative point on the shape nearest the reflection ray, with the GGX
+  lobe widened by the light's size and renormalised. `intensity` is the luminous intensity
+  straight in front of the light, like a point light's. At most 16 area lights shade a frame
+  (`MAX_AREA_LIGHTS`, those whose range comes closest to the camera). They cast no shadows.
+- **Volumetric fog.** A froxel grid (`quality`: 16-pixel tiles with 32 or 64 depth slices,
+  or 8-pixel tiles with 128) up to `distance` from the camera. One compute pass injects the
+  density (with height falloff) and the light scattered towards the camera from the sun
+  (through its cascaded shadows), the point and spot lights (through the local shadow atlas
+  when they have a tile) and the ambient light, with a Henyey–Greenstein phase, jittered in
+  depth every frame and blended with the reprojected previous frame. A second pass
+  integrates along each view ray. The forward pass composites the result over opaque
+  surfaces and the sky; transparents and particles look it up per fragment. The analytic
+  fog still applies beyond `distance`.
+- **Screen-space reflections.** Surfaces smoother than `max_roughness` march their
+  reflection ray through the linear depth (16, 32 or 64 steps by `quality`, up to
+  `max_distance`, `thickness` for hits) and read the hit from the previous frame's HDR
+  image, reprojected; rougher surfaces read blurrier mips of it. Where the ray misses, the
+  result fades to the reflection probes or the sky, also towards the screen edges, the end
+  of the ray and the roughness cut-off.
+- **Binding budget.** The forward shader's fragment stage may sample 16 textures (the
+  WebGPU limit). These features add two (the fog volume and the reflection history, in the
+  lighting group at bindings 13–19) for 15 in all; the irradiance probes and the linear
+  depth (written by a small compute pass after the prepass) are storage buffers instead.
+  `gpu_util`'s `forward_shader_fits_the_sampled_texture_limit` test counts them.
+- **Allocation.** The froxel textures, the linear depth buffer and the reflection history
+  exist only while a view enables an effect; their pipelines compile on first use. Captures
+  (reflection probes, bakes) and the data debug views skip both effects.
 
 ### Particles
 
@@ -599,6 +668,19 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   should not move during play: a moving probe recaptures every 0.3 s and its lighting jumps.
   Inactive or removed probes are destroyed. The box follows the entity's rotation and scale.
   A scene without probes or volumes costs no extra activation scan per frame.
+- Lighting (`render_lighting`): an `irradiance_volume` component (`size`: full box size,
+  `probe_counts`, `bounces`, `resolution`, `blend_distance`, `intensity`, `priority`,
+  `auto_normal_bias` / `normal_bias`, `data`: the baked `.irradiance` file) and an
+  `area_light` component (`shape`: `Rectangle` or `Disc`, `width`, `height`, `color`,
+  `intensity`, `range`, `two_sided`, `use_temperature`, `temperature`; the light lies in the
+  entity's XY plane, faces −Z, and the entity's scale sizes it). `LightingCache` uploads each
+  volume's file once (at most 4 MiB, reloaded when the file changes on disk, unused files
+  released when the world is replaced, a bad file reported once) and gathers the active
+  volumes and area lights each frame; component queries visit only entities that have them,
+  so scenes without them pay nothing. `SceneRenderer::start_irradiance_bake` /
+  `step_irradiance_bake_within(budget)` bake one volume entity over frames: the number of
+  probes per step follows from the measured cost of the previous ones (at least one). The
+  scene's `environment.volumetric_fog` and `environment.ssr` map onto the render settings.
 - Post-process volumes: a `post_process_volume` component (`global`, `size`,
   `blend_distance` in world units outside the box, `priority`, `weight`, `grading`,
   `overrides`). `overrides` (`GradingOverrides`) holds one flag per grading field
@@ -637,6 +719,10 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   that). The reflection probe atlas is created for the first probe and released when the
   last one is destroyed; each probe keeps only its filtered cubes
   (`reflection_probe_memory` reports the total).
+- Volumetric fog and reflection targets are created when a view first enables them
+  (`screen_effects_memory` reports them). Irradiance volumes keep one storage buffer each;
+  the frame's volume buffer grows with the largest selection. A bake's capture targets and
+  harmonic buffers live only while it runs.
 - The draw, instance-index and line buffers grow to the next power of two and never shrink.
 - Handles are generational. A stale `MeshHandle` makes its draw skip. A stale `TextureHandle`
   falls back to the default texture.
@@ -733,6 +819,16 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   sizes and positions, out-of-range batches, huge counts). The runtime's
   `tests/lod_particles.rs` renders LOD switching (with hysteresis, distance culling and forced
   levels) and particles through `SceneRenderer`.
+- Lighting GPU tests (`tests/lighting.rs`) bake a volume in a sunlit room with a window
+  and check that the bounce lights the ceiling, that a closed room stays dark under a bright
+  sky, that probes inside walls are invalid, bake progress and cancellation, volume
+  validation and destruction, that reflections show an object the probe fallback cannot and
+  skip rough surfaces, shadowed light shafts in volumetric fog, scattering around a point
+  light, area lights lighting only their front side, a small distant area light matching a
+  point light, and every feature at once with MSAA and transparency. The runtime's
+  `tests/lighting.rs` covers the components end to end (bake through `SceneRenderer`, file
+  write, reload, inactive volumes, area light entities, the scene's environment), and
+  `tests/lighting_perf.rs` (ignored) measures the costs in *Performance*.
 - `cargo run -p ember-renderer --example showcase --release -- out.png` renders the feature
   showcase. `--example generate_sample_assets` regenerates
   `projects/sandbox/assets/models/textured_crate.glb`, `rigged_arm.glb`, `morph_cube.glb` and
@@ -764,8 +860,17 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   trails/ribbons, mesh particles or sub-emitters). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
   particles take no local light shadows.
-- No screen-space reflections: glossy reflections come from the sky or reflection probes, so
-  dynamic objects only appear in reflections captured by a probe (as of its last capture).
+- Screen-space reflections only show what is on screen: off-screen and hidden objects fall
+  back to the reflection probes or the sky, and the reflection fades at the screen edges.
+  They lag the image by one frame.
+- Irradiance volumes are static: a bake sees the scene as it is, moving lights or objects do
+  not update it, and dynamic objects receive but do not contribute bounce light. L1
+  harmonics hold smooth light only; probes spaced wider than a wall is thick can leak light
+  through it (add probes or move the volume's box to the walls).
+- Area lights cast no shadows and use a representative point for specular light instead of
+  linearly transformed cosines, so large, close glossy highlights are slightly too round.
+- Volumetric fog ends at `distance` and has the froxel resolution: thin shafts blur at the
+  Low preset, and fast camera turns show brief ghosting from the temporal blend.
 - Reflection probes are static captures: they update on load, when moved and on a bake, not
   when their surroundings change, and should not move at run time. At most 4 probes shade a
   frame, a capture sees other probes' areas lit by the sky, and captures use the culling and

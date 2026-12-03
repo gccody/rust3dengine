@@ -31,7 +31,7 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, toon/rim/outline materials, debug views, GPU skinning and morph targets, instanced soft and lit particle billboards; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, instanced soft and lit particle billboards; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
@@ -300,6 +300,30 @@ before a frame, the volumes around the camera are blended over the scene
 grading on the CPU (each only in the fields it overrides) and handed to the
 renderer as the camera's grading. Stylised shading and depth of field are
 plain fields of `Material` and `Camera` that map onto renderer types.
+
+## Baked and volumetric lighting
+
+The components (`IrradianceVolume`, `AreaLight`) and the scene's
+`environment.volumetric_fog` / `environment.ssr` live in
+`ember_core::lighting`; `ember-runtime/src/render_lighting.rs` maps them onto
+the renderer. An irradiance volume's light is a file (`.irradiance`, next to
+the scene: `scenes/<scene>.<entity id>.irradiance`) referenced by the
+component's `data`, so a bake is an asset write plus one undoable component
+edit, and a shipped game only loads the file. Each `SceneRenderer` keeps its
+own uploads (`LightingCache`), like reflection probe captures.
+
+A bake needs a GPU, which the editor model does not own, so it is split in
+two: `EditorCore` holds the queue and its state (`core::lighting::LightBake`:
+queued, running with progress, finished, failed, cancelled; reachable over
+RPC as `lighting.bake` / `lighting.bake_status` / `lighting.cancel_bake`),
+and whichever host owns a renderer drives it with
+`lighting_bake::drive(ctx, renderer, core, budget)` once per frame: the GUI
+viewport with 8 ms per frame, the headless loop with 50 ms per step (a
+headless editor without a GPU fails queued bakes with a message). A step
+renders as many probes as the measured cost says fit in the budget and never
+waits for the GPU; the editor stays interactive and RPC requests are answered
+between steps. Loading another scene cancels the bake; play mode refuses to
+start one.
 
 ## Navigation
 

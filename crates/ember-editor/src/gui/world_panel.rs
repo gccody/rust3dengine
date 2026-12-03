@@ -67,6 +67,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         entities: &entities,
     };
     let mut extra_changed = false;
+    let mut lighting_actions = Vec::new();
     let mut extra: Json = serde_json::to_value(&current.environment).unwrap_or(Json::Null);
     egui::ScrollArea::vertical().id_salt("world_scroll").auto_shrink([false, false]).show(u, |u| {
         let env = &mut s.environment;
@@ -143,9 +144,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             c
         });
+        lighting_sections(u, env, core, &mut lighting_actions);
         // Settings this panel does not know about yet (added by newer
         // engine versions) are edited generically.
-        let known = ["hdri", "exposure_ev", "tonemapping", "ibl_intensity", "show_skybox", "clear_color", "bloom", "ssao", "shadows"];
+        let known = ["hdri", "exposure_ev", "tonemapping", "ibl_intensity", "show_skybox", "clear_color", "bloom", "ssao", "shadows", "volumetric_fog", "ssr"];
         if let Json::Object(map) = &mut extra {
             let unknown: Vec<String> = map.keys().filter(|k| !known.contains(&k.as_str())).cloned().collect();
             if !unknown.is_empty() {
@@ -169,6 +171,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
     });
 
+    for cmd in lighting_actions {
+        super::commands::run(cmd, u.ctx(), core, ui);
+    }
     let mut next = s;
     if extra_changed && let Json::Object(map) = &extra {
         // Merge the generically edited keys into the typed settings.
@@ -193,6 +198,42 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         core.end_edit();
         ui.inspector_world_editing = false;
     }
+}
+
+/// The lighting sections (see [`super::lighting_ui`]); their enable switches lead the
+/// rows here.
+fn lighting_sections(
+    u: &mut Ui,
+    env: &mut ember_runtime::core::scene::EnvironmentSettings,
+    core: &EditorCore,
+    actions: &mut Vec<super::commands::Command>,
+) {
+    use super::lighting_ui::{self as l, SectionInfo};
+    let toggle = |u: &mut Ui, info: &SectionInfo, on: &mut bool| {
+        row_with_tip(u, "Enabled", info.enable_tip, |u| {
+            u.checkbox(on, "").changed()
+        })
+    };
+    let info = l::VOLUMETRIC_FOG_SECTION;
+    section(u, info.id, info.icon, info.title, |u| {
+        let mut c = toggle(u, &info, &mut env.volumetric_fog.enabled);
+        if env.volumetric_fog.enabled {
+            c |= l::volumetric_fog_rows(u, &mut env.volumetric_fog);
+        }
+        c
+    });
+    let info = l::SSR_SECTION;
+    section(u, info.id, info.icon, info.title, |u| {
+        let mut c = toggle(u, &info, &mut env.ssr.enabled);
+        if env.ssr.enabled {
+            c |= l::ssr_rows(u, &mut env.ssr);
+        }
+        c
+    });
+    let info = l::BAKED_LIGHTING_SECTION;
+    section(u, info.id, info.icon, info.title, |u| {
+        l::baked_lighting_section(u, &core.world, core.irradiance_bake_state(), actions)
+    });
 }
 
 fn apply(core: &mut EditorCore, ui: &mut UiState, next: SceneSettings) {

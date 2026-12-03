@@ -1,0 +1,151 @@
+//! Measured costs of the lighting features on the sandbox scene (ignored: run with
+//! `cargo test --release -p ember-runtime --test lighting_perf -- --ignored --nocapture`).
+//! The numbers in `docs/renderer.md` come from here.
+
+#![allow(clippy::print_stdout)]
+
+use std::time::{Duration, Instant};
+
+use ember_runtime::core::EntityId;
+use ember_runtime::core::assets::FsAssetSource;
+use ember_runtime::core::lighting::LightingQuality;
+use ember_runtime::core::scene::{SceneFile, SceneSettings};
+use ember_runtime::render::{SceneRenderer, game_camera};
+use ember_runtime::renderer::{BakeStatus, GpuContext, wgpu};
+
+const WIDTH: u32 = 1920;
+const HEIGHT: u32 = 1080;
+
+fn sandbox() -> (FsAssetSource, ember_runtime::core::World, SceneSettings) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");
+    let text = std::fs::read_to_string(dir.join("scenes/main.scene.ron")).unwrap();
+    let scene = SceneFile::from_ron(&text).unwrap();
+    let mut world = scene.to_world().unwrap();
+    world.update_global_transforms();
+    (FsAssetSource::new(&dir), world, scene.settings)
+}
+
+/// Median wall time of `frames` live frames, each waited for on the GPU.
+fn frame_time(
+    renderer: &mut SceneRenderer,
+    ctx: &GpuContext,
+    world: &ember_runtime::core::World,
+    settings: &SceneSettings,
+    assets: &FsAssetSource,
+    view: &wgpu::TextureView,
+    frames: usize,
+) -> Duration {
+    let camera = game_camera(world);
+    let mut times = Vec::new();
+    for _ in 0..frames {
+        let t = Instant::now();
+        renderer.render(
+            ctx,
+            world,
+            settings,
+            assets,
+            camera,
+            &[],
+            &[],
+            &[],
+            view,
+            WIDTH,
+            HEIGHT,
+        );
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        times.push(t.elapsed());
+    }
+    times.sort();
+    times[times.len() / 2]
+}
+
+#[test]
+#[ignore = "performance measurement"]
+fn lighting_feature_costs() {
+    let Ok(ctx) = GpuContext::new_headless() else {
+        println!("no GPU adapter");
+        return;
+    };
+    let (assets, world, base) = sandbox();
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("perf target"),
+        size: wgpu::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut configs = vec![("all lighting features off".to_string(), base.clone())];
+    for q in LightingQuality::ALL {
+        let mut s = base.clone();
+        s.environment.volumetric_fog.enabled = true;
+        s.environment.volumetric_fog.quality = q;
+        configs.push((format!("volumetric fog {}", q.label()), s));
+        let mut s = base.clone();
+        s.environment.ssr.enabled = true;
+        s.environment.ssr.quality = q;
+        configs.push((format!("screen-space reflections {}", q.label()), s));
+    }
+    // One renderer per configuration (targets and pipelines stay allocated), measured in
+    // interleaved rounds so load changes on the machine hit every configuration alike.
+    let mut renderers: Vec<SceneRenderer> = configs
+        .iter()
+        .map(|(_, s)| {
+            let mut r = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+            frame_time(&mut r, &ctx, &world, s, &assets, &view, 5);
+            r
+        })
+        .collect();
+    let mut best = vec![Duration::MAX; configs.len()];
+    for _ in 0..10 {
+        for (i, (_, s)) in configs.iter().enumerate() {
+            let t = frame_time(&mut renderers[i], &ctx, &world, s, &assets, &view, 10);
+            best[i] = best[i].min(t);
+        }
+    }
+    println!("sandbox at {WIDTH}x{HEIGHT}, best of 10 interleaved rounds (median of 10 frames):");
+    for ((name, _), t) in configs.iter().zip(&best) {
+        println!(
+            "{name}: {:.2} ms ({:+.2} ms)",
+            t.as_secs_f64() * 1e3,
+            (t.as_secs_f64() - best[0].as_secs_f64()) * 1e3
+        );
+    }
+
+    // Bake steps under the editor's GUI budget.
+    let renderer = &mut renderers[0];
+    let volume = EntityId(406);
+    renderer
+        .start_irradiance_bake(&ctx, &world, &base, volume)
+        .unwrap();
+    let started = Instant::now();
+    let mut steps = Vec::new();
+    loop {
+        let t = Instant::now();
+        let status = renderer
+            .step_irradiance_bake_within(&ctx, &world, &base, &assets, Duration::from_millis(8))
+            .unwrap();
+        steps.push(t.elapsed());
+        if matches!(status, BakeStatus::Finished(_)) {
+            break;
+        }
+    }
+    steps.sort();
+    println!(
+        "bake of 4x2x4 probes, 2 bounces: {:?} in {} steps, median step {:?}, worst {:?}",
+        started.elapsed(),
+        steps.len(),
+        steps[steps.len() / 2],
+        steps[steps.len() - 1]
+    );
+}

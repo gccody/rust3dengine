@@ -110,10 +110,12 @@ Remaining after the r4-gameplay fixes:
 * Game UI: no dropdown, no right-to-left text, world-space canvases have no
   depth test.
 * Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not
-  imported. No screen-space reflections (r5 shipped reflection probes, which
-  are static captures: they refresh on load, when moved and on *Bake
-  Reflection Probes*, not when their surroundings change; at most 4 per
-  frame; captures use the main camera's culling and LOD). Lit particles take
+  imported. Reflection probes are static captures (they refresh on load,
+  when moved and on *Bake Reflection Probes*, not when their surroundings
+  change; at most 4 per frame; captures use the main camera's culling and
+  LOD); screen-space reflections only cover what is on screen. Irradiance
+  volumes are static bakes (no dynamic GI); area lights cast no shadows and
+  use representative-point specular, not LTC. Lit particles take
   no local-light shadows. Outlines need closed, opaque meshes. Depth of field
   assumes metres.
 * Particles: CPU simulation only (no collisions, trails, sub-emitters). LOD:
