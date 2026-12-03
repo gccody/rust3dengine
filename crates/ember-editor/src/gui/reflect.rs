@@ -13,6 +13,7 @@ use ember_runtime::core::EntityId;
 use ember_runtime::core::glam::{Vec3, Vec4};
 use serde_json::Value;
 
+use super::field_hints::{self, FieldHint};
 use super::icons;
 use super::theme::{PALETTE, ROW_HEIGHT};
 use super::widgets;
@@ -364,6 +365,11 @@ pub fn edit_value(
 ) -> bool {
     let label = pretty(key);
     let id = format!("{path}.{key}");
+    if let Some(h) = field_hints::hint(path, key)
+        && let Some(changed) = edit_hinted(ui, &label, &id, h, v, ctx)
+    {
+        return changed;
+    }
     match v {
         Value::Bool(b) => widgets::bool_row(ui, &label, b),
         Value::Number(n) => {
@@ -515,6 +521,130 @@ pub fn edit_value(
             changed
         }
     }
+}
+
+/// Edits a field with a [`FieldHint`]. `None` when the value does not have the shape the
+/// hint expects (e.g. a file written by another engine version); the caller then falls back
+/// to the generic editor so nothing becomes uneditable.
+fn edit_hinted(
+    ui: &mut Ui,
+    label: &str,
+    id: &str,
+    hint: FieldHint,
+    v: &mut Value,
+    ctx: &mut FieldCtx<'_>,
+) -> Option<bool> {
+    match (hint, &mut *v) {
+        (FieldHint::Enum(vars), Value::String(s)) => {
+            let mut names: Vec<String> = vars.iter().map(|x| x.to_string()).collect();
+            let mut idx = vars.iter().position(|x| x == s);
+            if idx.is_none() {
+                // Keep an unknown value visible instead of silently replacing it.
+                names.push(s.clone());
+                idx = Some(names.len() - 1);
+            }
+            let mut idx = idx.unwrap_or(0);
+            let labels: Vec<String> = names
+                .iter()
+                .map(|n| field_hints::variant_label(n))
+                .collect();
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let changed = widgets::combo_row(ui, label, id, &mut idx, &refs);
+            if changed {
+                *s = names[idx].clone();
+            }
+            Some(changed)
+        }
+        (FieldHint::Tagged(vars), Value::Object(map)) if map.len() == 1 => {
+            let current = map.keys().next().cloned().unwrap_or_default();
+            let mut idx = vars.iter().position(|(n, _)| *n == current)?;
+            let labels: Vec<String> = vars
+                .iter()
+                .map(|(n, _)| field_hints::variant_label(n))
+                .collect();
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let mut changed = widgets::combo_row(ui, label, id, &mut idx, &refs);
+            if changed {
+                *v = (vars[idx].1)();
+            }
+            if let Value::Object(map) = v
+                && let Some((variant, inner)) = map.iter_mut().next()
+            {
+                let path = format!("{id}.{variant}");
+                ui.indent(&path, |ui| changed |= edit_object(ui, &path, inner, ctx));
+            }
+            Some(changed)
+        }
+        (FieldHint::Entity, Value::Number(n)) => {
+            let mut e = field_hints::entity_of(&Value::Number(n.clone()));
+            let changed = widgets::row(ui, label, |ui| entity_field(ui, id, &mut e, ctx));
+            if changed {
+                *v = Value::from(e.map_or(0, |e| e.0));
+            }
+            Some(changed)
+        }
+        (FieldHint::Asset(exts), Value::String(_))
+        | (FieldHint::OptionalAsset(exts), Value::String(_) | Value::Null) => {
+            let optional = matches!(hint, FieldHint::OptionalAsset(_));
+            let mut val = v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            let changed = widgets::row(ui, label, |ui| asset_field(ui, id, &mut val, exts, ctx));
+            if changed {
+                *v = field_hints::asset_value(val, optional);
+            }
+            Some(changed)
+        }
+        (FieldHint::Multiline, Value::String(s)) => {
+            Some(widgets::row(ui, label, |ui| commit_multiline(ui, id, s)))
+        }
+        (FieldHint::OptionalVec3(default), Value::Null | Value::Array(_)) => {
+            let current = as_f32s::<3>(v);
+            if current.is_none() && !v.is_null() {
+                return None;
+            }
+            let mut on = current.is_some();
+            let mut changed = widgets::row(ui, label, |ui| ui.checkbox(&mut on, "").changed());
+            if changed {
+                *v = if on {
+                    serde_json::json!(default)
+                } else {
+                    Value::Null
+                };
+            }
+            if let Some(xs) = as_f32s::<3>(v) {
+                let mut vec = Vec3::from_array(xs);
+                if widgets::vec3_row(ui, "", &mut vec, 0.01) && vec.is_finite() {
+                    set_f32s(v, &vec.to_array());
+                    changed = true;
+                }
+            }
+            Some(changed)
+        }
+        _ => None,
+    }
+}
+
+/// A multi-line text edit that applies when it loses focus (Enter inserts a line break).
+pub fn commit_multiline(ui: &mut Ui, id: &str, value: &mut String) -> bool {
+    let buf_id = ui.make_persistent_id(("commit_ml", id));
+    let mut buf: String = ui
+        .data_mut(|d| d.get_temp::<String>(buf_id))
+        .unwrap_or_else(|| value.clone());
+    let r = ui.add(
+        egui::TextEdit::multiline(&mut buf)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY),
+    );
+    let mut changed = false;
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+    } else {
+        if r.lost_focus() && buf != *value && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            *value = buf;
+            changed = true;
+        }
+        ui.data_mut(|d| d.remove::<String>(buf_id));
+    }
+    changed
 }
 
 /// Edits every field of a JSON object.

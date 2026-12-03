@@ -42,16 +42,10 @@ file.
 * **Tutorial:** continue `getting-started.md` with a HUD, win/lose and
   restart; a "coming from Lua" Spark cheat sheet (Sam).
 * **Export:** Windows/macOS targets from the export dialog (Sam).
-* **Editor tools for new systems:**
-  * Game UI: rect move/resize handles and anchor presets in the viewport
-    (`EditorCore::ui_layout_json`, `ui_hit`, `ui_set_rect`,
-    `ui_anchor_preset`), inspector sections (anchor grid, image/font
-    pickers, entity pickers for widget parts), an edit-mode UI preview.
-  * Navigation: bake/clear buttons (`EditorCore::nav_bake`, `nav_clear`),
-    a navmesh overlay (`nav_debug_geometry`, cached on `nav_revision`),
-    inspector titles/icons for the five nav components.
-  * Rendering: enum pickers for fog mode and material filter/wrap, asset
-    pickers for `color_lut` and `material_asset`.
+* **Game UI tools:** handles inside rotated parents or on tilted
+  world-space canvases (today those elements are edited in the inspector);
+  the navmesh fill overlay is drawn without depth and tints walls in front
+  of it (the outline lines are depth-tested).
 
 ## Gameplay services (independent review)
 

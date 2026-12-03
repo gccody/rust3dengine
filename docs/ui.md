@@ -65,6 +65,10 @@ and its pivot lands at `A0 + (A1 - A0) * pivot + position`.
 The editor's anchor presets (`ui.anchor_preset`) set common combinations
 (corners, edges, centre, stretch) while keeping the element where it is.
 
+Deactivating an entity (`e.active = false`, the inspector's
+checkbox) removes it and its subtree from the UI like `visible = false`: a
+deactivated canvas draws nothing and receives no input.
+
 ### World-space canvases
 
 `render_mode: WorldSpace` turns the canvas into a panel in the 3D world: it is
@@ -213,6 +217,37 @@ for any resolution and DPI; `ui.hit`, `ui.set_rect`, `ui.anchor_preset` and
 play mode the viewport's pointer and keys drive the UI, and `ui.state`,
 `ui.focus` and `input.text` let tests inspect and drive it. See
 [rpc.md](rpc.md).
+
+In the GUI editor:
+
+* **Preview.** The scene view draws the game UI in edit mode (View › Game
+  UI): screen canvases at the view's resolution, world-space canvases
+  through the editor camera.
+* **Selecting.** Clicking a UI element selects it. A click on a widget's
+  part (a button's label, a slider's handle) selects the widget first, and a
+  second click selects the part. Invisible elements (a faded-out UI Group,
+  fully transparent images and texts, inactive entities) are not picked, so
+  clicks go through them to the scene. Selected elements show their rect,
+  the parent rect (dashed), anchor markers and the pivot.
+* **Handles.** Drag inside the rect to move it, or drag an edge or corner to
+  resize it. Hold Shift to keep the aspect ratio, or Alt (once the drag has
+  started, since Alt+drag orbits the camera) to resize around the center.
+  Positions and dragged edges round to whole canvas units, or to 10 canvas
+  units with the snap toggle (or Ctrl); a move never changes the size. The
+  size is shown while dragging and one drag is one undo step. A slider's
+  fill and handle can be dragged too: their anchors follow the slider's
+  value, so the drag sets their offset from there (anchor presets do not
+  apply to them). Elements placed by a layout group, inside a rotated
+  parent or on a world-space canvas seen at an angle have no handles;
+  hovering them says why.
+* **Anchor presets.** The scene view's floating UI bar and the inspector's
+  UI Rect section open a 4×4 preset grid (Shift also sets the pivot, Alt
+  also moves the element). The bar also has Set Native Size for images.
+* **Inspector.** Each widget component has its own title and icon. Enum
+  fields are drop-downs; images and fonts use asset pickers; widget parts
+  (a slider's fill and handle, a toggle's graphic, a scroll view's content,
+  navigation targets) use entity pickers; texts are edited in a multi-line
+  box.
 
 ## Rendering notes
 

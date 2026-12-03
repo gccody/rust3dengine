@@ -8,16 +8,20 @@ pub mod commands;
 pub mod completion;
 pub mod console;
 pub mod dialogs;
+pub mod field_hints;
 pub mod hierarchy;
 pub mod icons;
 pub mod inspector;
 pub mod launcher;
 pub mod layout;
+pub mod nav_tools;
 pub mod prefab_ui;
 pub mod reflect;
+pub mod render_tools;
 pub mod script_editor;
 pub mod state;
 pub mod theme;
+pub mod ui_tools;
 pub mod viewport;
 pub mod widgets;
 pub mod world_panel;
@@ -717,6 +721,8 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        // Ages the cached scene-view UI layout (see `ui_tools::ViewLayout`).
+        self.ui.ui_tools.frame += 1;
         let dt = now.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = now;
         let ms = (dt * 1000.0) as f32;
@@ -832,7 +838,7 @@ impl App {
         gpu.window.set_title(&title);
 
         // Overlay lines need renderer bounds.
-        let overlay = {
+        let mut overlay = {
             let gpu = self.gpu.as_mut().expect("gpu initialized");
             let core = &self.core;
             let scene = std::cell::RefCell::new(&mut gpu.scene);
@@ -845,6 +851,7 @@ impl App {
             };
             viewport::overlay_lines(core, &self.ui, &bounds)
         };
+        overlay.extend_from_slice(nav_tools::overlay_lines(&self.core, &self.ui));
         let gpu = self.gpu.as_mut().expect("gpu initialized");
 
         // Scene into the viewport texture (only when the Scene tab is visible).
@@ -886,15 +893,27 @@ impl App {
                         p.sim.state.screen_size,
                         Vec2::new(wanted.0 as f32, wanted.1 as f32),
                     )),
-                    // Edit mode through the game camera: the scene's retained UI as the
-                    // game will lay it out at this view's logical size.
-                    (None, true) => {
-                        let scale = self.ui.game_scale.max(0.25);
+                    // Edit mode: the scene's retained UI as the game will lay it out at
+                    // this view's logical size, world-space canvases seen through the
+                    // editor camera (the same layout the UI handles use).
+                    (None, _) if self.ui.view.game_ui => {
+                        let map = ui_tools::ViewMap::new(
+                            self.ui.viewport_rect,
+                            wanted,
+                            self.ui.game_scale,
+                        );
                         let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
+                        let (layout, cmds) =
+                            self.core.ui_preview_with(map.screen, map.dpi, &camera);
+                        // The next frame's handles, picking and inspector reuse this layout.
+                        self.ui.ui_tools.view = Some(ui_tools::ViewLayout {
+                            layout,
+                            map,
+                            camera,
+                            frame: self.ui.ui_tools.frame,
+                        });
                         std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
-                            &self.core.ui_preview_commands(view / scale, scale),
-                            view / scale,
-                            view,
+                            &cmds, map.screen, view,
                         ))
                     }
                     _ => std::borrow::Cow::Borrowed(&[][..]),

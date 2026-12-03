@@ -884,3 +884,43 @@ fn ordering_and_robustness() {
     let l2 = run(&w, Vec2::new(800.0, 600.0), 1.0);
     assert_eq!(l.nodes, l2.nodes);
 }
+
+#[test]
+fn inactive_entities_are_not_laid_out() {
+    let mut w = World::new();
+    let canvas = pixel_canvas(&mut w);
+    let full = UiRect {
+        anchor_min: Vec2::ZERO,
+        anchor_max: Vec2::ONE,
+        size: Vec2::ZERO,
+        ..UiRect::default()
+    };
+    let panel = element(&mut w, canvas, full.clone());
+    let child = element(&mut w, panel, full.clone());
+    let other = element(&mut w, canvas, full);
+    let screen = Vec2::new(400.0, 300.0);
+    let p = Vec2::new(200.0, 150.0);
+    let l = run(&w, screen, 1.0);
+    assert!(l.node(panel).is_some() && l.node(child).is_some());
+    // A deactivated element takes its subtree with it, and is not hit.
+    w.set_active(panel, false).unwrap();
+    let l = run(&w, screen, 1.0);
+    assert!(l.node(panel).is_none() && l.node(child).is_none());
+    assert!(l.node(other).is_some(), "siblings stay");
+    let hit = l.hit_test(p, |_| true).map(|i| l.nodes[i].entity);
+    assert_eq!(hit, Some(other));
+    // A deactivated canvas draws nothing at all.
+    w.set_active(panel, true).unwrap();
+    w.set_active(canvas, false).unwrap();
+    let l = run(&w, screen, 1.0);
+    assert!(l.nodes.is_empty() && l.canvases.is_empty());
+    assert!(l.hit_test(p, |_| true).is_none());
+    // So does a canvas under an inactive parent.
+    w.set_active(canvas, true).unwrap();
+    let root = w.spawn_named("root");
+    w.set_parent(canvas, Some(root)).unwrap();
+    w.set_active(root, false).unwrap();
+    assert!(run(&w, screen, 1.0).nodes.is_empty());
+    w.set_active(root, true).unwrap();
+    assert_eq!(run(&w, screen, 1.0).nodes.len(), 3);
+}

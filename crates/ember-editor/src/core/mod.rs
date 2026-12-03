@@ -1316,7 +1316,7 @@ mod prefab_tests;
 mod tests;
 mod ui;
 
-pub use ui::UiPreset;
+pub use ui::{UiPreset, UiSnap, apply_native_size};
 
 /// Clipboard payload for copied entities.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

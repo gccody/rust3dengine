@@ -287,6 +287,11 @@ pub struct ViewOptions {
     /// Render mode of the edit view: an index into
     /// `ember_runtime::renderer::DebugView::ALL` (0 = lit).
     pub debug_view: u8,
+    /// Draw the scene's game UI in the edit view (and pick UI elements by clicking them).
+    pub game_ui: bool,
+    /// Always draw the navmesh (it is also shown while a navigation component is
+    /// selected).
+    pub navmesh: bool,
 }
 
 impl Default for ViewOptions {
@@ -298,6 +303,8 @@ impl Default for ViewOptions {
             game_camera: true,
             stats: false,
             debug_view: 0,
+            game_ui: true,
+            navmesh: false,
         }
     }
 }
@@ -408,6 +415,10 @@ pub struct UiState {
     pub tab_close_requests: Vec<Tab>,
     /// The full layout while the scene view is maximized.
     pub maximized: Option<DockState<Tab>>,
+    /// Game UI handles in the scene view.
+    pub ui_tools: super::ui_tools::UiToolsState,
+    /// Navmesh overlay cache.
+    pub nav_tools: super::nav_tools::NavToolsState,
 }
 
 /// Console filters.
@@ -536,6 +547,8 @@ impl Default for UiState {
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
             maximized: None,
+            ui_tools: Default::default(),
+            nav_tools: Default::default(),
         }
     }
 }

@@ -21,6 +21,7 @@ use super::commands::{self, Command};
 use super::icons;
 use super::state::{Action, Marquee, UiState};
 use super::theme::{self, PALETTE};
+use super::ui_tools;
 use super::widgets;
 use crate::camera::{screen_ray, world_to_screen};
 use crate::core::EditorCore;
@@ -278,8 +279,25 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         );
     }
 
-    // ---- Gizmo (edit mode only).
+    // ---- Navmesh fill (lines come from `overlay_lines` through the renderer).
     let cam = core.editor_camera.desc();
+    if super::nav_tools::overlay_visible(core, ui) {
+        // Once per frame; the renderer's overlay lines read the same cache.
+        super::nav_tools::refresh(core, &mut ui.nav_tools, std::time::Instant::now());
+        super::nav_tools::paint_fill(&painter, &mut ui.nav_tools, &cam, rect);
+    }
+
+    // ---- Game UI laid out for this view (edit mode): handles and click picking. The
+    // preview's layout is reused while it fits (see `ui_tools::ViewLayout`).
+    let ui_map = ui_tools::ViewMap::new(rect, ui.viewport_pixels, ui.game_scale);
+    ui.ui_tools.map = Some(ui_map);
+    if playing && ui.ui_tools.drag.is_some() {
+        ui.ui_tools.finish_drag(core);
+    }
+    let mut ui_view = (!playing && ui_tools::layout_needed(core))
+        .then(|| ui.ui_tools.take_view(core, ui_map, &cam));
+
+    // ---- Gizmo (edit mode only). UI elements get rect handles instead.
     let roots = if playing {
         Vec::new()
     } else {
@@ -292,25 +310,29 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let gizmo = if playing {
         None
     } else {
-        primary_id.filter(|id| core.world.contains(*id)).map(|id| {
-            let g = core.world.global_transform(id).to_transform();
-            (
-                id,
-                Gizmo::with_space(
-                    ui.gizmo_mode,
-                    ui.gizmo_space,
-                    g.translation,
-                    g.rotation,
-                    &cam,
-                    size,
+        primary_id
+            .filter(|id| core.world.contains(*id) && !ui_tools::is_ui_element(&core.world, *id))
+            .map(|id| {
+                let g = core.world.global_transform(id).to_transform();
+                (
+                    id,
+                    Gizmo::with_space(
+                        ui.gizmo_mode,
+                        ui.gizmo_space,
+                        g.translation,
+                        g.rotation,
+                        &cam,
+                        size,
+                    )
+                    .with_bounds(ui.primary_bounds.map(|(min, max)| {
+                        GizmoBounds {
+                            min,
+                            max,
+                            scale: g.scale,
+                        }
+                    })),
                 )
-                .with_bounds(ui.primary_bounds.map(|(min, max)| GizmoBounds {
-                    min,
-                    max,
-                    scale: g.scale,
-                })),
-            )
-        })
+            })
     };
     let pointer = response
         .hover_pos()
@@ -328,6 +350,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // pixels and may already be off a thin axis line.
     let (press_origin, pressed_now) =
         ctx.input(|i| (i.pointer.press_origin(), i.pointer.primary_pressed()));
+    let ui_busy = match &ui_view {
+        Some(v) if ui.drag.is_none() && ui.marquee.is_none() => {
+            let input = ui_tools::ViewInput {
+                response: &response,
+                pointer,
+                press_origin,
+                modifiers,
+                primary_down: primary,
+                snap: ui.snap || modifiers.command,
+            };
+            ui_tools::viewport_tools(&painter, core, ui, &v.layout, &ui_map, &input)
+        }
+        _ => false,
+    };
+    if ui_busy {
+        ui.hovered_axis = None;
+    }
     if pressed_now && response.hovered() {
         ui.press_axis = ui.hovered_axis;
         // Clicking the scene takes keyboard focus away from text fields and
@@ -503,7 +542,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !modifiers.alt
         && let Some(p) = pointer
     {
-        if let Some(id) = hovered_icon {
+        let ui_hit = if ui.view.game_ui && !playing {
+            let v = match ui_view.take() {
+                Some(v) => v,
+                None => ui.ui_tools.take_view(core, ui_map, &cam),
+            };
+            let hit = ui_tools::pick(
+                core.active_world(),
+                &v.layout,
+                ui_map.to_px(p),
+                core.selection.ids(),
+            );
+            ui_view = Some(v);
+            hit
+        } else {
+            None
+        };
+        if let Some(id) = hovered_icon.or(ui_hit) {
             if modifiers.command || modifiers.shift {
                 core.selection.toggle(id);
             } else {
@@ -521,6 +576,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if response.drag_started_by(egui::PointerButton::Primary)
         && ui.drag.is_none()
         && ui.press_axis.is_none()
+        && !ui_busy
+        && ui.ui_tools.drag.is_none()
         && !modifiers.alt
         && let Some(p) = press_origin.or(pointer)
     {
@@ -611,6 +668,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             &format!("{}  Click to control the game", icons::CURSOR_CLICK),
             PALETTE.accent,
         );
+    }
+    if let Some(v) = ui_view {
+        ui.ui_tools.view = Some(v);
+    }
+    if !playing {
+        ui_tools::overlay(&ctx, core, ui, rect);
     }
     overlays(u, core, ui, rect);
     let _ = flying;
@@ -919,6 +982,8 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                         m.checkbox(&mut ui.view.icons, "Light, camera and sound icons");
                         m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
                         m.checkbox(&mut ui.view.stats, "Statistics");
+                        m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
+                        m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
                         m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
                         m.separator();
                         m.label(
@@ -1012,7 +1077,8 @@ fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rec
     }
 }
 
-fn overlay_frame() -> egui::Frame {
+/// The frame of the floating scene-view toolbars.
+pub(super) fn overlay_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(0x1f, 0x20, 0x24, 225))
         .stroke(Stroke::new(1.0, PALETTE.border))
