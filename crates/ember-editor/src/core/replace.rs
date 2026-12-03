@@ -167,23 +167,18 @@ impl EditorCore {
     }
 
     /// After undo or redo wrote a file: a script's breakpoints follow their
-    /// statements and, in play mode, the game runs the restored code (as
-    /// when the script is saved). Anything else is left alone.
+    /// statements, as when the script is saved. (Undo and redo refuse in
+    /// play mode, so there is no running game to hot-reload.) Anything
+    /// else is left alone.
     pub(crate) fn script_restored(&mut self, path: &str, before: Option<&[u8]>, after: &[u8]) {
         if !path.ends_with(".spk") {
             return;
         }
-        let Ok(after) = std::str::from_utf8(after) else {
-            return;
-        };
-        if let Some(before) = before.and_then(|b| std::str::from_utf8(b).ok()) {
+        if let (Some(before), Ok(after)) = (
+            before.and_then(|b| std::str::from_utf8(b).ok()),
+            std::str::from_utf8(after),
+        ) {
             self.rebase_breakpoints(path, before, after);
-        }
-        if self.play.is_some()
-            && self.check_script_source(path, after).is_empty()
-            && let Some(play) = &mut self.play
-        {
-            let _ = play.sim.hot_reload(path, after);
         }
     }
 }

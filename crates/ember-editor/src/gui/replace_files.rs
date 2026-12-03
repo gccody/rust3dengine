@@ -187,6 +187,12 @@ pub fn replace_row(u: &mut Ui, ui: &mut UiState) -> bool {
     let plan = plan(ui);
     let mut go = false;
     u.horizontal(|u| {
+        // The field lines up under the find field (after the toggle).
+        u.add_visible(
+            false,
+            egui::Button::new(RichText::new(icons::ARROWS_LEFT_RIGHT).size(15.0))
+                .min_size(egui::vec2(26.0, 24.0)),
+        );
         let st = &mut ui.search.replace;
         let r = u.add(
             egui::TextEdit::singleline(&mut st.text)

@@ -425,7 +425,16 @@ afresh on every save; polling hashes only when the file's time or size
 moved), and so does a Save As onto an existing file or a script save over
 a file changed since the buffer was loaded (`save_script_buffer`);
 `EditorCore::reload_from_disk` takes the file's version as an undoable
-step. Unsaved documents are autosaved to `.ember/recovery/<session>/`
+step; after undoing it the core remembers that saving replaces the file's
+version (`save_overwrites_reload`) until the document is saved, reloaded
+or the reload redone, and the GUI says so in a banner. Deleting an asset
+is a move into `.ember/trash/<n>/` recorded like a rename that rewrites no
+references (`core::trash`, `history::Change::file_trash`), so undo puts the
+file back and references work again; entries older than a week are purged
+when the project opens. Replace in files (`core::replace`) uses the find
+matcher, writes each script like a save (hot reload, breakpoints follow)
+and records all files as one compare-and-swap step; undo and redo of
+script files move their breakpoints too. Unsaved documents are autosaved to `.ember/recovery/<session>/`
 (`core::recovery`; each session holds a lock on its folder, so a folder
 whose lock is free is a crashed session to offer; without working locks a
 heartbeat file stands in, folders are prepared under a temporary name and
