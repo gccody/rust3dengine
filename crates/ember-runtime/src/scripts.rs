@@ -290,6 +290,25 @@ impl ScriptRuntime {
             .map_err(|d| diagnostics_of(path, source, &d))
     }
 
+    /// The members available after the `.` that ends right before byte
+    /// `offset` of `source` (editor completion), resolved by the type
+    /// checker against the engine API; `imports` resolve against `assets`.
+    /// `None` when the receiver's type is unknown.
+    pub fn members_at(
+        &self,
+        assets: &dyn AssetSource,
+        path: &str,
+        source: &str,
+        offset: usize,
+    ) -> Option<spark::MemberList> {
+        let overrides = HashMap::new();
+        let mut resolver = AssetResolver {
+            assets,
+            overrides: &overrides,
+        };
+        spark::members_at(source, path, &self.registry, &mut resolver, offset)
+    }
+
     /// Compiles every `.spk` file in `assets` and returns all diagnostics.
     pub fn check_all(&self, assets: &dyn AssetSource) -> Vec<ScriptDiagnostic> {
         let mut out = Vec::new();

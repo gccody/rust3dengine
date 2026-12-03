@@ -1,14 +1,90 @@
 //! The console panel: engine and game log with level filters, search,
 //! collapsing of repeated messages and clickable script locations.
+//!
+//! Collapse mode groups identical messages across the whole log, including
+//! the same script error reported by many entities (see
+//! [`crate::core::group_entries`]): one line with a count badge, expandable
+//! into the entities it came from.
+
+use std::collections::BTreeSet;
 
 use egui::{Color32, RichText, Ui};
-use ember_runtime::LogLevel;
+use ember_runtime::core::EntityId;
+use ember_runtime::{LogEntry, LogLevel};
 
 use super::icons;
-use super::state::UiState;
+use super::state::{ConsoleState, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::EditorCore;
+use crate::core::{EditorCore, LogGroup, group_entries};
+
+/// Key of a collapsed group (level, source, message).
+pub type GroupKey = (LogLevel, String, String);
+
+/// The key of a group.
+pub fn group_key(g: &LogGroup) -> GroupKey {
+    (g.level, g.source.clone(), g.message.clone())
+}
+
+/// One console row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    /// A message (or a group of identical messages): index into the lines.
+    Line(usize),
+    /// An entity of an expanded group.
+    Entity(usize, EntityId),
+}
+
+/// Does an entry pass the level toggles and the text filter (lowercase)?
+pub fn passes(st: &ConsoleState, e: &LogEntry, filter: &str) -> bool {
+    let shown = match e.level {
+        LogLevel::Info => st.info,
+        LogLevel::Warn => st.warn,
+        LogLevel::Error => st.error,
+    };
+    shown
+        && (filter.is_empty()
+            || e.message.to_lowercase().contains(filter)
+            || e.source.to_lowercase().contains(filter))
+}
+
+/// The console lines for the visible entries: grouped in collapse mode,
+/// one per entry otherwise.
+pub fn console_lines<'a>(
+    st: &ConsoleState,
+    entries: impl IntoIterator<Item = &'a LogEntry>,
+) -> Vec<LogGroup> {
+    let filter = st.filter.to_lowercase();
+    let visible = entries.into_iter().filter(|e| passes(st, e, &filter));
+    if st.collapse {
+        group_entries(visible)
+    } else {
+        visible
+            .map(|e| LogGroup {
+                level: e.level,
+                source: e.source.clone(),
+                message: e.message.clone(),
+                count: 1,
+                entities: Vec::new(),
+                first_seq: e.seq,
+                last_seq: e.seq,
+            })
+            .collect()
+    }
+}
+
+/// The rows to draw: every line, followed by its entities when the group
+/// has several and is expanded.
+pub fn rows(lines: &[LogGroup], expanded: &BTreeSet<GroupKey>) -> Vec<Row> {
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, g) in lines.iter().enumerate() {
+        out.push(Row::Line(i));
+        if g.entities.len() > 1 && expanded.contains(&group_key(g)) {
+            out.extend(g.entities.iter().map(|&e| Row::Entity(i, e)));
+        }
+    }
+    out
+}
 
 /// A `path.spk:line:col` (or `path.spk:line`) location found in a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,35 +215,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     });
     u.separator();
 
-    let filter = ui.console.filter.to_lowercase();
-    // Collect visible entries (collapsed into runs of identical messages).
-    let mut lines: Vec<(LogLevel, String, String, usize)> = Vec::new();
-    for e in core.log.entries() {
-        let shown = match e.level {
-            LogLevel::Info => ui.console.info,
-            LogLevel::Warn => ui.console.warn,
-            LogLevel::Error => ui.console.error,
-        };
-        if !shown {
-            continue;
-        }
-        if !filter.is_empty()
-            && !e.message.to_lowercase().contains(&filter)
-            && !e.source.to_lowercase().contains(&filter)
-        {
-            continue;
-        }
-        if ui.console.collapse
-            && let Some(last) = lines.last_mut()
-            && last.0 == e.level
-            && last.1 == e.source
-            && last.2 == e.message
-        {
-            last.3 += 1;
-            continue;
-        }
-        lines.push((e.level, e.source.clone(), e.message.clone(), 1));
+    let lines = console_lines(&ui.console, core.log.entries());
+    // Forget expanded groups that no longer exist (log cleared).
+    if !ui.console.expanded.is_empty() {
+        let keys: BTreeSet<GroupKey> = lines.iter().map(group_key).collect();
+        ui.console.expanded.retain(|k| keys.contains(k));
     }
+    let rows = rows(&lines, &ui.console.expanded);
     if lines.is_empty() {
         widgets::empty_state(
             u,
@@ -182,23 +236,79 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     let mut open: Option<SourceLocation> = None;
+    let mut toggle: Option<GroupKey> = None;
+    let mut select: Option<EntityId> = None;
+    let world = core.active_world();
     let row_h = 20.0;
     let scroll = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .stick_to_bottom(ui.console.follow)
         .id_salt("console_scroll");
-    let out = scroll.show_rows(u, row_h, lines.len(), |u, range| {
-        for i in range {
-            let (level, source, message, count) = &lines[i];
+    let out = scroll.show_rows(u, row_h, rows.len(), |u, range| {
+        for row in &rows[range] {
+            let i = match *row {
+                Row::Line(i) => i,
+                Row::Entity(i, id) => {
+                    entity_row(u, row_h, &lines[i], world, id, &mut select);
+                    continue;
+                }
+            };
+            let g = &lines[i];
+            let (level, source, message, count) = (&g.level, &g.source, &g.message, &g.count);
             let color = level_color(*level, u);
             let first_line = message.lines().next().unwrap_or("");
             let multi = message.lines().nth(1).is_some();
             let loc = find_location(message).or_else(|| find_location(source));
             u.horizontal(|u| {
                 u.set_min_height(row_h);
+                if g.entities.len() > 1 {
+                    let open = ui.console.expanded.contains(&group_key(g));
+                    let caret = if open {
+                        icons::CARET_DOWN
+                    } else {
+                        icons::CARET_RIGHT
+                    };
+                    if u.add(egui::Button::new(caret).frame_when_inactive(false).small())
+                        .on_hover_text(if open {
+                            "Hide the entities"
+                        } else {
+                            "Show the entities that reported this"
+                        })
+                        .clicked()
+                    {
+                        toggle = Some(group_key(g));
+                    }
+                }
                 u.label(RichText::new(level_icon(*level)).color(color));
                 if *count > 1 {
                     widgets::chip(u, &count.to_string(), PALETTE.text_faint);
+                }
+                match g.entities.as_slice() {
+                    [] => {}
+                    [id] => {
+                        let name = entity_label(world, *id);
+                        if u.link(RichText::new(name).small())
+                            .on_hover_text("Select")
+                            .clicked()
+                        {
+                            select = Some(*id);
+                        }
+                    }
+                    many => {
+                        let n = many.len();
+                        if u.add(
+                            egui::Button::new(
+                                RichText::new(format!("{n} entities"))
+                                    .small()
+                                    .color(PALETTE.accent),
+                            )
+                            .frame_when_inactive(false),
+                        )
+                        .clicked()
+                        {
+                            toggle = Some(group_key(g));
+                        }
+                    }
                 }
                 u.label(
                     RichText::new(format!("[{source}]"))
@@ -243,14 +353,128 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // Following stops when the user scrolls up and resumes at the bottom.
     let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
     ui.console.follow = out.state.clamped_offset().y >= max - 4.0;
+    if let Some(k) = toggle
+        && !ui.console.expanded.remove(&k)
+    {
+        ui.console.expanded.insert(k);
+    }
+    if let Some(id) = select {
+        if core.active_world().contains(id) {
+            core.selection.set(Some(id));
+            super::hierarchy::reveal(core.active_world(), ui, id);
+        } else {
+            ui.status(format!("Entity {id} no longer exists"));
+        }
+    }
     if let Some(l) = open {
         super::script_editor::open_at(core, ui, &l.path, Some((l.line, l.col)));
     }
 }
 
+/// "Name #12", or "#12 (deleted)" for entities that are gone.
+fn entity_label(world: &ember_runtime::core::World, id: EntityId) -> String {
+    if world.contains(id) {
+        format!("{} {id}", world.name(id))
+    } else {
+        format!("{id} (deleted)")
+    }
+}
+
+/// An entity of an expanded group: indented, click selects it.
+fn entity_row(
+    u: &mut Ui,
+    row_h: f32,
+    g: &LogGroup,
+    world: &ember_runtime::core::World,
+    id: EntityId,
+    select: &mut Option<EntityId>,
+) {
+    u.horizontal(|u| {
+        u.set_min_height(row_h);
+        u.add_space(28.0);
+        let alive = world.contains(id);
+        let icon = if alive {
+            super::hierarchy::entity_icon(world, id)
+        } else {
+            icons::X
+        };
+        let text = RichText::new(format!("{icon}  {}", entity_label(world, id)))
+            .color(if alive {
+                level_color(g.level, u)
+            } else {
+                PALETTE.text_faint
+            })
+            .monospace();
+        let resp = u
+            .add(egui::Label::new(text).sense(egui::Sense::click()))
+            .on_hover_text("Select this entity");
+        if resp.clicked() {
+            *select = Some(id);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(seq: u64, level: LogLevel, source: &str, message: &str) -> LogEntry {
+        LogEntry {
+            seq,
+            level,
+            source: source.into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn identical_errors_from_entities_collapse_and_expand() {
+        let log = [
+            entry(1, LogLevel::Error, "scripts/e.spk", "entity #3: boom"),
+            entry(2, LogLevel::Info, "game", "hello"),
+            entry(3, LogLevel::Error, "scripts/e.spk", "entity #7: boom"),
+            entry(4, LogLevel::Error, "scripts/e.spk", "entity #5: boom"),
+            entry(5, LogLevel::Info, "game", "hello"),
+        ];
+        let mut st = ConsoleState::default();
+        let lines = console_lines(&st, &log);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].count, 3);
+        assert_eq!(lines[0].message, "boom");
+        assert_eq!(
+            lines[0].entities,
+            vec![EntityId(3), EntityId(5), EntityId(7)]
+        );
+        assert_eq!(lines[1].count, 2);
+        // Collapsed: one row per group; expanded: the entities follow.
+        assert_eq!(rows(&lines, &st.expanded), vec![Row::Line(0), Row::Line(1)]);
+        st.expanded.insert(group_key(&lines[0]));
+        assert_eq!(
+            rows(&lines, &st.expanded),
+            vec![
+                Row::Line(0),
+                Row::Entity(0, EntityId(3)),
+                Row::Entity(0, EntityId(5)),
+                Row::Entity(0, EntityId(7)),
+                Row::Line(1),
+            ]
+        );
+        // Filters apply before grouping.
+        st.info = false;
+        assert_eq!(console_lines(&st, &log).len(), 1);
+        st.info = true;
+        st.filter = "HELLO".into();
+        let lines = console_lines(&st, &log);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].message, "hello");
+        // Without collapse every entry is its own line, prefix kept.
+        st.filter.clear();
+        st.collapse = false;
+        let lines = console_lines(&st, &log);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0].message, "entity #3: boom");
+        assert!(rows(&lines, &st.expanded).len() == 5);
+    }
 
     #[test]
     fn finds_locations_in_messages() {

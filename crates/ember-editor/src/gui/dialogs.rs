@@ -524,13 +524,22 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = Some(Dialog::RenameAsset { from, to });
             }
         }
-        Dialog::DeleteAsset(path) => {
-            let ((ok, cancel), esc) = modal(ctx, "delete", "Delete", icons::TRASH, 400.0, |u| {
-                u.label(format!("Delete {path}?"));
-                u.label(RichText::new("This cannot be undone.").color(PALETTE.error));
-                buttons(u, "Delete", true)
+        Dialog::DeleteAsset { path, usages } => {
+            let mut show = false;
+            let width = if usages.is_empty() { 400.0 } else { 520.0 };
+            let ((ok, cancel), esc) = modal(ctx, "delete", "Delete", icons::TRASH, width, |u| {
+                show = super::asset_tools::delete_dialog_body(u, &path, &usages);
+                let label = if usages.is_empty() {
+                    "Delete"
+                } else {
+                    "Delete anyway"
+                };
+                buttons(u, label, true)
             });
-            if cancel || esc {
+            if show {
+                ui.dialog = None;
+                super::search_panel::show_usages(core, ui, &path);
+            } else if cancel || esc {
                 ui.dialog = None;
             } else if ok {
                 ui.dialog = None;
@@ -870,66 +879,17 @@ pub fn starter_content(core: &mut EditorCore) {
     let _ = Script::default();
 }
 
-/// Draws the command palette (Ctrl+K): fuzzy search over commands, scenes,
-/// scripts and entities.
+/// Draws the command palette (Ctrl+K): fuzzy search over commands, assets,
+/// entities and components to add (see [`super::palette`]).
 pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
     let Some(mut st) = ui.palette.take() else {
         return;
     };
-    #[derive(Clone)]
-    enum Item {
-        Cmd(Command),
-        Open(String),
-        Entity(ember_runtime::core::EntityId),
-    }
-    let mut items: Vec<(i32, String, String, Item)> = Vec::new();
-    for &c in Command::ALL {
-        if let Some(s) = commands::fuzzy_score(&st.query, c.label()) {
-            items.push((
-                s + 5,
-                format!("{}  {}", c.icon(), c.label()),
-                c.shortcut_text(ctx),
-                Item::Cmd(c),
-            ));
-        }
-    }
-    if !st.query.trim().is_empty() {
-        for f in &ui.assets.files {
-            let k = super::assets::kind_of(f);
-            if matches!(
-                k,
-                super::assets::AssetKind::Script
-                    | super::assets::AssetKind::Scene
-                    | super::assets::AssetKind::Prefab
-            ) && let Some(s) = commands::fuzzy_score(&st.query, f)
-            {
-                items.push((
-                    s,
-                    format!("{}  {f}", super::assets::kind_style(k).0),
-                    "open".into(),
-                    Item::Open(f.clone()),
-                ));
-            }
-        }
-        let w = core.active_world();
-        for e in w.entities() {
-            let name = w.name(e);
-            if let Some(s) = commands::fuzzy_score(&st.query, &name) {
-                items.push((
-                    s - 2,
-                    format!("{}  {name}", super::hierarchy::entity_icon(w, e)),
-                    format!("#{}", e.0),
-                    Item::Entity(e),
-                ));
-            }
-        }
-    }
-    items.sort_by_key(|it| std::cmp::Reverse(it.0));
-    items.truncate(40);
+    let items = super::palette::entries(ctx, core, ui, &st.query);
     if st.index >= items.len() {
         st.index = items.len().saturating_sub(1);
     }
-    let mut chosen: Option<Item> = None;
+    let mut chosen: Option<super::palette::PaletteAction> = None;
     let mut close = false;
     let (up, down, enter, esc) = ctx.input(|i| {
         (
@@ -946,7 +906,7 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         st.index += 1;
     }
     if enter && let Some(it) = items.get(st.index) {
-        chosen = Some(it.3.clone());
+        chosen = Some(it.action.clone());
     }
     if esc {
         close = true;
@@ -965,69 +925,60 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     let r = widgets::search_field(
                         a,
                         &mut st.query,
-                        "Type a command, scene, script or entity name…",
+                        "Type a command, asset, entity or component name…",
                     );
                     r.request_focus();
                     if r.changed() {
                         st.index = 0;
                     }
                     a.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(360.0).show(a, |a| {
-                        for (i, (_, label, right, item)) in items.iter().enumerate() {
-                            let sel = i == st.index;
-                            let resp = a
-                                .horizontal(|a| {
-                                    let r = a.selectable_label(sel, label.as_str());
-                                    a.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |a| {
-                                            a.label(
-                                                RichText::new(right)
-                                                    .small()
-                                                    .color(PALETTE.text_faint),
-                                            );
-                                        },
-                                    );
-                                    r
-                                })
-                                .inner;
-                            if sel {
-                                resp.scroll_to_me(None);
+                    // The area remembers last frame's size: ask for the
+                    // rows' height so the list grows when results appear.
+                    let rows_h = items.len() as f32 * (a.spacing().interact_size.y + 4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .min_scrolled_height(rows_h.min(360.0))
+                        .show(a, |a| {
+                            for (i, entry) in items.iter().enumerate() {
+                                let (label, right, item) =
+                                    (&entry.label, &entry.hint, &entry.action);
+                                let sel = i == st.index;
+                                let resp = a
+                                    .horizontal(|a| {
+                                        let r = a.selectable_label(sel, label.as_str());
+                                        a.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |a| {
+                                                a.label(
+                                                    RichText::new(right)
+                                                        .small()
+                                                        .color(PALETTE.text_faint),
+                                                );
+                                            },
+                                        );
+                                        r
+                                    })
+                                    .inner;
+                                if sel {
+                                    resp.scroll_to_me(None);
+                                }
+                                if resp.clicked() {
+                                    chosen = Some(item.clone());
+                                }
                             }
-                            if resp.clicked() {
-                                chosen = Some(item.clone());
+                            if items.is_empty() {
+                                a.label(RichText::new("No results").color(PALETTE.text_faint));
                             }
-                        }
-                        if items.is_empty() {
-                            a.label(RichText::new("No results").color(PALETTE.text_faint));
-                        }
-                    });
+                        });
                 });
         });
     if ctx.input(|i| i.pointer.any_pressed()) && !ctx.is_pointer_over_egui() {
         close = true;
     }
-    match chosen {
-        Some(Item::Cmd(c)) => {
-            ui.palette = None;
-            if c != Command::Palette {
-                commands::run(c, ctx, core, ui);
-            }
-            return;
-        }
-        Some(Item::Open(f)) => {
-            ui.palette = None;
-            super::assets::open_asset(core, ui, &f);
-            return;
-        }
-        Some(Item::Entity(e)) => {
-            ui.palette = None;
-            core.selection.set(Some(e));
-            super::hierarchy::reveal(core.active_world(), ui, e);
-            ui.actions.push(super::state::Action::FrameSelection);
-            return;
-        }
-        None => {}
+    if let Some(action) = chosen {
+        ui.palette = None;
+        super::palette::run(ctx, core, ui, action);
+        return;
     }
     if !close {
         ui.palette = Some(st);

@@ -171,7 +171,8 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
 }
 
 /// Components the user never edits directly.
-fn hidden_kind(kind: ComponentKind) -> bool {
+/// Internal components that are not offered in "Add Component" menus.
+pub fn hidden_kind(kind: ComponentKind) -> bool {
     matches!(
         kind.name(),
         "name" | "tags" | "parent" | "sibling_order" | "prefab_instance" | "inactive"
@@ -2068,10 +2069,24 @@ fn add_component(
     kind: ComponentKind,
     original: &EntityRecord,
 ) {
-    let title = component_info(kind).title;
     let targets: Vec<EntityId> = std::iter::once(id).chain(others.iter().copied()).collect();
+    let _ = original;
+    add_component_to(core, ui, &targets, kind);
+}
+
+/// Adds a default `kind` component (with the inspector's smart defaults:
+/// fitted collider shapes, a first camera becomes primary) to every target
+/// that lacks one, as one undo step. Used by the inspector and the command
+/// palette.
+pub fn add_component_to(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    targets: &[EntityId],
+    kind: ComponentKind,
+) {
+    let title = component_info(kind).title;
     let r = core.edit(&format!("Add {title}"), |w, _| {
-        for &t in &targets {
+        for &t in targets {
             if w.has_component(t, kind) {
                 continue;
             }
@@ -2093,7 +2108,6 @@ fn add_component(
         }
         Ok(())
     });
-    let _ = original;
     ui.report(r, |_| format!("Added {title}"));
 }
 

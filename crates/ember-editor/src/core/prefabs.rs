@@ -139,6 +139,24 @@ pub(crate) fn sync_touched(
     }
 }
 
+/// Renames `root` to `Name (2)`, `Name (3)`, ... if another entity already
+/// has its name.
+fn name_uniquely(world: &mut World, root: EntityId) -> EditorResult<()> {
+    let name = world.name(root);
+    let clash = !name.is_empty()
+        && world
+            .entities()
+            .into_iter()
+            .any(|e| e != root && world.name(e) == name);
+    if clash {
+        let renamed = super::unique_copy_name(world, &name);
+        world
+            .insert(root, ember_runtime::core::Name(renamed))
+            .map_err(|e| invalid(e.to_string()))?;
+    }
+    Ok(())
+}
+
 impl EditorCore {
     /// The prefab cache (documents, expansions) used by the editor.
     pub fn prefab_cache(&mut self) -> &mut PrefabCache {
@@ -345,6 +363,19 @@ impl EditorCore {
         parent: Option<EntityId>,
         position: Option<Vec3>,
     ) -> EditorResult<EntityId> {
+        self.instantiate_prefab_named(path, parent, position, false)
+    }
+
+    /// Like [`EditorCore::instantiate_prefab`]; with `unique_name` the
+    /// instance is renamed `Name (2)`, `Name (3)`, ... when another entity
+    /// already has the prefab root's name (same undo step).
+    pub fn instantiate_prefab_named(
+        &mut self,
+        path: &str,
+        parent: Option<EntityId>,
+        position: Option<Vec3>,
+        unique_name: bool,
+    ) -> EditorResult<EntityId> {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
         if let Some(p) = position
             && !p.is_finite()
@@ -372,15 +403,24 @@ impl EditorCore {
             self.log.warn("editor", format!("{path}: {w}"));
         }
         if let Some(play) = &mut self.play {
-            return self
+            let world = &mut play.sim.state.world;
+            let root = self
                 .prefabs
-                .instantiate(&mut play.sim.state.world, &path, parent, transform, false)
-                .map_err(prefab_error);
+                .instantiate(world, &path, parent, transform, false)
+                .map_err(prefab_error)?;
+            if unique_name {
+                name_uniquely(world, root)?;
+            }
+            return Ok(root);
         }
         self.edit_assets(&format!("Instantiate {path}"), |w, prefabs, _| {
-            prefabs
+            let root = prefabs
                 .instantiate(w, &path, parent, transform, true)
-                .map_err(prefab_error)
+                .map_err(prefab_error)?;
+            if unique_name {
+                name_uniquely(w, root)?;
+            }
+            Ok(root)
         })
     }
 

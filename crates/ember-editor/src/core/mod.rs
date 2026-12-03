@@ -19,9 +19,22 @@ use crate::history::{Change, FileChange, History, Snapshot};
 use crate::selection::Selection;
 
 mod gameplay;
+mod log_groups;
+mod organize;
 mod prefabs;
+mod preview;
+mod search;
+mod usages;
 
 pub use gameplay::{MAX_TYPED_TEXT, PlaySaveMode, PlaySaves};
+pub use log_groups::{LogGroup, entity_prefix, group_entries};
+pub use organize::{selection_center, unique_instance_name};
+pub use preview::{AUDIO_EXTENSIONS, MAX_PREVIEW_BYTES, PreviewState, is_audio_path};
+pub use search::{
+    MAX_FIND_RESULTS, MAX_QUERY_LEN, ScriptMatch, SearchOptions, find_matches, line_col,
+    replace_all,
+};
+pub use usages::{AssetUsage, MAX_USAGES, UsageKind, find_references};
 
 /// Errors from editor operations (reported to users and RPC clients).
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +133,8 @@ pub struct EditorCore {
     prefab_mode: Option<prefabs::PrefabMode>,
     /// The open scene file's leading comments (kept when saving).
     scene_header: String,
+    /// The asset browser's sound preview player.
+    sound_preview: preview::SoundPreview,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -181,6 +196,7 @@ impl EditorCore {
             prefabs: PrefabCache::new(shared),
             prefab_mode: None,
             scene_header: String::new(),
+            sound_preview: preview::SoundPreview::default(),
         };
         let startup = core.manifest.startup_scene.clone();
         if core.assets.exists(&startup) {
@@ -624,8 +640,10 @@ impl EditorCore {
     }
 
     /// Moves entities under `parent` (keeping world transforms) and places
-    /// them, in the given order, at sibling position `index` (end when
-    /// `None`), as one undo step.
+    /// them as one block, in the given order, at sibling position `index`
+    /// (end when `None`), as one undo step. `index` counts the siblings
+    /// that are *not* moved, so "after the second remaining child" is
+    /// `Some(2)` however many of the moved entities were children already.
     pub fn move_entities(
         &mut self,
         ids: &[EntityId],
@@ -637,21 +655,41 @@ impl EditorCore {
         {
             return Err(invalid("cannot move an entity into itself"));
         }
-        self.check_prefab_structure(ids, parent)?;
+        let mut block: Vec<EntityId> = Vec::with_capacity(ids.len());
+        let mut moved = std::collections::BTreeSet::new();
+        for &id in ids {
+            if !self.active_world().contains(id) {
+                return Err(invalid(format!("entity {id} does not exist")));
+            }
+            if moved.insert(id) {
+                block.push(id);
+            }
+        }
+        if block.is_empty() {
+            return Ok(());
+        }
+        self.check_prefab_structure(&block, parent)?;
         self.edit("Move in hierarchy", |w, _| {
-            for &id in ids {
+            for &id in &block {
                 if w.parent(id) != parent {
                     w.set_parent_keep_world(id, parent)
                         .map_err(|e| invalid(e.to_string()))?;
                 }
             }
-            let mut at = index.unwrap_or(usize::MAX);
-            for &id in ids {
-                w.move_sibling(id, parent, at)
+            // Build the final sibling list in one go: inserting the
+            // entities one by one would count the not-yet-moved ones and
+            // scatter a multi-selection.
+            let mut list = match parent {
+                Some(p) => w.children_ordered(p),
+                None => w.roots_ordered(),
+            };
+            list.retain(|e| !moved.contains(e));
+            let at = index.unwrap_or(list.len()).min(list.len());
+            list.splice(at..at, block.iter().copied());
+            for (i, e) in list.into_iter().enumerate() {
+                let n = i32::try_from(i).unwrap_or(i32::MAX);
+                w.insert(e, ember_runtime::core::SiblingOrder(n))
                     .map_err(|e| invalid(e.to_string()))?;
-                if at != usize::MAX {
-                    at += 1;
-                }
             }
             Ok(())
         })
@@ -1077,6 +1115,7 @@ impl EditorCore {
             )));
         }
         self.end_edit();
+        self.stop_sound_preview();
         // The game rebuilds linked instances from their prefabs and the
         // overrides, which must therefore be current.
         self.prefabs.sync_all(&mut self.world);
@@ -1229,6 +1268,7 @@ impl EditorCore {
             }
         }
         self.pump_play_log();
+        self.update_sound_preview(real_dt);
     }
 
     /// Steps play mode by `frames` frames of `dt` seconds, even if paused.

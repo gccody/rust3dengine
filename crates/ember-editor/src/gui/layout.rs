@@ -11,7 +11,8 @@ use super::icons;
 use super::state::{Action, Dialog, PendingAction, Tab, UiState};
 use super::theme::PALETTE;
 use super::{
-    console, dialogs, hierarchy, inspector, script_editor, viewport, widgets, world_panel,
+    console, dialogs, hierarchy, inspector, script_editor, search_panel, viewport, widgets,
+    world_panel,
 };
 use crate::core::EditorCore;
 
@@ -44,6 +45,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Inspector => format!("{}  Inspector", icons::SLIDERS_HORIZONTAL).into(),
             Tab::World => format!("{}  Scene Settings", icons::GLOBE_HEMISPHERE_WEST).into(),
             Tab::Assets => format!("{}  Assets", icons::FOLDER_OPEN).into(),
+            Tab::Search => format!("{}  Search", icons::MAGNIFYING_GLASS).into(),
             Tab::Console => {
                 let seen = self.ui.console.seen_seq;
                 let errors = self
@@ -79,6 +81,7 @@ impl TabViewer for Tabs<'_> {
             Tab::World => world_panel::show(u, self.core, self.ui),
             Tab::Assets => assets::show(u, self.core, self.ui, self.thumbs),
             Tab::Console => console::show(u, self.core, self.ui),
+            Tab::Search => search_panel::show(u, self.core, self.ui),
             Tab::Script(p) => {
                 let p = p.clone();
                 script_editor::show(u, self.core, self.ui, &p);
@@ -606,6 +609,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
             .show(root, |u| super::prefab_ui::mode_banner(u, core, ui));
     }
 
+    commands::intercept_text_shortcuts(&ctx, core, ui);
     let mut dock = std::mem::replace(&mut ui.dock, DockState::new(Vec::new()));
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(PALETTE.bg_deep))

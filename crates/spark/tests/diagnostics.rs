@@ -475,3 +475,26 @@ fn unreachable_literal_patterns_are_shown_as_written() {
         ]
     );
 }
+
+#[test]
+fn method_suggestions_fit_the_element_type() {
+    // `join` exists on `[str]` only.
+    let d = assert_error(
+        "fn f() {\n let xs = [1, 2]\n xs.jion(\",\")\n}",
+        "unknown method `jion` on type `[int]`",
+        3,
+        5,
+    );
+    assert!(
+        !d.notes.iter().any(|n| n.contains("`join`")),
+        "{:?}",
+        d.notes
+    );
+    assert_help(
+        "fn f() {\n let xs = [\"a\"]\n let s = xs.jion(\",\")\n}",
+        "unknown method `jion` on type `[str]`",
+        3,
+        13,
+        "did you mean `join`?",
+    );
+}

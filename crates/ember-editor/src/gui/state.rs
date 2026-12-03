@@ -31,6 +31,8 @@ pub enum Tab {
     Assets,
     /// Log output.
     Console,
+    /// Find in files and asset usages.
+    Search,
     /// A Spark script open in the code editor.
     Script(String),
 }
@@ -87,8 +89,13 @@ pub enum Dialog {
         /// New file name.
         to: String,
     },
-    /// Confirm deleting an asset file.
-    DeleteAsset(String),
+    /// Confirm deleting an asset file (warning about its usages).
+    DeleteAsset {
+        /// The file or folder.
+        path: String,
+        /// Where it is still referenced.
+        usages: Vec<crate::core::AssetUsage>,
+    },
     /// Create a folder under a directory.
     NewFolder {
         /// Parent directory (project-relative, "" for the root).
@@ -174,10 +181,14 @@ pub struct ScriptDoc {
     pub conflict: bool,
     /// Requested cursor position (line, column; 1-based) for the next frame.
     pub goto: Option<(usize, usize)>,
-    /// Find bar text (None when hidden).
-    pub find: Option<String>,
+    /// Find & replace bar (None when hidden).
+    pub find: Option<super::find::FindState>,
+    /// Open the find bar on the next frame (Ctrl+F / Ctrl+H).
+    pub find_request: Option<super::find::FindRequest>,
     /// Move keyboard focus to the find field on the next frame.
     pub focus_find: bool,
+    /// Byte range to select (and scroll to) on the next frame.
+    pub select: Option<(usize, usize)>,
     /// Open completion list: candidates and the highlighted index.
     pub completion: Option<(Vec<super::completion::Item>, usize)>,
     /// The user moved through the completion list with the arrow keys, so
@@ -408,6 +419,8 @@ pub struct UiState {
     pub tab_close_requests: Vec<Tab>,
     /// The full layout while the scene view is maximized.
     pub maximized: Option<DockState<Tab>>,
+    /// Search panel (find in files, usages).
+    pub search: super::search_panel::SearchPanelState,
 }
 
 /// Console filters.
@@ -421,8 +434,12 @@ pub struct ConsoleState {
     pub error: bool,
     /// Text filter.
     pub filter: String,
-    /// Collapse identical consecutive messages.
+    /// Collapse identical messages (also from different entities) into
+    /// one line with a count.
     pub collapse: bool,
+    /// Collapsed groups whose entity list is expanded: (level, source,
+    /// message).
+    pub expanded: std::collections::BTreeSet<(LogLevel, String, String)>,
     /// Keep scrolled to the newest entry.
     pub follow: bool,
     /// Log sequence number the user has seen (the tab badge counts newer
@@ -438,6 +455,7 @@ impl Default for ConsoleState {
             error: true,
             filter: String::new(),
             collapse: true,
+            expanded: Default::default(),
             follow: true,
             seen_seq: 0,
         }
@@ -536,6 +554,7 @@ impl Default for UiState {
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
             maximized: None,
+            search: Default::default(),
         }
     }
 }
@@ -649,7 +668,7 @@ impl UiState {
         let near = match &tab {
             Tab::Script(_) | Tab::Scene => Some(Tab::Scene),
             Tab::Inspector | Tab::World => Some(Tab::Inspector),
-            Tab::Assets | Tab::Console => Some(Tab::Console),
+            Tab::Assets | Tab::Console | Tab::Search => Some(Tab::Console),
             Tab::Hierarchy => None,
         };
         let target = near.and_then(|n| {

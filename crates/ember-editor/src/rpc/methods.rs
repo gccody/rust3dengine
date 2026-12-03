@@ -246,8 +246,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "prefab.instantiate",
-        params: "path: string, parent?: int, position?: [x,y,z]",
-        doc: "Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}.",
+        params: "path: string, parent?: int, position?: [x,y,z], unique_name?: bool (false)",
+        doc: "Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. With `unique_name` the instance is named `Name (2)`, `Name (3)`, ... when the name is taken. Returns {id}.",
     },
     MethodDoc {
         name: "prefab.info",
@@ -1178,8 +1178,14 @@ pub fn dispatch(
             let path = req_str(p, "path")?;
             let parent = opt_id(p, "parent")?;
             let position = vec3_param(p, "position")?;
+            let unique = match param(p, "unique_name") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| RpcError::invalid_params("`unique_name` must be a boolean"))?,
+            };
             let id = core
-                .instantiate_prefab(path, parent, position)
+                .instantiate_prefab_named(path, parent, position, unique)
                 .map_err(from_editor)?;
             Ok(json!({"id": id.0}))
         }
@@ -1873,12 +1879,14 @@ pub fn dispatch(
                 "total_triangles": geo.triangles.len(),
             }))
         }
-        _ => super::gameplay::dispatch(core, method, p).unwrap_or_else(|| {
-            Err(RpcError::new(
-                codes::METHOD_NOT_FOUND,
-                format!("unknown method `{method}` (see rpc.methods)"),
-            ))
-        }),
+        _ => super::gameplay::dispatch(core, method, p)
+            .or_else(|| super::workflow::dispatch(core, method, p))
+            .unwrap_or_else(|| {
+                Err(RpcError::new(
+                    codes::METHOD_NOT_FOUND,
+                    format!("unknown method `{method}` (see rpc.methods)"),
+                ))
+            }),
     }
 }
 
@@ -1915,7 +1923,10 @@ fn ui_view(core: &EditorCore, params: &Value) -> Result<(glam::Vec2, f32), RpcEr
 /// Every method of every table ([`METHODS`] and the subsystem tables such
 /// as [`super::gameplay::METHODS`]), in documentation order.
 pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
-    METHODS.iter().chain(super::gameplay::METHODS)
+    METHODS
+        .iter()
+        .chain(super::gameplay::METHODS)
+        .chain(super::workflow::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

@@ -3,5 +3,6 @@
 pub mod gameplay;
 pub mod methods;
 pub mod server;
+pub mod workflow;
 
 pub use server::{PendingRequest, RpcClient, RpcError, RpcServer, SessionInfo, codes};
