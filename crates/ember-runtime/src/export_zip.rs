@@ -191,7 +191,7 @@ pub fn zip_export(report: &ExportReport, zip: &Path) -> Result<ZipReport, Export
     if let Some(parent) = zip.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
     }
-    let (date, time) = dos_date_time(SystemTime::now());
+    let stamp = Stamp::of(SystemTime::now());
     let mut files = 0;
     // The failing entry's path, for the error message.
     let mut failed: Option<PathBuf> = None;
@@ -202,7 +202,7 @@ pub fn zip_export(report: &ExportReport, zip: &Path) -> Result<ZipReport, Export
                 files += 1;
                 failed = Some(src.clone());
             }
-            let record = write_entry(file, e, date, time)?;
+            let record = write_entry(file, e, stamp)?;
             central.push(record);
         }
         failed = None;
@@ -229,8 +229,43 @@ struct Record {
     offset: u32,
     mode: u32,
     is_dir: bool,
+    stamp: Stamp,
+}
+
+/// When the entries were written, in the two forms zip readers use.
+#[derive(Debug, Clone, Copy)]
+struct Stamp {
+    /// MS-DOS date and time; zip has no time zone, so these are UTC.
     date: u16,
     time: u16,
+    /// Seconds since 1970 for the "UT" extra field, which unzip, 7-Zip
+    /// and the desktop archive tools prefer and show in local time.
+    unix: u32,
+}
+
+impl Stamp {
+    fn of(t: SystemTime) -> Self {
+        let (date, time) = dos_date_time(t);
+        let secs = t
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Self {
+            date,
+            time,
+            unix: u32::try_from(secs).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The extended-timestamp extra field (0x5455) with the modification
+    /// time, the same in the local and the central header.
+    fn extra(self) -> [u8; 9] {
+        let mut x = [0u8; 9];
+        x[0..2].copy_from_slice(&0x5455u16.to_le_bytes());
+        x[2..4].copy_from_slice(&5u16.to_le_bytes());
+        x[4] = 1; // flags: modification time present
+        x[5..9].copy_from_slice(&self.unix.to_le_bytes());
+        x
+    }
 }
 
 /// General purpose flag: names are UTF-8.
@@ -267,23 +302,25 @@ impl Write for Counting<'_> {
     }
 }
 
-fn write_entry(file: &mut File, e: &Entry, date: u16, time: u16) -> io::Result<Record> {
+fn write_entry(file: &mut File, e: &Entry, stamp: Stamp) -> io::Result<Record> {
     let offset = u32_of(file.stream_position()?, "the zip")?;
     let name = e.name.as_bytes().to_vec();
     let name_len = u16::try_from(name.len()).map_err(|_| io::Error::other("file name too long"))?;
     let method: u16 = if e.source.is_some() { 8 } else { 0 };
     // Local header with the sizes left blank; filled in once known.
-    let mut h = Vec::with_capacity(30 + name.len());
+    let extra = stamp.extra();
+    let mut h = Vec::with_capacity(30 + name.len() + extra.len());
     h.extend(0x0403_4b50u32.to_le_bytes());
     h.extend(VERSION_NEEDED.to_le_bytes());
     h.extend(FLAG_UTF8.to_le_bytes());
     h.extend(method.to_le_bytes());
-    h.extend(time.to_le_bytes());
-    h.extend(date.to_le_bytes());
+    h.extend(stamp.time.to_le_bytes());
+    h.extend(stamp.date.to_le_bytes());
     h.extend([0u8; 12]); // crc, compressed size, size
     h.extend(name_len.to_le_bytes());
-    h.extend(0u16.to_le_bytes());
+    h.extend((extra.len() as u16).to_le_bytes());
     h.extend(&name);
+    h.extend(extra);
     file.write_all(&h)?;
     let (mut crc, mut compressed, mut size) = (0u32, 0u32, 0u32);
     if let Some(src) = &e.source {
@@ -333,8 +370,7 @@ fn write_entry(file: &mut File, e: &Entry, date: u16, time: u16) -> io::Result<R
         offset,
         mode: e.mode,
         is_dir: e.source.is_none(),
-        date,
-        time,
+        stamp,
     })
 }
 
@@ -347,13 +383,14 @@ fn write_central(file: &mut File, records: &[Record]) -> io::Result<()> {
         cd.extend(VERSION_NEEDED.to_le_bytes());
         cd.extend(FLAG_UTF8.to_le_bytes());
         cd.extend(r.method.to_le_bytes());
-        cd.extend(r.time.to_le_bytes());
-        cd.extend(r.date.to_le_bytes());
+        cd.extend(r.stamp.time.to_le_bytes());
+        cd.extend(r.stamp.date.to_le_bytes());
         cd.extend(r.crc.to_le_bytes());
         cd.extend(r.compressed.to_le_bytes());
         cd.extend(r.size.to_le_bytes());
         cd.extend((r.name.len() as u16).to_le_bytes());
-        cd.extend(0u16.to_le_bytes()); // extra
+        let extra = r.stamp.extra();
+        cd.extend((extra.len() as u16).to_le_bytes());
         cd.extend(0u16.to_le_bytes()); // comment
         cd.extend(0u16.to_le_bytes()); // disk
         cd.extend(0u16.to_le_bytes()); // internal attributes
@@ -362,6 +399,7 @@ fn write_central(file: &mut File, records: &[Record]) -> io::Result<()> {
         cd.extend(external.to_le_bytes());
         cd.extend(r.offset.to_le_bytes());
         cd.extend(&r.name);
+        cd.extend(extra);
     }
     let size = u32_of(cd.len() as u64, "the zip directory")?;
     let count = u16::try_from(records.len()).map_err(|_| io::Error::other("too many files"))?;
@@ -377,7 +415,8 @@ fn write_central(file: &mut File, records: &[Record]) -> io::Result<()> {
 }
 
 /// MS-DOS date and time (UTC; two-second resolution) of `t`, as zip stores
-/// them; times before 1980 (the format's start) become 1980-01-01.
+/// them; times before 1980 (the format's start) become 1980-01-01. Readers
+/// that know the "UT" field ([`Stamp::extra`]) show local time instead.
 fn dos_date_time(t: SystemTime) -> (u16, u16) {
     let secs = t
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -434,6 +473,8 @@ mod tests {
             let csize = u32_at(at + 20) as usize;
             let size = u32_at(at + 24) as usize;
             let nlen = u16_at(at + 28) as usize;
+            let xlen = u16_at(at + 30) as usize;
+            let clen = u16_at(at + 32) as usize;
             let external = u32_at(at + 38);
             let local = u32_at(at + 42) as usize;
             let name = String::from_utf8(bytes[at + 46..at + 46 + nlen].to_vec()).unwrap();
@@ -456,8 +497,14 @@ mod tests {
             let mut h = flate2::Crc::new();
             h.update(&data);
             assert_eq!(h.sum(), crc, "{name}");
+            // Both headers carry the same "UT" modification time.
+            let central_x = &bytes[at + 46 + nlen..at + 46 + nlen + xlen];
+            let local_x_at = local + 30 + u16_at(local + 26) as usize;
+            let local_x = &bytes[local_x_at..local_x_at + u16_at(local + 28) as usize];
+            assert_eq!(central_x, local_x, "{name}");
+            assert_eq!(&central_x[..5], &[0x55, 0x54, 5, 0, 1], "{name}");
             out.push((name, external >> 16, data));
-            at += 46 + nlen;
+            at += 46 + nlen + xlen + clen;
         }
         out
     }
@@ -614,5 +661,12 @@ mod tests {
         assert_eq!(dos_date_time(t(0)), ((1 << 5) | 1, 0));
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        // The "UT" field holds the same moment as Unix seconds.
+        let x = Stamp::of(t(1_796_315_458)).extra();
+        assert_eq!(x[..5], [0x55, 0x54, 5, 0, 1]);
+        assert_eq!(
+            u32::from_le_bytes(x[5..].try_into().unwrap()),
+            1_796_315_458
+        );
     }
 }
