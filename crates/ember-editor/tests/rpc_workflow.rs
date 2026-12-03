@@ -1676,6 +1676,10 @@ fn agent_exports_for_windows_and_macos() {
         assert_eq!(r["target"], "windows");
         assert_eq!(r["executable_bytes"], 128);
         assert!(r["identifier_assigned"].is_string(), "first export: {r}");
+        assert!(
+            r["escape"].as_str().unwrap().starts_with("Escape "),
+            "what Escape does: {r}"
+        );
         let exe = std::path::PathBuf::from(r["executable"].as_str().unwrap());
         assert!(exe.is_file());
         assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());

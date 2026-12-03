@@ -26,6 +26,14 @@
 //! uses Escape itself (`ember_runtime::pause_menu`); the game is paused
 //! while it shows. `--version` prints what kind of build the player is
 //! (`ember_runtime::build_info`).
+//!
+//! Release builds for Windows use the GUI subsystem (no console window
+//! pops up behind the game), and such programs have no standard output:
+//! `--version` and `--help` print nothing there, even from a terminal.
+//! Attaching to the parent console would need unsafe Win32 calls, which
+//! this crate avoids. The same information is in the first lines of the
+//! game's log file (`player.log` in its data folder) and in the editor's
+//! Export dialog, which reads the build marker from the file itself.
 
 // Release builds of a game must not open a console window on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -56,10 +64,9 @@ use ember_runtime::gamepad::GamepadBackend;
 use ember_runtime::hud::{UiCommand, scale_commands};
 use ember_runtime::input_map::{map_key, map_mouse_button};
 use ember_runtime::logfile;
-use ember_runtime::pause_menu::{self, MenuAction, PauseMenu};
+use ember_runtime::pause_menu::{self, MenuInput, PauseMenu, Routing};
 use ember_runtime::render::{SceneRenderer, game_camera};
 use ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET;
-use ember_runtime::simulation::load_input_actions;
 use ember_runtime::surface_recovery::{AcquireOutcome, RecoveryAction, SurfaceRecovery};
 use ember_runtime::text_input::{ImeApplier, ImeTarget, ime_request};
 use ember_runtime::window::{GpuHealth, create_window_gpu, recreate_window_surface, watch_device};
@@ -119,8 +126,6 @@ struct Player {
     last_asset_poll: Instant,
     /// The built-in pause menu (Escape), see `ember_runtime::pause_menu`.
     pause_menu: PauseMenu,
-    /// Last pointer position in logical pixels, for the pause menu.
-    pointer: Vec2,
     error: Option<anyhow::Error>,
 }
 
@@ -304,7 +309,14 @@ impl Player {
         // in the renderer (which polls by itself while drawing).
         if now.duration_since(self.last_asset_poll) >= Duration::from_millis(500) {
             self.last_asset_poll = now;
-            self.sim.poll_asset_changes();
+            let changed = self.sim.poll_asset_changes();
+            let input_actions = &self.manifest.simulation.input_actions;
+            if changed
+                .iter()
+                .any(|p| p.ends_with(".spk") || p == input_actions)
+            {
+                self.recheck_escape();
+            }
         }
         // Assets decoded by an asynchronous scene load, a budget per frame.
         if let Some(gfx) = &mut self.gfx {
@@ -318,14 +330,9 @@ impl Player {
         }
         // Script output and errors are forwarded to the `log` crate by the
         // engine log, so they appear on stderr and in the log file.
-        if self.sim.is_paused() {
-            // The pause menu is open: the game stands still, input given
-            // to it meanwhile is dropped, unpausable audio keeps playing.
-            self.sim.absorb_paused_input();
-            self.sim.idle_audio(dt);
-        } else {
-            self.sim.frame(dt);
-        }
+        // While the pause menu is open the game stands still, input given
+        // to it meanwhile is dropped and unpausable audio keeps playing.
+        pause_menu::advance(&mut self.sim, dt);
         for request in std::mem::take(&mut self.sim.state.rumble_requests) {
             self.gamepads.rumble(&request);
         }
@@ -578,55 +585,39 @@ impl Player {
         self.ime.apply(request, scale, &WindowIme(window));
     }
 
-    /// Offers an input event to the built-in pause menu first; returns
-    /// whether the menu took it. Key releases always reach the game (so
-    /// keys held when the menu opened do not stick), and so does pointer
-    /// motion.
+    /// Offers an input event to the built-in pause menu first
+    /// (`pause_menu::route_input`, which also pauses and resumes the game);
+    /// returns whether the game must not see it.
     fn pause_menu_event(&mut self, event_loop: &ActiveEventLoop, event: &WindowEvent) -> bool {
-        let open = self.pause_menu.is_open();
-        let screen = self.sim.state.screen_size;
-        let action = match event {
-            WindowEvent::KeyboardInput { event, .. } => {
-                let key = match event.physical_key {
-                    PhysicalKey::Code(code) => map_key(code),
-                    PhysicalKey::Unidentified(_) => None,
-                };
-                match (event.state, key) {
-                    (ElementState::Pressed, Some(key)) if !event.repeat => {
-                        let editing_text = ime_request(&self.sim.state).allowed;
-                        self.pause_menu.key_pressed(key, editing_text)
-                    }
-                    (ElementState::Pressed, _) if open => Some(MenuAction::None),
-                    _ => None,
-                }
-            }
+        let input = match event {
+            WindowEvent::KeyboardInput { event, .. } => match event.state {
+                ElementState::Pressed => MenuInput::KeyPressed {
+                    key: match event.physical_key {
+                        PhysicalKey::Code(code) => map_key(code),
+                        PhysicalKey::Unidentified(_) => None,
+                    },
+                    repeat: event.repeat,
+                },
+                ElementState::Released => MenuInput::KeyReleased,
+            },
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = self.sim.state.scale_factor.max(0.25);
-                self.pointer = Vec2::new(position.x as f32, position.y as f32) / scale;
-                self.pause_menu.pointer_moved(self.pointer, screen);
-                None
+                MenuInput::PointerMoved(Vec2::new(position.x as f32, position.y as f32) / scale)
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 ..
-            } => self.pause_menu.clicked(self.pointer, screen),
-            WindowEvent::MouseWheel { .. } | WindowEvent::Ime(_) if open => Some(MenuAction::None),
-            _ => None,
+            } => MenuInput::MousePressed,
+            WindowEvent::MouseInput { .. } => MenuInput::MouseReleased,
+            WindowEvent::MouseWheel { .. } | WindowEvent::Ime(_) => MenuInput::ScrollOrText,
+            _ => MenuInput::Other,
         };
-        let Some(action) = action else {
-            return false;
-        };
-        match action {
-            MenuAction::None => {}
-            MenuAction::Opened => {
-                self.sim.set_paused(true);
-                log::info!("paused (built-in pause menu)");
-            }
-            MenuAction::Resumed => {
-                self.sim.set_paused(false);
-                log::info!("resumed");
-            }
-            MenuAction::Quit => {
+        match pause_menu::route_input(&mut self.pause_menu, &mut self.sim, input) {
+            Routing::Forward => return false,
+            Routing::Swallow => {}
+            Routing::Pause => log::info!("paused (built-in pause menu)"),
+            Routing::Resume => log::info!("resumed"),
+            Routing::Quit => {
                 log::info!("quit from the pause menu");
                 event_loop.exit();
                 return true;
@@ -637,6 +628,20 @@ impl Player {
             window.request_redraw();
         }
         true
+    }
+
+    /// Decides again who handles Escape after hot reload changed a script
+    /// or the input actions (`--project` mode; bundles do not change).
+    fn recheck_escape(&mut self) {
+        let choice = pause_menu::escape_choice(
+            self.sim.state.assets.as_ref(),
+            &self.manifest.simulation.input_actions,
+            self.manifest.player.escape_menu,
+        );
+        if choice.menu != self.pause_menu.enabled() {
+            self.pause_menu.set_enabled(choice.menu);
+            log::info!("{}", choice.note);
+        }
     }
 
     /// Mirrors the script-requested cursor lock and visibility onto the
@@ -897,19 +902,15 @@ fn run(
     game_dir: Option<PathBuf>,
     session_env: &[(&'static str, String)],
 ) -> Result<()> {
-    // Who handles Escape is decided once, from what the game ships.
-    let game_escape = load_input_actions(assets.as_ref(), &manifest.simulation.input_actions)
-        .ok()
-        .and_then(|actions| pause_menu::escape_use(assets.as_ref(), &actions));
-    let escape_setting = manifest.player.escape_menu;
-    let pause_menu = PauseMenu::new(pause_menu::menu_enabled(
-        escape_setting,
-        game_escape.as_deref(),
-    ));
-    log::info!(
-        "{}",
-        pause_menu::describe_choice(escape_setting, game_escape.as_deref())
+    // Who handles Escape is decided from what the game ships (again after
+    // hot reload, see `Player::recheck_escape`).
+    let escape = pause_menu::escape_choice(
+        assets.as_ref(),
+        &manifest.simulation.input_actions,
+        manifest.player.escape_menu,
     );
+    let pause_menu = PauseMenu::new(escape.menu);
+    log::info!("{}", escape.note);
     let mut sim = Simulation::from_scene_path(
         &manifest.startup_scene,
         assets,
@@ -964,7 +965,6 @@ fn run(
         last_frame: Instant::now(),
         last_asset_poll: Instant::now(),
         pause_menu,
-        pointer: Vec2::ZERO,
         error: None,
     };
     event_loop.run_app(&mut player).context("event loop")?;

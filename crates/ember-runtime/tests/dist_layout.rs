@@ -9,11 +9,27 @@
 //! players were 240 MB when they carried debug info.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use ember_runtime::export_targets::{ExportTarget, check_player, find_player_near, sample_header};
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A Python 3.7+ interpreter, or `None` (the test then skips): none
+/// installed, too old, or the Windows Store `python3` alias (which only
+/// exits with an error).
+fn python() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|candidate| {
+        Command::new(candidate)
+            .args([
+                "-c",
+                "import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)",
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
 }
 
 /// The lines of one `[section]` of a TOML file (no nested tables needed).
@@ -41,31 +57,34 @@ fn the_dist_profile_strips_and_optimises_shipped_binaries() {
     ] {
         assert!(dist.contains(&line.to_string()), "{line} missing: {dist:?}");
     }
-    // The script builds with that profile.
+    // The script builds with that profile, in its own target folder, and
+    // runs on Python 3.7+ (no 3.10-only annotations evaluated).
     let script = std::fs::read_to_string(workspace().join("tools/build_dist.py")).unwrap();
     assert!(script.contains("PROFILE = \"dist\""));
+    assert!(script.contains("TARGET_DIR = (\"target\", \"dist-build\")"));
+    assert!(script.contains("from __future__ import annotations"));
 }
 
 #[test]
 fn the_export_code_finds_every_player_of_a_dist_folder() {
     let out = tempfile::tempdir().unwrap();
     let dist = out.path().join("ember-dist");
-    let result = std::process::Command::new("python3")
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.7+ interpreter");
+        return;
+    };
+    let output = Command::new(python)
+        .arg("-B")
         .arg(workspace().join("tools/build_dist.py"))
         .args(["--layout", "--out"])
         .arg(&dist)
-        .output();
-    let output = match result {
-        Ok(o) if o.status.success() => o,
-        Ok(o) => panic!(
-            "build_dist.py --layout failed: {}",
-            String::from_utf8_lossy(&o.stderr)
-        ),
-        Err(e) => {
-            eprintln!("skipping: python3 is not available ({e})");
-            return;
-        }
-    };
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "build_dist.py --layout failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let players = plan["players"].as_object().unwrap();
     assert!(!players.is_empty());
@@ -91,4 +110,90 @@ fn the_export_code_finds_every_player_of_a_dist_folder() {
         );
         check_player(target, &path).unwrap();
     }
+}
+
+/// Exercises `tools/build_dist.py`'s assembly with fake build output: a
+/// failed player check leaves the previous dist folder untouched, a good
+/// one replaces it, foreign folders are refused before building, and the
+/// remap flags extend the user's own rustflags.
+const ASSEMBLE_CHECK: &str = r#"
+import sys, tempfile, json
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/tools")
+import build_dist as bd
+
+ws = Path(sys.argv[1])
+with tempfile.TemporaryDirectory(dir=sys.argv[2]) as tmp:
+    tmp = Path(tmp)
+    td = tmp / "target"
+    (td / "dist").mkdir(parents=True)
+    good = b"\x7fELF" + b"\0" * 64 + b"EMBER-BUILD-INFO{version=0.1.0;profile=dist;target=x;opt=3;debuginfo=false;assertions=false;source=ab}"
+    for n in ("ember-editor", "ember-ctl"):
+        (td / "dist" / n).write_bytes(b"\x7fELF editor")
+    (td / "dist" / "ember-player").write_bytes(good)
+    out = tmp / "dist" / "ember-0.1.0-linux"
+    info = bd.assemble(ws, td, out, "linux", ["linux"], {}, "0.1.0")
+    assert (out / "dist-info.json").is_file()
+    assert info["players"]["linux"]["build"]["source"] == "ab"
+    # A debug player now: the check fails, the previous folder survives.
+    (td / "dist" / "ember-player").write_bytes(good.replace(b"assertions=false", b"assertions=true"))
+    try:
+        bd.assemble(ws, td, out, "linux", ["linux"], {}, "0.1.0")
+        raise SystemExit("expected failure")
+    except bd.DistError as e:
+        print("refused:", e)
+    assert (out / "dist-info.json").is_file(), "old dist kept"
+    assert (out / "players/linux/ember-player").read_bytes() == good
+    assert not (out.parent / ".ember-0.1.0-linux.partial").exists()
+    # Fixed again: replaced in place.
+    (td / "dist" / "ember-player").write_bytes(good.replace(b"source=ab", b"source=cd"))
+    info = bd.assemble(ws, td, out, "linux", ["linux"], {}, "0.1.0")
+    assert info["players"]["linux"]["build"]["source"] == "cd"
+    assert sorted(p.name for p in out.parent.iterdir()) == ["ember-0.1.0-linux"], list(out.parent.iterdir())
+    # A foreign folder is refused.
+    other = tmp / "mine"
+    other.mkdir(); (other / "notes.txt").write_text("x")
+    try:
+        bd.check_out(other)
+        raise SystemExit("expected refusal")
+    except bd.DistError as e:
+        print("refused:", e)
+    # A half-written folder from the old script is accepted.
+    half = tmp / "half"
+    (half / "players").mkdir(parents=True); (half / "ember-editor").write_bytes(b"x")
+    bd.check_out(half)
+    # Rustflags merging.
+    env = {"RUSTFLAGS": "-C target-cpu=native"}
+    assert bd.rustflags_setup(env, ["--remap-path-prefix=/a b=x"]) == []
+    assert env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") == ["-C", "target-cpu=native", "--remap-path-prefix=/a b=x"]
+    assert "RUSTFLAGS" not in env
+    env = {"CARGO_ENCODED_RUSTFLAGS": "-Cfoo\x1f-Cbar"}
+    bd.rustflags_setup(env, ["x"])
+    assert env["CARGO_ENCODED_RUSTFLAGS"] == "-Cfoo\x1f-Cbar\x1fx"
+    env = {}
+    cfg = bd.rustflags_setup(env, ["a", "b c"])
+    assert cfg == ["--config", 'build.rustflags=["a", "b c"]'], cfg
+    print("all ok")
+"#;
+
+#[test]
+fn the_dist_folder_is_swapped_in_only_when_complete() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.7+ interpreter");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let output = Command::new(python)
+        .args(["-B", "-c", ASSEMBLE_CHECK])
+        .arg(workspace())
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("all ok"));
 }

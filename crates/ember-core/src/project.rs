@@ -113,11 +113,13 @@ impl Default for SimulationSettings {
 /// `ember_runtime::pause_menu`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EscapeMenu {
-    /// The built-in pause menu, unless a script mentions the Escape key,
+    /// The built-in pause menu, unless a script passes the Escape key's
+    /// name to an `input.*` function, uses a binding string with Escape,
     /// defines `on_ui_cancel`, or an input action is bound to Escape.
     #[default]
     Auto,
-    /// Always the built-in pause menu; scripts never see Escape presses.
+    /// Always the built-in pause menu: scripts see Escape presses only
+    /// while a UI text field is being edited (Escape cancels the edit).
     Always,
     /// Never: Escape goes to the game like any other key.
     Off,

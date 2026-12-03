@@ -170,6 +170,7 @@ fn run(a: Args) -> Result<(), String> {
             println!("{}", ember_editor::core::export_summary(&report));
             println!("  game:   {}", report.executable.display());
             println!("  assets: {}", report.bundle.display());
+            println!("{}", report.escape);
             for note in &report.notes {
                 println!("note: {note}");
             }

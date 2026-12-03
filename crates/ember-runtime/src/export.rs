@@ -139,6 +139,10 @@ pub struct ExportReport {
     /// The save identifier this export wrote into the project manifest,
     /// when the manifest had none (see the module docs).
     pub identifier_assigned: Option<String>,
+    /// What Escape does in the exported game and why (the built-in pause
+    /// menu, or left to the game because of a named script line; see
+    /// [`crate::pause_menu::escape_choice`]).
+    pub escape: String,
 }
 
 /// Advice for sharing an export, given what could not be done on the
@@ -379,6 +383,12 @@ pub fn export_game(
     let executable_bytes = std::fs::metadata(&executable)
         .map_err(|e| io_err(&executable, e))?
         .len();
+    let escape = crate::pause_menu::escape_choice(
+        &source,
+        &manifest.simulation.input_actions,
+        manifest.player.escape_menu,
+    )
+    .note;
     let mut notes = player_details(&options.player_binary).warnings;
     notes.extend(shipping_notes(
         target,
@@ -398,6 +408,7 @@ pub fn export_game(
         signed,
         notes,
         identifier_assigned,
+        escape,
     })
 }
 
@@ -539,6 +550,34 @@ mod tests {
         )
         .unwrap();
         assert!(report.notes.is_empty(), "{:?}", report.notes);
+    }
+
+    #[test]
+    fn the_report_says_what_escape_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "Space Game").unwrap();
+        let export = |out: &str| {
+            export_game(
+                &options(proj.clone(), tmp.path().join(out), fake_player(tmp.path())),
+                |_| Vec::new(),
+            )
+            .unwrap()
+            .escape
+        };
+        let starter = export("a");
+        assert!(starter.contains("built-in pause menu"), "{starter}");
+        std::fs::create_dir_all(proj.join("scripts")).unwrap();
+        std::fs::write(
+            proj.join("scripts/pause.spk"),
+            "fn on_update(dt: float) {\n    if input.key_pressed(\"escape\") { }\n}\n",
+        )
+        .unwrap();
+        let game = export("b");
+        assert!(
+            game.contains("left to the game because scripts/pause.spk line 2"),
+            "{game}"
+        );
     }
 
     #[test]

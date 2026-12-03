@@ -834,24 +834,70 @@ pub fn open_doc(file: &str) -> Result<(), String> {
     open_external(&target)
 }
 
-/// Opens a file or URL with the desktop's default application.
+/// Opens a file, folder or URL with the desktop's default application.
 pub fn open_external(target: &str) -> Result<(), String> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
+    let os = if cfg!(windows) {
+        DesktopOs::Windows
     } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
+        DesktopOs::MacOs
     } else {
-        std::process::Command::new("xdg-open")
+        DesktopOs::Other
     };
-    cmd.arg(target)
+    let (program, args) = open_command_for(os, target);
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    spawn_detached(cmd).map_err(|e| format!("cannot open {target}: {e}"))
+}
+
+/// The desktop family [`open_command_for`] builds a command for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopOs {
+    /// Windows: Explorer.
+    Windows,
+    /// macOS: `open`.
+    MacOs,
+    /// Linux and other freedesktop systems: `xdg-open`.
+    Other,
+}
+
+/// The program and arguments that open `target` on `os`. On Windows this is
+/// `explorer.exe <target>`, never `cmd /C start`: cmd re-parses the line,
+/// so a path with `&`, `^` or `%` would run something else or be split.
+/// Explorer gets the path with backslashes (it does not accept `/`); URLs
+/// pass unchanged and open in the default browser.
+pub fn open_command_for(os: DesktopOs, target: &str) -> (&'static str, Vec<String>) {
+    match os {
+        DesktopOs::Windows => {
+            let is_url = target.contains("://");
+            let arg = if is_url {
+                target.to_string()
+            } else {
+                target.replace('/', "\\")
+            };
+            ("explorer.exe", vec![arg])
+        }
+        DesktopOs::MacOs => ("open", vec![target.to_string()]),
+        DesktopOs::Other => ("xdg-open", vec![target.to_string()]),
+    }
+}
+
+/// Starts `cmd` without its standard streams and without waiting for it;
+/// a background thread waits for it to exit so it does not linger as a
+/// zombie process.
+pub fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<()> {
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("cannot open {target}: {e}"))
+        .spawn()?;
+    std::thread::Builder::new()
+        .name("reap-child".into())
+        .spawn(move || {
+            if let Err(e) = child.wait() {
+                log::warn!("waiting for a started program failed: {e}");
+            }
+        })?;
+    Ok(())
 }
 
 /// Default export folder: next to the project (`<project>-build`), so
@@ -1759,6 +1805,38 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_paths_open_without_a_shell() {
+        let path = r"C:\Games\Tom & Jerry\build";
+        let (program, args) = open_command_for(DesktopOs::Windows, path);
+        assert_eq!(program, "explorer.exe");
+        assert_eq!(args, vec![path.to_string()], "passed as one argument");
+        let (_, args) = open_command_for(DesktopOs::Windows, "C:/Games/a&b");
+        assert_eq!(args, vec![r"C:\Games\a&b".to_string()]);
+        let url = "https://example.com/docs/a.md";
+        assert_eq!(
+            open_command_for(DesktopOs::Windows, url).1,
+            vec![url.to_string()]
+        );
+        assert_eq!(open_command_for(DesktopOs::MacOs, "/x y").0, "open");
+        assert_eq!(
+            open_command_for(DesktopOs::Other, "/x & y"),
+            ("xdg-open", vec!["/x & y".to_string()])
+        );
+    }
+
+    #[test]
+    fn detached_programs_are_reaped() {
+        // A program that exits at once (this test binary listing its
+        // tests); the reaper thread collects it.
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--list", "--exact", "no-such-test"]);
+        spawn_detached(cmd).unwrap();
+        let missing = std::process::Command::new("/nonexistent/ember-no-such-program");
+        assert!(spawn_detached(missing).is_err());
+    }
 
     #[test]
     fn shift_shortcuts_win_over_their_unshifted_twins() {

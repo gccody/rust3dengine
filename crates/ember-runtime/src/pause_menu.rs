@@ -8,21 +8,28 @@
 //! than none. So the player decides once at startup, from what the game
 //! ships ([`escape_use`]):
 //!
-//! * a script mentions the Escape key in a string (`input.key_pressed("escape")`,
-//!   `input.bind("pause", "key:Escape")`), or defines `on_ui_cancel`, or an
-//!   input action in `input.ron` is bound to Escape → the game handles
-//!   Escape and the player stays out of the way;
+//! * a script passes the Escape key's name to an `input.*` function
+//!   (`input.key_pressed("escape")`), uses a binding string with Escape
+//!   anywhere (`"key:Escape"`, as given to `input.add_binding`), or defines
+//!   `on_ui_cancel`; or an input action in `input.ron` is bound to Escape →
+//!   the game handles Escape and the player stays out of the way;
 //! * otherwise Escape opens this menu.
 //!
-//! The project manifest overrides the guess (`player: (escape_menu:
-//! Always)` or `Off`, see `ember_core::project::EscapeMenu`). While a UI
-//! text field is being edited, Escape always goes to the game (it cancels
-//! the edit).
+//! The check reads the scripts' tokens, not their behaviour: a key name
+//! built at run time or kept in a variable (`let k = "escape"` then
+//! `input.key_pressed(k)`) is not seen, and a game doing that sets the
+//! choice explicitly. The project manifest overrides the guess (`player:
+//! (escape_menu: Always)` or `Off`, see `ember_core::project::EscapeMenu`).
+//! While a UI text field is being edited, Escape always goes to the game,
+//! even with `Always` (it cancels the edit). The export report says which
+//! way it went and why ([`describe_choice`]).
 //!
 //! [`PauseMenu`] is pure state plus HUD drawing commands, so its behaviour is
-//! unit-tested here; `ember-player` feeds it keys and clicks, pauses the
-//! [`crate::Simulation`] while it is open and draws [`PauseMenu::commands`]
-//! over the game.
+//! unit-tested here. [`route_input`] and [`advance`] connect it to a
+//! [`Simulation`]: they decide which input events reach the game, pause it
+//! while the menu is open and drop what was given to it meanwhile, so
+//! `ember-player` only maps window events to [`MenuInput`] and acts on the
+//! [`Routing`].
 
 use ember_core::actions::{ActionMap, Binding, PhysicalInput};
 use ember_core::assets::AssetSource;
@@ -31,30 +38,75 @@ use ember_core::input::Key;
 use ember_core::project::EscapeMenu;
 use spark::lexer::{TokenKind, tokenize};
 
+use crate::Simulation;
 use crate::hud::{TextAlign, UiCommand};
+use crate::text_input::ime_request;
 
-/// Why a script is considered to handle Escape itself.
-pub fn script_escape_use(source: &str) -> Option<&'static str> {
+/// Where and how a script uses Escape ([`script_escape_use`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptEscapeUse {
+    /// 1-based line of the use.
+    pub line: u32,
+    /// What the script does there, e.g. ``calls `input.key_pressed("escape")` ``.
+    pub what: String,
+}
+
+/// The first place a script uses Escape: the key's name as an argument of
+/// an `input.*` call (the only functions that take key names), a binding
+/// string that includes Escape (`"key:Escape"`; that syntax means nothing
+/// else, so it counts anywhere), or an `on_ui_cancel` handler. Strings
+/// elsewhere (`print("escape the maze")`) and comments do not count.
+pub fn script_escape_use(source: &str) -> Option<ScriptEscapeUse> {
     let escape = PhysicalInput::Key(Key::Escape);
     let (tokens, _) = tokenize(source);
-    let mut previous_fn = false;
-    for token in &tokens {
+    // For each open parenthesis: the `input.*` function it calls, if any.
+    let mut calls: Vec<Option<&str>> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let line = token.span.line;
         match &token.kind {
+            TokenKind::LParen => {
+                let callee = match (i.checked_sub(3).map(|j| &tokens[j..i]))
+                    .map(|t| (&t[0].kind, &t[1].kind, &t[2].kind))
+                {
+                    Some((TokenKind::Ident(ns), TokenKind::Dot, TokenKind::Ident(f)))
+                        if ns == "input" =>
+                    {
+                        Some(f.as_str())
+                    }
+                    _ => None,
+                };
+                calls.push(callee);
+            }
+            TokenKind::RParen => {
+                calls.pop();
+            }
             TokenKind::Str(s) => {
-                if Key::from_name(s.trim()) == Some(Key::Escape) {
-                    return Some("mentions the Escape key");
+                if let Some(Some(f)) = calls.last()
+                    && Key::from_name(s.trim()) == Some(Key::Escape)
+                {
+                    return Some(ScriptEscapeUse {
+                        line,
+                        what: format!("calls `input.{f}(\"{}\")`", s.trim()),
+                    });
                 }
                 if s.contains(':') && Binding::parse(s).is_ok_and(|b| b.inputs().contains(&escape))
                 {
-                    return Some("binds an input action to Escape");
+                    return Some(ScriptEscapeUse {
+                        line,
+                        what: format!("uses the binding \"{s}\""),
+                    });
                 }
             }
-            TokenKind::Ident(name) if previous_fn && name == "on_ui_cancel" => {
-                return Some("handles `on_ui_cancel` (Escape in menus)");
+            TokenKind::Ident(name)
+                if name == "on_ui_cancel" && i > 0 && tokens[i - 1].kind == TokenKind::Fn =>
+            {
+                return Some(ScriptEscapeUse {
+                    line,
+                    what: "handles `on_ui_cancel` (Escape in menus)".into(),
+                });
             }
             _ => {}
         }
-        previous_fn = token.kind == TokenKind::Fn;
     }
     None
 }
@@ -81,8 +133,34 @@ pub fn escape_use(assets: &dyn AssetSource, actions: &ActionMap) -> Option<Strin
     scripts.sort();
     scripts.into_iter().find_map(|path| {
         let source = assets.read_string(&path).ok()?;
-        script_escape_use(&source).map(|why| format!("{path} {why}"))
+        script_escape_use(&source).map(|u| format!("{path} line {} {}", u.line, u.what))
     })
+}
+
+/// Who handles Escape in a game ([`escape_choice`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct EscapeChoice {
+    /// The built-in pause menu takes Escape.
+    pub menu: bool,
+    /// The sentence for people ([`describe_choice`]).
+    pub note: String,
+}
+
+/// Decides who handles Escape for the game in `assets`, whose input actions
+/// live at `input_actions`, under the manifest's `setting`. A malformed
+/// action map counts as empty here (the scripts are still checked; export
+/// and start-up report the error itself).
+pub fn escape_choice(
+    assets: &dyn AssetSource,
+    input_actions: &str,
+    setting: EscapeMenu,
+) -> EscapeChoice {
+    let actions = crate::simulation::load_input_actions(assets, input_actions).unwrap_or_default();
+    let game_use = escape_use(assets, &actions);
+    EscapeChoice {
+        menu: menu_enabled(setting, game_use.as_deref()),
+        note: describe_choice(setting, game_use.as_deref()),
+    }
 }
 
 /// Whether the built-in menu takes Escape, given the manifest setting and
@@ -95,20 +173,21 @@ pub fn menu_enabled(setting: EscapeMenu, game_use: Option<&str>) -> bool {
     }
 }
 
-/// A line for the log saying who handles Escape and how to change it.
+/// A sentence saying who handles Escape in the shipped game and how to
+/// change it: logged by the player and shown in export reports.
 pub fn describe_choice(setting: EscapeMenu, game_use: Option<&str>) -> String {
     match (setting, game_use) {
         (EscapeMenu::Always, _) => {
-            "Escape opens the built-in pause menu (escape_menu: Always)".into()
+            "Escape opens the built-in pause menu (Resume / Quit), as the project asks (escape_menu: Always).".into()
         }
         (EscapeMenu::Off, _) => {
-            "Escape goes to the game; no built-in pause menu (escape_menu: Off)".into()
+            "Escape goes to the game; there is no built-in pause menu (escape_menu: Off).".into()
         }
         (EscapeMenu::Auto, Some(why)) => format!(
-            "Escape is left to the game: {why} (set escape_menu: Always to use the built-in pause menu anyway)"
+            "Escape is left to the game because {why}. To use the built-in pause menu anyway, set `player: (escape_menu: Always)` in ember.project.ron."
         ),
         (EscapeMenu::Auto, None) => {
-            "Escape opens the built-in pause menu (the game does not use Escape; set escape_menu: Off to turn it off)".into()
+            "Escape opens the built-in pause menu (Resume / Quit), since the game does not use Escape. To turn it off, set `player: (escape_menu: Off)` in ember.project.ron.".into()
         }
     }
 }
@@ -207,6 +286,8 @@ pub struct PauseMenu {
     open: bool,
     selected: MenuButton,
     hovered: Option<MenuButton>,
+    /// Last pointer position, logical pixels (for clicks).
+    pointer: Vec2,
 }
 
 impl PauseMenu {
@@ -218,12 +299,19 @@ impl PauseMenu {
             open: false,
             selected: MenuButton::Resume,
             hovered: None,
+            pointer: Vec2::ZERO,
         }
     }
 
     /// Escape opens this menu.
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Changes whether Escape opens the menu (after hot reload changed the
+    /// scripts or input actions). An open menu stays open until closed.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
     }
 
     /// The menu is showing (and the game paused).
@@ -256,7 +344,9 @@ impl PauseMenu {
     /// A key was pressed (not an auto-repeat). `None`: the key belongs to
     /// the game. `Some(action)`: the menu took it. While the menu is open
     /// it takes every key: Escape resumes, Up/Down/Tab (or W/S) move the
-    /// selection, Enter/Space activate it, Q quits.
+    /// selection, Enter/Space activate it. Quitting always takes two
+    /// steps (select Quit, then confirm), so a stray key never ends the
+    /// game.
     pub fn key_pressed(&mut self, key: Key, text_input_active: bool) -> Option<MenuAction> {
         if !self.open {
             return (self.enabled && key == Key::Escape && !text_input_active).then(|| self.open());
@@ -264,7 +354,6 @@ impl PauseMenu {
         self.hovered = None;
         Some(match key {
             Key::Escape => self.activate(MenuButton::Resume),
-            Key::Q => MenuAction::Quit,
             Key::Enter | Key::Space => self.activate(self.selected),
             Key::Up | Key::Down | Key::Tab | Key::W | Key::S => {
                 self.selected = match self.selected {
@@ -280,6 +369,7 @@ impl PauseMenu {
     /// The pointer moved to `pos` (logical pixels) on a `screen`-sized
     /// window.
     pub fn pointer_moved(&mut self, pos: Vec2, screen: Vec2) {
+        self.pointer = pos;
         if self.open {
             self.hovered = MenuLayout::for_screen(screen).button_at(pos);
         }
@@ -330,7 +420,7 @@ impl PauseMenu {
                 Vec4::new(1.0, 1.0, 1.0, 1.0),
             ),
             text(
-                "Esc resumes · Q quits",
+                "Esc resumes · Enter chooses",
                 panel.pos.y + 64.0,
                 15.0,
                 Vec4::new(0.7, 0.7, 0.75, 1.0),
@@ -358,6 +448,108 @@ impl PauseMenu {
             ));
         }
         out
+    }
+
+    /// The last pointer position given to [`PauseMenu::pointer_moved`].
+    pub fn pointer(&self) -> Vec2 {
+        self.pointer
+    }
+}
+
+/// One input event as the pause menu sees it; the host maps its window
+/// events to these (see `ember-player`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MenuInput {
+    /// A key went down; `key` is `None` for keys the engine does not know.
+    KeyPressed {
+        /// The key.
+        key: Option<Key>,
+        /// An auto-repeat of a held key.
+        repeat: bool,
+    },
+    /// A key went up.
+    KeyReleased,
+    /// The pointer moved to this position (logical pixels).
+    PointerMoved(Vec2),
+    /// A mouse button went down at the last pointer position.
+    MousePressed,
+    /// A mouse button went up.
+    MouseReleased,
+    /// Wheel scrolling or IME text.
+    ScrollOrText,
+    /// Anything else (resizing, focus, redraws).
+    Other,
+}
+
+/// What the host does with an input event after [`route_input`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Routing {
+    /// Give it to the game as usual.
+    Forward,
+    /// The menu took it: drop it (redraw, the highlight may have moved).
+    Swallow,
+    /// The menu opened; the game is paused now. Drop the event.
+    Pause,
+    /// The menu closed; the game runs again. Drop the event.
+    Resume,
+    /// Quit was chosen: exit.
+    Quit,
+}
+
+/// Offers an input event to the menu and pauses or resumes `sim` to match.
+///
+/// While the menu is closed everything goes to the game except an Escape
+/// press that opens it. While open, presses, clicks, scrolling and text
+/// are the menu's; key and mouse *releases* and pointer motion still reach
+/// the game, so a key held when the menu opened is not stuck down after
+/// Resume. What does reach the paused game is turned into held state
+/// without edges by [`advance`], so nothing arrives as a press later.
+/// Pausing uses [`Simulation::set_paused`], which leaves the game's own
+/// time scale (and a pause of its own at scale 0) alone.
+pub fn route_input(menu: &mut PauseMenu, sim: &mut Simulation, input: MenuInput) -> Routing {
+    let open = menu.is_open();
+    let screen = sim.state.screen_size;
+    let action = match input {
+        MenuInput::KeyPressed {
+            key: Some(key),
+            repeat: false,
+        } => {
+            let editing_text = ime_request(&sim.state).allowed;
+            menu.key_pressed(key, editing_text)
+        }
+        MenuInput::KeyPressed { .. } | MenuInput::ScrollOrText if open => Some(MenuAction::None),
+        MenuInput::PointerMoved(pos) => {
+            menu.pointer_moved(pos, screen);
+            None
+        }
+        MenuInput::MousePressed => menu.clicked(menu.pointer(), screen),
+        _ => None,
+    };
+    match action {
+        None => Routing::Forward,
+        Some(MenuAction::None) => Routing::Swallow,
+        Some(MenuAction::Opened) => {
+            sim.set_paused(true);
+            Routing::Pause
+        }
+        Some(MenuAction::Resumed) => {
+            sim.set_paused(false);
+            Routing::Resume
+        }
+        Some(MenuAction::Quit) => Routing::Quit,
+    }
+}
+
+/// Runs one host frame of `real_dt` seconds: a normal [`Simulation::frame`],
+/// or, while the menu keeps the game paused, only absorbs the input given to
+/// it ([`Simulation::absorb_paused_input`]) and keeps unpausable audio
+/// going ([`Simulation::idle_audio`]).
+pub fn advance(sim: &mut Simulation, real_dt: f64) {
+    if sim.is_paused() {
+        sim.absorb_paused_input();
+        sim.idle_audio(real_dt);
+    } else {
+        sim.frame(real_dt);
     }
 }
 
@@ -411,8 +603,14 @@ mod tests {
         m.key_pressed(Key::Tab, false);
         assert_eq!(m.highlighted(), MenuButton::Resume);
         assert_eq!(m.key_pressed(Key::Space, false), Some(MenuAction::Resumed));
+        // Q (or any other key) never quits by itself.
         let mut m = open_menu();
-        assert_eq!(m.key_pressed(Key::Q, false), Some(MenuAction::Quit));
+        assert_eq!(m.key_pressed(Key::Q, false), Some(MenuAction::None));
+        assert!(m.is_open());
+        assert_eq!(m.highlighted(), MenuButton::Resume);
+        // Quit needs selecting, then confirming.
+        m.key_pressed(Key::S, false);
+        assert_eq!(m.key_pressed(Key::Enter, false), Some(MenuAction::Quit));
         // Reopening starts on Resume again.
         let mut m = open_menu();
         m.key_pressed(Key::Down, false);
@@ -483,7 +681,12 @@ mod tests {
             .collect();
         assert_eq!(
             texts,
-            ["Paused", "Esc resumes · Q quits", "Resume", "Quit game"]
+            [
+                "Paused",
+                "Esc resumes · Enter chooses",
+                "Resume",
+                "Quit game"
+            ]
         );
         let fill = |cmds: &[UiCommand], i: usize| match &cmds[i] {
             UiCommand::Rect { color, .. } => *color,
@@ -499,33 +702,53 @@ mod tests {
 
     #[test]
     fn scripts_that_use_escape_are_recognised() {
-        for (src, why) in [
+        for (src, line, what) in [
             (
                 "fn on_update(dt: float) { if input.key_pressed(\"escape\") { } }",
-                "mentions",
+                1,
+                "calls `input.key_pressed(\"escape\")`",
             ),
             (
-                "fn on_update(dt: float) { if input.key_down(\"Esc\") { } }",
-                "mentions",
+                "fn on_update(dt: float) {\n\n  if input.key_down( \"Esc\" ) { }\n}",
+                3,
+                "calls `input.key_down(\"Esc\")`",
             ),
             (
-                "fn on_start() { input.bind(\"pause\", \"key:Escape\") }",
-                "binds",
+                "fn on_start() {\n input.add_binding(\"pause\", \"key:Escape\")\n}",
+                2,
+                "uses the binding \"key:Escape\"",
+            ),
+            // Binding strings count anywhere (kept in a constant first).
+            (
+                "const PAUSE: str = \"key:Escape\"",
+                1,
+                "uses the binding \"key:Escape\"",
             ),
             (
-                "fn on_start() { input.bind(\"x\", \"chord:Shift+Escape\") }",
-                "binds",
+                "fn on_update(dt: float) { let b = input.pressed_binding_except([\"key:Escape\"]) }",
+                1,
+                "uses the binding",
             ),
-            ("fn on_ui_cancel(e: entity) { }", "on_ui_cancel"),
+            (
+                "// nothing\nfn on_ui_cancel(e: entity) { }",
+                2,
+                "on_ui_cancel",
+            ),
         ] {
             let found = script_escape_use(src).unwrap_or_else(|| panic!("{src}"));
-            assert!(found.contains(why), "{src}: {found}");
+            assert_eq!(found.line, line, "{src}");
+            assert!(found.what.contains(what), "{src}: {found:?}");
         }
         for src in [
             "",
             "// press escape to quit\nfn on_start() {}",
             "fn on_start() { print(\"escape the maze\") }",
-            "fn on_start() { input.bind(\"jump\", \"key:Space\") }",
+            // Key names outside `input.*` calls are just text.
+            "fn on_start() { let label = \"Esc\" }",
+            "fn on_start() { ui.set_text(e, \"Escape\") }",
+            "fn on_start() { print(str_upper(\"escape\")) }",
+            "fn on_update(dt: float) { if input.key_pressed(name(\"esc\")) { } }",
+            "fn on_start() { input.add_binding(\"jump\", \"key:Space\") }",
             "fn on_start() { let on_ui_cancel = 1 }",
             "fn on_update(dt: float) { if input.key_pressed(\"Enter\") { } }",
         ] {
@@ -550,7 +773,14 @@ mod tests {
         )
         .unwrap();
         let why = escape_use(&assets, &none).unwrap();
-        assert!(why.starts_with("scripts/pause.spk"), "{why}");
+        assert_eq!(
+            why,
+            "scripts/pause.spk line 1 calls `input.key_pressed(\"Escape\")`"
+        );
+        assert!(
+            describe_choice(EscapeMenu::Auto, Some(&why))
+                .contains("because scripts/pause.spk line 1")
+        );
         assert!(!menu_enabled(EscapeMenu::Auto, Some(&why)));
         assert!(menu_enabled(EscapeMenu::Always, Some(&why)));
         assert!(!menu_enabled(EscapeMenu::Off, None));
@@ -562,5 +792,26 @@ mod tests {
             ActionMap::from_ron("(actions: {\"pause\": (bindings: [Key(Escape)])})").unwrap();
         let why = escape_use(&FsAssetSource::new(dir.path().join("none")), &actions).unwrap();
         assert!(why.contains("`pause`"), "{why}");
+
+        // The whole decision, from the project's files.
+        let choice = escape_choice(&assets, "input.ron", EscapeMenu::Auto);
+        assert!(!choice.menu);
+        assert!(
+            choice.note.contains("scripts/pause.spk line 1"),
+            "{choice:?}"
+        );
+        std::fs::remove_file(dir.path().join("scripts/pause.spk")).unwrap();
+        assert!(escape_choice(&assets, "input.ron", EscapeMenu::Auto).menu);
+        // A broken action map counts as empty: the scripts still decide.
+        std::fs::write(dir.path().join("input.ron"), "(actions: {").unwrap();
+        assert!(escape_choice(&assets, "input.ron", EscapeMenu::Auto).menu);
+        std::fs::write(
+            dir.path().join("input.ron"),
+            "(actions: {\"back\": (bindings: [Key(Escape)])})",
+        )
+        .unwrap();
+        let choice = escape_choice(&assets, "input.ron", EscapeMenu::Auto);
+        assert!(!choice.menu && choice.note.contains("`back`"), "{choice:?}");
+        assert!(escape_choice(&assets, "input.ron", EscapeMenu::Always).menu);
     }
 }

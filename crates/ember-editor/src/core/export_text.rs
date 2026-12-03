@@ -51,6 +51,7 @@ mod tests {
             signed: false,
             notes: Vec::new(),
             identifier_assigned: None,
+            escape: String::new(),
         };
         let s = export_summary(&report);
         assert!(s.starts_with("Exported for Windows to "), "{s}");

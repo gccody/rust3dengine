@@ -8,8 +8,14 @@
 //! crate carries a small text marker, written by `build.rs`:
 //!
 //! ```text
-//! EMBER-BUILD-INFO{version=0.1.0;profile=dist;target=x86_64-pc-windows-gnu;opt=3;debuginfo=false;assertions=false}
+//! EMBER-BUILD-INFO{version=0.1.0;profile=dist;target=x86_64-pc-windows-gnu;opt=3;debuginfo=false;assertions=false;source=3f2a9c0d81e4b7a6}
 //! ```
+//!
+//! `source` is a hash of the engine sources the binary was built from (see
+//! `build.rs`): an editor and a player built from the same checkout share
+//! it whatever their profile, so the editor prefers a player built from its
+//! own sources and warns about a stale one (a player left in
+//! `target/release` while development moved on).
 //!
 //! [`read_build_info`] finds it in any player file (ELF, PE or Mach-O alike:
 //! it is plain bytes in the read-only data) and [`player_warnings`] turns
@@ -24,8 +30,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// The marker embedded in this binary (see the module docs).
+/// The marker embedded in this binary (see the module docs). It starts
+/// with [`MARKER_PREFIX`] (a test checks that).
 static BUILD_INFO: &str = concat!("EMBER-BUILD-INFO{", env!("EMBER_BUILD_INFO"), "}");
+
+/// The bytes a marker starts with. The scanner's own copy of this string
+/// ends up in binaries too (as may other lookalikes); [`find_marker`] skips
+/// every occurrence that is not followed by valid fields, so those are
+/// harmless.
+pub const MARKER_PREFIX: &str = "EMBER-BUILD-INFO{";
 
 /// The longest marker [`read_build_info`] accepts (real ones are ~130 bytes).
 pub const MAX_MARKER_LEN: usize = 512;
@@ -43,7 +56,9 @@ const CHUNK: usize = 4 << 20;
 pub struct BuildInfo {
     /// Engine version (`CARGO_PKG_VERSION`).
     pub version: String,
-    /// Cargo profile: `dev`, `release`, `dist`, ...
+    /// Cargo profile: `dev`, `release`, `dist`, ... read from cargo's
+    /// output folder, so profiles that share a folder report its name
+    /// (`cargo bench` builds report `release`, `cargo test` ones `dev`).
     pub profile: String,
     /// Rust target triple.
     pub target: String,
@@ -53,11 +68,16 @@ pub struct BuildInfo {
     pub debuginfo: bool,
     /// Compiled with debug assertions: a debug build.
     pub debug_assertions: bool,
+    /// Hash of the engine sources the binary was built from (`build.rs`);
+    /// `None` in players built before the field existed.
+    pub source: Option<String>,
 }
 
 impl BuildInfo {
     /// Parses the inside of a marker (`version=…;profile=…;…`); `None` when
-    /// a field is missing or malformed.
+    /// a required field is missing or any field is malformed. `source` is
+    /// optional (older players lack it); unknown fields are ignored so
+    /// newer players stay readable.
     pub fn parse(text: &str) -> Option<BuildInfo> {
         let mut fields = HashMap::new();
         for pair in text.split(';') {
@@ -82,6 +102,7 @@ impl BuildInfo {
             opt_level: text("opt")?,
             debuginfo: flag("debuginfo")?,
             debug_assertions: flag("assertions")?,
+            source: text("source").filter(|v| !v.is_empty()),
         })
     }
 
@@ -106,7 +127,7 @@ pub fn this_build() -> BuildInfo {
     // `black_box` keeps the marker bytes in the binary even if the
     // optimiser could see through the parse.
     let text = std::hint::black_box(BUILD_INFO);
-    text.strip_prefix(&marker_prefix())
+    text.strip_prefix(MARKER_PREFIX)
         .and_then(|t| t.strip_suffix('}'))
         .and_then(BuildInfo::parse)
         .unwrap_or_else(|| BuildInfo {
@@ -116,22 +137,16 @@ pub fn this_build() -> BuildInfo {
             opt_level: "unknown".into(),
             debuginfo: cfg!(debug_assertions),
             debug_assertions: cfg!(debug_assertions),
+            source: None,
         })
-}
-
-/// The marker's prefix, assembled at run time so the scanning code itself
-/// never contains the whole prefix as one string (only real markers do).
-fn marker_prefix() -> String {
-    ["EMBER-BUILD", "-INFO{"].concat()
 }
 
 /// Finds the first valid marker in `bytes`.
 pub fn find_marker(bytes: &[u8]) -> Option<BuildInfo> {
-    let prefix = marker_prefix();
-    let finder = memchr::memmem::Finder::new(prefix.as_bytes());
+    let finder = memchr::memmem::Finder::new(MARKER_PREFIX.as_bytes());
     finder
         .find_iter(bytes)
-        .find_map(|at| parse_marker_at(&bytes[at + prefix.len()..]))
+        .find_map(|at| parse_marker_at(&bytes[at + MARKER_PREFIX.len()..]))
 }
 
 /// Parses `fields}` at the start of `rest`.
@@ -218,13 +233,18 @@ pub fn format_size(bytes: u64) -> String {
 
 /// Plain-language warnings about shipping the player at `path` (built as
 /// `build` says, `size` bytes): a debug build, debug info, an unusually
-/// large file, or a player from another engine version than `editor`.
-/// `cargo_debug_dir` says the file sits in cargo's `debug` folder, the only
-/// hint left for players without a marker.
+/// large file, a player from another engine version than `editor`, or one
+/// built from other engine sources. `cargo_debug_dir` says the file sits
+/// in cargo's `debug` folder, the only hint left for players without a
+/// marker; `older_than_editor` says the file was modified before the
+/// editor's executable. Age alone is no problem (cargo does not rebuild a
+/// player for editor-only changes), so it only sharpens the source
+/// mismatch warning, or stands in for it when the player has no source id.
 pub fn player_warnings(
     build: Option<&BuildInfo>,
     size: u64,
     cargo_debug_dir: bool,
+    older_than_editor: bool,
     editor: &BuildInfo,
 ) -> Vec<String> {
     let mut out = Vec::new();
@@ -253,8 +273,26 @@ pub fn player_warnings(
             "This player is from Ember {} but the editor is Ember {}; the game may not start. Use the player that came with this editor.",
             b.version, editor.version
         ));
+    } else if let Some(b) = build {
+        match (&b.source, &editor.source) {
+            (Some(player), Some(ed)) if player != ed => {
+                let age = if older_than_editor { "older " } else { "other " };
+                out.push(format!(
+                    "This player was built from {age}engine sources than the editor (player {player}, editor {ed}), so the game may behave differently from Play mode. Use the player that came with this editor, or rebuild it."
+                ));
+            }
+            (None, Some(_)) if older_than_editor => out.push(
+                "This player is older than the editor and does not record which engine sources it was built from; it may be out of date. Use the player that came with this editor, or rebuild it.".to_string(),
+            ),
+            _ => {}
+        }
     }
     out
+}
+
+/// The player's `source` matches the editor's (both known and equal).
+pub fn same_sources(player: &BuildInfo, editor: &BuildInfo) -> bool {
+    player.source.is_some() && player.source == editor.source
 }
 
 #[cfg(test)]
@@ -262,10 +300,10 @@ mod tests {
     use super::*;
 
     fn marker(fields: &str) -> Vec<u8> {
-        format!("{}{fields}}}", marker_prefix()).into_bytes()
+        format!("{MARKER_PREFIX}{fields}}}").into_bytes()
     }
 
-    const FIELDS: &str = "version=1.2.3;profile=dist;target=x86_64-pc-windows-gnu;opt=3;debuginfo=false;assertions=false";
+    const FIELDS: &str = "version=1.2.3;profile=dist;target=x86_64-pc-windows-gnu;opt=3;debuginfo=false;assertions=false;source=00ff00ff00ff00ff";
 
     #[test]
     fn this_binary_carries_a_valid_marker() {
@@ -278,6 +316,10 @@ mod tests {
         );
         assert!(me.target.contains('-'), "{me:?}");
         assert_eq!(me.debug_assertions, cfg!(debug_assertions));
+        assert!(BUILD_INFO.starts_with(MARKER_PREFIX));
+        let source = me.source.clone().unwrap();
+        assert_eq!(source.len(), 16, "{me:?}");
+        assert!(source.chars().all(|c| c.is_ascii_hexdigit()), "{me:?}");
         // The test executable links this crate, so the marker is in it.
         let exe = std::env::current_exe().unwrap();
         assert_eq!(scan_file(&exe).unwrap(), Some(me.clone()));
@@ -292,6 +334,20 @@ mod tests {
         assert_eq!(b.target, "x86_64-pc-windows-gnu");
         assert!(!b.is_debug() && !b.debuginfo);
         assert_eq!(b.describe(), "release build (dist profile), Ember 1.2.3");
+        assert_eq!(b.source.as_deref(), Some("00ff00ff00ff00ff"));
+        // Markers from before the source id, and with fields from newer
+        // engines, still parse.
+        let old = BuildInfo::parse(
+            "version=1;profile=dist;target=x;opt=3;debuginfo=false;assertions=false",
+        )
+        .unwrap();
+        assert_eq!(old.source, None);
+        assert!(
+            BuildInfo::parse(
+                "version=1;profile=dist;target=x;opt=3;debuginfo=false;assertions=false;future=1"
+            )
+            .is_some()
+        );
         for bad in [
             "",
             "version=1",
@@ -313,7 +369,7 @@ mod tests {
     fn finds_markers_anywhere_and_skips_lookalikes() {
         let mut bytes = vec![0u8; 1000];
         // A bare prefix (like a search needle) and a broken marker first.
-        bytes.extend(marker_prefix().as_bytes());
+        bytes.extend(MARKER_PREFIX.as_bytes());
         bytes.extend(b"\0\0garbage");
         bytes.extend(marker("version=1;broken"));
         bytes.extend(marker(FIELDS));
@@ -321,7 +377,7 @@ mod tests {
         assert_eq!(find_marker(&bytes).unwrap().version, "1.2.3");
         assert_eq!(find_marker(b"nothing here"), None);
         // Unterminated within the length bound.
-        let mut long = marker_prefix().into_bytes();
+        let mut long = MARKER_PREFIX.as_bytes().to_vec();
         long.extend(vec![b'a'; MAX_MARKER_LEN + 10]);
         long.push(b'}');
         assert_eq!(find_marker(&long), None);
@@ -370,9 +426,9 @@ mod tests {
     fn warnings_explain_debug_players_and_versions() {
         let editor = BuildInfo::parse(FIELDS).unwrap();
         let release = editor.clone();
-        assert!(player_warnings(Some(&release), 40 << 20, false, &editor).is_empty());
+        assert!(player_warnings(Some(&release), 40 << 20, false, false, &editor).is_empty());
         // Release players are not judged by folder.
-        assert!(player_warnings(Some(&release), 40 << 20, true, &editor).is_empty());
+        assert!(player_warnings(Some(&release), 40 << 20, true, true, &editor).is_empty());
 
         let debug = BuildInfo {
             debug_assertions: true,
@@ -380,7 +436,7 @@ mod tests {
             profile: "dev".into(),
             ..editor.clone()
         };
-        let w = player_warnings(Some(&debug), 243 << 20, false, &editor);
+        let w = player_warnings(Some(&debug), 243 << 20, false, false, &editor);
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("debug build (243 MB)"), "{w:?}");
         assert!(w[0].contains("players/"), "{w:?}");
@@ -390,26 +446,57 @@ mod tests {
             profile: "release".into(),
             ..editor.clone()
         };
-        let w = player_warnings(Some(&fat_release), 200 << 20, false, &editor);
+        let w = player_warnings(Some(&fat_release), 200 << 20, false, false, &editor);
         assert!(w[0].contains("debug information"), "{w:?}");
         // Debug info that was stripped away: small file, no warning.
-        assert!(player_warnings(Some(&fat_release), 40 << 20, false, &editor).is_empty());
+        assert!(player_warnings(Some(&fat_release), 40 << 20, false, false, &editor).is_empty());
 
         // No marker: the folder and the size are all there is.
-        assert!(player_warnings(None, 200 << 20, true, &editor)[0].contains("debug folder"));
-        assert!(player_warnings(None, 200 << 20, false, &editor)[0].contains("unusually large"));
-        assert!(player_warnings(None, 30 << 20, false, &editor).is_empty());
+        assert!(player_warnings(None, 200 << 20, true, false, &editor)[0].contains("debug folder"));
+        assert!(
+            player_warnings(None, 200 << 20, false, false, &editor)[0].contains("unusually large")
+        );
+        assert!(player_warnings(None, 30 << 20, false, true, &editor).is_empty());
 
         let old = BuildInfo {
             version: "0.0.9".into(),
             ..editor.clone()
         };
-        let w = player_warnings(Some(&old), 40 << 20, false, &editor);
+        let w = player_warnings(Some(&old), 40 << 20, false, false, &editor);
         assert_eq!(w.len(), 1);
         assert!(
             w[0].contains("Ember 0.0.9") && w[0].contains("Ember 1.2.3"),
             "{w:?}"
         );
+    }
+
+    #[test]
+    fn warnings_explain_players_from_other_sources() {
+        let editor = BuildInfo::parse(FIELDS).unwrap();
+        assert!(same_sources(&editor, &editor));
+        let stale = BuildInfo {
+            source: Some("1111222233334444".into()),
+            ..editor.clone()
+        };
+        assert!(!same_sources(&stale, &editor));
+        let w = player_warnings(Some(&stale), 40 << 20, false, false, &editor);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("built from other engine sources"), "{w:?}");
+        assert!(w[0].contains("1111222233334444"), "{w:?}");
+        let w = player_warnings(Some(&stale), 40 << 20, false, true, &editor);
+        assert!(w[0].contains("from older engine sources"), "{w:?}");
+        // Same sources: an older file is fine (cargo skips unchanged
+        // players).
+        assert!(player_warnings(Some(&editor), 40 << 20, false, true, &editor).is_empty());
+        // No source id: only age can tell.
+        let unknown = BuildInfo {
+            source: None,
+            ..editor.clone()
+        };
+        assert!(!same_sources(&unknown, &editor));
+        assert!(player_warnings(Some(&unknown), 40 << 20, false, false, &editor).is_empty());
+        let w = player_warnings(Some(&unknown), 40 << 20, false, true, &editor);
+        assert!(w[0].contains("older than the editor"), "{w:?}");
     }
 
     #[test]

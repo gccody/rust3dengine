@@ -18,28 +18,39 @@ looks for them (`ember_runtime::export_targets::player_candidates`):
         dist-info.json              what was built, sizes, build markers
 
 Targets: the host system always; Windows from Linux or macOS through the
-`x86_64-pc-windows-gnu` Rust target and MinGW-w64 (the Rust target is
-added with rustup when missing; MinGW must be installed: `sudo apt install
-gcc-mingw-w64-x86-64`). macOS players need Apple's SDK and only build on a
-Mac. A target that cannot be built is skipped with the reason (or fails the
-run with --require).
+`x86_64-pc-windows-gnu` Rust target and MinGW-w64. A missing Rust target is
+added with rustup only when you agree: pass --install-targets, or answer
+the question when running in a terminal. MinGW must be installed: `sudo apt
+install gcc-mingw-w64-x86-64`. macOS players need Apple's SDK and only
+build on a Mac. A target that cannot be built is skipped with the reason
+(or fails the run with --require).
+
+Builds go to `target/dist-build` (their own cargo target folder, so they
+never invalidate the development build). The finished folder is assembled
+next to the output as a temporary sibling, checked, and only then swapped
+into place: a failed run leaves the previous dist folder untouched.
 
 Release builds embed absolute source paths of the build machine in panic
 messages; every build here runs with `--remap-path-prefix` for the
 checkout, the cargo registry and the home directory, so the shipped
-binaries carry none (crates/ember-runtime/src/crash.rs).
+binaries carry none (crates/ember-runtime/src/crash.rs). The flags are
+added to any RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS you set, or to the
+`build.rustflags` of your cargo configuration.
 
 Usage:
 
     python3 tools/build_dist.py                     # build + assemble
     python3 tools/build_dist.py --targets linux     # host player only
     python3 tools/build_dist.py --require windows   # fail if Windows can't build
+    python3 tools/build_dist.py --install-targets   # rustup target add as needed
     python3 tools/build_dist.py --out /tmp/ember    # another output folder
     python3 tools/build_dist.py --layout            # print the plan as JSON
     python3 tools/build_dist.py --dry-run           # print commands only
 
-Extra arguments after `--` go to every cargo invocation.
+Extra arguments after `--` go to every cargo invocation. Needs Python 3.7+.
 """
+
+from __future__ import annotations
 
 import json
 import os
@@ -58,6 +69,14 @@ MINGW_LINKER = "x86_64-w64-mingw32-gcc"
 INTERNAL_DOCS = {"backlog.md", "games-report.md"}
 MARKER_PREFIX = b"EMBER-BUILD-INFO{"
 DIST_INFO = "dist-info.json"
+# Player targets this script knows (macOS only builds on a Mac).
+KNOWN_TARGETS = ("linux", "windows", "macos")
+# The cargo target folder of dist builds, below the workspace.
+TARGET_DIR = ("target", "dist-build")
+
+
+class DistError(Exception):
+    """A problem to report in one plain line, without a traceback."""
 
 
 def remaps(workspace: Path, cargo_home: Path, home: Path) -> list[str]:
@@ -91,6 +110,17 @@ def player_path(out: Path, os_name: str) -> Path:
     return out / "players" / os_name / f"ember-player{exe_suffix(os_name)}"
 
 
+def parse_targets(text: str | None) -> list[str] | None:
+    """The names of a --targets/--require list; unknown names are errors."""
+    if text is None:
+        return None
+    names = [t.strip().lower() for t in text.split(",") if t.strip()]
+    unknown = [t for t in names if t not in KNOWN_TARGETS]
+    if unknown:
+        raise DistError(f"unknown target {', '.join(unknown)}: choose from {', '.join(KNOWN_TARGETS)}")
+    return names
+
+
 def planned_targets(host: str, wanted: list[str] | None) -> list[str]:
     """Player targets to build, host first: the host and, away from Windows,
     Windows by cross-compiling."""
@@ -115,8 +145,45 @@ def layout(out: Path, host: str, targets: list[str]) -> dict:
 
 def run(cmd: list[str], cwd: Path, env: dict, dry_run: bool) -> None:
     print("+ " + " ".join(shlex.quote(c) for c in cmd), flush=True)
-    if not dry_run:
+    if dry_run:
+        return
+    try:
         subprocess.run(cmd, cwd=cwd, env=env, check=True)
+    except FileNotFoundError:
+        hint = " Install Rust from https://rustup.rs and open a new terminal." if cmd[0] in ("cargo", "rustup") else ""
+        raise DistError(f"`{cmd[0]}` was not found.{hint}") from None
+    except subprocess.CalledProcessError as e:
+        raise DistError(f"`{' '.join(cmd[:3])} ...` failed (exit code {e.returncode}); see its messages above") from None
+
+
+def rustflags_setup(env: dict, flags: list[str]) -> list[str]:
+    """Adds `flags` to the rustflags cargo would use anyway and returns the
+    extra cargo arguments needed. Flags from CARGO_ENCODED_RUSTFLAGS or
+    RUSTFLAGS are kept and extended (as CARGO_ENCODED_RUSTFLAGS, which
+    allows spaces in paths); without either, the flags go in through
+    `--config build.rustflags`, which cargo merges with the rustflags of its
+    configuration files instead of replacing them. (A `target.<triple>.
+    rustflags` setting still takes precedence over `build.rustflags`, as it
+    always does in cargo.)"""
+    if env.get("CARGO_ENCODED_RUSTFLAGS"):
+        existing = [f for f in env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") if f]
+    elif env.get("RUSTFLAGS", "").strip():
+        existing = env["RUSTFLAGS"].split()
+    else:
+        return ["--config", "build.rustflags=" + json.dumps(flags)]
+    env.pop("RUSTFLAGS", None)
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(existing + flags)
+    return []
+
+
+def ask(question: str) -> bool:
+    """Asks a yes/no question when a person is at the terminal."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
 
 
 def installed_rust_targets() -> list[str] | None:
@@ -128,14 +195,18 @@ def installed_rust_targets() -> list[str] | None:
 
 
 def windows_blocker(install: bool, dry_run: bool) -> str | None:
-    """Why Windows players cannot be built here (None when they can);
-    adds the Rust target with rustup when `install` is set."""
+    """Why Windows players cannot be built here (None when they can).
+    A missing Rust target is added with rustup when `install` is set or the
+    person at the terminal agrees; never silently."""
     targets = installed_rust_targets()
     if targets is None:
         return "rustup is not available to add the x86_64-pc-windows-gnu target"
     if WINDOWS_TRIPLE not in targets:
-        if not install:
-            return f"the Rust target is missing: run `rustup target add {WINDOWS_TRIPLE}`"
+        question = (f"Windows players need the Rust target {WINDOWS_TRIPLE}. "
+                    f"Run `rustup target add {WINDOWS_TRIPLE}` now?")
+        if not (install or ask(question)):
+            return (f"the Rust target is missing: run `rustup target add {WINDOWS_TRIPLE}` "
+                    "or pass --install-targets")
         run(["rustup", "target", "add", WINDOWS_TRIPLE], Path.cwd(), dict(os.environ), dry_run)
     if not shutil.which(MINGW_LINKER):
         return ("MinGW-w64 is not installed: `sudo apt install gcc-mingw-w64-x86-64` (Debian, Ubuntu), "
@@ -203,19 +274,31 @@ def readme(version: str, host: str, targets: list[str], skipped: dict[str, str])
     return "\n".join(lines)
 
 
-def assemble(workspace: Path, target_dir: Path, out: Path, host: str, targets: list[str],
-             skipped: dict[str, str], version: str) -> dict:
-    """Copies the built binaries and docs into `out`; returns dist-info."""
-    if out.exists():
-        if not (out / DIST_INFO).is_file() and any(out.iterdir()):
-            raise SystemExit(f"{out} exists and is not an Ember dist folder; choose another --out")
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
-    plan = layout(out, host, targets)
+def is_dist_folder(path: Path) -> bool:
+    """`path` holds an Ember dist folder (finished, or one left half-written
+    by an older version of this script) that may be replaced."""
+    editor = any((path / name).is_file() for name in ("ember-editor", "ember-editor.exe"))
+    return (path / DIST_INFO).is_file() or (editor and (path / "players").is_dir())
+
+
+def check_out(out: Path) -> None:
+    """Refuses, before anything is built, an --out that exists and is not
+    an Ember dist folder (it would be replaced)."""
+    if out.is_file():
+        raise DistError(f"{out} is a file; choose another --out")
+    if out.exists() and any(out.iterdir()) and not is_dist_folder(out):
+        raise DistError(f"{out} exists and is not an Ember dist folder; choose another --out")
+
+
+def fill(stage: Path, workspace: Path, target_dir: Path, host: str, targets: list[str],
+         skipped: dict[str, str], version: str) -> dict:
+    """Copies the built binaries and docs into the empty folder `stage` and
+    checks every player; writes dist-info.json last and returns it."""
+    plan = layout(stage, host, targets)
     host_bins = target_dir / PROFILE
     sfx = exe_suffix(host)
     for name in ("ember-editor", "ember-ctl"):
-        shutil.copy2(host_bins / f"{name}{sfx}", out / f"{name}{sfx}")
+        shutil.copy2(host_bins / f"{name}{sfx}", stage / f"{name}{sfx}")
     info = {"version": version, "host": host, "profile": PROFILE, "players": {}, "skipped": skipped}
     for t in targets:
         src = host_bins if t == host else target_dir / WINDOWS_TRIPLE / PROFILE
@@ -225,28 +308,74 @@ def assemble(workspace: Path, target_dir: Path, out: Path, host: str, targets: l
         shutil.copy2(src, dst)
         found = executable_format(dst)
         if found != t:
-            raise SystemExit(f"{dst} is a {found} executable, not a {t} one")
+            raise DistError(f"{src} is a {found} executable, not a {t} one")
         marker = build_marker(dst)
         if not marker or marker.get("assertions") != "false":
-            raise SystemExit(f"{dst} is not a release build (build marker: {marker})")
-        info["players"][t] = {"path": str(dst.relative_to(out)), "bytes": dst.stat().st_size, "build": marker}
-    docs = out / "docs"
-    shutil.copytree(workspace / "docs", docs, ignore=lambda d, names: [n for n in names if n in INTERNAL_DOCS])
-    (out / "README.txt").write_text(readme(version, host, targets, skipped), encoding="utf-8")
-    info["editor_bytes"] = (out / f"ember-editor{sfx}").stat().st_size
-    (out / DIST_INFO).write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+            raise DistError(f"{src} is not a release build (build marker: {marker})")
+        info["players"][t] = {"path": dst.relative_to(stage).as_posix(), "bytes": dst.stat().st_size,
+                              "build": marker}
+    shutil.copytree(workspace / "docs", stage / "docs",
+                    ignore=lambda d, names: [n for n in names if n in INTERNAL_DOCS])
+    (stage / "README.txt").write_text(readme(version, host, targets, skipped), encoding="utf-8")
+    info["editor_bytes"] = (stage / f"ember-editor{sfx}").stat().st_size
+    # Last: a folder with dist-info.json is complete.
+    (stage / DIST_INFO).write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    return info
+
+
+def assemble(workspace: Path, target_dir: Path, out: Path, host: str, targets: list[str],
+             skipped: dict[str, str], version: str) -> dict:
+    """Builds the dist folder as a temporary sibling of `out` and swaps it
+    into place only when it is complete; until then (and if anything
+    fails) the previous `out` stays as it was."""
+    check_out(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage = out.parent / f".{out.name}.partial"
+    old = out.parent / f".{out.name}.old"
+    for leftover in (stage, old):
+        if leftover.exists():
+            shutil.rmtree(leftover)
+    stage.mkdir()
+    try:
+        info = fill(stage, workspace, target_dir, host, targets, skipped, version)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    if out.exists():
+        out.rename(old)
+    try:
+        stage.rename(out)
+    except OSError:
+        if old.exists() and not out.exists():
+            old.rename(out)
+        raise
+    if old.exists():
+        shutil.rmtree(old, ignore_errors=True)
     return info
 
 
 def main(argv: list[str]) -> int:
     extra = argv[argv.index("--") + 1:] if "--" in argv else []
     args = argv[:argv.index("--")] if "--" in argv else argv
+    flags = {"--dry-run", "--layout", "--install-targets"}
+    valued = {"--out", "--targets", "--require"}
+    i = 0
+    while i < len(args):
+        if args[i] in valued:
+            i += 2
+            continue
+        if args[i] in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        if args[i] not in flags:
+            raise DistError(f"unknown option {args[i]} (see --help)")
+        i += 1
 
     def option(name: str) -> str | None:
         if name in args:
             i = args.index(name)
             if i + 1 >= len(args):
-                raise SystemExit(f"{name} needs a value")
+                raise DistError(f"{name} needs a value")
             return args[i + 1]
         return None
 
@@ -255,19 +384,19 @@ def main(argv: list[str]) -> int:
     host = host_os()
     version = workspace_version(workspace)
     out = Path(option("--out") or workspace / "dist" / f"ember-{version}-{host}").resolve()
-    wanted = option("--targets")
-    wanted_list = [t.strip() for t in wanted.split(",")] if wanted else None
-    required = [t.strip() for t in (option("--require") or "").split(",") if t.strip()]
+    wanted_list = parse_targets(option("--targets"))
+    required = parse_targets(option("--require")) or []
     targets = planned_targets(host, wanted_list)
     if "--layout" in args:
         print(json.dumps(layout(out, host, targets), indent=2))
         return 0
     if host not in targets:
-        raise SystemExit(f"the host target ({host}) is always built; it cannot be left out")
+        raise DistError(f"the host target ({host}) is always built; it cannot be left out")
+    check_out(out)
 
     skipped: dict[str, str] = {}
     if "windows" in targets and host != "windows":
-        why = windows_blocker("--no-install" not in args, dry_run)
+        why = windows_blocker("--install-targets" in args, dry_run)
         if why:
             skipped["windows"] = why
             targets.remove("windows")
@@ -275,22 +404,18 @@ def main(argv: list[str]) -> int:
         skipped["macos"] = "macOS players can only be built on a Mac (Apple's SDK)"
     for t in required:
         if t not in targets:
-            raise SystemExit(f"required target {t} cannot be built here: {skipped.get(t, 'not a target of this machine')}")
+            raise DistError(f"required target {t} cannot be built here: "
+                            f"{skipped.get(t, 'not a target of this machine')}")
 
     home = Path.home()
     cargo_home = Path(os.environ.get("CARGO_HOME") or home / ".cargo").resolve()
     env = dict(os.environ)
-    existing = env.get("RUSTFLAGS", "").strip()
-    # Paths with spaces cannot go through RUSTFLAGS (split on whitespace);
-    # CARGO_ENCODED_RUSTFLAGS separates flags with 0x1f instead.
-    encoded = [f for f in existing.split() if f] + remaps(workspace, cargo_home, home)
-    env.pop("RUSTFLAGS", None)
-    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(encoded)
+    config = rustflags_setup(env, remaps(workspace, cargo_home, home))
     # Tells crash.rs not to embed the checkout path it would otherwise use
     # to scrub reports (nothing is left to scrub in this build).
     env["EMBER_REMAPPED_BUILD"] = "1"
-    target_dir = workspace / "target" / "dist"
-    base = ["cargo", "build", "--profile", PROFILE, "--target-dir", str(target_dir)]
+    target_dir = workspace.joinpath(*TARGET_DIR)
+    base = ["cargo", "build", "--profile", PROFILE, "--target-dir", str(target_dir)] + config
     run(base + ["-p", "ember-editor", "-p", "ember-runtime"] + extra, workspace, env, dry_run)
     if "windows" in targets and host != "windows":
         run(base + ["-p", "ember-runtime", "--bin", "ember-player", "--target", WINDOWS_TRIPLE] + extra,
@@ -309,4 +434,11 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except DistError as e:
+        print(f"build_dist: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("build_dist: interrupted", file=sys.stderr)
+        sys.exit(130)

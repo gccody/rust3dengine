@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::build_info::{BuildInfo, player_warnings, read_build_info, this_build};
+use crate::build_info::{BuildInfo, player_warnings, read_build_info, same_sources, this_build};
 
 /// An operating system a game can be exported for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -397,12 +397,34 @@ pub fn find_player(target: ExportTarget, configured: Option<&Path>) -> Option<Pa
     find_player_near(target, &editor_dir()?)
 }
 
-/// The first existing [`player_candidates`] entry for an editor in
-/// `exe_dir`.
+/// The player for an editor in `exe_dir`: among the existing
+/// [`player_candidates`], the first built from the running editor's own
+/// engine sources (see [`crate::build_info`]), otherwise the first one.
 pub fn find_player_near(target: ExportTarget, exe_dir: &Path) -> Option<PathBuf> {
-    player_candidates(target, exe_dir)
+    find_player_matching(target, exe_dir, &this_build())
+}
+
+/// [`find_player_near`] for an editor built as `editor` says. A fresh
+/// player next to a development editor beats a stale one left in
+/// `target/release`; with a single candidate no file is scanned.
+pub fn find_player_matching(
+    target: ExportTarget,
+    exe_dir: &Path,
+    editor: &BuildInfo,
+) -> Option<PathBuf> {
+    let existing: Vec<PathBuf> = player_candidates(target, exe_dir)
         .into_iter()
-        .find(|p| p.is_file())
+        .filter(|p| p.is_file())
+        .collect();
+    if existing.len() > 1 && editor.source.is_some() {
+        let matching = existing
+            .iter()
+            .find(|p| read_build_info(p).is_some_and(|b| same_sources(&b, editor)));
+        if let Some(found) = matching {
+            return Some(found.clone());
+        }
+    }
+    existing.into_iter().next()
 }
 
 /// What is installed on this machine for building players.
@@ -721,6 +743,7 @@ pub fn player_details(path: &Path) -> PlayerDetails {
         build.as_ref(),
         size_bytes,
         is_cargo_debug_build(path),
+        older_than_editor(path),
         &this_build(),
     );
     PlayerDetails {
@@ -728,6 +751,14 @@ pub fn player_details(path: &Path) -> PlayerDetails {
         size_bytes,
         warnings,
     }
+}
+
+/// The file at `path` was last modified before the running editor's
+/// executable (false when either time is unknown).
+fn older_than_editor(path: &Path) -> bool {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let editor = std::env::current_exe().ok().and_then(|exe| modified(&exe));
+    matches!((modified(path), editor), (Some(player), Some(editor)) if player < editor)
 }
 
 /// The step that tells where a packaged editor looks for players, for the
@@ -1306,6 +1337,62 @@ pub(crate) mod tests {
         assert!(
             none.guidance.unwrap().steps[0].contains("players"),
             "the first step names the shipped folder"
+        );
+    }
+
+    #[test]
+    fn players_built_from_the_editors_sources_win() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target");
+        let debug = target_dir.join("debug");
+        let release = target_dir.join("release");
+        for d in [&debug, &release] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join(".cargo-lock"), b"").unwrap();
+        }
+        let Some(host) = ExportTarget::host() else {
+            return;
+        };
+        let file = host.player_file_name();
+        let editor = this_build();
+        let with_source = |source: &str| {
+            let mut bytes = fake_binary(host.binary_format());
+            bytes.extend(
+                format!(
+                    "{}version={};profile=x;target=x;opt=3;debuginfo=false;assertions=false;source={source}}}",
+                    crate::build_info::MARKER_PREFIX,
+                    editor.version
+                )
+                .as_bytes(),
+            );
+            bytes
+        };
+        let mine = editor.source.clone().unwrap();
+        // A stale release player and a fresh one next to the editor.
+        std::fs::write(release.join(&file), with_source("0000000000000000")).unwrap();
+        std::fs::write(debug.join(&file), with_source(&mine)).unwrap();
+        assert_eq!(
+            find_player_matching(host, &debug, &editor),
+            Some(debug.join(&file))
+        );
+        let stale = player_details(&release.join(&file));
+        assert!(
+            stale.warnings.iter().any(|w| w.contains("engine sources")),
+            "{:?}",
+            stale.warnings
+        );
+        // Both fresh: the usual order (release first).
+        std::fs::write(release.join(&file), with_source(&mine)).unwrap();
+        assert_eq!(
+            find_player_matching(host, &debug, &editor),
+            Some(release.join(&file))
+        );
+        // Neither matches: the usual order too.
+        std::fs::write(release.join(&file), with_source("1")).unwrap();
+        std::fs::write(debug.join(&file), with_source("2")).unwrap();
+        assert_eq!(
+            find_player_matching(host, &debug, &editor),
+            Some(release.join(&file))
         );
     }
 

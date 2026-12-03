@@ -51,7 +51,8 @@ pub struct ExportOutcome {
     pub executable: PathBuf,
     /// The game runs on this computer (exported for its system).
     pub playable_here: bool,
-    /// Good to know, nothing to do (a newly fixed save name).
+    /// Good to know, nothing to do (a newly fixed save name, what Escape
+    /// does in the game).
     pub info: Vec<String>,
     /// Things to act on before sharing: player warnings, signing and
     /// permission advice.
@@ -70,6 +71,7 @@ impl ExportOutcome {
                 .identifier_assigned
                 .iter()
                 .map(|id| identifier_message(id))
+                .chain(std::iter::once(report.escape.clone()))
                 .collect(),
             notes: report.notes.clone(),
         }
@@ -290,18 +292,23 @@ fn warning_line(u: &mut Ui, text: &str) {
 }
 
 /// Starts the exported game (this computer's system only), from its own
-/// folder so it finds its `.pak`.
+/// folder so it finds its `.pak`; the editor does not wait for it.
 fn play_exported(executable: &Path) -> Result<(), String> {
-    let mut cmd = std::process::Command::new(executable);
+    let fail = |e: std::io::Error| format!("cannot start {}: {e}", executable.display());
+    super::commands::spawn_detached(play_command(executable).map_err(fail)?).map_err(fail)
+}
+
+/// The command that plays the game at `executable`. The path is made
+/// absolute first: the game runs from its own folder, so a relative path
+/// (an output folder typed as `build`) would otherwise be looked up from
+/// there and not be found.
+fn play_command(executable: &Path) -> std::io::Result<std::process::Command> {
+    let executable = std::path::absolute(executable)?;
+    let mut cmd = std::process::Command::new(&executable);
     if let Some(dir) = executable.parent() {
         cmd.current_dir(dir);
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("cannot start {}: {e}", executable.display()))
+    Ok(cmd)
 }
 
 /// What the result page asked for.
@@ -528,6 +535,16 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
 mod tests {
     use super::*;
 
+    #[test]
+    fn games_start_from_an_absolute_path_in_their_folder() {
+        let cwd = std::env::current_dir().unwrap();
+        let cmd = play_command(Path::new("build/space-game")).unwrap();
+        let program = Path::new(cmd.get_program());
+        assert!(program.is_absolute(), "{}", program.display());
+        assert_eq!(program, cwd.join("build/space-game"));
+        assert_eq!(cmd.get_current_dir(), Some(cwd.join("build").as_path()));
+    }
+
     fn pe() -> Vec<u8> {
         export_targets::sample_header(export_targets::BinaryFormat::Pe)
     }
@@ -749,6 +766,7 @@ mod tests {
             signed: false,
             notes: vec!["a note".into()],
             identifier_assigned: Some("space-game".into()),
+            escape: "Escape opens the built-in pause menu.".into(),
         }
     }
 
@@ -766,8 +784,9 @@ mod tests {
             "{}",
             r.summary
         );
-        assert_eq!(r.info.len(), 1);
+        assert_eq!(r.info.len(), 2);
         assert!(r.info[0].contains("\"space-game\""), "{:?}", r.info);
+        assert!(r.info[1].contains("pause menu"), "{:?}", r.info);
         assert_eq!(r.notes, vec!["a note".to_string()]);
         assert_eq!(
             r.playable_here,

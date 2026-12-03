@@ -328,7 +328,10 @@ optimisation, no debug information, stripped) is about 25 MB; a debug build
 of the same player is about 233 MB and much slower. Every player records
 how it was built, and the dialog (like `ember-editor export` and the
 `export.game` RPC) warns before shipping a debug player, says how big it
-is and where to get a release one.
+is and where to get a release one. It also records which engine sources it
+was built from: when several players are around, the one built from the
+same sources as the editor wins, and a stale one (say, an old
+`target/release` build) gets a warning.
 
 When the export is done the dialog shows where the game is, its size and
 anything left to do, with **Open Folder** and, for the system the editor
@@ -338,9 +341,13 @@ runs on, **Play**. From the command line:
 **Escape in your game.** Exported games pause on Escape with a small
 Resume / Quit menu, so players can always leave, unless your scripts use
 Escape themselves (for example `input.key_pressed("escape")` for your own
-pause menu); then Escape is yours. To decide yourself, add
+pause menu); then Escape is yours. The export result says which it is and
+why (for example "left to the game because scripts/pause.spk line 12 calls
+`input.key_pressed("escape")`"). Only literal key names are detected: if
+your script builds the name at run time, decide yourself by adding
 `player: (escape_menu: Off)` (Escape always goes to your scripts) or
-`player: (escape_menu: Always)` to `ember.project.ron`.
+`player: (escape_menu: Always)` to `ember.project.ron`. Quitting from the
+menu takes two steps (select **Quit game**, then Enter or a click).
 
 After exporting, the editor's console lists anything left to do before you
 share the game:

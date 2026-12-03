@@ -30,7 +30,10 @@ file.
   unless built on a Mac. Packages are built for the host OS only (no
   Windows-hosted editor package cross-built from Linux). Stripped `dist`
   players have no symbol names, so crash-report backtraces show addresses
-  (the panic message and source location remain).
+  (the panic message and source location remain). `ember-player --version`
+  prints nothing on Windows release builds (GUI subsystem, no console;
+  attaching to the parent console needs unsafe Win32 calls); the log file
+  and the export dialog show the build instead.
 * **Game UI tools:** handles inside rotated parents or on tilted
   world-space canvases (today those elements are edited in the inspector);
   the navmesh fill overlay is drawn without depth and tints walls in front
