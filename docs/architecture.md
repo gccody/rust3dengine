@@ -117,7 +117,10 @@ it, it applies rumble and window requests (`state.rumble_requests`,
 
 `InputState` (ember-core) holds keyboard, mouse, gamepad (up to 8 pads with
 stable ids) and typed-text state. Window and gamepad events from winit and
-gilrs (`gamepad::GamepadBackend`, player only), simulated input from the RPC
+gilrs (`gamepad::GamepadBackend`, player and editor play mode; devices that
+are keyboards, mice or "System/Consumer Control" HID interfaces, or that have
+no stick, d-pad or face buttons, are logged and ignored instead of becoming a
+pad), simulated input from the RPC
 server and test code all use the same API. Edges are recorded in two layers
 consumed at different rates: the frame layer (cleared after `on_update`) and
 the fixed-step layer (cleared after each fixed step), so every press is seen
@@ -446,6 +449,22 @@ instances) keep their parameters. Moves made by snapping turn the local
 rotation (`snapping::turned_local_rotation`) instead of rebuilding it from
 a decomposed world matrix, so mirrored objects and children of
 non-uniformly scaled parents keep their orientation.
+
+**Import and materials.** `EditorCore::import_files` (File → Import, files
+dropped on the window, `asset.import`) copies outside files into the
+project; a `.gltf` brings the buffers and images it references (unsafe URIs
+are skipped). Models keep *import settings* next to them
+(`<model>.import.ron`: scale, up axis, extracted materials), which every
+later placement applies to the instance root and its primitives; they move
+and are deleted with the model and are hidden in the asset browser.
+Extraction writes a model's materials as `.material.ron` assets (embedded
+textures as PNG files) and assigns them as per-primitive `material_slots`.
+`EditorCore::effective_materials` resolves what each primitive renders with
+by the renderer's rules (`lookdev::layer_material`), so the inspector shows
+effective values instead of inline fields that do not apply. Asset
+thumbnails and the material preview sphere are rendered by a separate
+offscreen `SceneRenderer` in the GUI (`gui::previews`, one per frame,
+cached by the modification times of the asset and its dependencies).
 
 ## Ownership & borrowing model
 

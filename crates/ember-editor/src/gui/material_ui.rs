@@ -1,0 +1,951 @@
+//! The material part of the inspector: a mesh renderer's material section and the editor
+//! of a `.material.ron` asset with its preview sphere.
+//!
+//! Users kept editing inline material fields that did nothing (a material asset or the
+//! model's own material applied instead), lost a model's textures the moment they ticked
+//! Override to change one value, and could not see what a mesh really renders with. So the
+//! section is built around the material that *applies* ([`EditorCore::effective_materials`],
+//! the renderer's own rules):
+//!
+//! * where each primitive's material comes from (slot asset, material asset, the model, or
+//!   the inline values) and its effective values, read-only, after overrides and tint;
+//! * per-primitive material slots of glTF models, and "Extract materials", which turns the
+//!   model's materials into assets that keep their textures and assigns them;
+//! * per-parameter overrides layered on whatever material applies (textures stay);
+//! * the tint the inline values add on top of an asset or model material;
+//! * the full inline editor only where the inline material is what renders.
+//!
+//! Operations that change files or several entities are returned as [`MaterialRequest`]s
+//! and run by the inspector after its frame, like its other helper actions.
+
+use std::time::SystemTime;
+
+use egui::{RichText, Ui};
+use ember_runtime::core::assets::AssetSource;
+use ember_runtime::core::glam::{Vec2, Vec3};
+use ember_runtime::core::lookdev::{MaterialOverrides, UvTransform};
+use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
+
+use super::field_hints::MATERIAL_EXT;
+use super::icons;
+use super::previews::INSPECTOR_SIZE;
+use super::reflect::{self, FieldCtx};
+use super::state::UiState;
+use super::theme::PALETTE;
+use super::widgets::{self, row, row_with_tip};
+use crate::core::{EditorCore, EffectiveMaterial, MaterialSource};
+
+/// An operation the material section asks the inspector to run after the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MaterialRequest {
+    /// Extract a model's materials and assign them to these mesh entities.
+    Extract {
+        /// The glTF model.
+        model: String,
+        /// The entities to assign the extracted materials to (the model instance).
+        ids: Vec<EntityId>,
+    },
+    /// Show a material asset in the inspector.
+    EditAsset(String),
+}
+
+/// Extracts a model's materials and assigns them to `only` (or every instance in the
+/// scene), reporting the result and selecting the first material in the Assets panel.
+pub fn extract_materials(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    model: &str,
+    only: Option<&[EntityId]>,
+) {
+    let r = core.extract_and_assign_materials(model, None, false, only);
+    if let Some((out, _)) = ui.report(r, |(out, assigned)| {
+        format!(
+            "Extracted {} material(s) and {} texture(s); {} mesh(es) use them",
+            out.materials.len(),
+            out.textures.len(),
+            assigned.len()
+        )
+    }) && let Some(first) = out.materials.first()
+    {
+        super::assets::refresh(core, ui, true);
+        ui.assets.selected = Some(first.clone());
+    }
+}
+
+/// Human name of a material source.
+pub fn source_label(source: MaterialSource) -> &'static str {
+    match source {
+        MaterialSource::Slot => "Slot material",
+        MaterialSource::Asset => "Material asset",
+        MaterialSource::Inline => "Inline values",
+        MaterialSource::Model => "The model's material",
+    }
+}
+
+/// The material section of a mesh renderer. Returns true when `mr` changed.
+pub fn mesh_section(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    mr: &mut MeshRenderer,
+    ctx: &mut FieldCtx<'_>,
+    requests: &mut Vec<MaterialRequest>,
+) -> bool {
+    let mut c = false;
+    u.add_space(4.0);
+    u.label(RichText::new(format!("{}  Material", icons::PALETTE)).color(PALETTE.text_dim));
+    c |= super::render_tools::material_asset_row(u, id, mr, ctx);
+    let model = match &mr.mesh {
+        MeshSource::Gltf { path, node } => Some((path.clone(), *node)),
+        _ => None,
+    };
+    if let Some((path, node)) = &model {
+        c |= slot_rows(u, core, id, mr, path, *node, ctx, requests);
+        if mr.material_asset.is_none() {
+            c |= row_with_tip(
+                u,
+                "Replace",
+                Some(
+                    "Off: the model's own materials (textures, colours) are used and the values below tint them. On: the inline values below replace the model's materials (primitives without a slot material).",
+                ),
+                |u| u.checkbox(&mut mr.material.override_asset, "").changed(),
+            );
+        }
+    }
+    let effective = core.effective_materials(id).unwrap_or_default();
+    for w in effective.iter().filter_map(|e| e.warning.as_deref()) {
+        u.label(RichText::new(format!("{}  {w}", icons::WARNING)).color(PALETTE.warning));
+    }
+    let any_inline =
+        effective.is_empty() || effective.iter().any(|e| e.source == MaterialSource::Inline);
+    let layered: Vec<&EffectiveMaterial> = effective
+        .iter()
+        .filter(|e| e.source != MaterialSource::Inline)
+        .collect();
+    if !layered.is_empty() {
+        effective_view(u, id, &effective, &mr.material_overrides, requests);
+        if !any_inline {
+            c |= tint_rows(u, id, &mut mr.material);
+        }
+    }
+    let base = effective.first().map(|e| e.material.clone());
+    c |= overrides_section(
+        u,
+        id.0,
+        &mut mr.material_overrides,
+        base.as_ref().unwrap_or(&mr.material),
+    );
+    if any_inline {
+        if !layered.is_empty() {
+            widgets::hint(
+                u,
+                "Inline values: they draw the primitives listed as inline above and tint the others.",
+            );
+        }
+        c |= material_fields(u, id.0, &mut mr.material, ctx);
+    }
+    c
+}
+
+/// Per-primitive material slots of a glTF mesh, and the extraction button.
+#[allow(clippy::too_many_arguments)]
+fn slot_rows(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    mr: &mut MeshRenderer,
+    model: &str,
+    node: usize,
+    ctx: &mut FieldCtx<'_>,
+    requests: &mut Vec<MaterialRequest>,
+) -> bool {
+    let info = match core.model_materials(model) {
+        Ok(info) => info,
+        Err(e) => {
+            widgets::hint(u, &format!("The model's materials cannot be read: {e}"));
+            return false;
+        }
+    };
+    let prims = info.nodes.get(node).cloned().unwrap_or_default();
+    let mut c = false;
+    if !prims.is_empty() {
+        let mut slots: Vec<Option<String>> = (0..prims.len())
+            .map(|i| mr.material_slots.get(i).cloned().flatten())
+            .collect();
+        let assigned = slots.iter().filter(|s| s.is_some()).count();
+        egui::CollapsingHeader::new(
+            RichText::new(format!(
+                "{}  Material slots ({assigned}/{})",
+                icons::STACK,
+                prims.len()
+            ))
+            .color(PALETTE.text_dim),
+        )
+        .id_salt(("material_slots", id.0))
+        .default_open(assigned > 0)
+        .show(u, |u| {
+            for (i, gltf) in prims.iter().enumerate() {
+                let name = gltf
+                    .and_then(|g| info.names.get(g).cloned())
+                    .unwrap_or_else(|| "default material".into());
+                let tip = format!(
+                    "Primitive {i} (glTF material \"{name}\"). A material asset here replaces the model's material for this primitive only; empty uses the model's (or the asset above)."
+                );
+                if row_with_tip(u, &name, Some(&tip), |u| {
+                    reflect::asset_field(
+                        u,
+                        ("material_slot", id.0, i),
+                        &mut slots[i],
+                        &[MATERIAL_EXT],
+                        ctx,
+                    )
+                }) {
+                    c = true;
+                }
+            }
+        });
+        if c {
+            mr.material_slots = compact_slots(slots);
+        }
+    }
+    u.horizontal(|u| {
+        if u.button(format!("{}  Extract materials", icons::EXPORT))
+            .on_hover_text(
+                "Write this model's materials as .material.ron assets (textures as PNG files next to the model) and use them on this instance. Edit the assets to change the look; models placed later get them too.",
+            )
+            .clicked()
+        {
+            let mut ids = core.model_instance_meshes(id);
+            if ids.is_empty() {
+                ids.push(id);
+            }
+            requests.push(MaterialRequest::Extract {
+                model: model.to_string(),
+                ids,
+            });
+        }
+    });
+    c
+}
+
+/// Slots without trailing empty entries (an all-empty list is stored as none).
+pub fn compact_slots(mut slots: Vec<Option<String>>) -> Vec<Option<String>> {
+    for s in &mut slots {
+        if s.as_deref().is_some_and(str::is_empty) {
+            *s = None;
+        }
+    }
+    while slots.last().is_some_and(Option::is_none) {
+        slots.pop();
+    }
+    slots
+}
+
+/// The effective values of each primitive, read-only.
+fn effective_view(
+    u: &mut Ui,
+    id: EntityId,
+    effective: &[EffectiveMaterial],
+    overrides: &MaterialOverrides,
+    requests: &mut Vec<MaterialRequest>,
+) {
+    let many = effective.len() > 1;
+    for (i, e) in effective.iter().enumerate() {
+        let title = if many {
+            format!("{}  {i}: {}", source_icon(e.source), short_label(e))
+        } else {
+            format!("{}  {}", source_icon(e.source), short_label(e))
+        };
+        egui::CollapsingHeader::new(RichText::new(title).color(PALETTE.text_dim))
+            .id_salt(("effective_material", id.0, i))
+            .default_open(!many || i == 0)
+            .show(u, |u| {
+                row(u, "Source", |u| {
+                    u.label(RichText::new(source_label(e.source)).color(PALETTE.text_faint));
+                    if matches!(e.source, MaterialSource::Slot | MaterialSource::Asset)
+                        && u.small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
+                            .on_hover_text(format!("Edit {}", e.label))
+                            .clicked()
+                    {
+                        requests.push(MaterialRequest::EditAsset(e.label.clone()));
+                    }
+                });
+                if e.source == MaterialSource::Inline {
+                    widgets::hint(u, "Drawn with the inline values below.");
+                    return;
+                }
+                values_view(u, &e.material, overrides);
+            });
+    }
+}
+
+fn source_icon(source: MaterialSource) -> &'static str {
+    match source {
+        MaterialSource::Slot | MaterialSource::Asset => icons::PALETTE,
+        MaterialSource::Inline => icons::SLIDERS_HORIZONTAL,
+        MaterialSource::Model => icons::CUBE_TRANSPARENT,
+    }
+}
+
+fn short_label(e: &EffectiveMaterial) -> String {
+    match e.source {
+        MaterialSource::Inline => "Inline values".into(),
+        _ => e.label.rsplit('/').next().unwrap_or(&e.label).to_string(),
+    }
+}
+
+/// A linear colour as a swatch and hex value.
+fn swatch(u: &mut Ui, c: Vec3, alpha: f32) {
+    let shown = egui::Color32::from(egui::Rgba::from_rgba_unmultiplied(
+        c.x.clamp(0.0, 1.0),
+        c.y.clamp(0.0, 1.0),
+        c.z.clamp(0.0, 1.0),
+        alpha.clamp(0.0, 1.0),
+    ));
+    let (rect, _) = u.allocate_exact_size(egui::vec2(28.0, 14.0), egui::Sense::hover());
+    u.painter().rect_filled(rect, 3.0, shown);
+    u.painter().rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0, PALETTE.border),
+        egui::StrokeKind::Inside,
+    );
+    u.label(
+        RichText::new(widgets::hex_in(c, widgets::ColorSpace::Linear))
+            .monospace()
+            .color(PALETTE.text_faint),
+    );
+}
+
+/// Read-only rows of a material's values; overridden ones are marked.
+fn values_view(u: &mut Ui, m: &Material, o: &MaterialOverrides) {
+    let mark = |u: &mut Ui, on: bool| {
+        if on {
+            u.label(RichText::new("override").small().color(PALETTE.accent));
+        }
+    };
+    row(u, "Base color", |u| {
+        swatch(u, m.base_color.truncate(), m.base_color.w)
+    });
+    row(u, "Metallic", |u| {
+        u.label(RichText::new(format!("{:.2}", m.metallic)).color(PALETTE.text_faint));
+        mark(u, o.metallic.is_some());
+    });
+    row(u, "Roughness", |u| {
+        u.label(RichText::new(format!("{:.2}", m.roughness)).color(PALETTE.text_faint));
+        mark(u, o.roughness.is_some());
+    });
+    if m.emissive != Vec3::ZERO || o.emissive.is_some() {
+        row(u, "Emissive", |u| {
+            swatch(u, m.emissive, 1.0);
+            u.label(
+                RichText::new(format!("× {:.2}", m.emissive_strength)).color(PALETTE.text_faint),
+            );
+            mark(u, o.emissive.is_some() || o.emissive_strength.is_some());
+        });
+    }
+    let textures = [
+        ("Base color map", &m.base_color_texture),
+        ("Metal / rough map", &m.metallic_roughness_texture),
+        ("Normal map", &m.normal_texture),
+        ("Occlusion map", &m.occlusion_texture),
+        ("Emissive map", &m.emissive_texture),
+    ];
+    for (label, t) in textures {
+        if let Some(t) = t {
+            row(u, label, |u| {
+                u.label(
+                    RichText::new(format!(
+                        "{}  {}",
+                        icons::IMAGE,
+                        t.rsplit('/').next().unwrap_or(t)
+                    ))
+                    .color(PALETTE.text_faint),
+                )
+                .on_hover_text(t.as_str());
+            });
+        }
+    }
+    let alpha = match m.alpha_mode {
+        AlphaMode::Opaque => "Opaque".to_string(),
+        AlphaMode::Mask(c) => format!("Cutout at {c:.2}"),
+        AlphaMode::Blend => "Transparent".to_string(),
+    };
+    row(u, "Transparency", |u| {
+        u.label(RichText::new(alpha).color(PALETTE.text_faint))
+    });
+}
+
+/// The inline values that layer on an asset or model material: colour tint, added glow
+/// and transparency.
+fn tint_rows(u: &mut Ui, id: EntityId, m: &mut Material) -> bool {
+    let mut c = false;
+    widgets::hint(
+        u,
+        "Tint multiplies the material's base colour (white keeps it); glow adds to its emission.",
+    );
+    c |= widgets::color4_row(u, "Tint", &mut m.base_color);
+    c |= widgets::color3_row(u, "Add glow", &mut m.emissive);
+    c |= row_with_tip(
+        u,
+        "Glow strength",
+        Some("Strength of the added glow; values above 1 bloom."),
+        |u| widgets::drag_f32(u, &mut m.emissive_strength, 0.05, 0.0..=1000.0).changed(),
+    );
+    c |= alpha_rows(u, id.0, m);
+    c
+}
+
+/// An optional number: a checkbox turns the override on (starting from `current`), the
+/// value is edited while it is on, and `current` is shown faintly while it is off.
+fn optional_number(
+    u: &mut Ui,
+    label: &str,
+    tip: &str,
+    value: &mut Option<f32>,
+    current: f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    row_with_tip(u, label, Some(tip), |u| {
+        let mut on = value.is_some();
+        let mut changed = false;
+        if u.checkbox(&mut on, "").changed() {
+            *value = on.then_some(current);
+            changed = true;
+        }
+        match value {
+            Some(v) => {
+                u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
+                changed |= u.add(egui::Slider::new(v, range).max_decimals(2)).changed();
+            }
+            None => {
+                u.label(RichText::new(format!("{current:.2}")).color(PALETTE.text_faint));
+            }
+        }
+        changed
+    })
+}
+
+/// Per-parameter overrides layered on the material that applies. `base` provides the
+/// starting values when an override is turned on.
+pub fn overrides_section(
+    u: &mut Ui,
+    salt: u64,
+    o: &mut MaterialOverrides,
+    base: &Material,
+) -> bool {
+    let mut c = false;
+    let n = o.count();
+    egui::CollapsingHeader::new(
+        RichText::new(format!("{}  Overrides ({n})", icons::SLIDERS_HORIZONTAL))
+            .color(PALETTE.text_dim),
+    )
+    .id_salt(("material_overrides", salt))
+    .default_open(n > 0)
+    .show(u, |u| {
+        widgets::hint(
+            u,
+            "Replace single values of the material that applies; its textures stay.",
+        );
+        c |= optional_number(
+            u,
+            "Metallic",
+            "0 = plastic, wood, stone… 1 = bare metal. Multiplies a metal/rough map.",
+            &mut o.metallic,
+            base.metallic,
+            0.0..=1.0,
+        );
+        c |= optional_number(
+            u,
+            "Roughness",
+            "0 = mirror-smooth, 1 = fully matte. Multiplies a metal/rough map.",
+            &mut o.roughness,
+            base.roughness,
+            0.0..=1.0,
+        );
+        c |= row_with_tip(
+            u,
+            "Emissive",
+            Some("Replaces the emission colour (multiplies an emissive map)."),
+            |u| {
+                let mut on = o.emissive.is_some();
+                let changed = u.checkbox(&mut on, "").changed();
+                if changed {
+                    o.emissive = on.then_some(base.emissive);
+                }
+                changed
+            },
+        );
+        if let Some(e) = &mut o.emissive {
+            c |= widgets::color3_row(u, "   colour", e);
+        }
+        c |= optional_number(
+            u,
+            "Glow strength",
+            "Emission multiplier; values above 1 bloom.",
+            &mut o.emissive_strength,
+            base.emissive_strength,
+            0.0..=100.0,
+        );
+        c |= optional_number(
+            u,
+            "Normal strength",
+            "Strength of the normal map's bumps (0 = flat).",
+            &mut o.normal_scale,
+            base.normal_scale,
+            0.0..=4.0,
+        );
+        c |= optional_number(
+            u,
+            "Occlusion",
+            "How much the occlusion map darkens crevices.",
+            &mut o.occlusion_strength,
+            base.occlusion_strength,
+            0.0..=1.0,
+        );
+        c |= row_with_tip(
+            u,
+            "UV transform",
+            Some("Replaces the texture tiling, offset and rotation."),
+            |u| {
+                let mut on = o.uv_transform.is_some();
+                let changed = u.checkbox(&mut on, "").changed();
+                if changed {
+                    o.uv_transform = on.then_some(base.uv_transform);
+                }
+                changed
+            },
+        );
+        if let Some(t) = &mut o.uv_transform {
+            c |= uv_rows(u, t);
+        }
+    });
+    c
+}
+
+fn vec2_row(u: &mut Ui, label: &str, v: &mut Vec2, speed: f64) -> bool {
+    row(u, label, |u| {
+        let a = widgets::drag_f32(u, &mut v.x, speed, -1000.0..=1000.0).changed();
+        let b = widgets::drag_f32(u, &mut v.y, speed, -1000.0..=1000.0).changed();
+        a || b
+    })
+}
+
+fn uv_rows(u: &mut Ui, t: &mut UvTransform) -> bool {
+    let mut c = vec2_row(u, "   tiling", &mut t.scale, 0.01);
+    c |= vec2_row(u, "   offset", &mut t.offset, 0.01);
+    c |= row(u, "   rotation", |u| {
+        widgets::drag_f32(u, &mut t.rotation, 0.5, -360.0..=360.0).changed()
+    });
+    c
+}
+
+/// Transparency mode (and cutoff) rows.
+fn alpha_rows(u: &mut Ui, salt: u64, m: &mut Material) -> bool {
+    let mut c = false;
+    let names = ["Opaque", "Cutout (alpha test)", "Transparent (blend)"];
+    let current = match m.alpha_mode {
+        AlphaMode::Opaque => 0,
+        AlphaMode::Mask(_) => 1,
+        AlphaMode::Blend => 2,
+    };
+    let mut sel = current;
+    if widgets::combo_row(u, "Transparency", ("alpha", salt), &mut sel, &names) && sel != current {
+        m.alpha_mode = match sel {
+            0 => AlphaMode::Opaque,
+            1 => AlphaMode::Mask(AlphaMode::DEFAULT_CUTOFF),
+            _ => AlphaMode::Blend,
+        };
+        c = true;
+    }
+    if let AlphaMode::Mask(cutoff) = &mut m.alpha_mode {
+        c |= widgets::slider_row(u, "Alpha cutoff", cutoff, 0.0..=1.0);
+    }
+    c
+}
+
+/// The full material editor (inline materials and material assets). `salt` keeps widget
+/// ids apart (an entity id, or a hash of the asset path).
+pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldCtx<'_>) -> bool {
+    let mut c = false;
+    c |= widgets::color4_row(u, "Base color", &mut m.base_color);
+    c |= row_with_tip(
+        u,
+        "Metallic",
+        Some("0 = plastic, wood, stone… 1 = bare metal."),
+        |u| {
+            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
+            u.add(egui::Slider::new(&mut m.metallic, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
+    );
+    c |= row_with_tip(
+        u,
+        "Roughness",
+        Some("0 = mirror-smooth, 1 = fully matte."),
+        |u| {
+            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
+            u.add(egui::Slider::new(&mut m.roughness, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
+    );
+    c |= widgets::color3_row(u, "Emissive", &mut m.emissive);
+    c |= row_with_tip(
+        u,
+        "Glow strength",
+        Some("Values above 1 glow and bloom."),
+        |u| widgets::drag_f32(u, &mut m.emissive_strength, 0.05, 0.0..=1000.0).changed(),
+    );
+    let tex = |u: &mut Ui,
+               label: &str,
+               tip: &str,
+               slot: &mut Option<String>,
+               key: &str,
+               ctx: &mut FieldCtx<'_>| {
+        row_with_tip(u, label, Some(tip), |u| {
+            reflect::asset_field(u, (key, salt), slot, &[".png", ".jpg", ".jpeg"], ctx)
+        })
+    };
+    egui::CollapsingHeader::new(
+        RichText::new(format!("{}  Textures", icons::IMAGE)).color(PALETTE.text_dim),
+    )
+    .id_salt(("textures", salt))
+    .default_open(m.base_color_texture.is_some() || m.normal_texture.is_some())
+    .show(u, |u| {
+        c |= tex(
+            u,
+            "Base color",
+            "Albedo (sRGB). Multiplied by Base color.",
+            &mut m.base_color_texture,
+            "t_base",
+            ctx,
+        );
+        let had_mr = m.metallic_roughness_texture.is_some();
+        let mr_changed = tex(
+            u,
+            "Metal / rough",
+            "glTF layout: roughness in G, metallic in B (linear). The Metallic and Roughness values above multiply the texture.",
+            &mut m.metallic_roughness_texture,
+            "t_mr",
+            ctx,
+        );
+        if mr_changed && !had_mr && m.metallic_roughness_texture.is_some() {
+            // Factors multiply the texture (glTF): start at 1 so the map
+            // shows as authored instead of being scaled to nothing.
+            m.metallic = 1.0;
+            m.roughness = 1.0;
+        }
+        c |= mr_changed;
+        if m.metallic_roughness_texture.is_some() && (m.metallic < 0.999 || m.roughness < 0.999) {
+            widgets::hint(u, "Metallic and Roughness multiply this texture; set both to 1 to use the map as authored.");
+        }
+        c |= tex(
+            u,
+            "Normal",
+            "Tangent-space normal map (OpenGL convention, linear).",
+            &mut m.normal_texture,
+            "t_n",
+            ctx,
+        );
+        if m.normal_texture.is_some() {
+            c |= widgets::slider_row(u, "Normal strength", &mut m.normal_scale, 0.0..=4.0);
+        }
+        c |= tex(
+            u,
+            "Occlusion",
+            "Ambient occlusion in R (linear).",
+            &mut m.occlusion_texture,
+            "t_ao",
+            ctx,
+        );
+        if m.occlusion_texture.is_some() {
+            c |= widgets::slider_row(u, "Occlusion strength", &mut m.occlusion_strength, 0.0..=1.0);
+        }
+        c |= tex(
+            u,
+            "Emissive",
+            "Emission colour (sRGB). Multiplied by Emissive.",
+            &mut m.emissive_texture,
+            "t_e",
+            ctx,
+        );
+        c |= uv_rows(u, &mut m.uv_transform);
+        c |= super::render_tools::sampler_rows(u, salt, m);
+    });
+    c |= widgets::bool_row(u, "Double sided", &mut m.double_sided);
+    c |= alpha_rows(u, salt, m);
+    if !matches!(m.alpha_mode, AlphaMode::Opaque)
+        && m.base_color.w >= 0.999
+        && m.base_color_texture.is_none()
+    {
+        widgets::hint(
+            u,
+            "Lower the alpha of Base color to make the surface see-through.",
+        );
+    }
+    c
+}
+
+// ---------------------------------------------------------------- material assets
+
+/// The material asset shown in the inspector and its unsaved edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterialAssetEdit {
+    /// The `.material.ron` path.
+    pub path: String,
+    /// The entity selection when the asset was opened: selecting something else returns the
+    /// inspector to entities.
+    pub selection: Vec<EntityId>,
+    /// The values being edited.
+    pub material: Option<Material>,
+    /// Modification time of the file the values were read from.
+    pub modified: Option<SystemTime>,
+    /// Edits not written yet (written when the interaction ends).
+    pub pending: bool,
+    /// The last load or save error.
+    pub error: Option<String>,
+}
+
+impl MaterialAssetEdit {
+    /// Opens `path` for editing with the current entity selection.
+    pub fn new(path: &str, selection: &[EntityId]) -> Self {
+        Self {
+            path: path.to_string(),
+            selection: selection.to_vec(),
+            material: None,
+            modified: None,
+            pending: false,
+            error: None,
+        }
+    }
+
+    /// Whether the asset editor still applies (the entity selection did not change).
+    pub fn still_current(&self, selection: &[EntityId]) -> bool {
+        self.selection == selection
+    }
+
+    /// Reads the file when it is not loaded or changed on disk (and nothing is pending).
+    pub fn sync(&mut self, core: &EditorCore) {
+        if self.pending {
+            return;
+        }
+        let modified = core.assets.modified(&self.path);
+        if self.material.is_some() && modified == self.modified {
+            return;
+        }
+        match core.read_material(&self.path) {
+            Ok(m) => {
+                self.material = Some(m);
+                self.error = None;
+            }
+            Err(e) => {
+                self.material = None;
+                self.error = Some(e.to_string());
+            }
+        }
+        self.modified = modified;
+    }
+
+    /// Writes pending edits. Returns the error message when saving failed.
+    pub fn save(&mut self, core: &mut EditorCore) -> Result<(), String> {
+        if !self.pending {
+            return Ok(());
+        }
+        self.pending = false;
+        let Some(m) = &self.material else {
+            return Ok(());
+        };
+        let value = serde_json::to_value(m).map_err(|e| e.to_string())?;
+        match core.write_material(&self.path, value) {
+            Ok(saved) => {
+                self.material = Some(saved);
+                self.modified = core.assets.modified(&self.path);
+                self.error = None;
+                Ok(())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+}
+
+fn path_salt(path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish() | (1 << 63)
+}
+
+/// The inspector for a material asset: preview sphere and editable values, saved when an
+/// interaction ends (a drag released, a text field left).
+pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(mut edit) = ui.material_asset.take() else {
+        return;
+    };
+    edit.sync(core);
+    u.horizontal(|u| {
+        u.label(
+            RichText::new(format!("{}  {}", icons::PALETTE, edit.path))
+                .strong()
+                .color(PALETTE.text),
+        );
+        u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            if widgets::icon_button(u, icons::X, "Close the material").clicked() {
+                // Unsaved edits are written before the editor closes.
+                if let Err(e) = edit.save(core) {
+                    ui.error(format!("{}: {e}", edit.path));
+                }
+                edit.selection.clear();
+                edit.path.clear();
+            }
+            if widgets::icon_button(u, icons::FOLDER_OPEN, "Show in Assets").clicked() {
+                super::assets::reveal(ui, &edit.path);
+            }
+        });
+    });
+    if edit.path.is_empty() {
+        return;
+    }
+    u.separator();
+    let side = (u.available_width() - 16.0).clamp(96.0, INSPECTOR_SIZE as f32);
+    u.vertical_centered(
+        |u| match ui.previews.request(core, &edit.path, INSPECTOR_SIZE) {
+            Some(tex) => {
+                u.image((tex, egui::vec2(side, side)));
+            }
+            None => {
+                let (rect, _) = u.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+                u.painter().rect_filled(rect, 6.0, PALETTE.bg_raised);
+                let text = ui
+                    .previews
+                    .error(&edit.path, INSPECTOR_SIZE)
+                    .map_or("Rendering preview…".to_string(), |e| {
+                        format!("No preview: {e}")
+                    });
+                u.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    egui::FontId::proportional(12.0),
+                    PALETTE.text_faint,
+                );
+            }
+        },
+    );
+    if let Some(e) = &edit.error {
+        u.label(RichText::new(format!("{}  {e}", icons::WARNING)).color(PALETTE.error));
+    }
+    let files = ui.assets.files.clone();
+    let mut no_drag = None;
+    let mut ctx = FieldCtx {
+        files: &files,
+        dragging_asset: &mut ui.dragging_asset,
+        dragging_entities: &mut no_drag,
+        entities: &[],
+    };
+    let salt = path_salt(&edit.path);
+    if let Some(m) = &mut edit.material {
+        egui::ScrollArea::vertical()
+            .id_salt("material_asset_fields")
+            .auto_shrink([false, false])
+            .show(u, |u| {
+                if material_fields(u, salt, m, &mut ctx) {
+                    edit.pending = true;
+                }
+                let users = core.material_users(&edit.path);
+                u.add_space(6.0);
+                widgets::hint(
+                    u,
+                    &match users {
+                        0 => "No entity in this scene uses this material.".to_string(),
+                        1 => "1 entity in this scene uses this material.".to_string(),
+                        n => format!("{n} entities in this scene use this material."),
+                    },
+                );
+            });
+    }
+    let idle =
+        u.ctx().input(|i| !i.pointer.any_down()) && u.ctx().memory(|m| m.focused().is_none());
+    if edit.pending && idle {
+        let path = edit.path.clone();
+        match edit.save(core) {
+            Ok(()) => {
+                ui.previews.invalidate(&path);
+                u.ctx().request_repaint();
+                ui.status(format!("Saved {path}"));
+            }
+            Err(e) => ui.error(format!("{path}: {e}")),
+        }
+    }
+    ui.material_asset = Some(edit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_are_stored_compactly() {
+        assert_eq!(
+            compact_slots(vec![None, None]),
+            Vec::<Option<String>>::new()
+        );
+        assert_eq!(
+            compact_slots(vec![
+                Some("a.material.ron".into()),
+                Some(String::new()),
+                None
+            ]),
+            vec![Some("a.material.ron".to_string())]
+        );
+        assert_eq!(
+            compact_slots(vec![None, Some("b.material.ron".into())]),
+            vec![None, Some("b.material.ron".to_string())]
+        );
+    }
+
+    #[test]
+    fn asset_editor_reads_saves_and_follows_the_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.create_material("m.material.ron", None, false).unwrap();
+        let mut edit = MaterialAssetEdit::new("m.material.ron", &[]);
+        edit.sync(&core);
+        assert!(edit.error.is_none());
+        edit.material.as_mut().unwrap().roughness = 0.25;
+        edit.pending = true;
+        edit.sync(&core);
+        assert_eq!(
+            edit.material.as_ref().unwrap().roughness,
+            0.25,
+            "pending edits are not replaced by the file"
+        );
+        edit.save(&mut core).unwrap();
+        assert!(!edit.pending);
+        assert_eq!(
+            core.read_material("m.material.ron").unwrap().roughness,
+            0.25
+        );
+        assert!(edit.still_current(&[]));
+        assert!(!edit.still_current(&[EntityId(3)]));
+
+        let mut missing = MaterialAssetEdit::new("gone.material.ron", &[]);
+        missing.sync(&core);
+        assert!(missing.material.is_none() && missing.error.is_some());
+    }
+
+    #[test]
+    fn every_source_has_a_label() {
+        for s in [
+            MaterialSource::Slot,
+            MaterialSource::Asset,
+            MaterialSource::Inline,
+            MaterialSource::Model,
+        ] {
+            assert!(!source_label(s).is_empty());
+        }
+    }
+}

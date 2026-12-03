@@ -8,8 +8,11 @@ use std::time::{Duration, SystemTime};
 
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::lookdev::MaterialOverrides;
 use ember_runtime::core::scene::SceneSettings;
-use ember_runtime::core::{Material, MeshRenderer, Primitive, SpotLight, Transform, World};
+use ember_runtime::core::{
+    Material, MeshRenderer, MeshSource, Primitive, SpotLight, Transform, World,
+};
 use ember_runtime::render::SceneRenderer;
 use ember_runtime::renderer::{CameraDesc, DebugView, GpuContext, wgpu};
 
@@ -357,4 +360,94 @@ fn lookdev_frame_time_report() {
         eprintln!("{label:40} {ms:7.2} ms/frame at {w}x{h}");
     }
     assert!(renderer.take_errors().is_empty());
+}
+
+/// A world with the repository's textured crate model (one glTF primitive) filling the view.
+fn crate_world(mr: impl FnOnce(&mut MeshRenderer)) -> World {
+    let mut world = World::new();
+    let id = world.spawn_named("Crate");
+    let mut renderer = MeshRenderer {
+        mesh: MeshSource::Gltf {
+            path: "models/crate.glb".into(),
+            node: 0,
+        },
+        ..MeshRenderer::default()
+    };
+    mr(&mut renderer);
+    world.insert(id, renderer).unwrap();
+    world.update_global_transforms();
+    world
+}
+
+#[test]
+fn material_slots_and_overrides_render() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../projects/sandbox/assets/models/textured_crate.glb");
+    std::fs::create_dir_all(dir.path().join("models")).unwrap();
+    std::fs::copy(model, dir.path().join("models/crate.glb")).unwrap();
+    write(
+        dir.path(),
+        "m/blue.material.ron",
+        "(base_color: (0.0, 0.0, 0.0, 1.0), emissive: (0.0, 0.0, 1.0))",
+    );
+    let assets = FsAssetSource::new(dir.path());
+    let settings = dark_settings();
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+
+    // Unlit and not emissive: the model's own material is black here.
+    let own = shoot(
+        &mut renderer,
+        &ctx,
+        &crate_world(|_| {}),
+        &settings,
+        &assets,
+    );
+    assert!(own[0] < 20 && own[1] < 20 && own[2] < 20, "{own:?}");
+
+    // An emissive override on the model's own material keeps its textures and glows.
+    let glow = crate_world(|mr| {
+        mr.material_overrides = MaterialOverrides {
+            emissive: Some(Vec3::new(0.0, 1.0, 0.0)),
+            emissive_strength: Some(1.0),
+            ..MaterialOverrides::default()
+        };
+    });
+    let green = shoot(&mut renderer, &ctx, &glow, &settings, &assets);
+    assert!(
+        green[1] > 200 && green[0] < 20,
+        "override applied: {green:?}"
+    );
+
+    // A slot asset replaces the primitive's material (and wins over material_asset).
+    let slotted = crate_world(|mr| {
+        mr.material_slots = vec![Some("m/blue.material.ron".into())];
+        mr.material_asset = Some("m/missing.material.ron".into());
+    });
+    let blue = shoot(&mut renderer, &ctx, &slotted, &settings, &assets);
+    assert!(
+        blue[2] > 200 && blue[0] < 20,
+        "slot material drawn: {blue:?}"
+    );
+    renderer.take_errors();
+
+    // Overrides layer on the slot material too (emissive replaced by red).
+    let slotted_red = crate_world(|mr| {
+        mr.material_slots = vec![Some("m/blue.material.ron".into())];
+        mr.material_overrides.emissive = Some(Vec3::X);
+    });
+    let red = shoot(&mut renderer, &ctx, &slotted_red, &settings, &assets);
+    assert!(red[0] > 200 && red[2] < 20, "override on slot: {red:?}");
+
+    // A slot pointing at a file that does not load falls back to the model's material.
+    let broken = crate_world(|mr| mr.material_slots = vec![Some("m/nope.material.ron".into())]);
+    let fallback = shoot(&mut renderer, &ctx, &broken, &settings, &assets);
+    assert!(fallback[2] < 20, "{fallback:?}");
+    assert!(
+        !renderer.take_errors().is_empty(),
+        "missing slot file reported"
+    );
 }

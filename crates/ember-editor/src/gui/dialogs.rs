@@ -124,6 +124,27 @@ pub(super) fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     out
 }
 
+/// The file of a new material named `name` in `dir` (spaces become underscores).
+pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem
+        .strip_suffix(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
+        .unwrap_or(&stem);
+    let file = format!("{stem}{}", ember_runtime::core::lookdev::MATERIAL_EXTENSION);
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    ember_runtime::core::lookdev::material_path(&path).map_err(|e| e.to_string())
+}
+
 fn path_error(path: &str, must_end: &str) -> Option<String> {
     let p = path.trim();
     if p.is_empty() {
@@ -395,6 +416,54 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
         Dialog::Export(d) => super::export_dialog::show(ctx, core, ui, *d),
+        Dialog::Import(d) => super::import_dialog::show(ctx, core, ui, *d),
+        Dialog::ImportSettings(d) => super::import_dialog::show_settings(ctx, core, ui, *d),
+        Dialog::NewMaterial { dir, mut name } => {
+            let path = new_material_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newmaterial",
+                "New Material",
+                icons::PALETTE,
+                380.0,
+                |u| {
+                    widgets::row(u, "Name", |u| {
+                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
+                    });
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => widgets::hint(u, &format!("Creates {p}")),
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p)) = (ok, &path) {
+                ui.dialog = None;
+                let r = core.create_material(p, None, false);
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    super::assets::refresh(core, ui, true);
+                    super::assets::open_material(core, ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewMaterial { dir, name });
+            }
+        }
         Dialog::CreatePrefab(id, mut path) => {
             let err = path_error(&path, ".prefab.ron");
             let exists = err.is_none() && core.project_dir.join(path.trim()).is_file();
@@ -980,6 +1049,21 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_material_paths() {
+        assert_eq!(
+            new_material_path("art", " Rusty Metal ").unwrap(),
+            "art/Rusty_Metal.material.ron"
+        );
+        assert_eq!(
+            new_material_path("", "red.material.ron").unwrap(),
+            "red.material.ron"
+        );
+        assert!(new_material_path("art", "  ").is_err());
+        assert!(new_material_path("art", "../x").is_err());
+        assert!(new_material_path("art", ".hidden").is_err());
+    }
 
     #[test]
     fn script_templates_compile() {

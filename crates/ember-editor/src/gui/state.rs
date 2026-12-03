@@ -80,6 +80,17 @@ pub enum Dialog {
     },
     /// Export a standalone build.
     Export(Box<super::export_dialog::ExportDialog>),
+    /// Import files from outside the project (File → Import, dropped files).
+    Import(Box<super::import_dialog::ImportDialog>),
+    /// Edit a model's import settings.
+    ImportSettings(Box<super::import_dialog::ImportSettingsDialog>),
+    /// Create a material asset.
+    NewMaterial {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Material name (the file name is derived from it).
+        name: String,
+    },
     /// Save an entity subtree as a prefab.
     CreatePrefab(EntityId, String),
     /// Ask before discarding unsaved scene changes.
@@ -260,6 +271,8 @@ pub struct Prefs {
     pub export_target: Option<String>,
     /// Player executables chosen in the export dialog, by target name.
     pub export_players: BTreeMap<String, PathBuf>,
+    /// Light intensities are typed in lux / candela instead of Ember units.
+    pub physical_light_units: bool,
 }
 
 impl Default for Prefs {
@@ -278,6 +291,7 @@ impl Default for Prefs {
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),
+            physical_light_units: false,
         }
     }
 }
@@ -481,6 +495,10 @@ pub struct UiState {
     pub level: super::level_tools::LevelToolState,
     /// Search panel (find in files, usages).
     pub search: super::search_panel::SearchPanelState,
+    /// Rendered previews of materials, models and skies (thumbnails, material inspector).
+    pub previews: super::previews::Previews,
+    /// The material asset the inspector shows instead of the entity selection.
+    pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
 }
 
 /// Console filters.
@@ -619,6 +637,8 @@ impl Default for UiState {
             nav_tools: Default::default(),
             level: Default::default(),
             search: Default::default(),
+            previews: Default::default(),
+            material_asset: None,
         }
     }
 }

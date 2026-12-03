@@ -102,7 +102,7 @@ const MAX_LUT_BYTES: usize = 16 << 20;
 /// Converts scene environment settings into renderer settings.
 pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     let mut s = RenderSettings {
-        exposure: env.exposure,
+        exposure: env.exposure_multiplier(),
         tonemapper: match env.tonemapping {
             Tonemapping::Aces => Tonemapper::Aces,
             Tonemapping::AgX => Tonemapper::AgX,
@@ -918,20 +918,43 @@ impl SceneRenderer {
         }
     }
 
-    /// The material an entity renders with: its material asset (tinted by the inline
-    /// material, see [`MeshRenderer::material_asset`]) or, without a loadable asset, `None`
-    /// (the inline material or the glTF asset materials apply).
+    /// The material an entity renders with: its material asset (with the overrides and the
+    /// inline material's tint layered on, see [`lookdev::layer_material`]) or, without a
+    /// loadable asset, `None` (the inline material or the glTF asset materials apply).
     fn asset_material(&mut self, assets: &dyn AssetSource, mr: &MeshRenderer) -> Option<Material> {
         let path = mr.material_asset.as_deref().filter(|p| !p.is_empty())?;
-        let mut m = self.material_asset(assets, path)?;
-        let inline = &mr.material;
-        m.base_color *= inline.base_color;
-        m.emissive = m.emissive * m.emissive_strength + inline.emissive * inline.emissive_strength;
-        m.emissive_strength = 1.0;
-        if inline.alpha_mode != ember_core::AlphaMode::Opaque {
-            m.alpha_mode = inline.alpha_mode;
-        }
-        Some(m)
+        self.layered_asset(assets, mr, path)
+    }
+
+    /// The material asset at `path` layered for `mr` (`None` when it does not load).
+    fn layered_asset(
+        &mut self,
+        assets: &dyn AssetSource,
+        mr: &MeshRenderer,
+        path: &str,
+    ) -> Option<Material> {
+        let base = self.material_asset(assets, path)?;
+        Some(lookdev::layer_material(
+            &base,
+            &mr.material,
+            &mr.material_overrides,
+        ))
+    }
+
+    /// The material of primitive `index` of a glTF mesh from its slot asset, if it has a
+    /// loadable one.
+    fn slot_material(
+        &mut self,
+        assets: &dyn AssetSource,
+        mr: &MeshRenderer,
+        index: usize,
+    ) -> Option<Material> {
+        let path = mr
+            .material_slots
+            .get(index)?
+            .as_deref()
+            .filter(|p| !p.is_empty())?;
+        self.layered_asset(assets, mr, path)
     }
 
     /// Extracts the draws, lights and lines of `world` into internal buffers.
@@ -1064,9 +1087,11 @@ impl SceneRenderer {
         match mesh {
             MeshSource::Primitive(p) => {
                 let mesh = self.primitive(ctx, *p);
-                let source = self
-                    .asset_material(assets, mr)
-                    .unwrap_or_else(|| mr.material.clone());
+                let source = self.asset_material(assets, mr).unwrap_or_else(|| {
+                    let mut m = mr.material.clone();
+                    mr.material_overrides.apply(&mut m);
+                    m
+                });
                 let material = self.material(ctx, assets, &source);
                 self.draws.push(DrawItem {
                     mesh,
@@ -1083,13 +1108,15 @@ impl SceneRenderer {
                 let Some(n) = model.nodes.get(*node) else {
                     return;
                 };
-                // Precedence: material asset, then the inline override, then the glTF's own.
+                // Precedence: the primitive's slot asset, the material asset, the inline
+                // override, then the glTF's own (see `MeshRenderer::material_slots`).
                 let override_material = match self.asset_material(assets, mr) {
                     Some(m) => Some(self.material(ctx, assets, &m)),
-                    None => mr
-                        .material
-                        .override_asset
-                        .then(|| self.material(ctx, assets, &mr.material)),
+                    None => mr.material.override_asset.then(|| {
+                        let mut m = mr.material.clone();
+                        mr.material_overrides.apply(&mut m);
+                        self.material(ctx, assets, &m)
+                    }),
                 };
                 // A coarser LOD mesh is skinned only when it uses the same skin as the mesh
                 // renderer's (the `Skin` component's joints belong to that one).
@@ -1098,19 +1125,12 @@ impl SceneRenderer {
                 } else {
                     None
                 };
-                for (mesh, asset_material) in &n.primitives {
-                    let material = match &override_material {
-                        Some(m) => *m,
-                        None => {
-                            let mut m = *asset_material;
-                            m.base_color *= mr.material.base_color;
-                            m.emissive += mr.material.emissive * mr.material.emissive_strength;
-                            // A non-opaque entity mode overrides the asset's (fading).
-                            if mr.material.alpha_mode != ember_core::AlphaMode::Opaque {
-                                m.alpha_mode = alpha_mode(mr.material.alpha_mode);
-                            }
-                            m
-                        }
+                for (index, (mesh, asset_material)) in n.primitives.iter().enumerate() {
+                    let slot = self.slot_material(assets, mr, index);
+                    let material = match (slot, &override_material) {
+                        (Some(m), _) => self.material(ctx, assets, &m),
+                        (None, Some(m)) => *m,
+                        (None, None) => layer_params(*asset_material, mr),
                     };
                     self.draws.push(DrawItem {
                         mesh: *mesh,
@@ -1745,6 +1765,41 @@ fn sampler_options(m: &Material) -> SamplerOptions {
     }
 }
 
+/// A glTF model's own material with the entity's overrides and inline tint layered on, the
+/// same rules as [`lookdev::layer_material`] in renderer terms.
+fn layer_params(mut m: MaterialParams, mr: &MeshRenderer) -> MaterialParams {
+    let o = &mr.material_overrides;
+    let inline = &mr.material;
+    // Run the scalar overrides through the scene-side implementation so both paths clamp
+    // and validate identically.
+    let mut scalars = Material {
+        metallic: m.metallic,
+        roughness: m.roughness,
+        emissive: m.emissive,
+        emissive_strength: m.emissive_strength,
+        normal_scale: m.normal_scale,
+        occlusion_strength: m.occlusion_strength,
+        ..Material::default()
+    };
+    o.apply(&mut scalars);
+    m.metallic = scalars.metallic;
+    m.roughness = scalars.roughness;
+    m.normal_scale = scalars.normal_scale;
+    m.occlusion_strength = scalars.occlusion_strength;
+    if o.uv_transform.is_some() {
+        m.uv_transform = uv_transform(&scalars.uv_transform);
+    }
+    m.base_color *= inline.base_color;
+    m.emissive =
+        scalars.emissive * scalars.emissive_strength + inline.emissive * inline.emissive_strength;
+    m.emissive_strength = 1.0;
+    // A non-opaque entity mode overrides the asset's (fading).
+    if inline.alpha_mode != ember_core::AlphaMode::Opaque {
+        m.alpha_mode = alpha_mode(inline.alpha_mode);
+    }
+    m
+}
+
 /// Maps the scene material alpha mode onto the renderer's.
 fn alpha_mode(mode: ember_core::AlphaMode) -> ember_renderer::AlphaMode {
     match mode {
@@ -1812,7 +1867,7 @@ mod tests {
     fn settings_mapping() {
         let mut env = EnvironmentSettings {
             tonemapping: Tonemapping::AgX,
-            exposure: 2.0,
+            exposure_ev: 1.0,
             ..EnvironmentSettings::default()
         };
         env.shadows.cascades = 9;
@@ -1909,6 +1964,58 @@ mod tests {
         let tinted = light_color(Vec3::new(0.0, 1.0, 0.0), true, 2700.0);
         assert_eq!(tinted.x, 0.0, "multiplies the authored color");
         assert!(light_color(Vec3::ONE, true, f32::NAN).is_finite());
+    }
+
+    #[test]
+    fn gltf_materials_take_overrides_and_tint() {
+        let own = MaterialParams {
+            roughness: 0.9,
+            metallic: 0.2,
+            emissive: Vec3::new(1.0, 0.0, 0.0),
+            emissive_strength: 4.0,
+            base_color: Vec4::new(0.5, 0.5, 0.5, 1.0),
+            ..MaterialParams::default()
+        };
+        let mut mr = MeshRenderer::default();
+        // Nothing set: the model's own material, unchanged except for premultiplied glow.
+        let m = layer_params(own, &mr);
+        assert_eq!(m.roughness, 0.9);
+        assert_eq!(m.emissive, Vec3::new(4.0, 0.0, 0.0));
+        assert_eq!(m.emissive_strength, 1.0);
+        assert_eq!(m.base_color, own.base_color);
+        mr.material_overrides.roughness = Some(0.3);
+        mr.material_overrides.emissive_strength = Some(1.0);
+        mr.material_overrides.uv_transform = Some(lookdev::UvTransform {
+            scale: Vec2::splat(3.0),
+            ..lookdev::UvTransform::default()
+        });
+        mr.material.base_color = Vec4::new(1.0, 0.0, 1.0, 1.0);
+        mr.material.emissive = Vec3::new(0.0, 1.0, 0.0);
+        mr.material.alpha_mode = ember_core::AlphaMode::Blend;
+        let m = layer_params(own, &mr);
+        assert_eq!(m.roughness, 0.3);
+        assert_eq!(m.metallic, 0.2, "not overridden");
+        assert_eq!(m.uv_transform.scale, Vec2::splat(3.0));
+        assert_eq!(m.base_color, Vec4::new(0.5, 0.0, 0.5, 1.0));
+        // The inline glow is added once, not scaled by the model's strength.
+        assert_eq!(m.emissive, Vec3::new(1.0, 1.0, 0.0));
+        assert_eq!(m.alpha_mode, alpha_mode(ember_core::AlphaMode::Blend));
+        // Same result as the scene-side rules for an equivalent material.
+        let scene_side = lookdev::layer_material(
+            &Material {
+                roughness: 0.9,
+                metallic: 0.2,
+                emissive: Vec3::new(1.0, 0.0, 0.0),
+                emissive_strength: 4.0,
+                base_color: Vec4::new(0.5, 0.5, 0.5, 1.0),
+                ..Material::default()
+            },
+            &mr.material,
+            &mr.material_overrides,
+        );
+        assert_eq!(scene_side.emissive, m.emissive);
+        assert_eq!(scene_side.roughness, m.roughness);
+        assert_eq!(scene_side.base_color, m.base_color);
     }
 
     #[test]

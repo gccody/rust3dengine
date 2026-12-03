@@ -201,7 +201,7 @@ nothing matches; check with `e.valid()`.
 | `emissive` | `vec3` | Emissive color (HDR, values > 1 bloom). |
 | `visible` | `bool` | Mesh visibility. |
 | `light_color` | `vec3` | Point, spot or directional light color. |
-| `light_intensity` | `float` | Point, spot or directional light intensity (point/spot: candela-like, illuminance `I / d²`; directional: illuminance). |
+| `light_intensity` | `float` | Point, spot or directional light intensity in Ember units (point/spot: luminous intensity, illuminance `I / d²`; directional: illuminance). 1 unit = 39,321.6 cd or lux (`docs/renderer.md`, light units). |
 | `light_temperature` | `float` | Black-body color temperature in Kelvin multiplied into the light color (clamped to 1000–40000); `0` turns it off (reads `0` when off). Any light type. |
 | `light_shadows` | `bool` | Whether the light casts shadows. Point and spot shadows are budgeted per frame (`shadows.max_local_shadows`, the most important lights win); only the first shadow-casting directional light casts shadows. |
 | `spot_inner_angle` / `spot_outer_angle` | `float` | Spot cone angles in degrees from the axis (outer clamped to 0.1–89). Widening the inner angle past the outer widens the cone; narrowing the outer below the inner narrows the core. Errors without a `spot_light`. |
@@ -935,7 +935,8 @@ any reload cost.
 |----------|---------|-------------|
 | `env.clear_color()` / `env.set_clear_color(c: vec3)` | `vec3` | Background color (linear RGB) used when the skybox is hidden. |
 | `env.ibl_intensity()` / `env.set_ibl_intensity(v: float)` | `float` | Scale of image-based (ambient) lighting. |
-| `env.exposure()` / `env.set_exposure(v: float)` | `float` | Exposure before tonemapping. |
+| `env.exposure()` / `env.set_exposure(v: float)` | `float` | Exposure as a linear multiplier (`2^exposure_ev`; setting it stores `log2(v)`, values ≤ 0 give the darkest exposure). |
+| `env.exposure_ev()` / `env.set_exposure_ev(ev: float)` | `float` | Exposure in stops (−16..16): 0 is a camera at EV100 15 (sunny day), +8 is EV100 7 (interior). See the light units in `docs/renderer.md`. |
 | `env.bloom_intensity()` / `env.set_bloom_intensity(v: float)` | `float` | Bloom strength. |
 | `env.sky_intensity()` / `env.set_sky_intensity(v: float)` | `float` | Brightness of the visible sky relative to `ibl_intensity`. |
 | `env.sky_tint()` / `env.set_sky_tint(c: vec3)` | `vec3` | Tint of the sky and of the ambient light it casts. |

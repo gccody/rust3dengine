@@ -2195,7 +2195,9 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[],
         Type::Float,
         |s: &mut GameState, _a: &[Value]| {
-            Ok(Value::Float(f64::from(s.settings.environment.exposure)))
+            Ok(Value::Float(f64::from(
+                s.settings.environment.exposure_multiplier(),
+            )))
         }
     ));
     reg!(r.function(
@@ -2204,8 +2206,45 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Float],
         Type::Unit,
         |s: &mut GameState, a: &[Value]| {
-            let v = finite_f32(float(a, 0)?, "exposure")?.max(0.0);
-            s.settings.environment.exposure = v;
+            // The linear multiplier of older scripts, stored as stops.
+            let v = finite_f32(float(a, 0)?, "exposure")?;
+            let env = &mut s.settings.environment;
+            env.exposure_ev = if v > 0.0 {
+                v.log2().clamp(
+                    -ember_core::lookdev::MAX_EXPOSURE_EV,
+                    ember_core::lookdev::MAX_EXPOSURE_EV,
+                )
+            } else {
+                -ember_core::lookdev::MAX_EXPOSURE_EV
+            };
+            env.legacy_exposure = None;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "exposure_ev",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Float(f64::from(
+                s.settings.environment.effective_exposure_ev(),
+            )))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_exposure_ev",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite_f32(float(a, 0)?, "exposure_ev")?;
+            let env = &mut s.settings.environment;
+            env.exposure_ev = v.clamp(
+                -ember_core::lookdev::MAX_EXPOSURE_EV,
+                ember_core::lookdev::MAX_EXPOSURE_EV,
+            );
+            env.legacy_exposure = None;
             unit()
         }
     ));

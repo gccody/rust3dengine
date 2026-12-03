@@ -68,10 +68,8 @@ strip parsing).
   Point and spot `intensity` is a luminous intensity `I` (candela-like): the illuminance at
   distance `d` is `I / d²` times a smooth window reaching zero at `range`
   (`(1 − (d/range)⁴)²`). A spot light's `I` is its on-axis intensity, so narrowing the cone does
-  not brighten it (use `color::spot_intensity_from_lumens` for a constant flux). With exposure 1
-  the defaults are tuned for "daylight ≈ 3"; for real lux/candela values set the exposure with
-  `color::exposure_from_ev100` (sunny day ≈ EV 15) and convert lamp lumens with
-  `color::point_intensity_from_lumens`.
+  not brighten it (use `color::spot_intensity_from_lumens` for a constant flux). See
+  [Light units and exposure](#light-units-and-exposure) for what the numbers mean physically.
 - Color temperature: `color::kelvin_to_linear_rgb(k)` is the black-body color (Planckian
   locus, normalized to luminance 1), multiplied into a light's color by the runtime.
 
@@ -143,6 +141,34 @@ strip parsing).
   normal (`normal_bias` texels, growing at grazing angles) and towards the light (`depth_bias`
   texels), with the texel size computed from the distance along the tile's axis, so the bias
   scales correctly with the perspective projection.
+
+### Light units and exposure
+
+Ember light intensities are physical units scaled to a fixed reference, so scenes keep small
+numbers (the default sun is 3) while every value has a physical meaning:
+
+| Quantity | Ember unit | Physical |
+|----------|------------|----------|
+| Directional light `intensity` | 1 | 39,321.6 lux (illuminance) |
+| Point / spot light `intensity` | 1 | 39,321.6 cd (luminous intensity) |
+| Scene exposure `exposure_ev = 0` | – | a camera at EV100 15 (a sunny day) |
+| Scene exposure `exposure_ev = +8` | – | EV100 7 (a lit interior) |
+
+The factor is `1.2 × 2^15` (`lookdev::PHYSICAL_PER_UNIT`): at exposure 0 the renderer's
+multiplier is 1, which is exactly the standard saturation-based exposure `1 / (1.2 × 2^EV100)`
+at EV100 15 applied to physical lux and candela (`lookdev::{physical_from_intensity,
+intensity_from_physical, ev100_of_exposure, exposure_of_ev100}`; a unit test checks the
+calibration). The default sun of 3 is about 118,000 lux, a bright summer sun; a 100 W
+incandescent bulb (~1,700 lm, ~135 cd) is about 0.0034.
+
+Exposure is in stops everywhere: the scene's `environment.exposure_ev` (−16..16, +1 doubles
+the brightness), the camera's `exposure_compensation` and `grading.exposure_compensation` add
+to it, and `RenderSettings::exposure` receives the linear `2^EV`. Scenes written before
+`exposure_ev` stored a linear multiplier (`exposure: 0.8`); loading such a scene folds it into
+`exposure_ev = log2(0.8)` so it looks exactly the same (`EnvironmentSettings::
+migrate_legacy_exposure`, logged once), and saving writes only `exposure_ev`. The editor shows
+light intensities in Ember units or, with the unit toggle next to the field, in lux/cd
+(stored values stay Ember units), and the exposure slider shows the matching EV100.
 
 ### Fog
 
@@ -354,10 +380,16 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   `hdri_rotation` in degrees, `ssao.direct_lighting`, `shadows.local_*`).
 - Material assets: a mesh renderer's `material_asset` (`.material.ron`, every `material`
   field optional) replaces its inline material and, for glTF meshes, the model's own
-  materials. Precedence: material asset, then the inline material with `override_asset`,
-  then the glTF's materials. With an asset the inline `base_color` still multiplies (tint),
-  inline `emissive × emissive_strength` adds and a non-opaque inline `alpha_mode` overrides
-  (fading). Assets are cached and re-read when their modification time changes (polled at most
+  materials. glTF meshes also have per-primitive `material_slots` (one optional material
+  asset per primitive of the node's mesh, in primitive order; editor "Extract materials"
+  fills them). Precedence per primitive: slot asset, material asset, the inline material with
+  `override_asset`, then the glTF's own material. `material_overrides` (`metallic`,
+  `roughness`, `emissive`, `emissive_strength`, `normal_scale`, `occlusion_strength`,
+  `uv_transform`, each optional) then replace single values of whichever material applies,
+  keeping its textures (`lookdev::MaterialOverrides`). With an asset or the model's material
+  the inline `base_color` still multiplies (tint), inline `emissive × emissive_strength` adds
+  and a non-opaque inline `alpha_mode` overrides (fading); `lookdev::layer_material` is the
+  shared rule the editor uses to show effective values. Assets are cached and re-read when their modification time changes (polled at most
   every 0.5 s as part of `SceneRenderer::reload_changed_assets`, alongside textures, models and
   the color LUT, or forced with `reload_changed_materials`);
   broken files are reported once through `take_errors` and the inline material is used.

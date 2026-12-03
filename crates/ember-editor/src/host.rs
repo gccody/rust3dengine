@@ -87,6 +87,26 @@ pub fn pump_requests(
 pub struct HeadlessCapture {
     ctx: GpuContext,
     renderer: SceneRenderer,
+    /// Asset previews draw with their own renderer (created on first use), so they never
+    /// evict the scene's cached assets.
+    previews: Option<SceneRenderer>,
+}
+
+/// Renders an asset preview with the renderer in `slot`, creating it on first use.
+pub fn preview_with(
+    ctx: &GpuContext,
+    slot: &mut Option<SceneRenderer>,
+    core: &EditorCore,
+    job: &crate::asset_preview::PreviewJob,
+) -> Result<Vec<u8>, String> {
+    let renderer = match slot {
+        Some(r) => r,
+        None => slot.insert(
+            SceneRenderer::new(ctx, wgpu::TextureFormat::Rgba8UnormSrgb)
+                .map_err(|e| format!("previews unavailable: {e}"))?,
+        ),
+    };
+    crate::asset_preview::render(ctx, renderer, core.assets.as_ref(), job)
 }
 
 impl std::fmt::Debug for HeadlessCapture {
@@ -101,7 +121,11 @@ impl HeadlessCapture {
         let ctx = GpuContext::new_headless().map_err(|e| e.to_string())?;
         let renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb)
             .map_err(|e| e.to_string())?;
-        Ok(Self { ctx, renderer })
+        Ok(Self {
+            ctx,
+            renderer,
+            previews: None,
+        })
     }
 }
 
@@ -217,6 +241,14 @@ impl FrameCapture for HeadlessCapture {
             camera,
             view,
         )
+    }
+
+    fn preview(
+        &mut self,
+        core: &EditorCore,
+        job: &crate::asset_preview::PreviewJob,
+    ) -> Result<Vec<u8>, String> {
+        preview_with(&self.ctx, &mut self.previews, core, job)
     }
 }
 

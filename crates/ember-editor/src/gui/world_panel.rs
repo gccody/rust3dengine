@@ -86,10 +86,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
         section(u, "camera", icons::CAMERA, "Exposure & Tone Mapping", |u| {
             let mut c = false;
-            c |= row_with_tip(u, "Exposure", Some("Brightness multiplier applied before tone mapping."), |u| {
-                u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-                u.add(egui::Slider::new(&mut env.exposure, 0.01..=16.0).logarithmic(true).max_decimals(2)).changed()
-            });
+            c |= super::light_units::exposure_row(u, env);
             let tms = [Tonemapping::Aces, Tonemapping::AgX, Tonemapping::None];
             let names = ["ACES (filmic)", "AgX (neutral)", "None (clamp)"];
             let mut idx = tms.iter().position(|t| *t == env.tonemapping).unwrap_or(0);
@@ -148,7 +145,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
         // Settings this panel does not know about yet (added by newer
         // engine versions) are edited generically.
-        let known = ["hdri", "exposure", "tonemapping", "ibl_intensity", "show_skybox", "clear_color", "bloom", "ssao", "shadows"];
+        let known = ["hdri", "exposure_ev", "tonemapping", "ibl_intensity", "show_skybox", "clear_color", "bloom", "ssao", "shadows"];
         if let Json::Object(map) = &mut extra {
             let unknown: Vec<String> = map.keys().filter(|k| !known.contains(&k.as_str())).cloned().collect();
             if !unknown.is_empty() {

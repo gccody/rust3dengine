@@ -28,8 +28,16 @@
 //!
 //! Rumble is best effort: requests for pads without force feedback, or on
 //! platforms `gilrs` does not support, are silently dropped.
+//!
+//! Not every joystick-class device is a gamepad: USB keyboards expose a
+//! "System Control" / "Consumer Control" HID interface (power, sleep and
+//! media keys) that the OS lists next to real pads, and some mice and
+//! receivers do the same. Such a device would take pad id 0 and shift the
+//! real controller to pad 1, so [`gamepad_rejection`] screens every new
+//! device by name and by what it offers (sticks, face buttons, d-pad), and
+//! the backend never registers the ones it rejects.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ember_core::input::{GamepadAxis, GamepadButton, InputState};
 
@@ -96,6 +104,82 @@ pub fn trigger_axis(button: gilrs::Button) -> Option<GamepadAxis> {
         gilrs::Button::RightTrigger2 => Some(GamepadAxis::RightTrigger),
         _ => None,
     }
+}
+
+/// What a newly connected device offers, read from `gilrs` (plain data so
+/// [`gamepad_rejection`] can be tested without hardware).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceTraits {
+    /// Display name reported by the OS.
+    pub name: String,
+    /// Mapped face buttons (South, East, North, West).
+    pub face_buttons: usize,
+    /// Mapped analog sticks (a stick counts when its X axis is mapped).
+    pub sticks: usize,
+    /// A mapped d-pad (buttons or axes).
+    pub dpad: bool,
+}
+
+impl DeviceTraits {
+    /// Reads the traits of a connected `gilrs` device.
+    pub fn of(pad: &gilrs::Gamepad<'_>) -> Self {
+        use gilrs::Axis as A;
+        use gilrs::Button as B;
+        let face_buttons = [B::South, B::East, B::North, B::West]
+            .into_iter()
+            .filter(|b| pad.button_code(*b).is_some())
+            .count();
+        let sticks = [A::LeftStickX, A::RightStickX]
+            .into_iter()
+            .filter(|a| pad.axis_code(*a).is_some())
+            .count();
+        let dpad = [B::DPadUp, B::DPadDown, B::DPadLeft, B::DPadRight]
+            .into_iter()
+            .any(|b| pad.button_code(b).is_some())
+            || [A::DPadX, A::DPadY]
+                .into_iter()
+                .any(|a| pad.axis_code(a).is_some());
+        Self {
+            name: pad.name().to_string(),
+            face_buttons,
+            sticks,
+            dpad,
+        }
+    }
+}
+
+/// Name fragments of HID interfaces that are never gamepads (keyboard
+/// system/media key interfaces, pointing devices, ACPI buttons).
+const NOT_GAMEPAD_NAMES: &[&str] = &[
+    "system control",
+    "consumer control",
+    "keyboard",
+    "mouse",
+    "touchpad",
+    "trackpad",
+    "power button",
+    "sleep button",
+    "lid switch",
+    "video bus",
+];
+
+/// Why a device should not become an engine gamepad, or `None` when it
+/// looks like one. A device must offer a stick, a d-pad or at least two
+/// face buttons; a name of a known non-gamepad interface (a keyboard's
+/// "System Control") rejects it unless it also has both sticks and face
+/// buttons.
+pub fn gamepad_rejection(device: &DeviceTraits) -> Option<String> {
+    let lower = device.name.to_lowercase();
+    let full_pad = device.sticks >= 1 && device.face_buttons >= 2;
+    if let Some(fragment) = NOT_GAMEPAD_NAMES.iter().find(|f| lower.contains(*f))
+        && !full_pad
+    {
+        return Some(format!("it is a `{fragment}` interface, not a gamepad"));
+    }
+    if device.sticks == 0 && !device.dpad && device.face_buttons < 2 {
+        return Some("it has no sticks, d-pad or face buttons".into());
+    }
+    None
 }
 
 /// A device event, decoupled from `gilrs`' non-constructible event codes.
@@ -215,6 +299,9 @@ pub struct GamepadBackend {
     router: PadRouter,
     effects: HashMap<u32, gilrs::ff::Effect>,
     pending_initial: Vec<(usize, String)>,
+    /// Connected devices rejected by [`gamepad_rejection`] (their events are
+    /// dropped until they disconnect).
+    ignored: BTreeSet<usize>,
     /// Focus at the previous poll (to resync axes when it returns).
     was_focused: bool,
 }
@@ -249,11 +336,20 @@ impl GamepadBackend {
                 None
             }
         };
+        let mut ignored = BTreeSet::new();
         let pending_initial = gilrs
             .as_ref()
             .map(|g| {
                 g.gamepads()
-                    .map(|(id, pad)| (usize::from(id), pad.name().to_string()))
+                    .filter_map(|(id, pad)| {
+                        let device = usize::from(id);
+                        if screen(&DeviceTraits::of(&pad)) {
+                            Some((device, pad.name().to_string()))
+                        } else {
+                            ignored.insert(device);
+                            None
+                        }
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -262,6 +358,7 @@ impl GamepadBackend {
             router: PadRouter::new(),
             effects: HashMap::new(),
             pending_initial,
+            ignored,
             was_focused: true,
         }
     }
@@ -294,8 +391,22 @@ impl GamepadBackend {
             }
             gilrs.update(&filtered);
             let gilrs::Event { id, event, .. } = filtered;
+            let device = usize::from(id);
+            if self.ignored.contains(&device) {
+                if matches!(event, E::Disconnected) {
+                    self.ignored.remove(&device);
+                }
+                continue;
+            }
             let ev = match event {
-                E::Connected => PadEvent::Connected(gilrs.gamepad(id).name().to_string()),
+                E::Connected => {
+                    let pad = gilrs.gamepad(id);
+                    if !screen(&DeviceTraits::of(&pad)) {
+                        self.ignored.insert(device);
+                        continue;
+                    }
+                    PadEvent::Connected(pad.name().to_string())
+                }
                 E::Disconnected => PadEvent::Disconnected,
                 E::ButtonPressed(b, _) => PadEvent::ButtonPressed(b),
                 E::ButtonReleased(b, _) => PadEvent::ButtonReleased(b),
@@ -371,6 +482,17 @@ impl GamepadBackend {
     }
 }
 
+/// Logs and returns `false` for a device that is not a gamepad.
+fn screen(device: &DeviceTraits) -> bool {
+    match gamepad_rejection(device) {
+        Some(reason) => {
+            log::info!("ignoring input device `{}`: {reason}", device.name);
+            false
+        }
+        None => true,
+    }
+}
+
 /// The current analog positions of a device, as engine axes.
 fn current_axes(pad: &gilrs::Gamepad<'_>) -> Vec<(GamepadAxis, f32)> {
     use gilrs::Axis as A;
@@ -397,6 +519,48 @@ impl Default for GamepadBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn traits(name: &str, face_buttons: usize, sticks: usize, dpad: bool) -> DeviceTraits {
+        DeviceTraits {
+            name: name.into(),
+            face_buttons,
+            sticks,
+            dpad,
+        }
+    }
+
+    #[test]
+    fn keyboard_system_control_is_not_a_gamepad() {
+        // The device a tester's USB keyboard reported as gamepad 0.
+        let sc = traits("Logitech USB Keyboard System Control", 0, 0, false);
+        assert!(gamepad_rejection(&sc).unwrap().contains("system control"));
+        // Even if the driver maps a stray button or two.
+        assert!(gamepad_rejection(&traits("Keychron K2 Consumer Control", 1, 0, true)).is_some());
+        assert!(gamepad_rejection(&traits("Razer DeathAdder Mouse", 2, 0, false)).is_some());
+        assert!(gamepad_rejection(&traits("Power Button", 0, 0, false)).is_some());
+        // Unknown names are screened by what the device offers.
+        assert!(gamepad_rejection(&traits("Mystery HID", 1, 0, false)).is_some());
+    }
+
+    #[test]
+    fn real_controllers_are_accepted() {
+        assert_eq!(
+            gamepad_rejection(&traits("Xbox Wireless Controller", 4, 2, true)),
+            None
+        );
+        assert_eq!(
+            gamepad_rejection(&traits("Sony DualSense", 4, 2, true)),
+            None
+        );
+        // Arcade sticks and retro pads: d-pad or buttons only.
+        assert_eq!(gamepad_rejection(&traits("8BitDo NES30", 2, 0, true)), None);
+        assert_eq!(gamepad_rejection(&traits("Arcade Stick", 0, 0, true)), None);
+        // A keyboard with a built-in full gamepad stays usable.
+        assert_eq!(
+            gamepad_rejection(&traits("Gaming Keyboard Pad", 4, 1, true)),
+            None
+        );
+    }
 
     #[test]
     fn every_engine_button_is_reachable() {

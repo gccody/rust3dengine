@@ -33,6 +33,18 @@ file.
   the navmesh fill overlay is drawn without depth and tints walls in front
   of it (the outline lines are depth-tested).
 
+## Materials and import (r5)
+
+* Import copies glTF/GLB, images, HDRIs, audio and scripts; there is no
+  FBX/OBJ conversion, and the Import dialog uses its own file browser (no
+  native file dialog). Dropping a folder on the window opens the dialog on
+  it instead of importing it recursively.
+* Material slots address a node's primitives by index; a model whose
+  primitive order changes on re-export keeps the old assignment.
+* Asset previews render with the procedural sky and a fixed key light; a
+  file changed outside the editor gets a new thumbnail on the next repaint
+  (within about a second of activity), not while the editor is idle.
+
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:

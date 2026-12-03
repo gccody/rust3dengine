@@ -127,7 +127,18 @@ created with `material.create`, read with `material.read` and patched with
 mesh renderer references one through its `material_asset` field (set it with
 `component.patch`); running editors and games hot-reload edited files.
 `material.extract_gltf` turns a glTF model's materials into material assets and
-its textures into PNG files next to it (or in `out_dir`).
+its textures into PNG files next to it (or in `out_dir`); with `assign` the
+model's instances use them through per-primitive `material_slots` and the model
+remembers them for later placements. A mesh renderer's `material_overrides`
+(`metallic`, `roughness`, `emissive`, `emissive_strength`, `normal_scale`,
+`occlusion_strength`, `uv_transform`) replace single parameters of whatever
+material applies, keeping its textures; `material.effective` reports the values
+an entity really renders with.
+
+`asset.import` copies outside files into the project. Models keep import
+settings (`<model>.import.ron`: `scale`, `up_axis`, extracted `materials`) that
+every later placement applies; read and change them with
+`model.import_settings` / `model.set_import_settings`.
 
 `render.screenshot` accepts `view` to capture a debug view (`unlit`, `normals`,
 `roughness`, `metallic`, `ambient_occlusion`, `lighting_only`, `wireframe`,
@@ -339,7 +350,12 @@ as one undo step.
 | `material.create` | `path: string, material?: object, overwrite?: bool` | Create a .material.ron asset (fields of a mesh renderer's material; missing ones use defaults). Returns {path}. |
 | `material.read` | `path: string` | Read a material asset. Returns {path, material}. |
 | `material.write` | `path: string, material: object` | Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}. |
-| `material.extract_gltf` | `path: string, out_dir?: string, overwrite?: bool` | Extract a glTF model's materials to .material.ron files and its textures to PNGs. Returns {materials, textures}. |
+| `material.extract_gltf` | `path: string, out_dir?: string, overwrite?: bool, assign?: bool \| int[]` | Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` (true: every instance in the scene, or a list of entity ids) the model remembers them for later placements and they become the instances' per-primitive material slots (one undo step; existing files are reused unless `overwrite`). Returns {materials, textures, assigned}. |
+| `asset.preview` | `path: string, size?: int, out?: string` | Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: absolute or project-relative; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}. |
+| `material.effective` | `id: int` | The material each primitive of an entity's mesh renderer renders with: [{source: slot\|asset\|inline\|model, label, material, warning}] (values after overrides and tint). |
+| `asset.import` | `files: string[], dir?: string, scale?: number, up_axis?: "Y"\|"Z", extract_materials?: bool` | Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings}. |
+| `model.import_settings` | `path: string` | A model's import settings: {scale, up_axis, materials} (applied when it is placed in a scene). |
+| `model.set_import_settings` | `path: string, settings: {scale?, up_axis?, materials?}` | Change a model's import settings (missing fields keep their values). Affects placements made afterwards. Returns the stored settings. |
 | `export.game` | `out_dir: string, target?: string, player?: string` | Export a standalone game for `target` (`linux`, `windows` or `macos`; default: this system): player executable + .pak bundle, or a `.app` for macOS. `player` is an ember-player built for the target (default: found next to the editor, in `players/<target>/` or in cargo's target folder under `<triple>/`); a player for another system or CPU is refused. On a Mac the `.app` is signed ad hoc. Returns `{target, package, executable, bundle, asset_count, bundle_bytes, signed, notes}`; `notes` lists what to do before sharing (signing, Gatekeeper, lost executable permissions). |
 | `export.targets` | `players?: {target: path}` | Readiness of every export target: `[{target, label, host, player, problem, guidance}]`; `guidance` (`{summary, steps, build_command, ready_to_build}`) says how to get a missing player on this machine. `players` checks chosen paths instead of searching. The toolchain probe is cached for 30 s. |
 | `nav.bake` | `settings?: object` | Bake the scene's navmesh from its `nav_mesh_surface` (the lowest-id one) into `baked_path` (default `navmesh/<scene>.navmesh`, recorded in the component as an undoable edit). `settings` overrides surface fields for this bake only, e.g. `{"cell_size": 0.1}`; unknown fields are rejected. Returns `{surface, path, bytes, polys, tiles, grid_tiles, verts, detail_tris, input_triangles, entities, links, collect_ms, bake_ms, save_ms, total_ms, warnings}`. |

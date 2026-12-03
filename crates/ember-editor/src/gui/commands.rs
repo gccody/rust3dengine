@@ -29,6 +29,10 @@ pub enum Command {
     NewScript,
     /// Export the game.
     Export,
+    /// Import files from outside the project.
+    Import,
+    /// New material asset.
+    NewMaterial,
     /// Quit.
     Quit,
     /// Undo.
@@ -169,6 +173,8 @@ impl Command {
         Command::SaveAs,
         Command::NewScene,
         Command::NewScript,
+        Command::NewMaterial,
+        Command::Import,
         Command::Export,
         Command::Undo,
         Command::Redo,
@@ -244,6 +250,8 @@ impl Command {
             Command::NewScene => "New Scene…",
             Command::NewScript => "New Script…",
             Command::Export => "Export Game…",
+            Command::Import => "Import…",
+            Command::NewMaterial => "New Material…",
             Command::Quit => "Quit",
             Command::Undo => "Undo",
             Command::Redo => "Redo",
@@ -319,6 +327,8 @@ impl Command {
             Command::NewScene => icons::FILE_PLUS,
             Command::NewScript => icons::FILE_CODE,
             Command::Export => icons::EXPORT,
+            Command::Import => icons::DOWNLOAD_SIMPLE,
+            Command::NewMaterial => icons::PALETTE,
             Command::Quit => icons::X,
             Command::Undo => icons::ARROW_U_UP_LEFT,
             Command::Redo => icons::ARROW_U_UP_RIGHT,
@@ -390,6 +400,7 @@ impl Command {
             Command::SaveAs => k(cs, Key::S),
             Command::NewScene => k(c, Key::N),
             Command::Export => k(cs, Key::B),
+            Command::Import => k(cs, Key::I),
             Command::Quit => k(c, Key::Q),
             Command::Undo => k(c, Key::Z),
             Command::Redo => k(c, Key::Y),
@@ -503,6 +514,7 @@ impl Command {
             Command::Rename => core.selection.len() == 1,
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
+            Command::Import | Command::NewMaterial => !playing,
             Command::NewScene => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::DebugContinue
@@ -541,6 +553,17 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 name,
                 template: 0,
                 attach_to,
+            })
+        }
+        Command::Import => {
+            ui.dialog = Some(Dialog::Import(Box::new(
+                super::import_dialog::ImportDialog::new(Vec::new(), &ui.assets.dir),
+            )))
+        }
+        Command::NewMaterial => {
+            ui.dialog = Some(Dialog::NewMaterial {
+                dir: ui.assets.dir.clone(),
+                name: "New Material".into(),
             })
         }
         Command::Export => {
@@ -1591,8 +1614,8 @@ pub fn play_from_here(core: &mut EditorCore, ui: &mut UiState) {
 }
 
 /// Handles an asset dropped onto the scene (viewport, hierarchy) or an
-/// entity: prefabs and models are instantiated, scripts attached, HDRIs set
-/// as the sky, audio clips become sound sources.
+/// entity: prefabs and models are instantiated, scripts attached, materials
+/// assigned, HDRIs set as the sky, audio clips become sound sources.
 pub fn drop_asset(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -1623,6 +1646,12 @@ pub fn drop_asset(
             return;
         };
         attach_script(core, ui, target, path);
+    } else if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
+        let Some(target) = onto.or(core.selection.primary()) else {
+            ui.error("Drop the material onto a mesh to use it");
+            return;
+        };
+        assign_material(core, ui, target, path);
     } else if lower.ends_with(".hdr") {
         let p = path.to_string();
         let r = core.edit("Set sky", move |_, s| {
@@ -1665,6 +1694,25 @@ pub fn drop_asset(
     } else {
         ui.status(format!("Nothing to do with {path} here"));
     }
+}
+
+/// Makes a material asset the material of an entity's mesh renderer.
+pub fn assign_material(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
+    if core.active_world().get::<MeshRenderer>(id).is_none() {
+        ui.error(format!(
+            "{} has no mesh to put a material on",
+            core.active_world().name(id)
+        ));
+        return;
+    }
+    let p = path.to_string();
+    let r = core.edit("Assign material", move |w, _| {
+        if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
+            mr.material_asset = Some(p);
+        }
+        Ok(())
+    });
+    ui.report(r, |_| format!("{path} assigned"));
 }
 
 /// Attaches (or replaces) the script of an entity.
@@ -1759,6 +1807,61 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_and_new_material_open_their_dialogs_and_materials_drop_onto_meshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        ui.assets.dir = "art".into();
+        run(Command::Import, &ctx, &mut core, &mut ui);
+        assert!(
+            matches!(&ui.dialog, Some(Dialog::Import(d)) if d.dest_dir == "art" && d.files.is_empty())
+        );
+        run(Command::NewMaterial, &ctx, &mut core, &mut ui);
+        assert!(matches!(&ui.dialog, Some(Dialog::NewMaterial { dir, .. }) if dir == "art"));
+        assert!(Command::ALL.contains(&Command::Import));
+        assert!(Command::ALL.contains(&Command::NewMaterial));
+
+        core.create_material("art/red.material.ron", None, false)
+            .unwrap();
+        let cube = core
+            .edit("cube", |w, _| {
+                let id = w.spawn_named("Cube");
+                w.insert(
+                    id,
+                    MeshRenderer::primitive(Primitive::Cube, Material::default()),
+                )
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+                Ok(id)
+            })
+            .unwrap();
+        let empty = core
+            .edit("empty", |w, _| Ok(w.spawn_named("Empty")))
+            .unwrap();
+        drop_asset(&mut core, &mut ui, "art/red.material.ron", None, Some(cube));
+        assert_eq!(
+            core.world
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some("art/red.material.ron")
+        );
+        assert_eq!(core.material_users("art/red.material.ron"), 1);
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "art/red.material.ron",
+            None,
+            Some(empty),
+        );
+        assert!(
+            core.world.get::<MeshRenderer>(empty).is_none(),
+            "no mesh: nothing is added"
+        );
+    }
 
     #[test]
     fn shift_shortcuts_win_over_their_unshifted_twins() {

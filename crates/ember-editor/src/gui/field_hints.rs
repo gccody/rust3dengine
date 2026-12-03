@@ -33,6 +33,8 @@ pub enum FieldHint {
     Multiline,
     /// An optional 3-vector (`null` or `[x, y, z]`) that starts at this value when enabled.
     OptionalVec3([f32; 3]),
+    /// A light intensity in Ember units, shown with its physical unit as well.
+    LightIntensity(super::light_units::LightQuantity),
 }
 
 const ALIGN_H: &[&str] = &["Left", "Center", "Right"];
@@ -100,6 +102,12 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
             Tagged(&[("Box", obstacle_box), ("Cylinder", obstacle_cylinder)])
         }
         ("nav_area", "volume") => OptionalVec3([1.0, 1.0, 1.0]),
+        ("spot_light" | "point_light", "intensity") => {
+            LightIntensity(super::light_units::LightQuantity::LuminousIntensity)
+        }
+        ("directional_light", "intensity") => {
+            LightIntensity(super::light_units::LightQuantity::Illuminance)
+        }
         ("fog", "mode") => Enum(&["Linear", "Exponential", "ExponentialSquared"]),
         ("material", "filter") => Enum(&["Linear", "Nearest"]),
         ("material", "wrap_u" | "wrap_v") => Enum(WRAP),
@@ -202,6 +210,20 @@ mod tests {
         check::<TextureFilter>("mesh_renderer.material", "filter", 2);
         check::<TextureWrap>("mesh_renderer.material", "wrap_u", 3);
         check::<TextureWrap>("material", "wrap_v", 3);
+    }
+
+    #[test]
+    fn light_intensities_have_units() {
+        use super::super::light_units::LightQuantity;
+        assert_eq!(
+            hint("spot_light", "intensity"),
+            Some(FieldHint::LightIntensity(LightQuantity::LuminousIntensity))
+        );
+        assert_eq!(
+            hint("directional_light", "intensity"),
+            Some(FieldHint::LightIntensity(LightQuantity::Illuminance))
+        );
+        assert_eq!(hint("ui_image", "intensity"), None);
     }
 
     #[test]

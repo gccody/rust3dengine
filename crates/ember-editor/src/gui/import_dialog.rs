@@ -1,0 +1,632 @@
+//! File → Import: copying files from outside the project into it, with the options a model
+//! needs (scale, up axis, material extraction).
+//!
+//! Users had no way to bring a model in except copying it into the project folder by hand,
+//! and nowhere to say that a file was authored in centimetres or Z-up. The dialog collects
+//! files (typed paths, an in-app file browser, or files dragged onto the window), shows the
+//! model options only when a model is among them, and runs [`EditorCore::import_files`],
+//! which stores the model options as import settings so every later placement applies
+//! them. The browser is built in because the editor has no native file dialog dependency
+//! and must work on a bare X session.
+
+use std::path::{Path, PathBuf};
+
+use egui::{RichText, Ui};
+
+use super::dialogs::{buttons, modal};
+use super::icons;
+use super::state::{Dialog, UiState};
+use super::theme::PALETTE;
+use super::widgets;
+use crate::core::{
+    EditorCore, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelImportSettings, UpAxis,
+    is_model_path,
+};
+
+/// Entries listed per folder at most by the browser.
+const MAX_LISTED: usize = 2000;
+
+/// One entry of the in-app file browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowseEntry {
+    /// File or folder name.
+    pub name: String,
+    /// Full path.
+    pub path: PathBuf,
+    /// Whether it is a folder.
+    pub is_dir: bool,
+}
+
+/// State of the Import dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportDialog {
+    /// Files to import (outside the project).
+    pub files: Vec<PathBuf>,
+    /// Folder shown by the browser.
+    pub browse_dir: PathBuf,
+    /// Cached listing of `browse_dir`.
+    pub entries: Vec<BrowseEntry>,
+    /// A typed file or folder path.
+    pub path_entry: String,
+    /// Project folder to import into ("" = a folder per file type).
+    pub dest_dir: String,
+    /// Uniform scale for models.
+    pub scale: f32,
+    /// Up axis of the models.
+    pub up_axis: UpAxis,
+    /// Extract the models' materials into material assets.
+    pub extract_materials: bool,
+    /// Problem with the last added path.
+    pub error: Option<String>,
+}
+
+/// The user's home folder (where the browser starts without files).
+fn home_dir() -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Folders and files in `dir` (folders first, then by name; hidden entries skipped).
+pub fn list_entries(dir: &Path) -> Vec<BrowseEntry> {
+    let mut out: Vec<BrowseEntry> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .take(MAX_LISTED * 4)
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_string();
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    let is_dir = e.file_type().ok()?.is_dir();
+                    Some(BrowseEntry {
+                        name,
+                        path: e.path(),
+                        is_dir,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out.truncate(MAX_LISTED);
+    out
+}
+
+impl ImportDialog {
+    /// A dialog importing `files` into `dest_dir` (browsing next to the first file).
+    pub fn new(files: Vec<PathBuf>, dest_dir: &str) -> Self {
+        let browse_dir = files
+            .first()
+            .and_then(|f| f.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(home_dir);
+        let mut d = Self {
+            files: Vec::new(),
+            entries: list_entries(&browse_dir),
+            browse_dir,
+            path_entry: String::new(),
+            dest_dir: dest_dir.to_string(),
+            scale: 1.0,
+            up_axis: UpAxis::Y,
+            extract_materials: false,
+            error: None,
+        };
+        for f in files {
+            d.add(f);
+        }
+        d
+    }
+
+    /// Adds a file (a folder is browsed instead). Duplicates are ignored.
+    pub fn add(&mut self, path: PathBuf) {
+        self.error = None;
+        if path.is_dir() {
+            self.browse(path);
+            return;
+        }
+        if !path.is_file() {
+            self.error = Some(format!("{} is not a file", path.display()));
+            return;
+        }
+        if self.files.contains(&path) {
+            return;
+        }
+        if self.files.len() >= MAX_IMPORT_FILES {
+            self.error = Some(format!("at most {MAX_IMPORT_FILES} files at once"));
+            return;
+        }
+        self.files.push(path);
+    }
+
+    /// Adds the typed path.
+    pub fn add_typed(&mut self) {
+        let typed = self.path_entry.trim();
+        if typed.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(typed);
+        self.path_entry.clear();
+        self.add(path);
+    }
+
+    /// Shows `dir` in the browser.
+    pub fn browse(&mut self, dir: PathBuf) {
+        self.entries = list_entries(&dir);
+        self.browse_dir = dir;
+    }
+
+    /// Whether a model is among the files (the model options apply).
+    pub fn has_models(&self) -> bool {
+        self.files
+            .iter()
+            .any(|f| f.to_str().is_some_and(is_model_path))
+    }
+
+    /// The import options chosen.
+    pub fn options(&self) -> ImportOptions {
+        let (lo, hi) = ModelImportSettings::SCALE_RANGE;
+        ImportOptions {
+            dest_dir: Some(self.dest_dir.trim().to_string()).filter(|d| !d.is_empty()),
+            scale: if self.scale.is_finite() {
+                self.scale.clamp(lo, hi)
+            } else {
+                1.0
+            },
+            up_axis: self.up_axis,
+            extract_materials: self.extract_materials,
+        }
+    }
+}
+
+/// Runs the import and reports it. Returns the imported files.
+pub fn run_import(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    files: &[PathBuf],
+    options: &ImportOptions,
+) -> Option<ImportReport> {
+    let r = core.import_files(files, options);
+    let report = ui.report(r, |rep| {
+        let mut msg = format!("Imported {} file(s)", rep.imported.len());
+        if !rep.materials.is_empty() {
+            msg.push_str(&format!(", {} material(s)", rep.materials.len()));
+        }
+        msg
+    })?;
+    for w in &report.warnings {
+        ui.toast(ember_runtime::LogLevel::Warn, w.clone());
+    }
+    super::assets::refresh(core, ui, true);
+    if let Some(first) = report.imported.first() {
+        super::assets::reveal(ui, first);
+    }
+    Some(report)
+}
+
+/// Imports files dragged onto the window: straight away into the browsed folder, or through
+/// the dialog when a model is among them (so its scale and axis can be set).
+pub fn import_dropped(core: &mut EditorCore, ui: &mut UiState, files: Vec<PathBuf>) {
+    if files.is_empty() {
+        return;
+    }
+    if let Some(Dialog::Import(d)) = &mut ui.dialog {
+        for f in files {
+            d.add(f);
+        }
+        return;
+    }
+    let dest = ui.assets.dir.clone();
+    let has_model = files.iter().any(|f| f.to_str().is_some_and(is_model_path));
+    if has_model || files.iter().any(|f| f.is_dir()) {
+        if ui.dialog.is_none() {
+            ui.dialog = Some(Dialog::Import(Box::new(ImportDialog::new(files, &dest))));
+        } else {
+            ui.error("Close the open dialog before importing");
+        }
+        return;
+    }
+    let options = ImportOptions {
+        dest_dir: Some(dest).filter(|d| !d.is_empty()),
+        ..ImportOptions::default()
+    };
+    run_import(core, ui, &files, &options);
+}
+
+fn browser(u: &mut Ui, d: &mut ImportDialog) {
+    let mut go: Option<PathBuf> = None;
+    let mut pick: Option<PathBuf> = None;
+    u.horizontal(|u| {
+        if widgets::icon_button(u, icons::ARROW_UP, "Parent folder").clicked()
+            && let Some(p) = d.browse_dir.parent()
+        {
+            go = Some(p.to_path_buf());
+        }
+        if widgets::icon_button(u, icons::HOUSE, "Home folder").clicked() {
+            go = Some(home_dir());
+        }
+        u.add(
+            egui::Label::new(
+                RichText::new(d.browse_dir.display().to_string())
+                    .monospace()
+                    .color(PALETTE.text_dim),
+            )
+            .truncate(),
+        );
+    });
+    egui::Frame::new()
+        .fill(PALETTE.bg_deep)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::same(4))
+        .show(u, |u| {
+            egui::ScrollArea::vertical()
+                .id_salt("import_browser")
+                .max_height(200.0)
+                .auto_shrink([false, false])
+                .show(u, |u| {
+                    if d.entries.is_empty() {
+                        widgets::hint(u, "Empty folder");
+                    }
+                    for e in &d.entries {
+                        let added = d.files.contains(&e.path);
+                        let (icon, color) = if e.is_dir {
+                            (icons::FOLDER, PALETTE.text_dim)
+                        } else {
+                            let kind = super::assets::kind_of(&e.name);
+                            let (icon, color, _) = super::assets::kind_style(kind);
+                            (icon, color)
+                        };
+                        let text = RichText::new(format!("{icon}  {}", e.name)).color(if added {
+                            PALETTE.accent
+                        } else {
+                            color
+                        });
+                        let resp = u.selectable_label(added, text);
+                        if e.is_dir && resp.double_clicked() || e.is_dir && resp.clicked() {
+                            go = Some(e.path.clone());
+                        } else if !e.is_dir && resp.clicked() {
+                            pick = Some(e.path.clone());
+                        }
+                    }
+                });
+        });
+    if let Some(dir) = go {
+        d.browse(dir);
+    }
+    if let Some(p) = pick {
+        if let Some(i) = d.files.iter().position(|f| *f == p) {
+            d.files.remove(i);
+        } else {
+            d.add(p);
+        }
+    }
+}
+
+/// Draws the dialog and imports when confirmed.
+pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d: ImportDialog) {
+    let ((ok, cancel), esc) = modal(
+        ctx,
+        "import",
+        "Import Files",
+        icons::DOWNLOAD_SIMPLE,
+        560.0,
+        |u| {
+            widgets::hint(
+                u,
+                "Copies files into the project. Click files below to add them, type a path, or drag files onto the editor window.",
+            );
+            u.add_space(4.0);
+            browser(u, &mut d);
+            u.horizontal(|u| {
+                let resp = u.add(
+                    egui::TextEdit::singleline(&mut d.path_entry)
+                        .hint_text("/path/to/model.glb")
+                        .desired_width(u.available_width() - 70.0),
+                );
+                // Enter adds the typed path; it must not also confirm the dialog.
+                let enter = resp.lost_focus()
+                    && u.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                if u.button("Add").clicked() || enter {
+                    d.add_typed();
+                }
+            });
+            if let Some(e) = &d.error {
+                u.label(RichText::new(format!("{}  {e}", icons::WARNING)).color(PALETTE.error));
+            }
+            u.add_space(4.0);
+            u.label(
+                RichText::new(format!("{} file(s) to import", d.files.len()))
+                    .color(PALETTE.text_dim),
+            );
+            let mut remove = None;
+            egui::ScrollArea::vertical()
+                .id_salt("import_files")
+                .max_height(110.0)
+                .show(u, |u| {
+                    for (i, f) in d.files.iter().enumerate() {
+                        u.horizontal(|u| {
+                            if widgets::icon_button(u, icons::X, "Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            let full = f.display().to_string();
+                            u.add(
+                                egui::Label::new(RichText::new(&full).color(PALETTE.text))
+                                    .truncate(),
+                            )
+                            .on_hover_text(full);
+                        });
+                    }
+                });
+            if let Some(i) = remove {
+                d.files.remove(i);
+            }
+            u.separator();
+            widgets::row_with_tip(
+                u,
+                "Into folder",
+                Some(
+                    "Project folder to copy into. Empty: a folder per type (assets/models, assets/textures, …).",
+                ),
+                |u| {
+                    u.add(
+                        egui::TextEdit::singleline(&mut d.dest_dir)
+                            .hint_text("automatic")
+                            .desired_width(f32::INFINITY),
+                    )
+                },
+            );
+            if d.has_models() {
+                u.label(
+                    RichText::new(format!("{}  Models", icons::CUBE_TRANSPARENT))
+                        .color(PALETTE.text_dim),
+                );
+                widgets::row_with_tip(
+                    u,
+                    "Scale",
+                    Some(
+                        "Applied to every placed instance: 0.01 for files in centimetres, 0.0254 for inches.",
+                    ),
+                    |u| widgets::drag_f32(u, &mut d.scale, 0.01, 0.0001..=10000.0),
+                );
+                let mut axis = usize::from(d.up_axis == UpAxis::Z);
+                if widgets::combo_row(
+                    u,
+                    "Up axis",
+                    ("import_up", 0u64),
+                    &mut axis,
+                    &["Y up (glTF)", "Z up (CAD, some exporters)"],
+                ) {
+                    d.up_axis = if axis == 1 { UpAxis::Z } else { UpAxis::Y };
+                }
+                widgets::row_with_tip(
+                    u,
+                    "Extract materials",
+                    Some(
+                        "Write the models' materials as .material.ron assets (textures as PNG files) so they can be edited; placed instances use them.",
+                    ),
+                    |u| u.checkbox(&mut d.extract_materials, ""),
+                );
+                widgets::hint(
+                    u,
+                    "Change these later with Import settings… in the model's context menu.",
+                );
+            }
+            buttons(u, "Import", !d.files.is_empty())
+        },
+    );
+    if cancel || esc {
+        ui.dialog = None;
+        return;
+    }
+    if !ok {
+        ui.dialog = Some(Dialog::Import(Box::new(d)));
+        return;
+    }
+    ui.dialog = None;
+    let options = d.options();
+    if run_import(core, ui, &d.files, &options).is_none() {
+        // Keep the dialog open so the choice can be corrected.
+        ui.dialog = Some(Dialog::Import(Box::new(d)));
+    }
+}
+
+/// State of the Import settings dialog of one model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportSettingsDialog {
+    /// The model.
+    pub model: String,
+    /// The settings being edited.
+    pub settings: ModelImportSettings,
+}
+
+/// Opens the import settings of a model (reporting a broken settings file).
+pub fn open_settings(core: &EditorCore, ui: &mut UiState, model: &str) {
+    match core.model_import_settings(model) {
+        Ok(settings) => {
+            ui.dialog = Some(Dialog::ImportSettings(Box::new(ImportSettingsDialog {
+                model: model.to_string(),
+                settings,
+            })));
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
+/// Draws a model's import settings dialog and saves them when confirmed.
+pub fn show_settings(
+    ctx: &egui::Context,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    mut d: ImportSettingsDialog,
+) {
+    let ((ok, cancel), esc) = modal(
+        ctx,
+        "import_settings",
+        "Import Settings",
+        icons::CUBE_TRANSPARENT,
+        440.0,
+        |u| {
+            u.label(RichText::new(&d.model).monospace().color(PALETTE.text));
+            u.add_space(4.0);
+            widgets::row_with_tip(
+                u,
+                "Scale",
+                Some("Uniform scale of every placed instance."),
+                |u| widgets::drag_f32(u, &mut d.settings.scale, 0.01, 0.0001..=10000.0),
+            );
+            let mut axis = usize::from(d.settings.up_axis == UpAxis::Z);
+            if widgets::combo_row(
+                u,
+                "Up axis",
+                ("settings_up", 0u64),
+                &mut axis,
+                &["Y up (glTF)", "Z up (CAD, some exporters)"],
+            ) {
+                d.settings.up_axis = if axis == 1 { UpAxis::Z } else { UpAxis::Y };
+            }
+            let n = d.settings.materials.iter().flatten().count();
+            widgets::row(u, "Materials", |u| {
+                u.label(
+                    RichText::new(if n == 0 {
+                        "the model's own".to_string()
+                    } else {
+                        format!("{n} extracted")
+                    })
+                    .color(PALETTE.text_faint),
+                );
+                if n > 0
+                    && u.small_button("Use the model's")
+                        .on_hover_text(
+                            "Forget the extracted materials for later placements (the files stay)",
+                        )
+                        .clicked()
+                {
+                    d.settings.materials.clear();
+                }
+            });
+            widgets::hint(
+                u,
+                "Applies to instances placed from now on; existing instances keep their transform.",
+            );
+            buttons(u, "Save", true)
+        },
+    );
+    if cancel || esc {
+        ui.dialog = None;
+        return;
+    }
+    if !ok {
+        ui.dialog = Some(Dialog::ImportSettings(Box::new(d)));
+        return;
+    }
+    ui.dialog = None;
+    let r = core.set_model_import_settings(&d.model, d.settings.clone());
+    ui.report(r, |_| format!("Saved the import settings of {}", d.model));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_added_once_and_folders_are_browsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Crate.GLB");
+        let tex = dir.path().join("wood.png");
+        std::fs::write(&model, b"x").unwrap();
+        std::fs::write(&tex, b"x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join(".hidden"), b"x").unwrap();
+
+        let mut d = ImportDialog::new(vec![tex.clone()], "art");
+        assert_eq!(d.browse_dir, dir.path());
+        assert!(!d.has_models());
+        let names: Vec<&str> = d.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["sub", "Crate.GLB", "wood.png"],
+            "folders first, hidden skipped"
+        );
+        d.add(model.clone());
+        d.add(model.clone());
+        assert_eq!(d.files, [tex, model]);
+        assert!(d.has_models());
+        d.path_entry = dir.path().join("sub").display().to_string();
+        d.add_typed();
+        assert_eq!(d.browse_dir, dir.path().join("sub"));
+        assert_eq!(d.files.len(), 2);
+        d.path_entry = dir.path().join("missing.glb").display().to_string();
+        d.add_typed();
+        assert!(d.error.is_some());
+        assert_eq!(d.files.len(), 2);
+    }
+
+    #[test]
+    fn options_are_sanitized() {
+        let mut d = ImportDialog::new(Vec::new(), "  ");
+        assert_eq!(d.options().dest_dir, None);
+        d.dest_dir = "art/props".into();
+        d.scale = f32::NAN;
+        assert_eq!(d.options().scale, 1.0);
+        d.scale = 1e9;
+        assert_eq!(d.options().scale, ModelImportSettings::SCALE_RANGE.1);
+        d.up_axis = UpAxis::Z;
+        d.extract_materials = true;
+        let o = d.options();
+        assert_eq!(o.dest_dir.as_deref(), Some("art/props"));
+        assert_eq!(o.up_axis, UpAxis::Z);
+        assert!(o.extract_materials);
+    }
+
+    #[test]
+    fn dropped_files_import_directly_unless_a_model_needs_options() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(project.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let png = outside.path().join("logo.png");
+        std::fs::write(&png, b"png").unwrap();
+        ui.assets.dir = "art".into();
+        import_dropped(&mut core, &mut ui, vec![png.clone()]);
+        assert!(project.path().join("art/logo.png").is_file());
+        assert!(ui.dialog.is_none());
+        // Again: a free name instead of overwriting.
+        import_dropped(&mut core, &mut ui, vec![png]);
+        assert!(project.path().join("art/logo (2).png").is_file());
+
+        let glb = outside.path().join("crate.glb");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../projects/sandbox/assets/models/textured_crate.glb"),
+            &glb,
+        )
+        .unwrap();
+        import_dropped(&mut core, &mut ui, vec![glb.clone()]);
+        let Some(Dialog::Import(d)) = &ui.dialog else {
+            panic!("a model opens the dialog");
+        };
+        assert_eq!(d.files, [glb]);
+        assert_eq!(d.dest_dir, "art");
+        // More files dropped while it is open join it.
+        let wav = outside.path().join("hit.wav");
+        std::fs::write(&wav, b"RIFF").unwrap();
+        import_dropped(&mut core, &mut ui, vec![wav]);
+        let Some(Dialog::Import(d)) = &mut ui.dialog else {
+            panic!()
+        };
+        assert_eq!(d.files.len(), 2);
+        d.scale = 0.01;
+        let (files, options) = (d.files.clone(), d.options());
+        let report = run_import(&mut core, &mut ui, &files, &options).unwrap();
+        assert_eq!(report.imported, ["art/crate.glb", "art/hit.wav"]);
+        assert_eq!(
+            core.model_import_settings("art/crate.glb").unwrap().scale,
+            0.01
+        );
+        assert_eq!(ui.assets.selected.as_deref(), Some("art/crate.glb"));
+    }
+}
