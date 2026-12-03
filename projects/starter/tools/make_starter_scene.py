@@ -116,7 +116,7 @@ ent(
     transform=transform(cam_pos, look_rotation(cam_pos, cam_target)),
     camera="(fov_y_degrees: 55.0, near: 0.1, far: 200.0, primary: true)",
     audio_listener="(volume: 1.0)",
-    script='(path: "scripts/follow_camera.spk", fields: {"target": Entity(3)})',
+    script='(path: "scripts/follow_camera.spk", fields: {"target": Entity(3), "offset": Vec3((0.0, 5.0, 9.0))})',
 )
 sun_pos = (-8.0, 12.0, 6.0)
 ent(
@@ -129,8 +129,11 @@ ent(
     tags='["player"]',
     transform=transform(PLAYER_START),
     mesh_renderer=mesh("Capsule", material((0.22, 0.5, 0.95), 0.35)),
-    rigid_body="(body_type: Dynamic, lock_rotations: true, can_sleep: false)",
-    collider="(shape: Capsule(half_height: 0.5, radius: 0.5), friction: 0.2)",
+    # A kinematic character: the character controller walks it up steps
+    # and slopes (scripts/player.spk calls walk() and jump()).
+    rigid_body="(body_type: KinematicPosition)",
+    collider="(shape: Capsule(half_height: 0.5, radius: 0.5))",
+    character_controller="()",
     script='(path: "scripts/player.spk")',
 )
 assert ids["Player"] == 3, "the camera's target field refers to entity 3"
@@ -170,6 +173,30 @@ block("Stone 1", "Level", (5.0, 0.3, -1.5), (2.5, 0.6, 2.5), (0.6, 0.6, 0.62))
 block("Stone 2", "Level", (7.0, 0.6, -4.5), (2.5, 1.2, 2.5), (0.56, 0.56, 0.6))
 block("Lookout", "Level", (4.0, 0.9, -7.5), (3.5, 1.8, 3.5), (0.52, 0.52, 0.56))
 block("Low Wall", "Level", (-4.5, 0.4, -2.0), (6.0, 0.8, 0.6), (0.62, 0.55, 0.45))
+
+# Steps (0.2 m risers) up to Stone 1 from the south, and a 35 degree ramp up
+# to the lookout from the west: the character controller walks up both.
+STEP_RISE = 0.2
+STEP_RUN = 0.3
+for i in range(2):
+    h = STEP_RISE * (i + 1)
+    z = -0.25 + STEP_RUN * (2 - i) - STEP_RUN / 2
+    block(f"Step {i + 1}", "Level", (5.0, h / 2, z), (2.5, h, STEP_RUN), (0.66, 0.66, 0.68))
+
+RAMP_DEGREES = 35.0
+LOOKOUT_WEST = 4.0 - 3.5 / 2
+LOOKOUT_TOP = 1.8
+ramp_len = LOOKOUT_TOP / math.sin(math.radians(RAMP_DEGREES))
+ramp_thick = 0.2
+a = math.radians(RAMP_DEGREES)
+foot_x = LOOKOUT_WEST - ramp_len * math.cos(a)
+ramp_centre = (
+    foot_x + ramp_len / 2 * math.cos(a) + ramp_thick / 2 * math.sin(a),
+    ramp_len / 2 * math.sin(a) - ramp_thick / 2 * math.cos(a),
+    -7.5,
+)
+quat_z = (0.0, 0.0, math.sin(a / 2), math.cos(a / 2))
+block("Ramp", "Level", ramp_centre, (ramp_len, ramp_thick, 2.0), (0.6, 0.58, 0.55), rot=quat_z)
 
 group("Props")
 for i, (x, z, r) in enumerate([(-6.5, 4.5, 20.0), (-7.5, 3.0, -10.0), (6.5, 6.0, 35.0)]):

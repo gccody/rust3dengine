@@ -159,7 +159,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Character Controller",
             icons::PERSON_SIMPLE_RUN,
             "Physics",
-            "Walks a character with move_and_slide: steps, slopes, ground snapping, moving platforms.",
+            "Moves a character from a script (self.walk and self.jump, or move_and_slide): gravity, jumps, steps, slopes, ground snapping, moving platforms.",
         ),
         "particle_emitter" => (
             "Particle Emitter",

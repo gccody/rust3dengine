@@ -22,6 +22,7 @@ use super::icons;
 use super::level_tools;
 use super::state::{Action, Marquee, UiState};
 use super::theme::{self, PALETTE};
+use super::ui_preview;
 use super::ui_tools;
 use super::widgets;
 use crate::camera::{screen_ray, world_to_screen};
@@ -212,15 +213,27 @@ fn icon_entities(world: &World) -> Vec<(EntityId, &'static str, Color32)> {
 
 /// Draws the viewport tab. `texture` is the rendered scene.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
-    let avail = u.available_size().max(EVec2::splat(16.0));
+    // The toolbars get a strip of their own so they never cover the image or the game UI
+    // previewed in it (see `ui_preview`).
+    let area = u.available_rect_before_wrap();
+    let area = Rect::from_min_size(area.min, area.size().max(EVec2::splat(16.0)));
+    let toolbar = !(core.is_playing() && ui.view.game_camera);
+    let (bar, image) = ui_preview::split_toolbar(area, toolbar);
+    u.painter()
+        .rect_filled(bar, CornerRadius::ZERO, PALETTE.bg_panel);
+    let avail = image.size().max(EVec2::splat(16.0));
     let ppp = u.ctx().pixels_per_point();
     ui.viewport_pixels = (
         (avail.x * ppp).round().max(1.0) as u32,
         (avail.y * ppp).round().max(1.0) as u32,
     );
+    let image = Rect::from_min_size(image.min, avail);
     let response = match ui.viewport_texture {
-        Some(tex) => u.add(egui::Image::new((tex, avail)).sense(Sense::click_and_drag())),
-        None => u.allocate_response(avail, Sense::click_and_drag()),
+        Some(tex) => u.put(
+            image,
+            egui::Image::new((tex, avail)).sense(Sense::click_and_drag()),
+        ),
+        None => u.allocate_rect(image, Sense::click_and_drag()),
     };
     let rect = response.rect;
     ui.viewport_rect = rect;
@@ -261,7 +274,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ),
             PALETTE.success,
         );
-        overlays(u, core, ui, rect);
+        overlays(u, core, ui, rect, bar);
         return;
     }
     if playing && ui.view.game_camera && press_ok && captures_on_press(&ctx, &response) {
@@ -270,7 +283,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         // once instead of needing a second click.
         capture_game_input(core, ui);
         forward_game_input(&ctx, core, ui, rect);
-        overlays(u, core, ui, rect);
+        overlays(u, core, ui, rect, bar);
         return;
     }
 
@@ -654,18 +667,27 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         } else {
             None
         };
-        if let Some(id) = hovered_icon.or(ui_hit) {
-            if modifiers.command || modifiers.shift {
-                core.selection.toggle(id);
-            } else {
-                core.selection.set(Some(id));
+        let faded = ui_preview::preview_alpha(
+            core.active_world(),
+            core.selection.primary(),
+            ui.view.fade_game_ui,
+        ) < 1.0;
+        match ui_preview::click_target(hovered_icon, ui_hit, faded) {
+            ui_preview::ClickTarget::Select(id) => {
+                if modifiers.command || modifiers.shift {
+                    core.selection.toggle(id);
+                } else {
+                    core.selection.set(Some(id));
+                }
+                super::hierarchy::reveal(core.active_world(), ui, id);
             }
-            super::hierarchy::reveal(core.active_world(), ui, id);
-        } else {
-            ui.actions.push(Action::Pick {
-                pos: to_local(p),
-                add: modifiers.command || modifiers.shift,
-            });
+            ui_preview::ClickTarget::Pick3d { fallback } => {
+                ui.actions.push(Action::Pick {
+                    pos: to_local(p),
+                    add: modifiers.command || modifiers.shift,
+                    fallback,
+                });
+            }
         }
     }
     if press_ok
@@ -772,7 +794,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if !playing {
         ui_tools::overlay(&ctx, core, ui, rect);
     }
-    overlays(u, core, ui, rect);
+    overlays(u, core, ui, rect, bar);
     let _ = flying;
 }
 
@@ -968,9 +990,9 @@ fn box_select(core: &mut EditorCore, cam: &CameraDesc, rect: Rect, size: Vec2, m
     }
 }
 
-/// Viewport overlay toolbars: tools (top-left), view options (top-right),
-/// orientation widget and statistics.
-fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
+/// Viewport toolbars in the strip `bar` above the image `rect`: tools (left), view
+/// options (right); the orientation widget and statistics float over the image.
+fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar: Rect) {
     let ctx = u.ctx().clone();
     // Looking through the game camera: the game's own HUD owns the view.
     if core.is_playing() && ui.view.game_camera {
@@ -980,7 +1002,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
     // Tools.
     let overlay = egui::Area::new(egui::Id::unique("viewport_tools"))
         .order(egui::Order::Middle)
-        .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
+        .fixed_pos(bar.min + egui::vec2(6.0, 3.0))
         .show(&ctx, |a| {
             overlay_frame().show(a, |a| {
                 a.horizontal(|a| {
@@ -1097,7 +1119,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
     let overlay = egui::Area::new(egui::Id::unique("viewport_view"))
         .order(egui::Order::Middle)
         .pivot(Align2::RIGHT_TOP)
-        .fixed_pos(egui::pos2(rect.max.x - 8.0, rect.min.y + 8.0))
+        .fixed_pos(egui::pos2(bar.max.x - 6.0, bar.min.y + 3.0))
         .show(&ctx, |a| {
             overlay_frame().show(a, |a| {
                 a.horizontal(|a| {
@@ -1107,6 +1129,10 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                         m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
                         m.checkbox(&mut ui.view.stats, "Statistics");
                         m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
+                        m.checkbox(
+                            &mut ui.view.fade_game_ui,
+                            "Fade game UI while editing 3D objects",
+                        );
                         m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
                         m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
                         m.separator();
@@ -1153,6 +1179,13 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                             ui.prefs_dirty = true;
                         }
                     });
+                    let game_ui_tip = "Game UI preview: show the scene's menus and HUD in the \
+                        view (they fade while a 3D object is selected; see View)";
+                    if widgets::icon_toggle(a, ui.view.game_ui, icons::SQUARES_FOUR, game_ui_tip)
+                        .clicked()
+                    {
+                        commands::run(Command::ToggleGameUi, &ctx, core, ui);
+                    }
                     if widgets::icon_toggle(a, ui.view.grid, icons::GRID_FOUR, "Grid").clicked() {
                         ui.view.grid = !ui.view.grid;
                     }
@@ -1165,7 +1198,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
         });
     super::focus::record_scene_overlay(ui, overlay.response.layer_id);
     // Orientation widget (click an axis to look along it).
-    let center = egui::pos2(rect.max.x - 52.0, rect.min.y + 92.0);
+    let center = egui::pos2(rect.max.x - 52.0, rect.min.y + 52.0);
     orientation_widget(u, core, center);
     stats_overlay(&ctx, core, ui, rect);
 }

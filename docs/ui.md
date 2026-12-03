@@ -220,9 +220,19 @@ play mode the viewport's pointer and keys drive the UI, and `ui.state`,
 
 In the GUI editor:
 
-* **Preview.** The scene view draws the game UI in edit mode (View › Game
-  UI): screen canvases at the view's resolution, world-space canvases
-  through the editor camera.
+* **Preview.** The scene view draws the game UI in edit mode: screen
+  canvases at the view's resolution, world-space canvases through the
+  editor camera. The view's toolbars sit in a strip above the image, so
+  nothing covers the UI's edges where HUDs usually go. The **Game UI**
+  button in that toolbar (or View › Game UI) hides and shows the preview,
+  and it fades to 30% while a 3D object is selected so the level shows
+  through a full-screen menu (View › Fade game UI while editing 3D
+  objects).
+* **Empty texts.** A new Text element starts empty, since scores and
+  messages are usually set by a script (`ui.set_text`). In the editor, an
+  empty text (other than the text a Text Field shows) displays its entity
+  name as a faint placeholder (`‹Score›`) so it can be found and placed; the game
+  draws nothing. The inspector's Text box says so too.
 * **Selecting.** Clicking a UI element selects it. A click on a widget's
   part (a button's label, a slider's handle) selects the widget first, and a
   second click selects the part. Invisible elements (a faded-out UI Group,

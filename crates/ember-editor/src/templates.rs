@@ -335,6 +335,28 @@ mod tests {
         assert_eq!(scripts, shipped);
     }
 
+    /// The starter's player and camera are the script templates a newcomer
+    /// attaches in the tutorial, so what they learn is what they shipped.
+    #[test]
+    fn starter_player_and_camera_are_the_script_templates() {
+        let file = |rel: &str| {
+            ProjectTemplate::Starter
+                .files()
+                .iter()
+                .find(|(p, _)| *p == rel)
+                .map(|(_, c)| *c)
+                .unwrap()
+        };
+        assert_eq!(
+            file("scripts/player.spk"),
+            crate::script_templates::source("Player controller")
+        );
+        assert_eq!(
+            file("scripts/follow_camera.spk"),
+            crate::script_templates::source("Follow camera")
+        );
+    }
+
     #[test]
     fn creates_projects_and_validates() {
         let dir = tempfile::tempdir().unwrap();

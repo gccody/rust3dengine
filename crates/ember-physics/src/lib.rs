@@ -55,6 +55,8 @@ use ember_core::{
 use rapier3d::prelude as rp;
 
 mod character;
+mod character_motor;
+mod character_touch;
 mod convert;
 mod error;
 mod events;
@@ -63,6 +65,8 @@ mod queries;
 mod shapes;
 
 pub use character::{CharacterMove, MAX_CHARACTER_DT, MAX_CHARACTER_MOTION};
+pub use character_motor::MAX_JUMP_HEIGHT;
+pub use character_touch::TOUCH_GRACE;
 pub use error::PhysicsError;
 pub use events::{ContactEvent, ContactImpact, JointBreak};
 pub use queries::{QueryOptions, QueryShape, RayHit};
@@ -72,6 +76,8 @@ pub use shapes::{
 };
 
 use character::CharacterState;
+use character_motor::MotorState;
+use character_touch::Touches;
 use convert::{from_rp, pose, quat_from_rp, rigid, to_rp};
 use events::EventCollector;
 use joints::JointState;
@@ -530,6 +536,9 @@ pub struct Physics {
     collider_entities: HashMap<rp::ColliderHandle, EntityId>,
     joints: BTreeMap<EntityId, JointState>,
     characters: BTreeMap<EntityId, CharacterState>,
+    motors: BTreeMap<EntityId, MotorState>,
+    /// What characters touch (their collision events).
+    touches: Touches,
     world_anchor: Option<rp::RigidBodyHandle>,
     pending: Vec<(EntityId, Command)>,
     collector: EventCollector,
@@ -576,6 +585,8 @@ impl Physics {
             collider_entities: HashMap::new(),
             joints: BTreeMap::new(),
             characters: BTreeMap::new(),
+            motors: BTreeMap::new(),
+            touches: Touches::default(),
             world_anchor: None,
             pending: Vec::new(),
             collector: EventCollector::default(),
@@ -974,6 +985,8 @@ impl Physics {
         self.update_mass_properties(&mass_dirty);
         self.sync_joints(world, &inactive);
         self.characters.retain(|id, _| world.contains(*id));
+        self.motors.retain(|id, _| world.contains(*id));
+        self.retain_character_touches(world);
         self.diagnostics
             .reported
             .retain(|(id, _), _| world.contains(*id));
@@ -1572,6 +1585,7 @@ impl Physics {
         self.world.integration_parameters.dt = dt;
         self.world.step_with_events(&(), &self.collector);
         self.collect_events();
+        self.age_character_touches(dt);
         self.check_joint_breaks(dt);
         for state in self.bodies.values_mut() {
             if let Some(b) = self.world.bodies.get_mut(state.handle) {
@@ -1601,13 +1615,19 @@ impl Physics {
             ) else {
                 continue;
             };
+            let sensor = flags.contains(rp::CollisionEventFlags::SENSOR);
+            // A character's solid touches are also reported by its
+            // controller (see `character_touch`): one start and one end.
+            if !sensor && !self.merge_rapier_contact(a, b, started) {
+                continue;
+            }
             self.events.push(ContactEvent {
                 collider_a: a,
                 collider_b: b,
                 body_a: self.body_of(a),
                 body_b: self.body_of(b),
                 started,
-                sensor: flags.contains(rp::CollisionEventFlags::SENSOR),
+                sensor,
             });
         }
         for raw in self.collector.take_impacts() {

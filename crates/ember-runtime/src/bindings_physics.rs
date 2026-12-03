@@ -325,6 +325,38 @@ fn register_queries(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     ));
     reg!(r.function(
         "physics",
+        "sphere_cast_from",
+        &[
+            Type::Entity,
+            Type::Vec3,
+            Type::Float,
+            Type::Vec3,
+            Type::Float
+        ],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let ignore = entity(a, 0)?;
+            let origin = finite3(vec3(a, 1)?, "origin")?;
+            let radius = positive(float(a, 2)?, "radius")?;
+            let dir = direction(a, 3)?;
+            let max = positive(float(a, 4)?, "max distance")?;
+            let options = QueryOptions {
+                exclude: Some(ignore),
+                ..QueryOptions::default()
+            };
+            let hit = s.physics.shape_cast(
+                QueryShape::Sphere { radius },
+                origin,
+                Quat::IDENTITY,
+                dir,
+                max,
+                &options,
+            );
+            hit_result(s, hit)
+        }
+    ));
+    reg!(r.function(
+        "physics",
         "box_cast",
         &[
             Type::Vec3,
@@ -951,13 +983,17 @@ fn register_character(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
-            if !s.world.has::<RigidBody>(id) {
+            // A character is moved by its script, not by forces: a missing
+            // or dynamic body becomes kinematic (a dynamic one would fall
+            // and tumble under the controller).
+            let body = s.world.get::<RigidBody>(id).map(|b| *b);
+            if body.is_none_or(|b| b.body_type == BodyType::Dynamic) {
                 s.world
                     .insert(
                         id,
                         RigidBody {
                             body_type: BodyType::KinematicPosition,
-                            ..RigidBody::default()
+                            ..body.unwrap_or_default()
                         },
                     )
                     .map_err(|e| e.to_string())?;

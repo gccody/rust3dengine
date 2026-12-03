@@ -1,8 +1,11 @@
 //! The Spark code editor: one dock tab per open script.
 //!
 //! It highlights with the real Spark lexer (so colours always agree with
-//! the compiler), shows line numbers and error markers in a gutter, lists
-//! diagnostics in a fixed strip (clicking one jumps to it), auto-indents,
+//! the compiler), shows line numbers and error markers in a gutter,
+//! underlines the exact text of each error and warning (hover it for the
+//! message and its "did you mean" help, see [`super::script_diagnostics`]),
+//! lists diagnostics in a fixed strip (clicking one jumps to it, and a
+//! misspelt name has a one-click fix), auto-indents,
 //! converts tabs to spaces, has a find & replace bar (see [`super::find`])
 //! and type-aware completion (see [`super::completion`]), and never silently
 //! loses work: files changed on disk reload automatically when there are no
@@ -26,6 +29,7 @@ use spark::lexer::{TokenKind, tokenize};
 
 use super::find::{self, FindRequest, FindState};
 use super::icons;
+use super::script_diagnostics as diag;
 use super::state::{ScriptDoc, Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
@@ -286,22 +290,21 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     let r = core.write_script(path, &text, true);
     let playing = core.is_playing();
     if let Some(diags) = ui.report(r, |d| {
-        if d.is_empty() {
+        if d.iter().any(|d| d.is_error()) {
+            format!("Saved {path} with {}", diag::summary(d))
+        } else {
             format!(
                 "Saved {path}{}",
                 if playing { " (hot reloaded)" } else { "" }
-            )
-        } else {
-            format!(
-                "Saved {path} with {} error{}",
-                d.len(),
-                if d.len() == 1 { "" } else { "s" }
             )
         }
     }) && let Some(doc) = ui.scripts.get_mut(path)
     {
         doc.saved = text;
-        doc.diagnostics = diags;
+        // A save that compiles reports nothing; keep the live warnings.
+        if !diags.is_empty() {
+            doc.diagnostics = diags;
+        }
         doc.conflict = false;
         doc.disk_mtime = mtime(core, path);
         if let Err(e) = core.set_breakpoints(path, &shown) {
@@ -647,22 +650,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         doc.find_request = Some(FindRequest::Find);
                     }
                 }
-                if doc.diagnostics.is_empty() {
-                    u.label(
-                        RichText::new(format!("{} No problems", icons::CHECK_CIRCLE))
+                let summary = diag::summary(&doc.diagnostics);
+                match diag::counts(&doc.diagnostics) {
+                    (0, 0) => u.label(
+                        RichText::new(format!("{} {summary}", icons::CHECK_CIRCLE))
                             .color(PALETTE.success),
-                    );
-                } else {
-                    let n = doc.diagnostics.len();
-                    u.label(
-                        RichText::new(format!(
-                            "{} {n} problem{}",
-                            icons::WARNING_CIRCLE,
-                            if n == 1 { "" } else { "s" }
-                        ))
-                        .color(PALETTE.error),
-                    );
-                }
+                    ),
+                    (0, _) => u.label(
+                        RichText::new(format!("{} {summary}", icons::WARNING))
+                            .color(PALETTE.warning),
+                    ),
+                    _ => u.label(
+                        RichText::new(format!("{} {summary}", icons::WARNING_CIRCLE))
+                            .color(PALETTE.error),
+                    ),
+                };
             });
         });
         if doc.conflict {
@@ -794,11 +796,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
 
     let font = FontId::monospace(13.0);
     let row_h = u.fonts_mut(|f| f.row_height(&font));
-    let error_lines: std::collections::BTreeMap<usize, String> = doc
-        .diagnostics
-        .iter()
-        .map(|d| (d.line as usize, d.message.clone()))
-        .collect();
+    // The diagnostics belong to the text last checked; the buffer is edited
+    // below, so keep a copy (ranges that no longer fit are skipped).
+    let diagnostics = doc.diagnostics.clone();
+    let error_lines = diag::by_line(&diagnostics);
     let goto = doc.goto.take();
     let select = doc
         .select
@@ -1026,8 +1027,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         continue;
                     }
                     let err = error_lines.get(&line);
-                    let color = if err.is_some() {
-                        PALETTE.error
+                    let color = if let Some(d) = err {
+                        diag::color(d)
                     } else if cursor_line == Some(line) {
                         PALETTE.text
                     } else {
@@ -1073,48 +1074,62 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             egui::Stroke::new(1.0, PALETTE.bg_deep),
                         ));
                     }
-                    if err.is_some() {
-                        if !has_bp {
-                            painter.circle_filled(mid, 3.0, PALETTE.error);
-                        }
-                        // Squiggle under the line.
-                        let x0 = out.galley_pos.x;
-                        let row_w = out
-                            .galley
-                            .rows
-                            .get(line - 1)
-                            .map_or(40.0, |r| r.rect().width())
-                            .max(12.0);
-                        let yb = y + row_h - 1.0;
-                        let mut pts = Vec::new();
-                        let mut x = x0;
-                        let mut up = true;
-                        while x < x0 + row_w {
-                            pts.push(egui::pos2(x, if up { yb - 1.5 } else { yb + 0.5 }));
-                            x += 3.0;
-                            up = !up;
-                        }
-                        u.painter().add(egui::Shape::line(
-                            pts,
-                            egui::Stroke::new(1.0, PALETTE.error),
-                        ));
+                    if let Some(d) = err
+                        && !has_bp
+                    {
+                        painter.circle_filled(mid, 3.0, diag::color(d));
                     }
+                }
+                // Squiggles under exactly the text each diagnostic is about;
+                // hovering the squiggled text shows its message and help.
+                let origin = out.galley_pos.to_vec2();
+                let mut marks = Vec::new();
+                for d in &diagnostics {
+                    let Some((a, b)) = diag::char_range(&doc.text, d) else {
+                        continue;
+                    };
+                    let ra = out.galley.pos_from_cursor(CCursor::new(a));
+                    let rb = out.galley.pos_from_cursor(CCursor::new(b));
+                    // A range wrapped onto the next row ends at its row's end.
+                    let x1 = if (rb.min.y - ra.min.y).abs() < 1.0 {
+                        rb.min.x
+                    } else {
+                        out.galley
+                            .rows
+                            .iter()
+                            .find(|r| (r.rect().min.y - ra.min.y).abs() < 1.0)
+                            .map_or(ra.max.x, |r| r.rect().max.x)
+                    };
+                    let mark = egui::Rect::from_min_max(
+                        ra.min + origin,
+                        egui::pos2(
+                            (x1 + origin.x).max(ra.min.x + origin.x + 6.0),
+                            ra.max.y + origin.y,
+                        ),
+                    );
+                    squiggle(
+                        u.painter(),
+                        mark.min.x,
+                        mark.max.x,
+                        mark.max.y - 1.0,
+                        diag::color(d),
+                    );
+                    marks.push((mark, d));
+                }
+                // (Not over an open completion list.)
+                if doc.completion.is_none()
+                    && let Some(p) = out.response.hover_pos()
+                    && let Some(d) = diag::hovered(&marks, p)
+                {
+                    diagnostic_tooltip(u, "code_diag_tip", d);
                 }
                 // Hover a gutter error dot / line number for its message.
                 if let Some(p) = u.ctx().pointer_hover_pos()
                     && gutter.contains(p)
                 {
                     let line = line_at(p.y).unwrap_or(0);
-                    if let Some(msg) = error_lines.get(&line) {
-                        egui::Tooltip::always_open(
-                            u.ctx().clone(),
-                            u.layer_id(),
-                            egui::Id::unique("gutter_tip"),
-                            egui::PopupAnchor::Pointer,
-                        )
-                        .show(|u| {
-                            u.label(RichText::new(msg).color(PALETTE.error));
-                        });
+                    if let Some(d) = error_lines.get(&line) {
+                        diagnostic_tooltip(u, "gutter_tip", d);
                     }
                 }
                 // Editor conveniences.
@@ -1261,6 +1276,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
 
     // Diagnostics strip.
     let mut jump = None;
+    let mut fix = None;
     egui::Frame::new()
         .fill(PALETTE.bg_deep)
         .corner_radius(4)
@@ -1279,27 +1295,49 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         );
                     }
                     for d in &doc.diagnostics {
-                        let text = RichText::new(format!(
-                            "{}  Ln {}, Col {}   {}",
-                            icons::WARNING_CIRCLE,
-                            d.line,
-                            d.col,
-                            d.message
-                        ))
-                        .color(PALETTE.error)
-                        .monospace();
-                        if u.add(egui::Label::new(text).sense(egui::Sense::click()))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Go to this line")
-                            .clicked()
-                        {
-                            jump = Some((d.line as usize, d.col as usize));
-                        }
+                        let icon = if d.is_error() {
+                            icons::WARNING_CIRCLE
+                        } else {
+                            icons::WARNING
+                        };
+                        let text = RichText::new(format!("{icon}  {}", diag::strip_line(d)))
+                            .color(diag::color(d))
+                            .monospace();
+                        u.horizontal(|u| {
+                            if let Some(s) = &d.suggestion
+                                && diag::apply_fix(&doc.text, d).is_some()
+                                && u.small_button(format!("Change to {s}"))
+                                    .on_hover_text(format!(
+                                        "Replace the underlined name with `{s}`"
+                                    ))
+                                    .clicked()
+                            {
+                                fix = Some(d.clone());
+                            }
+                            if u.add(egui::Label::new(text).sense(egui::Sense::click()))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Go to this line")
+                                .clicked()
+                            {
+                                jump = Some((d.line as usize, d.col as usize));
+                            }
+                        });
                     }
                 });
         });
     if let Some(j) = jump {
         doc.goto = Some(j);
+    }
+    if let Some(d) = fix
+        && let Some((text, cursor)) = diag::apply_fix(&doc.text, &d)
+    {
+        doc.text = text;
+        // Back to the code, typing on right after the fixed name.
+        doc.goto = Some(cursor);
+        status_after = Some(format!(
+            "Changed to `{}`",
+            d.suggestion.as_deref().unwrap_or_default()
+        ));
     }
     if let Some(msg) = status_after {
         ui.status(msg);
@@ -1310,6 +1348,41 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if do_save {
         save(core, ui, path);
     }
+}
+
+/// Draws a wavy underline from `x0` to `x1` at baseline `y`.
+fn squiggle(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
+    let mut pts = Vec::new();
+    let mut x = x0;
+    let mut up = true;
+    while x < x1 {
+        pts.push(egui::pos2(x, if up { y - 1.5 } else { y + 0.5 }));
+        x += 3.0;
+        up = !up;
+    }
+    pts.push(egui::pos2(x1, if up { y - 1.5 } else { y + 0.5 }));
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0, color)));
+}
+
+/// A tooltip at the pointer with a diagnostic's message and help.
+fn diagnostic_tooltip(u: &Ui, id: &str, d: &ember_runtime::ScriptDiagnostic) {
+    egui::Tooltip::always_open(
+        u.ctx().clone(),
+        u.layer_id(),
+        egui::Id::unique(id),
+        egui::PopupAnchor::Pointer,
+    )
+    .show(|u| {
+        let mut lines = diag::tooltip(d)
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let first = lines.remove(0);
+        u.label(RichText::new(first).color(diag::color(d)));
+        for help in lines {
+            u.label(RichText::new(help).color(PALETTE.text));
+        }
+    });
 }
 
 /// The top of every logical line, relative to the galley (wrapped rows

@@ -202,8 +202,10 @@ fn build(w: &mut World, preset: UiPreset, parent: EntityId) -> EditorResult<Enti
             e
         }
         UiPreset::Text => {
+            // Empty: most texts are filled by the game (scores, messages); the editor
+            // previews an empty text as a faint `‹Text›` until one is typed.
             let e = spawn(w, "Text", parent, fixed(Vec2::new(300.0, 60.0)))?;
-            put(w, e, label_text("New Text", 32.0, UiHAlign::Center))?;
+            put(w, e, label_text("", 32.0, UiHAlign::Center))?;
             e
         }
         UiPreset::Image => {
@@ -532,9 +534,26 @@ impl EditorCore {
     }
 
     /// HUD commands drawing the active world's UI without interaction state (the GUI's
-    /// edit-mode preview and screenshots), as the game camera sees it.
+    /// edit-mode preview, with placeholders for empty texts), as the game camera sees it.
     pub fn ui_preview_commands(&self, screen: Vec2, dpi: f32) -> Vec<UiCommand> {
         self.ui_preview_commands_with(screen, dpi, &game_camera(self.active_world()))
+    }
+
+    /// HUD commands drawing the active world's UI exactly as the game will at its start
+    /// (edit-mode game-camera screenshots): like [`EditorCore::ui_preview_commands`] but
+    /// without the editor's placeholders for empty texts.
+    pub fn ui_game_commands(&self, screen: Vec2, dpi: f32) -> Vec<UiCommand> {
+        let mut res = self.ui_resources.borrow_mut();
+        ember_runtime::ui::preview(
+            self.active_world(),
+            self.assets.as_ref(),
+            &mut res,
+            screen.max(Vec2::ONE),
+            dpi,
+            &game_camera(self.active_world()),
+            false,
+        )
+        .1
     }
 
     /// Like [`EditorCore::ui_preview_commands`], with world-space canvases projected by
@@ -564,6 +583,7 @@ impl EditorCore {
             screen.max(Vec2::ONE),
             dpi,
             camera,
+            true,
         )
     }
 

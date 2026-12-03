@@ -1,0 +1,14 @@
+// A pickup: disappears when the player touches it.
+// Make this entity's collider a trigger (Is trigger) and tag the player "player".
+export var spin_degrees: float = 120.0
+
+fn on_update(dt: float) {
+    self.rotate(quat.from_euler(0, math.radians(spin_degrees) * dt, 0))
+}
+
+fn on_collision(other: entity) {
+    if other.has_tag("player") {
+        print("picked up " + self.name)
+        world.destroy(self)
+    }
+}

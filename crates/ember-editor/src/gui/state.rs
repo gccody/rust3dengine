@@ -159,6 +159,8 @@ pub enum Action {
         pos: Vec2,
         /// Toggle into the selection instead of replacing it.
         add: bool,
+        /// Select this (a game-UI element under the pointer) when no 3D object is hit.
+        fallback: Option<EntityId>,
     },
     /// Right-click in the viewport: select what is under the cursor for
     /// the context menu (keeping a multi-selection that contains it;
@@ -372,6 +374,9 @@ pub struct ViewOptions {
     pub debug_view: u8,
     /// Draw the scene's game UI in the edit view (and pick UI elements by clicking them).
     pub game_ui: bool,
+    /// Fade that preview while a 3D object (not a UI element) is selected, so the level
+    /// shows through a full-screen menu.
+    pub fade_game_ui: bool,
     /// Always draw the navmesh (it is also shown while a navigation component is
     /// selected).
     pub navmesh: bool,
@@ -387,6 +392,7 @@ impl Default for ViewOptions {
             stats: false,
             debug_view: 0,
             game_ui: true,
+            fade_game_ui: true,
             navmesh: false,
         }
     }

@@ -247,10 +247,14 @@ fn is_empty_literal(e: &Expr) -> bool {
     }
 }
 
-/// Adds a "did you mean" note when a suggestion exists.
+/// Adds a "did you mean" note and the matching quick-fix replacement when a
+/// suggestion exists. Every caller reports the misspelt name's own span, so
+/// the suggestion replaces exactly that name.
 fn with_suggestion(d: Diagnostic, suggestion: Option<String>) -> Diagnostic {
     match suggestion {
-        Some(s) => d.with_note(format!("help: did you mean `{s}`?")),
+        Some(s) => d
+            .with_note(format!("help: did you mean `{s}`?"))
+            .with_replacement(s),
         None => d,
     }
 }
@@ -688,10 +692,13 @@ impl<'r, C> Checker<'r, C> {
         let mut hooks: Vec<&str> = self.reg.hook_names().collect();
         hooks.extend(self.reg.message_hook());
         if let Some(s) = did_you_mean(name, hooks) {
-            self.push_diag(Diagnostic::warning(
-                format!("`{name}` is not a lifecycle hook, so the engine never calls it; did you mean `{s}`?"),
-                f.name.span,
-            ));
+            self.push_diag(
+                Diagnostic::warning(
+                    format!("`{name}` is not a lifecycle hook, so the engine never calls it; did you mean `{s}`?"),
+                    f.name.span,
+                )
+                .with_replacement(s),
+            );
         }
     }
 
@@ -1996,9 +2003,11 @@ impl<'r, C> Checker<'r, C> {
                         d = d.with_note(help);
                         None
                     } else if let Some(q) = self.imported_member(name, decl::Member::Const) {
-                        d = d.with_note(format!(
-                            "help: did you mean `{q}`? Imported names need their module prefix"
-                        ));
+                        d = d
+                            .with_note(format!(
+                                "help: did you mean `{q}`? Imported names need their module prefix"
+                            ))
+                            .with_replacement(q);
                         None
                     } else if let Some(v) = self.variant_named(name) {
                         Some(v)
@@ -2208,9 +2217,11 @@ impl<'r, C> Checker<'r, C> {
         }
         let mut d = Diagnostic::error(format!("unknown function `{name}`"), callee.span);
         if let Some(q) = self.imported_member(name, decl::Member::Func) {
-            d = d.with_note(format!(
-                "help: did you mean `{q}`? Imported names need their module prefix"
-            ));
+            d = d
+                .with_note(format!(
+                    "help: did you mean `{q}`? Imported names need their module prefix"
+                ))
+                .with_replacement(q);
             self.push_diag(d);
             for a in args {
                 let _ = self.check_expr(a, None);

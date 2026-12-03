@@ -766,6 +766,7 @@ pub fn end_frame(state: &mut GameState) {
         pressed: sys.pressed,
         focused: sys.focus,
         field,
+        placeholders: false,
     };
     let out = super::draw::draw(world, assets.as_ref(), &mut sys.resources, &layout, &vs);
     sys.field_scroll = out.field_scroll.unwrap_or(0.0);

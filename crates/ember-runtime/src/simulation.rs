@@ -170,6 +170,18 @@ impl Simulation {
         self.state.scenes.current = path.to_string();
     }
 
+    /// Makes the game use `scene` instead of the file at `path` whenever it
+    /// loads that scene (`scene.load`, `scene.load_async`). The editor's
+    /// play mode passes the edited scene as it was when Play was pressed, so
+    /// a game restarting itself with `scene.load(scene.current())` restarts
+    /// what is being played, unsaved edits included, not the last saved
+    /// file. Errors for an invalid path.
+    pub fn set_scene_override(&mut self, path: &str, scene: SceneFile) -> Result<(), String> {
+        let path = ember_core::assets::normalize_path(path).map_err(|e| e.to_string())?;
+        self.state.scenes.overrides.insert(path, scene);
+        Ok(())
+    }
+
     /// Loads a scene asset and builds a simulation for it.
     pub fn from_scene_path(
         path: &str,
@@ -691,7 +703,13 @@ impl Simulation {
     }
 
     fn switch_scene(&mut self, path: &str) {
-        let prepared = crate::scene_manager::prepare_scene(&self.state.assets, path, None, &|_| {});
+        let prepared = match self.state.scenes.override_for(path).cloned() {
+            Some(scene) => {
+                let path = ember_core::assets::normalize_path(path).unwrap_or_default();
+                build_scene(&scene, &path, &mut self.state.prefabs)
+            }
+            None => crate::scene_manager::prepare_scene(&self.state.assets, path, None, &|_| {}),
+        };
         match prepared {
             Ok(prepared) => self.apply_scene(prepared, true),
             Err(e) => {

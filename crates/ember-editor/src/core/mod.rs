@@ -1098,12 +1098,21 @@ impl EditorCore {
         write_project_file(&self.assets, path, bytes)
     }
 
-    /// Compiles one script from source (without saving).
+    /// Compiles one script from source (without saving). Empty when it
+    /// compiles; otherwise its errors (and the warnings found with them).
     pub fn check_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
         self.checker
             .compile_in(self.assets.as_ref(), path, source)
             .err()
             .unwrap_or_default()
+    }
+
+    /// Every diagnostic of one script from source (without saving): its
+    /// errors, or the warnings of a script that compiles (a misspelt hook
+    /// name the engine never calls, for example). The script editor and
+    /// `script.check` show these.
+    pub fn lint_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
+        self.checker.lint_in(self.assets.as_ref(), path, source).1
     }
 
     /// Compiles every script in the project.
@@ -1229,10 +1238,17 @@ impl EditorCore {
             Audio::silent()
         };
         let assets: Arc<dyn AssetSource> = self.assets.clone();
-        let mut sim = Simulation::new(&self.scene_file(), assets, audio, &self.manifest.simulation)
+        let scene = self.scene_file();
+        let mut sim = Simulation::new(&scene, assets, audio, &self.manifest.simulation)
             .map_err(EditorError::State)?;
-        // `scene.current()` names the edited scene's file, as in the player.
+        // `scene.current()` names the edited scene's file, as in the player,
+        // and loading it (a restart) loads the scene being played, with its
+        // unsaved edits, not the file on disk.
         sim.set_scene_path(&self.scene_path);
+        if !self.scene_path.is_empty() {
+            sim.set_scene_override(&self.scene_path, scene)
+                .map_err(EditorError::State)?;
+        }
         self.log.info("editor", "play mode started");
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);

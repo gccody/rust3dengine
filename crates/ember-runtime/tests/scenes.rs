@@ -710,3 +710,67 @@ fn renderer_reloads_changed_assets_retries_failures_and_evicts() {
     draw(&mut r, &world);
     assert!(r.take_errors().is_empty());
 }
+
+/// A host can make `scene.load` of a path use an in-memory scene instead of
+/// the file (the editor's play mode: a restart restarts what is being
+/// played, unsaved edits included). Other scenes still come from disk, and
+/// `load_async` of the overridden path switches too.
+#[test]
+fn scene_overrides_replace_the_file_on_load() {
+    const RESTART: &str = r#"
+var frames = 0
+fn on_update(dt: float) {
+    frames += 1
+    if frames == 2 { scene.load(scene.current()) }
+}
+"#;
+    const RESTART_ASYNC: &str = r#"
+var frames = 0
+fn on_update(dt: float) {
+    frames += 1
+    if frames == 2 { scene.load_async(scene.current()) }
+}
+"#;
+    let on_disk = scene_text(|w| {
+        w.spawn_named("Saved");
+    });
+    let (_dir, assets) = project(&[
+        ("scripts/restart.spk", RESTART),
+        ("scripts/restart_async.spk", RESTART_ASYNC),
+        ("scenes/main.scene.ron", &on_disk),
+    ]);
+    for script in ["scripts/restart.spk", "scripts/restart_async.spk"] {
+        // The edited scene: not saved, with an entity the file lacks.
+        let mut w = World::new();
+        scripted(&mut w, "Restarter", script);
+        w.spawn_named("Unsaved");
+        let edited = SceneFile::from_world(&w, "Main", SceneSettings::default());
+        let mut sim = Simulation::new(
+            &edited,
+            assets.clone(),
+            Audio::silent(),
+            &SimulationSettings::default(),
+        )
+        .unwrap();
+        sim.set_scene_path("scenes/main.scene.ron");
+        sim.set_scene_override("scenes/main.scene.ron", edited.clone())
+            .unwrap();
+        sim.start();
+        sim.step_frames(6, DT);
+        assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+        // (Each restarted scene restarts again two frames later.)
+        assert!(
+            count(&sim, "loaded scene scenes/main.scene.ron") >= 1,
+            "{script}"
+        );
+        assert!(
+            sim.state.world.find_by_name("Unsaved").is_some(),
+            "{script}"
+        );
+        assert!(sim.state.world.find_by_name("Saved").is_none(), "{script}");
+    }
+    // Invalid paths are refused.
+    let mut sim = start(assets, "scenes/main.scene.ron");
+    let empty = SceneFile::from_world(&World::new(), "E", SceneSettings::default());
+    assert!(sim.set_scene_override("../outside.ron", empty).is_err());
+}

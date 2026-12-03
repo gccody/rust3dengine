@@ -324,7 +324,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "script.check",
         params: "path?: string, source?: string",
-        doc: "Compile without saving: one script, given source, or the whole project. Returns {diagnostics}.",
+        doc: "Compile without saving: one script, given source, or the whole project. Returns {ok, diagnostics}; one script also lists its warnings.",
     },
     MethodDoc {
         name: "script.fields",
@@ -1340,18 +1340,19 @@ pub fn dispatch(
         }
         "script.check" => {
             let diags = match (opt_str(p, "path")?, opt_str(p, "source")?) {
-                (path, Some(src)) => core.check_script_source(path.unwrap_or("inline.spk"), src),
+                (path, Some(src)) => core.lint_script_source(path.unwrap_or("inline.spk"), src),
                 (Some(path), None) => {
                     use ember_runtime::core::assets::AssetSource;
                     let src = core
                         .assets
                         .read_string(path)
                         .map_err(|e| RpcError::app(e.to_string()))?;
-                    core.check_script_source(path, &src)
+                    core.lint_script_source(path, &src)
                 }
                 (None, None) => core.check_all_scripts(),
             };
-            Ok(json!({"ok": diags.is_empty(), "diagnostics": diags}))
+            let ok = !diags.iter().any(ember_runtime::ScriptDiagnostic::is_error);
+            Ok(json!({"ok": ok, "diagnostics": diags}))
         }
         "script.stats" => {
             let reset = opt_bool(p, "reset")?.unwrap_or(false);

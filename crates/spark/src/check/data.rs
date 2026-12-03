@@ -319,7 +319,8 @@ impl<'r, C> Checker<'r, C> {
                         Diagnostic::error(format!("unknown struct `{display}`"), last.span)
                             .with_note(format!(
                                 "help: did you mean `{q}`? Imported names need their module prefix"
-                            )),
+                            ))
+                            .with_replacement(q),
                     );
                     return None;
                 }

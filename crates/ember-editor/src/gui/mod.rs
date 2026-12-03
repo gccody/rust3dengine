@@ -40,10 +40,14 @@ pub mod previews;
 pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
+pub mod script_diagnostics;
 pub mod script_editor;
 pub mod search_panel;
 pub mod state;
 pub mod theme;
+#[cfg(test)]
+mod tutorial_tests;
+pub mod ui_preview;
 pub mod ui_tools;
 pub mod viewport;
 pub mod widgets;
@@ -644,7 +648,7 @@ impl App {
         for action in std::mem::take(&mut self.ui.actions) {
             match action {
                 Action::Quit => {}
-                Action::Pick { pos, add } => {
+                Action::Pick { pos, add, fallback } => {
                     let Some(gpu) = &mut self.gpu else { continue };
                     let rect = self.ui.viewport_rect;
                     let size = Vec2::new(rect.width(), rect.height());
@@ -654,7 +658,7 @@ impl App {
                     // Prefer selecting the model root over one of its parts
                     // unless the root is already selected (click again to
                     // drill down), like Unity.
-                    let hit = hit.map(|id| self.prefab_root_for_pick(id));
+                    let hit = hit.map(|id| self.prefab_root_for_pick(id)).or(fallback);
                     match (hit, add) {
                         (Some(id), true) => self.core.selection.toggle(id),
                         (Some(id), false) => self.core.selection.set(Some(id)),
@@ -1065,8 +1069,16 @@ impl App {
                             self.ui.game_scale,
                         );
                         let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
-                        let (layout, cmds) =
+                        let (layout, mut cmds) =
                             self.core.ui_preview_with(map.screen, map.dpi, &camera);
+                        let alpha = ui_preview::preview_alpha(
+                            &self.core.world,
+                            self.core.selection.primary(),
+                            self.ui.view.fade_game_ui,
+                        );
+                        if alpha < 1.0 {
+                            ember_runtime::hud::fade_commands(&mut cmds, alpha);
+                        }
                         // The next frame's handles, picking and inspector reuse this layout.
                         self.ui.ui_tools.view = Some(ui_tools::ViewLayout {
                             layout,

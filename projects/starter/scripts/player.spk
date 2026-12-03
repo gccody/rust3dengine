@@ -1,27 +1,52 @@
-// Player controller: WASD or the arrow keys move, Space jumps.
-// The entity needs a Rigid Body (Dynamic, Lock rotation on) and a Collider.
+// Player controller: WASD or the arrow keys walk, Space jumps.
+// The entity needs a Character Controller and a Collider (Create > Physics >
+// Player Character has both). The controller climbs steps and slopes, snaps
+// to the ground, rides moving platforms and handles gravity and jumps; tune
+// it in the inspector's Character Controller section.
+//
+// Hazards send damage (a number) to the player; at 0 health the player
+// stops. Your game script can read it: player.get_float("health").
 export var speed: float = 6.0
-export var jump_speed: float = 6.5
+export var health: float = 3.0
+// Seconds without damage after a hit.
+export var invulnerable_time: float = 1.0
+
+var safe_for = 0.0
+
+fn on_start() {
+    // Adds the controller (and a kinematic body) when they are missing.
+    self.add_character_controller()
+}
 
 fn on_fixed_update(dt: float) {
-    let x = input.axis("A", "D") + input.axis("Left", "Right")
-    let z = input.axis("W", "S") + input.axis("Up", "Down")
-    var v = self.velocity
-    let dir = vec3(x, 0, z)
-    if dir.length() > 0.0 {
-        // Steer the horizontal speed; gravity and jumps own the vertical one.
-        let d = dir.normalized() * speed
-        v.x = d.x
-        v.z = d.z
-    } else {
-        v.x = v.x * 0.8
-        v.z = v.z * 0.8
+    var dir = vec3(0, 0, 0)
+    if health > 0.0 {
+        let x = input.axis("A", "D") + input.axis("Left", "Right")
+        let z = input.axis("W", "S") + input.axis("Up", "Down")
+        dir = vec3(x, 0, z).normalized()
+        // Presses are seen exactly once in on_fixed_update.
+        if input.key_pressed("Space") {
+            self.jump()
+        }
     }
-    // Jump when a short ray straight down finds ground under the capsule.
-    // Key presses are reported exactly once in on_fixed_update.
-    let grounded = physics.raycast_from(self, self.world_position, vec3(0, -1, 0), 1.1)
-    if grounded and input.key_pressed("Space") {
-        v.y = jump_speed
+    self.walk(dir * speed, dt)
+}
+
+fn on_update(dt: float) {
+    if safe_for > 0.0 {
+        safe_for = math.max(safe_for - dt, 0.0)
+        // Blink while invulnerable.
+        if self.has_component("mesh_renderer") {
+            self.visible = safe_for <= 0.0 or int(safe_for * 10.0) % 2 == 0
+        }
     }
-    self.velocity = v
+}
+
+fn on_message(damage: float) {
+    if safe_for > 0.0 or health <= 0.0 {
+        return
+    }
+    health = math.max(health - damage, 0.0)
+    safe_for = invulnerable_time
+    print(f"ouch! health {health}")
 }

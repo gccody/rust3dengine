@@ -213,3 +213,42 @@ fn falling_off_the_island_loses() {
     assert!(y > 0.5, "back on the island after the restart, y = {y}");
     assert_clean(&sim);
 }
+
+/// Walks with `key` held until `done` holds (at most 4 s), then settles.
+fn walk_until(sim: &mut Simulation, key: Key, done: impl Fn(Vec3) -> bool) {
+    sim.state.input.press_key(key);
+    for _ in 0..240 {
+        if done(pos(sim, "Player")) {
+            break;
+        }
+        sim.step_frames(1, DT);
+    }
+    sim.state.input.release_key(key);
+    sim.step_frames(20, DT);
+}
+
+/// The player is a character controller: it walks up the 0.2 m steps onto
+/// Stone 1 and the 35° ramp onto the lookout without jumping.
+#[test]
+fn player_walks_up_the_steps_and_the_ramp() {
+    let mut sim = start();
+    place_player(&mut sim, Vec3::new(5.0, 1.0, 2.0));
+    sim.step_frames(10, DT);
+    walk_until(&mut sim, Key::W, |p| p.z < -1.2);
+    let on_stone = pos(&sim, "Player");
+    assert!(
+        (on_stone.y - 1.6).abs() < 0.08,
+        "on Stone 1 (0.6 m) by the steps: {on_stone}"
+    );
+
+    place_player(&mut sim, Vec3::new(-2.0, 1.0, -7.5));
+    sim.step_frames(10, DT);
+    walk_until(&mut sim, Key::D, |p| p.x > 3.5);
+    let on_lookout = pos(&sim, "Player");
+    assert!(
+        (on_lookout.y - 2.8).abs() < 0.1,
+        "on the 1.8 m lookout by the ramp: {on_lookout}"
+    );
+    assert!(!flag(&sim, "lost"));
+    assert_clean(&sim);
+}

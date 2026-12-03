@@ -2,7 +2,9 @@
 // The Ember sandbox: a test scene exercising every engine feature —
 // PBR materials, IBL, cascaded shadows, SSAO, bloom, tonemapping, point
 // and spot lights with shadows, fog, color grading with a LUT, MSAA, a
-// material asset, hierarchy, rigid bodies (dynamic, fixed, kinematic),
+// material asset, hierarchy, rigid bodies (dynamic, fixed, kinematic), a
+// character-controller player with 0.2 m steps and a 35 degree ramp to
+// walk up (east of the start),
 // sensors, prefabs, spatial audio with a mixer demo (mixer_demo.spk), a
 // navigation lab around x = -50 (navmesh baked at play start, a patrolling
 // agent, a ladder link, a carving crate and a mud area), particle effects (a
@@ -63,8 +65,9 @@
       tags: ["player"],
       transform: (translation: (0.0, 1.0, 4.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
       mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.2, 0.45, 0.95, 1.0), roughness: 0.35)),
-      rigid_body: (body_type: Dynamic, lock_rotations: true, linear_damping: 0.8, can_sleep: false),
-      collider: (shape: Capsule(half_height: 0.5, radius: 0.5), friction: 0.3),
+      rigid_body: (body_type: KinematicPosition),
+      collider: (shape: Capsule(half_height: 0.5, radius: 0.5)),
+      character_controller: (),
       script: (path: "scripts/player.spk"),
     ),
     (
@@ -224,6 +227,54 @@
     ),
     // ---- animation: a skinned three-bone arm (glTF nodes 0 Bone2, 1 Bone1,
     // 2 Bone0, 3 ArmMesh, 4 Arm) waving on autoplay, and a morph-target cube.
+    (
+      id: 25,
+      name: "Step 1",
+      transform: (translation: (9.15, 0.1, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.3, 0.2, 1.8)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.62, 0.62, 0.66, 1.0), roughness: 0.85)),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Box(half_extents: (0.5, 0.5, 0.5))),
+    ),
+    (
+      id: 26,
+      name: "Step 2",
+      transform: (translation: (9.45, 0.2, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.3, 0.4, 1.8)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.62, 0.62, 0.66, 1.0), roughness: 0.85)),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Box(half_extents: (0.5, 0.5, 0.5))),
+    ),
+    (
+      id: 27,
+      name: "Step 3",
+      transform: (translation: (9.75, 0.3, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.3, 0.6, 1.8)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.62, 0.62, 0.66, 1.0), roughness: 0.85)),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Box(half_extents: (0.5, 0.5, 0.5))),
+    ),
+    (
+      id: 28,
+      name: "Step 4",
+      transform: (translation: (10.05, 0.4, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.3, 0.8, 1.8)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.62, 0.62, 0.66, 1.0), roughness: 0.85)),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Box(half_extents: (0.5, 0.5, 0.5))),
+    ),
+    (
+      id: 29,
+      name: "Terrace",
+      transform: (translation: (11.571259, 0.4, -2.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (2.857482, 0.8, 6.0)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.55, 0.55, 0.6, 1.0), roughness: 0.85)),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Box(half_extents: (0.5, 0.5, 0.5))),
+    ),
+    (
+      id: 30,
+      name: "Steep Ramp",
+      transform: (translation: (9.628617, 0.318085, -3.5), rotation: (0.0, 0.0, 0.300706, 0.953717), scale: (1.394757, 0.2, 2.0)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.45, 0.62, 0.45, 1.0), roughness: 0.85)),
+      rigid_body: (body_type: Fixed),
+      collider: (shape: Box(half_extents: (0.5, 0.5, 0.5))),
+    ),
     (
       id: 200,
       name: "Rigged Arm",

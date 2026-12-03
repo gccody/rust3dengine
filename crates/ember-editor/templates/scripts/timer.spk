@@ -1,0 +1,44 @@
+// A countdown: shows the time left as m:ss and sets `time_up` at zero.
+// Drag a UI text onto `label` to show it there (Create > Game UI > Text);
+// without one it draws the time at the top of the screen. Your game script
+// can read it: world.find("Timer").get_bool("time_up").
+export var seconds: float = 60.0
+export var label: entity
+export var running: bool = true
+export var time_up: bool = false
+
+var left = 0.0
+
+fn on_start() {
+    left = seconds
+}
+
+fn on_update(dt: float) {
+    if running and not time_up {
+        left = math.max(left - dt, 0.0)
+        if left <= 0.0 {
+            time_up = true
+            print("Time's up!")
+        }
+    }
+    let text = clock(left)
+    if label.valid() {
+        ui.set_text(label, text)
+    } else {
+        var color = vec3(1, 1, 1)
+        if left <= 10.0 {
+            color = vec3(1, 0.4, 0.3)
+        }
+        ui.text_centered(text, vec2(ui.screen_size().x * 0.5, 16), 40.0, color)
+    }
+}
+
+// Seconds as m:ss, rounded up (0:01 until the very end).
+fn clock(t: float) -> str {
+    let whole = int(math.ceil(t))
+    let secs = whole % 60
+    if secs < 10 {
+        return f"{whole / 60}:0{secs}"
+    }
+    return f"{whole / 60}:{secs}"
+}

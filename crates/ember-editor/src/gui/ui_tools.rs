@@ -458,9 +458,11 @@ pub fn is_ui_element(world: &World, id: EntityId) -> bool {
 /// Alpha below which an element counts as invisible for picking.
 const INVISIBLE: f32 = 0.01;
 
-/// Does the element visibly draw something (so clicking it in the view should select it)?
-/// Faded-out groups, fully transparent images and texts, and entities that no longer exist
-/// are skipped, so an invisible overlay cannot swallow clicks meant for the scene.
+/// Does the element visibly draw something in the edit view (so clicking it should select
+/// it)? Faded-out groups, fully transparent images and texts, and entities that no longer
+/// exist are skipped, so an invisible overlay cannot swallow clicks meant for the scene. An
+/// empty text counts: the edit view draws its name as a placeholder (a script fills it in
+/// the game), and it has to be selectable to be placed.
 fn pickable(world: &World, n: &UiNode) -> bool {
     let id = n.entity;
     if n.alpha <= INVISIBLE || !world.contains(id) || !world.is_active(id) {
@@ -471,7 +473,7 @@ fn pickable(world: &World, n: &UiNode) -> bool {
         .is_some_and(|i| i.color.w > INVISIBLE)
         || world
             .get::<UiText>(id)
-            .is_some_and(|t| t.color.w > INVISIBLE && !t.text.is_empty())
+            .is_some_and(|t| t.color.w > INVISIBLE)
         || ember_runtime::ui::is_widget(world, id)
         || world.has::<UiScrollView>(id)
 }
