@@ -158,7 +158,7 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 
 Stylised materials (`material.stylized`: toon bands, rim light, outlines), camera
 depth of field (`camera.depth_of_field`), reflection probes (`reflection_probe`)
-and post-process volumes (`post_process_volume`) are component data, authored with
+and post-process volumes (`post_process_volume`) and decals (`decal`) are component data, authored with
 `entity.create` / `component.patch`. Probes capture themselves when they appear or
 move; `render.bake_probes` recaptures them all after the surroundings changed.
 Color gradings start from built-in presets (`render.grading_presets`), are applied

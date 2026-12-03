@@ -398,6 +398,14 @@ pub fn scene_assets(world: &World) -> SceneAssets {
             out.textures.insert((t.clone(), true));
         }
     }
+    for (_, d) in world.ecs().query::<(&Uid, &ember_core::Decal)>().iter() {
+        let d = d.sanitized();
+        for (t, srgb) in [(d.texture, true), (d.normal_texture, false)] {
+            if let Some(t) = t {
+                out.textures.insert((t, srgb));
+            }
+        }
+    }
     out
 }
 

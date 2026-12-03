@@ -357,6 +357,8 @@ pub struct SceneRenderer {
     lines: Vec<RDebugLine>,
     joint_matrices: Vec<Mat4>,
     morph_weights: Vec<f32>,
+    /// This frame's projected decals (see [`crate::decals`]).
+    decals: Vec<ember_renderer::DecalDesc>,
     /// This frame's particle billboards.
     particles: crate::particles::ParticleExtraction,
     /// Level-of-detail hysteresis memory per view: the live view ([`Self::render`]) and
@@ -448,6 +450,7 @@ impl SceneRenderer {
             lines: Vec::new(),
             joint_matrices: Vec::new(),
             morph_weights: Vec::new(),
+            decals: Vec::new(),
             particles: crate::particles::ParticleExtraction::default(),
             lod_views: Default::default(),
             lod_view: LodView::Live,
@@ -1051,6 +1054,7 @@ impl SceneRenderer {
         self.lines.clear();
         self.joint_matrices.clear();
         self.morph_weights.clear();
+        self.decals.clear();
 
         let mut renderables = scene.meshes;
         let interpolated = has_interpolation(world);
@@ -1141,6 +1145,18 @@ impl SceneRenderer {
             &mut |path| self.particle_texture(ctx, assets, path),
         );
         self.particles = particles;
+        for (id, decal) in crate::decals::gather(world) {
+            let mut load = |path: &Option<String>, srgb: bool| match path {
+                Some(p) => self.texture(ctx, assets, p, srgb).map(Some).ok_or(()),
+                None => Ok(None),
+            };
+            let texture = load(&decal.texture, true);
+            let normal = load(&decal.normal_texture, false);
+            if let Some(desc) = crate::decals::describe(&decal, drawn(id).matrix(), texture, normal)
+            {
+                self.decals.push(desc);
+            }
+        }
         sun
     }
 
@@ -1376,6 +1392,7 @@ impl SceneRenderer {
             particles: &self.particles.instances,
             reflection_probes: self.probes.descs(),
             time: self.time,
+            decals: &self.decals,
         };
         self.renderer.render(ctx, &frame, target, width, height);
         let format = self.renderer.output_format();
@@ -1429,6 +1446,7 @@ impl SceneRenderer {
             particles: &self.particles.instances,
             reflection_probes: self.probes.descs(),
             time: self.time,
+            decals: &self.decals,
         };
         let hud = &mut self.hud;
         self.renderer.render_to_rgba_with_overlay(
@@ -1461,6 +1479,7 @@ impl SceneRenderer {
             joint_matrices: &self.joint_matrices,
             morph_weights: &self.morph_weights,
             time: self.time,
+            decals: &self.decals,
             ..FrameDesc::new(camera, settings)
         };
         self.probes

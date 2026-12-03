@@ -39,6 +39,31 @@ fn target(
     })
 }
 
+/// [`bind_group`] with further entries at explicit bindings.
+pub(crate) fn bind_group_with(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    resources: &[wgpu::BindingResource<'_>],
+    extra: &[(u32, wgpu::BindingResource<'_>)],
+) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry<'_>> = resources
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (i as u32, r))
+        .chain(extra.iter().map(|(i, r)| (*i, r)))
+        .map(|(binding, r)| wgpu::BindGroupEntry {
+            binding,
+            resource: r.clone(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
+}
+
 pub(crate) fn bind_group(
     device: &wgpu::Device,
     label: &str,

@@ -1,0 +1,131 @@
+//! Maps [`Decal`] entities onto the renderer's [`DecalDesc`]s.
+//!
+//! Kept apart from `render.rs` so the rules can be tested without a GPU: which decals draw
+//! (active entities whose decal paints something), in which order (ascending entity id, so
+//! equal [`Decal::sort`] values layer the same way every run), and what happens when a
+//! texture does not load (a decal whose colour texture is missing is skipped rather than
+//! drawn as a solid box over the scene; a missing normal map only drops the normals).
+
+use ember_core::glam::Mat4;
+use ember_core::world::Uid;
+use ember_core::{Decal, EntityId, World};
+use ember_renderer::{DecalDesc, TextureHandle};
+
+/// The active, visible decals of `world` in ascending entity order, sanitised.
+pub fn gather(world: &World) -> Vec<(EntityId, Decal)> {
+    let inactive = world.inactive_entities();
+    let mut out: Vec<(EntityId, Decal)> = world
+        .ecs()
+        .query::<(&Uid, &Decal)>()
+        .iter()
+        .filter(|(u, _)| !inactive.contains(&u.0))
+        .map(|(u, d)| (u.0, d.sanitized()))
+        .filter(|(_, d)| d.is_visible())
+        .collect();
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
+/// A loaded texture slot of a decal: `Ok(None)` when the decal has none, `Err(())` when it
+/// names one that failed to load.
+pub type TextureSlot = Result<Option<TextureHandle>, ()>;
+
+/// The renderer description of a sanitised decal placed by the entity matrix `global`, or
+/// `None` when it cannot draw (its colour texture failed to load, or nothing is left once
+/// a failed normal map is dropped).
+pub fn describe(
+    decal: &Decal,
+    global: Mat4,
+    texture: TextureSlot,
+    normal_texture: TextureSlot,
+) -> Option<DecalDesc> {
+    let texture = texture.ok()?;
+    let normal_texture = normal_texture.unwrap_or(None);
+    let paints = decal.affect_color && decal.color.w > 0.0;
+    let bends = normal_texture.is_some() && decal.normal_strength > 0.0;
+    if !paints && !bends {
+        return None;
+    }
+    Some(DecalDesc {
+        transform: decal.box_matrix(global),
+        color: decal.color,
+        texture,
+        normal_texture,
+        normal_strength: decal.normal_strength,
+        angle_fade: decal.angle_fade_cos(),
+        depth_fade: decal.depth_fade,
+        affect_color: decal.affect_color,
+        sort: decal.sort,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_core::glam::{Vec3, Vec4};
+    use ember_core::{Inactive, Transform};
+
+    #[test]
+    fn gathers_active_visible_decals_in_entity_order() {
+        let mut world = World::new();
+        let ids: Vec<EntityId> = (0..4).map(|i| world.spawn_named(format!("d{i}"))).collect();
+        for id in &ids {
+            world.insert(*id, Transform::default()).unwrap();
+            world.insert(*id, Decal::default()).unwrap();
+        }
+        world.insert(ids[1], Inactive {}).unwrap();
+        world
+            .insert(
+                ids[2],
+                Decal {
+                    color: Vec4::new(1.0, 1.0, 1.0, 0.0),
+                    ..Decal::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                ids[3],
+                Decal {
+                    size: Vec3::new(f32::NAN, 2.0, 2.0),
+                    ..Decal::default()
+                },
+            )
+            .unwrap();
+        let got = gather(&world);
+        let got_ids: Vec<EntityId> = got.iter().map(|(id, _)| *id).collect();
+        assert_eq!(got_ids, vec![ids[0], ids[3]]);
+        assert_eq!(got[1].1.size, Vec3::new(1.0, 2.0, 2.0), "sanitised");
+    }
+
+    #[test]
+    fn missing_textures_skip_or_degrade() {
+        let d = Decal {
+            size: Vec3::new(2.0, 1.0, 0.5),
+            texture: Some("t.png".into()),
+            sort: 3,
+            ..Decal::default()
+        };
+        let global = Mat4::from_translation(Vec3::X);
+        let desc = describe(&d, global, Ok(None), Ok(None)).unwrap();
+        assert_eq!(desc.transform, d.box_matrix(global));
+        assert_eq!(desc.sort, 3);
+        assert!((desc.angle_fade - d.angle_fade_cos()).abs() < 1e-6);
+        // A colour texture that failed: skipped instead of a solid box.
+        assert!(describe(&d, global, Err(()), Ok(None)).is_none());
+        // A normal-only decal whose normal map failed has nothing left to draw.
+        let dent = Decal {
+            affect_color: false,
+            normal_texture: Some("n.png".into()),
+            ..Decal::default()
+        };
+        assert!(describe(&dent, global, Ok(None), Err(())).is_none());
+        // A painting decal keeps its colour when only the normal map failed.
+        let both = Decal {
+            normal_texture: Some("n.png".into()),
+            ..Decal::default()
+        };
+        let desc = describe(&both, global, Ok(None), Err(())).unwrap();
+        assert_eq!(desc.normal_texture, None);
+    }
+}

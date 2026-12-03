@@ -28,6 +28,7 @@ pub mod import_dialog;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;
+pub mod inspector_decal;
 pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod keymap;

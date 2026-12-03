@@ -13,6 +13,7 @@ use crate::animation::{Animator, MorphWeights, Skin};
 use crate::blockout::Blockout;
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
+use crate::decal::Decal;
 use crate::hierarchy::SiblingOrder;
 use crate::lod::Lod;
 use crate::lookdev::SpotLight;
@@ -362,6 +363,7 @@ define_components! {
     Lod => lod: Lod,
     ReflectionProbe => reflection_probe: ReflectionProbe,
     PostProcessVolume => post_process_volume: PostProcessVolume,
+    Decal => decal: Decal,
 }
 
 /// What [`World::instantiate_records`] does with entity references (parent

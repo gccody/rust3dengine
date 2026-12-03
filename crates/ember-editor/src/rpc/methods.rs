@@ -2750,6 +2750,51 @@ mod tests {
     }
 
     #[test]
+    fn decals_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let list = rpc(&mut core, "component.list", json!({})).unwrap();
+        assert!(list.to_string().contains("\"decal\""), "listed");
+        let id = rpc(
+            &mut core,
+            "entity.create",
+            json!({"name": "Scorch", "components": {
+                "decal": {"size": [2.0, 2.0, 0.5], "texture": "decals/scorch.png", "sort": 2},
+            }}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let d = rpc(
+            &mut core,
+            "component.get",
+            json!({"id": id, "component": "decal"}),
+        )
+        .unwrap();
+        assert_eq!(d["sort"], 2);
+        assert_eq!(d["max_angle"], 80.0, "defaults fill in");
+        rpc(
+            &mut core,
+            "component.patch",
+            json!({"id": id, "component": "decal", "value": {"affect_color": false}}),
+        )
+        .unwrap();
+        let d = rpc(
+            &mut core,
+            "component.get",
+            json!({"id": id, "component": "decal"}),
+        )
+        .unwrap();
+        assert_eq!(d["affect_color"], false);
+        assert_eq!(d["texture"], "decals/scorch.png");
+    }
+
+    #[test]
     fn custom_shaders_over_rpc() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();

@@ -9,6 +9,9 @@
 //! bind groups); the per-frame CPU preparation and pass encoding live in [`passes`].
 
 mod custom;
+mod decals;
+pub(crate) use decals::DECAL_BINDING;
+pub use decals::MAX_DECALS;
 mod particles;
 mod passes;
 mod probes;
@@ -32,7 +35,9 @@ use crate::mesh::{Aabb, MeshData, SkinVertex};
 use crate::pipelines::{Pipelines, Samplers};
 use crate::pool::Pool;
 use crate::shadow::MAX_CASCADES;
-use crate::targets::{Readback, ShadowAtlas, ShadowMap, TargetBuffers, Targets, bind_group};
+use crate::targets::{
+    Readback, ShadowAtlas, ShadowMap, TargetBuffers, Targets, bind_group, bind_group_with,
+};
 
 use crate::uniforms::{
     BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex,
@@ -406,6 +411,8 @@ pub struct Renderer {
     probe_atlas: probes::ProbeAtlas,
     /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
     capturing: bool,
+    /// Projected decals: pipeline, screen buffer and this frame's draws.
+    decals: decals::DecalPass,
 }
 
 /// The loaded color LUT.
@@ -588,6 +595,7 @@ impl Renderer {
             probe_envs: Pool::default(),
             probe_atlas: probes::ProbeAtlas::placeholder(device),
             capturing: false,
+            decals: decals::DecalPass::new(device, &pipelines.view_layout),
             pipelines: {
                 // Pre-create the pipelines for the primary output and readback formats.
                 pipelines.output(device, output_format);
@@ -1381,7 +1389,7 @@ impl Renderer {
                 .as_ref()
                 .expect("targets exist before lighting");
 
-            self.lighting_group = Some(bind_group(
+            self.lighting_group = Some(bind_group_with(
                 device,
                 "lighting bind group",
                 &self.pipelines.lighting_layout,
@@ -1400,6 +1408,10 @@ impl Renderer {
                     wgpu::BindingResource::TextureView(&self.probe_atlas.specular_view),
                     wgpu::BindingResource::TextureView(&self.probe_atlas.irradiance_view),
                 ],
+                &[(
+                    DECAL_BINDING,
+                    wgpu::BindingResource::TextureView(self.decals.view()),
+                )],
             ));
         }
         if self.sky_group.is_none() {

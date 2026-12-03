@@ -155,7 +155,9 @@ fn vertex_hook_moves_geometry_and_culling_honours_the_margin() {
 // @bounds 3
 // @param shift: float = 2.5
 fn vertex(input: VertexInput) -> vec3<f32> {
-    return input.position + vec3<f32>(input.params.shift, 0.0, 0.0);
+    // Material textures are readable in the vertex stage (white without a texture).
+    let weight = sample_material_level(SLOT_BASE_COLOR, input.uv, 0.0).a;
+    return input.position + vec3<f32>(input.params.shift * weight, 0.0, 0.0);
 }
 fn surface(input: SurfaceInput, s: Surface) -> Surface {
     var out = s;
@@ -176,6 +178,7 @@ fn surface(input: SurfaceInput, s: Surface) -> Surface {
         false,
     )];
     let img = render(&mut renderer, &ctx, &frame_of(&draws, &settings), W, H);
+    assert_eq!(renderer.custom_shader_error(custom.shader), None);
     let moved = project(&cam, W, H, origin + Vec3::new(2.5, 0.0, 0.0));
     assert!(
         img.luma(moved.0, moved.1) > 200.0,

@@ -1654,6 +1654,7 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Camera", icons::VIDEO_CAMERA),
             ("Audio Source", icons::SPEAKER_HIGH),
+            ("Decal", icons::PAINT_BRUSH),
         ],
     ),
 ];
@@ -1822,9 +1823,9 @@ pub fn create_preset_at(
             t = Transform::from_translation(pos)
                 .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
         }
-        if preset == "Spot Light" {
+        if preset == "Spot Light" || preset == "Decal" {
             // Shining back onto the spot it was placed at (straight down on
-            // a floor); a spot light shines along its -Z.
+            // a floor); spot lights and decals project along their -Z.
             t.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, -up);
         }
         w.insert(id, t)
@@ -1911,6 +1912,11 @@ pub fn create_preset_at(
             }
             "Audio Source" => {
                 let _ = w.insert(id, AudioSource::default());
+            }
+            "Decal" => {
+                // Centred on the surface it was placed on, so the box reaches both
+                // sides of it.
+                let _ = w.insert(id, ember_runtime::core::Decal::default());
             }
             _ => {}
         }
@@ -2787,6 +2793,12 @@ mod tests {
                 assert!(t.is_finite());
             }
         }
+        // A decal projects down onto the ground it was placed on.
+        create_preset(&mut core, &mut ui, "Decal", None);
+        let id = core.selection.primary().unwrap();
+        assert!(core.world.has::<ember_runtime::core::Decal>(id));
+        let forward = core.world.get::<Transform>(id).unwrap().rotation * Vec3::NEG_Z;
+        assert!(forward.abs_diff_eq(Vec3::NEG_Y, 1e-5), "{forward}");
         // Primitives rest on the ground, physics presets are complete.
         create_preset(&mut core, &mut ui, "Physics Sphere", None);
         let id = core.selection.primary().unwrap();

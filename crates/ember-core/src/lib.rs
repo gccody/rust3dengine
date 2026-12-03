@@ -40,6 +40,9 @@
 //! * [`lod`] — the level-of-detail component and its selection rule.
 //! * [`render_features`] — stylised shading, depth of field, reflection probes,
 //!   post-process volumes and color grading presets/profiles.
+//! * [`decal`] — projected box decals.
+//! * [`material_shader`] — references to custom material shaders and their
+//!   parameter values.
 
 pub mod actions;
 pub mod activation;
@@ -49,6 +52,7 @@ pub mod audio;
 pub mod blockout;
 pub mod compact;
 pub mod components;
+pub mod decal;
 pub mod fsutil;
 pub mod hierarchy;
 pub mod id;
@@ -77,6 +81,7 @@ pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
 pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, AudioRolloff};
 pub use blockout::{BLOCKOUT_PART_TAG, Blockout, BlockoutShape};
 pub use components::*;
+pub use decal::Decal;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
 pub use lod::{Lod, LodChoice, LodLevel};

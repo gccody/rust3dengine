@@ -199,6 +199,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
         ),
         other => super::ui_tools::component_info(other)
             .or_else(|| super::nav_tools::component_info(other))
+            .or_else(|| super::inspector_decal::component_info(other))
             .unwrap_or(("", icons::PUZZLE_PIECE, "Other", "")),
     };
     ComponentInfo {
@@ -1369,6 +1370,11 @@ fn component_body(
                 let (changed, cmd) = super::inspector_render::reflection_probe_ui(u, id, j, ctx);
                 c |= changed;
                 actions.extend(cmd.map(InspectorAction::Command));
+            }
+        }
+        "decal" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::inspector_decal::decal_ui(u, id.0, j, ctx);
             }
         }
         "post_process_volume" => {

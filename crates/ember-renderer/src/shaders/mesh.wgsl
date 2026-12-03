@@ -918,7 +918,11 @@ fn heat(count: f32) -> vec3<f32> {
 fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let debug_view = u32(lights.env_rotation.z);
     let d = draws[in.draw];
-    let s = surface_at(in, front);
+    var s = surface_at(in, front);
+    // Decals lie on the opaque surface of the prepass (`decal_apply.wgsl`).
+    if use_ssao {
+        s = apply_decals(in.clip.xy, s);
+    }
     let alpha = s.alpha;
     var base_color = s.base_color;
     var metallic = s.metallic;

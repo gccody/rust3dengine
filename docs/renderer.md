@@ -51,6 +51,8 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `capture_reflection_probe(ctx, frame, position, resolution)` / `destroy_reflection_probe` / `reflection_probe_count` / `is_reflection_probe` / `reflection_probe_memory` | Render the scene of `frame` around `position` into a prefiltered cubemap → `ProbeHandle`; GPU bytes held by probes and their atlas (see *Reflection probes*) |
 | `depth_of_field_allocated()` | Whether the depth-of-field targets exist (they are created on first use) |
 | `FrameDesc::reflection_probes` | `ReflectionProbeDesc` volumes of this frame (box transform, capture position, box projection, blend distance, intensity, priority) |
+| `custom_shader::compile(source)` → `CompiledShader`; `create_custom_shader(ctx, &compiled)` / `destroy_custom_shader` / `custom_shader_error` / `custom_shader_info`; `MaterialParams::custom` | Validated user WGSL hooks (`vertex`, `surface`, `light`) with declared parameters; `custom_shader::PRESETS` are the five built-in looks (see *Custom material shaders*) |
+| `FrameDesc::{decals, time}`, `DecalDesc`, `MAX_DECALS`, `drawn_decal_count()` | Projected box decals of this frame (see *Decals*); `time` is the clock custom shaders read |
 
 The CPU building blocks are public and usable without a GPU: `mesh` (generators, tangent and
 normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf` /
@@ -312,7 +314,56 @@ default is plain PBR and costs nothing.
   Hard edges with split normals (a cube) show small gaps at the corners, as inverted hulls
   always do.
 
-### Depth of field
+### Custom material shaders
+
+`MaterialParams::custom` (`CustomShading { shader, params }`) runs user WGSL on a material
+(the writing guide is [custom-shaders.md](custom-shaders.md)). `custom_shader::compile` parses
+the `// @` header, validates the snippet with naga *in isolation* (against
+`custom_types.wgsl` and placeholder bodies of the binding helpers, so engine internals are
+unknown identifiers), rejects module-scope variables, bindings, overrides, entry points,
+loops and oversized code, then composes it into the mesh module (`compose_engine`:
+common + custom types + binding helpers + generated `Params` and hook wrappers + user code +
+mesh shader) and validates that again. `create_custom_shader` creates the GPU module inside
+wgpu error scopes (validation, out-of-memory, internal), so driver errors come back as
+`CustomShaderError` with the user's line numbers instead of a panic.
+
+Draws are batched by shader (`0` = built-in): each custom shader has its own forward,
+prepass, shadow and outline pipelines (rigid always, deformed when a skinned or morphed mesh
+uses it), created on first use, again inside error scopes; a shader that fails there is
+marked failed, its pipelines dropped and its draws use the built-in pipelines. The hooks run
+in every pass, so `vertex` displacement reaches the prepass and shadows (`// @bounds` pads
+culling bounds), and `// @alpha_clip` shaders bind their material in the prepass and shadow
+pass. The hook wrappers replace non-finite results with the material's own values (checked
+on bit patterns, since GPU compilers fold `x != x`), and parameters are clamped to ±1e6
+before upload. The material textures are visible to the vertex stage so `vertex` can call
+`sample_material_level`.
+
+### Decals
+
+`FrameDesc::decals` (`DecalDesc`, at most `MAX_DECALS` = 1024 per frame) are projected box
+decals: the unit box `[-0.5, 0.5]³` placed by `transform` projects along its local -Z onto
+the opaque surfaces inside it. They are screen-space decals in two steps:
+
+1. **Decal pass** (after the depth/normal prepass, before SSAO): each decal draws its box's
+   back faces (front-face culled, no depth test, so the camera may be inside the box) into a
+   two-layer `Rgba16Float` array target at the render size. The fragment shader rebuilds the
+   world position from the resolved prepass depth, moves it into box space, discards outside
+   the box, fades over `depth_fade` near the front and back and by the angle between the
+   prepass normal and the projection (`angle_fade` is the cosine where the fade ends; it
+   reaches full strength 0.25 later), samples the colour texture (sRGB) and normal map
+   (tangent space in box axes) and blends: layer 0 accumulates colour × alpha (premultiplied
+   "over"), layer 1 the world normal × weight. Decals are drawn in ascending `sort`, equal
+   values in submission order, so overlaps layer deterministically.
+2. **Apply** (`decal_apply.wgsl`, in the opaque forward pass): the surface's base colour
+   becomes `decal.rgb + base × (1 − decal.a)` and its shading normal
+   `normalize(decal_normal + normal × (1 − weight))`, before any lighting, so decals are lit,
+   shadowed, fogged and reflect like the surface they lie on.
+
+Invalid decals (non-finite or degenerate transforms) are skipped; mirrored transforms are
+drawn unmirrored along X; colours, strengths and fades are clamped. Without decals a 1×1
+placeholder is bound and the pass does nothing. The decal buffer binds at slot 24 of the
+lighting group.
+
 
 `DepthOfFieldSettings` (in `RenderSettings`, overridden per view by
 `CameraDesc::depth_of_field`) is a thin lens: the focal length follows from the vertical
@@ -497,6 +548,18 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 
 ## Scene integration (runtime `SceneRenderer`)
 
+- Decals: the `decal` component (`ember_core::decal::Decal`: `size`, `color`, `texture`,
+  `normal_texture`, `normal_strength`, `max_angle` in degrees, `depth_fade`, `affect_color`,
+  `sort`) of active entities becomes a `DecalDesc` (`crate::decals` in the runtime), box =
+  entity transform × `size`, in ascending entity order. A decal whose colour texture fails to
+  load is skipped (the error is reported) instead of drawing a solid box; a failed normal map
+  only drops the normals. Created from the editor's Create menu (*Decal*, facing the surface
+  it was placed on).
+- Custom shaders: a material's `shader` (`builtin:<preset>` or a project `.wgsl`) and
+  `shader_params` are compiled by the runtime's `ShaderCache` (`material_shaders.rs`): one GPU
+  shader per reference, reloaded when the file changes, a magenta error material plus a
+  console error with the line when it does not compile. Material assets' shaders and
+  parameters merge like their other fields (inline parameter values win).
 - Components: `directional_light`, `point_light` and `spot_light` (angles in degrees) all have
   `use_temperature` + `temperature` (Kelvin) and `cast_shadows`; the `camera` component has
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
@@ -784,3 +847,8 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 - MSAA: depth and normals for SSAO/lines are resolved from the nearest sample; alpha-tested
   edges are not anti-aliased (no alpha-to-coverage).
 - LUT values are clamped to 0–1 (display LUTs); HDR `.cube` LUTs are not supported.
+- Decals affect opaque and masked surfaces only (blended surfaces have no prepass depth),
+  and change base colour and normals only (not roughness, metallic or emission). They are
+  projected onto everything in the box, including moving objects; keep boxes tight.
+- Custom shaders cannot loop, declare bindings or read engine data beyond the documented
+  inputs; the overdraw and wireframe debug views ignore `vertex` displacement.

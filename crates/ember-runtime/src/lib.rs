@@ -30,6 +30,7 @@ mod bindings_shaders;
 pub mod bindings_ui;
 pub mod build_info;
 pub mod crash;
+pub mod decals;
 pub mod display;
 pub mod export;
 pub mod export_targets;

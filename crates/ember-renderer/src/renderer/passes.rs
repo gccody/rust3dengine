@@ -119,6 +119,9 @@ impl Renderer {
         let collect_casters = sun_shadows || !local.views.is_empty();
 
         self.prepare_custom_shaders(device, frame, samples);
+        if self.prepare_decals(device, &ctx.queue, frame.decals, size) {
+            self.lighting_group = None;
+        }
         let (main_batches, transparent_batches, outline_batches) =
             self.collect_draws(device, frame, &view, collect_casters, samples, scratch);
         self.pipelines.ensure_mesh(device, false, samples);
@@ -1040,6 +1043,7 @@ impl Renderer {
         let targets = self.targets.as_ref().expect("targets created");
         self.encode_shadows(encoder, plan, scratch);
         self.encode_prepass(encoder, plan, scratch, targets);
+        self.encode_decals(encoder);
         self.encode_ssao(encoder, plan, targets);
         let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
         self.encode_forward(encoder, plan, scratch, targets, particles);

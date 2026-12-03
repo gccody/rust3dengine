@@ -718,6 +718,52 @@ pub struct FrameDesc<'a> {
     /// Seconds since the game (or preview) started, read by custom material shaders
     /// (`VertexInput::time`): wind, pulses, scrolling. Non-finite values read as 0.
     pub time: f32,
+    /// Projected box decals (at most [`crate::MAX_DECALS`] are drawn).
+    pub decals: &'a [DecalDesc],
+}
+
+/// A projected box decal: the unit box `[-0.5, 0.5]³` placed by `transform` (its scale is
+/// the decal's size) projects along its local -Z onto every opaque surface inside it.
+/// Texture `u` runs along local +X and `v` down local +Y.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalDesc {
+    /// Box to world. Degenerate or non-finite transforms are skipped; a mirrored one is
+    /// drawn unmirrored along X.
+    pub transform: Mat4,
+    /// Linear colour (multiplied with the texture) and opacity.
+    pub color: Vec4,
+    /// Colour and alpha (sRGB) texture; `None`: a solid `color`.
+    pub texture: Option<TextureHandle>,
+    /// Tangent-space normal map (linear, OpenGL convention); `None`: the decal keeps the
+    /// surface's normals.
+    pub normal_texture: Option<TextureHandle>,
+    /// Strength of the normal map (0–8).
+    pub normal_strength: f32,
+    /// Cosine of the angle between the surface and the projection below which the decal
+    /// fades out (over the next 0.25): 0.1 fades on surfaces steeper than about 84°.
+    pub angle_fade: f32,
+    /// Fraction of the box depth over which the decal fades out at both ends (0–1).
+    pub depth_fade: f32,
+    /// Whether the decal changes the surface colour (`false`: normals only, e.g. dents).
+    pub affect_color: bool,
+    /// Draw order: higher values are layered on top; equal values keep submission order.
+    pub sort: i32,
+}
+
+impl Default for DecalDesc {
+    fn default() -> Self {
+        Self {
+            transform: Mat4::IDENTITY,
+            color: Vec4::ONE,
+            texture: None,
+            normal_texture: None,
+            normal_strength: 1.0,
+            angle_fade: 0.1,
+            depth_fade: 0.1,
+            affect_color: true,
+            sort: 0,
+        }
+    }
 }
 
 impl<'a> FrameDesc<'a> {
@@ -741,6 +787,7 @@ impl<'a> FrameDesc<'a> {
             particles: &[],
             reflection_probes: &[],
             time: 0.0,
+            decals: &[],
         }
     }
 }

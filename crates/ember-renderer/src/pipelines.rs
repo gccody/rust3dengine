@@ -392,12 +392,14 @@ impl Pipelines {
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material layout"),
             entries: &[
-                float_texture(0, FS, true),
-                float_texture(1, FS, true),
-                float_texture(2, FS, true),
-                float_texture(3, FS, true),
-                float_texture(4, FS, true),
-                sampler_entry(5, FS, wgpu::SamplerBindingType::Filtering),
+                // Visible to vertex shaders too: custom shaders' `vertex` may sample the
+                // material's textures (`sample_material_level`).
+                float_texture(0, VS_FS, true),
+                float_texture(1, VS_FS, true),
+                float_texture(2, VS_FS, true),
+                float_texture(3, VS_FS, true),
+                float_texture(4, VS_FS, true),
+                sampler_entry(5, VS_FS, wgpu::SamplerBindingType::Filtering),
                 // Texture-coordinate transforms of the five textures.
                 uniform_entry(6, FS, false),
             ],
@@ -452,6 +454,13 @@ impl Pipelines {
                 uniform_entry(10, FS, false),
                 cube_array(11),
                 cube_array(12),
+                // The decal buffer (`renderer/decals.rs`).
+                texture_entry(
+                    crate::renderer::DECAL_BINDING,
+                    FS,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                    wgpu::TextureViewDimension::D2Array,
+                ),
             ],
         });
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

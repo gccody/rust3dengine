@@ -49,7 +49,7 @@ pub use glam;
 pub use ibl::EnvironmentOptions;
 pub use image_data::ProceduralSky;
 pub use lut::ColorLut;
-pub use renderer::{ImportedModel, ImportedNode, Renderer, srgb_to_linear};
+pub use renderer::{ImportedModel, ImportedNode, MAX_DECALS, Renderer, srgb_to_linear};
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
 /// Re-export of the wgpu version the renderer is built against.
 pub use wgpu;
@@ -61,9 +61,9 @@ pub use custom_shader::{
 pub use effects::{ProbeHandle, ReflectionProbeDesc, StylizedShading};
 pub use error::RenderError;
 pub use frame::{
-    AlphaMode, CameraDesc, DebugLine, DebugView, Deform, DirectionalLightDesc, DrawItem, FrameDesc,
-    MaterialParams, MeshHandle, PointLightDesc, SamplerOptions, SpotLightDesc, TextureFilter,
-    TextureHandle, TextureWrap, UvTransform,
+    AlphaMode, CameraDesc, DebugLine, DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawItem,
+    FrameDesc, MaterialParams, MeshHandle, PointLightDesc, SamplerOptions, SpotLightDesc,
+    TextureFilter, TextureHandle, TextureWrap, UvTransform,
 };
 pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
 pub use particles::{MAX_SOFT_DISTANCE, ParticleBatch, ParticleBlendMode, ParticleInstance};

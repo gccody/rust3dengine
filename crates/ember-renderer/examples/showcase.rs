@@ -345,6 +345,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         particle_batches: &[],
         reflection_probes: &[],
         particles: &[],
+        time: 0.0,
+        decals: &[],
     };
     let start = std::time::Instant::now();
     let pixels = renderer.render_to_rgba(&ctx, &frame, width, height)?;

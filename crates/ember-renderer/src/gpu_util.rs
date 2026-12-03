@@ -23,6 +23,8 @@ pub(crate) mod src {
     pub const CUSTOM_TYPES: &str = include_str!("shaders/custom_types.wgsl");
     pub const CUSTOM_BIND: &str = include_str!("shaders/custom_bind.wgsl");
     pub const CUSTOM_BIND_STUB: &str = include_str!("shaders/custom_bind_stub.wgsl");
+    pub const DECAL: &str = include_str!("shaders/decal.wgsl");
+    pub const DECAL_APPLY: &str = include_str!("shaders/decal_apply.wgsl");
     pub const SKY: &str = include_str!("shaders/sky.wgsl");
     pub const LINES: &str = include_str!("shaders/lines.wgsl");
     pub const PARTICLES: &str = include_str!("shaders/particles.wgsl");

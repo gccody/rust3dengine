@@ -301,6 +301,22 @@ grading on the CPU (each only in the fields it overrides) and handed to the
 renderer as the camera's grading. Stylised shading and depth of field are
 plain fields of `Material` and `Camera` that map onto renderer types.
 
+## Custom shaders and decals
+
+Custom material shaders are user code running on the GPU, so the trust boundary
+is the renderer: `ember_renderer::custom_shader` validates a snippet in
+isolation (naga, no bindings, no loops, size limits) before composing it into
+the mesh shader, and GPU objects are created inside wgpu error scopes. The core
+only stores the reference and parameter values (`ember_core::material_shader`,
+fields of `Material`); the runtime owns compilation, caching and hot reload per
+`SceneRenderer` (`material_shaders.rs`) and the Spark bindings
+(`bindings_shaders.rs`); the editor adds the inspector section
+(`gui/shader_ui.rs`) and the `shader.*` RPC methods (`core/shaders.rs`).
+Decals follow the same split: `ember_core::decal` (component and sanitising),
+`ember-runtime/src/decals.rs` (extraction), `ember-renderer/src/renderer/decals.rs`
+(screen-space decal pass) and `gui/inspector_decal.rs`. See
+[custom-shaders.md](custom-shaders.md) and `renderer.md`.
+
 ## Navigation
 
 The navmesh algorithms live in `ember-navigation` (only `glam`), the glue in

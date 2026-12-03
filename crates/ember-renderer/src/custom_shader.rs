@@ -705,6 +705,8 @@ fn compose_engine(info: &CustomShaderInfo, user: &str) -> (String, u32) {
         &generated,
         user,
     ]);
+    s.push_str(src::DECAL_APPLY);
+    s.push('\n');
     s.push_str(src::MESH);
     (s, line)
 }
