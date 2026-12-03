@@ -208,6 +208,9 @@ pub fn frame_update(core: &mut EditorCore, ui: &mut UiState) {
         return;
     };
     ui.focus_tab(Tab::Debug);
+    // The script takes the keyboard: whatever is held (a game key, a
+    // letter mid-typing elsewhere) must not type into it.
+    ui.input_guard.swallow_held_keys();
     if let Some(f) = pause.frames.first() {
         script_editor::open_at(core, ui, &f.path, Some((f.line as usize, f.col as usize)));
     }

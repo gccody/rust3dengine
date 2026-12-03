@@ -686,3 +686,83 @@ fn a_rebound_deselect_key_ends_the_ruler() {
     assert!(!h.ui.view_tools.ruler_on, "the Deselect key ends the ruler");
     assert_eq!(h.core.selection.len(), 1, "the selection survives");
 }
+
+const COUNTER: &str = "var count: int = 0\nfn on_update(dt: float) {\n    count = count + 1\n}\n";
+
+/// A script whose `on_update` hits a breakpoint on line 3, on an entity,
+/// with play running and the game holding the keyboard.
+fn game_with_breakpoint() -> Harness {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/c.spk", COUNTER, false)
+        .unwrap();
+    let id = h.core.create_entity("Counter", None, None).unwrap();
+    h.core
+        .edit("script", |w, _| {
+            w.insert(id, ember_runtime::core::Script::new("scripts/c.spk"))
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    h.core.toggle_breakpoint("scripts/c.spk", 3).unwrap();
+    h.core.start_play().unwrap();
+    h.idle();
+    let centre = h.panel(&Tab::Scene).center();
+    h.click(centre);
+    assert!(h.ui.game_input, "the click gave the game the keyboard");
+    h
+}
+
+/// Events as egui-winit reports a held letter: the press with its text,
+/// then auto-repeats, each with its text again.
+fn held(key: Key, text: &str, repeat: bool) -> Vec<egui::Event> {
+    vec![
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        },
+        egui::Event::Text(text.into()),
+    ]
+}
+
+fn key_up(key: Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn a_held_game_key_never_types_into_the_script_a_breakpoint_opens() {
+    let mut h = game_with_breakpoint();
+    // W goes down while the game has the keyboard.
+    h.burst(held(Key::W, "w", false));
+    {
+        let input = &h.core.play.as_ref().unwrap().sim.state.input;
+        assert!(input.key_down(ember_runtime::core::input::Key::W));
+    }
+    // The breakpoint fires; the editor reveals the script while the key
+    // keeps auto-repeating.
+    h.core.tick(1.0 / 60.0);
+    assert!(h.core.is_debug_paused());
+    for _ in 0..20 {
+        h.burst(held(Key::W, "w", true));
+    }
+    assert!(!h.ui.game_input, "the debugger took the keyboard");
+    assert!(h.ui.scripts.contains_key("scripts/c.spk"), "script open");
+    assert_eq!(h.ui.scripts["scripts/c.spk"].text, COUNTER, "no w typed");
+    // Releasing W ends the swallowing: the next key types normally.
+    h.burst(vec![key_up(Key::W)]);
+    h.burst(held(Key::X, "x", false));
+    let text = &h.ui.scripts["scripts/c.spk"].text;
+    assert_eq!(
+        text.replacen('x', "", 1),
+        COUNTER,
+        "typing works again after the release: {text}"
+    );
+}

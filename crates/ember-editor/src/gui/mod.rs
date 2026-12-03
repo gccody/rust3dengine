@@ -25,6 +25,7 @@ mod harness;
 pub mod hierarchy;
 pub mod icons;
 pub mod import_dialog;
+pub mod input_guard;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;

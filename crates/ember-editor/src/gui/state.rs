@@ -484,6 +484,8 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
+    /// Keeps keys held for the game out of the editor after it loses them.
+    pub input_guard: super::input_guard::InputGuard,
     /// Active gizmo drag: (drag, entity) for each moved root.
     pub drag: Option<Vec<(GizmoDrag, EntityId)>>,
     /// Gizmo axis under the cursor.
@@ -674,6 +676,7 @@ impl Default for UiState {
             viewport_pixels: (640, 480),
             game_scale: 1.0,
             game_input: false,
+            input_guard: Default::default(),
             drag: None,
             hovered_axis: None,
             press_axis: None,

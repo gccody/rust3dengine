@@ -711,6 +711,8 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     // Hand the keyboard to the panel pressed in (before panels draw).
     super::focus::begin_frame(&ctx, ui);
     debugger::frame_update(core, ui);
+    // Keys still held for the game never reach the editor's widgets.
+    super::input_guard::begin_frame(&ctx, &mut ui.input_guard, ui.game_input);
     // Keep the project file list fresh even when the Assets tab is hidden
     // (pickers and the palette use it).
     assets::refresh(core, ui, false);
@@ -794,5 +796,6 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         ui.marquee = None;
         ui.dragging_asset = None;
     }
+    super::input_guard::end_frame(&mut ui.input_guard, ui.game_input);
     let _ = Action::Quit;
 }
