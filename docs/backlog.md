@@ -37,16 +37,19 @@ file.
   sound preview; the command palette should also find assets and components.
 * **Console:** collapse identical errors from different entities.
 * **Undo:** external prefab changes clear the undo history; merge instead.
-* **Sample project:** the sandbox's API-test HUD ("failures: 2" on a real
-  desktop) and debug lines alarm newcomers; ship a clean starter level.
-* **Tutorial:** continue `getting-started.md` with a HUD, win/lose and
-  restart; a "coming from Lua" Spark cheat sheet (Sam).
-* **Export:** Windows/macOS targets from the export dialog (Sam).
+* **Export:** the Windows player cross-built with MinGW starts under Wine
+  (finds the `.pak`, creates the Vulkan device and the window) but
+  Wine on the Xvfb test desktop shows a black window, so its picture has
+  only been checked on Linux; check it on real Windows. macOS exports are
+  tested with fake Mach-O players only.
 * **Editor tools for new systems:**
   * Game UI: rect move/resize handles and anchor presets in the viewport
     (`EditorCore::ui_layout_json`, `ui_hit`, `ui_set_rect`,
     `ui_anchor_preset`), inspector sections (anchor grid, image/font
-    pickers, entity pickers for widget parts), an edit-mode UI preview.
+    pickers, entity pickers for widget parts), an edit-mode UI preview (the
+    `(None, true)` arm in `gui/mod.rs` that draws `ui_preview_commands`
+    never runs: `game_view` requires play mode, so the Scene view shows
+    game UI only while playing).
   * Navigation: bake/clear buttons (`EditorCore::nav_bake`, `nav_clear`),
     a navmesh overlay (`nav_debug_geometry`, cached on `nav_revision`),
     inspector titles/icons for the five nav components.

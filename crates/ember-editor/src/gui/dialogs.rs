@@ -2,7 +2,7 @@
 
 use egui::{Align2, Color32, Key, RichText, Ui};
 use ember_runtime::core::glam::Vec3;
-use ember_runtime::core::{Script, Transform};
+use ember_runtime::core::{EntityId, Script, Transform};
 
 use super::commands::{self, Command};
 use super::icons;
@@ -26,7 +26,7 @@ pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
     (
         "Rotator",
         "Spins the entity around its up axis.",
-        "// Spins the entity around the Y axis.\nexport var degrees_per_second: float = 90.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, degrees_per_second * dt, 0))\n}\n",
+        "// Spins the entity around the Y axis.\nexport var degrees_per_second: float = 90.0\n\nfn on_update(dt: float) {\n    // quat.from_euler takes radians.\n    self.rotate(quat.from_euler(0, math.radians(degrees_per_second) * dt, 0))\n}\n",
     ),
     (
         "Follow camera",
@@ -36,9 +36,36 @@ pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
     (
         "Collectible",
         "Destroys itself when something tagged \"player\" touches it. Make its collider a trigger.",
-        "// A pickup: disappears when the player touches it.\n// Make this entity's collider a trigger (Is trigger) and tag the player \"player\".\nexport var spin: float = 120.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, spin * dt, 0))\n}\n\nfn on_collision(other: entity) {\n    if other.has_tag(\"player\") {\n        print(\"picked up \" + self.name)\n        world.destroy(self)\n    }\n}\n",
+        "// A pickup: disappears when the player touches it.\n// Make this entity's collider a trigger (Is trigger) and tag the player \"player\".\nexport var spin_degrees: float = 120.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, math.radians(spin_degrees) * dt, 0))\n}\n\nfn on_collision(other: entity) {\n    if other.has_tag(\"player\") {\n        print(\"picked up \" + self.name)\n        world.destroy(self)\n    }\n}\n",
     ),
 ];
+
+/// The index in [`SCRIPT_TEMPLATES`] of the template that fits the entity a
+/// new script is attached to: a trigger is a pickup (Collectible), a camera
+/// follows something, a dynamic body is a player; anything else starts
+/// empty. Newcomers keep the suggestion, so it must not be a player
+/// controller on a coin.
+pub fn suggested_template(world: &ember_runtime::core::World, id: EntityId) -> usize {
+    use ember_runtime::core::{BodyType, Camera, Collider, RigidBody};
+    let index = |name: &str| {
+        SCRIPT_TEMPLATES
+            .iter()
+            .position(|(n, _, _)| *n == name)
+            .unwrap_or(0)
+    };
+    if world.get::<Collider>(id).is_some_and(|c| c.is_sensor) {
+        index("Collectible")
+    } else if world.has::<Camera>(id) {
+        index("Follow camera")
+    } else if world
+        .get::<RigidBody>(id)
+        .is_some_and(|b| b.body_type == BodyType::Dynamic)
+    {
+        index("Player controller")
+    } else {
+        0
+    }
+}
 
 /// Draws a modal window with a title row; returns the body result and
 /// whether it was dismissed (Escape or click outside).
@@ -804,7 +831,7 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
     enum Item {
         Cmd(Command),
         Open(String),
-        Entity(ember_runtime::core::EntityId),
+        Entity(EntityId),
     }
     let mut items: Vec<(i32, String, String, Item)> = Vec::new();
     for &c in Command::ALL {
@@ -973,6 +1000,54 @@ mod tests {
                 "template {name} has errors: {:?}",
                 d.iter().map(|d| d.to_string()).collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn new_scripts_suggest_a_template_for_the_entity() {
+        use ember_runtime::core::{BodyType, Camera, Collider, RigidBody, World};
+        let name = |w: &World, id| SCRIPT_TEMPLATES[suggested_template(w, id)].0;
+        let mut w = World::new();
+        let plain = w.spawn_named("Empty");
+        assert_eq!(name(&w, plain), "Empty");
+        let coin = w.spawn_named("Coin");
+        w.insert(
+            coin,
+            Collider {
+                is_sensor: true,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(name(&w, coin), "Collectible");
+        let wall = w.spawn_named("Wall");
+        w.insert(wall, Collider::default()).unwrap();
+        assert_eq!(name(&w, wall), "Empty");
+        let cam = w.spawn_named("Camera");
+        w.insert(cam, Camera::default()).unwrap();
+        assert_eq!(name(&w, cam), "Follow camera");
+        let ball = w.spawn_named("Ball");
+        w.insert(ball, RigidBody::default()).unwrap();
+        assert_eq!(name(&w, ball), "Player controller");
+        let floor = w.spawn_named("Floor");
+        w.insert(
+            floor,
+            RigidBody {
+                body_type: BodyType::Fixed,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(name(&w, floor), "Empty");
+    }
+
+    #[test]
+    fn rotating_templates_convert_degrees() {
+        // `quat.from_euler` takes radians; the templates expose degrees.
+        for (name, _, src) in SCRIPT_TEMPLATES {
+            if src.contains("from_euler") {
+                assert!(src.contains("math.radians("), "template {name}");
+            }
         }
     }
 

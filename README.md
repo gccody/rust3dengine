@@ -25,7 +25,8 @@ without a human at the keyboard.
 
 ## Quick start
 
-New to Ember? Follow **[docs/getting-started.md](docs/getting-started.md)** — your first game in 20 minutes.
+New to Ember? Follow **[docs/getting-started.md](docs/getting-started.md)** — your first game (score, win, lose, restart, export) in 30 minutes.
+Coming from Lua, Roblox or LÖVE? **[docs/spark/coming-from-lua.md](docs/spark/coming-from-lua.md)** maps what you know to Spark.
 
 ```sh
 # Requirements: Rust (stable), a Vulkan/Metal/DX12 GPU.
@@ -120,11 +121,14 @@ See [docs/rpc.md](docs/rpc.md) for every method.
 
 ## Documentation
 
+* [docs/getting-started.md](docs/getting-started.md): the first-game tutorial
+* [docs/spark/coming-from-lua.md](docs/spark/coming-from-lua.md): Spark for Lua, Roblox and LÖVE developers
 * [docs/architecture.md](docs/architecture.md): crates, data flow, determinism
 * [docs/scripting-api.md](docs/scripting-api.md): the engine API available to Spark
 * [docs/spark/spec.md](docs/spark/spec.md): the Spark language reference and grammar
 * [docs/spark/abi.md](docs/spark/abi.md): the host binding ABI
 * [docs/renderer.md](docs/renderer.md): the render pipeline
+* [docs/ui.md](docs/ui.md): game UI (menus, HUDs, widgets, layouts)
 * [docs/rpc.md](docs/rpc.md): the editor control API
 * [docs/games-report.md](docs/games-report.md): four games built with Ember (arena FPS, kart racer, orbital puzzle, swarm strategy), their performance, and what building them changed in the engine
 * [AGENTS.md](AGENTS.md): contributor rules and recipes; `.claude/skills/` holds the agent playbooks
@@ -138,8 +142,12 @@ cargo test --workspace
 cargo bench -p spark-lang
 ```
 
-`projects/sandbox` is the test scene: it uses every component, physics body
-type, rendering feature and the entire Spark API (`scripts/api_test.spk`).
+`projects/starter` is the default new-project template, a small finished
+game (island, player, follow camera, coins, HUD, win/lose, restart);
+`--test starter` plays it. `projects/sandbox` is the test scene: it uses
+every component, physics body type, rendering feature and the entire Spark
+API (`scripts/api_test.spk`, on the "API Test" entity, which is inactive so
+newcomers see a clean scene — tick it active and press Play to run it).
 `cargo test -p ember-runtime --test sandbox` runs it headless and checks the
 results. `projects/tetris` is a complete game written in Spark; its test plays
 it through simulated input until game over. `projects/orbit` (Seedfall

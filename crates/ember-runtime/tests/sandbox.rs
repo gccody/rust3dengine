@@ -155,11 +155,47 @@ fn sandbox_plays_without_test_output() {
     );
 }
 
+/// Type-checks every ```spark block of a Markdown file against the engine's
+/// API and returns how many there were. Blocks without a function are API
+/// listings and are wrapped in an `on_update` hook.
+fn compile_doc_snippets(runtime: &ScriptRuntime, doc: &str) -> usize {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Normalize line endings (Windows checkouts may use CRLF).
+    let text = std::fs::read_to_string(root.join(doc))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let mut rest = text.as_str();
+    let mut checked = 0;
+    while let Some(start) = rest.find("```spark\n") {
+        let body = &rest[start + 9..];
+        let end = body.find("```").expect("unterminated code block");
+        let code = &body[..end];
+        let source = if code.contains("fn ") {
+            code.to_string()
+        } else {
+            format!("fn on_update(dt: float) {{\n{code}\n}}")
+        };
+        if let Err(diags) = runtime.compile(&format!("{doc}#{checked}"), &source) {
+            panic!(
+                "example in {doc} does not compile:\n{}\n{}",
+                source,
+                diags
+                    .iter()
+                    .map(|d| d.rendered.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        checked += 1;
+        rest = &body[end + 3..];
+    }
+    checked
+}
+
 /// Every ```spark block in the user-facing docs must compile against the
 /// real engine API, so documentation can never drift from the bindings.
 #[test]
 fn documentation_examples_compile() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let runtime = ScriptRuntime::new(1_000_000).unwrap();
     let mut checked = 0;
     for doc in [
@@ -167,37 +203,25 @@ fn documentation_examples_compile() {
         "docs/scripting-api.md",
         ".claude/skills/spark-scripting/SKILL.md",
     ] {
-        // Normalize line endings (Windows checkouts may use CRLF).
-        let text = std::fs::read_to_string(root.join(doc))
-            .unwrap()
-            .replace("\r\n", "\n");
-        let mut rest = text.as_str();
-        while let Some(start) = rest.find("```spark\n") {
-            let body = &rest[start + 9..];
-            let end = body.find("```").expect("unterminated code block");
-            let code = &body[..end];
-            // Snippets listing API calls without a hook are wrapped in one.
-            let source = if code.contains("fn ") {
-                code.to_string()
-            } else {
-                format!("fn on_update(dt: float) {{\n{code}\n}}")
-            };
-            if let Err(diags) = runtime.compile(&format!("{doc}#{checked}"), &source) {
-                panic!(
-                    "example in {doc} does not compile:\n{}\n{}",
-                    source,
-                    diags
-                        .iter()
-                        .map(|d| d.rendered.clone())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-            }
-            checked += 1;
-            rest = &body[end + 3..];
-        }
+        checked += compile_doc_snippets(&runtime, doc);
     }
     assert!(checked >= 3, "found only {checked} examples");
+}
+
+/// The tutorial's scripts are typed in by newcomers: every one must work.
+#[test]
+fn getting_started_examples_compile() {
+    let runtime = ScriptRuntime::new(1_000_000).unwrap();
+    let checked = compile_doc_snippets(&runtime, "docs/getting-started.md");
+    assert!(checked >= 4, "found only {checked} examples");
+}
+
+/// The Lua cheat sheet promises that every Spark example compiles.
+#[test]
+fn lua_cheat_sheet_examples_compile() {
+    let runtime = ScriptRuntime::new(1_000_000).unwrap();
+    let checked = compile_doc_snippets(&runtime, "docs/spark/coming-from-lua.md");
+    assert!(checked >= 12, "found only {checked} examples");
 }
 
 /// The sandbox player is driven by input actions: the left stick of any

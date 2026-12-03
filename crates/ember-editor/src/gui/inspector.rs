@@ -585,7 +585,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             InspectorAction::NewScript => {
                 ui.dialog = Some(Dialog::NewScript {
                     name: commands::script_name_for(&core.active_world().name(id)),
-                    template: 1,
+                    template: super::dialogs::suggested_template(core.active_world(), id),
                     attach_to: Some(id),
                 })
             }
