@@ -13,10 +13,13 @@ use ember_runtime::core::{
 use ember_runtime::core::assets::AssetSource;
 
 use super::icons;
+use super::modal_transform::{self, ModalKind};
 use super::place_palette::Placement;
 use super::state::{Action, Dialog, PendingAction, Tab, UiState};
 use super::view_tools::ViewCmd;
 use crate::camera::AxisView;
+use crate::core::arrange::Arrange;
+use crate::core::placement::{Nest, apply_nest};
 use crate::core::{EditorCore, EditorError};
 use crate::gizmo::{GizmoMode, GizmoSpace};
 
@@ -79,10 +82,16 @@ pub enum Command {
     AlignZ,
     /// Distribute selection evenly along X.
     DistributeX,
+    /// Distribute selection evenly along Y.
+    DistributeY,
     /// Distribute selection evenly along Z.
     DistributeZ,
     /// Drop the selection onto the surface below.
     DropToFloor,
+    /// Round the selection's origins (pivots) to the move snap grid.
+    SnapToGrid,
+    /// Rest the selection on the surface below it, turned to its slope.
+    AlignToSurface,
     /// Start playing with the player placed at the camera's view.
     PlayFromHere,
     /// Maximize / restore the scene view.
@@ -103,6 +112,12 @@ pub enum Command {
     ToolScale,
     /// Resize (bounding-box faces) gizmo.
     ToolResize,
+    /// Modal move: follow the mouse, X/Y/Z lock, type a distance.
+    ModalMove,
+    /// Modal rotate: turn with the mouse, X/Y/Z lock, type degrees.
+    ModalRotate,
+    /// Modal scale: scale with the mouse, X/Y/Z lock, type a factor.
+    ModalScale,
     /// Toggle world/local space.
     ToggleSpace,
     /// Toggle snapping.
@@ -119,6 +134,8 @@ pub enum Command {
     Palette,
     /// Reset the dock layout.
     ResetLayout,
+    /// Switch to the compact (laptop) layout.
+    CompactLayout,
     /// Preferences window.
     Preferences,
     /// Shortcut list.
@@ -144,6 +161,10 @@ pub enum Command {
     ToggleParticlePreview,
     /// Recapture every reflection probe (after their surroundings changed).
     BakeReflectionProbes,
+    /// Bake every active irradiance volume of the scene.
+    BakeLighting,
+    /// Stop the running lighting bake.
+    CancelLightingBake,
     /// Show the scene viewport.
     ShowScene,
     /// Show the hierarchy.
@@ -180,6 +201,8 @@ pub enum Command {
     Replace,
     /// Find in every project script.
     FindInFiles,
+    /// Replace in every project script, with a preview.
+    ReplaceInFiles,
     /// List where the selected asset is used.
     FindUsages,
     /// A scene-view command (axis views, saved views, ruler, placement
@@ -218,8 +241,11 @@ impl Command {
         Command::AlignY,
         Command::AlignZ,
         Command::DistributeX,
+        Command::DistributeY,
         Command::DistributeZ,
         Command::DropToFloor,
+        Command::SnapToGrid,
+        Command::AlignToSurface,
         Command::DebugContinue,
         Command::DebugStepOver,
         Command::DebugStepInto,
@@ -236,6 +262,9 @@ impl Command {
         Command::ToolRotate,
         Command::ToolScale,
         Command::ToolResize,
+        Command::ModalMove,
+        Command::ModalRotate,
+        Command::ModalScale,
         Command::ToggleSpace,
         Command::ToggleSnap,
         Command::SnapStepHalve,
@@ -275,6 +304,7 @@ impl Command {
         Command::View(ViewCmd::GridUp),
         Command::View(ViewCmd::GridDown),
         Command::View(ViewCmd::GridToSelection),
+        Command::View(ViewCmd::PlaceRotate),
         Command::ToggleStats,
         Command::ToggleGameUi,
         Command::ToggleNavMesh,
@@ -283,6 +313,8 @@ impl Command {
         Command::UiNativeSize,
         Command::ToggleParticlePreview,
         Command::BakeReflectionProbes,
+        Command::BakeLighting,
+        Command::CancelLightingBake,
         Command::ShowScene,
         Command::ShowHierarchy,
         Command::ShowInspector,
@@ -293,9 +325,11 @@ impl Command {
         Command::Find,
         Command::Replace,
         Command::FindInFiles,
+        Command::ReplaceInFiles,
         Command::FindUsages,
         Command::CloseTab,
         Command::ResetLayout,
+        Command::CompactLayout,
         Command::Preferences,
         Command::Shortcuts,
         Command::GettingStarted,
@@ -334,8 +368,11 @@ impl Command {
             Command::AlignY => "Align Y to Active",
             Command::AlignZ => "Align Z to Active",
             Command::DistributeX => "Distribute Along X",
+            Command::DistributeY => "Distribute Along Y",
             Command::DistributeZ => "Distribute Along Z",
             Command::DropToFloor => "Drop to Floor",
+            Command::SnapToGrid => "Snap Pivot to Grid",
+            Command::AlignToSurface => "Align Bottom to Surface",
             Command::PlayFromHere => "Play From Here",
             Command::ToggleMaximize => "Maximize Scene View",
             Command::PlayToggle => "Play / Stop",
@@ -346,6 +383,9 @@ impl Command {
             Command::ToolRotate => "Rotate Tool",
             Command::ToolScale => "Scale Tool",
             Command::ToolResize => "Resize Tool (drag faces)",
+            Command::ModalMove => "Grab (Move with the Mouse)",
+            Command::ModalRotate => "Rotate with the Mouse",
+            Command::ModalScale => "Scale with the Mouse",
             Command::ToggleSpace => "Toggle Local / World Space",
             Command::ToggleSnap => "Toggle Snapping",
             Command::SnapStepHalve => "Halve Snap Step",
@@ -353,7 +393,8 @@ impl Command {
             Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
-            Command::ResetLayout => "Reset Layout",
+            Command::ResetLayout => "Default Layout",
+            Command::CompactLayout => "Compact Layout (Laptop)",
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
             Command::ToggleGrid => "Toggle Grid",
@@ -366,6 +407,8 @@ impl Command {
             Command::UiAnchorPreset(..) => "Apply Anchor Preset",
             Command::ToggleParticlePreview => "Toggle Particle Preview",
             Command::BakeReflectionProbes => "Bake Reflection Probes",
+            Command::BakeLighting => "Bake Lighting",
+            Command::CancelLightingBake => "Cancel Lighting Bake",
             Command::ShowScene => "Show Scene View",
             Command::ShowHierarchy => "Show Hierarchy",
             Command::ShowInspector => "Show Inspector",
@@ -382,6 +425,7 @@ impl Command {
             Command::Find => "Find in Script…",
             Command::Replace => "Replace in Script…",
             Command::FindInFiles => "Find in Files…",
+            Command::ReplaceInFiles => "Replace in Files…",
             Command::FindUsages => "Find Usages of Selected Asset",
             Command::View(v) => v.label(),
             Command::CloseTab => "Close Script Tab",
@@ -414,8 +458,10 @@ impl Command {
             Command::Frame => icons::FRAME_CORNERS,
             Command::Group => icons::FOLDER_SIMPLE,
             Command::AlignX | Command::AlignY | Command::AlignZ => icons::ARROWS_LEFT_RIGHT,
-            Command::DistributeX | Command::DistributeZ => icons::DOTS_THREE,
+            Command::DistributeX | Command::DistributeY | Command::DistributeZ => icons::DOTS_THREE,
             Command::DropToFloor => icons::DOWNLOAD_SIMPLE,
+            Command::SnapToGrid => icons::GRID_FOUR,
+            Command::AlignToSurface => icons::STACK_SIMPLE,
             Command::PlayFromHere => icons::PERSON_SIMPLE_RUN,
             Command::ToggleMaximize => icons::CORNERS_OUT,
             Command::PlayToggle => icons::PLAY,
@@ -426,12 +472,16 @@ impl Command {
             Command::ToolRotate => icons::ARROWS_CLOCKWISE,
             Command::ToolScale => icons::CORNERS_OUT,
             Command::ToolResize => icons::BOUNDING_BOX,
+            Command::ModalMove => icons::HAND_GRABBING,
+            Command::ModalRotate => icons::ARROWS_CLOCKWISE,
+            Command::ModalScale => icons::CORNERS_OUT,
             Command::ToggleSpace => icons::GLOBE,
             Command::ToggleSnap | Command::SnapStepHalve | Command::SnapStepDouble => icons::MAGNET,
             Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
             Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
+            Command::CompactLayout => icons::FRAME_CORNERS,
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
             Command::ToggleGrid => icons::GRID_FOUR,
@@ -444,6 +494,8 @@ impl Command {
             Command::UiAnchorPreset(..) => icons::ANCHOR,
             Command::ToggleParticlePreview => icons::FIRE,
             Command::BakeReflectionProbes => icons::SPHERE,
+            Command::BakeLighting => icons::LIGHTBULB,
+            Command::CancelLightingBake => icons::STOP,
             Command::ShowScene => icons::CUBE,
             Command::ShowHierarchy => icons::TREE_STRUCTURE,
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
@@ -458,7 +510,7 @@ impl Command {
             Command::DebugToggleBreakpoint => icons::RECORD,
             Command::ShowDebug => icons::BUG,
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
-            Command::Replace => icons::ARROWS_LEFT_RIGHT,
+            Command::Replace | Command::ReplaceInFiles => icons::ARROWS_LEFT_RIGHT,
             Command::FindUsages => icons::LINK,
             Command::View(v) => v.icon(),
             Command::CloseTab => icons::X,
@@ -507,6 +559,9 @@ impl Command {
             Command::ToolRotate => k(n, Key::E),
             Command::ToolScale => k(n, Key::R),
             Command::ToolResize => k(n, Key::T),
+            Command::ModalMove => k(n, Key::G),
+            Command::ModalRotate => k(Modifiers::SHIFT, Key::E),
+            Command::ModalScale => k(Modifiers::SHIFT, Key::R),
             Command::ToggleSpace => k(n, Key::X),
             Command::Palette => k(c, Key::K),
             Command::DebugContinue => k(n, Key::F5),
@@ -518,6 +573,7 @@ impl Command {
             Command::Find => k(c, Key::F),
             Command::Replace => k(c, Key::H),
             Command::FindInFiles => k(cs, Key::F),
+            Command::ReplaceInFiles => k(cs, Key::H),
             Command::View(v) => v.shortcut(),
             Command::CloseTab => k(c, Key::W),
             _ => None,
@@ -540,6 +596,7 @@ impl Command {
                 Key::Z,
             )],
             Command::Palette => &[(Modifiers::NONE, Key::F1)],
+            Command::ModalMove => &[(Modifiers::SHIFT, Key::W)],
             Command::Delete => &[(Modifiers::NONE, Key::Backspace)],
             _ => &[],
         }
@@ -594,12 +651,18 @@ impl Command {
             | Command::AlignY
             | Command::AlignZ
             | Command::DistributeX
+            | Command::DistributeY
             | Command::DistributeZ
             | Command::DropToFloor
+            | Command::SnapToGrid
+            | Command::AlignToSurface
             | Command::ToolMove
             | Command::ToolRotate
             | Command::ToolScale
             | Command::ToolResize
+            | Command::ModalMove
+            | Command::ModalRotate
+            | Command::ModalScale
             | Command::ToggleSpace
             | Command::ToggleSnap
             | Command::SnapStepHalve
@@ -631,8 +694,14 @@ impl Command {
                 | Command::AlignY
                 | Command::AlignZ
                 | Command::DistributeX
+                | Command::DistributeY
                 | Command::DistributeZ
                 | Command::DropToFloor
+                | Command::SnapToGrid
+                | Command::AlignToSurface
+                | Command::ModalMove
+                | Command::ModalRotate
+                | Command::ModalScale
                 | Command::PlayToggle
                 | Command::PlayFromHere
                 | Command::View(ViewCmd::PlaceActive)
@@ -667,11 +736,19 @@ impl Command {
             | Command::Duplicate
             | Command::Delete
             | Command::Frame => has_sel,
-            Command::Group | Command::DropToFloor | Command::DuplicateArray => has_sel && !playing,
+            Command::Group
+            | Command::DropToFloor
+            | Command::DuplicateArray
+            | Command::SnapToGrid
+            | Command::AlignToSurface
+            | Command::ModalMove
+            | Command::ModalRotate
+            | Command::ModalScale => has_sel && !playing,
             Command::AlignX
             | Command::AlignY
             | Command::AlignZ
             | Command::DistributeX
+            | Command::DistributeY
             | Command::DistributeZ => core.selection.len() > 1 && !playing,
             Command::Rename => core.selection.len() == 1,
             Command::ToggleVisibility => !playing && has_sel,
@@ -688,6 +765,10 @@ impl Command {
             Command::DebugPause => playing && !core.is_debug_paused(),
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
             Command::BakeReflectionProbes => crate::core::probe_count(core.active_world()) > 0,
+            Command::BakeLighting => {
+                super::lighting_ui::bake_blocked_reason(playing, &core.world).is_none()
+            }
+            Command::CancelLightingBake => core.irradiance_bake_state().is_active(),
             Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
             Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
             Command::View(v) => v.enabled(core),
@@ -732,14 +813,16 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 attach_to,
             })
         }
+        // Imports default to a folder per type (assets/models,
+        // assets/materials, ...), not to whatever folder the browser shows.
         Command::Import => {
             ui.dialog = Some(Dialog::Import(Box::new(
-                super::import_dialog::ImportDialog::new(Vec::new(), &ui.assets.dir),
+                super::import_dialog::ImportDialog::new(Vec::new(), ""),
             )))
         }
         Command::NewMaterial => {
             ui.dialog = Some(Dialog::NewMaterial {
-                dir: ui.assets.dir.clone(),
+                dir: super::dialogs::default_material_dir(&ui.assets.dir),
                 name: "New Material".into(),
             })
         }
@@ -783,12 +866,18 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToggleVisibility => toggle_visibility(core, ui),
         Command::Frame => ui.actions.push(Action::FrameSelection),
         Command::Group => group_selection(core, ui),
-        Command::AlignX => align_selection(core, ui, Align::X),
-        Command::AlignY => align_selection(core, ui, Align::Y),
-        Command::AlignZ => align_selection(core, ui, Align::Z),
-        Command::DistributeX => align_selection(core, ui, Align::DistributeX),
-        Command::DistributeZ => align_selection(core, ui, Align::DistributeZ),
+        Command::AlignX => align_selection(core, ui, Arrange::Align(0)),
+        Command::AlignY => align_selection(core, ui, Arrange::Align(1)),
+        Command::AlignZ => align_selection(core, ui, Arrange::Align(2)),
+        Command::DistributeX => align_selection(core, ui, Arrange::Distribute(0)),
+        Command::DistributeY => align_selection(core, ui, Arrange::Distribute(1)),
+        Command::DistributeZ => align_selection(core, ui, Arrange::Distribute(2)),
         Command::DropToFloor => ui.actions.push(Action::DropToFloor),
+        Command::SnapToGrid => {
+            let step = ui.prefs.snap_translate;
+            align_selection(core, ui, Arrange::SnapToGrid(step))
+        }
+        Command::AlignToSurface => align_selection(core, ui, Arrange::AlignToSurface),
         Command::PlayFromHere => play_from_here(core, ui),
         Command::ToggleMaximize => ui.toggle_maximize(),
         Command::PlayToggle => toggle_play(core, ui),
@@ -806,6 +895,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToolRotate => ui.gizmo_mode = GizmoMode::Rotate,
         Command::ToolScale => ui.gizmo_mode = GizmoMode::Scale,
         Command::ToolResize => ui.gizmo_mode = GizmoMode::Resize,
+        Command::ModalMove => modal_transform::start(core, ui, ModalKind::Move),
+        Command::ModalRotate => modal_transform::start(core, ui, ModalKind::Rotate),
+        Command::ModalScale => modal_transform::start(core, ui, ModalKind::Scale),
         Command::ToggleSpace => {
             ui.gizmo_space = match ui.gizmo_space {
                 GizmoSpace::World => GizmoSpace::Local,
@@ -821,7 +913,11 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::DuplicateArray => super::level_tools::open_array_dialog(core, ui),
         Command::Palette => ui.palette = Some(Default::default()),
-        Command::ResetLayout => ui.reset_layout(),
+        Command::ResetLayout => {
+            ui.reset_layout();
+            ui.view.orientation = true;
+        }
+        Command::CompactLayout => super::layouts::apply(ui, super::layouts::LayoutPreset::Compact),
         Command::Preferences => ui.dialog = Some(Dialog::Preferences),
         Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
@@ -837,6 +933,17 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::BakeReflectionProbes => {
             let count = core.bake_reflection_probes();
             ui.status(format!("Baking {count} reflection probe(s)"));
+        }
+        Command::BakeLighting => {
+            let r = core.bake_irradiance_volumes(None);
+            ui.report(r, |ids| {
+                format!("Baking {} irradiance volume(s)", ids.len())
+            });
+        }
+        Command::CancelLightingBake => {
+            if core.cancel_irradiance_bake() {
+                ui.status("Lighting bake cancelled");
+            }
         }
         Command::ToggleParticlePreview => {
             let on = !core.particle_preview_enabled();
@@ -865,6 +972,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             super::search_panel::request_find(ui, super::find::FindRequest::Replace)
         }
         Command::FindInFiles => super::search_panel::open_find_in_files(ctx, core, ui),
+        Command::ReplaceInFiles => {
+            super::replace_files::open_replace_in_files(ctx, core, ui);
+        }
         Command::FindUsages => match ui.assets.selected.clone() {
             Some(path) => super::search_panel::show_usages(core, ui, &path),
             None => ui.status("Select an asset in the Assets panel first"),
@@ -924,7 +1034,7 @@ pub fn handle_shortcuts(
     ui: &mut UiState,
     flying: bool,
 ) {
-    if ui.dialog.is_some() || ui.palette.is_some() {
+    if ui.dialog.is_some() || ui.palette.is_some() || ui.view_tools.modal.is_some() {
         return;
     }
     // While the game has the keyboard only the debugger's keys (Break, ...)
@@ -940,9 +1050,9 @@ pub fn handle_shortcuts(
             if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
                 continue;
             }
-            if (text_focus && blocked_by_text(cmd, &shortcut))
-                || (flying && shortcut.modifiers.is_none())
-            {
+            // Flying takes the letter keys, with Shift for speed.
+            let fly_key = shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
+            if (text_focus && blocked_by_text(cmd, &shortcut)) || (flying && fly_key) {
                 continue;
             }
             // A gizmo, handle or field drag has its undo step open: a
@@ -1027,7 +1137,10 @@ pub fn blocked_by_text(cmd: Command, shortcut: &KeyboardShortcut) -> bool {
     if cmd == Command::CloseTab && !shortcut.modifiers.is_none() {
         return false;
     }
-    shortcut.modifiers.is_none()
+    // A Shift-only chord types a capital letter or symbol (Shift+E is "E"
+    // in a name field, not Rotate with the Mouse).
+    let types_text = shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
+    types_text
         || matches!(
             cmd,
             Command::Undo
@@ -1607,6 +1720,10 @@ pub fn free_spot(core: &EditorCore, p: Vec3) -> Vec3 {
     p
 }
 
+/// The group of [`PRESETS`] shown as a submenu of the create menus (ready-made particle
+/// effects).
+pub const EFFECTS_GROUP: &str = "Effects";
+
 /// Preset entities offered by the create menus: (label, icon).
 pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
     ("", &[("Empty", icons::CROSSHAIR)]),
@@ -1635,6 +1752,8 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         "Level blockout",
         &[
             ("Wall", icons::SQUARE),
+            ("Wall with Door", icons::HOUSE),
+            ("Wall with Window", icons::FRAME_CORNERS),
             ("Platform", icons::SQUARES_FOUR),
             ("Ramp", icons::TRIANGLE),
             ("Stairs", icons::STACK),
@@ -1647,6 +1766,17 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
             ("Directional Light", icons::SUN),
             ("Point Light", icons::LIGHTBULB),
             ("Spot Light", icons::FLASHLIGHT),
+        ],
+    ),
+    (
+        // Ready-made particle effects; the labels are `EffectPreset::label`s.
+        EFFECTS_GROUP,
+        &[
+            ("Sparkles", icons::SPARKLE),
+            ("Sparkle Burst", icons::SNOWFLAKE),
+            ("Fire", icons::FIRE),
+            ("Smoke", icons::CLOUD),
+            ("Dust", icons::WIND),
         ],
     ),
     (
@@ -1684,6 +1814,10 @@ pub fn create_menu_at(
             m.separator();
             continue;
         }
+        if *group == EFFECTS_GROUP {
+            // A submenu, like Game UI: the flat menu must fit a 768-pixel-high screen.
+            continue;
+        }
         m.label(
             egui::RichText::new(*group)
                 .small()
@@ -1697,6 +1831,16 @@ pub fn create_menu_at(
         }
     }
     m.separator();
+    if let Some((_, effects)) = PRESETS.iter().find(|(g, _)| *g == EFFECTS_GROUP) {
+        m.menu_button(format!("{}  {EFFECTS_GROUP}", icons::FIRE), |m| {
+            for (name, icon) in *effects {
+                if m.button(format!("{icon}  {name}")).clicked() {
+                    create_preset_at(core, ui, name, parent, at);
+                    m.close();
+                }
+            }
+        });
+    }
     m.menu_button(format!("{}  Game UI", icons::SQUARES_FOUR), |m| {
         for preset in crate::core::UiPreset::ALL {
             if m.button(preset.label()).clicked() {
@@ -1758,11 +1902,17 @@ pub fn create_preset(
 
 /// Whether a Create preset is a blockout piece (always stands upright).
 pub fn is_blockout_preset(preset: &str) -> bool {
-    matches!(preset, "Wall" | "Platform" | "Ramp" | "Stairs" | "Pillar")
+    matches!(
+        preset,
+        "Wall" | "Wall with Door" | "Wall with Window" | "Platform" | "Ramp" | "Stairs" | "Pillar"
+    )
 }
 
 /// Creates a preset entity standing at `at` (the placement palette), or
-/// at the spawn point; selects it and returns it.
+/// at the spawn point; selects it and returns it. Without a `parent` the
+/// new object goes where placed pieces go (into the selected group or
+/// next to the selection, under a numbered name: see
+/// [`crate::core::placement`]); with one it becomes its child.
 pub fn create_preset_at(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -1770,14 +1920,33 @@ pub fn create_preset_at(
     parent: Option<EntityId>,
     at: Option<Placement>,
 ) -> Option<EntityId> {
+    let nest = parent.is_none().then(|| core.placement_nest());
+    create_preset_nested(core, ui, preset, parent, at, nest)
+}
+
+/// [`create_preset_at`] with an explicit hierarchy spot: with `nest` the
+/// object keeps its world placement there and gets a unique name; else it
+/// goes under `parent` (at its origin unless `at` places it).
+pub fn create_preset_nested(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    preset: &str,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+    nest: Option<Nest>,
+) -> Option<EntityId> {
+    let placed = at.is_some();
     let at = at.unwrap_or_else(|| {
         Placement::upright(
             spawn_point_snapped(core, ui.prefs.snap_translate),
-            facing_yaw(&core.editor_camera),
+            super::place_palette::placement_yaw(core, ui),
         )
     });
     if is_blockout_preset(preset) {
-        return create_blockout(core, ui, preset, parent, at);
+        return create_blockout(core, ui, preset, parent, at, nest);
+    }
+    if let Some(effect) = ember_runtime::core::EffectPreset::from_label(preset) {
+        return create_effect(core, ui, effect, parent, at);
     }
     let ground = at.ground;
     // Objects stand off the surface along its normal (on a wall, against
@@ -1809,7 +1978,10 @@ pub fn create_preset_at(
         p => p,
     };
     let result = core.edit(&format!("Create {display}"), |w, _| {
-        let id = w.spawn_named(display);
+        let id = match nest {
+            Some(_) => w.spawn_named(crate::core::unique_instance_name(w, display)),
+            None => w.spawn_named(display),
+        };
         let mut t = Transform::from_translation(pos);
         if preset == "Static Floor" {
             t.scale = Vec3::new(10.0, 0.2, 10.0);
@@ -1923,15 +2095,40 @@ pub fn create_preset_at(
         if let Some(p) = parent {
             w.set_parent_keep_world(id, Some(p))
                 .map_err(|e| EditorError::Invalid(e.to_string()))?;
-            if preset != "Static Floor" {
+            // "Create child" puts it at the parent's origin; a placed
+            // object stays where it was put.
+            if preset != "Static Floor" && !placed {
                 let _ = w.insert(id, Transform::default());
             }
+        }
+        if let Some(n) = nest {
+            apply_nest(w, id, n).map_err(|e| EditorError::Invalid(e.to_string()))?;
         }
         Ok(id)
     });
     let id = ui.report(result, |_| format!("Created {display}"))?;
     core.selection.set(Some(id));
     super::hierarchy::reveal(core.active_world(), ui, id);
+    Some(id)
+}
+
+/// Creates a ready-made particle effect at `at`: sparkles float at chest height, fire,
+/// smoke and dust start on the surface. Selects it.
+fn create_effect(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    effect: ember_runtime::core::EffectPreset,
+    parent: Option<EntityId>,
+    at: Placement,
+) -> Option<EntityId> {
+    use ember_runtime::core::EffectPreset as E;
+    let lift = match effect {
+        E::Sparkles | E::SparkleBurst => 1.0,
+        E::Fire | E::Smoke | E::Dust => 0.05,
+    };
+    let result = core.create_effect(effect, at.ground + at.up() * lift, parent);
+    let id = ui.report(result, |_| format!("Created {}", effect.label()))?;
+    core.selection.set(Some(id));
     Some(id)
 }
 
@@ -1946,6 +2143,7 @@ pub fn create_blockout(
     preset: &str,
     parent: Option<EntityId>,
     at: Placement,
+    nest: Option<Nest>,
 ) -> Option<EntityId> {
     let ground = at.ground;
     // Ramps and stairs rise along local +Z: away from the camera.
@@ -1965,24 +2163,37 @@ pub fn create_blockout(
         );
         let _ = w.insert(id, Collider::default());
     };
-    // Stairs and ramps are parametric pieces (regenerated from the
-    // inspector when a parameter changes).
+    // Stairs, ramps and walls with an opening are parametric pieces
+    // (regenerated from the inspector when a parameter changes).
     let parametric = match preset {
         "Stairs" => Some(BlockoutShape::DEFAULT_STAIRS),
         "Ramp" => Some(BlockoutShape::DEFAULT_RAMP),
+        "Wall with Door" => Some(BlockoutShape::DEFAULT_DOOR_WALL),
+        "Wall with Window" => Some(BlockoutShape::DEFAULT_WINDOW_WALL),
         _ => None,
     };
     if let Some(shape) = parametric {
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
-        let r = core.create_blockout(shape, parent, t);
-        let id = ui.report(r, |_| format!("Created {preset} — the arrow points uphill"))?;
+        let r = match nest {
+            Some(n) => core.create_blockout_in(shape, t, n),
+            None => core.create_blockout(shape, parent, t),
+        };
+        let id = ui.report(r, |_| match shape {
+            BlockoutShape::Wall { .. } => {
+                format!("Created {preset} — size the opening in the inspector")
+            }
+            _ => format!("Created {preset} — the arrow points uphill"),
+        })?;
         core.selection.set(Some(id));
         super::hierarchy::reveal(core.active_world(), ui, id);
         return Some(id);
     }
     let r = core.edit(&format!("Create {preset}"), |w, _| {
-        let root = w.spawn_named(preset);
+        let root = match nest {
+            Some(_) => w.spawn_named(crate::core::unique_instance_name(w, preset)),
+            None => w.spawn_named(preset),
+        };
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
         match preset {
@@ -2012,6 +2223,9 @@ pub fn create_blockout(
             w.set_parent_keep_world(root, Some(p))
                 .map_err(|e| EditorError::Invalid(e.to_string()))?;
         }
+        if let Some(n) = nest {
+            apply_nest(w, root, n).map_err(|e| EditorError::Invalid(e.to_string()))?;
+        }
         Ok(root)
     });
     let id = ui.report(r, |_| format!("Created {preset}"))?;
@@ -2020,100 +2234,72 @@ pub fn create_blockout(
     Some(id)
 }
 
-/// Sets an entity's world position (keeping rotation/scale), converting
-/// into its parent's space.
-fn set_world_translation(w: &mut ember_runtime::core::World, id: EntityId, pos: Vec3) {
-    let parent = w.parent(id).map(|p| w.global_transform(p).0);
-    if let Some(mut t) = w.get::<Transform>(id).map(|t| *t) {
-        t.translation = match parent {
-            Some(p) => p.inverse().transform_point3(pos),
-            None => pos,
-        };
-        let _ = w.insert(id, t);
-    }
-}
-
-/// How to line up the selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Align {
-    /// Same X as the primary.
-    X,
-    /// Same Y as the primary.
-    Y,
-    /// Same Z as the primary.
-    Z,
-    /// Evenly spaced along X between the outermost objects.
-    DistributeX,
-    /// Evenly spaced along Z between the outermost objects.
-    DistributeZ,
-}
-
-/// Aligns or distributes the selected objects (by their origins) as one
-/// undo step.
-pub fn align_selection(core: &mut EditorCore, ui: &mut UiState, how: Align) {
-    let roots = core.selection.roots(&core.world);
+/// Arranges the selected objects (see [`crate::core::arrange`]) as one
+/// undo step; the primary selection is the object others align to.
+pub fn align_selection(core: &mut EditorCore, ui: &mut UiState, how: Arrange) {
     let Some(primary) = core.selection.primary() else {
         return;
     };
-    if roots.len() < 2 {
-        ui.status("Select two or more objects to align them");
+    let mut ids = vec![primary];
+    ids.extend(
+        core.selection
+            .ids()
+            .iter()
+            .copied()
+            .filter(|&i| i != primary),
+    );
+    if core.selection.roots(core.active_world()).len() < how.min_objects() {
+        ui.status(format!(
+            "Select {} or more objects to {}",
+            how.min_objects(),
+            how.label().to_lowercase()
+        ));
         return;
     }
-    let target = core.world.global_transform(primary).translation();
-    let r = core.edit("Align", |w, _| {
-        let mut pos: Vec<(EntityId, Vec3)> = roots
-            .iter()
-            .map(|&id| (id, w.global_transform(id).translation()))
-            .collect();
-        match how {
-            Align::X | Align::Y | Align::Z => {
-                for (id, p) in &mut pos {
-                    match how {
-                        Align::X => p.x = target.x,
-                        Align::Y => p.y = target.y,
-                        _ => p.z = target.z,
-                    }
-                    set_world_translation(w, *id, *p);
-                }
-            }
-            Align::DistributeX | Align::DistributeZ => {
-                let axis = if how == Align::DistributeX { 0 } else { 2 };
-                pos.sort_by(|a, b| a.1[axis].total_cmp(&b.1[axis]));
-                let (lo, hi) = (pos[0].1[axis], pos[pos.len() - 1].1[axis]);
-                let n = (pos.len() - 1) as f32;
-                for (i, (id, p)) in pos.iter_mut().enumerate() {
-                    p[axis] = lo + (hi - lo) * i as f32 / n;
-                    set_world_translation(w, *id, *p);
-                }
-            }
-        }
-        w.update_global_transforms();
-        Ok(())
+    let r = core.arrange(&ids, how);
+    ui.report(r, |n| match n {
+        0 => "Already in place".to_string(),
+        1 => format!("{}: moved 1 object", how.label()),
+        n => format!("{}: moved {n} objects", how.label()),
     });
-    ui.report(r, |_| "Aligned".into());
 }
 
-/// Starts play mode and puts the entity tagged `player` at the point the
-/// editor camera looks at, to test a spot without moving the player in the
-/// scene.
+/// Play From Here: starts (or restarts) the game with the player standing
+/// on the surface under the mouse pointer when it is over the scene view
+/// (in edit mode), else on the spot the editor camera looks at.
 pub fn play_from_here(core: &mut EditorCore, ui: &mut UiState) {
-    let spot = spawn_point(core) + Vec3::Y * 1.0;
-    if core.is_playing() {
-        core.stop_play();
-    }
-    let r = core.start_play();
-    if ui.report(r, |_| String::new()).is_none() {
-        return;
-    }
-    let Some(play) = &mut core.play else { return };
-    let world = &mut play.sim.state.world;
-    match world.find_by_tag("player").first().copied() {
-        Some(p) => {
-            set_world_translation(world, p, spot);
-            world.update_global_transforms();
-            ui.status("Playing from the camera's view — the player was placed there");
-        }
-        None => ui.status("Playing — tag your player entity `player` to start it here"),
+    let spot = (!core.is_playing())
+        .then(|| cursor_ground(core, ui))
+        .flatten()
+        .unwrap_or_else(|| spawn_point(core));
+    play_from_spot(core, ui, spot);
+}
+
+/// The surface point under the mouse pointer when it is over the scene
+/// view.
+fn cursor_ground(core: &mut EditorCore, ui: &UiState) -> Option<Vec3> {
+    let rect = ui.viewport_rect;
+    let p = ui.viewport_hover.filter(|p| rect.contains(*p))?;
+    let cam = core.editor_camera.desc();
+    let size = Vec2::new(rect.width(), rect.height());
+    let local = Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
+    super::place_palette::placement_at(core, &cam, size, local, None).map(|h| h.point)
+}
+
+/// Starts (or restarts) the game with the player standing on `spot`
+/// ([`EditorCore::start_play_from`]); the outcome goes to the status bar.
+pub fn play_from_spot(core: &mut EditorCore, ui: &mut UiState, spot: Vec3) {
+    let r = core.start_play_from(spot);
+    match ui.report(r, |_| String::new()) {
+        Some(Some(_)) => ui.status(format!(
+            "Playing from ({:.1}, {:.1}, {:.1})",
+            spot.x, spot.y, spot.z
+        )),
+        Some(None) => ui.status(
+            "Playing — tag your player entity `player` (or give it a Character Controller) \
+             to start it here",
+        ),
+        None => return,
     }
     ui.focus_tab(Tab::Scene);
 }
@@ -2141,18 +2327,47 @@ pub fn drop_asset(
             core.selection.set(Some(id));
         }
     } else if lower.ends_with(".glb") || lower.ends_with(".gltf") {
+        // Onto a player character (or its current model): the model becomes its look.
+        // Not in play mode (a character's look is edited in the scene): imported as usual.
+        if let Some(character) = onto
+            .filter(|_| !core.is_playing())
+            .and_then(|o| crate::core::character_drop_target(core.active_world(), o))
+        {
+            let r = core.set_character_model(character, path);
+            if ui
+                .report(r, |m| {
+                    let clips = m.clips.count();
+                    if clips == 0 {
+                        format!("{path} is now the look of {}", core.world.name(character))
+                    } else {
+                        format!(
+                            "{path} is now the look of {}, with {clips} animations wired",
+                            core.world.name(character)
+                        )
+                    }
+                })
+                .is_some()
+            {
+                core.selection.set(Some(character));
+            }
+            return;
+        }
         ui.actions.push(Action::ImportModel(
             path.to_string(),
             at.or_else(|| Some(spawn_point_snapped(core, ui.prefs.snap_translate))),
         ));
     } else if lower.ends_with(".spk") {
-        let Some(target) = onto.or(core.selection.primary()) else {
+        // Only the entity the asset was dropped on: a drop on empty space
+        // never falls back to the selection (the user may not even see it).
+        // The inspector's script and material fields are the explicit way
+        // to set them on the selection.
+        let Some(target) = onto else {
             ui.error("Drop the script onto an entity to attach it");
             return;
         };
         attach_script(core, ui, target, path);
     } else if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
-        let Some(target) = onto.or(core.selection.primary()) else {
+        let Some(target) = onto else {
             ui.error("Drop the material onto a mesh to use it");
             return;
         };
@@ -2206,48 +2421,43 @@ pub fn drop_asset(
 /// material slots (from "Extract materials") would win over it, so they are cleared in the
 /// same undo step: the dropped material is what the mesh shows.
 pub fn assign_material(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
-    let Some(slots) = core
-        .active_world()
-        .get::<MeshRenderer>(id)
-        .map(|mr| mr.material_slots.iter().flatten().count())
-    else {
-        ui.error(format!(
-            "{} has no mesh to put a material on",
-            core.active_world().name(id)
-        ));
-        return;
-    };
-    let p = path.to_string();
-    let r = core.edit("Assign material", move |w, _| {
-        if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
-            mr.material_asset = Some(p);
-            mr.material_slots.clear();
-        }
-        Ok(())
-    });
-    ui.report(r, |_| match slots {
+    let r = core.assign_material(id, path);
+    ui.report(r, |slots| match slots {
         0 => format!("{path} assigned"),
         n => format!("{path} assigned (replaces {n} material slot(s))"),
     });
 }
 
+/// Whether a dropped asset of this path applies to the object under the
+/// cursor (scripts, materials and sounds) rather than being placed at the
+/// drop point.
+pub fn drop_applies_to_hit(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.ends_with(".spk")
+        || lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
+        || [".wav", ".ogg", ".mp3", ".flac"]
+            .iter()
+            .any(|e| lower.ends_with(e))
+}
+
 /// Attaches (or replaces) the script of an entity.
 pub fn attach_script(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
-    let p = path.to_string();
-    let r = core.edit("Attach script", move |w, _| {
-        let mut s = w
-            .get::<Script>(id)
-            .map(|s| (*s).clone())
-            .unwrap_or_default();
-        if s.path != p {
-            s.path = p;
-            s.fields.clear();
-        }
-        w.insert(id, s)
-            .map_err(|e| EditorError::Invalid(e.to_string()))
-    });
+    let r = core.attach_script(id, path);
     let name = core.active_world().name(id);
-    ui.report(r, |_| format!("Attached {path} to {name}"));
+    ui.report(r, |added| {
+        if added.is_empty() {
+            format!("Attached {path} to {name}")
+        } else {
+            format!(
+                "Attached {path} to {name} and tagged it {} (hazards, pickups and the follow camera find the player by its tag)",
+                added
+                    .iter()
+                    .map(|t| format!("\"{t}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    });
 }
 
 /// A file-name-safe stem for an entity or asset name ("Big Crate" → "big_crate").
@@ -2357,6 +2567,26 @@ mod tests {
     }
 
     #[test]
+    fn materials_scripts_and_sounds_drop_onto_the_mesh_under_the_cursor() {
+        for p in [
+            "assets/materials/Moss.material.ron",
+            "a/b.MATERIAL.RON",
+            "scripts/p.spk",
+            "sfx/hit.wav",
+        ] {
+            assert!(drop_applies_to_hit(p), "{p}");
+        }
+        for p in [
+            "m/rock.glb",
+            "p/crate.prefab.ron",
+            "sky.hdr",
+            "main.scene.ron",
+        ] {
+            assert!(!drop_applies_to_hit(p), "{p}");
+        }
+    }
+
+    #[test]
     fn import_and_new_material_open_their_dialogs_and_materials_drop_onto_meshes() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -2365,10 +2595,14 @@ mod tests {
         ui.assets.dir = "art".into();
         run(Command::Import, &ctx, &mut core, &mut ui);
         assert!(
-            matches!(&ui.dialog, Some(Dialog::Import(d)) if d.dest_dir == "art" && d.files.is_empty())
+            matches!(&ui.dialog, Some(Dialog::Import(d)) if d.dest_dir.is_empty() && d.files.is_empty()),
+            "imports go to a folder per type by default"
         );
         run(Command::NewMaterial, &ctx, &mut core, &mut ui);
-        assert!(matches!(&ui.dialog, Some(Dialog::NewMaterial { dir, .. }) if dir == "art"));
+        assert!(
+            matches!(&ui.dialog, Some(Dialog::NewMaterial { dir, .. }) if dir == "assets/materials"),
+            "new materials default to the materials folder"
+        );
         assert!(Command::ALL.contains(&Command::Import));
         assert!(Command::ALL.contains(&Command::NewMaterial));
 
@@ -2409,6 +2643,41 @@ mod tests {
             core.world.get::<MeshRenderer>(empty).is_none(),
             "no mesh: nothing is added"
         );
+        // A drop on empty space never assigns to the selection.
+        core.create_material("art/blue.material.ron", None, false)
+            .unwrap();
+        core.selection.set(Some(cube));
+        let depth = core.history.undo_len();
+        drop_asset(&mut core, &mut ui, "art/blue.material.ron", None, None);
+        assert_eq!(
+            core.world
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some("art/red.material.ron"),
+            "the selection keeps its material"
+        );
+        assert_eq!(core.history.undo_len(), depth);
+        drop_asset(&mut core, &mut ui, "scripts/x.spk", None, None);
+        assert_eq!(core.history.undo_len(), depth, "nor a script");
+        // A typo'd material is refused without touching the mesh.
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "art/typo.material.ron",
+            None,
+            Some(cube),
+        );
+        assert_eq!(
+            core.world
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some("art/red.material.ron")
+        );
+        assert_eq!(core.history.undo_len(), depth);
         // Slots would win over the dropped material: they go, in the same undo step.
         core.edit("slots", |w, _| {
             if let Some(mut mr) = w.get_mut::<MeshRenderer>(cube) {
@@ -2569,6 +2838,34 @@ mod tests {
         let before = core.probe_bake_generation();
         run(Command::BakeReflectionProbes, &ctx, &mut core, &mut ui);
         assert_eq!(core.probe_bake_generation(), before + 1);
+    }
+
+    #[test]
+    fn lighting_bakes_start_and_cancel_through_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        for c in [Command::BakeLighting, Command::CancelLightingBake] {
+            assert!(Command::ALL.contains(&c));
+            assert!(!c.enabled(&core), "{c:?}: nothing to bake yet");
+        }
+        let id = core.world.spawn_named("GI");
+        core.world
+            .insert(
+                id,
+                ember_runtime::core::lighting::IrradianceVolume::default(),
+            )
+            .unwrap();
+        assert!(Command::BakeLighting.enabled(&core));
+        run(Command::BakeLighting, &ctx, &mut core, &mut ui);
+        assert_eq!(
+            core.irradiance_bake_state(),
+            &crate::core::BakeState::Queued { entity: id }
+        );
+        assert!(Command::CancelLightingBake.enabled(&core));
+        run(Command::CancelLightingBake, &ctx, &mut core, &mut ui);
+        assert!(!core.irradiance_bake_state().is_active());
     }
 
     #[test]
@@ -2774,6 +3071,143 @@ mod tests {
     }
 
     #[test]
+    fn a_model_dropped_onto_the_player_character_becomes_its_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+        core.write_asset_bytes("assets/models/arm.glb", &glb)
+            .unwrap();
+        create_preset(&mut core, &mut ui, "Player Character", None);
+        let player = core.selection.primary().unwrap();
+        let before = core.world.len();
+        // Dropped onto the player (its hierarchy row or the capsule in the view).
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            Some(Vec3::ZERO),
+            Some(player),
+        );
+        assert!(ui.actions.is_empty(), "not imported as a separate object");
+        assert_eq!(core.selection.primary(), Some(player));
+        let model = core
+            .world
+            .children(player)
+            .into_iter()
+            .find(|c| core.world.has::<ember_runtime::core::Animator>(*c))
+            .expect("the model is the player's child");
+        assert!(core.world.len() > before);
+        assert!(
+            !core.world.has::<MeshRenderer>(player),
+            "the capsule mesh is removed"
+        );
+        assert_eq!(
+            core.world.get::<Script>(model).map(|s| s.path.clone()),
+            Some(crate::core::ANIMATION_SCRIPT.to_string())
+        );
+        // Dropped onto one of the model's parts: swaps the model.
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            None,
+            Some(model),
+        );
+        assert!(!core.world.contains(model));
+        let worn = |core: &EditorCore| -> Vec<EntityId> {
+            core.world
+                .children(player)
+                .into_iter()
+                .filter(|c| core.world.has::<ember_runtime::core::Animator>(*c))
+                .collect()
+        };
+        let model = worn(&core);
+        assert_eq!(model.len(), 1);
+        // Dropped onto another child of the player (a camera, a weapon socket): imported
+        // as its own object; the player keeps its look.
+        let socket = core
+            .edit("Socket", |w, _| {
+                let s = w.spawn_named("Hand socket");
+                w.insert(s, Transform::default()).unwrap();
+                w.set_parent(s, Some(player)).unwrap();
+                Ok(s)
+            })
+            .unwrap();
+        ui.actions.clear();
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            None,
+            Some(socket),
+        );
+        assert!(matches!(ui.actions.last(), Some(Action::ImportModel(..))));
+        assert_eq!(worn(&core), model);
+        // Dropped onto anything else (or nothing): imported as its own object.
+        let floor = core.world.find_by_name("Floor").unwrap();
+        ui.actions.clear();
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            None,
+            Some(floor),
+        );
+        assert!(matches!(ui.actions.last(), Some(Action::ImportModel(..))));
+        // While the game runs a drop onto the player imports, as it always did.
+        core.start_play().unwrap();
+        ui.actions.clear();
+        ui.status = None;
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            None,
+            Some(player),
+        );
+        assert!(matches!(ui.actions.last(), Some(Action::ImportModel(..))));
+        assert!(
+            !ui.status.as_ref().is_some_and(|s| s.1),
+            "no \"stop the game first\" error: {:?}",
+            ui.status
+        );
+        core.stop_play();
+        assert_eq!(worn(&core), model);
+    }
+
+    #[test]
+    fn the_effects_menu_creates_every_effect_preset_ready_to_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let (_, effects) = PRESETS.iter().find(|(g, _)| *g == EFFECTS_GROUP).unwrap();
+        let labels: Vec<&str> = effects.iter().map(|(n, _)| *n).collect();
+        let expected: Vec<&str> = ember_runtime::core::EffectPreset::ALL
+            .iter()
+            .map(|e| e.label())
+            .collect();
+        assert_eq!(labels, expected, "every preset is in the menu, in order");
+        for name in labels {
+            let id = create_preset_at(&mut core, &mut ui, name, None, None).unwrap();
+            assert_eq!(core.world.name(id), name);
+            let e = core
+                .world
+                .get::<ember_runtime::core::ParticleEmitter>(id)
+                .map(|e| (*e).clone());
+            let preset = ember_runtime::core::EffectPreset::from_label(name).unwrap();
+            assert_eq!(e, Some(preset.emitter()), "{name}");
+            let y = core.world.get::<Transform>(id).unwrap().translation.y;
+            assert!((0.0..=1.5).contains(&y), "{name} at height {y}");
+            assert_eq!(core.selection.primary(), Some(id));
+        }
+        // One undo step each.
+        core.undo().unwrap();
+        assert!(core.world.find_by_name("Dust").is_none());
+        assert!(core.world.find_by_name("Smoke").is_some());
+    }
+
+    #[test]
     fn presets_create_entities_at_spawn_point() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -2785,6 +3219,9 @@ mod tests {
                 let expected = match *name {
                     "Stairs" => 9,
                     "Ramp" => 2,
+                    // Root, wall either side, lintel (and a sill).
+                    "Wall with Door" => 4,
+                    "Wall with Window" => 5,
                     _ => 1,
                 };
                 assert_eq!(core.world.len(), before + expected, "{name}");
@@ -2809,7 +3246,8 @@ mod tests {
         // character controller, standing on the ground.
         create_preset(&mut core, &mut ui, "Player Character", None);
         let id = core.selection.primary().unwrap();
-        assert_eq!(core.world.name(id), "Player");
+        // The loop above made one already: this one is numbered.
+        assert_eq!(core.world.name(id), "Player (2)");
         assert!(core.world.has::<CharacterController>(id));
         assert_eq!(
             core.world.get::<RigidBody>(id).unwrap().body_type,
@@ -2907,7 +3345,7 @@ mod tests {
             })
             .collect();
         core.selection.set_many(ids.clone());
-        align_selection(&mut core, &mut ui, Align::Y);
+        align_selection(&mut core, &mut ui, Arrange::Align(1));
         for id in &ids {
             assert_eq!(
                 core.world.global_transform(*id).translation().y,
@@ -2915,7 +3353,7 @@ mod tests {
                 "aligned to the primary (last)"
             );
         }
-        align_selection(&mut core, &mut ui, Align::DistributeX);
+        align_selection(&mut core, &mut ui, Arrange::Distribute(0));
         let mut xs: Vec<f32> = ids
             .iter()
             .map(|i| core.world.global_transform(*i).translation().x)

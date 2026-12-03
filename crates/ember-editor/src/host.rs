@@ -138,6 +138,16 @@ impl std::fmt::Debug for HeadlessCapture {
 }
 
 impl HeadlessCapture {
+    /// Advances the editor's irradiance bake on this renderer (see
+    /// [`crate::lighting_bake::drive`]). Returns whether a bake is still active.
+    pub fn drive_bake(&mut self, core: &mut EditorCore, budget: Duration) -> bool {
+        let active = crate::lighting_bake::drive(&self.ctx, &mut self.renderer, core, budget);
+        for e in self.renderer.take_errors() {
+            log::warn!("asset error: {e}");
+        }
+        active
+    }
+
     /// Creates a headless GPU context and renderer.
     pub fn new() -> Result<Self, String> {
         let ctx = GpuContext::new_headless().map_err(|e| e.to_string())?;
@@ -274,6 +284,11 @@ impl FrameCapture for HeadlessCapture {
     ) -> Result<Vec<u8>, String> {
         preview_with(&self.ctx, &mut self.previews, core, job)
     }
+
+    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
+        self.renderer.request_gpu_timing();
+        Some(self.renderer.frame_stats())
+    }
 }
 
 /// Runs the editor without a window until `editor.quit` is called (or the
@@ -313,6 +328,12 @@ pub fn run_headless(mut core: EditorCore, port: u16, auth: bool, gpu: bool) -> s
             if effects.quit || more.quit {
                 break;
             }
+        }
+        match capture.as_mut() {
+            Some(c) => {
+                c.drive_bake(&mut core, crate::lighting_bake::HEADLESS_STEP_BUDGET);
+            }
+            None => crate::lighting_bake::refuse_without_gpu(&mut core),
         }
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64();

@@ -50,6 +50,13 @@ obstacle rebakes: 32–64 for dynamic scenes, up to 128 for large static worlds.
 Invalid values are rejected by name (`agent_height must be at least 3 cell
 heights`, …).
 
+Doorways and gaps: the bake erodes the walkable area by `agent_radius` from
+every wall, so an opening is walkable only when it is wider than the agent's
+diameter plus about a cell on each side. With the defaults a 1.0 m doorway
+closes (the path stops at the wall, `partial: true`); 1.2 m, the editor's
+**Wall with Door** default, is the narrowest that stays open. For a bigger
+agent widen the doors, or bake a separate surface with smaller agents.
+
 ## What gets baked
 
 Geometry is **static** when neither the entity nor an ancestor has a rigid

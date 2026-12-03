@@ -20,10 +20,11 @@ use super::state::UiState;
 use super::theme::PALETTE;
 use crate::camera::{screen_ray, world_to_screen};
 use crate::core::EditorCore;
-use crate::core::blockout::{MAX_STEPS, validate};
+use crate::core::blockout::{MAX_STEPS, fit_opening, validate};
 
-/// Screen radius within which a handle is grabbed.
-pub const HANDLE_PIXELS: f32 = 10.0;
+/// Screen radius within which a handle is grabbed (at handle size 1; see
+/// `Prefs::handle_scale`).
+pub const HANDLE_PIXELS: f32 = 13.0;
 
 /// A resize handle of a piece.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +81,9 @@ pub struct HandleDrag {
     pub t0: f32,
 }
 
-/// The piece's size in its local space: (width X, height Y, length Z).
+/// The piece's size in its local space: (width X, height Y, length Z). A
+/// wall runs along X, so its length is the X extent and its thickness the
+/// Z extent.
 pub fn extents(shape: &BlockoutShape) -> Vec3 {
     match *shape {
         BlockoutShape::Stairs {
@@ -95,6 +98,12 @@ pub fn extents(shape: &BlockoutShape) -> Vec3 {
             width,
             ..
         } => Vec3::new(width, length * angle_degrees.to_radians().tan(), length),
+        BlockoutShape::Wall {
+            length,
+            height,
+            thickness,
+            ..
+        } => Vec3::new(length, height, thickness),
     }
 }
 
@@ -111,7 +120,8 @@ pub fn handle_local(shape: &BlockoutShape, h: Handle) -> Vec3 {
 /// The shape with one extent changed to `value` (local units, clamped to
 /// sane sizes): a stair's length changes its step count (keeping the run
 /// and the height), its height the rise; a ramp's length keeps its rise
-/// and its height changes the angle. `None` when no valid shape results.
+/// and its height changes the angle; a wall's opening shrinks or slides
+/// to stay inside it. `None` when no valid shape results.
 pub fn resized(shape: &BlockoutShape, h: Handle, value: f32) -> Option<BlockoutShape> {
     if !value.is_finite() {
         return None;
@@ -168,6 +178,22 @@ pub fn resized(shape: &BlockoutShape, h: Handle, value: f32) -> Option<BlockoutS
                 thickness,
             }
         }
+        (mut wall @ BlockoutShape::Wall { .. }, _) => {
+            if let BlockoutShape::Wall {
+                length,
+                height,
+                thickness,
+                ..
+            } = &mut wall
+            {
+                match h {
+                    Handle::Width => *length = value.clamp(0.1, 1000.0),
+                    Handle::Height => *height = value.clamp(0.1, 100.0),
+                    Handle::Length => *thickness = value.clamp(0.01, 10.0),
+                }
+            }
+            fit_opening(wall)
+        }
     };
     validate(&out).ok().map(|_| out)
 }
@@ -201,11 +227,12 @@ pub fn ray_axis_param(origin: Vec3, dir: Vec3, p: Vec3, axis: Vec3) -> Option<f3
 }
 
 /// The uphill arrow along the middle of the walking surface, from the low
-/// end to the high end (local space, slightly above the surface).
-pub fn up_arrow(shape: &BlockoutShape) -> (Vec3, Vec3) {
+/// end to the high end (local space, slightly above the surface); `None`
+/// for a piece without a way up (a wall).
+pub fn up_arrow(shape: &BlockoutShape) -> Option<(Vec3, Vec3)> {
     let e = extents(shape);
     let lift = 0.03;
-    match *shape {
+    Some(match *shape {
         BlockoutShape::Stairs {
             steps, rise, run, ..
         } => {
@@ -222,7 +249,8 @@ pub fn up_arrow(shape: &BlockoutShape) -> (Vec3, Vec3) {
             let at = |z: f32| Vec3::new(0.0, (z / e.z + 0.5) * e.y + lift, z);
             (at(-e.z * 0.5 + margin), at(e.z * 0.5 - margin))
         }
-    }
+        BlockoutShape::Wall { .. } => return None,
+    })
 }
 
 /// The selected piece the handles belong to: exactly one selected entity
@@ -243,13 +271,15 @@ fn world_matrix(core: &EditorCore, id: EntityId) -> Affine3A {
     core.active_world().global_transform(id).0
 }
 
-/// The handle under `cursor` (view pixels), skipping handles whose axis
+/// The handle under `cursor` (view pixels) within [`HANDLE_PIXELS`] times
+/// `scale` (the handle size preference), skipping handles whose axis
 /// points along the view (they cannot be dragged there).
 pub fn hovered(
     core: &EditorCore,
     cam: &CameraDesc,
     viewport: Vec2,
     cursor: Vec2,
+    scale: f32,
 ) -> Option<Handle> {
     let (id, shape) = target(core)?;
     let m = world_matrix(core, id);
@@ -265,7 +295,7 @@ pub fn hovered(
             continue;
         };
         let d = s.distance(cursor);
-        if d <= HANDLE_PIXELS && best.is_none_or(|(bd, _)| d < bd) {
+        if d <= HANDLE_PIXELS * scale && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, h));
         }
     }
@@ -317,10 +347,12 @@ pub fn input(
         return false;
     }
     let press = response.ctx.input(|i| i.pointer.press_origin());
-    let hover = pointer.and_then(|p| hovered(core, cam, viewport, to_local(p)));
-    if response.drag_started_by(egui::PointerButton::Primary)
-        && let Some(p) = press.or(pointer)
-        && let Some(h) = hovered(core, cam, viewport, to_local(p))
+    let scale = ui.prefs.handle_scale;
+    let hover = pointer.and_then(|p| hovered(core, cam, viewport, to_local(p), scale));
+    let flick = super::viewport::flicked(&response.ctx, ui, pointer);
+    if (response.drag_started_by(egui::PointerButton::Primary) || flick)
+        && let Some(p) = press.or(ui.view_tools.press_pos).or(pointer)
+        && let Some(h) = hovered(core, cam, viewport, to_local(p), scale)
         && let Some((id, shape)) = target(core)
     {
         let m = world_matrix(core, id);
@@ -411,7 +443,9 @@ pub fn draw(
             continue;
         };
         let m = world.global_transform(id).0;
-        let (a, b) = up_arrow(&shape);
+        let Some((a, b)) = up_arrow(&shape) else {
+            continue;
+        };
         let (Some(sa), Some(sb)) = (
             to_screen(m.transform_point3(a)),
             to_screen(m.transform_point3(b)),
@@ -444,11 +478,10 @@ pub fn draw(
     }
     let m = world.global_transform(id).0;
     let local_cursor = pointer.map(|p| Vec2::new(p.x - rect.min.x, p.y - rect.min.y));
-    let hover = ui
-        .view_tools
-        .handle_drag
-        .map(|d| d.handle)
-        .or_else(|| local_cursor.and_then(|c| hovered(core, cam, size, c)));
+    let hover =
+        ui.view_tools.handle_drag.map(|d| d.handle).or_else(|| {
+            local_cursor.and_then(|c| hovered(core, cam, size, c, ui.prefs.handle_scale))
+        });
     let e = extents(&shape);
     for h in Handle::ALL {
         let color = match h {
@@ -465,7 +498,7 @@ pub fn draw(
             painter.line_segment([s, tip], Stroke::new(1.5, color));
         }
         let on = hover == Some(h);
-        let r = if on { 7.0 } else { 5.5 };
+        let r = if on { 8.0 } else { 6.5 } * ui.prefs.handle_scale;
         painter.rect(
             Rect::from_center_size(s, egui::vec2(r * 2.0, r * 2.0)),
             2.0,
@@ -485,6 +518,10 @@ pub fn draw(
                 }
                 (BlockoutShape::Ramp { angle_degrees, .. }, Handle::Height | Handle::Length) => {
                     format!("{} {:.2} m · {angle_degrees:.1}°", h.label(), e[i])
+                }
+                (BlockoutShape::Wall { .. }, Handle::Width) => format!("length {:.2} m", e[i]),
+                (BlockoutShape::Wall { .. }, Handle::Length) => {
+                    format!("thickness {:.2} m", e[i])
                 }
                 _ => format!("{} {:.2} m", h.label(), e[i]),
             };
@@ -604,12 +641,56 @@ mod tests {
     #[test]
     fn the_up_arrow_points_uphill() {
         for shape in [RAMP, STAIRS] {
-            let (low, high) = up_arrow(&shape);
+            let (low, high) = up_arrow(&shape).unwrap();
             assert!(
                 high.y > low.y && high.z > low.z,
                 "{shape:?}: {low} → {high}"
             );
         }
+        assert!(up_arrow(&BlockoutShape::DEFAULT_DOOR_WALL).is_none());
+    }
+
+    #[test]
+    fn walls_keep_their_opening_inside_when_resized() {
+        let door = BlockoutShape::DEFAULT_DOOR_WALL;
+        assert_eq!(extents(&door), Vec3::new(4.0, 3.0, 0.2));
+        let BlockoutShape::Wall {
+            opening_width,
+            offset,
+            ..
+        } = resized(&door, Handle::Width, 0.6).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!((opening_width, offset), (0.6, 0.0), "the door narrows");
+        let shifted = BlockoutShape::Wall {
+            length: 4.0,
+            height: 3.0,
+            thickness: 0.2,
+            opening_width: 1.0,
+            opening_height: 2.1,
+            sill: 0.0,
+            offset: 1.4,
+        };
+        let BlockoutShape::Wall { offset, .. } = resized(&shifted, Handle::Width, 2.0).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!((offset - 0.5).abs() < 1e-5, "slides back in: {offset}");
+        let low = resized(&BlockoutShape::DEFAULT_WINDOW_WALL, Handle::Height, 1.5).unwrap();
+        let BlockoutShape::Wall {
+            height,
+            opening_height,
+            sill,
+            ..
+        } = low
+        else {
+            unreachable!()
+        };
+        assert_eq!(height, 1.5);
+        assert!(sill + opening_height <= height + 1e-5);
+        let thick = resized(&door, Handle::Length, 0.5).unwrap();
+        assert_eq!(extents(&thick).z, 0.5);
     }
 
     #[test]

@@ -1362,7 +1362,10 @@ fn state_snapshot_serializes() {
             },
         )
         .unwrap();
+    assert_eq!(a.voice_owner(v), Some(42));
     a.set_voice_owner(v, Some(7));
+    assert_eq!(a.voice_owner(v), Some(7));
+    assert_eq!(a.voice_owner(VoiceId::NONE), None);
     let json = serde_json::to_value(a.state()).unwrap();
     assert_eq!(json["device"], false);
     assert_eq!(json["voices"][0]["owner"], 7);

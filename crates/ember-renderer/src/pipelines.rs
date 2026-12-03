@@ -49,6 +49,8 @@ const MESH_VARIANTS: [MeshRaster; 4] = [
 const VS_FS: wgpu::ShaderStages = wgpu::ShaderStages::VERTEX_FRAGMENT;
 const FS: wgpu::ShaderStages = wgpu::ShaderStages::FRAGMENT;
 const CS: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
+/// The lighting group's stages: forward shading and the volumetric fog injection.
+const LIT: wgpu::ShaderStages = FS.union(CS);
 
 /// Per-output-format pipelines (tonemap, FXAA, debug lines).
 #[derive(Clone, Debug)]
@@ -282,7 +284,10 @@ fn multisampled_texture(
     }
 }
 
-fn storage_rw_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn storage_rw_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility,
@@ -466,14 +471,6 @@ impl Pipelines {
                 wgpu::TextureViewDimension::Cube,
             )
         };
-        let cube_array = |binding| {
-            texture_entry(
-                binding,
-                FS,
-                wgpu::TextureSampleType::Float { filterable: true },
-                wgpu::TextureViewDimension::CubeArray,
-            )
-        };
         let depth_texture = |binding| {
             texture_entry(
                 binding,
@@ -482,36 +479,57 @@ impl Pipelines {
                 wgpu::TextureViewDimension::D2,
             )
         };
+        // The lighting group is also read by the volumetric fog's light injection (compute).
+        let lit_texture =
+            |binding, sample_type, dimension| texture_entry(binding, LIT, sample_type, dimension);
+        let filterable = wgpu::TextureSampleType::Float { filterable: true };
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lighting layout"),
             entries: &[
-                uniform_entry(0, FS, false),
-                texture_entry(
+                uniform_entry(0, LIT, false),
+                lit_texture(
                     1,
-                    FS,
                     wgpu::TextureSampleType::Depth,
                     wgpu::TextureViewDimension::D2Array,
                 ),
-                sampler_entry(2, FS, wgpu::SamplerBindingType::Comparison),
-                cube(3),
-                cube(4),
-                float_texture(5, FS, true),
-                sampler_entry(6, FS, wgpu::SamplerBindingType::Filtering),
-                float_texture(7, FS, false),
+                sampler_entry(2, LIT, wgpu::SamplerBindingType::Comparison),
+                lit_texture(3, filterable, wgpu::TextureViewDimension::Cube),
+                lit_texture(4, filterable, wgpu::TextureViewDimension::Cube),
+                float_texture(5, LIT, true),
+                sampler_entry(6, LIT, wgpu::SamplerBindingType::Filtering),
+                float_texture(7, LIT, false),
                 // Fog.
-                uniform_entry(8, FS, false),
+                uniform_entry(8, LIT, false),
                 // Local-light shadow atlas.
-                depth_texture(9),
+                lit_texture(
+                    9,
+                    wgpu::TextureSampleType::Depth,
+                    wgpu::TextureViewDimension::D2,
+                ),
                 // Reflection probes: parameters, the prefiltered and irradiance atlases (cube
                 // arrays, one cube per slot; arrays keep the fragment stage within the
                 // WebGPU limit of 16 sampled textures).
-                uniform_entry(10, FS, false),
-                cube_array(11),
-                cube_array(12),
-                // The decal buffer (`renderer/decals.rs`).
+                uniform_entry(10, LIT, false),
+                lit_texture(11, filterable, wgpu::TextureViewDimension::CubeArray),
+                lit_texture(12, filterable, wgpu::TextureViewDimension::CubeArray),
+                // Irradiance volumes: parameters and the frame's probes (a storage buffer:
+                // no sampled texture is left in the fragment stage's budget).
+                uniform_entry(13, LIT, false),
+                storage_entry(14, LIT),
+                // Screen effects: parameters, the integrated volumetric fog, the linear
+                // depth (a storage buffer) and the previous frame (reflections). The two
+                // textures bring the mesh pipelines to 15 of the 16 sampled textures the
+                // fragment stage may use, leaving one slot for other features.
+                uniform_entry(15, LIT, false),
+                lit_texture(16, filterable, wgpu::TextureViewDimension::D3),
+                storage_entry(17, LIT),
+                float_texture(18, LIT, true),
+                // Area lights.
+                uniform_entry(19, LIT, false),
+                // The decal buffer (`renderer/decals.rs`): the 16th sampled texture.
                 texture_entry(
                     crate::renderer::DECAL_BINDING,
-                    FS,
+                    LIT,
                     wgpu::TextureSampleType::Float { filterable: false },
                     wgpu::TextureViewDimension::D2Array,
                 ),

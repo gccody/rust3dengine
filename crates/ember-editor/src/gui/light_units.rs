@@ -15,7 +15,6 @@
 
 use egui::{RichText, Ui};
 use ember_runtime::core::lookdev;
-use ember_runtime::core::scene::EnvironmentSettings;
 
 use super::theme::PALETTE;
 use super::widgets::{self, row_with_tip};
@@ -125,6 +124,7 @@ pub fn intensity_row(u: &mut Ui, quantity: LightQuantity, intensity: &mut f32) -
                 egui::DragValue::new(&mut shown)
                     .speed(speed)
                     .range(0.0..=lookdev::physical_from_intensity(1e6))
+                    .clamp_existing_to_range(false)
                     .suffix(format!(" {}", quantity.unit())),
             )
             .changed()
@@ -168,36 +168,6 @@ pub fn ev100_label(exposure_ev: f32) -> String {
         _ => "night",
     };
     format!("camera EV100 {ev100:.1} · {scene}")
-}
-
-/// The scene exposure row (stops). Returns true when it changed.
-pub fn exposure_row(u: &mut Ui, env: &mut EnvironmentSettings) -> bool {
-    let mut changed = false;
-    if env.migrate_legacy_exposure().is_some() {
-        changed = true;
-    }
-    changed |= row_with_tip(
-        u,
-        "Exposure",
-        Some(
-            "Image brightness in stops (EV) before tone mapping: +1 doubles it, −1 halves it. 0 EV is a camera at EV100 15 (sunny day), the reference Ember's light units are scaled to; interiors lit by real-world lamps need about +8 EV. Camera exposure compensation and color grading add to this value.",
-        ),
-        |u| {
-            u.spacing_mut().slider_width = (u.available_width() - 80.0).max(40.0);
-            let r = u.add(
-                egui::Slider::new(
-                    &mut env.exposure_ev,
-                    -lookdev::MAX_EXPOSURE_EV..=lookdev::MAX_EXPOSURE_EV,
-                )
-                .clamping(egui::SliderClamping::Always)
-                .suffix(" EV")
-                .max_decimals(2),
-            );
-            r.changed()
-        },
-    );
-    widgets::hint(u, &ev100_label(env.exposure_ev));
-    changed
 }
 
 #[cfg(test)]

@@ -376,6 +376,69 @@ fn placing_a_prefab_whose_root_has_no_transform_records_no_override() {
     assert_eq!(info, json!([]));
 }
 
+#[test]
+fn a_freshly_placed_instance_shows_no_overrides() {
+    let (_dir, mut core) = project();
+    let (_cube, path) = lamp(&mut core);
+    // Placing on a surface (the Place bar and level.place_prefab): the
+    // prefab's root name "Cube" is taken by the original, so the instance
+    // is called "Cube (2)", and it stands turned where it was put.
+    let placed = core
+        .place_prefab(&path, Vec3::new(3.0, 0.0, 1.0), Vec3::Y)
+        .unwrap();
+    assert_eq!(core.world.name(placed), "Cube (2)");
+    assert!(
+        core.prefab_visible_overrides(placed).unwrap().is_empty(),
+        "{:?}",
+        core.prefab_visible_overrides(placed)
+    );
+    core.edit("Turn", |w, _| {
+        w.get_mut::<Transform>(placed).unwrap().rotation = Quat::from_rotation_y(1.0);
+        Ok(())
+    })
+    .unwrap();
+    assert!(core.prefab_visible_overrides(placed).unwrap().is_empty());
+    let info = rpc(&mut core, "prefab.info", json!({"id": placed.0})).unwrap();
+    assert_eq!(info["overrides"], 0);
+    // The full listing still has the generated name.
+    let all = rpc(
+        &mut core,
+        "prefab.overrides",
+        json!({"id": placed.0, "all": true}),
+    )
+    .unwrap();
+    assert!(
+        all.as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["component"] == "name"),
+        "{all}"
+    );
+    // A name the user types is a real override.
+    core.edit("Rename", |w, _| {
+        w.insert(placed, Name("Hall lamp".into()))
+            .map_err(|e| invalid(e.to_string()))
+    })
+    .unwrap();
+    let list = core.prefab_visible_overrides(placed).unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].component.as_deref(), Some("name"));
+    let shown = rpc(&mut core, "prefab.overrides", json!({"id": placed.0})).unwrap();
+    assert_eq!(shown.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn numbered_copy_names_are_recognised() {
+    assert!(is_numbered_copy("Crate (2)", "Crate"));
+    assert!(is_numbered_copy("Crate (17)", "Crate"));
+    assert!(!is_numbered_copy("Crate", "Crate"));
+    assert!(!is_numbered_copy("Crate (1)", "Crate"));
+    assert!(!is_numbered_copy("Crate (x)", "Crate"));
+    assert!(!is_numbered_copy("Crate (2) big", "Crate"));
+    assert!(!is_numbered_copy("Box (2)", "Crate"));
+    assert!(!is_numbered_copy(" (2)", ""));
+}
+
 // ------------------------------------------------------------------ relink
 
 #[test]

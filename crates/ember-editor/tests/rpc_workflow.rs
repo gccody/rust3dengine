@@ -54,6 +54,10 @@ fn serve_inner<T: Send + 'static>(
             &server,
             capture.as_mut().map(|c| c as &mut dyn FrameCapture),
         );
+        // Like the headless editor's loop: lighting bakes advance between requests.
+        if let Some(c) = capture.as_mut() {
+            c.drive_bake(core, ember_editor::lighting_bake::HEADLESS_STEP_BUDGET);
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
     pump_requests(core, &server, None);
@@ -332,6 +336,11 @@ fn agent_builds_and_plays_a_game() {
         let screenshot_ok = shot.is_ok();
         if let Ok(v) = &shot {
             assert!(std::path::Path::new(v["path"].as_str().unwrap()).is_file());
+            // What that frame cost.
+            let stats = call(&mut c, "render.stats", json!({}));
+            assert!(stats["draw_calls"].as_u64().unwrap() > 0, "{stats}");
+            assert!(stats["triangles"].as_u64().unwrap() > 0, "{stats}");
+            assert!(stats["gpu_passes"].is_null() || stats["gpu_passes"].is_array());
             // Every debug view renders through the headless host.
             let views = call(&mut c, "render.debug_views", json!({}));
             for view in views["views"].as_array().unwrap() {
@@ -449,6 +458,40 @@ fn agent_builds_and_plays_a_game() {
             json!({"path": "data/bin.dat", "base64": "AAEC"}),
         );
         assert!(project.join("data/bin.dat").is_file());
+
+        // With a GPU, an irradiance volume bakes over the host's frames.
+        if screenshot_ok {
+            let volume = call(
+                &mut c,
+                "entity.create",
+                json!({"name": "Room GI", "components": {
+                    "transform": {"translation": [0.0, 2.0, 0.0]},
+                    "irradiance_volume": {"size": [6.0, 3.0, 6.0], "probe_counts": [3, 2, 3], "resolution": 8},
+                }}),
+            )["id"]
+                .as_u64()
+                .unwrap();
+            let queued = call(&mut c, "lighting.bake", json!({}));
+            assert_eq!(queued["queued"], json!([volume]));
+            let mut status = queued;
+            for _ in 0..10_000 {
+                if !matches!(status["state"].as_str(), Some("queued" | "running")) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                status = call(&mut c, "lighting.bake_status", json!({}));
+            }
+            assert_eq!(status["state"], "finished", "{status}");
+            let path = format!("scenes/main.{volume}.irradiance");
+            assert_eq!(status["path"], path.as_str());
+            assert!(project.join(&path).is_file());
+            let component = call(
+                &mut c,
+                "component.get",
+                json!({"id": volume, "component": "irradiance_volume"}),
+            );
+            assert_eq!(component["data"], path.as_str());
+        }
         screenshot_ok
     });
     // The scene on disk contains the paddle with its script.
@@ -596,6 +639,21 @@ fn agent_organises_the_hierarchy_and_assets() {
         );
         assert_eq!(deleted["deleted"], json!("scripts/ai"));
         assert!(!deleted["usages"].as_array().unwrap().is_empty());
+        assert!(
+            !call(&mut c, "asset.dirs", json!({}))["dirs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scripts/ai"))
+        );
+        // The delete went to the project trash: undo brings the folder back.
+        call(&mut c, "history.undo", json!({}));
+        assert!(
+            call(&mut c, "asset.dirs", json!({}))["dirs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scripts/ai"))
+        );
+        call(&mut c, "history.redo", json!({}));
         assert!(
             !call(&mut c, "asset.dirs", json!({}))["dirs"]
                 .as_array()
@@ -1425,6 +1483,21 @@ fn agent_blocks_out_a_level_with_snapping_and_arrays() {
             .unwrap();
         let made = call(&mut c, "entity.get", json!({"id": made}));
         assert_eq!(made["children"].as_array().map(Vec::len), Some(3));
+        // A wall with a window: wall either side, lintel and sill.
+        let wall = call(
+            &mut c,
+            "level.blockout_create",
+            json!({"blockout": {"shape": {"Wall": {"length": 5.0, "height": 3.0, "thickness": 0.25, "opening_width": 1.5, "opening_height": 1.2, "sill": 0.9, "offset": 1.0}}}, "position": [0.0, 0.0, -8.0]}),
+        );
+        assert_eq!(wall["parts"].as_array().unwrap().len(), 4);
+        let blocked = c
+            .call(
+                "level.blockout_create",
+                json!({"blockout": {"shape": {"Wall": {"length": 2.0, "height": 3.0, "thickness": 0.25, "opening_width": 1.5, "opening_height": 1.2, "sill": 0.9, "offset": 1.0}}}}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(blocked.code, codes::INVALID_PARAMS, "the window sticks out");
     });
 }
 
@@ -1538,6 +1611,65 @@ fn agent_searches_finds_usages_and_groups() {
                 .unwrap()
                 .is_err()
         );
+
+        // Replace in files: only the kept files, one undo step.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/other.spk", "source": src}),
+        );
+        let replaced = call(
+            &mut c,
+            "script.replace",
+            json!({"query": "hp", "replacement": "health", "whole_word": true,
+                   "paths": ["scripts/hero.spk"]}),
+        );
+        assert_eq!(replaced["replaced"], json!(2));
+        assert_eq!(replaced["files"][0]["path"], json!("scripts/hero.spk"));
+        assert_eq!(replaced["files"][0]["errors"], json!(false));
+        let read = |c: &mut RpcClient, path: &str| {
+            call(c, "asset.read", json!({"path": path}))["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(read(&mut c, "scripts/hero.spk").contains("let health = [1, 2]"));
+        assert_eq!(read(&mut c, "scripts/other.spk"), src, "left out");
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(read(&mut c, "scripts/hero.spk"), src);
+        // With the hash from script.find: refused once the file changed.
+        let found = call(
+            &mut c,
+            "script.find",
+            json!({"query": "hp", "whole_word": true}),
+        );
+        let hash = found["matches"][0]["hash"].clone();
+        assert!(hash.is_string(), "{found}");
+        let stale = json!({"query": "hp", "replacement": "life", "whole_word": true,
+                           "paths": [{"path": found["matches"][0]["path"], "hash": hash}]});
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": found["matches"][0]["path"], "source": format!("{src}// hp\n")}),
+        );
+        assert!(c.call("script.replace", stale).unwrap().is_err());
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": found["matches"][0]["path"], "source": src}),
+        );
+        for bad in [
+            json!({"query": "", "replacement": "x"}),
+            json!({"query": "hp"}),
+            json!({"query": "hp", "replacement": "x", "paths": "scripts/hero.spk"}),
+            json!({"query": "hp", "replacement": "x", "paths": ["../hero.spk"]}),
+            json!({"query": "hp", "replacement": "x", "paths": [1]}),
+        ] {
+            assert!(
+                c.call("script.replace", bad.clone()).unwrap().is_err(),
+                "{bad}"
+            );
+        }
 
         // Usages of a prefab, and unique instance names.
         let crate_id = id(&call(&mut c, "entity.create", json!({"name": "Crate"})));
@@ -1692,13 +1824,22 @@ fn agent_exports_for_windows_and_macos() {
         assert_eq!(m["guidance"]["ready_to_build"], false);
 
         // Windows: a folder with the .exe and the .pak.
-        let win_out = out_dir.join("win");
+        let win_out = out_dir.join("windows");
         let r = call(
             &mut c,
             "export.game",
-            json!({"out_dir": win_out, "target": "windows", "player": win}),
+            json!({"out_dir": win_out, "target": "windows", "player": win, "zip": true}),
         );
         assert_eq!(r["target"], "windows");
+        // Zipped for sharing next to the output folder.
+        let zip = std::path::PathBuf::from(r["zip"]["path"].as_str().unwrap());
+        assert_eq!(zip.parent(), Some(out_dir.as_path()));
+        assert!(zip.to_string_lossy().ends_with("-windows.zip"), "{r}");
+        assert_eq!(r["zip"]["files"], 2);
+        assert_eq!(
+            r["zip"]["bytes"].as_u64(),
+            Some(std::fs::metadata(&zip).unwrap().len())
+        );
         assert_eq!(r["executable_bytes"], 128);
         assert!(r["identifier_assigned"].is_string(), "first export: {r}");
         assert!(
@@ -1709,6 +1850,23 @@ fn agent_exports_for_windows_and_macos() {
         assert!(exe.is_file());
         assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());
         assert!(std::path::Path::new(r["bundle"].as_str().unwrap()).is_file());
+        // A zip that cannot be written (a folder is in its place) does not
+        // lose the export: the report comes back with `zip_error`.
+        std::fs::remove_file(&zip).unwrap();
+        std::fs::create_dir(&zip).unwrap();
+        let r = call(
+            &mut c,
+            "export.game",
+            json!({"out_dir": win_out, "target": "windows", "player": win, "zip": true}),
+        );
+        assert_eq!(r["target"], "windows");
+        assert!(r["executable"].is_string(), "{r}");
+        assert!(r.get("zip").is_none(), "{r}");
+        assert!(
+            r["zip_error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{r}"
+        );
+        std::fs::remove_dir(&zip).unwrap();
 
         // macOS: an .app bundle with Info.plist.
         let mac_out = out_dir.join("mac");
@@ -2370,5 +2528,539 @@ fn agent_authors_stylized_rendering_probes_and_grading() {
             .unwrap()
             .unwrap_err();
         assert_eq!(err.code, codes::APP_ERROR);
+    });
+}
+
+#[test]
+fn agent_sets_up_lighting_features() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        // Off by default.
+        let env = call(&mut c, "lighting.environment", json!({}));
+        assert_eq!(env["volumetric_fog"]["enabled"], false);
+        assert_eq!(env["ssr"]["enabled"], false);
+        let env = call(
+            &mut c,
+            "lighting.set_environment",
+            json!({"volumetric_fog": {"enabled": true, "density": 50.0}, "ssr": {"enabled": true, "quality": "High"}}),
+        );
+        assert_eq!(env["volumetric_fog"]["enabled"], true);
+        assert_eq!(env["volumetric_fog"]["density"], 10.0, "clamped");
+        assert_eq!(env["volumetric_fog"]["distance"], 64.0, "kept");
+        assert_eq!(env["ssr"]["quality"], "High");
+        let scene = call(&mut c, "scene.get", json!({}));
+        assert_eq!(
+            scene["settings"]["environment"]["volumetric_fog"]["enabled"],
+            true
+        );
+        for bad in [
+            json!({}),
+            json!({"ssr": {"sharpness": 1.0}}),
+            json!({"ssr": {"quality": "Ultra"}}),
+            json!({"volumetric_fog": 3}),
+        ] {
+            let e = c
+                .call("lighting.set_environment", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.environment", json!({}))["ssr"]["enabled"],
+            false,
+            "one undo step"
+        );
+
+        // Area lights and volumes are components.
+        let panel = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Panel", "components": {"transform": {}, "area_light": {"shape": "Disc", "width": 1.5, "height": 1.5}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let light = call(
+            &mut c,
+            "component.get",
+            json!({"id": panel, "component": "area_light"}),
+        );
+        assert_eq!(light["shape"], "Disc");
+        assert_eq!(light["intensity"], 10.0);
+
+        // Bakes need a volume; without a renderer in this host they stay queued until
+        // cancelled.
+        let none = c.call("lighting.bake", json!({})).unwrap().unwrap_err();
+        assert_eq!(none.code, codes::INVALID_PARAMS);
+        let not_volume = c
+            .call("lighting.bake", json!({"id": panel}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(not_volume.code, codes::INVALID_PARAMS);
+        let volume = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "GI", "components": {"transform": {}, "irradiance_volume": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let queued = call(&mut c, "lighting.bake", json!({"id": volume}));
+        assert_eq!(queued["state"], "queued");
+        assert_eq!(queued["entity"], volume);
+        assert_eq!(queued["fraction"], 0.0);
+        let cancelled = call(&mut c, "lighting.cancel_bake", json!({}));
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(
+            call(&mut c, "lighting.cancel_bake", json!({}))["cancelled"],
+            false
+        );
+        // Not while playing.
+        call(&mut c, "play.start", json!({}));
+        let playing = c.call("lighting.bake", json!({})).unwrap().unwrap_err();
+        assert_eq!(playing.code, codes::INVALID_PARAMS);
+        call(&mut c, "play.stop", json!({}));
+    });
+}
+
+#[test]
+fn agent_validates_scene_settings_and_assigns_materials() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Enum-like numbers only take the values the renderer supports.
+        for bad in [
+            json!({"environment": {"msaa_samples": 3}}),
+            json!({"environment": {"shadows": {"cascades": 9}}}),
+            json!({"environment": {"shadows": {"resolution": 100}}}),
+        ] {
+            let err = c
+                .call("scene.set_settings", json!({"patch": bad}))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        let s = call(
+            &mut c,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"msaa_samples": 4, "tonemapping": "HuePreserving"}}}),
+        );
+        assert_eq!(s["environment"]["msaa_samples"], 4);
+        assert_eq!(s["environment"]["tonemapping"], "HuePreserving");
+
+        // A dropped (assigned) material replaces the old inline tint in one step.
+        call(
+            &mut c,
+            "material.create",
+            json!({"path": "assets/materials/moss.material.ron", "material": {"roughness": 0.9}}),
+        );
+        let rock = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Rock", "components": {
+                "transform": {},
+                "mesh_renderer": {"mesh": {"Primitive": "Sphere"}, "material": {
+                    "base_color": [1.0, 0.25, 0.25, 1.0], "emissive": [0.5, 0.0, 0.0]
+                }},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let r = call(
+            &mut c,
+            "material.assign",
+            json!({"id": rock, "path": "assets/materials/moss.material.ron"}),
+        );
+        assert_eq!(r["replaced_slots"], 0);
+        let mr = call(
+            &mut c,
+            "component.get",
+            json!({"id": rock, "component": "mesh_renderer"}),
+        );
+        assert_eq!(mr["material_asset"], "assets/materials/moss.material.ron");
+        assert_eq!(mr["material"]["base_color"], json!([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(mr["material"]["emissive"], json!([0.0, 0.0, 0.0]));
+        let undone = call(&mut c, "history.undo", json!({}));
+        assert_eq!(undone["undone"], "Assign material", "{undone}");
+        let mr = call(
+            &mut c,
+            "component.get",
+            json!({"id": rock, "component": "mesh_renderer"}),
+        );
+        assert!(mr["material_asset"].is_null());
+        assert_eq!(mr["material"]["base_color"], json!([1.0, 0.25, 0.25, 1.0]));
+        // Bad input.
+        for bad in [
+            json!({"id": rock, "path": "../outside.material.ron"}),
+            json!({"id": 99999, "path": "assets/materials/moss.material.ron"}),
+        ] {
+            assert!(
+                c.call("material.assign", bad.clone()).unwrap().is_err(),
+                "{bad}"
+            );
+        }
+
+        // Statistics need a renderer.
+        let err = c.call("render.stats", json!({})).unwrap().unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR);
+    });
+}
+
+/// Calls one RPC method directly (no server), as the reviewer's probes do.
+fn dispatch(core: &mut EditorCore, method: &str, params: Value) -> Result<Value, String> {
+    let mut fx = ember_editor::rpc::methods::Effects::default();
+    ember_editor::rpc::methods::dispatch(core, None, method, &params, &mut fx)
+        .map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn scene_settings_refuse_every_non_finite_number_and_only_check_what_a_patch_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    // Numbers that overflow f32 (infinity) anywhere in the settings, not
+    // only in a hand-picked list of fields.
+    for patch in [
+        json!({"environment": {"fog": {"max_opacity": 1e300}}}),
+        json!({"environment": {"fog": {"height_density": -1e300}}}),
+        json!({"environment": {"grading": {"contrast": 1e300}}}),
+        json!({"environment": {"grading": {"lift": [0.0, 1e300, 0.0]}}}),
+        json!({"environment": {"auto_exposure": {"min_ev": 1e300}}}),
+        json!({"environment": {"ssao": {"direct_lighting": 1e300}}}),
+        json!({"environment": {"sky_tint": [1e300, 1.0, 1.0]}}),
+    ] {
+        let r = dispatch(&mut core, "scene.set_settings", json!({"patch": patch}));
+        assert!(r.is_err(), "{patch} was accepted");
+    }
+    assert!(core.settings.environment.fog.max_opacity.is_finite());
+    assert!(core.settings.validate().is_ok());
+    // The settings stay patchable.
+    let s = dispatch(
+        &mut core,
+        "scene.set_settings",
+        json!({"patch": {"environment": {"fog": {"max_opacity": 0.5}}}}),
+    )
+    .unwrap();
+    assert_eq!(s["environment"]["fog"]["max_opacity"], 0.5);
+
+    // A stored unsupported value (here a tile larger than its atlas) does
+    // not block a patch that leaves it alone, but a patch may not add a new
+    // unsupported value.
+    core.settings.environment.shadows.local_atlas_resolution = 512;
+    core.settings.environment.shadows.local_tile_resolution = 1024;
+    dispatch(
+        &mut core,
+        "scene.set_settings",
+        json!({"patch": {"gravity": [0.0, -1.62, 0.0]}}),
+    )
+    .unwrap();
+    assert_eq!(core.settings.gravity.y, -1.62);
+    assert!(
+        dispatch(
+            &mut core,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"msaa_samples": 3}}}),
+        )
+        .is_err()
+    );
+    assert!(
+        dispatch(
+            &mut core,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"shadows": {"local_tile_resolution": 2048}}}}),
+        )
+        .is_err(),
+        "a changed value that is still invalid is refused"
+    );
+    dispatch(
+        &mut core,
+        "scene.set_settings",
+        json!({"patch": {"environment": {"shadows": {"local_tile_resolution": 256}}}}),
+    )
+    .unwrap();
+    assert!(core.settings.validate().is_ok());
+}
+
+#[test]
+fn assigning_a_missing_material_changes_nothing_and_a_real_one_resets_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let id = dispatch(
+        &mut core,
+        "entity.create",
+        json!({"name": "Rock", "components": {"transform": {}, "mesh_renderer": {
+            "mesh": {"Primitive": "Sphere"},
+            "material": {"base_color": [1.0, 0.25, 0.25, 1.0]},
+            "material_overrides": {"roughness": 0.25},
+        }}}),
+    )
+    .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let depth = core.history.undo_len();
+    for path in [
+        "assets/materials/typo.material.ron",
+        "assets/materials/not_a_material.txt",
+    ] {
+        let r = dispatch(
+            &mut core,
+            "material.assign",
+            json!({"id": id, "path": path}),
+        );
+        assert!(r.is_err(), "{path}: {r:?}");
+    }
+    // A file that exists but is not a material is refused too.
+    std::fs::create_dir_all(dir.path().join("assets/materials")).unwrap();
+    std::fs::write(
+        dir.path().join("assets/materials/broken.material.ron"),
+        "not ron (",
+    )
+    .unwrap();
+    assert!(
+        dispatch(
+            &mut core,
+            "material.assign",
+            json!({"id": id, "path": "assets/materials/broken.material.ron"}),
+        )
+        .is_err()
+    );
+    assert_eq!(core.history.undo_len(), depth, "nothing was recorded");
+    let mr = dispatch(
+        &mut core,
+        "component.get",
+        json!({"id": id, "component": "mesh_renderer"}),
+    )
+    .unwrap();
+    assert_eq!(mr["material"]["base_color"], json!([1.0, 0.25, 0.25, 1.0]));
+    assert!(mr["material_asset"].is_null());
+
+    dispatch(
+        &mut core,
+        "material.create",
+        json!({"path": "assets/materials/moss.material.ron", "material": {"roughness": 0.9}}),
+    )
+    .unwrap();
+    dispatch(
+        &mut core,
+        "material.assign",
+        json!({"id": id, "path": "assets/materials/moss.material.ron"}),
+    )
+    .unwrap();
+    let mr = dispatch(
+        &mut core,
+        "component.get",
+        json!({"id": id, "component": "mesh_renderer"}),
+    )
+    .unwrap();
+    assert!(
+        mr["material_overrides"]["roughness"].is_null(),
+        "overrides reset: {mr}"
+    );
+    assert_eq!(mr["material"]["base_color"], json!([1.0, 1.0, 1.0, 1.0]));
+    // Both resets are the one undo step.
+    core.undo().unwrap();
+    let mr = dispatch(
+        &mut core,
+        "component.get",
+        json!({"id": id, "component": "mesh_renderer"}),
+    )
+    .unwrap();
+    assert_eq!(mr["material_overrides"]["roughness"], 0.25);
+    assert_eq!(mr["material"]["base_color"], json!([1.0, 0.25, 0.25, 1.0]));
+}
+
+#[test]
+fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    let b64 = ember_runtime::renderer::glb::encode_base64(&glb);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Ready-made effects.
+        let presets = call(&mut c, "effects.presets", json!({}));
+        let names: Vec<&str> = presets
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["Sparkles", "Sparkle Burst", "Fire", "Smoke", "Dust"]
+        );
+        assert!(presets[2]["emitter"]["rate"].as_f64().unwrap() > 0.0);
+        let fire = call(
+            &mut c,
+            "effects.create",
+            json!({"preset": "fire", "position": [1.0, 0.0, 2.0]}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let emitter = call(
+            &mut c,
+            "component.get",
+            json!({"id": fire, "component": "particle_emitter"}),
+        );
+        assert_eq!(emitter["rate"], presets[2]["emitter"]["rate"]);
+        let err = c
+            .call("effects.create", json!({"preset": "rain"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        assert!(err.message.contains("Sparkles"), "{}", err.message);
+
+        // A model on a player character.
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "assets/models/arm.glb", "base64": b64}),
+        );
+        let player = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Hero", "components": {
+                "transform": {"translation": [0.0, 1.0, 0.0]},
+                "rigid_body": {"body_type": "KinematicPosition"},
+                "character_controller": {},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        // A collider shape is replaced whole (a partial object would merge into the box).
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": player, "component": "collider",
+                   "value": {"shape": {"Capsule": {"half_height": 0.5, "radius": 0.5}}}}),
+        );
+        let r = call(
+            &mut c,
+            "character.set_model",
+            json!({"id": player, "model": "assets/models/arm.glb"}),
+        );
+        assert_eq!(r["clips"]["idle"], "wave");
+        assert_eq!(r["clips"]["walk"], "walk");
+        assert_eq!(r["script"], "scripts/character_animation.spk");
+        assert!(r["scale"].as_f64().unwrap() > 0.0, "{r}");
+        let err = c
+            .call(
+                "character.set_model",
+                json!({"id": fire, "model": "assets/models/arm.glb"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+
+        // A lava slab level with the floor: a walking character never touches it.
+        // Reported, then made to reach up.
+        call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Ground", "components": {
+                "transform": {"scale": [20.0, 1.0, 20.0]},
+                "rigid_body": {"body_type": "Fixed"},
+                "collider": {"shape": {"Box": {"half_extents": [0.5, 0.01, 0.5]}}},
+            }}),
+        );
+        let lava = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Lava", "components": {
+                "transform": {"translation": [4.0, 0.005, 0.0], "scale": [3.0, 0.01, 3.0]},
+                "collider": {"is_sensor": true},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let problems = call(&mut c, "triggers.check", json!({}));
+        assert_eq!(problems.as_array().unwrap().len(), 1, "{problems}");
+        assert_eq!(problems[0]["id"], lava);
+        assert_eq!(problems[0]["kind"], "under_feet");
+        assert_eq!(problems[0]["fixable"], true);
+        assert_eq!(problems[0]["never_fires"], true);
+        let r = call(&mut c, "triggers.reach_up", json!({"id": lava}));
+        assert_eq!(r["changed"], true);
+        assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
+        let r = call(&mut c, "triggers.reach_up", json!({"id": lava}));
+        assert_eq!(r["changed"], false, "already reaches up");
+        for bad in [json!({"id": lava, "height": -1.0}), json!({"id": 99999})] {
+            let err = c.call("triggers.reach_up", bad).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS);
+        }
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "triggers.check", json!({}))
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "undone"
+        );
+        call(&mut c, "triggers.reach_up", json!({"id": lava}));
+
+        // A hazard on the lava while nothing is tagged `player`: it never hurts anyone.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/lava.spk",
+                   "source": include_str!("../templates/scripts/hazard.spk")}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": lava, "path": "scripts/lava.spk"}),
+        );
+        assert_eq!(r["tags_added"], json!([]));
+        let problems = call(&mut c, "triggers.check", json!({}));
+        assert_eq!(problems[0]["kind"], "no_target", "{problems}");
+        assert_eq!(problems[0]["fixable"], false);
+        // Attaching the Player controller template tags the hero: fixed.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/hero.spk",
+                   "source": include_str!("../templates/scripts/player_controller.spk")}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": player, "path": "scripts/hero.spk"}),
+        );
+        assert_eq!(r["tags_added"], json!(["player"]));
+        assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
+        for bad in [
+            json!({"id": 99999, "path": "scripts/hero.spk"}),
+            json!({"id": player, "path": "../outside.spk"}),
+            json!({"id": player}),
+        ] {
+            let err = c.call("script.attach", bad).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS);
+        }
+        // Now a tagged moving body could wear a model too; an untagged one cannot.
+        let crate_ = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Crate", "components": {"rigid_body": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let err = c
+            .call(
+                "character.set_model",
+                json!({"id": crate_, "model": "assets/models/arm.glb"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
     });
 }

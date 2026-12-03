@@ -694,3 +694,60 @@ fn prefab_pieces_keep_parameters_that_match_their_parts() {
         .unwrap();
     assert_eq!(blockout::parts(&core.world, copy).len(), 8);
 }
+
+#[test]
+fn a_door_wall_lets_rays_through_its_doorway_only() {
+    let (_d, mut core) = project();
+    let wall = core
+        .create_blockout(
+            BlockoutShape::DEFAULT_DOOR_WALL,
+            None,
+            Transform::from_translation(Vec3::new(40.0, 0.0, 0.0)),
+        )
+        .unwrap();
+    assert_eq!(core.world.name(wall), "Wall");
+    let parts = blockout::parts(&core.world, wall);
+    assert_eq!(parts.len(), 3);
+    assert!(
+        parts
+            .iter()
+            .all(|p| core.world.has::<ember_runtime::core::Collider>(*p))
+    );
+    // Through the doorway at chest height: nothing of the wall is hit.
+    let through = core.raycast_surface(Vec3::new(40.0, 1.0, 5.0), Vec3::NEG_Z, &[], false);
+    assert!(
+        through
+            .as_ref()
+            .is_none_or(|h| h.entity.is_none_or(|e| !parts.contains(&e))),
+        "{through:?}"
+    );
+    // Beside the doorway and above it: the wall.
+    for origin in [Vec3::new(39.0, 1.0, 5.0), Vec3::new(40.0, 2.5, 5.0)] {
+        let hit = core
+            .raycast_surface(origin, Vec3::NEG_Z, &[], false)
+            .unwrap();
+        assert!(parts.contains(&hit.entity.unwrap()), "{origin}");
+        assert!((hit.point.z - 0.1).abs() < 1e-4);
+    }
+    // Turned into a window: the ray at knee height now hits the sill.
+    core.set_blockout(wall, BlockoutShape::DEFAULT_WINDOW_WALL)
+        .unwrap();
+    let parts = blockout::parts(&core.world, wall);
+    assert_eq!(parts.len(), 4);
+    let hit = core
+        .raycast_surface(Vec3::new(40.0, 0.5, 5.0), Vec3::NEG_Z, &[], false)
+        .unwrap();
+    assert_eq!(core.world.name(hit.entity.unwrap()), "Sill");
+    // An opening that does not fit is refused, nothing changes.
+    let too_high = BlockoutShape::Wall {
+        length: 4.0,
+        height: 3.0,
+        thickness: 0.2,
+        opening_width: 1.0,
+        opening_height: 2.5,
+        sill: 1.0,
+        offset: 0.0,
+    };
+    assert!(core.set_blockout(wall, too_high).is_err());
+    assert_eq!(blockout::parts(&core.world, wall), parts);
+}

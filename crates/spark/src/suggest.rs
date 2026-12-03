@@ -12,13 +12,14 @@
 /// Names longer than this are not compared (bounds the work per lookup).
 const MAX_LEN: usize = 64;
 
-/// Returns the candidate closest to `name`, if any is close enough.
+/// Returns the candidate closest to `name`, if any is close enough. Hosts
+/// use it for their own "did you mean" hints (entity names, asset paths).
 ///
 /// Candidates whose length differs from the name's by more than the
 /// allowed distance are skipped without computing a distance, and the
 /// distance computation reuses its buffers, so even thousands of
 /// candidates per lookup stay cheap.
-pub(crate) fn did_you_mean<'a, I>(name: &str, candidates: I) -> Option<String>
+pub fn did_you_mean<'a, I>(name: &str, candidates: I) -> Option<String>
 where
     I: IntoIterator<Item = &'a str>,
 {

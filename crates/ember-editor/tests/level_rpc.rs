@@ -1,0 +1,258 @@
+//! Level-design RPC methods as automation uses them: `level.arrange`,
+//! `level.place_prefab` with `yaw_degrees` and `beside`, the default door
+//! wall on the navmesh, and a damaged wall in a scene file.
+
+use ember_editor::core::EditorCore;
+use ember_editor::core::blockout::validate;
+use ember_editor::rpc::methods::{Effects, dispatch};
+use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::{Blockout, BlockoutShape, EntityId, Transform};
+use serde_json::{Value, json};
+
+fn call(core: &mut EditorCore, method: &str, params: Value) -> Result<Value, String> {
+    let mut effects = Effects::default();
+    dispatch(core, None, method, &params, &mut effects).map_err(|e| e.message)
+}
+
+fn ok(core: &mut EditorCore, method: &str, params: Value) -> Value {
+    call(core, method, params).unwrap_or_else(|e| panic!("{method}: {e}"))
+}
+
+fn project() -> (tempfile::TempDir, EditorCore) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    (dir, core)
+}
+
+fn at(core: &mut EditorCore, name: &str, p: Vec3) -> EntityId {
+    core.create_entity(name, None, Some(Transform::from_translation(p)))
+        .unwrap()
+}
+
+fn pos(core: &EditorCore, id: EntityId) -> Vec3 {
+    core.world.global_transform(id).translation()
+}
+
+#[test]
+fn arrange_aligns_distributes_and_snaps_in_one_undo_step_each() {
+    let (_d, mut core) = project();
+    let a = at(&mut core, "A", Vec3::new(0.0, 0.0, 0.0));
+    let b = at(&mut core, "B", Vec3::new(1.0, 7.0, 2.0));
+    let c = at(&mut core, "C", Vec3::new(2.0, 4.0, 4.3));
+    let ids = json!([a.0, b.0, c.0]);
+    let undo = core.history.undo_len();
+    // Distribute along Y between the outermost two (0 and 7), order kept.
+    let r = ok(
+        &mut core,
+        "level.arrange",
+        json!({"ids": ids, "op": "distribute_y"}),
+    );
+    assert_eq!(r["moved"], 1, "{r}");
+    assert!((pos(&core, c).y - 3.5).abs() < 1e-5, "{}", pos(&core, c));
+    assert_eq!(core.history.undo_len(), undo + 1);
+    // Align Z to the first object.
+    ok(
+        &mut core,
+        "level.arrange",
+        json!({"ids": ids, "op": "align_z"}),
+    );
+    assert_eq!(pos(&core, b).z, 0.0);
+    assert_eq!(pos(&core, c).z, 0.0);
+    // Snap pivots to a 2 m grid.
+    ok(
+        &mut core,
+        "level.arrange",
+        json!({"ids": [c.0], "op": "snap_to_grid", "step": 2.0}),
+    );
+    assert!(pos(&core, c).abs_diff_eq(Vec3::new(2.0, 4.0, 0.0), 1e-5));
+    assert_eq!(core.history.undo_len(), undo + 3);
+    core.undo().unwrap();
+    core.undo().unwrap();
+    core.undo().unwrap();
+    assert!(pos(&core, c).abs_diff_eq(Vec3::new(2.0, 4.0, 4.3), 1e-5));
+    // Bad requests are refused and change nothing.
+    for bad in [
+        json!({"ids": ids, "op": "align_w"}),
+        json!({"ids": [a.0], "op": "align_x"}),
+        json!({"ids": [a.0], "op": "snap_to_grid", "step": 0.0}),
+        json!({"ids": [a.0], "op": "snap_to_grid", "step": -1.0}),
+        json!({"ids": [a.0], "op": "snap_to_grid", "step": 1e30}),
+        json!({"ids": [999_999], "op": "snap_to_grid"}),
+        json!({"ids": [a.0]}),
+    ] {
+        assert!(
+            call(&mut core, "level.arrange", bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+    assert_eq!(core.history.undo_len(), undo);
+}
+
+#[test]
+fn place_prefab_turns_and_nests_beside_the_given_entity() {
+    let (_d, mut core) = project();
+    // A prefab: a 1 m cube.
+    let src = core.create_entity("Crate", None, None).unwrap();
+    ok(
+        &mut core,
+        "component.set",
+        json!({"id": src.0, "component": "mesh_renderer", "value": {"mesh": {"Primitive": "Cube"}}}),
+    );
+    ok(
+        &mut core,
+        "prefab.create",
+        json!({"id": src.0, "path": "prefabs/crate.prefab.ron"}),
+    );
+    ok(&mut core, "entity.delete", json!({"id": src.0}));
+    // A folder with one piece, and a piece at the root.
+    let level = core.create_entity("Level", None, None).unwrap();
+    let wall = core.create_entity("Wall", Some(level), None).unwrap();
+    ok(
+        &mut core,
+        "component.set",
+        json!({"id": wall.0, "component": "mesh_renderer", "value": {"mesh": {"Primitive": "Cube"}}}),
+    );
+    let place = |core: &mut EditorCore, x: f32, extra: Value| {
+        let mut p = json!({
+            "path": "prefabs/crate.prefab.ron",
+            "origin": [x, 10.0, 0.0],
+            "direction": [0.0, -1.0, 0.0],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let r = ok(core, "level.place_prefab", p);
+        EntityId(r["id"].as_u64().unwrap())
+    };
+    // Turned a quarter about +Y.
+    let turned = place(&mut core, 6.0, json!({"yaw_degrees": 90.0}));
+    let rot = core.world.global_transform(turned).to_transform().rotation;
+    assert!(
+        rot.abs_diff_eq(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), 1e-4),
+        "{rot}"
+    );
+    assert_eq!(core.world.parent(turned), None, "no beside: the root list");
+    // Beside a group: inside it, numbered.
+    let inside = place(&mut core, 9.0, json!({"beside": level.0}));
+    assert_eq!(core.world.parent(inside), Some(level));
+    assert_eq!(core.world.name(inside), "Crate (2)");
+    // Beside a piece in the group: right after it.
+    let after = place(&mut core, 12.0, json!({"beside": wall.0}));
+    assert_eq!(
+        core.world.children_ordered(level),
+        vec![wall, after, inside]
+    );
+    // Every placement rests on the ground, keeps no override, and is one
+    // undo step; bad arguments are refused.
+    for (id, x) in [(turned, 6.0), (inside, 9.0), (after, 12.0)] {
+        let p = pos(&core, id);
+        assert!((p.y - 0.5).abs() < 1e-4 && (p.x - x).abs() < 1e-4, "{p}");
+        let o = ok(&mut core, "prefab.overrides", json!({"id": id.0}));
+        assert_eq!(o.as_array().map(Vec::len), Some(0), "{o}");
+    }
+    let undo = core.history.undo_len();
+    place(&mut core, 15.0, json!({}));
+    assert_eq!(core.history.undo_len(), undo + 1);
+    for bad in [json!({"beside": 999_999}), json!({"yaw_degrees": "east"})] {
+        let mut p = json!({
+            "path": "prefabs/crate.prefab.ron",
+            "origin": [6.0, 10.0, 0.0],
+            "direction": [0.0, -1.0, 0.0],
+        });
+        for (k, v) in bad.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        assert!(call(&mut core, "level.place_prefab", p).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_default_doorway_is_on_the_navmesh() {
+    // A long wall across the floor with the default door in the middle:
+    // the only way from one side to the other is through the doorway.
+    let (_d, mut core) = project();
+    let door = match BlockoutShape::DEFAULT_DOOR_WALL {
+        BlockoutShape::Wall {
+            height,
+            thickness,
+            opening_width,
+            opening_height,
+            sill,
+            offset,
+            ..
+        } => {
+            json!({"Wall": {"length": 20.4, "height": height, "thickness": thickness, "opening_width": opening_width, "opening_height": opening_height, "sill": sill, "offset": offset}})
+        }
+        _ => unreachable!(),
+    };
+    ok(
+        &mut core,
+        "level.blockout_create",
+        json!({"blockout": {"shape": door}, "position": [0.0, 0.0, 5.0]}),
+    );
+    ok(
+        &mut core,
+        "entity.create",
+        json!({"name": "NavMesh", "components": {"nav_mesh_surface": {}}}),
+    );
+    ok(&mut core, "nav.bake", json!({}));
+    let path = ok(
+        &mut core,
+        "nav.path",
+        json!({"from": [3.0, 0.0, 0.0], "to": [3.0, 0.0, 8.0]}),
+    );
+    assert_eq!(path["found"], true, "{path}");
+    assert_eq!(path["partial"], false, "the agent fits through: {path}");
+    // It goes round through the doorway (x near 0), not through the wall.
+    assert!(path["length"].as_f64().unwrap() > 8.0, "{path}");
+}
+
+#[test]
+fn a_damaged_wall_in_a_scene_file_is_repaired_on_load() {
+    let (dir, mut core) = project();
+    let id = core
+        .create_blockout(BlockoutShape::DEFAULT_DOOR_WALL, None, Transform::default())
+        .unwrap();
+    core.save_scene(None).unwrap();
+    let path = dir.path().join(&core.scene_path);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("opening_height: 2.1"), "{text}");
+    std::fs::write(
+        &path,
+        text.replacen("opening_height: 2.1", "opening_height: NaN", 1),
+    )
+    .unwrap();
+    let scene = core.scene_path.clone();
+    core.open_scene(&scene).unwrap();
+    let shape = core.world.get::<Blockout>(id).unwrap().shape;
+    assert!(validate(&shape).is_ok(), "{shape:?}");
+    assert!(
+        core.log
+            .entries()
+            .any(|e| e.message.contains("invalid parameters")),
+        "the repair is reported"
+    );
+    // Editing it works (no panic, parts rebuilt).
+    let wider = match shape {
+        BlockoutShape::Wall {
+            height,
+            thickness,
+            opening_width,
+            opening_height,
+            sill,
+            offset,
+            ..
+        } => BlockoutShape::Wall {
+            length: 6.0,
+            height,
+            thickness,
+            opening_width,
+            opening_height,
+            sill,
+            offset,
+        },
+        other => other,
+    };
+    core.set_blockout(id, wider).unwrap();
+}

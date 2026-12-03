@@ -4,7 +4,7 @@
 //! ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
 //! ember-editor new <dir> [--name <name>] [--template empty|starter]
 //! ember-editor check [--project <dir>]
-//! ember-editor export [--project <dir>] --out <dir> [--target linux|windows|macos] [--player <path>]
+//! ember-editor export [--project <dir>] --out <dir> [--target linux|windows|macos] [--player <path>] [--zip]
 //! ```
 //!
 //! The editor always runs a JSON-RPC server on 127.0.0.1 (see `docs/rpc.md`);
@@ -33,7 +33,7 @@ usage:
   ember-editor [--project <dir>] [--new] [--headless] [--launcher] [--port <n>] [--no-auth] [--no-gpu]
   ember-editor new <dir> [--name <name>] [--template empty|starter]
   ember-editor check [--project <dir>]
-  ember-editor export [--project <dir>] --out <dir> [--target <os>] [--player <path>]
+  ember-editor export [--project <dir>] --out <dir> [--target <os>] [--player <path>] [--zip]
 
 options:
   --project <dir>  project directory (default: current directory; without a
@@ -50,6 +50,10 @@ options:
                    system); needs a player built for it (see --player)
   --player <path>  export: the ember-player executable to ship (default:
                    found next to the editor or in cargo's target folder)
+  --zip            export: also zip the game for sharing as <game>-<os>.zip
+                   (executable permission recorded): next to --out when it
+                   is named after the system (my-game-build/linux), else
+                   inside it
 ";
 
 #[derive(Debug, Default)]
@@ -68,6 +72,7 @@ struct Args {
     launcher: bool,
     no_auth: bool,
     no_gpu: bool,
+    zip: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -91,6 +96,7 @@ fn parse() -> Result<Args, String> {
             "--launcher" => a.launcher = true,
             "--no-auth" => a.no_auth = true,
             "--no-gpu" => a.no_gpu = true,
+            "--zip" => a.zip = true,
             "--help" | "-h" => a.command = Some("help".into()),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
             s if a.command.is_none() && ["new", "check", "export", "help"].contains(&s) => {
@@ -173,6 +179,13 @@ fn run(a: Args) -> Result<(), String> {
             println!("{}", report.escape);
             for note in &report.notes {
                 println!("note: {note}");
+            }
+            if a.zip {
+                let z = core.zip_export(&report, &out).map_err(|e| e.to_string())?;
+                println!(
+                    "  zip:    {} (send this file to share the game)",
+                    z.path.display()
+                );
             }
             Ok(())
         }

@@ -1,12 +1,12 @@
 // Final composite: chromatic aberration, exposure (manual, compensation and eye
 // adaptation), bloom, white balance, contrast, saturation, tonemapping (ACES fitted / AgX /
-// clamp), lift/gamma/gain, 3D LUT, vignette, film grain and optional sRGB encoding for
+// hue-preserving / clamp), lift/gamma/gain, 3D LUT, vignette, film grain and optional sRGB encoding for
 // non-sRGB output formats. Debug views bypass everything but the encoding.
 
 override ENCODE_SRGB: bool = false;
 
 struct TonemapParams {
-    // x: exposure, y: tonemapper (0 ACES, 1 AgX, 2 none), z: bloom intensity divided by the
+    // x: exposure, y: tonemapper (0 ACES, 1 AgX, 2 none, 3 probe capture, 4 hue-preserving), z: bloom intensity divided by the
     // number of bloom mips (the upsample chain sums all levels), w: bloom enabled.
     params: vec4<f32>,
     // Columns of the white balance matrix.
@@ -87,6 +87,21 @@ fn agx(color: vec3<f32>) -> vec3<f32> {
 }
 
 
+// Hue-preserving: the ACES curve on the brightest channel, the colour scaled with it, so
+// saturated highlights keep their hue; past a peak of 4 the colour blends gently (at most
+// half way) towards white. Mirrors `color::hue_preserving_tonemap`.
+fn hue_preserving(color: vec3<f32>) -> vec3<f32> {
+    let c = max(color, vec3<f32>(0.0));
+    let peak = max(c.r, max(c.g, c.b));
+    if peak <= 1e-6 {
+        return vec3<f32>(0.0);
+    }
+    let mapped = aces_fitted(vec3<f32>(peak)).g;
+    let white = 1.0 - exp(-max(peak - 4.0, 0.0) / 64.0);
+    let ratio = mix(c / peak, vec3<f32>(1.0), white * 0.5);
+    return clamp(ratio * mapped, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn tm_srgb_decode(c: vec3<f32>) -> vec3<f32> {
     let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     let lo = x / 12.92;
@@ -130,11 +145,13 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
         return output(clamp(textureLoad(t_hdr, px, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     }
 
-    var hdr = textureLoad(t_hdr, px, 0).rgb;
+    let hdr_texel = textureLoad(t_hdr, px, 0);
+    var hdr = hdr_texel.rgb;
     let mode = u32(tonemap.params.y);
     if mode == 3u {
-        // Reflection probe capture: raw scene radiance (no exposure, grading or encoding).
-        return vec4<f32>(clamp(hdr, vec3<f32>(0.0), vec3<f32>(65000.0)), 1.0);
+        // Probe capture: raw scene radiance (no exposure, grading or encoding). Alpha is 0
+        // where an irradiance bake saw the back of a one-sided surface.
+        return vec4<f32>(clamp(hdr, vec3<f32>(0.0), vec3<f32>(65000.0)), clamp(hdr_texel.a, 0.0, 1.0));
     }
     let ca = tonemap.gain.w;
     if ca > 0.0 {
@@ -168,6 +185,8 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
         c = aces_fitted(c);
     } else if mode == 1u {
         c = agx(c);
+    } else if mode == 4u {
+        c = hue_preserving(c);
     } else {
         c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     }

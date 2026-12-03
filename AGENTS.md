@@ -15,8 +15,8 @@ contributor. Read it before changing code.
 | `crates/ember-renderer` | wgpu PBR renderer (IBL, CSM+PCF, SSAO, bloom, ACES/AgX, GPU skinning and morph targets, instanced particle billboards), glTF import. No ECS knowledge |
 | `crates/ember-animation` | Engine-agnostic animation: clips, sampling, layered players, crossfades, blending, events, root motion, joint palettes, easing. Depends only on glam |
 | `crates/ember-navigation` | Engine-agnostic navigation: tiled navmesh baking, path queries, area costs, off-mesh links, carving obstacles, ORCA crowds, `.navmesh` format. Depends only on glam (+ thiserror). See `docs/navigation.md` |
-| `crates/ember-runtime` | `Simulation` game loop, Spark bindings (`bindings.rs`, `bindings_animation.rs`, `bindings_ui.rs`, `bindings_nav.rs`, `bindings_particles.rs`), animation system (`animation.rs`), navigation system (`navigation.rs`), particle simulation (`particles.rs`), LOD measurement and glTF `_LOD<n>` grouping (`lod.rs`), retained game UI (`ui/`: layout, text, images, interaction, navigation, drawing) and the HUD renderer (`hud.rs`), `SceneRenderer` bridge, `ember-player`, export |
-| `crates/ember-editor` | `EditorCore`, selection, undo history, gizmos, script debugger (`core/debugger.rs`, `rpc/debug.rs`), JSON-RPC server, headless mode, `ember-ctl`; the egui GUI in `src/gui/` (dock layout, theme, hierarchy, inspector + JSON reflection, viewport, assets, console, script editor, debugger panel, dialogs, command registry, remappable keymap (`keymap.rs`, `keymap_ui.rs`), keyboard-scope routing (`focus.rs`), in-editor doc viewer; `harness.rs` drives the whole GUI with egui events in tests) |
+| `crates/ember-runtime` | `Simulation` game loop, Spark bindings (`bindings.rs`, `bindings_animation.rs`, `bindings_ui.rs`, `bindings_nav.rs`, `bindings_particles.rs`, `bindings_lighting.rs`), animation system (`animation.rs`), navigation system (`navigation.rs`), particle simulation (`particles.rs`), LOD measurement and glTF `_LOD<n>` grouping (`lod.rs`), irradiance volumes, area lights and the bake driver behind `SceneRenderer` (`render_lighting.rs`), retained game UI (`ui/`: layout, text, images, interaction, navigation, drawing) and the HUD renderer (`hud.rs`), `SceneRenderer` bridge, `ember-player`, export |
+| `crates/ember-editor` | `EditorCore`, selection, undo history, gizmos, script debugger (`core/debugger.rs`, `rpc/debug.rs`), lighting bakes (`core/lighting.rs` queue, `lighting_bake.rs` driver, `rpc/lighting.rs`), JSON-RPC server, headless mode, `ember-ctl`; the egui GUI in `src/gui/` (dock layout, theme, hierarchy, inspector + JSON reflection, viewport, assets, console, script editor, debugger panel, dialogs, command registry, remappable keymap (`keymap.rs`, `keymap_ui.rs`), keyboard-scope routing (`focus.rs`), in-editor doc viewer; `harness.rs` drives the whole GUI with egui events in tests) |
 | `projects/starter` | The default new-project template (embedded by `ember-editor/src/templates.rs`, byte-checked by a test): a small finished game with player, follow camera, coins, HUD, win/lose and restart (played by `crates/ember-runtime/tests/starter.rs`; `tools/make_starter_scene.py` regenerates the scene) |
 | `projects/sandbox` | The test scene exercising every feature (`scripts/api_test.spk` checks the whole API; its "API Test" entity is inactive in the scene and switched on by `tests/sandbox.rs`); `scenes/ui_demo.scene.ron` is the retained-UI demo (menus + HUD, played by `crates/ember-runtime/tests/ui_menu.rs`; regenerate with `tools/make_ui_demo_scene.py`) |
 | `projects/tetris` | Complete example game written in Spark (played headless by `crates/ember-runtime/tests/tetris.rs`) |
@@ -119,6 +119,12 @@ section in `ember-editor/src/gui/inspector.rs`, document it, and add tests.
 **Add a Spark binding:** register it in `ember-runtime/src/bindings.rs` with a
 static signature, validate arguments (`finite3`, `alive`), document it in
 `docs/scripting-api.md`, and add a check to `api_test.spk`.
+
+**Add a Scene Settings section:** one file in
+`ember-editor/src/gui/scene_settings/` with a `pub const SECTION: Section`
+(rows from `gui::prop_rows`, disabled not hidden), `pub mod` it in
+`scene_settings/mod.rs` and add one line to `SECTIONS` in `sections.rs`; see
+`docs/architecture.md` ("Editor look-development panels").
 
 **Add an RPC method:** add a `MethodDoc` to `METHODS` and a match arm in
 `ember-editor/src/rpc/methods.rs`, implement the logic in `EditorCore`, add a

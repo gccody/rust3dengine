@@ -1,0 +1,511 @@
+//! Scene Settings: everything that belongs to the scene rather than to an
+//! entity (sky, sun, fog, exposure, tone mapping, grading, post effects,
+//! shadows, physics), laid out the way look-dev tools are: grouped
+//! collapsible cards, each with an enable switch in its header where the
+//! effect can be turned off, a marker when it differs from the defaults,
+//! and a menu to reset, copy or paste it; a search box that filters the
+//! cards; and designed rows (dropdowns, ranged sliders with units,
+//! swatches, colour wheels) with a reset arrow and an explanation on every
+//! label.
+//!
+//! The layout code here knows nothing about individual settings. Each card
+//! is a [`section::Section`] defined in its own file and listed in
+//! [`sections::SECTIONS`]; see `sections.rs` for how to add one. Settings
+//! no section owns still appear, edited generically, under "Other
+//! settings".
+//!
+//! Rows that do not apply (fog distance in linear mode, everything in a
+//! disabled section) are disabled, never hidden, so no row moves between
+//! the press and the release of a click.
+
+pub mod ambient_occlusion;
+pub mod anti_aliasing;
+pub mod baked_lighting;
+pub mod bloom;
+pub mod exposure;
+pub mod fog;
+pub mod grading;
+pub mod physics;
+pub mod reflections;
+pub mod section;
+pub mod sections;
+pub mod shadows;
+pub mod sky;
+pub mod sun;
+pub mod tonemapping;
+pub mod volumetric_fog;
+
+use egui::{Align, Id, Layout, RichText, Sense, Ui, UiBuilder};
+use ember_runtime::core::scene::SceneSettings;
+use serde_json::Value as Json;
+
+use super::icons;
+use super::reflect::{self, FieldCtx};
+use super::state::UiState;
+use super::theme::{self, PALETTE};
+use super::widgets;
+use crate::core::EditorCore;
+use section::{PanelAction, Section, SectionCtx};
+
+/// What the header menu of a card asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardMenu {
+    reset: bool,
+    copy: bool,
+    paste: bool,
+}
+
+fn search_id() -> Id {
+    Id::unique("scene_settings_search")
+}
+
+fn clipboard_id() -> Id {
+    Id::unique("scene_settings_clipboard")
+}
+
+fn open_id(section: &str) -> Id {
+    Id::unique(("scene_settings_open", section))
+}
+
+/// Whether the card of `section` is open (remembered across sessions).
+pub fn is_open(ctx: &egui::Context, section: &Section) -> bool {
+    ctx.data_mut(|d| *d.get_persisted_mut_or(open_id(section.id), section.default_open))
+}
+
+/// Opens or closes the card of `section`.
+pub fn set_open(ctx: &egui::Context, section: &Section, open: bool) {
+    ctx.data_mut(|d| d.insert_persisted(open_id(section.id), open));
+}
+
+/// The current search text of the panel.
+pub fn search_text(ctx: &egui::Context) -> String {
+    ctx.data(|d| d.get_temp::<String>(search_id()))
+        .unwrap_or_default()
+}
+
+/// Sets the panel's search text (tests and the command palette).
+pub fn set_search_text(ctx: &egui::Context, text: &str) {
+    ctx.data_mut(|d| d.insert_temp(search_id(), text.to_string()));
+}
+
+/// Draws a card header: caret, icon, title, modified dot, the optional
+/// enable checkbox and the options menu. Returns the new open state and
+/// what the menu asked for.
+#[allow(clippy::too_many_arguments)]
+fn card_header(
+    u: &mut Ui,
+    icon: &str,
+    title: &str,
+    open: bool,
+    modified: bool,
+    enabled: Option<&mut bool>,
+    menu: bool,
+    can_paste: bool,
+) -> (bool, bool, CardMenu) {
+    let mut out = CardMenu::default();
+    let mut open = open;
+    let mut toggled = false;
+    egui::Frame::new()
+        .fill(PALETTE.bg_raised)
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(4, 2))
+        .show(u, |u| {
+            u.horizontal(|u| {
+                u.set_min_height(24.0);
+                let caret = if open {
+                    icons::CARET_DOWN
+                } else {
+                    icons::CARET_RIGHT
+                };
+                if u.add(
+                    egui::Button::new(
+                        RichText::new(format!("{caret}  {icon}  {title}"))
+                            .text_style(theme::heading_style()),
+                    )
+                    .frame(false),
+                )
+                .clicked()
+                {
+                    open = !open;
+                }
+                // Always reserve the marker's space so the header never
+                // shifts when a value changes.
+                let (rect, resp) = u.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                if modified {
+                    u.painter()
+                        .circle_filled(rect.center(), 3.0, PALETTE.accent);
+                    resp.on_hover_text("Differs from the defaults (⋮ → Reset to defaults)");
+                }
+                u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                    if menu {
+                        u.menu_button(RichText::new(icons::DOTS_THREE_VERTICAL).size(15.0), |m| {
+                            if m.button(format!("{}  Copy settings", icons::COPY))
+                                .clicked()
+                            {
+                                out.copy = true;
+                                m.close();
+                            }
+                            if m.add_enabled(
+                                can_paste,
+                                egui::Button::new(format!("{}  Paste settings", icons::CLIPBOARD)),
+                            )
+                            .clicked()
+                            {
+                                out.paste = true;
+                                m.close();
+                            }
+                            m.separator();
+                            if m.add_enabled(
+                                modified,
+                                egui::Button::new(format!(
+                                    "{}  Reset to defaults",
+                                    icons::ARROW_COUNTER_CLOCKWISE
+                                )),
+                            )
+                            .clicked()
+                            {
+                                out.reset = true;
+                                m.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Section options");
+                    }
+                    if let Some(on) = enabled {
+                        toggled = u
+                            .checkbox(on, "")
+                            .on_hover_text(format!("Enable {title}"))
+                            .changed();
+                    }
+                });
+            });
+        });
+    (open, toggled, out)
+}
+
+/// Draws the card of one section; returns whether a setting changed.
+fn section_card(
+    u: &mut Ui,
+    s: &Section,
+    ctx: &mut SectionCtx<'_, '_>,
+    force_open: bool,
+    clipboard: Option<&str>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let egui_ctx = u.ctx().clone();
+    let was_open = is_open(&egui_ctx, s);
+    let modified = section::is_modified(s, ctx.settings, ctx.defaults);
+    let enabled = s.enabled.map(|f| f(ctx.settings));
+    let (open, toggled, menu) = card_header(
+        u,
+        s.icon,
+        s.title,
+        was_open || force_open,
+        modified,
+        enabled,
+        !s.owns.is_empty(),
+        clipboard.is_some(),
+    );
+    if !force_open && open != was_open {
+        set_open(&egui_ctx, s, open);
+    }
+    let mut changed = toggled;
+    if menu.reset {
+        section::reset(s, ctx.settings, ctx.defaults);
+        changed = true;
+    }
+    if menu.copy {
+        let text = section::clipboard_text(s, ctx.settings);
+        egui_ctx.copy_text(text.clone());
+        egui_ctx.data_mut(|d| d.insert_temp(clipboard_id(), text));
+    }
+    if menu.paste
+        && let Some(text) = clipboard
+    {
+        match section::parse_clipboard(text)
+            .and_then(|v| section::apply_values(s, ctx.settings, &v))
+        {
+            Ok(()) => changed = true,
+            Err(e) => errors.push(e),
+        }
+    }
+    if open || force_open {
+        let on = s.enabled.is_none_or(|f| *f(ctx.settings));
+        ctx.section_enabled = on;
+        let width = u.available_width();
+        u.scope_builder(
+            UiBuilder::new().scope_id(Id::unique(("scene_settings_body", s.id))),
+            |u| {
+                u.set_max_width(width);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 4,
+                        top: 4,
+                        bottom: 8,
+                    })
+                    .show(u, |u| {
+                        u.add_enabled_ui(on, |u| {
+                            changed |= (s.body)(u, ctx);
+                        });
+                    });
+            },
+        );
+    }
+    u.add_space(4.0);
+    changed
+}
+
+/// The "Other settings" card: environment settings no section owns,
+/// edited through the JSON reflection so a setting added to the engine is
+/// never invisible. Returns the edited environment when something changed.
+fn other_settings(
+    u: &mut Ui,
+    settings: &SceneSettings,
+    keys: &[String],
+    fields: &mut FieldCtx<'_>,
+    force_open: bool,
+    errors: &mut Vec<String>,
+) -> Option<SceneSettings> {
+    let other = Section {
+        id: "other",
+        title: "Other settings",
+        icon: icons::SLIDERS,
+        keywords: "",
+        owns: &[],
+        enabled: None,
+        default_open: true,
+        body: |_, _| false,
+    };
+    let egui_ctx = u.ctx().clone();
+    let was_open = is_open(&egui_ctx, &other);
+    let (open, _, _) = card_header(
+        u,
+        other.icon,
+        other.title,
+        was_open || force_open,
+        false,
+        None,
+        false,
+        false,
+    );
+    if !force_open && open != was_open {
+        set_open(&egui_ctx, &other, open);
+    }
+    if !(open || force_open) {
+        return None;
+    }
+    let mut env = serde_json::to_value(&settings.environment).unwrap_or(Json::Null);
+    let mut changed = false;
+    u.scope_builder(
+        UiBuilder::new().scope_id(Id::unique("scene_settings_other")),
+        |u| {
+            if let Json::Object(map) = &mut env {
+                for k in keys {
+                    if let Some(v) = map.get_mut(k) {
+                        changed |= reflect::edit_value(u, "env", k, v, fields);
+                    }
+                }
+            }
+        },
+    );
+    u.add_space(4.0);
+    if !changed {
+        return None;
+    }
+    match serde_json::from_value(env) {
+        Ok(environment) => Some(SceneSettings {
+            environment,
+            ..settings.clone()
+        }),
+        Err(e) => {
+            errors.push(format!("invalid setting: {e}"));
+            None
+        }
+    }
+}
+
+/// Draws the scene settings panel.
+pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let playing = core.is_playing();
+    let current = match &core.play {
+        Some(p) => p.sim.state.settings.clone(),
+        None => core.settings.clone(),
+    };
+    let defaults = SceneSettings::default();
+    let egui_ctx = u.ctx().clone();
+
+    // Header: scene, search, expand/collapse.
+    u.horizontal(|u| {
+        u.label(RichText::new(icons::GLOBE_HEMISPHERE_WEST).color(PALETTE.text_dim));
+        u.label(RichText::new(&core.scene_name).text_style(theme::heading_style()));
+        u.label(
+            RichText::new(&core.scene_path)
+                .small()
+                .color(PALETTE.text_faint),
+        );
+    });
+    let mut query = search_text(&egui_ctx);
+    u.horizontal(|u| {
+        u.with_layout(Layout::right_to_left(Align::Center), |u| {
+            if u.small_button(icons::CARET_RIGHT)
+                .on_hover_text("Collapse all sections")
+                .clicked()
+            {
+                for s in sections::SECTIONS {
+                    set_open(&egui_ctx, s, false);
+                }
+            }
+            if u.small_button(icons::CARET_DOWN)
+                .on_hover_text("Expand all sections")
+                .clicked()
+            {
+                for s in sections::SECTIONS {
+                    set_open(&egui_ctx, s, true);
+                }
+            }
+            u.with_layout(Layout::left_to_right(Align::Center), |u| {
+                widgets::search_field(u, &mut query, "Search settings (e.g. fog, msaa, ev)");
+            });
+        });
+    });
+    set_search_text(&egui_ctx, &query);
+    if playing {
+        widgets::hint(
+            u,
+            "Playing: changes affect the running game only and are discarded on Stop.",
+        );
+    }
+    u.add_space(4.0);
+
+    let mut next = current.clone();
+    let sun_before = sun::sun_edit(core.active_world());
+    let mut sun = sun_before.clone();
+    let mut actions: Vec<PanelAction> = Vec::new();
+    let bake = super::lighting_ui::bake_view(core);
+    let mut errors: Vec<String> = Vec::new();
+    let clipboard: Option<String> = egui_ctx.data(|d| d.get_temp(clipboard_id()));
+    let entities: Vec<(ember_runtime::core::EntityId, String)> = Vec::new();
+    let mut fields = FieldCtx {
+        files: &ui.assets.files,
+        dragging_asset: &mut ui.dragging_asset,
+        dragging_entities: &mut ui.hierarchy.dragging,
+        entities: &entities,
+    };
+    let searching = !query.trim().is_empty();
+    let unowned = section::unowned_environment_keys(sections::SECTIONS, &current);
+    let mut other_edit = None;
+    egui::ScrollArea::vertical()
+        .id_salt("scene_settings_scroll")
+        .auto_shrink([false, false])
+        .show(u, |u| {
+            let mut shown = 0;
+            for s in sections::SECTIONS {
+                if !section::matches(s, &query) {
+                    continue;
+                }
+                shown += 1;
+                let mut ctx = SectionCtx {
+                    settings: &mut next,
+                    defaults: &defaults,
+                    fields: &mut fields,
+                    world: core.active_world(),
+                    sun: sun.as_mut(),
+                    actions: &mut actions,
+                    playing,
+                    bake: &bake,
+                    section_enabled: true,
+                };
+                section_card(u, s, &mut ctx, searching, clipboard.as_deref(), &mut errors);
+            }
+            let other_matches = unowned.iter().any(|k| {
+                query
+                    .split_whitespace()
+                    .all(|w| k.to_lowercase().contains(&w.to_lowercase()))
+            });
+            if !unowned.is_empty() && (!searching || other_matches) {
+                shown += 1;
+                other_edit =
+                    other_settings(u, &next, &unowned, &mut fields, searching, &mut errors);
+            }
+            if shown == 0 {
+                widgets::hint(
+                    u,
+                    &format!("No scene setting matches \u{201c}{query}\u{201d}."),
+                );
+            }
+        });
+    if let Some(edited) = other_edit {
+        next.environment = edited.environment;
+    }
+    for e in errors {
+        ui.error(e);
+    }
+
+    // Every write path of the panel (rows, reset, paste, "Other settings")
+    // ends here: refuse values the engine does not support, keeping what
+    // the scene had.
+    if next != current
+        && let Err(e) = next.validate_change(&current)
+    {
+        ui.error(e.to_string());
+        next = current.clone();
+    }
+    let sun_changed = sun != sun_before;
+    if next != current || sun_changed {
+        apply(core, ui, next, sun.filter(|_| sun_changed));
+    }
+    for a in actions {
+        run_action(&egui_ctx, core, ui, a);
+    }
+    let idle =
+        u.ctx().input(|i| !i.pointer.any_down()) && u.ctx().memory(|m| m.focused().is_none());
+    if ui.inspector_world_editing && idle {
+        core.end_edit();
+        ui.inspector_world_editing = false;
+    }
+}
+
+/// Writes edited settings (and an edited sun) into the scene, as one undo
+/// step per gesture; while playing, into the running game only.
+fn apply(core: &mut EditorCore, ui: &mut UiState, next: SceneSettings, sun: Option<sun::SunEdit>) {
+    let result = match &mut core.play {
+        Some(p) => {
+            if next.gravity != p.sim.state.settings.gravity {
+                p.sim.state.physics.set_gravity(next.gravity);
+            }
+            p.sim.state.settings = next;
+            sun.map(|s| sun::apply_sun(&mut p.sim.state.world, &s))
+        }
+        None => {
+            if !ui.inspector_world_editing {
+                core.begin_edit("Scene settings");
+                ui.inspector_world_editing = true;
+            }
+            core.settings = next;
+            core.dirty = true;
+            sun.map(|s| sun::apply_sun(&mut core.world, &s))
+        }
+    };
+    if let Some(Err(e)) = result {
+        ui.error(e);
+    }
+}
+
+fn run_action(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, a: PanelAction) {
+    match a {
+        PanelAction::Command(cmd) => super::commands::run(cmd, ctx, core, ui),
+        PanelAction::CreateSun => {
+            if core.is_playing() {
+                ui.error("Stop the game to add a sun to the scene.");
+            } else {
+                super::commands::create_preset(core, ui, "Directional Light", None);
+            }
+        }
+        PanelAction::Select(id) => {
+            if core.active_world().contains(id) {
+                core.selection.set(Some(id));
+            }
+        }
+    }
+}

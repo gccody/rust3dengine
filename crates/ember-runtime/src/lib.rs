@@ -19,6 +19,7 @@ pub mod bindings_animation;
 pub mod bindings_audio;
 mod bindings_character;
 mod bindings_input;
+mod bindings_lighting;
 pub mod bindings_lookdev;
 mod bindings_nav;
 mod bindings_particles;
@@ -35,6 +36,7 @@ pub mod decals;
 pub mod display;
 pub mod export;
 pub mod export_targets;
+pub mod export_zip;
 pub mod frame_pacing;
 pub mod gamepad;
 pub mod hud;
@@ -52,6 +54,7 @@ pub mod pause_menu;
 pub mod physics_meshes;
 pub mod render;
 pub mod render_effects;
+pub mod render_lighting;
 pub mod scene_manager;
 pub mod scripts;
 pub mod settings;
@@ -65,7 +68,9 @@ pub mod window_settings;
 
 pub use log::{EngineLog, LogEntry, LogLevel};
 pub use messages::MessageStats;
-pub use scripts::{Hook, ScriptDiagnostic, ScriptRuntime, ScriptSeverity, ScriptStats};
+pub use scripts::{
+    Hook, ScriptDiagnostic, ScriptRuntime, ScriptSeverity, ScriptStats, script_diagnostics,
+};
 pub use simulation::{Simulation, active_camera};
 pub use state::{DebugLine, GameState};
 

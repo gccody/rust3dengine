@@ -36,9 +36,18 @@ fn on_update(dt: float) {
     if safe_for > 0.0 {
         safe_for = math.max(safe_for - dt, 0.0)
         // Blink while invulnerable.
-        if self.has_component("mesh_renderer") {
-            self.visible = safe_for <= 0.0 or int(safe_for * 10.0) % 2 == 0
-        }
+        show(self, safe_for <= 0.0 or int(safe_for * 10.0) % 2 == 0)
+    }
+}
+
+// Shows or hides the player's meshes: its own, and those of a character
+// model under it.
+fn show(e: entity, on: bool) {
+    if e.has_component("mesh_renderer") {
+        e.visible = on
+    }
+    for c in e.children() {
+        show(c, on)
     }
 }
 

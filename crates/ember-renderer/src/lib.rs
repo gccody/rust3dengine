@@ -2,7 +2,8 @@
 //!
 //! The wgpu renderer of the Ember engine: physically based forward shading with image based
 //! lighting, directional, point and spot lights (cascaded sun shadows and a budgeted shadow
-//! atlas for local lights), fog, SSAO, MSAA/FXAA, bloom, eye adaptation, ACES/AgX
+//! atlas for local lights), rectangle and disc area lights, baked irradiance volumes (bounce
+//! light), volumetric fog with light shafts, screen-space reflections, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, ACES/AgX
 //! tonemapping with color grading and LUTs, depth of field, box-projected reflection probes,
 //! stylised (toon, rim, outline) materials, soft and lit particle billboards, debug views and
 //! debug lines.
@@ -30,6 +31,8 @@ pub mod gltf_import;
 mod gpu_util;
 mod ibl;
 pub mod image_data;
+pub mod lighting;
+mod lighting_uniforms;
 mod lights;
 pub mod lut;
 pub mod math;
@@ -53,7 +56,10 @@ pub use glam;
 pub use ibl::EnvironmentOptions;
 pub use image_data::ProceduralSky;
 pub use lut::ColorLut;
-pub use renderer::{ImportedModel, ImportedNode, MAX_DECALS, Renderer, srgb_to_linear};
+pub use renderer::{
+    FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming, ImportedModel, ImportedNode,
+    MAX_DECALS, PassTiming, Renderer, srgb_to_linear,
+};
 pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
 /// Re-export of the wgpu version the renderer is built against.
@@ -69,6 +75,11 @@ pub use frame::{
     AlphaMode, CameraDesc, DebugLine, DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawItem,
     FrameDesc, MaterialParams, MeshHandle, PointLightDesc, SamplerOptions, SpotLightDesc,
     TextureFilter, TextureHandle, TextureWrap, UvTransform,
+};
+pub use lighting::{
+    AreaLightDesc, AreaLightShape, BakeProgress, BakeStatus, IrradianceBakeSettings,
+    IrradianceVolumeData, IrradianceVolumeDesc, IrradianceVolumeHandle, LightingQuality,
+    MAX_FOG_TILES, ProbeSh, ScreenSpaceReflectionSettings, VolumetricFogSettings,
 };
 pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
 pub use particles::{MAX_SOFT_DISTANCE, ParticleBatch, ParticleBlendMode, ParticleInstance};

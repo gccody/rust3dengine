@@ -4,8 +4,9 @@
 //! Navigation follows the conventions people bring from other editors:
 //! hold the right mouse button to look around and fly with WASD/QE (scroll
 //! while flying changes speed), middle-drag to pan, Shift+middle-drag or
-//! Alt+left-drag to orbit around the selection (Shift+middle works when the
-//! window manager takes Alt+drag; the middle button can also orbit Blender
+//! Alt+left-drag to orbit around the selection (Alt+middle and Shift+middle
+//! work when the window manager takes Alt+left drag; a hint says so while
+//! Alt is held; the middle button can also orbit Blender
 //! style), scroll to zoom, F to frame; orthographic axis
 //! views, saved views, the ruler, the placement palette and blockout
 //! handles come from [`super::view_tools`], [`super::place_palette`] and
@@ -30,7 +31,7 @@ use super::ui_preview;
 use super::ui_tools;
 use super::view_tools::{self, NavMode, ViewCmd};
 use super::widgets;
-use super::{blockout_handles, icons, place_palette};
+use super::{blockout_handles, icons, modal_transform, place_palette, play_follow};
 use crate::camera::{AxisView, screen_ray, world_to_screen};
 use crate::core::EditorCore;
 use crate::gizmo::{Axis, Gizmo, GizmoBounds, GizmoDrag, GizmoMode, GizmoSpace, Snap};
@@ -225,10 +226,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // previewed in it (see `ui_preview`).
     let area = u.available_rect_before_wrap();
     let area = Rect::from_min_size(area.min, area.size().max(EVec2::splat(16.0)));
-    let toolbar = !(core.is_playing() && ui.view.game_camera);
+    let toolbar = !play_follow::through_game_camera(core, ui);
     let (bar, image) = ui_preview::split_toolbar(area, toolbar);
+    // The placement strip has a band of its own below the image.
+    let band_h = place_palette::strip_height(ui.view_tools.palette_open, core.is_playing())
+        .min((image.height() - 16.0).max(0.0));
+    let band = Rect::from_min_max(egui::pos2(image.min.x, image.max.y - band_h), image.max);
+    let image = Rect::from_min_max(image.min, egui::pos2(image.max.x, image.max.y - band_h));
+    ui.view_tools.place_band = (band_h > 0.0).then_some(band);
     u.painter()
         .rect_filled(bar, CornerRadius::ZERO, PALETTE.bg_panel);
+    if band_h > 0.0 {
+        u.painter()
+            .rect_filled(band, CornerRadius::ZERO, PALETTE.bg_panel);
+    }
     let avail = image.size().max(EVec2::splat(16.0));
     let ppp = u.ctx().pixels_per_point();
     ui.viewport_pixels = (
@@ -286,7 +297,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         overlays(u, core, ui, rect, bar);
         return;
     }
-    if playing && ui.view.game_camera && press_ok && captures_on_press(&ctx, &response) {
+    if play_follow::game_owns_view(core, ui) && press_ok && captures_on_press(&ctx, &response) {
         // The press that hands input over is also the game's first click:
         // forwarding this frame's events lets it press a menu button at
         // once instead of needing a second click.
@@ -309,7 +320,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         )
     });
     let d = Vec2::new(delta.x, delta.y);
-    let navigating_here = response.dragged() || response.hovered();
+    // A modal grab owns the mouse (its right click cancels, not flies).
+    let navigating_here = (response.dragged() || response.hovered())
+        && ui.view_tools.modal.is_none()
+        && !ui.view_tools.modal_release;
     let nav = if navigating_here {
         view_tools::nav_mode(
             ui.prefs.middle_drag,
@@ -329,6 +343,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let flying = nav == NavMode::Fly;
     if nav != NavMode::Orbit {
         ui.view_tools.orbit_pivot = None;
+    }
+    // Alt held without a drag: the window manager may be about to take
+    // Alt+left drag; name the bindings that always work.
+    if modifiers.alt
+        && nav == NavMode::None
+        && response.hovered()
+        && !(primary || secondary || middle)
+    {
+        badge(
+            u.painter(),
+            rect,
+            ui.view.stats,
+            view_tools::ALT_ORBIT_HINT,
+            PALETTE.accent,
+        );
     }
     match nav {
         NavMode::Fly => {
@@ -355,8 +384,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             });
             if fly != Vec3::ZERO {
-                let speed =
-                    6.0 * ui.prefs.camera_speed * dt * if modifiers.shift { 3.0 } else { 1.0 };
+                let speed = view_tools::fly_speed(
+                    ui.prefs.camera_speed,
+                    core.editor_camera.distance,
+                    modifiers.shift,
+                ) * dt;
                 core.editor_camera.fly(fly.normalize(), speed);
             }
             u.ctx().request_repaint();
@@ -434,18 +466,24 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     id,
                     Gizmo::with_space(
                         ui.gizmo_mode,
-                        ui.gizmo_space,
+                        // Lights turn in local space so the pitch ring
+                        // changes elevation alone.
+                        super::inspector_lights::effective_gizmo_space(
+                            core.active_world(),
+                            id,
+                            ui.gizmo_mode,
+                            ui.gizmo_space,
+                        ),
                         g.translation,
                         g.rotation,
                         &cam,
                         size,
                     )
-                    .with_bounds(ui.primary_bounds.map(|(min, max)| {
-                        GizmoBounds {
-                            min,
-                            max,
-                            scale: g.scale,
-                        }
+                    .with_handle_scale(ui.prefs.handle_scale)
+                    .with_bounds(ui.primary_bounds.map(|(min, max)| GizmoBounds {
+                        min,
+                        max,
+                        scale: g.scale,
                     })),
                 )
             })
@@ -460,7 +498,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // like the scene shortcuts: not while typing or another panel has it.
     let scene_keys =
         ctx.memory(|m| m.focused().is_none()) && super::focus::scene_keys_active(&ctx, ui);
-    let tool_busy = if !playing && view_tools::cancel_tools(&ctx, ui) {
+    let tool_busy = if modal_transform::input(&ctx, core, ui, &painter, &cam, size, rect, pointer)
+        || modal_transform::owns_pointer(&ctx, ui)
+        || (!playing && view_tools::cancel_tools(&ctx, ui))
+    {
         true
     } else if ui.view_tools.handle_drag.is_some() {
         blockout_handles::input(
@@ -515,6 +556,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if pressed_now && press_ok && response.hovered() {
         ui.press_axis = ui.hovered_axis;
+        ui.view_tools.press_pos = press_origin.or(pointer);
         // Clicking the scene takes keyboard focus away from text fields and
         // the code editor, so shortcuts and fly keys reach the viewport.
         if let Some(f) = ctx.memory(|m| m.focused()) {
@@ -543,11 +585,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     } else {
         ui.press_axis.or(ui.hovered_axis)
     };
+    // egui reports no drag at all for a press on a handle followed by a
+    // move and the release in one frame (a quick flick on a touchpad).
+    let flick = ui.press_axis.is_some() && ui.drag.is_none() && flicked(&ctx, ui, pointer);
     if press_ok
-        && response.drag_started_by(egui::PointerButton::Primary)
+        && (response.drag_started_by(egui::PointerButton::Primary) || flick)
         && !modifiers.alt
         && !tool_busy
-        && let (Some((pid, g)), Some(axis), Some(p)) = (gizmo, grab_axis, press_origin.or(pointer))
+        && let (Some((pid, g)), Some(axis), Some(p)) = (
+            gizmo,
+            grab_axis,
+            // A flick can press, move and release between two frames: the
+            // drag then starts after the release, from where it was pressed.
+            press_origin.or(ui.view_tools.press_pos).or(pointer),
+        )
     {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
@@ -598,20 +649,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 GizmoMode::Resize => "Resize",
             };
             core.begin_edit(label);
-            if axis == Axis::Center
-                && ui.gizmo_mode == GizmoMode::Translate
-                && !vertex_grab
-                && !ui.prefs.surface_snap
-                && !ui.view_tools.surface_hint_shown
-            {
-                ui.view_tools.surface_hint_shown = true;
-                ui.toast(
-                    ember_runtime::LogLevel::Info,
-                    "Tip: hold S while dragging to drop the selection onto the surface under \
-                     the cursor (the stack button in the toolbar keeps surface snapping on; \
-                     hold V to snap vertex to vertex).",
-                );
-            }
+            ui.view_tools.drag_snap = snap;
             let dragged: Vec<EntityId> = drags.iter().map(|(_, id)| *id).collect();
             if vertex_grab {
                 level_tools::begin_vertex_drag(core, ui, &dragged, &cam, size, lp);
@@ -627,9 +665,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         core.end_edit();
     }
     level_tools::hover_marker(core, ui, &cam, size, pointer.map(to_local), vertex_key);
-    // Apply only while the button is down: on the release frame modifiers
-    // (Ctrl for snapping) may already be up, which would un-snap the result.
-    if primary && let (Some(drags), Some(p)) = (ui.drag.clone(), pointer) {
+    // On the release frame modifiers (Ctrl for snapping) may already be up:
+    // the snapping of the last frame the button was down applies. The
+    // release position still counts, so a quick flick moves the object.
+    let snap = if primary {
+        ui.view_tools.drag_snap = snap;
+        snap
+    } else {
+        ui.view_tools.drag_snap
+    };
+    if let (Some(drags), Some(p)) = (ui.drag.clone(), pointer) {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
         if let Some((first, pid)) = drags.first()
@@ -723,6 +768,30 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if !primary && ui.drag.is_none() {
         ui.press_axis = None;
+    }
+    // The S / V tip shows on the move tool's centre handle until the user
+    // has dropped something with S or V (never after, never as a toast
+    // over other panels).
+    if ui.drag.is_some() && (ui.level.surface_hold || vertex_key) {
+        ui.view_tools.surface_hint_shown = true;
+    }
+    if !flying
+        && ui.drag.is_none()
+        && ui.hovered_axis == Some(Axis::Center)
+        && ui.gizmo_mode == GizmoMode::Translate
+        && !ui.prefs.surface_snap
+        && !ui.view_tools.surface_hint_shown
+    {
+        badge(
+            &painter,
+            rect,
+            ui.view.stats,
+            &format!(
+                "{}  Drag the centre · hold S to drop it onto the surface · hold V to snap vertex to vertex",
+                icons::LIGHTBULB
+            ),
+            PALETTE.accent,
+        );
     }
 
     // ---- Selection: icons, click, box.
@@ -903,6 +972,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.close();
             return;
         }
+        // Labels with their shortcuts ("Paste as Child  Ctrl+Shift+V")
+        // stay on one line on a small screen.
+        m.set_min_width(CONTEXT_MENU_MIN_WIDTH);
+        m.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         // Creating comes first and never parents the new object to what
         // was right-clicked (a child of a scaled floor would take its size
         // and position, and dragging it looked like moving the floor).
@@ -910,13 +983,22 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.menu_button(format!("{}  Create here", icons::PLUS), |m| {
             commands::create_menu_at(m, core, ui, None, at)
         });
+        if let Some(at) = at
+            && Command::PlayFromHere.enabled(core)
+            && m.button(format!("{}  Play from here", icons::PERSON_SIMPLE_RUN))
+                .on_hover_text("Start the game with the player standing on this spot")
+                .clicked()
+        {
+            commands::play_from_spot(core, ui, at.ground);
+            m.close();
+        }
         if let Some(id) = core.selection.primary() {
             m.separator();
             super::hierarchy::context_menu(m, core, ui, id);
         }
     });
 
-    if playing && !ui.game_input && ui.view.game_camera {
+    if playing && !ui.game_input && play_follow::game_owns_view(core, ui) {
         badge(
             &painter,
             rect,
@@ -935,9 +1017,24 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let _ = flying;
 }
 
+/// Was the left button released this frame, after a press on the scene
+/// view (see `ViewToolsState::press_pos`) more than a click's distance
+/// from where it is now? egui reports neither a click nor a drag for such
+/// a flick, so the tools treat it as a whole drag.
+pub fn flicked(ctx: &egui::Context, ui: &UiState, pointer: Option<Pos2>) -> bool {
+    let released = ctx.input(|i| i.pointer.primary_released());
+    match (released, ui.view_tools.press_pos, pointer) {
+        (true, Some(from), Some(to)) => from.distance(to) > 3.0,
+        _ => false,
+    }
+}
+
 /// Width and height kept free for the statistics box in the bottom-left
 /// corner of the scene view (see `stats_overlay`).
-const STATS_BOX: egui::Vec2 = egui::vec2(268.0, 72.0);
+const STATS_BOX: egui::Vec2 = egui::vec2(268.0, 176.0);
+
+/// Least width of the scene view's context menu (points).
+const CONTEXT_MENU_MIN_WIDTH: f32 = 240.0;
 
 /// Where a hint badge of `size` goes: centred along the bottom of the
 /// view, nudged right past the statistics box when that is shown, or
@@ -996,9 +1093,10 @@ fn draw_gizmo(
             .iter()
             .map(|p| Pos2::new(p.x + rect.min.x, p.y + rect.min.y))
             .collect();
+        let hs = g.handle_scale;
         if matches!(h.axis, Axis::Face(_)) {
             painter.rect(
-                Rect::from_center_size(pts[0], EVec2::splat(if hot { 12.0 } else { 9.0 })),
+                Rect::from_center_size(pts[0], EVec2::splat(if hot { 13.0 } else { 10.0 } * hs)),
                 2.0,
                 color,
                 Stroke::new(1.0, Color32::BLACK),
@@ -1010,13 +1108,13 @@ fn draw_gizmo(
             if g.mode == GizmoMode::Translate {
                 painter.circle(
                     pts[0],
-                    6.0,
+                    7.0 * hs,
                     color.gamma_multiply(if hot { 0.9 } else { 0.35 }),
                     Stroke::new(1.5, color),
                 );
             } else {
                 painter.rect_filled(
-                    Rect::from_center_size(pts[0], EVec2::splat(11.0)),
+                    Rect::from_center_size(pts[0], EVec2::splat(11.0 * hs)),
                     2.0,
                     color,
                 );
@@ -1157,7 +1255,7 @@ fn box_select(
 fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar: Rect) {
     let ctx = u.ctx().clone();
     // Looking through the game camera: the game's own HUD owns the view.
-    if core.is_playing() && ui.view.game_camera {
+    if play_follow::through_game_camera(core, ui) {
         stats_overlay(&ctx, core, ui, rect);
         return;
     }
@@ -1193,11 +1291,21 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                         GizmoSpace::Local => (icons::CUBE, "Local space"),
                     };
                     let keys = Command::ToggleSpace.shortcut_text(&ctx);
-                    let tip = if keys.is_empty() {
+                    let mut tip = if keys.is_empty() {
                         space.to_owned()
                     } else {
                         format!("{space} ({keys} to toggle)")
                     };
+                    if ui.gizmo_mode == GizmoMode::Rotate
+                        && ui.gizmo_space == GizmoSpace::World
+                        && core.selection.primary().is_some_and(|id| {
+                            super::inspector_lights::is_aimed_light(&core.world, id)
+                        })
+                    {
+                        tip.push_str(
+                            "\nLights always rotate in local space, so the red ring changes only their elevation.",
+                        );
+                    }
                     if widgets::icon_toggle(a, ui.gizmo_space == GizmoSpace::Local, icon, &tip)
                         .clicked()
                     {
@@ -1312,61 +1420,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                 a.horizontal(|a| {
                     view_tools::view_picker(a, core, ui);
                     a.menu_button(RichText::new(format!("{}  View", icons::EYE)), |m| {
-                        m.checkbox(&mut ui.view.grid, "Grid");
-                        m.checkbox(&mut ui.view.icons, "Light, camera and sound icons");
-                        m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
-                        m.checkbox(&mut ui.view.stats, "Statistics");
-                        m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
-                        m.checkbox(
-                            &mut ui.view.fade_game_ui,
-                            "Fade game UI while editing 3D objects",
-                        );
-                        m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
-                        m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
-                        view_tools::view_menu_rows(m, core, ui);
-                        m.separator();
-                        m.label(
-                            RichText::new("Render mode")
-                                .small()
-                                .color(PALETTE.text_faint),
-                        );
-                        for (i, v) in ember_runtime::renderer::DebugView::ALL.iter().enumerate() {
-                            let selected = usize::from(ui.view.debug_view) == i;
-                            if m.add(egui::Button::new(debug_view_label(*v)).selected(selected))
-                                .clicked()
-                            {
-                                ui.view.debug_view = i as u8;
-                                m.close();
-                            }
-                        }
-                        m.separator();
-                        m.label(RichText::new("Camera").small().color(PALETTE.text_faint));
-                        let mut changed = false;
-                        changed |= widgets::f32_row(
-                            m,
-                            "Fly speed",
-                            &mut ui.prefs.camera_speed,
-                            0.05,
-                            0.05..=50.0,
-                        );
-                        changed |= widgets::f32_row(
-                            m,
-                            "Look sensitivity",
-                            &mut ui.prefs.look_sensitivity,
-                            0.05,
-                            0.1..=5.0,
-                        );
-                        changed |= widgets::bool_row(m, "Invert Y", &mut ui.prefs.invert_y);
-                        changed |= widgets::f32_row(
-                            m,
-                            "Field of view",
-                            &mut core.editor_camera.fov_y_degrees,
-                            0.5,
-                            20.0..=120.0,
-                        );
-                        if changed {
-                            ui.prefs_dirty = true;
-                        }
+                        super::view_menu::contents(m, core, ui);
                     });
                     let game_ui_tip = "Game UI preview: show the scene's menus and HUD in the \
                         view (they fade while a 3D object is selected; see View)";
@@ -1386,10 +1440,17 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
             });
         });
     super::focus::record_scene_overlay(ui, overlay.response.layer_id);
-    // Orientation widget (click an axis to look along it).
-    let center = egui::pos2(rect.max.x - 52.0, rect.min.y + 52.0);
-    orientation_widget(u, core, ui, center);
-    place_palette::strip(&ctx, core, ui, rect);
+    // Orientation widget (click an axis to look along it): smaller in a
+    // small view, and hidden by View › Orientation widget.
+    if ui.view.orientation {
+        let radius = orientation_radius(rect);
+        let center = egui::pos2(rect.max.x - radius - 22.0, rect.min.y + radius + 22.0);
+        orientation_widget(u, core, ui, center, radius);
+    }
+    super::mini_inspector::show(&ctx, core, ui, rect);
+    if let Some(band) = ui.view_tools.place_band {
+        place_palette::strip(&ctx, core, ui, band);
+    }
     stats_overlay(&ctx, core, ui, rect);
 }
 
@@ -1419,20 +1480,72 @@ fn snap_step_field(a: &mut Ui, ui: &mut UiState) {
     }
 }
 
+/// "12.3k" style counts for the statistics overlay.
+pub fn compact_count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+/// The GPU timing the viewport renderer runs with: on while the statistics
+/// overlay is shown, off otherwise (timestamps, readbacks and polls every
+/// frame are only worth it when someone reads them).
+pub fn stats_timing(overlay: bool) -> ember_runtime::renderer::GpuTiming {
+    if overlay {
+        ember_runtime::renderer::GpuTiming::On
+    } else {
+        ember_runtime::renderer::GpuTiming::Off
+    }
+}
+
+/// The text of the statistics overlay: frame time and its parts, what the
+/// renderer drew (draw calls, triangles) and GPU time per pass group.
+pub fn stats_text(
+    frame_ms: f32,
+    parts: [f32; 3],
+    entities: usize,
+    selected: usize,
+    render: Option<&ember_runtime::renderer::FrameStats>,
+) -> String {
+    let [ui_ms, scene_ms, present_ms] = parts;
+    let fps = if frame_ms > 0.0 {
+        1000.0 / frame_ms
+    } else {
+        0.0
+    };
+    let mut text = format!(
+        "{frame_ms:.1} ms  ({fps:.0} fps)\nUI {ui_ms:.1} · scene {scene_ms:.1} · present {present_ms:.1}\n{entities} entities · {selected} selected"
+    );
+    if let Some(r) = render {
+        text.push_str(&format!(
+            "\n{} draw calls · {} triangles",
+            r.draw_calls,
+            compact_count(r.triangles)
+        ));
+        match (&r.gpu_passes, r.gpu_total_ms()) {
+            (Some(passes), Some(total)) => {
+                text.push_str(&format!("\nGPU {total:.2} ms"));
+                for p in passes {
+                    text.push_str(&format!("\n  {:<28}{:>6.2}", p.name, p.ms));
+                }
+            }
+            _ => text.push_str("\nGPU pass timing: not supported by this GPU"),
+        }
+    }
+    text
+}
+
 fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rect) {
     if ui.view.stats {
         let world = core.active_world();
-        let [ui_ms, scene_ms, present_ms] = ui.frame_parts;
-        let text = format!(
-            "{:.1} ms  ({:.0} fps)\nUI {ui_ms:.1} · scene {scene_ms:.1} · present {present_ms:.1}\n{} entities\n{} selected",
+        let text = stats_text(
             ui.frame_ms,
-            if ui.frame_ms > 0.0 {
-                1000.0 / ui.frame_ms
-            } else {
-                0.0
-            },
+            ui.frame_parts,
             world.len(),
-            core.selection.len()
+            core.selection.len(),
+            ui.render_stats.as_ref(),
         );
         egui::Area::new(egui::Id::unique("viewport_stats"))
             .order(egui::Order::Middle)
@@ -1474,8 +1587,23 @@ pub(super) fn overlay_frame() -> egui::Frame {
 /// side in an orthographic view (the camera ends up on the clicked axis'
 /// side), click the centre to switch between perspective and
 /// orthographic.
-fn orientation_widget(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, center: Pos2) {
-    let radius = 30.0;
+/// Radius of the orientation widget in a view of `rect`: 30 points, 20 in
+/// a laptop-sized view.
+pub fn orientation_radius(rect: Rect) -> f32 {
+    if rect.width() < 1100.0 || rect.height() < 600.0 {
+        20.0
+    } else {
+        30.0
+    }
+}
+
+fn orientation_widget(
+    u: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    center: Pos2,
+    radius: f32,
+) {
     let rot = core.editor_camera.rotation().inverse();
     // Painted in the view's own layer (like its hit areas), so floating
     // windows such as the documentation viewer cover it.
@@ -1499,7 +1627,7 @@ fn orientation_widget(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, cente
         if positive {
             painter.line_segment([center, p], Stroke::new(2.0, color));
         }
-        let r = if positive { 8.0 } else { 6.0 };
+        let r = if positive { 8.0 } else { 6.0 } * (radius / 30.0).max(0.8);
         let hit = Rect::from_center_size(p, EVec2::splat(r * 2.0));
         let resp = u.interact(
             hit,
@@ -1572,8 +1700,7 @@ pub fn overlay_lines(
     bounds: &dyn Fn(EntityId) -> Option<(Vec3, Vec3)>,
 ) -> Vec<DebugLine> {
     let mut lines = Vec::new();
-    let playing = core.is_playing();
-    let game_view = playing && ui.view.game_camera;
+    let game_view = play_follow::through_game_camera(core, ui);
     if ui.view.grid && !game_view {
         view_tools::grid_lines(
             &mut lines,
@@ -1687,8 +1814,13 @@ pub fn overlay_lines(
             );
         }
         let scale = g.to_transform().scale;
-        for (min, max, color) in super::render_tools::volume_boxes(world, id, scale) {
-            box_lines(&mut lines, m, min, max, color);
+        for b in super::render_tools::volume_boxes(world, id, scale)
+            .into_iter()
+            .chain(super::lighting_ui::helper_boxes(world, id, scale))
+        {
+            for (p, q) in super::render_tools::box_segments(m, b.min, b.max, b.dashed) {
+                lines.push(line(p, q, b.color));
+            }
         }
     }
     lines
@@ -1879,6 +2011,13 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_timing_runs_only_while_the_overlay_shows() {
+        use ember_runtime::renderer::GpuTiming;
+        assert_eq!(stats_timing(true), GpuTiming::On);
+        assert_eq!(stats_timing(false), GpuTiming::Off);
+    }
+
     #[test]
     fn hint_badges_keep_clear_of_the_statistics_box() {
         let view = Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1000.0, 500.0));

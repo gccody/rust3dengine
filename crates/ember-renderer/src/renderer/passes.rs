@@ -2,8 +2,9 @@
 //! budget, uniform uploads) and the encoding of every pass.
 //!
 //! Pass order: sun cascades and the local-light shadow atlas, depth/normal prepass (MSAA
-//! resolve), SSAO with a separable bilateral blur, forward PBR + outlines + sky +
-//! transparents (or the overdraw view), particles (single sample, read-only depth), eye
+//! resolve), SSAO with a separable bilateral blur, linear depth and volumetric fog (when
+//! screen effects are on), forward PBR + outlines + sky + fog composite + transparents (or
+//! the overdraw view), particles (read-only depth), the reflection history, eye
 //! adaptation, bloom, depth of field, tonemap/grading (+ FXAA), wireframe overlay and debug
 //! lines.
 
@@ -11,6 +12,7 @@ use std::sync::mpsc;
 
 use glam::{Mat3, Mat4, Vec3};
 
+use super::screen_fx::{FxCamera, FxPlan};
 use super::{
     DeformCapacity, GpuDeform, MAX_DRAW_JOINTS, MAX_MORPH_WEIGHT, Renderer, Scratch,
     TILE_VIEW_SLOT, ViewBuffers,
@@ -62,7 +64,25 @@ impl Renderer {
         let mut scratch = std::mem::take(&mut self.scratch);
         let plan = self.prepare_frame(ctx, frame, format, (width, height), samples, &mut scratch);
         self.ensure_lighting_groups(device);
+        // Statistics (probe captures are not the user's frame).
+        if !self.capturing {
+            self.sync_gpu_timer(ctx);
+        }
+        let timed = !self.capturing
+            && self.gpu_timer.as_mut().is_some_and(|t| {
+                t.collect(ctx);
+                t.begin(encoder)
+            });
+        if !self.capturing {
+            self.draw_counter.reset();
+        }
         self.encode_passes(encoder, &plan, &scratch, target);
+        if timed && let Some(t) = &mut self.gpu_timer {
+            t.end(encoder);
+        }
+        if !self.capturing {
+            self.last_counts = self.draw_counter.get();
+        }
         self.scratch = scratch;
         self.frame_index = self.frame_index.wrapping_add(1);
     }
@@ -229,6 +249,19 @@ impl Renderer {
         let post = self.upload_post_params(ctx, frame, &view);
         let dof_active = self.upload_dof(ctx, frame, &view);
         self.prepare_probes(ctx, frame, view.position, &view.frustum);
+        self.prepare_gi(ctx, frame, view.position, &view.frustum);
+        self.prepare_area_lights(ctx, frame, view.position, &view.frustum);
+        let fx = self.prepare_screen_fx(
+            ctx,
+            frame,
+            &FxCamera {
+                view: view.view,
+                proj: view.proj,
+                width: view.width,
+                height: view.height,
+            },
+            samples,
+        );
         let forward = -Vec3::new(view.view.x_axis.z, view.view.y_axis.z, view.view.z_axis.z);
         self.prepare_particles(
             ctx,
@@ -249,6 +282,7 @@ impl Renderer {
             transparent_batches,
             outline_batches,
             dof_active,
+            fx,
             cascade_batches,
             tile_batches,
             tile_viewports: local.views.iter().map(|v| v.viewport).collect(),
@@ -458,7 +492,8 @@ impl Renderer {
                 scratch.draws[draw_index as usize].alpha[2] = 1.0;
             }
             let sort = SortItem {
-                double_sided: item.material.double_sided || mixed_mirror,
+                // Irradiance bakes see back faces (to flag them) and so render both sides.
+                double_sided: item.material.double_sided || mixed_mirror || self.gi.is_capturing(),
                 mirrored: model_mirrored != (joint_signs.1 && !joint_signs.0),
                 masked,
                 deformed,
@@ -1042,10 +1077,23 @@ impl Renderer {
         target: &wgpu::TextureView,
     ) {
         let targets = self.targets.as_ref().expect("targets created");
+        // GPU timing marks the end of each group of `stats::GPU_PASS_GROUPS`.
+        let mark = |encoder: &mut wgpu::CommandEncoder, group: usize| {
+            if let (false, Some(t)) = (self.capturing, &self.gpu_timer) {
+                t.mark(encoder, group);
+            }
+        };
         self.encode_shadows(encoder, plan, scratch);
+        mark(encoder, 0);
         self.encode_prepass(encoder, plan, scratch, targets);
         self.encode_decals(encoder);
+        mark(encoder, 1);
         self.encode_ssao(encoder, plan, targets);
+        mark(encoder, 2);
+        // The fog's compute passes count towards the forward group's GPU time.
+        if let Some(lighting_group) = &self.lighting_group {
+            self.encode_fx_pre(encoder, &plan.fx, targets, lighting_group);
+        }
         let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
         self.encode_forward(encoder, plan, scratch, targets, particles);
         // With MSAA the hulls are only in the multisampled depth: resolve it again so soft
@@ -1055,9 +1103,12 @@ impl Renderer {
         {
             Self::encode_depth_resolve(&self.pipelines.resolve, encoder, targets, ms);
         }
+        mark(encoder, 3);
         if particles {
             self.encode_particles(encoder, targets);
         }
+        self.encode_ssr_history(encoder, &plan.fx, targets);
+        mark(encoder, 4);
         if plan.auto_exposure {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("eye adaptation"),
@@ -1092,7 +1143,9 @@ impl Renderer {
                 clear,
             );
         }
+        mark(encoder, 5);
         self.encode_output(encoder, plan, targets, target);
+        mark(encoder, 6);
     }
 
     /// Particle billboards over the resolved HDR image, depth tested against the scene
@@ -1512,6 +1565,10 @@ impl Renderer {
             pass.set_bind_group(1, sky_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        // Volumetric fog over the opaque scene and the sky (transparents fog themselves).
+        if self.draw_fog_composite(&mut pass, &plan.fx, targets, plan.samples) {
+            pass.set_bind_group(0, &self.view_group, &[0]);
+        }
         // Alpha-blended surfaces last, back to front over the opaque scene and the sky.
         let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
@@ -1686,6 +1743,9 @@ impl Renderer {
             0,
             batch.first..batch.first + batch.count,
         );
+        if !self.capturing {
+            self.draw_counter.add(mesh.index_count, batch.count);
+        }
     }
 
     /// Draws a batch's wireframe edge list (skipped until the edge list exists).
@@ -1743,6 +1803,8 @@ struct FramePlan {
     /// Pixel viewport `(x, y, size)` of each tile.
     tile_viewports: Vec<(u32, u32, u32)>,
     ssao_enabled: bool,
+    /// Screen-space reflections and volumetric fog of the frame.
+    fx: FxPlan,
     bloom_active: bool,
     auto_exposure: bool,
     show_skybox: bool,

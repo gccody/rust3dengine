@@ -654,9 +654,15 @@ fn animation_import_preview_and_state() {
     assert_eq!(core.history.undo_len(), depth + 1);
     core.undo().unwrap();
     assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);
+    let depth = core.history.undo_len();
     core.preview_animation(root, Some("bend"), 0.5).unwrap();
     core.preview_animation(root, None, 0.0).unwrap();
     assert_eq!(*core.world.get::<Transform>(bone1).unwrap(), rest);
+    assert_eq!(
+        core.history.undo_len(),
+        depth,
+        "back to the rest pose after a scrub leaves no undo step"
+    );
 
     // Bad input is an error, never a panic.
     assert!(core.preview_animation(root, Some("nope"), 0.0).is_err());

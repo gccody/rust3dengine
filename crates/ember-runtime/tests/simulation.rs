@@ -263,6 +263,51 @@ fn runtime_errors_are_logged_once_and_game_continues() {
 }
 
 #[test]
+fn an_error_with_changing_values_is_reported_every_few_seconds() {
+    // The index grows every frame, so no two messages are identical: before
+    // this was throttled it logged one error per frame (a console flood).
+    let bad = "var t: int = 0
+fn on_update(dt: float) {
+    t += 1
+    let arr = [1, 2]
+    let bad = arr[t]
+}
+";
+    let other = "var t: int = 0
+fn on_update(dt: float) {
+    t += 1
+    if t == 30 {
+        let m = {\"a\": 1}
+        let x = m[\"zz\"]
+    }
+}
+";
+    let scene = scene_with(|w| {
+        scripted(w, "Bad", "bad.spk");
+        scripted(w, "Bad2", "bad.spk");
+        scripted(w, "Other", "other.spk");
+    });
+    let mut s = sim(&scene, &[("bad.spk", bad), ("other.spk", other)]);
+    // Five seconds of play.
+    s.step_frames(300, DT);
+    let errs = errors(&s);
+    let bad_errs: Vec<&String> = errs.iter().filter(|e| e.contains("out of")).collect();
+    // Per entity: the first error, then one every 2 s (at 2 s and 4 s).
+    assert_eq!(bad_errs.len(), 6, "{errs:#?}");
+    assert!(
+        bad_errs[2].contains("similar errors skipped"),
+        "the skipped count is reported: {}",
+        bad_errs[2]
+    );
+    assert!(
+        bad_errs.iter().all(|e| e.contains("bad.spk:5:")),
+        "{errs:#?}"
+    );
+    // A different error is reported right away.
+    assert_eq!(errs.iter().filter(|e| e.contains("zz")).count(), 1);
+}
+
+#[test]
 fn infinite_loops_hit_the_instruction_budget() {
     let src = "fn on_update(dt: float) { while true { } }";
     let scene = scene_with(|w| {
@@ -566,4 +611,80 @@ fn script_stats_count_calls_and_instructions() {
     assert!(sim.scripts().stats().is_empty());
     sim.step_frames(1, DT);
     assert_eq!(sim.scripts().stats()["scripts/loop.spk"].calls, 2);
+}
+
+#[test]
+fn an_entity_failing_in_two_hooks_is_throttled_for_each() {
+    // Two hooks of one entity fail every frame with changing values.
+    let bad = "var t: int = 0
+fn on_update(dt: float) {
+    t += 1
+    let arr = [1, 2]
+    let bad = arr[t]
+}
+fn on_late_update(dt: float) {
+    let m = [1]
+    let bad2 = m[t + 5]
+}
+";
+    let scene = scene_with(|w| {
+        scripted(w, "Bad", "bad.spk");
+    });
+    let mut s = sim(&scene, &[("bad.spk", bad)]);
+    s.step_frames(300, DT);
+    let errs = errors(&s);
+    // Each hook's error at 0, 2 and 4 seconds: six lines, not 600.
+    assert_eq!(errs.len(), 6, "{errs:#?}");
+    assert_eq!(
+        errs.iter()
+            .filter(|e| e.contains("similar errors skipped"))
+            .count(),
+        4,
+        "{errs:#?}"
+    );
+}
+
+#[test]
+fn a_forgotten_error_kind_reports_what_it_held_back() {
+    // One failing line for nine frames, then eight other failing lines:
+    // the first kind is forgotten and its skipped count is reported.
+    let bad = "var t: int = 0
+fn on_update(dt: float) {
+    t += 1
+    let a = [1]
+    if t < 10 {
+        let x = a[t]
+    } else if t == 10 {
+        let x0 = a[t]
+    } else if t == 11 {
+        let x1 = a[t]
+    } else if t == 12 {
+        let x2 = a[t]
+    } else if t == 13 {
+        let x3 = a[t]
+    } else if t == 14 {
+        let x4 = a[t]
+    } else if t == 15 {
+        let x5 = a[t]
+    } else if t == 16 {
+        let x6 = a[t]
+    } else if t == 17 {
+        let x7 = a[t]
+    }
+}
+";
+    let scene = scene_with(|w| {
+        scripted(w, "Bad", "bad.spk");
+    });
+    let mut s = sim(&scene, &[("bad.spk", bad)]);
+    s.step_frames(20, DT);
+    let errs = errors(&s);
+    let note = ember_runtime::log::skipped_note(8);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains(&note) && e.contains("index 1 ")),
+        "{errs:#?}"
+    );
+    // The first line, the eight others, and the note.
+    assert_eq!(errs.len(), 10, "{errs:#?}");
 }

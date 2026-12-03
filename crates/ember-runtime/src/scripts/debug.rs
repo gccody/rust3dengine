@@ -481,21 +481,31 @@ impl ScriptRuntime {
         })
     }
 
-    /// Evaluates a watch expression ([`spark::debug::eval_watch`]) in frame
-    /// `frame` of the paused call.
+    /// Evaluates a watch expression ([`spark::watch`]) in frame `frame` of
+    /// the paused call. Entity properties (`other.name`, `self.position`)
+    /// are read through their registered getters, which only read the
+    /// game state.
     ///
     /// # Errors
     /// Fails when nothing is paused or the expression cannot be evaluated.
     pub fn debug_watch(
         &self,
-        state: &GameState,
+        state: &mut GameState,
         frame: usize,
         expr: &str,
     ) -> Result<DebugVar, String> {
-        let value = self
-            .paused_instance(state)?
-            .eval_watch(&self.vm, Some(frame), expr)?;
-        Ok(VarNode::build(expr.trim(), None, &value).into())
+        self.paused_instance(state)?;
+        // The getters take the whole state; the paused instance is set
+        // aside meanwhile and always put back.
+        let Some((id, instance)) = state.parked.take() else {
+            return Err("no script is paused".to_string());
+        };
+        let registry = &self.registry;
+        let result = instance.eval_watch_with(&self.vm, Some(frame), expr, &mut |v, name| {
+            registry.read_property(state, v, name)
+        });
+        state.parked = Some((id, instance));
+        Ok(VarNode::build(expr.trim(), None, &result?).into())
     }
 
     fn paused_instance<'a>(&self, state: &'a GameState) -> Result<&'a Instance<GameState>, String> {

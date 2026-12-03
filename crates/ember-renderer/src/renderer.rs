@@ -12,11 +12,19 @@ mod custom;
 mod decals;
 pub(crate) use decals::DECAL_BINDING;
 pub use decals::MAX_DECALS;
+mod gi;
 mod particles;
 mod passes;
 mod probes;
+mod screen_fx;
+mod stats;
 mod trails;
 mod wire;
+
+pub use stats::{FrameStats, GPU_PASS_GROUPS, GpuTiming, PassTiming};
+
+/// Device features the renderer uses for GPU pass timing when the adapter has them.
+pub(crate) const TIMING_FEATURES: wgpu::Features = stats::GpuTimer::FEATURES;
 
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -423,7 +431,26 @@ pub struct Renderer {
     capturing: bool,
     /// Projected decals: pipeline, screen buffer and this frame's draws.
     decals: decals::DecalPass,
+    /// Irradiance volumes and the irradiance bake.
+    gi: gi::GiState,
+    /// Screen-space reflections, volumetric fog and area lights.
+    fx: screen_fx::ScreenFxState,
+    /// Draw calls and triangles of the frame being encoded.
+    draw_counter: stats::DrawCounter,
+    /// Draw calls and triangles of the last finished frame.
+    last_counts: (u32, u64),
+    /// GPU pass timing (`None` while timing is off or unsupported).
+    gpu_timer: Option<stats::GpuTimer>,
+    /// The timing the owner asked for ([`Renderer::set_gpu_timing`]).
+    gpu_timing: GpuTiming,
+    /// Frames left of a one-off timing request
+    /// ([`Renderer::request_gpu_timing`]).
+    timing_lease: u32,
 }
+
+/// Frames [`Renderer::request_gpu_timing`] keeps timing on for (about two
+/// seconds at 60 frames per second).
+pub const GPU_TIMING_LEASE_FRAMES: u32 = 120;
 
 /// The loaded color LUT.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -609,6 +636,13 @@ impl Renderer {
             probe_atlas: probes::ProbeAtlas::placeholder(device),
             capturing: false,
             decals: decals::DecalPass::new(device, &pipelines.view_layout),
+            gi: gi::GiState::new(device),
+            fx: screen_fx::ScreenFxState::new(device),
+            draw_counter: stats::DrawCounter::default(),
+            last_counts: (0, 0),
+            gpu_timer: None,
+            gpu_timing: GpuTiming::Off,
+            timing_lease: 0,
             pipelines: {
                 // Pre-create the pipelines for the primary output and readback formats.
                 pipelines.output(device, output_format);
@@ -1174,6 +1208,76 @@ impl Renderer {
             });
         self.encode_frame(ctx, &mut encoder, frame, target, format, width, height);
         ctx.queue.submit([encoder.finish()]);
+        self.after_submit();
+    }
+
+    /// What the last rendered frame cost: draw calls, triangles and (while
+    /// GPU timing is on and the GPU supports timestamp queries) GPU time per
+    /// pass group of a recent frame. Probe captures are not counted.
+    pub fn frame_stats(&self) -> FrameStats {
+        FrameStats {
+            draw_calls: self.last_counts.0,
+            triangles: self.last_counts.1,
+            gpu_passes: self.gpu_timer.as_ref().and_then(stats::GpuTimer::latest),
+        }
+    }
+
+    /// Turns GPU pass timing on or off from the next frame. It is off by
+    /// default: timing writes timestamps, maps a readback buffer and polls
+    /// the device every frame, which only a statistics display needs.
+    pub fn set_gpu_timing(&mut self, timing: GpuTiming) {
+        self.gpu_timing = timing;
+    }
+
+    /// The timing set with [`Self::set_gpu_timing`].
+    pub fn gpu_timing(&self) -> GpuTiming {
+        self.gpu_timing
+    }
+
+    /// Keeps GPU timing on for the next [`GPU_TIMING_LEASE_FRAMES`] frames
+    /// (for one-off requests such as an RPC call), whatever
+    /// [`Self::set_gpu_timing`] says.
+    pub fn request_gpu_timing(&mut self) {
+        self.timing_lease = GPU_TIMING_LEASE_FRAMES;
+    }
+
+    /// Whether GPU timing is measuring now (asked for, and the device can).
+    pub fn gpu_timing_active(&self) -> bool {
+        self.gpu_timer.is_some()
+    }
+
+    /// Creates or drops the GPU timer to match what was asked for. Called
+    /// once per (non-capture) frame.
+    fn sync_gpu_timer(&mut self, ctx: &GpuContext) {
+        let wanted = match (self.gpu_timing, self.timing_lease) {
+            (GpuTiming::Off, 0) => GpuTiming::Off,
+            (GpuTiming::Off, _) => GpuTiming::On,
+            (t, _) => t,
+        };
+        self.timing_lease = self.timing_lease.saturating_sub(1);
+        if wanted == GpuTiming::Off {
+            self.gpu_timer = None;
+            return;
+        }
+        let markers = wanted == GpuTiming::PassMarkers
+            || !ctx
+                .device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let matches = self
+            .gpu_timer
+            .as_ref()
+            .is_some_and(|t| t.uses_markers() == markers);
+        if !matches {
+            self.gpu_timer = stats::GpuTimer::new(ctx, wanted);
+        }
+    }
+
+    /// Hands a submitted frame's timing buffers to the GPU for readback.
+    fn after_submit(&mut self) {
+        if let Some(t) = &mut self.gpu_timer {
+            t.after_submit();
+        }
     }
 
     /// Renders offscreen and reads the result back as tightly packed sRGB-encoded RGBA8
@@ -1224,6 +1328,25 @@ impl Renderer {
             self.readback = Some(Readback::new(&ctx.device, width, height));
         }
         let readback = self.readback.take().expect("readback target created above");
+        if self.ssr_needs_history(frame, width, height) {
+            // Screen-space reflections read the previous frame: a single image renders
+            // one first so they are in it.
+            let mut encoder = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ember readback history frame"),
+                });
+            self.encode_frame(
+                ctx,
+                &mut encoder,
+                frame,
+                &readback.view,
+                Readback::FORMAT,
+                width,
+                height,
+            );
+            ctx.queue.submit([encoder.finish()]);
+        }
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1258,6 +1381,7 @@ impl Renderer {
             },
         );
         ctx.queue.submit([encoder.finish()]);
+        self.after_submit();
         let result = Self::read_buffer(ctx, &readback);
         self.readback = Some(readback);
         result
@@ -1465,6 +1589,23 @@ impl Renderer {
                     self.probes_buffer.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&self.probe_atlas.specular_view),
                     wgpu::BindingResource::TextureView(&self.probe_atlas.irradiance_view),
+                    self.gi.uniform.as_entire_binding(),
+                    self.gi.probe_binding().as_entire_binding(),
+                    self.fx.uniform.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(self.fx.volume_view()),
+                    targets
+                        .fx
+                        .as_ref()
+                        .map_or(&self.fx.placeholder_depth, |f| &f.linear_depth)
+                        .as_entire_binding(),
+                    wgpu::BindingResource::TextureView(
+                        targets
+                            .fx
+                            .as_ref()
+                            .and_then(|f| f.history.as_ref())
+                            .map_or(&self.black_view, |h| &h.view),
+                    ),
+                    self.fx.area.as_entire_binding(),
                 ],
                 &[(
                     DECAL_BINDING,

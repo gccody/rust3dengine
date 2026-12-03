@@ -350,6 +350,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         trail_batches: &[],
         trail_strips: &[],
         trail_points: &[],
+        irradiance_volumes: &[],
+        area_lights: &[],
     };
     let start = std::time::Instant::now();
     let pixels = renderer.render_to_rgba(&ctx, &frame, width, height)?;

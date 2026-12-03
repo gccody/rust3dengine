@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use super::level::subtree_corners;
 use super::{EditorCore, EditorError, EditorResult, SurfaceHit, invalid};
 use crate::camera::{AxisView, CameraBookmark, world_to_screen};
-use crate::snapping::{snap_on_surface, surface_placement};
+use crate::snapping::snap_on_surface;
 
 /// Number of bookmark slots (keys 1..9).
 pub const BOOKMARK_SLOTS: usize = 9;
@@ -511,12 +511,7 @@ impl EditorCore {
         point: Vec3,
         normal: Vec3,
     ) -> EditorResult<EntityId> {
-        if !point.is_finite() || !normal.is_finite() {
-            return Err(invalid("the placement point and normal must be finite"));
-        }
-        let (path, start, points) = self.prefab_points(path)?;
-        let (pos, _) = surface_placement(point, normal, start.rotation, false, &points);
-        self.instantiate_prefab_named(&path, None, Some(pos), true)
+        self.place_prefab_in(path, point, normal, 0.0, super::placement::Nest::ROOT)
     }
 
     /// The bounding box of a prefab's geometry around its root pivot (in
@@ -540,7 +535,10 @@ impl EditorCore {
     /// A prefab measured in a scratch world: its normalized path, the
     /// root's saved transform and its geometry's corner points around the
     /// root pivot.
-    fn prefab_points(&mut self, path: &str) -> EditorResult<(String, Transform, Vec<Vec3>)> {
+    pub(crate) fn prefab_points(
+        &mut self,
+        path: &str,
+    ) -> EditorResult<(String, Transform, Vec<Vec3>)> {
         let path = ember_runtime::core::assets::normalize_path(path)
             .map_err(|e| invalid(e.to_string()))?;
         if !self.assets.exists(&path) {

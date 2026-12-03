@@ -365,19 +365,13 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                 d.files.remove(i);
             }
             u.separator();
-            widgets::row_with_tip(
+            super::dialogs::folder_row(
                 u,
                 "Into folder",
-                Some(
-                    "Project folder to copy into. Empty: a folder per type (assets/models, assets/textures, …).",
-                ),
-                |u| {
-                    u.add(
-                        egui::TextEdit::singleline(&mut d.dest_dir)
-                            .hint_text("automatic")
-                            .desired_width(f32::INFINITY),
-                    )
-                },
+                "Project folder to copy into. Empty: a folder per type (assets/models, assets/materials, assets/textures, …).",
+                &mut d.dest_dir,
+                "a folder per type",
+                || core.asset_dirs(),
             );
             if d.has_models() {
                 u.label(

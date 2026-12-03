@@ -46,6 +46,8 @@
 //! * [`decal`] — projected box decals.
 //! * [`material_shader`] — references to custom material shaders and their
 //!   parameter values.
+//! * [`lighting`] — baked irradiance volumes, area lights, volumetric fog and
+//!   screen-space reflection settings.
 
 pub mod actions;
 pub mod activation;
@@ -56,17 +58,20 @@ pub mod blockout;
 pub mod compact;
 pub mod components;
 pub mod decal;
+pub mod finite;
 pub mod fsutil;
 pub mod hierarchy;
 pub mod id;
 pub mod import_settings;
 pub mod input;
 pub mod input_labels;
+pub mod lighting;
 pub mod lod;
 pub mod lookdev;
 pub mod material_shader;
 pub mod navigation;
 pub mod pak;
+pub mod particle_presets;
 pub mod particles;
 pub mod persistent;
 pub mod physics;
@@ -93,6 +98,7 @@ pub use lookdev::SpotLight;
 pub use navigation::{
     NavAgent, NavArea, NavGeometrySource, NavLink, NavMeshSurface, NavObstacle, NavObstacleShape,
 };
+pub use particle_presets::EffectPreset;
 pub use particles::{
     CurveInterpolation, EmitterShape, Flipbook, FloatRange, MeshParticleAlign, ParticleBlend,
     ParticleBurst, ParticleCurve, ParticleEmitter, ParticleGradient, ParticleMesh, ParticleTrails,

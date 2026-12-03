@@ -1,0 +1,453 @@
+//! End-to-end tests of the look-development panels (Scene Settings, light
+//! and particle colour fields, layout stability) driven through the whole
+//! editor layout with real egui input (see [`super::harness`]).
+
+use egui::{Event, Key, Modifiers, Pos2, Rect};
+use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::particles::ParticleEmitter;
+use ember_runtime::core::render_features::PostProcessVolume;
+use ember_runtime::core::{DirectionalLight, EntityId, PointLight};
+
+use super::harness::Harness;
+use super::state::Tab;
+use super::widgets::{ColorSpace, hex_in};
+
+/// A harness with one selected entity carrying `setup`'s components.
+fn selected(setup: impl FnOnce(&mut ember_runtime::core::World, EntityId)) -> (Harness, EntityId) {
+    let mut h = Harness::new();
+    let id = h.core.create_entity("Thing", None, None).unwrap();
+    h.core
+        .edit("setup", |w, _| {
+            setup(w, id);
+            Ok(())
+        })
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    (h, id)
+}
+
+/// Scrolls the panel under `over` with the mouse wheel until `text` is
+/// painted fully inside the screen, and returns its rect.
+fn scroll_to(h: &mut Harness, over: Pos2, text: &str) -> Rect {
+    for _ in 0..80 {
+        if let Some(r) = h.find(text)
+            && r.max.y < super::harness::SCREEN.y - 20.0
+            && r.min.y > 40.0
+        {
+            // Let smooth scrolling come to rest before aiming at it.
+            let mut last = r;
+            for _ in 0..30 {
+                h.idle();
+                match h.find(text) {
+                    Some(now) if now == last => return now,
+                    Some(now) => last = now,
+                    None => break,
+                }
+            }
+        }
+        h.frame(vec![
+            Event::PointerMoved(over),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    panic!(
+        "{text} never scrolled into view: {:?}",
+        h.texts_containing("#")
+    )
+}
+
+/// Types `text` into the hex field showing `current` (scrolling the
+/// inspector to it) and commits it with Enter.
+fn type_hex(h: &mut Harness, current: &str, text: &str) {
+    let over = h.panel(&Tab::Inspector).center();
+    let r = scroll_to(h, over, current);
+    h.click(r.center());
+    h.key(Key::A, Modifiers::COMMAND);
+    h.type_text(text);
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+}
+
+#[test]
+fn typed_hex_commits_on_the_particle_colour() {
+    // Dmitri's entity: a point light with a particle emitter. Both cards
+    // have a "Color" row; their hex fields used to share one text buffer, so
+    // the light's field erased what was typed into the particles' one.
+    let (mut h, id) = selected(|w, id| {
+        w.insert(id, PointLight::default()).unwrap();
+        w.insert(id, ParticleEmitter::default()).unwrap();
+    });
+    let before = h
+        .core
+        .active_world()
+        .get::<ParticleEmitter>(id)
+        .unwrap()
+        .color;
+    let shown = hex_in(before.truncate(), ColorSpace::Linear);
+    let light = hex_in(Vec3::ONE, ColorSpace::Linear);
+    assert_ne!(shown, light, "the test needs two different fields");
+    type_hex(&mut h, &shown, "#FF8020");
+    let after = h
+        .core
+        .active_world()
+        .get::<ParticleEmitter>(id)
+        .unwrap()
+        .color;
+    assert_eq!(hex_in(after.truncate(), ColorSpace::Linear), "#FF8020");
+    assert_eq!(after.w, before.w, "alpha kept");
+    let light_after = h.core.active_world().get::<PointLight>(id).unwrap().color;
+    assert_eq!(light_after, Vec3::ONE, "the light's colour is untouched");
+}
+
+/// A harness showing the Scene Settings tab.
+fn scene_settings() -> Harness {
+    let mut h = Harness::new();
+    h.ui.focus_tab(Tab::World);
+    h.idle();
+    h.idle();
+    h
+}
+
+#[test]
+fn scene_settings_is_a_designed_panel_with_search() {
+    let mut h = scene_settings();
+    for title in ["Sky & Ambient Light", "Sun", "Fog", "Exposure"] {
+        assert!(
+            h.find_containing(title).is_some(),
+            "{title} card: {:?}",
+            h.texts_containing("  ")
+        );
+    }
+    // Designed labels, not reflected field names.
+    assert!(h.find("Ambient intensity").is_some());
+    assert!(h.find("Ibl intensity").is_none());
+    // Search keeps the matching card (open) and drops the others.
+    super::scene_settings::set_search_text(&h.ctx, "msaa");
+    h.idle();
+    h.idle();
+    assert!(h.find_containing("Anti-aliasing").is_some());
+    assert!(h.find_containing("Fog").is_none());
+    // MSAA is a dropdown of the supported counts.
+    let combo = h.find("Off").expect("MSAA dropdown shows Off");
+    h.click(combo.center());
+    h.idle();
+    for label in ["2×", "4×", "8×"] {
+        assert!(h.find(label).is_some(), "{label} offered");
+    }
+    assert!(h.find("3").is_none(), "no unsupported count");
+    let four = h.find("4×").unwrap();
+    h.click(four.center());
+    h.idle();
+    assert_eq!(h.core.settings.environment.msaa_samples, 4);
+    assert_eq!(h.core.history.undo_label(), Some("Scene settings"));
+    super::scene_settings::set_search_text(&h.ctx, "");
+}
+
+#[test]
+fn the_sun_is_edited_and_selected_from_scene_settings() {
+    let mut h = scene_settings();
+    let sun = super::scene_settings::sun::find_sun(&h.core.world).expect("the template has a sun");
+    let select = h.find("Select").expect("the Sun card offers Select");
+    h.click(select.center());
+    h.idle();
+    assert_eq!(h.core.selection.primary(), Some(sun));
+    // Its light rows are the light inspector's: temperature, elevation.
+    assert!(h.find("Temperature").is_some());
+    assert!(h.find("Elevation").is_some());
+    // Without a sun the card offers to create one.
+    h.core
+        .edit("remove sun", |w, _| {
+            w.despawn(sun).ok();
+            Ok(())
+        })
+        .unwrap();
+    h.idle();
+    let create = h.find_containing("Create sun").expect("Create sun button");
+    h.click(create.center());
+    h.idle();
+    assert!(super::scene_settings::sun::find_sun(&h.core.world).is_some());
+}
+
+#[test]
+fn light_inspectors_have_temperature_and_direction_rows() {
+    let (h, _) = selected(|w, id| {
+        w.insert(id, DirectionalLight::default()).unwrap();
+    });
+    assert!(h.find("-0").is_none(), "no negative zero angles");
+    let inspector = h.panel(&Tab::Inspector);
+    for label in [
+        "Colour",
+        "Temperature",
+        "Intensity",
+        "Elevation",
+        "Azimuth",
+        "Cast shadows",
+    ] {
+        assert!(
+            h.find_in(label, inspector).is_some(),
+            "{label} row: {:?}",
+            h.texts_containing("")
+        );
+    }
+}
+
+#[test]
+fn ticking_global_on_a_volume_does_not_move_the_rows_below() {
+    // Dmitri ticked "Global", Size/Blend vanished and his next click hit
+    // the Temperature slider: rows are disabled now, never hidden.
+    let (mut h, id) = selected(|w, id| {
+        w.insert(id, PostProcessVolume::default()).unwrap();
+    });
+    let over = h.panel(&Tab::Inspector).center();
+    let before = scroll_to(&mut h, over, "Temperature");
+    h.core
+        .edit("global", |w, _| {
+            if let Some(mut v) = w.get_mut::<PostProcessVolume>(id) {
+                v.global = !v.global;
+            }
+            Ok(())
+        })
+        .unwrap();
+    h.idle();
+    h.idle();
+    let after = h.find("Temperature").expect("still shown");
+    assert_eq!(before, after, "the Temperature row stayed in place");
+}
+
+/// Settings no row of the panel would write: inverted pairs, values
+/// outside every slider and drag range, HDR colours and stored values the
+/// renderer does not support. `inverted` flips the pairs the other way.
+fn odd_settings(s: &mut ember_runtime::core::scene::SceneSettings, inverted: bool) {
+    use ember_runtime::core::lookdev::FogMode;
+    s.gravity = Vec3::new(0.0, -100.0, 0.0);
+    let e = &mut s.environment;
+    e.exposure_ev = 30.0;
+    e.ibl_intensity = 30.0;
+    e.sky_intensity = 40.0;
+    e.sky_tint = Vec3::new(8.0, 4.0, 0.0);
+    e.hdri_rotation = 270.0;
+    e.show_skybox = inverted;
+    e.clear_color = Vec3::splat(3.0);
+    e.msaa_samples = 3;
+    e.bloom.enabled = true;
+    e.bloom.threshold = 0.0;
+    e.bloom.intensity = 2.0;
+    e.ssao.enabled = true;
+    e.ssao.radius = 50.0;
+    e.ssao.intensity = 9.0;
+    e.ssao.direct_lighting = 4.0;
+    let sh = &mut e.shadows;
+    sh.cascades = 9;
+    sh.resolution = 64;
+    sh.max_distance = 5000.0;
+    sh.pcf_radius = 20.0;
+    sh.local_shadows = true;
+    sh.max_local_shadows = 40;
+    sh.local_atlas_resolution = 512;
+    sh.local_tile_resolution = 1024;
+    let f = &mut e.fog;
+    f.enabled = true;
+    f.mode = if inverted {
+        FogMode::Exponential
+    } else {
+        FogMode::Linear
+    };
+    (f.start, f.end) = if inverted { (-5.0, 1e6) } else { (50.0, 10.0) };
+    f.density = 5.0;
+    f.max_opacity = 3.0;
+    f.sky_amount = -1.0;
+    f.sky_tint = 2.0;
+    f.sun_scattering = 9.0;
+    f.color = Vec3::new(5.0, 0.0, 0.0);
+    f.height_fog = true;
+    f.height = -1e6;
+    f.height_density = 0.0;
+    f.height_falloff = 50.0;
+    let a = &mut e.auto_exposure;
+    a.enabled = true;
+    (a.min_ev, a.max_ev) = if inverted { (8.0, -8.0) } else { (-20.0, 18.0) };
+    a.speed_up = 50.0;
+    a.speed_down = -1.0;
+    let g = &mut e.grading;
+    g.exposure_compensation = 12.0;
+    g.temperature = 300.0;
+    g.tint = -300.0;
+    g.contrast = 5.0;
+    g.saturation = -1.0;
+    g.lift = Vec3::new(2.0, -2.0, 0.5);
+    g.gamma = Vec3::new(0.0, 9.0, 1.0);
+    g.gain = Vec3::splat(-3.0);
+    g.lut_strength = 3.0;
+    g.vignette_intensity = if inverted { 0.0 } else { 2.0 };
+    g.vignette_smoothness = 0.0;
+    g.chromatic_aberration = 5.0;
+    g.grain_intensity = -1.0;
+}
+
+#[test]
+fn displaying_every_section_and_light_never_changes_values() {
+    use ember_runtime::core::Transform;
+    use ember_runtime::core::glam::{EulerRot, Quat};
+    use ember_runtime::core::lookdev::SpotLight;
+
+    use super::scene_settings::{self, sections::SECTIONS};
+
+    for inverted in [false, true] {
+        let mut h = Harness::new();
+        odd_settings(&mut h.core.settings, inverted);
+        // A sun with odd values too (the Sun section edits it in place).
+        let sun = h.core.create_entity("Sun", None, None).unwrap();
+        h.core
+            .edit("sun", |w, _| {
+                w.insert(
+                    sun,
+                    DirectionalLight {
+                        intensity: -2.0,
+                        use_temperature: true,
+                        temperature: 90_000.0,
+                        color: Vec3::new(9.0, 0.0, 0.0),
+                        ..DirectionalLight::default()
+                    },
+                )
+                .unwrap();
+                // A rolled rotation the direction rows cannot express.
+                w.insert(
+                    sun,
+                    Transform {
+                        rotation: Quat::from_euler(EulerRot::XYZ, 0.3, 1.0, 2.0),
+                        ..Transform::default()
+                    },
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        h.core.dirty = false;
+        let before = h.core.settings.clone();
+        let sun_before = *h.core.world.get::<DirectionalLight>(sun).unwrap();
+        let sun_rot = h.core.world.get::<Transform>(sun).unwrap().rotation;
+        let depth = h.core.history.undo_len();
+        for s in SECTIONS {
+            scene_settings::set_open(&h.ctx, s, true);
+        }
+        h.ui.focus_tab(Tab::World);
+        for _ in 0..4 {
+            h.idle();
+        }
+        for label in [
+            "Max opacity",
+            "Metering range",
+            "Max lights",
+            "Exposure offset",
+            "Threshold",
+        ] {
+            assert!(h.find(label).is_some(), "{label} is drawn");
+        }
+        assert_eq!(h.core.settings, before, "inverted: {inverted}");
+        assert_eq!(
+            *h.core.world.get::<DirectionalLight>(sun).unwrap(),
+            sun_before
+        );
+        assert_eq!(
+            h.core.world.get::<Transform>(sun).unwrap().rotation,
+            sun_rot
+        );
+        assert!(!h.core.dirty, "inverted: {inverted}");
+        assert_eq!(
+            h.core.history.undo_len(),
+            depth,
+            "{:?}",
+            h.core.history.undo_label()
+        );
+    }
+
+    // Every light inspector, selected with inconsistent values.
+    let odd_spot = SpotLight {
+        inner_angle: 40.0,
+        outer_angle: 30.0,
+        range: 0.0,
+        intensity: -1.0,
+        use_temperature: true,
+        temperature: 100.0,
+        ..SpotLight::default()
+    };
+    let wide_spot = SpotLight {
+        inner_angle: 95.0,
+        outer_angle: 120.0,
+        ..SpotLight::default()
+    };
+    let odd_point = PointLight {
+        range: 1e9,
+        use_temperature: true,
+        temperature: 1e6,
+        color: Vec3::splat(-1.0),
+        ..PointLight::default()
+    };
+    let (mut h, spot) = selected(|w, id| {
+        w.insert(id, odd_spot).unwrap();
+    });
+    let other = h.core.create_entity("Other spot", None, None).unwrap();
+    let lamp = h.core.create_entity("Lamp", None, None).unwrap();
+    h.core
+        .edit("lights", |w, _| {
+            w.insert(other, wide_spot).unwrap();
+            w.insert(lamp, odd_point).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    h.core.dirty = false;
+    let depth = h.core.history.undo_len();
+    for id in [spot, other, lamp] {
+        h.core.selection.set(Some(id));
+        h.ui.focus_tab(Tab::Inspector);
+        for _ in 0..4 {
+            h.idle();
+        }
+        assert!(
+            h.find("Temperature").is_some(),
+            "the light's rows are drawn"
+        );
+    }
+    assert_eq!(*h.core.world.get::<SpotLight>(spot).unwrap(), odd_spot);
+    assert_eq!(*h.core.world.get::<SpotLight>(other).unwrap(), wide_spot);
+    assert_eq!(*h.core.world.get::<PointLight>(lamp).unwrap(), odd_point);
+    assert!(!h.core.dirty);
+    assert_eq!(
+        h.core.history.undo_len(),
+        depth,
+        "{:?}",
+        h.core.history.undo_label()
+    );
+}
+
+#[test]
+fn undoing_a_settings_edit_sticks_while_the_panel_is_open() {
+    // The fog fix-up once re-applied an undone edit on the next frame.
+    let mut h = scene_settings();
+    h.core
+        .edit("fog", |_, s| {
+            s.environment.fog.enabled = true;
+            s.environment.fog.start = 50.0;
+            s.environment.fog.end = 10.0;
+            Ok(())
+        })
+        .unwrap();
+    super::scene_settings::set_search_text(&h.ctx, "fog");
+    for _ in 0..3 {
+        h.idle();
+    }
+    assert_eq!(h.core.settings.environment.fog.end, 10.0);
+    h.core.undo().unwrap();
+    for _ in 0..3 {
+        h.idle();
+    }
+    assert!(!h.core.settings.environment.fog.enabled, "the undo stuck");
+    assert!(h.core.history.redo_label().is_some());
+}

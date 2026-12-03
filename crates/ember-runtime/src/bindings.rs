@@ -10,6 +10,7 @@
 use ember_audio::{PlayParams, VoiceId};
 use ember_core::glam::{Quat, Vec2, Vec3, Vec4};
 use ember_core::input::{Key, MouseButton};
+use ember_core::lighting::AreaLight;
 use ember_core::{
     AlphaMode, BodyType, Collider, ColliderShape, ComponentKind, DirectionalLight, EntityId,
     FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script,
@@ -360,6 +361,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_nav::register(&mut r)?;
     crate::bindings_particles::register(&mut r)?;
     crate::bindings_shaders::register(&mut r)?;
+    crate::bindings_lighting::register(&mut r)?;
     crate::messages::register(&mut r)?;
     crate::bindings_ui::register(&mut r)?;
     crate::bindings_scene::register(&mut r)?;
@@ -886,6 +888,9 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if let Some(l) = s.world.get::<DirectionalLight>(id) {
                 return Ok(Value::Vec3(l.color));
             }
+            if let Some(l) = s.world.get::<AreaLight>(id) {
+                return Ok(Value::Vec3(l.color));
+            }
             Err(format!("entity {id} has no light"))
         },
         |s: &mut GameState, a: &[Value]| {
@@ -902,6 +907,10 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 found = true;
             }
             if let Some(mut l) = s.world.get_mut::<DirectionalLight>(id) {
+                l.color = c;
+                found = true;
+            }
+            if let Some(mut l) = s.world.get_mut::<AreaLight>(id) {
                 l.color = c;
                 found = true;
             }
@@ -928,6 +937,9 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if let Some(l) = s.world.get::<DirectionalLight>(id) {
                 return Ok(Value::Float(f64::from(l.intensity)));
             }
+            if let Some(l) = s.world.get::<AreaLight>(id) {
+                return Ok(Value::Float(f64::from(l.intensity)));
+            }
             Err(format!("entity {id} has no light"))
         },
         |s: &mut GameState, a: &[Value]| {
@@ -944,6 +956,10 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 found = true;
             }
             if let Some(mut l) = s.world.get_mut::<DirectionalLight>(id) {
+                l.intensity = v;
+                found = true;
+            }
+            if let Some(mut l) = s.world.get_mut::<AreaLight>(id) {
                 l.intensity = v;
                 found = true;
             }
@@ -1292,6 +1308,24 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     .map(ent_value)
                     .collect(),
             ))
+        }
+    ));
+    reg!(r.function(
+        "world",
+        "find_tagged",
+        &[Type::Str],
+        Type::Entity,
+        |s: &mut GameState, a: &[Value]| {
+            // The tag says what an entity is for ("player"), so scripts keep
+            // working when it is renamed; the lowest id wins, as for `find`.
+            let tag = string(a, 0)?;
+            let found = s
+                .world
+                .find_by_tag(tag)
+                .into_iter()
+                .find(|id| s.is_alive(*id))
+                .unwrap_or(EntityId::INVALID);
+            Ok(ent_value(found))
         }
     ));
     reg!(r.function(
@@ -2132,21 +2166,26 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 .get::<PointLight>(id)
                 .map(|l| l.range)
                 .or_else(|| s.world.get::<SpotLight>(id).map(|l| l.range))
+                .or_else(|| s.world.get::<AreaLight>(id).map(|l| l.sanitized().range))
                 .map(|r| Value::Float(f64::from(r)))
-                .ok_or_else(|| format!("entity {id} has no point_light or spot_light"))
+                .ok_or_else(|| format!("entity {id} has no point_light, spot_light or area_light"))
         },
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
             let v = finite_f32(float(a, 1)?, "light_range")?.max(0.0);
+            // Same order as the getter: point, spot, area.
             if let Some(mut light) = s.world.get_mut::<PointLight>(id) {
                 light.range = v;
                 return unit();
             }
-            let mut light = s
-                .world
-                .get_mut::<SpotLight>(id)
-                .ok_or_else(|| format!("entity {id} has no point_light or spot_light"))?;
+            if let Some(mut light) = s.world.get_mut::<SpotLight>(id) {
+                light.range = v;
+                return unit();
+            }
+            let mut light = s.world.get_mut::<AreaLight>(id).ok_or_else(|| {
+                format!("entity {id} has no point_light, spot_light or area_light")
+            })?;
             light.range = v;
             unit()
         }

@@ -584,6 +584,33 @@ impl<C> HostRegistry<C> {
         self.hooks.iter().map(|h| h.name.as_str())
     }
 
+    /// Reads the host property `name` of `receiver` by calling its getter
+    /// with `ctx` (for debugger watches: `other.name`). `None` when the
+    /// receiver's type has no such property. Getters are expected to only
+    /// read; a host whose getters have side effects should not offer this
+    /// to watches.
+    pub fn read_property(
+        &self,
+        ctx: &mut C,
+        receiver: &Value,
+        name: &str,
+    ) -> Option<Result<Value, String>> {
+        let ty = match receiver {
+            Value::Bool(_) => Type::Bool,
+            Value::Int(_) => Type::Int,
+            Value::Float(_) => Type::Float,
+            Value::Str(_) => Type::Str,
+            Value::Vec2(_) => Type::Vec2,
+            Value::Vec3(_) => Type::Vec3,
+            Value::Quat(_) => Type::Quat,
+            Value::Entity(_) => Type::Entity,
+            _ => return None,
+        };
+        let prop = self.lookup_property(&ty, name)?;
+        let entry = self.entry(prop.getter)?;
+        Some((entry.func)(ctx, std::slice::from_ref(receiver)))
+    }
+
     pub(crate) fn lookup_module_fn(&self, module: &str, name: &str) -> Option<u32> {
         self.modules.get(module)?.get(name).copied()
     }

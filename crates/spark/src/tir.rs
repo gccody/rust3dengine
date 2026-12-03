@@ -346,4 +346,10 @@ pub(crate) struct TProgram {
     /// Enum variant constructors referenced by `NewVariant`, by index.
     pub(crate) variant_ctors: Vec<(Rc<EnumType>, u32)>,
     pub(crate) message_handler: Option<TMessageHandler>,
+    /// The root script's constants by name (sorted), for watch expressions:
+    /// uses are inlined, so nothing else keeps them.
+    pub(crate) consts: Vec<(String, Value)>,
+    /// The root script's enum types by name (sorted), for watch
+    /// expressions (`State.Idle`).
+    pub(crate) enums: Vec<Rc<EnumType>>,
 }

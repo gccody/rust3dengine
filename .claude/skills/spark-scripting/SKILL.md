@@ -104,7 +104,7 @@ self.color / emissive / metallic / roughness / visible / light_intensity
 self.look_at(p)  self.translate(v)  self.parent = e  self.children()
 self.has_tag("enemy")  e.get_float("hp")  e.set_int("score", 3)
 world.spawn("Name")  world.spawn_primitive("cube", pos)  world.instantiate("prefabs/x.prefab.ron", pos)
-world.destroy(e)  world.find("Player")  world.find_all("enemy")  world.count()
+world.destroy(e)  world.find("Player")  world.find_tagged("player")  world.find_all("enemy")  world.count()
 input.key_down("Space") key_pressed key_released axis("A", "D") mouse_down(0) mouse_position() mouse_delta()
 input.action_down("jump") action_pressed action_value("throttle") action_vector("move")   (input.ron)
 input.text()  name = input.edit_text(name, 16)
@@ -197,7 +197,12 @@ scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
 
 * `cannot read field ... of the script that is currently running` — use the
   variable directly instead of `self.get_float(...)`.
-* `invalid entity (did world.find fail?)` — check `e.valid()` first.
+* `invalid entity (did world.find fail?)` — check `e.valid()` first; prefer
+  `world.find_tagged("player")` over names users may change (the editor
+  warns when `world.find("Name")` names no entity in the project, and when
+  a literal tag in `find_tagged`, `find_all`, `has_tag` or a `target_tag`
+  default is carried by nothing). The Player controller and Rolling ball
+  templates tag their entity `player` when attached in the editor.
 * `instruction budget exceeded` — an infinite loop; the hook is aborted.
 * Exported vars need constant initializers (`export var p = self.position` is
   rejected; assign it in `on_start`).

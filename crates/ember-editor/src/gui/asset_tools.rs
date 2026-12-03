@@ -170,7 +170,13 @@ pub fn delete_dialog_body(u: &mut Ui, path: &str, usages: &[AssetUsage]) -> bool
         }
     }
     u.label(RichText::new(RUNTIME_PATHS_NOTE).color(PALETTE.text_faint));
-    u.label(RichText::new("This cannot be undone.").color(PALETTE.error));
+    u.label(
+        RichText::new(format!(
+            "{}  Undo (Edit \u{2192} Undo) brings it back.",
+            icons::ARROW_U_UP_LEFT
+        ))
+        .color(PALETTE.text_dim),
+    );
     show
 }
 

@@ -726,6 +726,12 @@ pub struct FrameDesc<'a> {
     pub time: f32,
     /// Projected box decals (at most [`crate::MAX_DECALS`] are drawn).
     pub decals: &'a [DecalDesc],
+    /// Baked irradiance volumes (the most relevant [`crate::lighting::MAX_FRAME_VOLUMES`]
+    /// are shaded; outside every volume the sky and reflection probes light the scene).
+    pub irradiance_volumes: &'a [crate::lighting::IrradianceVolumeDesc],
+    /// Rectangle and disc area lights (the most relevant
+    /// [`crate::lighting::MAX_AREA_LIGHTS`] are shaded).
+    pub area_lights: &'a [crate::lighting::AreaLightDesc],
 }
 
 /// A projected box decal: the unit box `[-0.5, 0.5]³` placed by `transform` (its scale is
@@ -797,6 +803,8 @@ impl<'a> FrameDesc<'a> {
             reflection_probes: &[],
             time: 0.0,
             decals: &[],
+            irradiance_volumes: &[],
+            area_lights: &[],
         }
     }
 }

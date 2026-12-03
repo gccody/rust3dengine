@@ -86,6 +86,9 @@ unicode-segmentation = "1.13"
 # Finds the build-info marker inside player executables (hundreds of MB for
 # debug builds) quickly, also in unoptimised editor builds.
 memchr = "2.7"
+# Deflate and CRC-32 for zipping exported games (`ember_runtime::export_zip`);
+# already in the tree through the PNG decoder.
+flate2 = "1.1"
 
 # Dev
 tempfile = "3"

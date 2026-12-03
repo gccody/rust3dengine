@@ -29,6 +29,10 @@ pub fn row_with_tip<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let lw = label_width(ui.available_width());
+    // Widgets in the row get ids from the row's label, not from their
+    // position, so rows appearing above never hand focus or typed text to
+    // another field (see `stable_ids`).
+    let scope = super::stable_ids::row_scope(ui, label);
     let r = ui.horizontal(|ui| {
         ui.set_min_height(ROW_HEIGHT);
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(lw, ROW_HEIGHT), Sense::hover());
@@ -59,8 +63,13 @@ pub fn row_with_tip<R>(
             }
             _ => {}
         }
-        ui.with_layout(Layout::left_to_right(Align::Center), add)
-            .inner
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .scope_id(scope)
+                .layout(Layout::left_to_right(Align::Center)),
+            add,
+        )
+        .inner
     });
     r.inner
 }
@@ -127,6 +136,27 @@ pub fn decimals(speed: f64) -> usize {
     } else {
         3
     }
+}
+
+/// The most decimals (at most `wanted`) with which `v` fits a number
+/// field `width` points wide in `ui`'s button font.
+pub fn fit_decimals(ui: &Ui, v: f32, wanted: usize, width: f32) -> usize {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let room = width - 2.0 * ui.spacing().button_padding.x;
+    let mut d = wanted;
+    while d > 0 {
+        let text = format!("{v:.d$}");
+        let w = ui
+            .painter()
+            .layout_no_wrap(text, font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= room {
+            break;
+        }
+        d -= 1;
+    }
+    d
 }
 
 /// A float drag value with consistent formatting. The range limits what the user enters;
@@ -237,17 +267,37 @@ fn axis_field(
     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let _ = resp;
     ui.add_space(-4.0);
-    let d = decimals(speed);
-    changed |= ui
-        .add_sized(
-            [width, ROW_HEIGHT - 2.0],
+    changed |= narrow_drag_value(ui, v, speed, width);
+    changed
+}
+
+/// A number field `width` points wide. In a narrow panel it *shows* fewer
+/// decimals so the number fits instead of running past the panel's edge,
+/// but the value keeps its precision: while the field is typed in or
+/// dragged it uses the full decimals (egui writes the field's text back
+/// when it loses focus, and rounds drags to the decimals it uses).
+fn narrow_drag_value(ui: &mut Ui, v: &mut f32, speed: f64, width: f32) -> bool {
+    let full = decimals(speed);
+    let layout = Layout::centered_and_justified(ui.layout().main_dir());
+    ui.allocate_ui_with_layout(egui::vec2(width, ROW_HEIGHT - 2.0), layout, |u| {
+        // The id the drag value will take, to see whether it is in use.
+        let id = u.next_auto_id();
+        let in_use = u.memory(|m| m.has_focus(id)) || u.ctx().is_being_dragged(id);
+        let shown = if in_use {
+            full
+        } else {
+            fit_decimals(u, *v, full, width)
+        };
+        u.add(
             DragValue::new(v)
                 .speed(speed)
-                .fixed_decimals(d)
+                .fixed_decimals(full)
+                .custom_formatter(move |x, _| format!("{x:.shown$}"))
                 .update_while_editing(false),
         )
-        .changed();
-    changed
+    })
+    .inner
+    .changed()
 }
 
 /// An XYZ vector editor (without a label).
@@ -263,7 +313,9 @@ pub fn vec3_fields(ui: &mut Ui, v: &mut Vec3, speed: f64) -> bool {
     // Each axis is a 14 pt badge overlapping its field by 4 pt; five item
     // gaps separate the six widgets.
     let gap = ui.spacing().item_spacing.x;
-    let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(28.0, 120.0);
+    // Never wider than the room left, so the Z field cannot run past the
+    // panel's right edge.
+    let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(16.0, 120.0);
     let mut c = false;
     c |= axis_field(ui, "X", PALETTE.axis_x, &mut v.x, speed, w);
     c |= axis_field(ui, "Y", PALETTE.axis_y, &mut v.y, speed, w);
@@ -283,78 +335,18 @@ pub fn vec3_row(ui: &mut Ui, label: &str, v: &mut Vec3, speed: f64) -> bool {
     changed
 }
 
-/// How a colour field's numbers relate to what is shown on screen.
-///
-/// Scene lighting works in linear light (materials, lights, fog), so those
-/// colours are stored linear and the hex field converts with the sRGB
-/// transfer curve. Game-UI colours are display-space (sRGB) values that the
-/// HUD draws exactly as authored, so their hex and picker show the stored
-/// numbers unchanged. Editing a display colour as if it were linear made a
-/// typed `#E07020` render darker and redder in the game.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColorSpace {
-    /// Linear-light values (materials, lights, environment).
-    Linear,
-    /// Display-space sRGB values (game UI).
-    Display,
-}
-
-impl ColorSpace {
-    /// The colour space of a reflected field: game-UI components
-    /// (`ui_*` kinds) store display-space colours, everything else linear.
-    pub fn of_field(path: &str) -> Self {
-        if path.starts_with("ui_") {
-            Self::Display
-        } else {
-            Self::Linear
-        }
-    }
-
-    /// Stored value in 0..1 to an 8-bit sRGB channel.
-    pub fn to_srgb_u8(self, v: f32) -> u8 {
-        match self {
-            Self::Linear => egui::ecolor::gamma_u8_from_linear_f32(v),
-            Self::Display => (v.clamp(0.0, 1.0) * 255.0).round() as u8,
-        }
-    }
-
-    /// An 8-bit sRGB channel to a stored value.
-    pub fn from_srgb_u8(self, b: u8) -> f32 {
-        match self {
-            Self::Linear => egui::ecolor::linear_f32_from_gamma_u8(b),
-            Self::Display => f32::from(b) / 255.0,
-        }
-    }
-}
+pub use super::color_field::{ColorSpace, hex_in, parse_hex, parse_hex_in};
 
 /// A linear-RGB colour row.
 pub fn color3_row(ui: &mut Ui, label: &str, c: &mut Vec3) -> bool {
     color3_row_in(ui, label, c, ColorSpace::Linear)
 }
 
-/// An RGB colour row in the given colour space.
+/// An RGB colour row in the given colour space (the shared colour field of
+/// [`super::color_field`]: swatch, picker and a hex field that commits).
 pub fn color3_row_in(ui: &mut Ui, label: &str, c: &mut Vec3, space: ColorSpace) -> bool {
     row(ui, label, |ui| {
-        let mut changed = match space {
-            ColorSpace::Linear => {
-                let mut rgb = [c.x, c.y, c.z];
-                let changed = egui::color_picker::color_edit_button_rgb(ui, &mut rgb).changed();
-                if changed {
-                    *c = Vec3::from_array(rgb);
-                }
-                changed
-            }
-            ColorSpace::Display => {
-                let mut srgb = display_srgb(*c);
-                let changed = egui::color_picker::color_edit_button_srgb(ui, &mut srgb).changed();
-                if changed {
-                    *c = Vec3::from_array(srgb.map(|b| f32::from(b) / 255.0));
-                }
-                changed
-            }
-        };
-        changed |= hex_edit(ui, label, c, space);
-        changed
+        super::color_field::color3(ui, label, c, space)
     })
 }
 
@@ -366,125 +358,8 @@ pub fn color4_row(ui: &mut Ui, label: &str, c: &mut Vec4) -> bool {
 /// An RGBA colour row (straight alpha) in the given colour space.
 pub fn color4_row_in(ui: &mut Ui, label: &str, c: &mut Vec4, space: ColorSpace) -> bool {
     row(ui, label, |ui| {
-        let mut changed = match space {
-            ColorSpace::Linear => linear_rgba_picker(ui, c),
-            ColorSpace::Display => {
-                let [r, g, b] = display_srgb(c.truncate());
-                let a = (c.w.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let mut color = Color32::from_rgba_unmultiplied(r, g, b, a);
-                let changed = egui::color_picker::color_edit_button_srgba(
-                    ui,
-                    &mut color,
-                    egui::color_picker::Alpha::OnlyBlend,
-                )
-                .changed();
-                if changed {
-                    let [r, g, b, a] = color.to_srgba_unmultiplied();
-                    // At alpha 0 the colour is unrecoverable from egui's
-                    // premultiplied storage: keep the previous RGB.
-                    *c = if a == 0 {
-                        Vec4::new(c.x, c.y, c.z, 0.0)
-                    } else {
-                        Vec4::new(f32::from(r), f32::from(g), f32::from(b), f32::from(a)) / 255.0
-                    };
-                }
-                changed
-            }
-        };
-        let mut rgb = c.truncate();
-        if hex_edit(ui, label, &mut rgb, space) {
-            *c = rgb.extend(c.w);
-            changed = true;
-        }
-        changed
+        super::color_field::color4(ui, label, c, space)
     })
-}
-
-/// The linear RGBA picker of [`color4_row`]. Returns true when it changed.
-fn linear_rgba_picker(ui: &mut Ui, c: &mut Vec4) -> bool {
-    let mut rgba = egui::Rgba::from_rgba_unmultiplied(c.x, c.y, c.z, c.w);
-    let changed = egui::color_picker::color_edit_button_rgba(
-        ui,
-        &mut rgba,
-        egui::color_picker::Alpha::OnlyBlend,
-    )
-    .changed();
-    if changed {
-        // egui's `Rgba` is premultiplied; materials store straight
-        // (unmultiplied) colour, so lowering alpha must not darken it.
-        let [r, g, b, a] = rgba.to_rgba_unmultiplied();
-        let next = Vec4::new(r, g, b, a);
-        if next.is_finite() {
-            // At alpha 0 the colour is unrecoverable from premultiplied
-            // values: keep the previous RGB.
-            *c = if a <= 1e-6 {
-                Vec4::new(c.x, c.y, c.z, 0.0)
-            } else {
-                next
-            };
-        }
-    }
-    changed
-}
-
-/// A display-space colour as 8-bit sRGB channels.
-fn display_srgb(c: Vec3) -> [u8; 3] {
-    c.to_array().map(|v| ColorSpace::Display.to_srgb_u8(v))
-}
-
-/// An editable `#RRGGBB` (sRGB) field for a colour stored in `space`;
-/// applies on Enter or when focus leaves.
-fn hex_edit(ui: &mut Ui, salt: &str, c: &mut Vec3, space: ColorSpace) -> bool {
-    let id = ui.make_persistent_id(("hex", salt));
-    let mut text: String = ui
-        .data_mut(|d| d.get_temp::<String>(id))
-        .unwrap_or_else(|| hex_in(*c, space));
-    let r = ui.add(
-        egui::TextEdit::singleline(&mut text)
-            .font(egui::TextStyle::Monospace)
-            .desired_width(74.0)
-            .text_color(PALETTE.text_dim),
-    );
-    let mut changed = false;
-    if r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(id, text));
-    } else {
-        if r.lost_focus()
-            && let Some(v) = parse_hex_in(&text, space)
-            && v != *c
-        {
-            *c = v;
-            changed = true;
-        }
-        ui.data_mut(|d| d.remove::<String>(id));
-    }
-    r.on_hover_text("Hex colour (sRGB, as on screen). Type a value and press Enter.");
-    changed
-}
-
-/// Parses `#RRGGBB` / `RRGGBB` / `#RGB` (sRGB) into a linear colour.
-pub fn parse_hex(s: &str) -> Option<Vec3> {
-    parse_hex_in(s, ColorSpace::Linear)
-}
-
-/// Parses `#RRGGBB` / `RRGGBB` / `#RGB` (sRGB) into a colour stored in `space`.
-pub fn parse_hex_in(s: &str, space: ColorSpace) -> Option<Vec3> {
-    let h = s.trim().trim_start_matches('#');
-    let expand: String = match h.len() {
-        3 => h.chars().flat_map(|c| [c, c]).collect(),
-        6 => h.to_string(),
-        _ => return None,
-    };
-    let v = u32::from_str_radix(&expand, 16).ok()?;
-    let channel = |shift: u32| space.from_srgb_u8(((v >> shift) & 0xff) as u8);
-    Some(Vec3::new(channel(16), channel(8), channel(0)))
-}
-
-/// The `#RRGGBB` text of a colour stored in `space`; the same numbers the
-/// colour picker shows.
-pub fn hex_in(c: Vec3, space: ColorSpace) -> String {
-    let [r, g, b] = c.to_array().map(|v| space.to_srgb_u8(v));
-    format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 /// A combo box row choosing among `options` by index.
@@ -827,6 +702,107 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(checked);
+    }
+
+    #[test]
+    fn vector_fields_stay_inside_a_narrow_panel() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for width in [200.0f32, 240.0, 318.0] {
+            let mut right = 0.0f32;
+            let mut panel_right = 0.0f32;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+                egui::CentralPanel::default().show(root, |u| {
+                    u.set_max_width(width);
+                    panel_right = u.max_rect().max.x;
+                    let mut v = Vec3::new(-123.456, 7.5, -1000.25);
+                    vec3_row(u, "Collider size", &mut v, 0.01);
+                    right = u.min_rect().max.x;
+                });
+            });
+            out.textures_delta.clear();
+            assert!(
+                right <= panel_right + 0.5,
+                "{width}: {right} > {panel_right}"
+            );
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+            egui::CentralPanel::default().show(root, |u| {
+                assert_eq!(fit_decimals(u, 1.5, 3, 200.0), 3);
+                assert!(fit_decimals(u, -1000.125, 3, 34.0) < 3);
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_narrow_field_shows_fewer_decimals_but_keeps_the_value() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut v = 98765.43f32;
+        let frame = |events: Vec<egui::Event>, v: &mut f32| {
+            let mut field = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |root| {
+                egui::CentralPanel::default().show(root, |u| {
+                    field = u
+                        .horizontal(|u| narrow_drag_value(u, v, 0.01, 40.0))
+                        .response
+                        .rect;
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    texts.push(t.galley.text().to_string());
+                }
+            }
+            (texts, field)
+        };
+        let (shown, field) = frame(vec![], &mut v);
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.starts_with("98765") && !t.contains(".430")),
+            "fewer decimals shown: {shown:?}"
+        );
+        // Click into the field, then Tab away without typing.
+        let at = egui::pos2(field.min.x + 20.0, field.center().y);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(at)], &mut v);
+        frame(vec![press(true)], &mut v);
+        frame(vec![press(false)], &mut v);
+        let (editing, _) = frame(vec![], &mut v);
+        assert!(
+            editing.iter().any(|t| t.contains("98765.430")),
+            "the full value is typed in: {editing:?}"
+        );
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![tab], &mut v);
+        frame(vec![], &mut v);
+        assert!(
+            (v - 98765.43).abs() < 1e-2,
+            "the value kept its decimals: {v}"
+        );
     }
 
     #[test]

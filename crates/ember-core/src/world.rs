@@ -15,6 +15,7 @@ use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::decal::Decal;
 use crate::hierarchy::SiblingOrder;
+use crate::lighting::{AreaLight, IrradianceVolume};
 use crate::lod::Lod;
 use crate::lookdev::SpotLight;
 use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle};
@@ -364,6 +365,8 @@ define_components! {
     ReflectionProbe => reflection_probe: ReflectionProbe,
     PostProcessVolume => post_process_volume: PostProcessVolume,
     Decal => decal: Decal,
+    IrradianceVolume => irradiance_volume: IrradianceVolume,
+    AreaLight => area_light: AreaLight,
 }
 
 /// What [`World::instantiate_records`] does with entity references (parent

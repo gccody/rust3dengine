@@ -1,0 +1,90 @@
+// Rolling ball: WASD or the arrow keys roll the ball, Space jumps.
+// For a ball with a Dynamic rigid body and a sphere collider (Create >
+// Physics > Physics Sphere has both). Physics does the moving: the keys
+// spin the ball and its grip on the ground rolls it, so it rolls down
+// slopes, bounces off walls and knocks crates over. In the air the keys
+// still steer a little.
+//
+// Hazards send damage (a number) to the player; at 0 health the ball no
+// longer listens to the keys. Your game script can read it:
+// player.get_float("health").
+// Top rolling speed (m/s).
+export var speed: float = 7.0
+// How quickly the ball spins up to that speed (m/s²).
+export var acceleration: float = 14.0
+// How quickly it slows down when no key is held (1/s; 0 rolls on forever).
+export var brake: float = 1.5
+// Steering in the air (m/s²).
+export var air_control: float = 5.0
+// Take-off speed of a jump (m/s).
+export var jump_speed: float = 5.5
+export var health: float = 3.0
+// Seconds without damage after a hit.
+export var invulnerable_time: float = 1.0
+
+var safe_for = 0.0
+var radius = 0.5
+
+fn on_start() {
+    // The sphere collider of a Physics Sphere is 0.5 m at scale 1.
+    let s = self.scale
+    radius = 0.5 * math.max(s.x, math.max(s.y, s.z))
+}
+
+fn on_fixed_update(dt: float) {
+    var dir = vec3(0, 0, 0)
+    if health > 0.0 {
+        let x = input.axis("A", "D") + input.axis("Left", "Right")
+        let z = input.axis("W", "S") + input.axis("Up", "Down")
+        dir = vec3(x, 0, z).normalized()
+    }
+    // Standing on something: a short ray down from the centre hits it.
+    let grounded = physics.raycast_from(self, self.world_position, vec3(0, -1, 0), radius + 0.1)
+    let spin = self.angular_velocity
+    if dir.length() > 0.0 {
+        // Rolling at `speed` towards `dir` means spinning around the axis
+        // across it, at speed / radius radians per second.
+        let target = vec3(dir.z, 0, -dir.x) * (speed / radius)
+        var change = target - vec3(spin.x, 0, spin.z)
+        let most = acceleration / radius * dt
+        if change.length() > most {
+            change = change.normalized() * most
+        }
+        self.angular_velocity = spin + change
+        if not grounded {
+            self.apply_force(dir * (air_control * self.mass))
+        }
+    } else if grounded and brake > 0.0 {
+        // Slow the spin and the roll together (slowing only the spin would
+        // leave most of the ball's speed to friction).
+        let keep = math.max(0.0, 1.0 - brake * dt)
+        self.angular_velocity = vec3(spin.x * keep, spin.y, spin.z * keep)
+        let v = self.velocity
+        self.velocity = vec3(v.x * keep, v.y, v.z * keep)
+    }
+    // Presses are seen exactly once in on_fixed_update.
+    if health > 0.0 and grounded and input.key_pressed("Space") {
+        var v = self.velocity
+        v.y = jump_speed
+        self.velocity = v
+    }
+}
+
+fn on_update(dt: float) {
+    if safe_for > 0.0 {
+        safe_for = math.max(safe_for - dt, 0.0)
+        // Blink while invulnerable.
+        if self.has_component("mesh_renderer") {
+            self.visible = safe_for <= 0.0 or int(safe_for * 10.0) % 2 == 0
+        }
+    }
+}
+
+fn on_message(damage: float) {
+    if safe_for > 0.0 or health <= 0.0 {
+        return
+    }
+    health = math.max(health - damage, 0.0)
+    safe_for = invulnerable_time
+    print(f"ouch! health {health}")
+}
