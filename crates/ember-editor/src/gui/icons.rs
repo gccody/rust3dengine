@@ -144,6 +144,8 @@ pub const TEXT_T: &str = "\u{E48A}";
 pub const TAG: &str = "\u{E478}";
 /// Phosphor `bounding_box`.
 pub const BOUNDING_BOX: &str = "\u{E6CE}";
+/// Phosphor `ruler`.
+pub const RULER: &str = "\u{E6B8}";
 /// Phosphor `stack`.
 pub const STACK: &str = "\u{E466}";
 /// Phosphor `stack_simple`.

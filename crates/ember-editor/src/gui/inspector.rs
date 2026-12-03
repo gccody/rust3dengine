@@ -2013,7 +2013,7 @@ fn script_ui(
         c = true;
     }
     u.horizontal(|u| {
-        u.add_space((u.available_width() * 0.38).clamp(72.0, super::theme::LABEL_WIDTH) + 6.0);
+        u.add_space(widgets::label_width(u.available_width()) + 6.0);
         if !script.path.is_empty() {
             if u.small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
                 .clicked()

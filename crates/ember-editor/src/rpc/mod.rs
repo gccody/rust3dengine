@@ -6,6 +6,7 @@ pub mod level;
 pub mod methods;
 pub mod server;
 pub mod vfx;
+pub mod viewport;
 pub mod workflow;
 
 pub use server::{PendingRequest, RpcClient, RpcError, RpcServer, SessionInfo, codes};

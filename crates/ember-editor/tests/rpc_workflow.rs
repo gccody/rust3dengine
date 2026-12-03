@@ -1846,3 +1846,115 @@ fn agent_previews_particles_and_levels_of_detail() {
         call(&mut c, "play.stop", json!({}));
     });
 }
+
+#[test]
+fn agent_lays_out_a_level_from_orthographic_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let project = dir.path().to_path_buf();
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        for name in ["Floor", "Cube"] {
+            let found = call(&mut c, "entity.find", json!({"name": name}));
+            if let Some(id) = found.as_array().and_then(|a| a.first()) {
+                call(&mut c, "entity.delete", json!({"id": id}));
+            }
+        }
+        let floor = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Floor", "components": {
+                "transform": {"translation": [0.0, -0.5, 0.0], "scale": [20.0, 1.0, 20.0]},
+                "mesh_renderer": {"mesh": {"Primitive": "Cube"}},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+
+        // A top view, saved and restored like Ctrl+1 / 1.
+        let v = call(&mut c, "camera.view", json!({"view": "top"}));
+        assert_eq!(v["view"], "Top");
+        assert_eq!(v["ortho"], true);
+        call(&mut c, "camera.bookmark_save", json!({"slot": 1}));
+        call(&mut c, "camera.view", json!({"view": "perspective"}));
+        let back = call(&mut c, "camera.bookmark_restore", json!({"slot": 1}));
+        assert_eq!(back["view"], "Top");
+        let err = c
+            .call("camera.bookmark_restore", json!({"slot": 7}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+
+        // Placement points land on the floor, rounded to the grid.
+        let p = call(
+            &mut c,
+            "level.placement_point",
+            json!({"origin": [1.3, 10.0, -2.2], "direction": [0.0, -1.0, 0.0], "snap": 0.5}),
+        );
+        assert_eq!(p["entity"], floor);
+        assert_eq!(p["point"], json!([1.5, 0.0, -2.0]));
+
+        // A prefab placed from above rests on the floor in one undo step.
+        let lamp = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Lamp", "components": {
+                "transform": {"translation": [5.0, 3.0, 5.0]},
+                "mesh_renderer": {"mesh": {"Primitive": "Cube"}},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "prefab.create",
+            json!({"id": lamp, "path": "prefabs/lamp.prefab.ron"}),
+        );
+        let placed = call(
+            &mut c,
+            "level.place_prefab",
+            json!({"path": "prefabs/lamp.prefab.ron", "origin": [-3.2, 10.0, 4.1], "direction": [0.0, -1.0, 0.0], "snap": 1.0}),
+        );
+        let id = placed["id"].as_u64().unwrap();
+        let b = call(&mut c, "level.bounds", json!({"ids": [id]}));
+        let min: Vec<f64> = b["min"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert!(min[1].abs() < 1e-3, "rests on the floor: {b}");
+        assert!(
+            (min[0] - (-3.5)).abs() < 1e-3 && (min[2] - 3.5).abs() < 1e-3,
+            "{b}"
+        );
+
+        // Box selection over the whole view picks the lamp copy and the floor.
+        let sel = call(
+            &mut c,
+            "selection.box",
+            json!({"min": [0, 0], "max": [800, 600], "viewport": [800, 600]}),
+        );
+        let ids: Vec<u64> = sel["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert!(ids.contains(&id) && ids.contains(&floor), "{sel}");
+
+        // Raising the grid persists with the project.
+        call(&mut c, "viewport.grid", json!({"height": 2.0}));
+        let m = call(
+            &mut c,
+            "level.measure",
+            json!({"from": [0.0, 0.0, 0.0], "to": [0.0, 2.0, 0.0]}),
+        );
+        assert_eq!(m["distance"], 2.0);
+    });
+    let reopened = EditorCore::open(&project, false).unwrap();
+    assert_eq!(reopened.grid_height(), 2.0);
+    assert!(reopened.viewport_state().bookmarks[0].is_some());
+}

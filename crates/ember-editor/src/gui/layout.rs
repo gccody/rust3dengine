@@ -558,7 +558,7 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
                         "Playing · click the Scene view to control the game · Ctrl+P to stop"
                     }
                 } else {
-                    "Right-drag: look + WASD fly · Middle-drag: pan · Wheel: zoom · F: frame · W/E/R: move/rotate/scale · Ctrl+K: commands"
+                    "Right-drag: look + WASD fly · Middle-drag: pan (Shift: orbit) · Wheel: zoom · F: frame · W/E/R: move/rotate/scale · Ctrl+K: commands"
                 };
                 u.label(RichText::new(hint).small().color(PALETTE.text_faint));
             }

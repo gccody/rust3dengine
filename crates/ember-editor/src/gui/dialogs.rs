@@ -693,6 +693,27 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     0.1..=5.0,
                 );
                 c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
+                c |= widgets::row_with_tip(
+                    u,
+                    "Middle drag",
+                    Some(
+                        "Pan: Shift+middle orbits. Orbit: Shift+middle pans. Ctrl+middle zooms in both. Neither needs Alt, which many window managers take for moving windows.",
+                    ),
+                    |u| {
+                        let mut changed = false;
+                        for (mode, name) in [
+                            (super::view_tools::MiddleDrag::Pan, "Pan"),
+                            (super::view_tools::MiddleDrag::Orbit, "Orbit"),
+                        ] {
+                            changed |= u
+                                .radio_value(&mut ui.prefs.middle_drag, mode, name)
+                                .on_hover_text(mode.label())
+                                .changed();
+                        }
+                        changed
+                    },
+                );
+                c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
                 u.add_space(6.0);
                 u.label(RichText::new("Snapping").color(PALETTE.text_dim));
                 c |= widgets::f32_row(
@@ -751,8 +772,11 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         }
                         for (k, v) in [
                             ("Right mouse + drag", "Look around (WASD / Q E to fly, Shift faster, scroll = speed)"),
-                            ("Middle mouse + drag", "Pan"),
-                            ("Alt + left drag", "Orbit around the focus"),
+                            ("Middle mouse + drag", "Pan (Shift: orbit; swap in Preferences → Middle drag)"),
+                            ("Alt + left drag", "Orbit around the selection"),
+                            ("Right drag (orthographic view)", "Pan"),
+                            ("Hold V (move tool)", "Vertex snap: drag a vertex onto another"),
+                            ("Hold S while moving", "Drop onto the surface under the cursor"),
                             ("Mouse wheel", "Zoom"),
                             ("Double-click (hierarchy)", "Frame the entity"),
                             ("Ctrl / Shift + click", "Add to selection"),

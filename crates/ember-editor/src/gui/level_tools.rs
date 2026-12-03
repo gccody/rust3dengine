@@ -39,6 +39,13 @@ pub struct LevelToolState {
     /// What the viewport draws: the grabbed vertex and, when found, the
     /// vertex it snaps to (world space).
     pub marker: Option<(Vec3, Option<Vec3>)>,
+    /// Other vertices of the selection near the cursor while V is held
+    /// (drawn as small dots so it is clear which one the press grabs).
+    pub candidates: Vec<Vec3>,
+    /// S is held: a move of the centre handle drops the selection onto the
+    /// surface under the cursor even with surface snapping off (set by the
+    /// scene view every frame).
+    pub surface_hold: bool,
     /// Last copy count used by the array-duplicate dialog.
     pub array_count: usize,
     /// Last offset used by the array-duplicate dialog.
@@ -51,6 +58,8 @@ impl Default for LevelToolState {
             vertex_local: None,
             drag_points: Vec::new(),
             marker: None,
+            candidates: Vec::new(),
+            surface_hold: false,
             array_count: 3,
             array_offset: [2.0, 0.0, 0.0],
         }
@@ -195,8 +204,10 @@ fn grab_vertex(
 /// overrides a translate drag, or `None` to use the gizmo's own result.
 ///
 /// * `vertex` (V held): the grabbed selection vertex lands on the scene
-///   vertex under the cursor; without one the gizmo moves normally.
-/// * surface snapping (preference) on the centre handle: the selection
+///   vertex under the cursor; without one the selection stays where it
+///   started (following the gizmo would move it along a camera plane by
+///   an amount nobody can predict).
+/// * surface snapping (preference, or S held) on the centre handle: the selection
 ///   rests on the surface under the cursor, optionally aligned to it.
 #[allow(clippy::too_many_arguments)]
 pub fn drag_override(
@@ -234,7 +245,9 @@ pub fn drag_override(
         let current = core.active_world().compute_global_transform(primary).0;
         let target = core.vertex_under_cursor(cam, viewport, cursor, &ids, VERTEX_PICK_PIXELS);
         ui.level.marker = Some((current.transform_point3(local), target));
-        let target = target?;
+        let Some(target) = target else {
+            return Some(first.start_local);
+        };
         let pos = start.translation + (target - source_start);
         return Some(local_from_world(
             &first.parent_world,
@@ -244,7 +257,7 @@ pub fn drag_override(
             Quat::IDENTITY,
         ));
     }
-    if ui.prefs.surface_snap && first.axis == Axis::Center {
+    if (ui.prefs.surface_snap || ui.level.surface_hold) && first.axis == Axis::Center {
         let hit = core.raycast_surface(ray.0, ray.1, &ids, true)?;
         let start_rot = (parent_rot * first.start_local.rotation).normalize();
         let (pos, rot) = surface_placement(
@@ -267,7 +280,8 @@ pub fn drag_override(
 }
 
 /// While V is held without a drag, shows which vertex of the selection a
-/// vertex snap would grab.
+/// vertex snap would grab, the selection's other vertices near the cursor,
+/// and a scene vertex the cursor is already on.
 pub fn hover_marker(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -280,6 +294,7 @@ pub fn hover_marker(
         return;
     }
     ui.level.marker = None;
+    ui.level.candidates.clear();
     let (Some(cursor), true, false) = (cursor, vertex, core.is_playing()) else {
         return;
     };
@@ -292,11 +307,47 @@ pub fn hover_marker(
     };
     let local = grab_vertex(core, &roots, primary, cam, viewport, cursor);
     let world = core.active_world().compute_global_transform(primary).0;
-    ui.level.marker = Some((world.transform_point3(local), None));
+    let grabbed = world.transform_point3(local);
+    ui.level.candidates = nearby_vertices(core.subtree_vertices(&roots), cam, viewport, cursor);
+    let target = core.vertex_under_cursor(cam, viewport, cursor, &roots, VERTEX_PICK_PIXELS);
+    ui.level.marker = Some((grabbed, target));
 }
 
-/// Draws the vertex-snap marker: the grabbed vertex (orange) and the
-/// target vertex (green) joined by a line.
+/// Most vertex dots drawn around the cursor while V is held.
+pub const MAX_CANDIDATES: usize = 48;
+
+/// The vertices nearest to `cursor` on screen (at most [`MAX_CANDIDATES`],
+/// within 160 pixels), nearest first, without duplicates.
+pub fn nearby_vertices(
+    verts: Vec<Vec3>,
+    cam: &CameraDesc,
+    viewport: Vec2,
+    cursor: Vec2,
+) -> Vec<Vec3> {
+    let mut near: Vec<(f32, Vec3)> = verts
+        .into_iter()
+        .filter_map(|p| {
+            let s = world_to_screen(cam, p, viewport)?;
+            let d = s.distance(cursor);
+            (d.is_finite() && d <= 160.0).then_some((d, p))
+        })
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<Vec3> = Vec::new();
+    for (_, p) in near {
+        if out.len() >= MAX_CANDIDATES {
+            break;
+        }
+        if !out.iter().any(|q| q.distance_squared(p) < 1e-8) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Draws the vertex-snap preview: the selection's vertices near the
+/// cursor (small dots), the grabbed vertex (orange, labelled) and the
+/// target vertex (green, labelled with the distance) joined by a line.
 pub fn draw_marker(
     painter: &egui::Painter,
     ui: &UiState,
@@ -304,24 +355,47 @@ pub fn draw_marker(
     viewport: Vec2,
     rect: Rect,
 ) {
-    let Some((source, target)) = ui.level.marker else {
-        return;
-    };
     let to_screen = |p: Vec3| {
         world_to_screen(cam, p, viewport).map(|s| Pos2::new(s.x + rect.min.x, s.y + rect.min.y))
     };
     let orange = Color32::from_rgb(255, 160, 50);
     let green = Color32::from_rgb(90, 230, 120);
+    for c in ui.level.candidates.iter().filter_map(|p| to_screen(*p)) {
+        painter.circle(
+            c,
+            2.5,
+            Color32::from_black_alpha(160),
+            Stroke::new(1.0, orange),
+        );
+    }
+    let Some((source, target)) = ui.level.marker else {
+        return;
+    };
+    let tag = |at: Pos2, text: &str, color: Color32| {
+        let font = egui::FontId::proportional(11.5);
+        let g = painter.layout_no_wrap(text.to_string(), font, Color32::WHITE);
+        let r = Rect::from_min_size(
+            at + egui::vec2(10.0, -22.0),
+            g.size() + egui::vec2(8.0, 4.0),
+        );
+        painter.rect_filled(r, 3.0, Color32::from_black_alpha(190));
+        painter.rect_stroke(r, 3.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+        painter.galley(r.min + egui::vec2(4.0, 2.0), g, Color32::WHITE);
+    };
     let s = to_screen(source);
     if let Some(s) = s {
-        painter.circle(s, 5.0, orange.gamma_multiply(0.5), Stroke::new(2.0, orange));
+        painter.circle(s, 6.0, orange.gamma_multiply(0.5), Stroke::new(2.0, orange));
+        if ui.drag.is_none() {
+            tag(s, "grab (V + drag)", orange);
+        }
     }
-    if let Some(t) = target.and_then(to_screen) {
+    if let Some((t, tp)) = target.and_then(|tp| to_screen(tp).map(|t| (t, tp))) {
         if let Some(s) = s {
             painter.line_segment([s, t], Stroke::new(1.5, green));
         }
-        painter.circle_stroke(t, 8.0, Stroke::new(2.0, green));
-        painter.circle_filled(t, 2.5, green);
+        painter.circle_stroke(t, 9.0, Stroke::new(2.0, green));
+        painter.circle_filled(t, 3.0, green);
+        tag(t, &format!("snap to · {:.2} m", source.distance(tp)), green);
     }
 }
 
@@ -525,10 +599,12 @@ mod tests {
         assert!(src.abs_diff_eq(Vec3::new(0.5, 1.0, 0.5), 1e-4));
         assert!(tgt.unwrap().abs_diff_eq(target_corner, 1e-4));
         // Its own vertices never count as targets; far from any vertex the
-        // gizmo moves normally.
+        // selection stays where it started (no unpredictable gizmo motion).
         let empty = world_to_screen(&cam, Vec3::new(-6.0, 0.0, -4.0), vp).unwrap();
         let ray = crate::camera::screen_ray(&cam, empty, vp);
-        assert!(drag_override(&mut core, &mut ui, &drags, ray, empty, &cam, vp, true).is_none());
+        let stay = drag_override(&mut core, &mut ui, &drags, ray, empty, &cam, vp, true).unwrap();
+        assert_eq!(stay.translation, Vec3::new(0.0, 0.5, 0.0));
+        assert!(ui.level.marker.unwrap().1.is_none());
         // Releasing V forgets the grabbed vertex.
         assert!(drag_override(&mut core, &mut ui, &drags, ray, empty, &cam, vp, false).is_none());
         assert!(ui.level.marker.is_none());

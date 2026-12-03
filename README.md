@@ -66,12 +66,17 @@ a terminal that did not inherit the desktop session (IDE terminals, SSH,
 launchers), they find the user's running Wayland or X11 session themselves.
 Use `--headless` to run the editor without a window.
 
-Editor controls: right-drag to orbit (hold it and use WASD/QE to fly),
-middle-drag to pan, scroll to zoom, F to frame the selection, W/E/R to switch
-gizmo modes, Ctrl to snap (`[`/`]` halve/double the step, hold V and
-drag from a vertex to snap it onto another), Ctrl+Z/Y to undo/redo, Ctrl+S to save, Ctrl+D to
-duplicate, Del to delete. While playing, click the viewport to send input to
-the game and press Shift+Esc to release it.
+Editor controls: right-drag to look around (hold it and use WASD/QE to fly),
+Shift+middle-drag or Alt+left-drag to orbit around the selection (the
+middle button can orbit instead of pan in Preferences), middle-drag to pan, scroll to zoom, F to frame the selection, Alt+J/H/K for orthographic
+top/front/right views (Alt+G back to perspective), Ctrl+1..9 to save a view
+and 1..9 to return to it, M for the ruler, W/E/R/T to switch gizmo modes,
+Ctrl to snap (`[`/`]` halve/double the step, hold V and drag from a vertex to
+snap it onto another, hold S to drop onto a surface), Ctrl+Z/Y to undo/redo,
+Ctrl+S to save, Ctrl+D to duplicate, Del to delete. The placement palette
+(toolbar) places blockout pieces and prefabs with a click, B places again.
+While playing, click the viewport to send input to the game and press
+Shift+Esc to release it.
 
 ## A Spark script
 

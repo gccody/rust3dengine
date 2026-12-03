@@ -222,6 +222,27 @@ on `blockout`, changes the parameters and rebuilds the parts.
 `entity.duplicate_array` makes `count` copies, each `offset` further along,
 as one undo step.
 
+## Scene view
+
+The `camera.*` methods drive the editor camera the way the scene view's
+keys do: `camera.view` switches to the orthographic Top/Front/Right (and
+opposite) views (Alt+J/H/K, Alt+Shift+J/H/K; Alt+G back to perspective),
+`camera.bookmark_save`/`camera.bookmark_restore` are Ctrl+1..9 and 1..9 (the
+views are saved per project in `.ember/viewport.ron`), `camera.frame` is F.
+`viewport.grid` sets the grid height, which is also where new objects land
+when nothing is under the cursor. `selection.box` selects through the editor
+camera exactly like dragging a box (whole models and blockout pieces, as a
+click selects them). `level.placement_point` and `level.place_prefab` are
+the placement palette: the surface under a ray, rounded to the grid within
+the surface. `level.bounds` and `level.measure` answer what the dimension
+labels and the ruler (M) show.
+
+```sh
+ember-ctl -p my_game camera.view '{"view": "top"}'
+ember-ctl -p my_game camera.bookmark_save '{"slot": 1}'
+ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "origin": [0, 10, 0], "direction": [0, -1, 0], "snap": 0.5}'
+```
+
 ## Methods
 
 | Method | Params | Description |
@@ -374,3 +395,17 @@ as one undo step.
 | `particles.preview` | `enabled?: bool, step?: float (seconds, at most 10)` | Edit-mode preview: turn the real-time preview on or off (off removes previewed particles) and/or advance it by `step` seconds in 1/60 s frames. A step pauses the real-time preview until `enabled: true`, so consecutive steps are reproducible. Returns `{frames}` plus the `particles.info` fields. |
 | `lod.info` | `id: int` | `{id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, force_level (authored), preview_level (editor override), camera_distance}`. |
 | `lod.preview` | `id: int, level: int\|null` | Draw one level (0 = the mesh renderer's mesh) in the editor's views and screenshots, or `null` for automatic selection. A transient editor override: `force_level` is untouched, nothing is saved or undoable, and opening another scene clears it. Returns `lod.info`. |
+| `camera.get` | — | The editor camera: `{focus, yaw_degrees, pitch_degrees, distance, fov_degrees, ortho, ortho_half_height, view ("Top", "Front", ..., "Perspective" or "Orthographic"), position}`. |
+| `camera.set` | `focus?: [x,y,z], yaw_degrees?: float, pitch_degrees?: float (-90..=90), distance?: float (0.05..=5000), fov_degrees?: float (20..=120), ortho?: bool` | Move the editor camera (only the given fields change; the distance is also the orthographic zoom). Returns `camera.get`. |
+| `camera.view` | `view: "top"\|"bottom"\|"front"\|"back"\|"right"\|"left"\|"perspective", ortho?: bool (true for axis views)` | Look at the focus from an axis side (orthographic unless `ortho: false`), or return to perspective keeping the angle. Returns `camera.get`. |
+| `camera.frame` | `ids?: [int]` (default: the selection) | Frame the objects (their meshes' bounds, or their origins) like F. Returns `camera.get`. |
+| `camera.bookmark_save` | `slot: int (1..=9)` | Save the current editor view (Ctrl+1..9). Saved per project. Returns `{slot, focus, yaw, pitch, distance, ortho}`. |
+| `camera.bookmark_restore` | `slot: int (1..=9)` | Move the editor camera to a saved view (1..9). Fails for an empty slot. Returns `camera.get`. |
+| `camera.bookmark_clear` | `slot: int (1..=9)` | Forget a saved view. Returns `{cleared}`. |
+| `camera.bookmarks` | — | Every slot: `{bookmarks: [null \| {slot, focus, yaw, pitch, distance, ortho}]}` (index 0 is slot 1). |
+| `viewport.grid` | `height?: float (±10000)` | Get or set the grid height (also the plane objects are placed on when nothing is under the cursor). Saved per project. Returns `{height}`. |
+| `selection.box` | `min: [x,y], max: [x,y]` (viewport pixels), `viewport: [w,h], additive?: bool` | Box selection through the editor camera: every visible object whose origin projects into the rectangle, selected as a click would select it (whole models and blockout pieces). Returns `selection.get`. |
+| `level.placement_point` | `origin: [x,y,z], direction: [x,y,z], snap?: float, exclude?: [int]` | Where the placement palette puts something along the ray: the nearest visible mesh, else the grid plane, else 10 m along the ray; `snap` rounds to the grid within the surface (the height on a floor is kept). Returns `{entity, point, normal, distance}`. |
+| `level.place_prefab` | `path: string, origin: [x,y,z], direction: [x,y,z], snap?: float` | Instantiate a linked prefab with its lowest point resting on `level.placement_point`, uniquely named. One undo step. Returns `{id, point}`. |
+| `level.bounds` | `ids?: [int]` (default: the selection) | World bounding box of the objects' visible meshes (objects without meshes count with their origin): `{min, max, size, center}`. |
+| `level.measure` | `from: [x,y,z], to: [x,y,z]` | Distance between two points, like the ruler: `{distance, horizontal, delta}`. |

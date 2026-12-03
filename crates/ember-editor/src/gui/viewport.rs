@@ -3,8 +3,13 @@
 //!
 //! Navigation follows the conventions people bring from other editors:
 //! hold the right mouse button to look around and fly with WASD/QE (scroll
-//! while flying changes speed), middle-drag to pan, Alt+left-drag to orbit,
-//! scroll to zoom, F to frame.
+//! while flying changes speed), middle-drag to pan, Shift+middle-drag or
+//! Alt+left-drag to orbit around the selection (Shift+middle works when the
+//! window manager takes Alt+drag; the middle button can also orbit Blender
+//! style), scroll to zoom, F to frame; orthographic axis
+//! views, saved views, the ruler, the placement palette and blockout
+//! handles come from [`super::view_tools`], [`super::place_palette`] and
+//! [`super::blockout_handles`].
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2 as EVec2,
@@ -13,18 +18,19 @@ use ember_runtime::core::glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::{
     AudioSource, Camera, Collider, ColliderShape, DirectionalLight, EntityId, PointLight,
-    Transform, World,
+    SpotLight, Transform, World,
 };
 use ember_runtime::renderer::{CameraDesc, DebugLine};
 
 use super::commands::{self, Command};
-use super::icons;
 use super::level_tools;
 use super::state::{Action, Marquee, UiState};
 use super::theme::{self, PALETTE};
 use super::ui_tools;
+use super::view_tools::{self, NavMode, ViewCmd};
 use super::widgets;
-use crate::camera::{screen_ray, world_to_screen};
+use super::{blockout_handles, icons, place_palette};
+use crate::camera::{AxisView, screen_ray, world_to_screen};
 use crate::core::EditorCore;
 use crate::gizmo::{Axis, Gizmo, GizmoBounds, GizmoDrag, GizmoMode, GizmoSpace, Snap};
 
@@ -174,6 +180,8 @@ fn icon_entities(world: &World) -> Vec<(EntityId, &'static str, Color32)> {
             (icons::SUN, Color32::from_rgb(0xf0, 0xcf, 0x6a))
         } else if world.has::<PointLight>(id) {
             (icons::LIGHTBULB, Color32::from_rgb(0xf0, 0xcf, 0x6a))
+        } else if world.has::<SpotLight>(id) {
+            (icons::FLASHLIGHT, Color32::from_rgb(0xf0, 0xcf, 0x6a))
         } else if world.has::<AudioSource>(id) {
             (icons::SPEAKER_HIGH, Color32::from_rgb(0xc9, 0x9c, 0xe8))
         } else {
@@ -227,6 +235,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         badge(
             &painter,
             rect,
+            ui.view.stats,
             &format!(
                 "{}  Game has input — Shift+Esc to release",
                 icons::GAME_CONTROLLER
@@ -255,48 +264,82 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     });
     let d = Vec2::new(delta.x, delta.y);
     let navigating_here = response.dragged() || response.hovered();
-    let flying = secondary && navigating_here && !modifiers.alt;
-    if flying {
-        core.editor_camera
-            .look(d, ui.prefs.look_sensitivity, ui.prefs.invert_y);
-        if scroll != 0.0 {
-            let f = if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 };
-            ui.prefs.camera_speed = (ui.prefs.camera_speed * f).clamp(0.05, 50.0);
-            ui.prefs_dirty = true;
-        }
-        let mut fly = Vec3::ZERO;
-        ctx.input(|i| {
-            for (k, v) in [
-                (egui::Key::W, Vec3::NEG_Z),
-                (egui::Key::S, Vec3::Z),
-                (egui::Key::A, Vec3::NEG_X),
-                (egui::Key::D, Vec3::X),
-                (egui::Key::E, Vec3::Y),
-                (egui::Key::Q, Vec3::NEG_Y),
-            ] {
-                if i.key_down(k) {
-                    fly += v;
-                }
+    let nav = if navigating_here {
+        view_tools::nav_mode(
+            ui.prefs.middle_drag,
+            view_tools::NavInput {
+                primary,
+                secondary,
+                middle,
+                alt: modifiers.alt,
+                shift: modifiers.shift,
+                ctrl: modifiers.command,
+            },
+            core.editor_camera.ortho,
+        )
+    } else {
+        NavMode::None
+    };
+    let flying = nav == NavMode::Fly;
+    if nav != NavMode::Orbit {
+        ui.view_tools.orbit_pivot = None;
+    }
+    match nav {
+        NavMode::Fly => {
+            core.editor_camera
+                .look(d, ui.prefs.look_sensitivity, ui.prefs.invert_y);
+            if scroll != 0.0 {
+                let f = if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                ui.prefs.camera_speed = (ui.prefs.camera_speed * f).clamp(0.05, 50.0);
+                ui.prefs_dirty = true;
             }
-        });
-        if fly != Vec3::ZERO {
-            let speed = 6.0 * ui.prefs.camera_speed * dt * if modifiers.shift { 3.0 } else { 1.0 };
-            core.editor_camera.fly(fly.normalize(), speed);
+            let mut fly = Vec3::ZERO;
+            ctx.input(|i| {
+                for (k, v) in [
+                    (egui::Key::W, Vec3::NEG_Z),
+                    (egui::Key::S, Vec3::Z),
+                    (egui::Key::A, Vec3::NEG_X),
+                    (egui::Key::D, Vec3::X),
+                    (egui::Key::E, Vec3::Y),
+                    (egui::Key::Q, Vec3::NEG_Y),
+                ] {
+                    if i.key_down(k) {
+                        fly += v;
+                    }
+                }
+            });
+            if fly != Vec3::ZERO {
+                let speed =
+                    6.0 * ui.prefs.camera_speed * dt * if modifiers.shift { 3.0 } else { 1.0 };
+                core.editor_camera.fly(fly.normalize(), speed);
+            }
+            u.ctx().request_repaint();
         }
-        u.ctx().request_repaint();
-    } else if modifiers.alt && primary && navigating_here {
-        core.editor_camera.orbit(d);
-    } else if modifiers.alt && secondary && navigating_here {
-        core.editor_camera.zoom(-d.y / 40.0);
-    } else if middle && navigating_here {
-        core.editor_camera.pan(d, rect.height());
-    } else if response.hovered() && scroll != 0.0 {
-        core.editor_camera.zoom(scroll / 50.0);
+        NavMode::Orbit => {
+            // The pivot is chosen when the orbit starts and kept for the drag.
+            let pivot = *ui.view_tools.orbit_pivot.get_or_insert_with(|| {
+                view_tools::orbit_pivot(
+                    &core.editor_camera,
+                    ui.view_tools.selection_bounds,
+                    ui.prefs.orbit_selection,
+                    size,
+                )
+            });
+            core.editor_camera.orbit_around(pivot, d);
+        }
+        NavMode::Zoom => core.editor_camera.zoom(-d.y / 40.0),
+        NavMode::Pan => core.editor_camera.pan(d, rect.height()),
+        NavMode::None => {
+            if response.hovered() && scroll != 0.0 {
+                core.editor_camera.zoom(scroll / 50.0);
+            }
+        }
     }
     if flying {
         badge(
             &painter,
             rect,
+            ui.view.stats,
             &format!(
                 "{}  Fly: WASD · Q/E down/up · Shift fast · scroll speed ×{:.2}",
                 icons::MOUSE,
@@ -364,11 +407,35 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let pointer = response
         .hover_pos()
         .or_else(|| response.interact_pointer_pos());
+    // ---- Level-design tools that take the left button over: blockout
+    // handles, the ruler, placement from the palette.
+    let tool_snap = (ui.snap || modifiers.command).then_some(ui.prefs.snap_translate);
+    let no_text_focus = ctx.memory(|m| m.focused().is_none());
+    let tool_busy = if ui.view_tools.handle_drag.is_some() {
+        blockout_handles::input(
+            core, ui, &response, &cam, size, to_local, pointer, tool_snap,
+        )
+    } else if playing || modifiers.alt || nav != NavMode::None || ui.drag.is_some() {
+        false
+    } else if ui.view_tools.ruler_on {
+        let vertex = no_text_focus && ctx.input(|i| i.key_down(egui::Key::V));
+        let press = ctx.input(|i| i.pointer.press_origin());
+        view_tools::ruler_input(
+            core, ui, &response, &cam, size, to_local, press, vertex, tool_snap,
+        )
+    } else if ui.view_tools.placing.is_some() {
+        place_palette::input(core, ui, &response, &cam, size, to_local)
+    } else {
+        blockout_handles::input(
+            core, ui, &response, &cam, size, to_local, pointer, tool_snap,
+        )
+    };
     ui.hovered_axis = None;
     if let (Some((_, g)), Some(p)) = (&gizmo, pointer)
         && ui.drag.is_none()
         && ui.marquee.is_none()
         && !modifiers.alt
+        && !tool_busy
     {
         ui.hovered_axis = g.hit(&cam, size, to_local(p));
     }
@@ -411,8 +478,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // Hold V: vertex snapping (see `level_tools`). A press anywhere then
     // drags the selection by the vertex the hover marker shows.
     let vertex_key = !modifiers.command
-        && ctx.memory(|m| m.focused().is_none())
+        && no_text_focus
+        && !ui.view_tools.ruler_on
         && ctx.input(|i| i.key_down(egui::Key::V));
+    // Hold S during a move: drop onto the surface under the cursor even
+    // with surface snapping off.
+    ui.level.surface_hold =
+        !modifiers.command && no_text_focus && ctx.input(|i| i.key_down(egui::Key::S));
     let vertex_grab = level_tools::starts_vertex_drag(vertex_key, ui.gizmo_mode, gizmo.is_some());
     let grab_axis = if vertex_grab {
         Some(Axis::Center)
@@ -421,6 +493,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     };
     if response.drag_started_by(egui::PointerButton::Primary)
         && !modifiers.alt
+        && !tool_busy
         && let (Some((pid, g)), Some(axis), Some(p)) = (gizmo, grab_axis, press_origin.or(pointer))
     {
         let lp = to_local(p);
@@ -472,6 +545,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 GizmoMode::Resize => "Resize",
             };
             core.begin_edit(label);
+            if axis == Axis::Center
+                && ui.gizmo_mode == GizmoMode::Translate
+                && !vertex_grab
+                && !ui.prefs.surface_snap
+                && !ui.view_tools.surface_hint_shown
+            {
+                ui.view_tools.surface_hint_shown = true;
+                ui.toast(
+                    ember_runtime::LogLevel::Info,
+                    "Tip: hold S while dragging to drop the selection onto the surface under \
+                     the cursor (the stack button in the toolbar keeps surface snapping on; \
+                     hold V to snap vertex to vertex).",
+                );
+            }
             let dragged: Vec<EntityId> = drags.iter().map(|(_, id)| *id).collect();
             if vertex_grab {
                 level_tools::begin_vertex_drag(core, ui, &dragged, &cam, size, lp);
@@ -600,6 +687,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if response.clicked_by(egui::PointerButton::Primary)
         && ui.hovered_axis.is_none()
         && !modifiers.alt
+        && !tool_busy
         && let Some(p) = pointer
     {
         let ui_hit = if ui.view.game_ui && !playing {
@@ -639,6 +727,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !ui_busy
         && ui.ui_tools.drag.is_none()
         && !modifiers.alt
+        && !tool_busy
         && let Some(p) = press_origin.or(pointer)
     {
         ui.marquee = Some(Marquee {
@@ -662,7 +751,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         if !primary {
             let m = *m;
             ui.marquee = None;
-            box_select(core, &cam, rect, size, m);
+            box_select(core, ui, &cam, rect, size, m);
         }
     }
 
@@ -671,6 +760,31 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         draw_gizmo(&painter, ui, g, &cam, size, rect);
     }
     level_tools::draw_marker(&painter, ui, &cam, size, rect);
+    if !playing {
+        blockout_handles::draw(&painter, core, ui, &cam, rect, pointer);
+        view_tools::draw_dimensions(&painter, core, ui, &cam, rect);
+        view_tools::draw_ruler(&painter, ui, &cam, rect);
+        place_palette::draw_ghost(&painter, core, ui, &cam, rect, pointer);
+        if ui.view_tools.ruler_on {
+            badge(
+                &painter,
+                rect,
+                ui.view.stats,
+                &format!(
+                    "{}  Ruler: drag to measure · hold V for vertices, Ctrl for the grid · M or Esc ends",
+                    icons::RULER
+                ),
+                PALETTE.accent,
+            );
+        }
+    }
+    view_tools::draw_pivot(&painter, ui, &cam, rect);
+    view_tools::draw_view_name(
+        &painter,
+        core,
+        rect,
+        ui.snap.then_some(ui.prefs.snap_translate),
+    );
 
     // ---- Asset drop target.
     if let Some(path) = ui.dragging_asset.clone()
@@ -686,6 +800,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         badge(
             &painter,
             rect,
+            ui.view.stats,
             &format!(
                 "{}  Drop to place {}",
                 icons::DOWNLOAD_SIMPLE,
@@ -706,19 +821,46 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if response.secondary_clicked()
         && let Some(p) = response.interact_pointer_pos()
     {
+        // "Create here" puts new objects on the right-clicked spot.
+        ui.view_tools.menu_point = (!tool_busy)
+            .then(|| {
+                place_palette::placement_at(
+                    core,
+                    &cam,
+                    size,
+                    to_local(p),
+                    Some(ui.prefs.snap_translate),
+                )
+            })
+            .flatten()
+            .map(|h| place_palette::Placement {
+                ground: h.point,
+                yaw: commands::facing_yaw(&core.editor_camera),
+            });
         match hovered_icon {
+            _ if tool_busy => {}
             Some(id) if !core.selection.contains(id) => core.selection.set(Some(id)),
             Some(_) => {}
             None => ui.actions.push(Action::PickForMenu { pos: to_local(p) }),
         }
     }
+    // A right click ends placement or the ruler instead of opening the menu.
+    let menu_allowed = !tool_busy;
     response.context_menu(|m| {
+        if !menu_allowed {
+            m.close();
+            return;
+        }
+        // Creating comes first and never parents the new object to what
+        // was right-clicked (a child of a scaled floor would take its size
+        // and position, and dragging it looked like moving the floor).
+        let at = ui.view_tools.menu_point;
+        m.menu_button(format!("{}  Create here", icons::PLUS), |m| {
+            commands::create_menu_at(m, core, ui, None, at)
+        });
         if let Some(id) = core.selection.primary() {
+            m.separator();
             super::hierarchy::context_menu(m, core, ui, id);
-        } else {
-            m.menu_button(format!("{}  Create", icons::PLUS), |m| {
-                commands::create_menu(m, core, ui, None)
-            });
         }
     });
 
@@ -726,6 +868,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         badge(
             &painter,
             rect,
+            ui.view.stats,
             &format!("{}  Click to control the game", icons::CURSOR_CLICK),
             PALETTE.accent,
         );
@@ -740,11 +883,31 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let _ = flying;
 }
 
-fn badge(painter: &egui::Painter, rect: Rect, text: &str, color: Color32) {
+/// Width and height kept free for the statistics box in the bottom-left
+/// corner of the scene view (see `stats_overlay`).
+const STATS_BOX: egui::Vec2 = egui::vec2(268.0, 72.0);
+
+/// Where a hint badge of `size` goes: centred along the bottom of the
+/// view, nudged right past the statistics box when that is shown, or
+/// lifted above it when the view is too narrow to fit beside it.
+fn badge_rect(rect: Rect, size: egui::Vec2, stats: bool) -> Rect {
+    let mut r = Rect::from_center_size(egui::pos2(rect.center().x, rect.max.y - 24.0), size);
+    let stats_right = rect.min.x + STATS_BOX.x;
+    if stats && r.min.x < stats_right {
+        if stats_right + size.x <= rect.max.x - 8.0 {
+            r = r.translate(egui::vec2(stats_right - r.min.x, 0.0));
+        } else {
+            r = r.translate(egui::vec2(0.0, -STATS_BOX.y));
+        }
+    }
+    r
+}
+
+fn badge(painter: &egui::Painter, rect: Rect, stats: bool, text: &str, color: Color32) {
     let galley =
         painter.layout_no_wrap(text.to_string(), FontId::proportional(12.5), Color32::WHITE);
     let size = galley.size() + egui::vec2(16.0, 8.0);
-    let r = Rect::from_center_size(egui::pos2(rect.center().x, rect.max.y - 24.0), size);
+    let r = badge_rect(rect, size, stats);
     painter.rect(
         r,
         CornerRadius::same(12),
@@ -901,34 +1064,32 @@ fn draw_icons(
     hits
 }
 
-fn box_select(core: &mut EditorCore, cam: &CameraDesc, rect: Rect, size: Vec2, m: Marquee) {
-    let r = Rect::from_two_pos(m.start, m.end);
-    if r.width() < 4.0 && r.height() < 4.0 {
+/// Box selection: selects what a click would select for every object
+/// whose origin is inside the box (group roots rather than their parts,
+/// see [`crate::core::viewport::box_select_targets`]) and reveals the
+/// primary in the hierarchy.
+fn box_select(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    cam: &CameraDesc,
+    rect: Rect,
+    size: Vec2,
+    m: Marquee,
+) {
+    let a = Vec2::new(m.start.x - rect.min.x, m.start.y - rect.min.y);
+    let b = Vec2::new(m.end.x - rect.min.x, m.end.y - rect.min.y);
+    if (a - b).abs().max_element() < 4.0 {
         return;
     }
-    let world = core.active_world();
-    let mut hits = Vec::new();
-    for id in world.entities() {
-        let has_visual = world.has::<ember_runtime::core::MeshRenderer>(id)
-            || world.has::<Camera>(id)
-            || world.has::<DirectionalLight>(id)
-            || world.has::<PointLight>(id)
-            || world.has::<AudioSource>(id);
-        if !has_visual {
-            continue;
-        }
-        let p = world.global_transform(id).translation();
-        if let Some(s) = world_to_screen(cam, p, size)
-            && r.contains(Pos2::new(s.x + rect.min.x, s.y + rect.min.y))
-        {
-            hits.push(id);
-        }
-    }
+    let hits = crate::core::viewport::box_select_targets(core.active_world(), cam, size, a, b);
     if !m.additive {
         core.selection.clear();
     }
-    for h in hits {
-        core.selection.add(h);
+    for h in &hits {
+        core.selection.add(*h);
+    }
+    if let Some(&last) = hits.last() {
+        super::hierarchy::reveal(core.active_world(), ui, last);
     }
 }
 
@@ -1046,7 +1207,37 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                         {
                             ui.prefs_dirty = true;
                         }
+                        m.label(
+                            RichText::new("Hold S while moving to snap once")
+                                .small()
+                                .color(PALETTE.text_dim),
+                        );
                     });
+                    a.separator();
+                    for (cmd, on, icon, tip) in [
+                        (
+                            ViewCmd::Ruler,
+                            ui.view_tools.ruler_on,
+                            icons::RULER,
+                            "Ruler (M): drag in the view to measure",
+                        ),
+                        (
+                            ViewCmd::Palette,
+                            ui.view_tools.palette_open,
+                            icons::PACKAGE,
+                            "Placement palette: pick a piece or prefab, click in the view to place it (B places again)",
+                        ),
+                    ] {
+                        let tip = match cmd.shortcut() {
+                            Some(s) if !tip.contains('(') => {
+                                format!("{tip} ({})", ctx.format_shortcut(&s))
+                            }
+                            _ => tip.to_string(),
+                        };
+                        if widgets::icon_toggle(a, on, icon, &tip).clicked() {
+                            commands::run(Command::View(cmd), &ctx, core, ui);
+                        }
+                    }
                 });
             });
         });
@@ -1058,6 +1249,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
         .show(&ctx, |a| {
             overlay_frame().show(a, |a| {
                 a.horizontal(|a| {
+                    view_tools::view_picker(a, core, ui);
                     a.menu_button(RichText::new(format!("{}  View", icons::EYE)), |m| {
                         m.checkbox(&mut ui.view.grid, "Grid");
                         m.checkbox(&mut ui.view.icons, "Light, camera and sound icons");
@@ -1066,6 +1258,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                         m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
                         m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
                         m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
+                        view_tools::view_menu_rows(m, core, ui);
                         m.separator();
                         m.label(
                             RichText::new("Render mode")
@@ -1122,7 +1315,8 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
         });
     // Orientation widget (click an axis to look along it).
     let center = egui::pos2(rect.max.x - 52.0, rect.min.y + 92.0);
-    orientation_widget(u, core, center);
+    orientation_widget(u, core, ui, center);
+    place_palette::strip(&ctx, core, ui, rect);
     stats_overlay(&ctx, core, ui, rect);
 }
 
@@ -1155,8 +1349,9 @@ fn snap_step_field(a: &mut Ui, ui: &mut UiState) {
 fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rect) {
     if ui.view.stats {
         let world = core.active_world();
+        let [ui_ms, scene_ms, present_ms] = ui.frame_parts;
         let text = format!(
-            "{:.1} ms  ({:.0} fps)\n{} entities\n{} selected",
+            "{:.1} ms  ({:.0} fps)\nUI {ui_ms:.1} · scene {scene_ms:.1} · present {present_ms:.1}\n{} entities\n{} selected",
             ui.frame_ms,
             if ui.frame_ms > 0.0 {
                 1000.0 / ui.frame_ms
@@ -1169,15 +1364,24 @@ fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rec
         egui::Area::new(egui::Id::unique("viewport_stats"))
             .order(egui::Order::Middle)
             .pivot(Align2::LEFT_BOTTOM)
-            .fixed_pos(egui::pos2(rect.min.x + 8.0, rect.max.y - 8.0))
+            .fixed_pos(egui::pos2(
+                rect.min.x + 8.0,
+                rect.max.y
+                    - place_palette::bottom_clearance(
+                        ui.view_tools.palette_open && !core.is_playing(),
+                    ),
+            ))
             .interactable(false)
             .show(ctx, |a| {
                 overlay_frame().show(a, |a| {
-                    a.label(
-                        RichText::new(text)
-                            .monospace()
-                            .size(11.5)
-                            .color(PALETTE.text),
+                    a.add(
+                        egui::Label::new(
+                            RichText::new(text)
+                                .monospace()
+                                .size(11.5)
+                                .color(PALETTE.text),
+                        )
+                        .extend(),
                     );
                 });
             });
@@ -1193,7 +1397,11 @@ pub(super) fn overlay_frame() -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(4, 2))
 }
 
-fn orientation_widget(u: &mut Ui, core: &mut EditorCore, center: Pos2) {
+/// The axis gizmo in the view's corner: click an axis to look from that
+/// side in an orthographic view (the camera ends up on the clicked axis'
+/// side), click the centre to switch between perspective and
+/// orthographic.
+fn orientation_widget(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, center: Pos2) {
     let radius = 30.0;
     let rot = core.editor_camera.rotation().inverse();
     let painter = u.ctx().layer_painter(egui::LayerId::new(
@@ -1201,36 +1409,18 @@ fn orientation_widget(u: &mut Ui, core: &mut EditorCore, center: Pos2) {
         egui::Id::unique("orient"),
     ));
     painter.circle_filled(center, radius + 8.0, Color32::from_black_alpha(70));
-    let mut axes: Vec<(Vec3, &str, Color32, f32, f32)> = vec![
-        (
-            Vec3::X,
-            "X",
-            PALETTE.axis_x,
-            -std::f32::consts::FRAC_PI_2,
-            0.0,
-        ),
-        (Vec3::Y, "Y", PALETTE.axis_y, core.editor_camera.yaw, 1.55),
-        (Vec3::Z, "Z", PALETTE.axis_z, 0.0, 0.0),
-        (
-            Vec3::NEG_X,
-            "",
-            PALETTE.axis_x,
-            std::f32::consts::FRAC_PI_2,
-            0.0,
-        ),
-        (
-            Vec3::NEG_Y,
-            "",
-            PALETTE.axis_y,
-            core.editor_camera.yaw,
-            -1.55,
-        ),
-        (Vec3::NEG_Z, "", PALETTE.axis_z, std::f32::consts::PI, 0.0),
+    let mut axes: Vec<(Vec3, &str, Color32)> = vec![
+        (Vec3::X, "X", PALETTE.axis_x),
+        (Vec3::Y, "Y", PALETTE.axis_y),
+        (Vec3::Z, "Z", PALETTE.axis_z),
+        (Vec3::NEG_X, "", PALETTE.axis_x),
+        (Vec3::NEG_Y, "", PALETTE.axis_y),
+        (Vec3::NEG_Z, "", PALETTE.axis_z),
     ];
     // Draw back-to-front.
     axes.sort_by(|a, b| (rot * a.0).z.total_cmp(&(rot * b.0).z));
-    let mut clicked: Option<(f32, f32)> = None;
-    for (dir, label, color, yaw, pitch) in axes {
+    let mut clicked: Option<AxisView> = None;
+    for (dir, label, color) in axes {
         let v = rot * dir;
         let p = center + egui::vec2(v.x, -v.y) * radius;
         let positive = !label.is_empty();
@@ -1262,20 +1452,50 @@ fn orientation_widget(u: &mut Ui, core: &mut EditorCore, center: Pos2) {
                 Color32::BLACK,
             );
         }
-        let name = match (dir.x as i32, dir.y as i32, dir.z as i32) {
-            (1, 0, 0) => "Right view (looking along -X)",
-            (-1, 0, 0) => "Left view",
-            (0, 1, 0) => "Top view",
-            (0, -1, 0) => "Bottom view",
-            (0, 0, 1) => "Front view",
-            _ => "Back view",
+        let Some(view) = AxisView::ALL.into_iter().find(|v| v.side() == dir) else {
+            continue;
         };
-        if resp.on_hover_text(name).clicked() {
-            clicked = Some((yaw, pitch));
+        let tip = ViewCmd::Axis(view);
+        let shortcut = tip
+            .shortcut()
+            .map(|s| format!(" ({})", u.ctx().format_shortcut(&s)))
+            .unwrap_or_default();
+        if resp
+            .on_hover_text(format!("{}{shortcut}", tip.label()))
+            .clicked()
+        {
+            clicked = Some(view);
         }
     }
-    if let Some((yaw, pitch)) = clicked {
-        core.editor_camera.set_view(yaw, pitch);
+    // Centre: projection toggle.
+    let hub = u.interact(
+        Rect::from_center_size(center, EVec2::splat(12.0)),
+        u.scope_id().with("orient_hub"),
+        Sense::click(),
+    );
+    let ortho = core.editor_camera.ortho;
+    painter.circle(
+        center,
+        5.0,
+        if hub.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(if ortho { 210 } else { 90 })
+        },
+        Stroke::new(1.0, Color32::BLACK),
+    );
+    if hub
+        .on_hover_text(if ortho {
+            "Orthographic: click for perspective (Alt+G)"
+        } else {
+            "Perspective: click for orthographic"
+        })
+        .clicked()
+    {
+        ViewCmd::ToggleOrtho.run(core, ui);
+    }
+    if let Some(view) = clicked {
+        ViewCmd::Axis(view).run(core, ui);
     }
 }
 
@@ -1290,7 +1510,12 @@ pub fn overlay_lines(
     let playing = core.is_playing();
     let game_view = playing && ui.view.game_camera;
     if ui.view.grid && !game_view {
-        grid_lines(&mut lines, core);
+        view_tools::grid_lines(
+            &mut lines,
+            &core.editor_camera,
+            core.grid_height(),
+            ui.snap.then_some(ui.prefs.snap_translate),
+        );
     }
     if game_view {
         return lines;
@@ -1367,6 +1592,9 @@ pub fn overlay_lines(
                 c,
             );
         }
+        if let Some(sl) = world.get::<SpotLight>(id).map(|s| *s) {
+            spot_lines(&mut lines, pos, fwd, &sl);
+        }
         if let Some(cam) = world.get::<Camera>(id).map(|c| *c) {
             let rot = g.to_transform().rotation;
             frustum_lines(
@@ -1401,46 +1629,27 @@ fn line(a: Vec3, b: Vec3, color: Vec4) -> DebugLine {
     ember_runtime::render::line(a, b, color)
 }
 
-fn grid_lines(lines: &mut Vec<DebugLine>, core: &EditorCore) {
-    // The grid follows the camera focus with a spacing that matches the
-    // zoom level, fading out towards its edges.
-    let dist = core.editor_camera.distance.max(1.0);
-    let step = 10f32.powf((dist / 10.0).log10().floor()).max(0.1);
-    let n: i32 = 40;
-    let focus = core.editor_camera.focus;
-    let cx = (focus.x / (step * 10.0)).round() * step * 10.0;
-    let cz = (focus.z / (step * 10.0)).round() * step * 10.0;
-    let half = n as f32 * step;
-    for i in -n..=n {
-        let f = i as f32 * step;
-        let major = i % 10 == 0;
-        let fade = 1.0 - (i.unsigned_abs() as f32 / n as f32).powi(2);
-        let base = Vec4::new(0.42, 0.43, 0.47, if major { 0.55 } else { 0.28 } * fade);
-        let x = cx + f;
-        let z = cz + f;
-        // A line of constant x runs along Z: it is the Z axis when x = 0.
-        let along_z = if x.abs() < step * 0.01 {
-            Vec4::new(0.3, 0.45, 0.9, 0.85)
-        } else {
-            base
-        };
-        let along_x = if z.abs() < step * 0.01 {
-            Vec4::new(0.85, 0.3, 0.3, 0.85)
-        } else {
-            base
-        };
-        lines.push(DebugLine {
-            a: Vec3::new(x, 0.0, cz - half),
-            b: Vec3::new(x, 0.0, cz + half),
-            color: along_z,
-            depth_test: true,
-        });
-        lines.push(DebugLine {
-            a: Vec3::new(cx - half, 0.0, z),
-            b: Vec3::new(cx + half, 0.0, z),
-            color: along_x,
-            depth_test: true,
-        });
+/// The cone of a selected spot light: its rim at the range (at most
+/// 10 m, so long throws stay readable) and four edges from the light.
+fn spot_lines(out: &mut Vec<DebugLine>, pos: Vec3, fwd: Vec3, sl: &SpotLight) {
+    let c = Vec4::new(1.0, 0.85, 0.3, 0.9);
+    let len = if sl.range.is_finite() {
+        sl.range.clamp(0.1, 10.0)
+    } else {
+        1.0
+    };
+    let angle = if sl.outer_angle.is_finite() {
+        sl.outer_angle.clamp(0.5, 89.0).to_radians()
+    } else {
+        30f32.to_radians()
+    };
+    let radius = len * angle.tan();
+    let (u, v) = fwd.normalize_or(Vec3::NEG_Z).any_orthonormal_pair();
+    let rim = pos + fwd * len;
+    circle_lines(out, Mat4::IDENTITY, rim, u, v, radius, c);
+    for k in 0..4 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_2;
+        out.push(line(pos, rim + (u * a.cos() + v * a.sin()) * radius, c));
     }
 }
 
@@ -1601,6 +1810,25 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hint_badges_keep_clear_of_the_statistics_box() {
+        let view = Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1000.0, 500.0));
+        let size = egui::vec2(480.0, 24.0);
+        let plain = badge_rect(view, size, false);
+        assert_eq!(plain.center().x, view.center().x);
+        // Wide view: slides right beside the box.
+        let beside = badge_rect(view, size, true);
+        assert!(beside.min.x >= view.min.x + STATS_BOX.x);
+        assert_eq!(beside.center().y, plain.center().y);
+        // Narrow view: lifts above it.
+        let narrow = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 400.0));
+        let above = badge_rect(narrow, size, true);
+        assert!(above.max.y <= narrow.max.y - STATS_BOX.y + 12.0 + 1e-3);
+        // A short badge that already clears the box stays centred.
+        let short = badge_rect(view, egui::vec2(100.0, 24.0), true);
+        assert_eq!(short.center().x, view.center().x);
+    }
+
     use super::*;
 
     #[test]

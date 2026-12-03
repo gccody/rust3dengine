@@ -5,6 +5,7 @@
 
 pub mod asset_tools;
 pub mod assets;
+pub mod blockout_handles;
 pub mod blockout_ui;
 pub mod commands;
 pub mod completion;
@@ -23,6 +24,7 @@ pub mod layout;
 pub mod level_tools;
 pub mod nav_tools;
 pub mod palette;
+pub mod place_palette;
 pub mod prefab_ui;
 pub mod reflect;
 pub mod render_tools;
@@ -31,6 +33,7 @@ pub mod search_panel;
 pub mod state;
 pub mod theme;
 pub mod ui_tools;
+pub mod view_tools;
 pub mod viewport;
 pub mod widgets;
 pub mod world_panel;
@@ -115,6 +118,9 @@ struct App {
     last_reload_check: Instant,
     last_disk_check: Instant,
     last_session_save: Instant,
+    /// The window title last set (setting it every frame costs a window
+    /// manager round trip per frame on X11).
+    last_title: String,
     error: Option<String>,
     /// The window cursor is grabbed for a game's mouse-look.
     cursor_grabbed: bool,
@@ -201,6 +207,7 @@ fn save_session(core: &EditorCore, ui: &UiState) {
         // While the scene view is maximized, remember the full layout.
         layout: Some(ui.maximized.clone().unwrap_or_else(|| ui.dock.clone())),
         camera: Some(core.editor_camera.to_array()),
+        camera_ortho: core.editor_camera.ortho,
         view: ui.view,
         asset_dir: ui.assets.dir.clone(),
     };
@@ -620,7 +627,9 @@ impl App {
                         self.core.active_world(),
                         &commands::file_title(&path),
                     );
-                    let pos = at.unwrap_or_else(|| commands::spawn_point(&self.core));
+                    let pos = at.unwrap_or_else(|| {
+                        commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate)
+                    });
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
                         let root = instantiate_model(w, &model_nodes(&model), &path, &name);
                         let _ =
@@ -674,32 +683,11 @@ impl App {
         }
     }
 
-    /// When a click hits part of an imported model, select the model root
-    /// first; clicking again on a selected root selects the part.
+    /// What a click on `id` selects (the group root first, then the part;
+    /// the same rule box selection uses, see
+    /// [`crate::core::viewport::pick_target`]).
     fn prefab_root_for_pick(&self, id: EntityId) -> EntityId {
-        let world = self.core.active_world();
-        let mut top = id;
-        let mut p = world.parent(id);
-        while let Some(pid) = p {
-            // Stop at the first ancestor that is itself a selectable object
-            // root (has no mesh parent chain above it worth skipping).
-            top = pid;
-            p = world.parent(pid);
-        }
-        if top == id || self.core.selection.contains(top) || self.core.selection.contains(id) {
-            id
-        } else if world
-            .get::<ember_runtime::core::MeshRenderer>(top)
-            .is_none()
-            && world
-                .descendants(top)
-                .iter()
-                .all(|d| world.get::<ember_runtime::core::Script>(*d).is_none())
-        {
-            top
-        } else {
-            id
-        }
+        crate::core::viewport::pick_target(self.core.active_world(), id, self.core.selection.ids())
     }
 
     fn check_disk(&mut self) {
@@ -817,11 +805,23 @@ impl App {
             .selection
             .primary()
             .and_then(|id| self.selection_bounds(id));
+        // World bounds of the whole selection (orbit pivot, dimensions,
+        // grid to selection), and the hierarchy / inspector following
+        // selection changes.
+        self.ui.view_tools.selection_bounds =
+            if self.core.selection.is_empty() || self.core.is_playing() {
+                None
+            } else {
+                let ids = self.core.selection.ids().to_vec();
+                self.core.world_bounds(&ids)
+            };
+        view_tools::sync_selection(&self.core, &mut self.ui);
 
         // UI.
         let Some(gpu) = &mut self.gpu else { return };
         self.ui.viewport_texture = gpu.viewport.as_ref().map(|v| v.id);
         let raw = gpu.egui_state.take_egui_input(&gpu.window);
+        let ui_start = Instant::now();
         let core = &mut self.core;
         let ui_state = &mut self.ui;
         let thumbs = &mut self.thumbs;
@@ -849,7 +849,11 @@ impl App {
         self.handle_actions();
         let title = self.title();
         let gpu = self.gpu.as_mut().expect("gpu initialized");
-        gpu.window.set_title(&title);
+        if title != self.last_title {
+            gpu.window.set_title(&title);
+            self.last_title = title;
+        }
+        let scene_start = Instant::now();
 
         // Overlay lines need renderer bounds.
         let mut overlay = {
@@ -899,6 +903,10 @@ impl App {
             } else {
                 self.core.editor_camera.desc()
             };
+            let flat = (!game_view && self.core.editor_camera.ortho)
+                .then(|| crate::core::viewport::ortho_view_settings(settings))
+                .flatten();
+            let settings = flat.as_ref().unwrap_or(settings);
             // HUD commands are in logical pixels; scale them to the view.
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
                 match (&self.core.play, game_view) {
@@ -969,6 +977,7 @@ impl App {
         }
 
         // egui into the window.
+        let present_start = Instant::now();
         let frame = match gpu.surface.acquire(&gpu.ctx) {
             Ok(Some(f)) => f,
             Ok(None) => {
@@ -1037,6 +1046,15 @@ impl App {
         for id in &frees {
             gpu.egui_renderer.free_texture(id);
         }
+        let done = Instant::now();
+        self.ui.frame_parts = state::smooth_frame_parts(
+            self.ui.frame_parts,
+            [
+                scene_start.duration_since(ui_start),
+                present_start.duration_since(scene_start),
+                done.duration_since(present_start),
+            ],
+        );
         gpu.window.request_redraw();
     }
 
@@ -1187,6 +1205,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     }
     if let Some(c) = session.camera {
         core.editor_camera.set_from_array(c);
+        core.editor_camera.ortho = session.camera_ortho;
     }
     ui.view = session.view;
     ui.assets.dir = session.asset_dir;
@@ -1202,6 +1221,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         last_reload_check: Instant::now(),
         last_disk_check: Instant::now(),
         last_session_save: Instant::now(),
+        last_title: String::new(),
         error: None,
         cursor_grabbed: false,
         quit_confirmed: false,

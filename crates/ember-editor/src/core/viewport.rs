@@ -1,0 +1,711 @@
+//! Viewport operations shared by the GUI and automation: orthographic axis
+//! views, saved camera views (bookmarks), the grid height, what a click or
+//! a box selection selects, grid-snapped placement points, prefab
+//! placement resting on a surface, selection bounds and measurements.
+//!
+//! The scene view and the JSON-RPC methods (`camera.*`, `selection.box`,
+//! `level.placement_point`, `level.place_prefab`, `level.bounds`,
+//! `level.measure`) call the same functions here, so a level built over
+//! RPC behaves exactly like one built by hand. Bookmarks and the grid
+//! height are per project and survive restarts (`.ember/viewport.ron`,
+//! written atomically), in headless mode too.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use ember_runtime::core::assets::AssetSource;
+use ember_runtime::core::fsutil::atomic_write;
+use ember_runtime::core::glam::{Vec2, Vec3};
+use ember_runtime::core::scene::SceneSettings;
+use ember_runtime::core::{EntityId, MeshRenderer, Script, Transform, World};
+use ember_runtime::renderer::CameraDesc;
+use serde::{Deserialize, Serialize};
+
+use super::level::subtree_corners;
+use super::{EditorCore, EditorError, EditorResult, SurfaceHit, invalid};
+use crate::camera::{AxisView, CameraBookmark, world_to_screen};
+use crate::snapping::{snap_on_surface, surface_placement};
+
+/// Number of bookmark slots (keys 1..9).
+pub const BOOKMARK_SLOTS: usize = 9;
+/// Largest grid height magnitude, in metres.
+pub const MAX_GRID_HEIGHT: f32 = 10_000.0;
+/// Largest bookmark file the editor reads.
+const MAX_STATE_BYTES: u64 = 64 * 1024;
+/// How far a placement ray reaches when it hits neither a mesh nor the
+/// grid plane in front of the camera.
+const MAX_PLACE_DISTANCE: f32 = 10_000.0;
+
+/// Per-project viewport state: saved views and the grid height.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewportState {
+    /// Height of the editor grid (and of the plane new objects are placed
+    /// on when nothing is under the cursor).
+    pub grid_height: f32,
+    /// Saved camera views, slot 1 first.
+    pub bookmarks: [Option<CameraBookmark>; BOOKMARK_SLOTS],
+}
+
+impl ViewportState {
+    /// Drops invalid values (the file is user-editable).
+    pub fn sanitized(mut self) -> Self {
+        if !self.grid_height.is_finite() {
+            self.grid_height = 0.0;
+        }
+        self.grid_height = self.grid_height.clamp(-MAX_GRID_HEIGHT, MAX_GRID_HEIGHT);
+        for b in &mut self.bookmarks {
+            if b.is_some_and(|b| !b.is_valid()) {
+                *b = None;
+            }
+        }
+        self
+    }
+}
+
+/// The scene settings an orthographic editor view is drawn with: without
+/// fog (`None` when there is none to remove). The orthographic eye sits
+/// far behind the scene so nothing is clipped, which would put the whole
+/// view deep in the fog; flat layout views are clearer without it anyway.
+/// Used by the scene view and by RPC captures through the editor camera.
+pub fn ortho_view_settings(settings: &SceneSettings) -> Option<SceneSettings> {
+    settings.environment.fog.enabled.then(|| {
+        let mut s = settings.clone();
+        s.environment.fog.enabled = false;
+        s
+    })
+}
+
+/// What a click on `id` selects: the top-level group the object belongs to
+/// (an empty root such as an imported model or a blockout piece) unless
+/// that group, or the object itself, is already selected, in which case
+/// the object itself (click again to drill down, like Unity). Roots that
+/// own a mesh or have scripts below them are not groups: their parts stay
+/// individually selectable.
+pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> EntityId {
+    let mut top = id;
+    let mut p = world.parent(id);
+    let mut steps = 0;
+    while let Some(pid) = p {
+        top = pid;
+        p = world.parent(pid);
+        steps += 1;
+        if steps > 10_000 {
+            break;
+        }
+    }
+    if top == id || selected.contains(&top) || selected.contains(&id) {
+        id
+    } else if world.get::<MeshRenderer>(top).is_none()
+        && world
+            .descendants(top)
+            .iter()
+            .all(|d| world.get::<Script>(*d).is_none())
+    {
+        top
+    } else {
+        id
+    }
+}
+
+/// Entities a box selection between the viewport pixels `a` and `b`
+/// (camera `cam`, viewport `size`) selects: every visible, active object
+/// (mesh, camera, light, sound) whose origin projects into the box, mapped
+/// to what a click on it would select in an empty selection (so a box
+/// around an imported model selects the model, like clicking it). In
+/// ascending id order, without duplicates. Boxes smaller than 4 pixels
+/// select nothing (they are clicks).
+pub fn box_select_targets(
+    world: &World,
+    cam: &CameraDesc,
+    size: Vec2,
+    a: Vec2,
+    b: Vec2,
+) -> Vec<EntityId> {
+    let lo = a.min(b);
+    let hi = a.max(b);
+    if !(lo.is_finite() && hi.is_finite()) || (hi.x - lo.x < 4.0 && hi.y - lo.y < 4.0) {
+        return Vec::new();
+    }
+    let inactive = world.inactive_entities();
+    let mut out = BTreeSet::new();
+    for id in world.entities() {
+        if inactive.contains(&id) || !selectable_in_view(world, id) {
+            continue;
+        }
+        let p = world.global_transform(id).translation();
+        let Some(s) = world_to_screen(cam, p, size) else {
+            continue;
+        };
+        if s.x >= lo.x && s.x <= hi.x && s.y >= lo.y && s.y <= hi.y {
+            out.insert(pick_target(world, id, &[]));
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Objects the scene view shows something for (a visible mesh or an icon).
+fn selectable_in_view(world: &World, id: EntityId) -> bool {
+    use ember_runtime::core::{AudioSource, Camera, DirectionalLight, PointLight, SpotLight};
+    world.get::<MeshRenderer>(id).is_some_and(|m| m.visible)
+        || world.has::<Camera>(id)
+        || world.has::<DirectionalLight>(id)
+        || world.has::<PointLight>(id)
+        || world.has::<SpotLight>(id)
+        || world.has::<AudioSource>(id)
+}
+
+/// A measurement between two points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Measurement {
+    /// Straight-line distance.
+    pub distance: f32,
+    /// `to - from`.
+    pub delta: Vec3,
+    /// Horizontal (XZ) distance.
+    pub horizontal: f32,
+}
+
+/// Measures from `from` to `to`.
+pub fn measure(from: Vec3, to: Vec3) -> Measurement {
+    let delta = to - from;
+    Measurement {
+        distance: delta.length(),
+        delta,
+        horizontal: Vec2::new(delta.x, delta.z).length(),
+    }
+}
+
+/// Validates a bookmark slot number (1..=9) and returns its index.
+fn slot_index(slot: usize) -> EditorResult<usize> {
+    if (1..=BOOKMARK_SLOTS).contains(&slot) {
+        Ok(slot - 1)
+    } else {
+        Err(invalid(format!(
+            "bookmark slot must be within 1..={BOOKMARK_SLOTS} (got {slot})"
+        )))
+    }
+}
+
+impl EditorCore {
+    fn viewport_state_path(&self) -> PathBuf {
+        self.project_dir.join(".ember").join("viewport.ron")
+    }
+
+    /// Loads the saved views and grid height (missing or broken files leave
+    /// the defaults; a broken file is reported in the log).
+    pub(super) fn load_viewport_state(&mut self) {
+        let path = self.viewport_state_path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
+        };
+        if meta.len() > MAX_STATE_BYTES {
+            self.log
+                .warn("editor", ".ember/viewport.ron is too large; ignored");
+            return;
+        }
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| ron::from_str::<ViewportState>(&t).map_err(|e| e.to_string()))
+        {
+            Ok(s) => self.viewport = s.sanitized(),
+            Err(e) => {
+                self.log
+                    .warn("editor", format!(".ember/viewport.ron ignored: {e}"));
+            }
+        }
+    }
+
+    fn save_viewport_state(&mut self) -> EditorResult<()> {
+        let path = self.viewport_state_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| EditorError::Io(e.to_string()))?;
+        }
+        let text = ron::ser::to_string_pretty(&self.viewport, ron::ser::PrettyConfig::default())
+            .map_err(|e| EditorError::Io(e.to_string()))?;
+        atomic_write(&path, text.as_bytes())
+            .map_err(|e| EditorError::Io(format!("{}: {e}", path.display())))
+    }
+
+    /// Saves the state; a failure is a warning (the change is in effect
+    /// for this session anyway).
+    fn persist_viewport_state(&mut self) {
+        if let Err(e) = self.save_viewport_state() {
+            self.log
+                .warn("editor", format!("cannot save the camera views: {e}"));
+        }
+    }
+
+    /// The saved views and grid height.
+    pub fn viewport_state(&self) -> &ViewportState {
+        &self.viewport
+    }
+
+    /// Looks at the camera focus from an axis side (orthographic when
+    /// `ortho`), keeping the focus and zoom.
+    pub fn set_axis_view(&mut self, view: AxisView, ortho: bool) {
+        self.editor_camera.set_axis_view(view, ortho);
+    }
+
+    /// Saves the current editor view in bookmark `slot` (1..=9).
+    pub fn save_bookmark(&mut self, slot: usize) -> EditorResult<CameraBookmark> {
+        let i = slot_index(slot)?;
+        let b = self.editor_camera.bookmark();
+        if !b.is_valid() {
+            return Err(invalid("the current view is not valid"));
+        }
+        self.viewport.bookmarks[i] = Some(b);
+        self.persist_viewport_state();
+        Ok(b)
+    }
+
+    /// Moves the editor camera to bookmark `slot` (1..=9).
+    pub fn restore_bookmark(&mut self, slot: usize) -> EditorResult<CameraBookmark> {
+        let i = slot_index(slot)?;
+        let b = self.viewport.bookmarks[i].ok_or_else(|| {
+            invalid(format!(
+                "no view saved in slot {slot} (press Ctrl+{slot} in the scene view to save one)"
+            ))
+        })?;
+        if !self.editor_camera.apply_bookmark(&b) {
+            return Err(invalid(format!("the view in slot {slot} is invalid")));
+        }
+        Ok(b)
+    }
+
+    /// Forgets bookmark `slot` (1..=9). Returns whether one was saved.
+    pub fn clear_bookmark(&mut self, slot: usize) -> EditorResult<bool> {
+        let i = slot_index(slot)?;
+        let had = self.viewport.bookmarks[i].take().is_some();
+        if had {
+            self.persist_viewport_state();
+        }
+        Ok(had)
+    }
+
+    /// Sets the grid height (finite, within ±[`MAX_GRID_HEIGHT`]).
+    pub fn set_grid_height(&mut self, height: f32) -> EditorResult<()> {
+        if !height.is_finite() || height.abs() > MAX_GRID_HEIGHT {
+            return Err(invalid(format!(
+                "grid height must be a finite number within ±{MAX_GRID_HEIGHT} m"
+            )));
+        }
+        if self.viewport.grid_height != height {
+            self.viewport.grid_height = height;
+            self.persist_viewport_state();
+        }
+        Ok(())
+    }
+
+    /// The grid height.
+    pub fn grid_height(&self) -> f32 {
+        self.viewport.grid_height
+    }
+
+    /// The world-space bounding box of the visible meshes of `ids` and
+    /// their descendants (objects without geometry count with their
+    /// origin). `None` when no id exists.
+    pub fn world_bounds(&mut self, ids: &[EntityId]) -> Option<(Vec3, Vec3)> {
+        let roots: Vec<EntityId> = {
+            let world = self.active_world();
+            ids.iter()
+                .copied()
+                .filter(|id| world.contains(*id))
+                .collect()
+        };
+        if roots.is_empty() {
+            return None;
+        }
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let points = self.subtree_vertices(&roots);
+        let world = self.active_world();
+        let origins = roots
+            .iter()
+            .filter(|r| {
+                // Roots whose subtree has geometry are covered by it.
+                !std::iter::once(**r)
+                    .chain(world.descendants(**r))
+                    .any(|e| world.get::<MeshRenderer>(e).is_some_and(|m| m.visible))
+            })
+            .map(|r| world.global_transform(*r).translation());
+        for p in points.into_iter().chain(origins) {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+
+    /// Where something placed along the ray lands: the nearest visible mesh
+    /// surface, else the grid plane (at [`EditorCore::grid_height`]) in front
+    /// of the camera, else a point 10 m along the ray. With `snap`, the hit
+    /// is moved onto the grid of that step within the surface (see
+    /// [`snap_on_surface`]); the coordinate along the surface normal is
+    /// kept, so the point stays on the surface. `exclude` (and
+    /// descendants) are ignored.
+    pub fn placement_point(
+        &mut self,
+        origin: Vec3,
+        dir: Vec3,
+        snap: Option<f32>,
+        exclude: &[EntityId],
+    ) -> EditorResult<SurfaceHit> {
+        let dir = dir.normalize_or_zero();
+        if !origin.is_finite() || dir == Vec3::ZERO {
+            return Err(invalid("the ray must be finite with a non-zero direction"));
+        }
+        if let Some(s) = snap
+            && !(s.is_finite() && s > 0.0)
+        {
+            return Err(invalid("the snap step must be a positive number"));
+        }
+        let mesh = self.raycast_surface(origin, dir, exclude, false);
+        let h = self.viewport.grid_height;
+        let plane = (dir.y.abs() > 1e-6)
+            .then(|| (h - origin.y) / dir.y)
+            .filter(|t| *t > 0.0 && *t < MAX_PLACE_DISTANCE)
+            .map(|t| SurfaceHit {
+                entity: None,
+                point: origin + dir * t,
+                normal: if dir.y < 0.0 { Vec3::Y } else { Vec3::NEG_Y },
+                distance: t,
+            });
+        let mut hit = match (mesh, plane) {
+            (Some(m), Some(p)) => {
+                if m.distance <= p.distance {
+                    m
+                } else {
+                    p
+                }
+            }
+            (Some(m), None) => m,
+            (None, Some(p)) => p,
+            (None, None) => SurfaceHit {
+                entity: None,
+                point: origin + dir * 10.0,
+                normal: -dir,
+                distance: 10.0,
+            },
+        };
+        if let Some(step) = snap {
+            hit.point = snap_on_surface(hit.point, hit.normal, step);
+        }
+        Ok(hit)
+    }
+
+    /// Instantiates the prefab `path` so its lowest point rests on `point`
+    /// (a surface with normal `normal`, usually from
+    /// [`EditorCore::placement_point`]), as one undo step. The instance
+    /// keeps the prefab root's own rotation and gets a unique name.
+    pub fn place_prefab(
+        &mut self,
+        path: &str,
+        point: Vec3,
+        normal: Vec3,
+    ) -> EditorResult<EntityId> {
+        if !point.is_finite() || !normal.is_finite() {
+            return Err(invalid("the placement point and normal must be finite"));
+        }
+        let path = ember_runtime::core::assets::normalize_path(path)
+            .map_err(|e| invalid(e.to_string()))?;
+        if !self.assets.exists(&path) {
+            return Err(EditorError::Io(format!("asset `{path}` not found")));
+        }
+        // A plain copy in a scratch world measures the prefab's geometry
+        // around its root before the real, linked instance is made.
+        let mut scratch = World::new();
+        let root = self
+            .prefabs
+            .instantiate(&mut scratch, &path, None, None, false)
+            .map_err(|e| invalid(e.to_string()))?;
+        let start = scratch
+            .get::<Transform>(root)
+            .map(|t| *t)
+            .unwrap_or_default();
+        let mut origin = start;
+        origin.translation = Vec3::ZERO;
+        let _ = scratch.insert(root, origin);
+        scratch.update_global_transforms();
+        let points = subtree_corners(&scratch, &mut self.level, root);
+        let (pos, _) = surface_placement(point, normal, start.rotation, false, &points);
+        self.instantiate_prefab_named(&path, None, Some(pos), true)
+    }
+
+    /// Is the entity's world position off the X/Z grid of `step` (test
+    /// helper for placement)?
+    #[cfg(test)]
+    pub(crate) fn off_grid(&self, id: EntityId, step: f32) -> bool {
+        let p = self.active_world().global_transform(id).translation();
+        [p.x, p.z]
+            .iter()
+            .any(|v| ((v / step).round() * step - v).abs() > 1e-4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::EditorCamera;
+    use ember_runtime::core::{Material, Primitive};
+
+    fn project() -> (tempfile::TempDir, EditorCore) {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        (dir, core)
+    }
+
+    fn mesh(core: &mut EditorCore, name: &str, pos: Vec3, parent: Option<EntityId>) -> EntityId {
+        let id = core
+            .create_entity(name, parent, Some(Transform::from_translation(pos)))
+            .unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(
+                id,
+                MeshRenderer::primitive(Primitive::Cube, Material::default()),
+            )
+            .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        id
+    }
+
+    #[test]
+    fn bookmarks_save_restore_and_persist() {
+        let (dir, mut core) = project();
+        core.editor_camera.focus = Vec3::new(5.0, 1.0, -3.0);
+        core.set_axis_view(AxisView::Top, true);
+        let saved = core.save_bookmark(3).unwrap();
+        assert!(saved.ortho);
+        core.editor_camera = EditorCamera::default();
+        let back = core.restore_bookmark(3).unwrap();
+        assert_eq!(back, saved);
+        assert_eq!(core.editor_camera.focus, Vec3::new(5.0, 1.0, -3.0));
+        assert_eq!(core.editor_camera.axis_view(), Some(AxisView::Top));
+        // Bad slots and empty slots are errors with a hint.
+        assert!(core.save_bookmark(0).is_err());
+        assert!(core.save_bookmark(10).is_err());
+        let e = core.restore_bookmark(4).unwrap_err().to_string();
+        assert!(e.contains("Ctrl+4"), "{e}");
+        // The file survives a restart; clearing removes it.
+        core.set_grid_height(2.5).unwrap();
+        drop(core);
+        let mut core = EditorCore::open(dir.path(), false).unwrap();
+        assert_eq!(core.viewport_state().bookmarks[2], Some(saved));
+        assert_eq!(core.grid_height(), 2.5);
+        assert!(core.clear_bookmark(3).unwrap());
+        assert!(!core.clear_bookmark(3).unwrap());
+        assert!(core.restore_bookmark(3).is_err());
+    }
+
+    #[test]
+    fn broken_viewport_files_are_ignored_with_a_warning() {
+        let (dir, _core) = project();
+        let path = dir.path().join(".ember").join("viewport.ron");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not ron at all (").unwrap();
+        let core = EditorCore::open(dir.path(), false).unwrap();
+        assert_eq!(core.viewport_state(), &ViewportState::default());
+        assert!(
+            core.log
+                .entries()
+                .any(|e| e.message.contains("viewport.ron"))
+        );
+        // Garbage values are dropped field by field.
+        let s = ViewportState {
+            grid_height: f32::NAN,
+            bookmarks: [Some(CameraBookmark {
+                focus: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                distance: -2.0,
+                ortho: false,
+            }); BOOKMARK_SLOTS],
+        }
+        .sanitized();
+        assert_eq!(s, ViewportState::default());
+        let s = ViewportState {
+            grid_height: 1.0e9,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(s.grid_height, MAX_GRID_HEIGHT);
+    }
+
+    #[test]
+    fn grid_height_is_validated() {
+        let (_d, mut core) = project();
+        assert!(core.set_grid_height(f32::NAN).is_err());
+        assert!(core.set_grid_height(MAX_GRID_HEIGHT * 2.0).is_err());
+        core.set_grid_height(-3.0).unwrap();
+        assert_eq!(core.grid_height(), -3.0);
+    }
+
+    #[test]
+    fn click_and_box_select_the_same_group() {
+        let (_d, mut core) = project();
+        let group = core.create_entity("Model", None, None).unwrap();
+        let part = mesh(&mut core, "Part", Vec3::new(0.0, 0.5, 0.0), Some(group));
+        let lone = mesh(&mut core, "Lone", Vec3::new(3.0, 0.5, 0.0), None);
+        let world = &core.world;
+        assert_eq!(pick_target(world, part, &[]), group);
+        // Drill down once the group is selected.
+        assert_eq!(pick_target(world, part, &[group]), part);
+        assert_eq!(pick_target(world, lone, &[]), lone);
+        let cam = EditorCamera::default().desc();
+        let size = Vec2::new(800.0, 600.0);
+        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size);
+        assert!(all.contains(&group) && all.contains(&lone), "{all:?}");
+        assert!(!all.contains(&part), "the box picks the group like a click");
+        // A tiny box is a click; an empty area selects nothing.
+        assert!(box_select_targets(world, &cam, size, Vec2::ONE, Vec2::splat(2.0)).is_empty());
+        let s = world_to_screen(&cam, Vec3::new(3.0, 0.5, 0.0), size).unwrap();
+        let only = box_select_targets(world, &cam, size, s - 10.0, s + 10.0);
+        assert_eq!(only, vec![lone]);
+        // A root with a script below it keeps its parts selectable.
+        let scripted = core.create_entity("Player", None, None).unwrap();
+        let body = mesh(&mut core, "Body", Vec3::new(-3.0, 0.5, 0.0), Some(scripted));
+        core.edit("script", |w, _| {
+            w.insert(body, Script::default())
+                .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        assert_eq!(pick_target(&core.world, body, &[]), body);
+    }
+
+    #[test]
+    fn inactive_and_hidden_objects_are_not_box_selected() {
+        let (_d, mut core) = project();
+        let a = mesh(&mut core, "A", Vec3::ZERO, None);
+        core.edit("hide", |w, _| {
+            if let Some(mut m) = w.get_mut::<MeshRenderer>(a) {
+                m.visible = false;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let cam = EditorCamera::default().desc();
+        let size = Vec2::new(800.0, 600.0);
+        assert!(!box_select_targets(&core.world, &cam, size, Vec2::ZERO, size).contains(&a));
+    }
+
+    #[test]
+    fn placement_points_snap_on_the_surface() {
+        let (_d, mut core) = project();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        // Nothing in the scene: the grid plane.
+        let hit = core
+            .placement_point(Vec3::new(0.3, 10.0, 0.7), Vec3::NEG_Y, Some(0.5), &[])
+            .unwrap();
+        assert_eq!(hit.entity, None);
+        assert!(
+            hit.point.abs_diff_eq(Vec3::new(0.5, 0.0, 0.5), 1e-5),
+            "{}",
+            hit.point
+        );
+        // The grid plane follows the grid height.
+        core.set_grid_height(2.0).unwrap();
+        let hit = core
+            .placement_point(Vec3::new(1.1, 10.0, -0.2), Vec3::NEG_Y, Some(1.0), &[])
+            .unwrap();
+        assert!(hit.point.abs_diff_eq(Vec3::new(1.0, 2.0, 0.0), 1e-5));
+        core.set_grid_height(0.0).unwrap();
+        // A cube's top face: snapped in X/Z, height kept on the face.
+        let cube = mesh(&mut core, "Box", Vec3::new(0.0, 0.5, 0.0), None);
+        let hit = core
+            .placement_point(Vec3::new(0.2, 10.0, 0.1), Vec3::NEG_Y, Some(0.25), &[])
+            .unwrap();
+        assert_eq!(hit.entity, Some(cube));
+        assert!(
+            hit.point.abs_diff_eq(Vec3::new(0.25, 1.0, 0.0), 1e-5),
+            "{}",
+            hit.point
+        );
+        // Excluded objects are looked through; no snap keeps the exact hit.
+        let hit = core
+            .placement_point(Vec3::new(0.2, 10.0, 0.1), Vec3::NEG_Y, None, &[cube])
+            .unwrap();
+        assert!(hit.point.abs_diff_eq(Vec3::new(0.2, 0.0, 0.1), 1e-5));
+        // Looking up at the sky: 10 m along the ray.
+        let hit = core
+            .placement_point(Vec3::new(5.0, 1.0, 5.0), Vec3::Y, None, &[])
+            .unwrap();
+        assert!(hit.point.abs_diff_eq(Vec3::new(5.0, 11.0, 5.0), 1e-4));
+        // Bad input.
+        assert!(core.placement_point(Vec3::NAN, Vec3::Y, None, &[]).is_err());
+        assert!(
+            core.placement_point(Vec3::ZERO, Vec3::ZERO, None, &[])
+                .is_err()
+        );
+        assert!(
+            core.placement_point(Vec3::ZERO, Vec3::Y, Some(0.0), &[])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn prefabs_are_placed_resting_on_the_surface_in_one_step() {
+        let (_d, mut core) = project();
+        // A prefab whose root is a unit cube centred on its origin.
+        let src = mesh(&mut core, "Crate", Vec3::new(9.0, 9.0, 9.0), None);
+        core.create_prefab(src, "prefabs/crate.prefab.ron").unwrap();
+        let undo = core.history.undo_len();
+        let id = core
+            .place_prefab(
+                "prefabs/crate.prefab.ron",
+                Vec3::new(2.0, 1.0, 3.0),
+                Vec3::Y,
+            )
+            .unwrap();
+        assert_eq!(core.history.undo_len(), undo + 1, "one undo step");
+        let p = core.world.global_transform(id).translation();
+        assert!(p.abs_diff_eq(Vec3::new(2.0, 1.5, 3.0), 1e-4), "{p}");
+        assert_ne!(core.world.name(id), core.world.name(src), "unique name");
+        assert!(
+            core.place_prefab("prefabs/missing.prefab.ron", Vec3::ZERO, Vec3::Y)
+                .is_err()
+        );
+        assert!(
+            core.place_prefab("../outside.prefab.ron", Vec3::ZERO, Vec3::Y)
+                .is_err()
+        );
+        assert!(
+            core.place_prefab("prefabs/crate.prefab.ron", Vec3::NAN, Vec3::Y)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn orthographic_views_drop_the_fog() {
+        let mut s = SceneSettings::default();
+        s.environment.fog.enabled = false;
+        assert!(ortho_view_settings(&s).is_none());
+        s.environment.fog.enabled = true;
+        let flat = ortho_view_settings(&s).unwrap();
+        assert!(!flat.environment.fog.enabled);
+        assert_eq!(flat.gravity, s.gravity);
+    }
+
+    #[test]
+    fn bounds_and_measurements() {
+        let (_d, mut core) = project();
+        let a = mesh(&mut core, "A", Vec3::new(0.0, 0.5, 0.0), None);
+        let b = mesh(&mut core, "B", Vec3::new(3.0, 0.5, 0.0), None);
+        let empty = core
+            .create_entity(
+                "Marker",
+                None,
+                Some(Transform::from_translation(Vec3::new(0.0, 4.0, 0.0))),
+            )
+            .unwrap();
+        let (lo, hi) = core.world_bounds(&[a, b]).unwrap();
+        assert!(lo.abs_diff_eq(Vec3::new(-0.5, 0.0, -0.5), 1e-5));
+        assert!(hi.abs_diff_eq(Vec3::new(3.5, 1.0, 0.5), 1e-5));
+        let (_, hi) = core.world_bounds(&[a, empty]).unwrap();
+        assert_eq!(hi.y, 4.0, "objects without meshes count with their origin");
+        assert!(core.world_bounds(&[EntityId(999_999)]).is_none());
+        let m = measure(Vec3::ZERO, Vec3::new(3.0, 4.0, 4.0));
+        assert!((m.distance - 41f32.sqrt()).abs() < 1e-5);
+        assert_eq!(m.horizontal, 5.0);
+        assert_eq!(m.delta, Vec3::new(3.0, 4.0, 4.0));
+    }
+}

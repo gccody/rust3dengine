@@ -169,6 +169,11 @@ fn capture_lit(
         CameraChoice::Game => game_camera(world),
         CameraChoice::Editor => core.editor_camera.desc(),
     };
+    // Orthographic editor views are drawn without fog, like in the GUI.
+    let flat = (camera == CameraChoice::Editor && core.editor_camera.ortho)
+        .then(|| crate::core::viewport::ortho_view_settings(settings))
+        .flatten();
+    let settings = flat.as_ref().unwrap_or(settings);
     renderer.set_lod_overrides(core.lod_previews());
     let pixels = renderer
         .render_to_rgba(

@@ -200,6 +200,32 @@ pub fn clamp_step(step: f32, max: f32) -> f32 {
     }
 }
 
+/// Moves `p` onto the grid of `step` within the surface whose normal is
+/// `normal`: the two coordinates across the surface are rounded to the
+/// step, the one along the surface's dominant axis (height on a floor,
+/// depth on a wall) is kept so the point stays on the surface. Invalid
+/// steps return `p` unchanged.
+pub fn snap_on_surface(p: Vec3, normal: Vec3, step: f32) -> Vec3 {
+    if !(step.is_finite() && step > 0.0) || !p.is_finite() {
+        return p;
+    }
+    let n = normal.abs();
+    let keep = if n.y >= n.x && n.y >= n.z {
+        1
+    } else if n.x >= n.z {
+        0
+    } else {
+        2
+    };
+    let mut out = p;
+    for a in 0..3 {
+        if a != keep {
+            out[a] = (p[a] / step).round() * step;
+        }
+    }
+    out
+}
+
 /// World offsets of the copies an array duplicate makes: `offset`,
 /// `2 × offset`, ..., `count × offset`.
 pub fn array_offsets(count: usize, offset: Vec3) -> Vec<Vec3> {
@@ -360,6 +386,23 @@ mod tests {
         assert_eq!(clamp_step(f32::NAN, MAX_SNAP_STEP), MIN_SNAP_STEP);
         assert_eq!(clamp_step(-3.0, MAX_SNAP_STEP), MIN_SNAP_STEP);
         assert_eq!(clamp_step(2.0, MAX_SNAP_STEP), 2.0);
+    }
+
+    #[test]
+    fn surface_snapping_keeps_the_point_on_the_surface() {
+        let p = Vec3::new(-0.039, 0.0, 0.010);
+        assert_eq!(snap_on_surface(p, Vec3::Y, 0.5), Vec3::new(0.0, 0.0, 0.0));
+        let p = Vec3::new(1.3, 2.37, 0.8);
+        // On a floor the height stays, on a wall facing X the X stays.
+        assert!(snap_on_surface(p, Vec3::Y, 0.5).abs_diff_eq(Vec3::new(1.5, 2.37, 1.0), 1e-6));
+        assert!(snap_on_surface(p, Vec3::NEG_X, 0.5).abs_diff_eq(Vec3::new(1.3, 2.5, 1.0), 1e-6));
+        assert!(snap_on_surface(p, Vec3::Z, 1.0).abs_diff_eq(Vec3::new(1.0, 2.0, 0.8), 1e-6));
+        // A tilted ramp counts as a floor.
+        let ramp = Vec3::new(0.0, 0.9, 0.4).normalize();
+        assert_eq!(snap_on_surface(p, ramp, 0.5).y, 2.37);
+        // Bad steps change nothing.
+        assert_eq!(snap_on_surface(p, Vec3::Y, 0.0), p);
+        assert_eq!(snap_on_surface(p, Vec3::Y, f32::NAN), p);
     }
 
     #[test]

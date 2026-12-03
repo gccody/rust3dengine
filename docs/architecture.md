@@ -447,6 +447,25 @@ rotation (`snapping::turned_local_rotation`) instead of rebuilding it from
 a decomposed world matrix, so mirrored objects and children of
 non-uniformly scaled parents keep their orientation.
 
+**Scene view.** The editor camera (`ember_editor::camera`) is perspective
+or orthographic; orthographic axis views put the eye far behind the focus
+(so nothing in front of the focus is clipped) and size the view by the
+orbit distance, and they are drawn without fog for that reason. What the
+scene view and automation share lives in `ember_editor::core::viewport`:
+axis views, saved views and the grid height (per project in
+`.ember/viewport.ron`, written atomically), what a click or a box selects
+(`pick_target`, so both pick group roots the same way), grid-snapped
+placement points and prefab placement resting on a surface, selection
+bounds and measurements; the `camera.*`, `viewport.grid`, `selection.box`
+and `level.place*`/`bounds`/`measure` RPC methods call these functions.
+The GUI-only parts are `gui::view_tools` (axis/saved-view commands, mouse
+schemes and the orbit pivot, ortho-aware grid, ruler, dimension labels,
+selection sync with the hierarchy and inspector), `gui::place_palette`
+(the placement hotbar) and `gui::blockout_handles` (length/width/height
+handles and uphill arrows of ramps and stairs, which edit the `blockout`
+parameters rather than the scale); their math is in plain tested
+functions and every operation is a `gui::commands` command.
+
 ## Ownership & borrowing model
 
 `GameState` owns everything a running game needs (world, physics, audio,
