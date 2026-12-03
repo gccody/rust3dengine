@@ -106,6 +106,13 @@ pub enum Dialog {
     PlayWithErrors(Vec<(String, usize, usize, String)>),
     /// Closing a script tab with unsaved edits.
     CloseScript(String),
+    /// Duplicate the selection several times with an offset.
+    DuplicateArray {
+        /// Number of copies.
+        count: usize,
+        /// World offset between consecutive copies.
+        offset: [f32; 3],
+    },
 }
 
 /// What to do once the user resolved the unsaved-changes question.
@@ -210,6 +217,12 @@ pub struct Prefs {
     pub snap_rotate: f32,
     /// Scale snap increment.
     pub snap_scale: f32,
+    /// Dragging the move gizmo's centre handle places the selection on the
+    /// surface under the cursor.
+    pub surface_snap: bool,
+    /// Surface snapping also turns the selection's up axis to the surface
+    /// normal.
+    pub surface_align: bool,
     /// Clear the console when entering play mode.
     pub clear_console_on_play: bool,
     /// Recently opened projects (most recent first).
@@ -226,6 +239,8 @@ impl Default for Prefs {
             snap_translate: 0.5,
             snap_rotate: 15.0,
             snap_scale: 0.1,
+            surface_snap: false,
+            surface_align: false,
             clear_console_on_play: false,
             recent_projects: Vec::new(),
         }
@@ -408,6 +423,8 @@ pub struct UiState {
     pub tab_close_requests: Vec<Tab>,
     /// The full layout while the scene view is maximized.
     pub maximized: Option<DockState<Tab>>,
+    /// Vertex/surface snapping state and array-duplicate defaults.
+    pub level: super::level_tools::LevelToolState,
 }
 
 /// Console filters.
@@ -536,6 +553,7 @@ impl Default for UiState {
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
             maximized: None,
+            level: Default::default(),
         }
     }
 }

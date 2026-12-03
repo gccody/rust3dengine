@@ -156,6 +156,12 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Physics",
             "Collision from a model's triangles, its convex hull, or a heightfield.",
         ),
+        "blockout" => (
+            "Blockout",
+            icons::STACK,
+            "Level",
+            "Parametric stairs or ramp: change a parameter and the parts are rebuilt.",
+        ),
         _ => ("", icons::PUZZLE_PIECE, "Other", ""),
     };
     ComponentInfo {
@@ -570,6 +576,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 InspectorAction::AlignWithView(t) => {
                     let _ = world.insert(id, *t);
                 }
+                InspectorAction::RegenerateBlockout => {
+                    for e in std::iter::once(id).chain(others.iter().copied()) {
+                        if world.has::<ember_runtime::core::Blockout>(e)
+                            && let Err(err) = crate::core::blockout::regenerate(world, e)
+                        {
+                            ui.error(err);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -687,6 +702,7 @@ fn rec_kind_known(k: ComponentKind) -> bool {
             | "audio_listener"
             | "joint"
             | "animator"
+            | "blockout"
     )
 }
 
@@ -698,6 +714,8 @@ enum InspectorAction {
     AlignWithView(Transform),
     PreviewAnimation(Option<String>, f32),
     LookThrough,
+    /// Rebuild the parts of the selected blockout pieces.
+    RegenerateBlockout,
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -1188,6 +1206,15 @@ fn component_body(
         "animator" => {
             if let Some(a) = &mut rec.animator {
                 c |= animator_ui(u, core, id, a, ctx, actions);
+            }
+        }
+        "blockout" => {
+            if let Some(b) = &mut rec.blockout {
+                let e = super::blockout_ui::edit(u, id, b);
+                c |= e.changed;
+                if e.changed || e.rebuild {
+                    actions.push(InspectorAction::RegenerateBlockout);
+                }
             }
         }
         _ => {

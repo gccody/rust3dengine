@@ -1181,3 +1181,171 @@ fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
         assert_eq!(info["loaded"], false);
     });
 }
+
+#[test]
+fn agent_blocks_out_a_level_with_snapping_and_arrays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let cube = |c: &mut RpcClient, name: &str, at: [f32; 3], scale: [f32; 3]| {
+            call(
+                c,
+                "entity.create",
+                json!({"name": name, "components": {
+                    "transform": {"translation": at, "scale": scale},
+                    "mesh_renderer": {"mesh": {"Primitive": "Cube"}},
+                }}),
+            )["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let translation = |c: &mut RpcClient, id: u64| -> Vec<f64> {
+            call(c, "entity.get", json!({"id": id}))["transform"]["translation"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect()
+        };
+        let near = |a: &[f64], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        // Replace the starter scene's floor and cube with a 10 x 1 x 10
+        // floor whose top is at y = 0.5, and a crate above it.
+        for name in ["Floor", "Cube"] {
+            let found = call(&mut c, "entity.find", json!({"name": name}));
+            call(&mut c, "entity.delete", json!({"id": found[0]}));
+        }
+        let floor = cube(&mut c, "Floor", [0.0, 0.0, 0.0], [10.0, 1.0, 10.0]);
+        let crate_ = cube(&mut c, "Crate", [3.0, 5.0, 0.0], [1.0, 1.0, 1.0]);
+
+        // Raycasts see mesh triangles; excluding the floor falls to the ground.
+        let hit = call(
+            &mut c,
+            "level.raycast",
+            json!({"origin": [0.0, 10.0, 0.0], "direction": [0.0, -1.0, 0.0]}),
+        )["hit"]
+            .clone();
+        assert_eq!(hit["entity"], floor);
+        assert!((hit["point"][1].as_f64().unwrap() - 0.5).abs() < 1e-4);
+        assert!((hit["normal"][1].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        let ground = call(
+            &mut c,
+            "level.raycast",
+            json!({"origin": [0.0, 10.0, 0.0], "direction": [0.0, -1.0, 0.0], "exclude": [floor, crate_]}),
+        )["hit"]
+            .clone();
+        assert_eq!(ground["entity"], Value::Null);
+        let miss = call(
+            &mut c,
+            "level.raycast",
+            json!({"origin": [0.0, 10.0, 0.0], "direction": [0.0, 1.0, 0.0]}),
+        );
+        assert_eq!(miss["hit"], Value::Null);
+        let bad = c
+            .call(
+                "level.raycast",
+                json!({"origin": [0.0, 1.0, 0.0], "direction": [0.0, 0.0, 0.0]}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+
+        // Surface snapping rests the crate on the floor under the ray.
+        call(
+            &mut c,
+            "level.place_on_surface",
+            json!({"ids": [crate_], "origin": [2.0, 10.0, 0.0], "direction": [0.0, -1.0, 0.0]}),
+        );
+        assert!(near(&translation(&mut c, crate_), [2.0, 1.0, 0.0]));
+
+        // Vertex snapping puts the crate's corner on the floor's corner.
+        let corner = call(
+            &mut c,
+            "level.nearest_vertex",
+            json!({"point": [4.9, 0.4, 4.9], "exclude": [crate_]}),
+        )["vertex"]
+            .clone();
+        assert_eq!(corner, json!([5.0, 0.5, 5.0]));
+        let snap = call(
+            &mut c,
+            "level.snap_vertex",
+            json!({"ids": [crate_], "target": [5.0, 0.5, 5.0], "source": [2.5, 0.5, 0.5]}),
+        );
+        assert_eq!(snap["offset"], json!([2.5, 0.0, 4.5]));
+        assert!(near(&translation(&mut c, crate_), [4.5, 1.0, 4.5]));
+        let far = c
+            .call(
+                "level.snap_vertex",
+                json!({"ids": [crate_], "target": [50.0, 0.0, 0.0]}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(far.code, codes::INVALID_PARAMS);
+
+        // An array of three crates is one undo step.
+        let copies = call(
+            &mut c,
+            "entity.duplicate_array",
+            json!({"ids": [crate_], "count": 3, "offset": [0.0, 0.0, -2.0]}),
+        )["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(copies.len(), 3);
+        assert!(near(&translation(&mut c, copies[2]), [4.5, 1.0, -1.5]));
+        let too_many = c
+            .call(
+                "entity.duplicate_array",
+                json!({"ids": [crate_], "count": 100_000, "offset": [1.0, 0.0, 0.0]}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(too_many.code, codes::INVALID_PARAMS);
+        call(&mut c, "history.undo", json!({}));
+        assert!(
+            c.call("entity.get", json!({"id": copies[0]}))
+                .unwrap()
+                .is_err()
+        );
+        assert!(near(&translation(&mut c, crate_), [4.5, 1.0, 4.5]));
+
+        // Parametric stairs, regenerated with new parameters and as a ramp.
+        let stairs = call(
+            &mut c,
+            "level.blockout_create",
+            json!({"position": [-3.0, 0.0, 0.0], "yaw_degrees": 90.0}),
+        );
+        assert_eq!(stairs["parts"].as_array().unwrap().len(), 8);
+        let id = stairs["id"].as_u64().unwrap();
+        let four = call(
+            &mut c,
+            "level.blockout_set",
+            json!({"id": id, "blockout": {"shape": {"Stairs": {"steps": 4, "rise": 0.25, "run": 0.4, "width": 1.5}}}}),
+        );
+        assert_eq!(four["parts"].as_array().unwrap().len(), 4);
+        assert_eq!(four["parts"][0], stairs["parts"][0], "parts are reused");
+        // component.set regenerates too.
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": id, "component": "blockout", "value": {"shape": {"Ramp": {"angle_degrees": 30.0, "length": 3.0, "width": 2.0, "thickness": 0.2}}}}),
+        );
+        let children = call(&mut c, "entity.get", json!({"id": id}))["children"].clone();
+        assert_eq!(children.as_array().map(Vec::len), Some(1), "{children}");
+        let invalid = c
+            .call(
+                "level.blockout_set",
+                json!({"id": id, "blockout": {"shape": {"Stairs": {"steps": 0, "rise": 0.2, "run": 0.3, "width": 1.0}}}}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(invalid.code, codes::INVALID_PARAMS);
+        call(&mut c, "history.undo", json!({}));
+        let back = call(&mut c, "entity.get", json!({"id": id}));
+        assert_eq!(back["blockout"]["shape"]["Stairs"]["steps"], 4);
+    });
+}

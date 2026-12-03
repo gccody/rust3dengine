@@ -591,7 +591,7 @@ pub const METHODS: &[MethodDoc] = &[
     },
 ];
 
-fn from_editor(e: EditorError) -> RpcError {
+pub(super) fn from_editor(e: EditorError) -> RpcError {
     match e {
         EditorError::Invalid(m) => RpcError::invalid_params(m),
         EditorError::Script(diags) => RpcError::app(format!("script has {} error(s)", diags.len()))
@@ -610,7 +610,7 @@ fn layers_json(names: &[String]) -> Value {
     json!({"layers": names, "bits": bits})
 }
 
-fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
+pub(super) fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
     params.get(name).filter(|v| !v.is_null())
 }
 
@@ -633,7 +633,7 @@ fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcErro
 /// An optional bool parameter: absent (or null) is `None`; any other
 /// non-bool value (such as the string `"true"`) is an error instead of
 /// silently meaning `false`.
-fn opt_bool(params: &Value, name: &str) -> Result<Option<bool>, RpcError> {
+pub(super) fn opt_bool(params: &Value, name: &str) -> Result<Option<bool>, RpcError> {
     match param(params, name) {
         None => Ok(None),
         Some(v) => v
@@ -649,14 +649,14 @@ fn req_bool(params: &Value, name: &str) -> Result<bool, RpcError> {
         .ok_or_else(|| RpcError::invalid_params(format!("missing bool parameter `{name}`")))
 }
 
-fn req_id(params: &Value, name: &str) -> Result<EntityId, RpcError> {
+pub(super) fn req_id(params: &Value, name: &str) -> Result<EntityId, RpcError> {
     param(params, name)
         .and_then(Value::as_u64)
         .map(EntityId)
         .ok_or_else(|| RpcError::invalid_params(format!("missing entity id parameter `{name}`")))
 }
 
-fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
+pub(super) fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
     match param(params, name) {
         None => Ok(None),
         Some(v) => v
@@ -667,7 +667,7 @@ fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
 }
 
 /// A required array of entity ids (at most 100k, no duplicates).
-fn id_list(params: &Value, name: &str) -> Result<Vec<EntityId>, RpcError> {
+pub(super) fn id_list(params: &Value, name: &str) -> Result<Vec<EntityId>, RpcError> {
     let arr = param(params, name)
         .and_then(Value::as_array)
         .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be an array of ids")))?;
@@ -705,7 +705,7 @@ fn component_kind(params: &Value) -> Result<ComponentKind, RpcError> {
     })
 }
 
-fn vec3_param(params: &Value, name: &str) -> Result<Option<glam::Vec3>, RpcError> {
+pub(super) fn vec3_param(params: &Value, name: &str) -> Result<Option<glam::Vec3>, RpcError> {
     match param(params, name) {
         None => Ok(None),
         Some(v) => serde_json::from_value::<[f32; 3]>(v.clone())
@@ -1140,7 +1140,12 @@ pub fn dispatch(
                 } else {
                     w.set_component_json(id, kind, value)
                 };
-                r.map_err(|e| EditorError::Invalid(e.to_string()))
+                r.map_err(|e| EditorError::Invalid(e.to_string()))?;
+                // Blockout parameters only mean something with their parts.
+                if kind.name() == "blockout" {
+                    crate::core::blockout::regenerate(w, id).map_err(EditorError::Invalid)?;
+                }
+                Ok(())
             })
             .map_err(from_editor)?;
             core.active_world()
@@ -1873,17 +1878,19 @@ pub fn dispatch(
                 "total_triangles": geo.triangles.len(),
             }))
         }
-        _ => super::gameplay::dispatch(core, method, p).unwrap_or_else(|| {
-            Err(RpcError::new(
-                codes::METHOD_NOT_FOUND,
-                format!("unknown method `{method}` (see rpc.methods)"),
-            ))
-        }),
+        _ => super::gameplay::dispatch(core, method, p)
+            .or_else(|| super::level::dispatch(core, method, p))
+            .unwrap_or_else(|| {
+                Err(RpcError::new(
+                    codes::METHOD_NOT_FOUND,
+                    format!("unknown method `{method}` (see rpc.methods)"),
+                ))
+            }),
     }
 }
 
 /// An optional finite number parameter.
-fn finite_param(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
+pub(super) fn finite_param(params: &Value, name: &str) -> Result<Option<f32>, RpcError> {
     match param(params, name) {
         None => Ok(None),
         Some(v) => v
@@ -1915,7 +1922,10 @@ fn ui_view(core: &EditorCore, params: &Value) -> Result<(glam::Vec2, f32), RpcEr
 /// Every method of every table ([`METHODS`] and the subsystem tables such
 /// as [`super::gameplay::METHODS`]), in documentation order.
 pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
-    METHODS.iter().chain(super::gameplay::METHODS)
+    METHODS
+        .iter()
+        .chain(super::gameplay::METHODS)
+        .chain(super::level::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

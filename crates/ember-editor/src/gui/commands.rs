@@ -5,8 +5,8 @@
 use egui::{Key, KeyboardShortcut, Modifiers, Ui};
 use ember_runtime::core::glam::{Quat, Vec2, Vec3};
 use ember_runtime::core::{
-    AudioSource, BodyType, Camera, Collider, ColliderShape, DirectionalLight, EntityId, Material,
-    MeshRenderer, PointLight, Primitive, RigidBody, Script, Transform,
+    AudioSource, BlockoutShape, BodyType, Camera, Collider, ColliderShape, DirectionalLight,
+    EntityId, Material, MeshRenderer, PointLight, Primitive, RigidBody, Script, Transform,
 };
 
 use ember_runtime::core::assets::AssetSource;
@@ -91,6 +91,14 @@ pub enum Command {
     ToggleSpace,
     /// Toggle snapping.
     ToggleSnap,
+    /// Halve the active tool's snap step.
+    SnapStepHalve,
+    /// Double the active tool's snap step.
+    SnapStepDouble,
+    /// Toggle surface snapping of the move gizmo's centre handle.
+    ToggleSurfaceSnap,
+    /// Duplicate the selection several times with an offset.
+    DuplicateArray,
     /// Open the command palette.
     Palette,
     /// Reset the dock layout.
@@ -132,6 +140,7 @@ impl Command {
         Command::Paste,
         Command::PasteAsChild,
         Command::Duplicate,
+        Command::DuplicateArray,
         Command::Delete,
         Command::SelectAll,
         Command::Deselect,
@@ -155,6 +164,9 @@ impl Command {
         Command::ToolResize,
         Command::ToggleSpace,
         Command::ToggleSnap,
+        Command::SnapStepHalve,
+        Command::SnapStepDouble,
+        Command::ToggleSurfaceSnap,
         Command::ToggleGrid,
         Command::ToggleStats,
         Command::ShowScene,
@@ -209,6 +221,10 @@ impl Command {
             Command::ToolResize => "Resize Tool (drag faces)",
             Command::ToggleSpace => "Toggle Local / World Space",
             Command::ToggleSnap => "Toggle Snapping",
+            Command::SnapStepHalve => "Halve Snap Step",
+            Command::SnapStepDouble => "Double Snap Step",
+            Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
+            Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
             Command::ResetLayout => "Reset Layout",
             Command::Preferences => "Preferences…",
@@ -256,7 +272,9 @@ impl Command {
             Command::ToolScale => icons::CORNERS_OUT,
             Command::ToolResize => icons::BOUNDING_BOX,
             Command::ToggleSpace => icons::GLOBE,
-            Command::ToggleSnap => icons::MAGNET,
+            Command::ToggleSnap | Command::SnapStepHalve | Command::SnapStepDouble => icons::MAGNET,
+            Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
+            Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
             Command::Preferences => icons::GEAR,
@@ -291,6 +309,9 @@ impl Command {
             Command::Paste => k(c, Key::V),
             Command::PasteAsChild => k(cs, Key::V),
             Command::Duplicate => k(c, Key::D),
+            Command::DuplicateArray => k(cs, Key::D),
+            Command::SnapStepHalve => k(n, Key::OpenBracket),
+            Command::SnapStepDouble => k(n, Key::CloseBracket),
             Command::Delete => k(n, Key::Delete),
             Command::SelectAll => k(c, Key::A),
             Command::Deselect => k(n, Key::Escape),
@@ -359,7 +380,7 @@ impl Command {
             | Command::Duplicate
             | Command::Delete
             | Command::Frame => has_sel,
-            Command::Group | Command::DropToFloor => has_sel && !playing,
+            Command::Group | Command::DropToFloor | Command::DuplicateArray => has_sel && !playing,
             Command::AlignX
             | Command::AlignY
             | Command::AlignZ
@@ -470,6 +491,13 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             }
         }
         Command::ToggleSnap => ui.snap = !ui.snap,
+        Command::SnapStepHalve => super::level_tools::step_snap(ui, false),
+        Command::SnapStepDouble => super::level_tools::step_snap(ui, true),
+        Command::ToggleSurfaceSnap => {
+            ui.prefs.surface_snap = !ui.prefs.surface_snap;
+            ui.prefs_dirty = true;
+        }
+        Command::DuplicateArray => super::level_tools::open_array_dialog(core, ui),
         Command::Palette => ui.palette = Some(Default::default()),
         Command::ResetLayout => ui.reset_layout(),
         Command::Preferences => ui.dialog = Some(Dialog::Preferences),
@@ -512,7 +540,7 @@ pub fn handle_shortcuts(
     let text_focus = ctx.memory(|m| m.focused().is_some());
     let mut fire = Vec::new();
     ctx.input_mut(|i| {
-        for &cmd in Command::ALL {
+        for cmd in shortcut_order() {
             let blocked_by_text = text_focus
                 && (cmd.is_plain_key()
                     || matches!(
@@ -525,6 +553,7 @@ pub fn handle_shortcuts(
                             | Command::PasteAsChild
                             | Command::SelectAll
                             | Command::Duplicate
+                            | Command::DuplicateArray
                             | Command::ToggleMaximize
                     ));
             if blocked_by_text || (flying && cmd.is_plain_key()) {
@@ -561,6 +590,22 @@ pub fn handle_shortcuts(
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// Every command in the order their shortcuts are matched: shortcuts with
+/// more modifiers first. egui matches a shortcut while extra Shift/Alt are
+/// held, so Ctrl+D would otherwise swallow Ctrl+Shift+D (and Ctrl+S
+/// Ctrl+Shift+S).
+pub fn shortcut_order() -> Vec<Command> {
+    let mut order = Command::ALL.to_vec();
+    // A stable sort keeps the palette order among equals.
+    order.sort_by_key(|c| {
+        let m = c.shortcut().map(|s| s.modifiers).unwrap_or_default();
+        std::cmp::Reverse(
+            u8::from(m.command || m.ctrl || m.mac_cmd) + u8::from(m.shift) + u8::from(m.alt),
+        )
+    });
+    order
+}
 
 /// Editor commands for the clipboard events of a frame (`Copy`, `Cut`).
 pub fn clipboard_commands(events: &[egui::Event]) -> Vec<Command> {
@@ -1187,8 +1232,9 @@ pub fn create_preset(
 
 /// Level blockout pieces: static, collidable, sized in whole metres and
 /// resting on the ground, so greyboxing never needs typed numbers or
-/// trigonometry. Ramps rise exactly 1 m over 4 m; stairs have 0.25 m risers
-/// and 0.4 m treads.
+/// trigonometry. Stairs (8 steps of 15 cm rise, 30 cm run) and ramps (1 m
+/// rise over 4 m) are parametric [`BlockoutShape`] pieces whose parts the
+/// inspector regenerates when a parameter changes.
 pub fn create_blockout(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -1216,6 +1262,23 @@ pub fn create_blockout(
         );
         let _ = w.insert(id, Collider::default());
     };
+    // Stairs and ramps are parametric pieces (regenerated from the
+    // inspector when a parameter changes).
+    let parametric = match preset {
+        "Stairs" => Some(BlockoutShape::DEFAULT_STAIRS),
+        "Ramp" => Some(BlockoutShape::DEFAULT_RAMP),
+        _ => None,
+    };
+    if let Some(shape) = parametric {
+        let mut t = Transform::from_translation(ground);
+        t.rotation = facing;
+        let r = core.create_blockout(shape, parent, t);
+        if let Some(id) = ui.report(r, |_| format!("Created {preset}")) {
+            core.selection.set(Some(id));
+            super::hierarchy::reveal(core.active_world(), ui, id);
+        }
+        return;
+    }
     let r = core.edit(&format!("Create {preset}"), |w, _| {
         let root = w.spawn_named(preset);
         let mut t = Transform::from_translation(ground);
@@ -1238,49 +1301,6 @@ pub fn create_blockout(
                 t.translation.y += 1.5;
                 let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.65)));
                 solid(w, root);
-            }
-            "Ramp" => {
-                // A 4 m slab tilted so it rises 1 m: its low edge touches
-                // the ground at -Z, its high edge is 1 m up at +Z.
-                let len = 4.0f32;
-                let rise = 1.0f32;
-                let angle = (rise / len).asin();
-                let thick = 0.2f32;
-                t.rotation = facing * Quat::from_rotation_x(angle);
-                t.scale = Vec3::new(2.0, thick, len);
-                t.translation.y += rise * 0.5 + thick * 0.5 * angle.cos();
-                let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.55)));
-                solid(w, root);
-            }
-            "Stairs" => {
-                // An empty parent with one box per step (a static compound).
-                let _ = w.insert(
-                    root,
-                    RigidBody {
-                        body_type: BodyType::Fixed,
-                        ..RigidBody::default()
-                    },
-                );
-                // Low, deep steps (15 cm rise, 30 cm run) that a capsule
-                // player can walk up; 8 steps reach 1.2 m.
-                const STEPS: usize = 8;
-                const RISE: f32 = 0.15;
-                const RUN: f32 = 0.3;
-                for i in 0..STEPS {
-                    let step = w.spawn_named(format!("Step {}", i + 1));
-                    let h = RISE * (i + 1) as f32;
-                    let mut st = Transform::from_translation(Vec3::new(
-                        0.0,
-                        h * 0.5,
-                        -(STEPS as f32 * RUN) * 0.5 + RUN * i as f32 + RUN * 0.5,
-                    ));
-                    st.scale = Vec3::new(2.0, h, RUN);
-                    let _ = w.insert(step, st);
-                    let _ = w.insert(step, MeshRenderer::primitive(Primitive::Cube, grey(0.6)));
-                    let _ = w.insert(step, Collider::default());
-                    w.set_parent(step, Some(root))
-                        .map_err(|e| EditorError::Invalid(e.to_string()))?;
-                }
             }
             _ => {}
         }
@@ -1566,6 +1586,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shift_shortcuts_win_over_their_unshifted_twins() {
+        // The command a key press triggers: the first in `shortcut_order`
+        // whose shortcut consumes it.
+        let fire = |key: Key, modifiers: Modifiers| {
+            let mut input = egui::InputState::default();
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            shortcut_order()
+                .into_iter()
+                .find(|c| c.shortcut().is_some_and(|s| input.consume_shortcut(&s)))
+        };
+        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+        assert_eq!(fire(Key::D, cs), Some(Command::DuplicateArray));
+        assert_eq!(fire(Key::D, Modifiers::COMMAND), Some(Command::Duplicate));
+        assert_eq!(fire(Key::S, cs), Some(Command::SaveAs));
+        assert_eq!(fire(Key::S, Modifiers::COMMAND), Some(Command::Save));
+        assert_eq!(fire(Key::V, cs), Some(Command::PasteAsChild));
+        assert_eq!(shortcut_order().len(), Command::ALL.len());
+    }
+
+    #[test]
     fn clipboard_events_map_to_copy_and_cut() {
         let evs = vec![egui::Event::Copy, egui::Event::Copy, egui::Event::Cut];
         assert_eq!(clipboard_commands(&evs), vec![Command::Copy, Command::Cut]);
@@ -1682,7 +1728,11 @@ mod tests {
             for (name, _) in *items {
                 let before = core.world.len();
                 create_preset(&mut core, &mut ui, name, None);
-                let expected = if *name == "Stairs" { 9 } else { 1 };
+                let expected = match *name {
+                    "Stairs" => 9,
+                    "Ramp" => 2,
+                    _ => 1,
+                };
                 assert_eq!(core.world.len(), before + expected, "{name}");
                 let id = core.selection.primary().unwrap();
                 let t = core.world.get::<Transform>(id).unwrap().translation;
@@ -1734,8 +1784,9 @@ mod tests {
         let mut ui = UiState::default();
         create_preset(&mut core, &mut ui, "Ramp", None);
         let ramp = core.selection.primary().unwrap();
-        assert!(core.world.has::<Collider>(ramp));
-        let m = core.world.global_transform(ramp).matrix();
+        let slope = crate::core::blockout::parts(&core.world, ramp)[0];
+        assert!(core.world.has::<Collider>(slope));
+        let m = core.world.global_transform(slope).matrix();
         // Top surface corners of the unit cube scaled into the slab.
         let ys: Vec<f32> = [Vec3::new(0.0, 0.5, -0.5), Vec3::new(0.0, 0.5, 0.5)]
             .iter()
@@ -1745,10 +1796,7 @@ mod tests {
         let rise = (ys[0] - ys[1]).abs();
         assert!((rise - 1.0).abs() < 0.02, "rise {rise}");
         let low = ys[0].min(ys[1]) - ground;
-        assert!(
-            low > 0.0 && low < 0.25,
-            "low edge sits on the ground: {low}"
-        );
+        assert!(low.abs() < 1e-3, "low edge sits on the ground: {low}");
         create_preset(&mut core, &mut ui, "Stairs", None);
         let stairs = core.selection.primary().unwrap();
         assert_eq!(core.world.children(stairs).len(), 8);

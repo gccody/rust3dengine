@@ -57,7 +57,8 @@ Use `--headless` to run the editor without a window.
 
 Editor controls: right-drag to orbit (hold it and use WASD/QE to fly),
 middle-drag to pan, scroll to zoom, F to frame the selection, W/E/R to switch
-gizmo modes, Ctrl to snap, Ctrl+Z/Y to undo/redo, Ctrl+S to save, Ctrl+D to
+gizmo modes, Ctrl to snap (`[`/`]` halve/double the step, hold V while
+moving to snap vertex to vertex), Ctrl+Z/Y to undo/redo, Ctrl+S to save, Ctrl+D to
 duplicate, Del to delete. While playing, click the viewport to send input to
 the game and press Shift+Esc to release it.
 

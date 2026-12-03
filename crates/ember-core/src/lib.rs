@@ -31,6 +31,8 @@
 //! * [`audio`] — audio data shared by scenes and the manifest (attenuation
 //!   models, mixer bus declarations).
 //! * [`navigation`] — navmesh surface, agent, obstacle, link and area components.
+//! * [`blockout`] — parametric level-blockout pieces (stairs, ramps) the
+//!   editor regenerates from their parameters.
 //! * [`ui`] — retained game UI components (canvases, rects, images, text,
 //!   widgets, layout); laid out, drawn and made interactive by the runtime.
 
@@ -39,6 +41,7 @@ pub mod activation;
 pub mod animation;
 pub mod assets;
 pub mod audio;
+pub mod blockout;
 pub mod compact;
 pub mod components;
 pub mod fsutil;
@@ -62,6 +65,7 @@ pub mod world;
 pub use activation::Inactive;
 pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
 pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, AudioRolloff};
+pub use blockout::{BLOCKOUT_PART_TAG, Blockout, BlockoutShape};
 pub use components::*;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;

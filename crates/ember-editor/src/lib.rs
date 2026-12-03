@@ -12,3 +12,4 @@ pub mod history;
 pub mod host;
 pub mod rpc;
 pub mod selection;
+pub mod snapping;

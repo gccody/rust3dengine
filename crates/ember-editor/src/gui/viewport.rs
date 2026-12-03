@@ -19,6 +19,7 @@ use ember_runtime::renderer::{CameraDesc, DebugLine};
 
 use super::commands::{self, Command};
 use super::icons;
+use super::level_tools;
 use super::state::{Action, Marquee, UiState};
 use super::theme::{self, PALETTE};
 use super::widgets;
@@ -399,22 +400,33 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 GizmoMode::Resize => "Resize",
             };
             core.begin_edit(label);
+            let dragged: Vec<EntityId> = drags.iter().map(|(_, id)| *id).collect();
+            level_tools::begin_drag(core, ui, &dragged);
             ui.drag = Some(drags);
         }
     }
     if ui.drag.is_some() && (playing || !core.is_editing()) {
         ui.drag = None;
+        level_tools::end_drag(ui);
         core.end_edit();
     }
+    // Hold V: vertex snapping (see `level_tools`).
+    let vertex_key = !modifiers.command
+        && ctx.memory(|m| m.focused().is_none())
+        && ctx.input(|i| i.key_down(egui::Key::V));
+    level_tools::hover_marker(core, ui, &cam, size, pointer.map(to_local), vertex_key);
     // Apply only while the button is down: on the release frame modifiers
     // (Ctrl for snapping) may already be up, which would un-snap the result.
-    if primary && let (Some(drags), Some(p)) = (&ui.drag, pointer) {
+    if primary && let (Some(drags), Some(p)) = (ui.drag.clone(), pointer) {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
         if let Some((first, pid)) = drags.first()
             && core.world.contains(*pid)
         {
-            let new_primary = first.update(ray, lp, snap);
+            // Vertex and surface snapping override the gizmo's own motion.
+            let new_primary =
+                level_tools::drag_override(core, ui, &drags, ray, lp, &cam, size, vertex_key)
+                    .unwrap_or_else(|| first.update(ray, lp, snap));
             let start_world = Transform::from_affine(&first.start_world);
             // World-space change of the primary, applied to the others.
             let new_world = Transform::from_affine(&(first.parent_world * new_primary.to_affine()));
@@ -429,10 +441,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let mut t = dr.start_local;
                 match ui.gizmo_mode {
                     GizmoMode::Translate => {
+                        // The group moves rigidly (a surface-aligned move
+                        // also turns it around the primary).
                         let w = Transform::from_affine(&dr.start_world);
-                        let target = w.translation + dpos;
-                        let local_pos = dr.parent_world.inverse().transform_point3(target);
-                        t.translation = local_pos;
+                        let (target, rot) = crate::snapping::rigid_follow(
+                            w.translation,
+                            w.rotation,
+                            start_world.translation,
+                            new_world.translation,
+                            drot,
+                        );
+                        t.translation = dr.parent_world.inverse().transform_point3(target);
+                        if drot.angle_between(Quat::IDENTITY) > 1e-5 {
+                            let parent_rot = Transform::from_affine(&dr.parent_world).rotation;
+                            t.rotation = (parent_rot.inverse() * rot).normalize();
+                        }
                     }
                     GizmoMode::Rotate => {
                         let w = Transform::from_affine(&dr.start_world);
@@ -480,6 +503,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if ui.drag.is_some() && !primary {
         ui.drag = None;
+        level_tools::end_drag(ui);
         core.end_edit();
     }
     if !primary && ui.drag.is_none() {
@@ -553,6 +577,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if let Some((_, g)) = &gizmo {
         draw_gizmo(&painter, ui, g, &cam, size, rect);
     }
+    level_tools::draw_marker(&painter, ui, &cam, size, rect);
 
     // ---- Asset drop target.
     if let Some(path) = ui.dragging_asset.clone()
@@ -903,6 +928,26 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                             ui.prefs_dirty = true;
                         }
                     });
+                    snap_step_field(a, ui);
+                    a.separator();
+                    let surface = widgets::icon_toggle(
+                        a,
+                        ui.prefs.surface_snap,
+                        icons::STACK_SIMPLE,
+                        "Surface snapping: dragging the move tool's centre handle places the selection on the surface under the cursor. Right-click for options. Hold V while dragging to snap a vertex onto the vertex under the cursor.",
+                    );
+                    if surface.clicked() {
+                        commands::run(Command::ToggleSurfaceSnap, &ctx, core, ui);
+                    }
+                    surface.context_menu(|m| {
+                        m.label(RichText::new("Surface snapping").strong());
+                        if m.checkbox(&mut ui.prefs.surface_snap, "Enabled").changed()
+                            | m.checkbox(&mut ui.prefs.surface_align, "Align to surface normal")
+                                .changed()
+                        {
+                            ui.prefs_dirty = true;
+                        }
+                    });
                 });
             });
         });
@@ -978,6 +1023,32 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
     let center = egui::pos2(rect.max.x - 52.0, rect.min.y + 92.0);
     orientation_widget(u, core, center);
     stats_overlay(&ctx, core, ui, rect);
+}
+
+/// The typed snap step of the active tool (`[` / `]` halve and double it).
+fn snap_step_field(a: &mut Ui, ui: &mut UiState) {
+    let (mut v, max, unit) = level_tools::active_step(ui);
+    let tip = format!(
+        "Snap step of the {} tool ({unit}). Click to type; drag to change. [ halves, ] doubles.",
+        match ui.gizmo_mode {
+            GizmoMode::Translate => "move",
+            GizmoMode::Rotate => "rotate",
+            GizmoMode::Scale => "scale",
+            GizmoMode::Resize => "resize",
+        }
+    );
+    let resp = a
+        .add(
+            egui::DragValue::new(&mut v)
+                .range(crate::snapping::MIN_SNAP_STEP..=max)
+                .speed(0.01)
+                .max_decimals(3)
+                .suffix(unit),
+        )
+        .on_hover_text(tip);
+    if resp.changed() {
+        level_tools::set_active_step(ui, v);
+    }
 }
 
 fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rect) {

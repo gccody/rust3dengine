@@ -320,11 +320,14 @@ is renumbered, instantiated or duplicated.
 apply, revert, unpack, prefab edit mode) in one undo step; steps carry the
 prefab files they wrote (`history::FileChange`), so undo restores the scene
 and its prefabs together; an asset rename records the moved files and the
-rewritten references the same way, so undoing it moves the file back.
-`prefab.create` never replaces an existing file unless asked to
-(`overwrite`). Prefab files changed outside the editor update
-their instances when assets are polled (and clear the undo history, whose
-steps no longer match).
+rewritten references the same way, so undoing it moves the file back
+(and the editor follows the move: undoing the rename of the open scene
+puts its path back). `prefab.create` never replaces an existing file unless
+asked to (`overwrite`). Prefab files changed outside the editor update
+their instances when assets are polled, as one undo step on top of the
+kept history: undoing it shows the instances' previous version without
+touching the file (which belongs to whoever changed it), and the next
+reload or reopen follows the file again.
 
 **Runtime scene switches** (`ember_runtime::scene_manager`) are two-phase.
 *Prepare* (fallible, no side effects) parses the file, builds the world and
@@ -354,6 +357,18 @@ the new world does not use. `Simulation::poll_asset_changes` reloads scripts,
 sound clips, script-spawned models and prefabs; the player calls it twice a
 second and the editor through `EditorCore::poll_asset_changes`. Sources
 without modification times (packed games) never report changes.
+
+**Level design tools.** Vertex and surface snapping work on CPU copies of
+the meshes (the physics crate's glTF/primitive loader, cached per mesh
+source in `EditorCore` and dropped when a model file changes), not on the
+GPU, so the same operations run headless over RPC (`level.*`) and in the
+viewport. The math (ray–triangle tests, screen-space vertex picking,
+surface placement, rigid group moves, step halving) lives in
+`ember_editor::snapping` as pure functions. Parametric blockout pieces are
+a root with the `blockout` component whose children tagged `blockout_part`
+are generated from its parameters (`ember_editor::core::blockout`);
+regenerating reuses the parts, so their materials, colliders and ids
+survive a parameter change.
 
 ## Ownership & borrowing model
 
