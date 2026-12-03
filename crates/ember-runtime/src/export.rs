@@ -1,14 +1,25 @@
 //! Game export: a standalone player executable plus a packed asset bundle.
 //!
-//! An exported game directory contains:
+//! An exported game directory contains, for Linux and Windows:
 //!
 //! ```text
 //! <out>/<game-name>[.exe]   copy of the `ember-player` binary
 //! <out>/<game-name>.pak     every project asset (see `ember_core::pak`)
 //! ```
 //!
-//! The player looks for `<its own file stem>.pak` next to itself, so the
-//! executable and bundle can be renamed together.
+//! and for macOS an application bundle (the layout Finder, Gatekeeper and
+//! code signing expect: code in `MacOS/`, data in `Resources/`):
+//!
+//! ```text
+//! <out>/<game-name>.app/Contents/Info.plist
+//! <out>/<game-name>.app/Contents/MacOS/<game-name>
+//! <out>/<game-name>.app/Contents/Resources/<game-name>.pak
+//! ```
+//!
+//! The player looks for `<its own file stem>.pak` next to itself (or in the
+//! app bundle's `Resources/`), so the executable and bundle can be renamed
+//! together. The bundle is the same for every system; only the player
+//! differs, see [`crate::export_targets`] for finding one per target.
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +27,9 @@ use ember_core::assets::{AssetSource, FsAssetSource};
 use ember_core::pak::PakWriter;
 use ember_core::project::{PROJECT_FILE, ProjectManifest};
 use ember_core::scene::SceneFile;
+
+pub use crate::export_targets::ExportTarget;
+use crate::export_targets::{BinaryFormat, binary_format_of, info_plist};
 
 /// Errors produced while exporting.
 #[derive(Debug, thiserror::Error)]
@@ -35,10 +49,23 @@ pub enum ExportError {
     #[error("project validation failed:\n{}", .0.join("\n"))]
     Validation(Vec<String>),
     /// The player binary could not be found.
-    #[error(
-        "player binary not found at {0} (build it with `cargo build --release -p ember-runtime`)"
-    )]
-    MissingPlayer(PathBuf),
+    #[error("no {target} player at {} (see the export dialog or docs/getting-started.md for how to get one)", path.display())]
+    MissingPlayer {
+        /// The target exported for.
+        target: ExportTarget,
+        /// Where the player was expected.
+        path: PathBuf,
+    },
+    /// The player binary is not an executable for the target.
+    #[error("{} is {found}, not a {target} player", path.display(), found = found.map_or("not an executable", BinaryFormat::describe))]
+    WrongPlayer {
+        /// The target exported for.
+        target: ExportTarget,
+        /// The chosen player.
+        path: PathBuf,
+        /// What the file is.
+        found: Option<BinaryFormat>,
+    },
     /// Filesystem failure.
     #[error("{path}: {message}")]
     Io {
@@ -63,13 +90,19 @@ pub struct ExportOptions {
     pub project_dir: PathBuf,
     /// Output directory (created if needed).
     pub out_dir: PathBuf,
-    /// The `ember-player` executable to ship.
+    /// The `ember-player` executable to ship (built for `target`).
     pub player_binary: PathBuf,
+    /// The operating system the game is exported for.
+    pub target: ExportTarget,
 }
 
 /// Summary of a successful export.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ExportReport {
+    /// The operating system the game was exported for.
+    pub target: ExportTarget,
+    /// What to ship: the output folder, or the `.app` for macOS.
+    pub package: PathBuf,
     /// Path of the game executable.
     pub executable: PathBuf,
     /// Path of the asset bundle.
@@ -115,14 +148,6 @@ pub fn is_packable(path: &str) -> bool {
     !(excluded_ext.iter().any(|e| path.ends_with(e)) || path.ends_with('~'))
 }
 
-/// Default location of the player binary: next to the running executable.
-pub fn default_player_binary() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let candidate = dir.join(format!("ember-player{}", std::env::consts::EXE_SUFFIX));
-    candidate.is_file().then_some(candidate)
-}
-
 /// Validates the project, packs its assets and copies the player.
 ///
 /// `validate` receives the project asset source and returns a list of
@@ -155,8 +180,23 @@ pub fn export_game(
     if !problems.is_empty() {
         return Err(ExportError::Validation(problems));
     }
+    let target = options.target;
     if !options.player_binary.is_file() {
-        return Err(ExportError::MissingPlayer(options.player_binary.clone()));
+        return Err(ExportError::MissingPlayer {
+            target,
+            path: options.player_binary.clone(),
+        });
+    }
+    // A Linux player in a Windows export would only fail on the player's
+    // machine; refuse it before anything is written.
+    let found =
+        binary_format_of(&options.player_binary).map_err(|e| io_err(&options.player_binary, e))?;
+    if found != Some(target.binary_format()) {
+        return Err(ExportError::WrongPlayer {
+            target,
+            path: options.player_binary.clone(),
+            found,
+        });
     }
 
     let mut pak = PakWriter::new();
@@ -167,12 +207,24 @@ pub fn export_game(
         return Err(ExportError::Project(format!("{PROJECT_FILE} missing")));
     }
 
-    std::fs::create_dir_all(&options.out_dir).map_err(|e| io_err(&options.out_dir, e))?;
     let stem = sanitize_file_stem(&manifest.name);
-    let bundle = options.out_dir.join(format!("{stem}.pak"));
-    let executable = options
-        .out_dir
-        .join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+    let (package, exe_dir, data_dir) = match target {
+        ExportTarget::MacOs => {
+            let app = options.out_dir.join(format!("{stem}.app"));
+            let contents = app.join("Contents");
+            (app, contents.join("MacOS"), contents.join("Resources"))
+        }
+        ExportTarget::Linux | ExportTarget::Windows => (
+            options.out_dir.clone(),
+            options.out_dir.clone(),
+            options.out_dir.clone(),
+        ),
+    };
+    for dir in [&exe_dir, &data_dir] {
+        std::fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
+    }
+    let bundle = data_dir.join(format!("{stem}.pak"));
+    let executable = exe_dir.join(format!("{stem}{}", target.exe_suffix()));
     // Copying a file onto itself would truncate it.
     let same_file = match (
         options.player_binary.canonicalize(),
@@ -190,10 +242,20 @@ pub fn export_game(
     }
     pak.write_to_file(&bundle).map_err(|e| io_err(&bundle, e))?;
     std::fs::copy(&options.player_binary, &executable).map_err(|e| io_err(&executable, e))?;
+    if target != ExportTarget::Windows {
+        make_executable(&executable)?;
+    }
+    if target == ExportTarget::MacOs {
+        let plist = package.join("Contents").join("Info.plist");
+        let text = info_plist(&manifest.name, &stem, &manifest.version);
+        ember_core::fsutil::atomic_write(&plist, text.as_bytes()).map_err(|e| io_err(&plist, e))?;
+    }
     let bundle_bytes = std::fs::metadata(&bundle)
         .map_err(|e| io_err(&bundle, e))?
         .len();
     Ok(ExportReport {
+        target,
+        package,
         executable,
         bundle,
         asset_count: count,
@@ -201,19 +263,45 @@ pub fn export_game(
     })
 }
 
-/// Locates the bundle for a player executable: `<stem>.pak` next to it, or
-/// `game.pak` as a fallback.
+/// Marks a copied player executable as runnable (a player taken from a zip
+/// or another machine may have lost the bit; Unix hosts only, elsewhere the
+/// receiving system's unpacker decides).
+fn make_executable(path: &Path) -> Result<(), ExportError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path)
+            .map_err(|e| io_err(path, e))?
+            .permissions();
+        perms.set_mode(perms.mode() | 0o755);
+        std::fs::set_permissions(path, perms).map_err(|e| io_err(path, e))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Locates the bundle for a player executable: `<stem>.pak` next to it,
+/// `game.pak` as a fallback, or the same names in `../Resources` inside a
+/// macOS app bundle.
 pub fn bundle_for_executable(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     let stem = exe.file_stem()?.to_str()?;
-    [dir.join(format!("{stem}.pak")), dir.join("game.pak")]
-        .into_iter()
-        .find(|p| p.is_file())
+    let mut candidates = vec![dir.join(format!("{stem}.pak")), dir.join("game.pak")];
+    if dir.file_name().is_some_and(|n| n == "MacOS")
+        && let Some(contents) = dir.parent()
+    {
+        let resources = contents.join("Resources");
+        candidates.push(resources.join(format!("{stem}.pak")));
+        candidates.push(resources.join("game.pak"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export_targets::tests::fake_binary;
     use ember_core::pak::PakAssetSource;
     use ember_core::project::create_project;
 
@@ -239,10 +327,24 @@ mod tests {
         assert!(is_packable("assets/tools.png"));
     }
 
-    fn fake_player(dir: &Path) -> PathBuf {
-        let p = dir.join("ember-player-test");
-        std::fs::write(&p, b"#!/bin/sh\n").unwrap();
+    /// A file that looks like a player for `target`.
+    fn fake_player_for(dir: &Path, target: ExportTarget) -> PathBuf {
+        let p = dir.join(format!("ember-player-{}", target.name()));
+        std::fs::write(&p, fake_binary(target.binary_format())).unwrap();
         p
+    }
+
+    fn fake_player(dir: &Path) -> PathBuf {
+        fake_player_for(dir, ExportTarget::Linux)
+    }
+
+    fn options(project_dir: PathBuf, out_dir: PathBuf, player_binary: PathBuf) -> ExportOptions {
+        ExportOptions {
+            project_dir,
+            out_dir,
+            player_binary,
+            target: ExportTarget::Linux,
+        }
     }
 
     #[test]
@@ -255,11 +357,7 @@ mod tests {
         std::fs::write(proj.join("target/junk"), "x").unwrap();
         let out = tmp.path().join("out");
         let report = export_game(
-            &ExportOptions {
-                project_dir: proj.clone(),
-                out_dir: out.clone(),
-                player_binary: fake_player(tmp.path()),
-            },
+            &options(proj.clone(), out.clone(), fake_player(tmp.path())),
             |_| Vec::new(),
         )
         .unwrap();
@@ -285,11 +383,7 @@ mod tests {
         let proj = tmp.path().join("proj");
         create_project(&proj, "G").unwrap();
         let err = export_game(
-            &ExportOptions {
-                project_dir: proj,
-                out_dir: tmp.path().join("out"),
-                player_binary: fake_player(tmp.path()),
-            },
+            &options(proj, tmp.path().join("out"), fake_player(tmp.path())),
             |_| vec!["scripts/a.spk:1:1: error".into()],
         )
         .unwrap_err();
@@ -311,11 +405,7 @@ mod tests {
         )
         .unwrap();
         let err = export_game(
-            &ExportOptions {
-                project_dir: proj,
-                out_dir: tmp.path().join("out"),
-                player_binary: fake_player(tmp.path()),
-            },
+            &options(proj, tmp.path().join("out"), fake_player(tmp.path())),
             |_| Vec::new(),
         )
         .unwrap_err();
@@ -332,11 +422,11 @@ mod tests {
     fn export_fails_without_player_or_project() {
         let tmp = tempfile::tempdir().unwrap();
         let err = export_game(
-            &ExportOptions {
-                project_dir: tmp.path().to_path_buf(),
-                out_dir: tmp.path().join("out"),
-                player_binary: tmp.path().join("missing"),
-            },
+            &options(
+                tmp.path().to_path_buf(),
+                tmp.path().join("out"),
+                tmp.path().join("missing"),
+            ),
             |_| Vec::new(),
         )
         .unwrap_err();
@@ -345,15 +435,17 @@ mod tests {
         let proj = tmp.path().join("proj");
         create_project(&proj, "G").unwrap();
         let err = export_game(
-            &ExportOptions {
-                project_dir: proj,
-                out_dir: tmp.path().join("out"),
-                player_binary: tmp.path().join("missing"),
-            },
+            &options(proj, tmp.path().join("out"), tmp.path().join("missing")),
             |_| Vec::new(),
         )
         .unwrap_err();
-        assert!(matches!(err, ExportError::MissingPlayer(_)));
+        assert!(matches!(
+            err,
+            ExportError::MissingPlayer {
+                target: ExportTarget::Linux,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -363,23 +455,115 @@ mod tests {
         create_project(&proj, "Ember Player").unwrap();
         let out = tmp.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
-        let player = out.join(format!("ember-player{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&player, b"binary").unwrap();
+        let player = out.join("ember-player");
+        let elf = fake_binary(BinaryFormat::Elf);
+        std::fs::write(&player, &elf).unwrap();
+        let err = export_game(&options(proj, out, player.clone()), |_| Vec::new()).unwrap_err();
+        assert!(matches!(err, ExportError::Io { .. }));
+        assert_eq!(std::fs::read(&player).unwrap(), elf, "player untouched");
+    }
+
+    #[test]
+    fn exports_for_windows_and_macos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let mut m = create_project(&proj, "Space Game").unwrap();
+        m.version = "1.2.0".into();
+        m.save(&proj).unwrap();
+
+        let out = tmp.path().join("win");
+        let report = export_game(
+            &ExportOptions {
+                target: ExportTarget::Windows,
+                ..options(
+                    proj.clone(),
+                    out.clone(),
+                    fake_player_for(tmp.path(), ExportTarget::Windows),
+                )
+            },
+            |_| Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(report.target, ExportTarget::Windows);
+        assert_eq!(report.package, out);
+        assert_eq!(report.executable, out.join("space-game.exe"));
+        assert_eq!(report.bundle, out.join("space-game.pak"));
+        assert_eq!(
+            bundle_for_executable(&report.executable),
+            Some(report.bundle.clone())
+        );
+
+        let out = tmp.path().join("mac");
+        let report = export_game(
+            &ExportOptions {
+                target: ExportTarget::MacOs,
+                ..options(
+                    proj.clone(),
+                    out.clone(),
+                    fake_player_for(tmp.path(), ExportTarget::MacOs),
+                )
+            },
+            |_| Vec::new(),
+        )
+        .unwrap();
+        let app = out.join("space-game.app");
+        assert_eq!(report.package, app);
+        assert_eq!(report.executable, app.join("Contents/MacOS/space-game"));
+        assert_eq!(report.bundle, app.join("Contents/Resources/space-game.pak"));
+        let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+        assert!(plist.contains("<string>Space Game</string>"));
+        assert!(plist.contains("<string>1.2.0</string>"));
+        // The player inside the app finds the bundle in Resources.
+        assert_eq!(
+            bundle_for_executable(&report.executable),
+            Some(report.bundle.clone())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&report.executable)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111, "the macOS player is executable");
+        }
+        assert!(PakAssetSource::open(&report.bundle).is_ok());
+    }
+
+    #[test]
+    fn export_refuses_a_player_for_another_system() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "G").unwrap();
+        let out = tmp.path().join("out");
+        let linux_player = fake_player_for(tmp.path(), ExportTarget::Linux);
         let err = export_game(
             &ExportOptions {
-                project_dir: proj,
-                out_dir: out,
-                player_binary: player.clone(),
+                target: ExportTarget::Windows,
+                ..options(proj.clone(), out.clone(), linux_player.clone())
             },
             |_| Vec::new(),
         )
         .unwrap_err();
-        assert!(matches!(err, ExportError::Io { .. }));
-        assert_eq!(
-            std::fs::read(&player).unwrap(),
-            b"binary",
-            "player untouched"
+        match &err {
+            ExportError::WrongPlayer { target, found, .. } => {
+                assert_eq!(*target, ExportTarget::Windows);
+                assert_eq!(*found, Some(BinaryFormat::Elf));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(err.to_string().contains("Linux (ELF)"), "{err}");
+        assert!(!out.exists(), "nothing written");
+        // A script is not a player either.
+        let script = tmp.path().join("player.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let err = export_game(&options(proj, out.clone(), script), |_| Vec::new()).unwrap_err();
+        assert!(
+            matches!(err, ExportError::WrongPlayer { found: None, .. }),
+            "{err}"
         );
+        assert!(err.to_string().contains("not an executable"));
+        assert!(!out.exists());
     }
 
     #[test]
@@ -389,11 +573,7 @@ mod tests {
         let m = create_project(&proj, "G").unwrap();
         std::fs::write(proj.join(&m.startup_scene), "(version: oops").unwrap();
         let err = export_game(
-            &ExportOptions {
-                project_dir: proj,
-                out_dir: tmp.path().join("out"),
-                player_binary: fake_player(tmp.path()),
-            },
+            &options(proj, tmp.path().join("out"), fake_player(tmp.path())),
             |_| Vec::new(),
         )
         .unwrap_err();

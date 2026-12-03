@@ -26,6 +26,7 @@ pub mod bindings_ui;
 pub mod crash;
 pub mod display;
 pub mod export;
+pub mod export_targets;
 pub mod gamepad;
 pub mod hud;
 pub mod input_map;

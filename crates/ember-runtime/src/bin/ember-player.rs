@@ -88,25 +88,31 @@ fn fullscreen_mode(window: &Window) -> FullscreenMode {
     }
 }
 
+/// The current monitor's video modes; empty when the platform reports
+/// none or its backend panics on what the driver reports (see
+/// `crash::catch_platform_panic`).
 fn monitor_modes(window: &Window) -> Vec<(VideoMode, winit::monitor::VideoModeHandle)> {
-    window
-        .current_monitor()
-        .map(|m| {
-            m.video_modes()
-                .map(|h| {
-                    let size = h.size();
-                    (
-                        VideoMode {
-                            width: size.width,
-                            height: size.height,
-                            refresh_millihertz: h.refresh_rate_millihertz(),
-                        },
-                        h,
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    crash::catch_platform_panic("listing the monitor's video modes", || {
+        window
+            .current_monitor()
+            .map(|m| {
+                m.video_modes()
+                    .map(|h| {
+                        let size = h.size();
+                        (
+                            VideoMode {
+                                width: size.width,
+                                height: size.height,
+                                refresh_millihertz: h.refresh_rate_millihertz(),
+                            },
+                            h,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 impl Player {

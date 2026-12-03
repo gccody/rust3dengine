@@ -87,6 +87,7 @@ stepping. Scripts hot-reload on `script.write` while playing.
 ectl scene.save
 ectl script.check '{}'
 ember-editor export --project games/pong --out dist/pong   # needs ember-player built
+ember-editor export --project games/pong --out dist/pong-win --target windows  # needs a Windows player (`ectl export.targets` says how)
 ```
 
 ## Pitfalls

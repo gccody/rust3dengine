@@ -20,8 +20,8 @@ without a human at the keyboard.
 | **Input** | Keyboard, mouse and hot-pluggable gamepads (gilrs, rumble); rebindable input actions from `input.ron` with radial/axial deadzones and 2D composites; typed text for name entry; exact press/release edges in both `on_update` and `on_fixed_update` |
 | **Saves** | Typed save slots and player preferences in the per-user data directory: atomic writes, checksummed versioned format, validated slot names; in-memory while playing in the editor |
 | **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
-| **Automation** | Localhost JSON-RPC server (82 methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
-| **Shipping** | `ember-editor export` produces a standalone executable and a checksummed `.pak` asset bundle; the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
+| **Automation** | Localhost JSON-RPC server (100+ methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
+| **Shipping** | `ember-editor export` produces a standalone executable (a `.app` bundle on macOS) and a checksummed `.pak` asset bundle for Windows, macOS or Linux, from any of them given a player built for the target (Windows players cross-compile on Linux with MinGW; the export dialog says what is missing and how to get it); the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
 
 ## Quick start
 
@@ -48,6 +48,11 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/sa
 # Export a standalone game
 cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox
 ./dist/sandbox/ember-sandbox
+
+# Export for Windows from Linux (once: rustup target add x86_64-pc-windows-gnu
+# and install MinGW-w64, e.g. sudo apt install gcc-mingw-w64-x86-64)
+cargo build --release -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu
+cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox-win --target windows
 ```
 
 No environment setup is needed: when the editor or player is started from

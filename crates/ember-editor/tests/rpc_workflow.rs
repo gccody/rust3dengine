@@ -1181,3 +1181,126 @@ fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
         assert_eq!(info["loaded"], false);
     });
 }
+
+/// A file that passes the export's executable-format check.
+fn fake_player(format: &str) -> Vec<u8> {
+    let mut b = vec![0u8; 128];
+    match format {
+        "pe" => {
+            b[..2].copy_from_slice(b"MZ");
+            b[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+            b[0x40..0x44].copy_from_slice(b"PE\0\0");
+        }
+        "macho" => b[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]),
+        _ => b[..4].copy_from_slice(b"\x7fELF"),
+    }
+    b
+}
+
+#[test]
+fn agent_exports_for_windows_and_macos() {
+    let dir = tempfile::tempdir().unwrap();
+    let players = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let win = players.path().join("ember-player.exe");
+    let mac = players.path().join("ember-player-mac");
+    let linux = players.path().join("ember-player-linux");
+    std::fs::write(&win, fake_player("pe")).unwrap();
+    std::fs::write(&mac, fake_player("macho")).unwrap();
+    std::fs::write(&linux, fake_player("elf")).unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let out_dir = out.path().to_path_buf();
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Readiness of every target: chosen players are checked, a player
+        // for the wrong system is refused with guidance.
+        let targets = call(
+            &mut c,
+            "export.targets",
+            json!({"players": {"windows": win, "macos": linux}}),
+        );
+        let targets = targets.as_array().unwrap();
+        assert_eq!(targets.len(), 3);
+        let by = |name: &str| {
+            targets
+                .iter()
+                .find(|t| t["target"] == name)
+                .unwrap_or_else(|| panic!("no {name} in {targets:?}"))
+                .clone()
+        };
+        let w = by("windows");
+        assert_eq!(w["label"], "Windows");
+        assert_eq!(w["player"], json!(win));
+        assert!(w["guidance"].is_null());
+        let m = by("macos");
+        assert!(m["player"].is_null());
+        assert!(
+            m["problem"]
+                .as_str()
+                .unwrap()
+                .contains("not a macOS player"),
+            "{m}"
+        );
+        let steps = m["guidance"]["steps"].as_array().unwrap();
+        assert!(!steps.is_empty());
+        assert_eq!(m["guidance"]["ready_to_build"], false);
+
+        // Windows: a folder with the .exe and the .pak.
+        let win_out = out_dir.join("win");
+        let r = call(
+            &mut c,
+            "export.game",
+            json!({"out_dir": win_out, "target": "windows", "player": win}),
+        );
+        assert_eq!(r["target"], "windows");
+        let exe = std::path::PathBuf::from(r["executable"].as_str().unwrap());
+        assert!(exe.is_file());
+        assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());
+        assert!(std::path::Path::new(r["bundle"].as_str().unwrap()).is_file());
+
+        // macOS: an .app bundle with Info.plist.
+        let mac_out = out_dir.join("mac");
+        let r = call(
+            &mut c,
+            "export.game",
+            json!({"out_dir": mac_out, "target": "mac", "player": mac}),
+        );
+        assert_eq!(r["target"], "macos");
+        let app = std::path::PathBuf::from(r["package"].as_str().unwrap());
+        assert!(app.to_string_lossy().ends_with(".app"), "{}", app.display());
+        assert!(app.join("Contents/Info.plist").is_file());
+        assert!(
+            std::path::Path::new(r["executable"].as_str().unwrap())
+                .starts_with(app.join("Contents/MacOS"))
+        );
+
+        // Errors: unknown target, and a player for another system.
+        let err = c
+            .call(
+                "export.game",
+                json!({"out_dir": out_dir.join("x"), "target": "beos"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        assert!(err.message.contains("windows"), "{}", err.message);
+        let err = c
+            .call(
+                "export.game",
+                json!({"out_dir": out_dir.join("y"), "target": "windows", "player": linux}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR);
+        assert!(err.message.contains("Windows"), "{}", err.message);
+        assert!(!out_dir.join("y").exists());
+        let err = c
+            .call("export.targets", json!({"players": {"amiga": "x"}}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+    });
+}

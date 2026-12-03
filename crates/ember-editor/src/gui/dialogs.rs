@@ -40,7 +40,9 @@ pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-fn modal<R>(
+/// Draws a modal window with a title row; returns the body result and
+/// whether it was dismissed (Escape or click outside).
+pub(super) fn modal<R>(
     ctx: &egui::Context,
     id: &str,
     title: &str,
@@ -68,7 +70,9 @@ fn modal<R>(
     (resp.inner, escaped)
 }
 
-fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
+/// The OK / Cancel row (Enter confirms when OK is enabled); returns
+/// (ok, cancel).
+pub(super) fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     let mut out = (false, false);
     u.add_space(10.0);
     u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
@@ -363,87 +367,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 });
             }
         }
-        Dialog::Export(mut out) => {
-            let player = ember_runtime::export::default_player_binary();
-            // The player is built with the editor: a debug editor means a
-            // debug (huge, slow) player.
-            let debug = cfg!(debug_assertions)
-                || player
-                    .as_ref()
-                    .is_some_and(|p| p.components().any(|c| c.as_os_str() == "debug"));
-            let player_mb = player
-                .as_ref()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len() as f64 / 1_048_576.0);
-            let ((ok, cancel), esc) = modal(
-                ctx,
-                "export",
-                "Export Game",
-                icons::EXPORT,
-                480.0,
-                |u| {
-                    widgets::row(u, "Output folder", |u| {
-                        u.add(egui::TextEdit::singleline(&mut out).desired_width(f32::INFINITY))
-                    });
-                    widgets::hint(
-                        u,
-                        "Creates a standalone executable and a .pak with the game's assets. Scripts are checked first; export stops on errors.",
-                    );
-                    match &player {
-                        Some(p) => {
-                            widgets::row(u, "Player", |u| {
-                                u.label(
-                                    RichText::new(p.display().to_string())
-                                        .small()
-                                        .color(PALETTE.text_dim),
-                                )
-                            });
-                            if let Some(mb) = player_mb {
-                                widgets::row(u, "Game size", |u| {
-                                    u.label(
-                                        RichText::new(format!("about {mb:.0} MB + assets"))
-                                            .small()
-                                            .color(PALETTE.text_dim),
-                                    )
-                                });
-                            }
-                            if debug {
-                                u.label(
-                                RichText::new(format!(
-                                    "{}  This is a debug build of the player: the game will be much larger and slower. Build a release player with `cargo build --release -p ember-runtime` and export from the release editor for distribution.",
-                                    icons::WARNING
-                                ))
-                                .color(PALETTE.warning)
-                                .small(),
-                            );
-                            }
-                        }
-                        None => {
-                            u.label(RichText::new(format!("{}  ember-player was not found next to the editor. Build it with `cargo build -p ember-runtime`.", icons::WARNING_CIRCLE)).color(PALETTE.error));
-                        }
-                    }
-                    buttons(u, "Export", player.is_some() && !out.trim().is_empty())
-                },
-            );
-            if cancel || esc {
-                ui.dialog = None;
-            } else if ok {
-                ui.dialog = None;
-                if let Some(player) = player {
-                    let r = core.export(std::path::Path::new(out.trim()), &player);
-                    if let Some(rep) =
-                        ui.report(r, |rep| format!("Exported {}", rep.executable.display()))
-                    {
-                        ui.toast(
-                            ember_runtime::LogLevel::Info,
-                            format!("Game exported to {}", rep.executable.display()),
-                        );
-                    }
-                }
-            } else {
-                ui.dialog = Some(Dialog::Export(out));
-            }
-        }
+        Dialog::Export(d) => super::export_dialog::show(ctx, core, ui, *d),
         Dialog::CreatePrefab(id, mut path) => {
             let err = path_error(&path, ".prefab.ron");
             let exists = err.is_none() && core.project_dir.join(path.trim()).is_file();

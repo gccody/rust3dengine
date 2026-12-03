@@ -9,7 +9,16 @@
 //! ([`ember_core::userdata::crashes_dir`]), where a player can find it and
 //! attach it to a bug report. Only the most recent [`MAX_CRASH_REPORTS`]
 //! reports are kept.
+//!
+//! [`catch_platform_panic`] is the one deliberate exception: windowing
+//! libraries assert on what the operating system or display driver reports
+//! (winit's Windows backend panics on a video mode without every field set,
+//! which Wine and some drivers produce). Such a query is optional
+//! information for the game, so it is caught, logged as a warning and
+//! treated as "nothing reported" instead of ending the game with a crash
+//! report.
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -151,12 +160,42 @@ fn prune(dir: &Path, keep: usize) {
     }
 }
 
+thread_local! {
+    /// Set while [`catch_platform_panic`] runs a query on this thread.
+    static CATCHING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs a query into a platform library that may panic on data the
+/// system reports (see the module docs). A panic is caught and logged as
+/// a warning naming `what`, without a crash report; returns `None` then.
+pub fn catch_platform_panic<T>(what: &str, query: impl FnOnce() -> T) -> Option<T> {
+    let was = CATCHING.with(|c| c.replace(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(query));
+    CATCHING.with(|c| c.set(was));
+    match result {
+        Ok(v) => Some(v),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic".into());
+            log::warn!("{what} failed in the platform layer and was skipped: {message}");
+            None
+        }
+    }
+}
+
 /// Installs a panic hook that writes a crash report into `dir` and logs
 /// where it went, then runs the previous hook (the default prints the
 /// message to stderr). Writing the report never panics.
 pub fn install_panic_hook(dir: PathBuf, info: CrashInfo) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
+        if CATCHING.with(Cell::get) {
+            // `catch_platform_panic` logs it; not a crash.
+            return;
+        }
         let message = panic
             .payload_as_str()
             .unwrap_or("panic with a non-string payload")
@@ -185,6 +224,24 @@ pub fn install_panic_hook(dir: PathBuf, info: CrashInfo) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_panics_are_caught() {
+        assert_eq!(catch_platform_panic("query", || 7), Some(7));
+        let r: Option<()> = catch_platform_panic("video modes", || {
+            panic!("assertion failed: has_flag(mode.dmFields, REQUIRED_FIELDS)")
+        });
+        assert_eq!(r, None);
+        let r: Option<()> = catch_platform_panic("formatted", || panic!("code {}", 3));
+        assert_eq!(r, None);
+        assert!(!CATCHING.with(Cell::get), "flag restored");
+        // Nested use keeps the outer flag.
+        let outer = catch_platform_panic("outer", || {
+            let _: Option<()> = catch_platform_panic("inner", || panic!("inner"));
+            CATCHING.with(Cell::get)
+        });
+        assert_eq!(outer, Some(true));
+    }
 
     fn report(t: u64) -> CrashReport {
         CrashReport {

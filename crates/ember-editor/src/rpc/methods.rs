@@ -10,6 +10,8 @@ use ember_runtime::bindings::field_value;
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{ComponentKind, EntityId, World};
+use ember_runtime::export::ExportTarget;
+use ember_runtime::export_targets;
 use ember_runtime::renderer::DebugView;
 use serde_json::{Map, Value, json};
 
@@ -561,8 +563,13 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "export.game",
-        params: "out_dir: string, player?: string",
-        doc: "Export a standalone game (player executable + .pak bundle).",
+        params: "out_dir: string, target?: string, player?: string",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). Returns {target, package, executable, bundle, asset_count, bundle_bytes}.",
+    },
+    MethodDoc {
+        name: "export.targets",
+        params: "players?: {target: path}",
+        doc: "Readiness of every export target: [{target, label, host, player, problem, guidance: {summary, steps, build_command, ready_to_build}}]. `players` checks chosen player paths instead of searching.",
     },
     MethodDoc {
         name: "nav.bake",
@@ -1816,14 +1823,58 @@ pub fn dispatch(
             } else {
                 core.project_dir.join(out)
             };
+            let target = match opt_str(p, "target")? {
+                Some(t) => ExportTarget::from_name(t).ok_or_else(|| {
+                    RpcError::invalid_params(format!(
+                        "unknown target `{t}` (expected one of: {})",
+                        ExportTarget::names().join(", ")
+                    ))
+                })?,
+                None => {
+                    ExportTarget::host().ok_or_else(|| RpcError::invalid_params("pass `target`"))?
+                }
+            };
             let player = match opt_str(p, "player")? {
                 Some(p) => PathBuf::from(p),
-                None => ember_runtime::export::default_player_binary().ok_or_else(|| {
-                    RpcError::app("ember-player binary not found next to the editor; pass `player`")
+                None => export_targets::find_player(target, None).ok_or_else(|| {
+                    RpcError::app(format!(
+                        "no {} player found; pass `player`. {}",
+                        target.label(),
+                        export_targets::missing_player_help(target)
+                    ))
                 })?,
             };
-            let report = core.export(&out, &player).map_err(from_editor)?;
+            let report = core.export(&out, &player, target).map_err(from_editor)?;
             serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "export.targets" => {
+            let mut players = std::collections::HashMap::new();
+            if let Some(map) = param(p, "players") {
+                let map = map
+                    .as_object()
+                    .ok_or_else(|| RpcError::invalid_params("`players` must be an object"))?;
+                for (k, v) in map {
+                    let target = ExportTarget::from_name(k)
+                        .ok_or_else(|| RpcError::invalid_params(format!("unknown target `{k}`")))?;
+                    let path = v.as_str().ok_or_else(|| {
+                        RpcError::invalid_params(format!("`players.{k}` must be a path"))
+                    })?;
+                    players.insert(target, PathBuf::from(path));
+                }
+            }
+            let toolchain = export_targets::Toolchain::detect();
+            let all: Vec<_> = ExportTarget::ALL
+                .into_iter()
+                .map(|t| {
+                    export_targets::target_status(
+                        t,
+                        players.get(&t).map(PathBuf::as_path),
+                        ExportTarget::host(),
+                        &toolchain,
+                    )
+                })
+                .collect();
+            serde_json::to_value(&all).map_err(|e| RpcError::app(e.to_string()))
         }
         "nav.bake" => {
             let report = core.nav_bake(param(p, "settings")).map_err(from_editor)?;

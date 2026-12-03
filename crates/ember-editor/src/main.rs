@@ -4,7 +4,7 @@
 //! ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
 //! ember-editor new <dir> [--name <name>] [--template empty|starter]
 //! ember-editor check [--project <dir>]
-//! ember-editor export [--project <dir>] --out <dir> [--player <path>]
+//! ember-editor export [--project <dir>] --out <dir> [--target linux|windows|macos] [--player <path>]
 //! ```
 //!
 //! The editor always runs a JSON-RPC server on 127.0.0.1 (see `docs/rpc.md`);
@@ -23,7 +23,8 @@ use ember_editor::host::run_headless;
 use ember_editor::templates::{ProjectTemplate, TemplateError, apply_template};
 use ember_runtime::core::project::create_project;
 use ember_runtime::display;
-use ember_runtime::export::default_player_binary;
+use ember_runtime::export::ExportTarget;
+use ember_runtime::export_targets::{find_player, missing_player_help};
 
 const USAGE: &str = "\
 Ember Editor
@@ -32,7 +33,7 @@ usage:
   ember-editor [--project <dir>] [--new] [--headless] [--launcher] [--port <n>] [--no-auth] [--no-gpu]
   ember-editor new <dir> [--name <name>] [--template empty|starter]
   ember-editor check [--project <dir>]
-  ember-editor export [--project <dir>] --out <dir> [--player <path>]
+  ember-editor export [--project <dir>] --out <dir> [--target <os>] [--player <path>]
 
 options:
   --project <dir>  project directory (default: current directory; without a
@@ -45,6 +46,10 @@ options:
   --no-gpu         headless: disable GPU screenshots
   --template <t>   new: `empty` (default; camera, sun, floor, cube) or
                    `starter` (a small finished game to learn from)
+  --target <os>    export: `linux`, `windows` or `macos` (default: this
+                   system); needs a player built for it (see --player)
+  --player <path>  export: the ember-player executable to ship (default:
+                   found next to the editor or in cargo's target folder)
 ";
 
 #[derive(Debug, Default)]
@@ -56,6 +61,7 @@ struct Args {
     out: Option<PathBuf>,
     player: Option<PathBuf>,
     template: Option<String>,
+    target: Option<String>,
     port: u16,
     new: bool,
     headless: bool,
@@ -75,6 +81,7 @@ fn parse() -> Result<Args, String> {
             "--out" | "-o" => a.out = Some(PathBuf::from(value("--out")?)),
             "--player" => a.player = Some(PathBuf::from(value("--player")?)),
             "--template" => a.template = Some(value("--template")?),
+            "--target" => a.target = Some(value("--target")?),
             "--port" => {
                 let v = value("--port")?;
                 a.port = v.parse().map_err(|_| format!("invalid port `{v}`"))?;
@@ -138,15 +145,33 @@ fn run(a: Args) -> Result<(), String> {
         }
         Some("export") => {
             let out = a.out.clone().ok_or("export needs --out <dir>")?;
-            let player = a
-                .player
-                .clone()
-                .or_else(default_player_binary)
-                .ok_or("ember-player not found next to the editor; pass --player <path>")?;
+            let target = match &a.target {
+                Some(t) => ExportTarget::from_name(t).ok_or_else(|| {
+                    format!(
+                        "unknown target `{t}` (expected one of: {})",
+                        ExportTarget::names().join(", ")
+                    )
+                })?,
+                None => ExportTarget::host().ok_or("pass --target linux|windows|macos")?,
+            };
+            let player = match &a.player {
+                Some(p) => p.clone(),
+                None => find_player(target, None).ok_or_else(|| {
+                    format!(
+                        "no {} player found; pass --player <path>.\n{}",
+                        target.label(),
+                        missing_player_help(target)
+                    )
+                })?,
+            };
             let mut core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
-            let report = core.export(&out, &player).map_err(|e| e.to_string())?;
+            let report = core
+                .export(&out, &player, target)
+                .map_err(|e| e.to_string())?;
             println!(
-                "exported {} and {} ({} assets, {} bytes)",
+                "exported {} for {}: {} and {} ({} assets, {} bytes)",
+                report.package.display(),
+                target.label(),
                 report.executable.display(),
                 report.bundle.display(),
                 report.asset_count,
