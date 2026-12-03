@@ -1696,23 +1696,33 @@ pub fn drop_asset(
     }
 }
 
-/// Makes a material asset the material of an entity's mesh renderer.
+/// Makes a material asset the material of an entity's mesh renderer. Per-primitive
+/// material slots (from "Extract materials") would win over it, so they are cleared in the
+/// same undo step: the dropped material is what the mesh shows.
 pub fn assign_material(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
-    if core.active_world().get::<MeshRenderer>(id).is_none() {
+    let Some(slots) = core
+        .active_world()
+        .get::<MeshRenderer>(id)
+        .map(|mr| mr.material_slots.iter().flatten().count())
+    else {
         ui.error(format!(
             "{} has no mesh to put a material on",
             core.active_world().name(id)
         ));
         return;
-    }
+    };
     let p = path.to_string();
     let r = core.edit("Assign material", move |w, _| {
         if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
             mr.material_asset = Some(p);
+            mr.material_slots.clear();
         }
         Ok(())
     });
-    ui.report(r, |_| format!("{path} assigned"));
+    ui.report(r, |_| match slots {
+        0 => format!("{path} assigned"),
+        n => format!("{path} assigned (replaces {n} material slot(s))"),
+    });
 }
 
 /// Attaches (or replaces) the script of an entity.
@@ -1861,6 +1871,23 @@ mod tests {
             core.world.get::<MeshRenderer>(empty).is_none(),
             "no mesh: nothing is added"
         );
+        // Slots would win over the dropped material: they go, in the same undo step.
+        core.edit("slots", |w, _| {
+            if let Some(mut mr) = w.get_mut::<MeshRenderer>(cube) {
+                mr.material_asset = None;
+                mr.material_slots = vec![Some("art/old.material.ron".into())];
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop_asset(&mut core, &mut ui, "art/red.material.ron", None, Some(cube));
+        let mr = (*core.world.get::<MeshRenderer>(cube).unwrap()).clone();
+        assert!(mr.material_slots.is_empty());
+        assert_eq!(mr.material_asset.as_deref(), Some("art/red.material.ron"));
+        core.undo().unwrap();
+        let mr = (*core.world.get::<MeshRenderer>(cube).unwrap()).clone();
+        assert_eq!(mr.material_slots.len(), 1, "one undo step restores both");
+        assert!(mr.material_asset.is_none());
     }
 
     #[test]

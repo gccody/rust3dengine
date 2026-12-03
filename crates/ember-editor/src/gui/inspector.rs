@@ -264,12 +264,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     // Edits still waiting for the end of an interaction are written before the editor goes.
-    if let Some(mut edit) = ui.material_asset.take()
-        && !edit.path.is_empty()
-        && let Err(e) = edit.save(core)
-    {
-        ui.error(format!("{}: {e}", edit.path));
-    }
+    super::material_ui::close_asset(core, ui);
     let Some(id) = core.selection.primary() else {
         widgets::empty_state(
             u,
@@ -719,15 +714,12 @@ pub fn run_material_request(
     ui: &mut UiState,
     request: super::material_ui::MaterialRequest,
 ) {
-    use super::material_ui::{MaterialAssetEdit, MaterialRequest};
+    use super::material_ui::MaterialRequest;
     match request {
         MaterialRequest::Extract { model, ids } => {
             super::material_ui::extract_materials(core, ui, &model, Some(&ids));
         }
-        MaterialRequest::EditAsset(path) => {
-            ui.material_asset = Some(MaterialAssetEdit::new(&path, core.selection.ids()));
-            ui.assets.selected = Some(path);
-        }
+        MaterialRequest::EditAsset(path) => super::material_ui::open_asset(core, ui, &path),
     }
 }
 

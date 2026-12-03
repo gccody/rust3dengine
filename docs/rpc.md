@@ -257,7 +257,7 @@ as one undo step.
 | `scene.new` | `path: string, name?: string` | Start a new empty scene at path (unsaved). |
 | `scene.save` | `path?: string` | Save the edited scene. Returns {path}. |
 | `scene.get` | `format?: "json"\|"ron"` | The whole active scene document. |
-| `scene.set_settings` | `patch: object` | Merge a partial SceneSettings object (gravity, environment...). |
+| `scene.set_settings` | `patch: object` | Merge a partial SceneSettings object (gravity, environment...). Exposure is `environment.exposure_ev` (stops); settings returned here and by `scene.get` no longer contain the old linear `environment.exposure`. Old clients may still send it: alone it is converted to `exposure_ev = log2(exposure)`, next to `exposure_ev` it is ignored. |
 | `physics.layers` | | The project's named collision layers: {layers: [name], bits: {name: bit}}. |
 | `physics.set_layers` | `layers: [string]` | Replace the collision layer names (max 32, unique, [A-Za-z0-9_-]); saves the manifest. |
 | `entity.list` | `name?: string, tag?: string, component?: string` | Entities [{id,name,parent,components}] of the active world, optionally filtered. |
@@ -351,8 +351,8 @@ as one undo step.
 | `material.read` | `path: string` | Read a material asset. Returns {path, material}. |
 | `material.write` | `path: string, material: object` | Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}. |
 | `material.extract_gltf` | `path: string, out_dir?: string, overwrite?: bool, assign?: bool \| int[]` | Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` (true: every instance in the scene, or a list of entity ids) the model remembers them for later placements and they become the instances' per-primitive material slots (one undo step; existing files are reused unless `overwrite`). Returns {materials, textures, assigned}. |
-| `asset.preview` | `path: string, size?: int, out?: string` | Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: absolute or project-relative; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}. |
-| `material.effective` | `id: int` | The material each primitive of an entity's mesh renderer renders with: [{source: slot\|asset\|inline\|model, label, material, warning}] (values after overrides and tint). |
+| `asset.preview` | `path: string, size?: int, out?: string` | Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}. |
+| `material.effective` | `id: int` | The material each primitive of an entity's mesh renderer renders with: [{source: slot\|asset\|inline\|model, label, material, base, warning}] (`material`: values after overrides and tint; `base`: the source material before them). |
 | `asset.import` | `files: string[], dir?: string, scale?: number, up_axis?: "Y"\|"Z", extract_materials?: bool` | Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings}. |
 | `model.import_settings` | `path: string` | A model's import settings: {scale, up_axis, materials} (applied when it is placed in a scene). |
 | `model.set_import_settings` | `path: string, settings: {scale?, up_axis?, materials?}` | Change a model's import settings (missing fields keep their values). Affects placements made afterwards. Returns the stored settings. |

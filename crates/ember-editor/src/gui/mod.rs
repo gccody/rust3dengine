@@ -78,8 +78,12 @@ struct Gpu {
     egui_state: egui_winit::State,
     scene: SceneRenderer,
     viewport: Option<ViewportTarget>,
-    /// Offscreen renderer of asset previews (created on first use, see `previews`).
+    /// Offscreen renderer of material and model previews (created on first use, see
+    /// `previews`).
     previews: Option<SceneRenderer>,
+    /// Offscreen renderer of HDRI previews: its own, so material and model previews (which
+    /// use the procedural sky) never make it filter an HDRI's lighting again.
+    hdri_previews: Option<SceneRenderer>,
 }
 
 struct GuiCapture<'a> {
@@ -341,6 +345,7 @@ impl App {
             egui_state,
             scene,
             previews: None,
+            hdri_previews: None,
             viewport: None,
         });
         Ok(())
@@ -692,15 +697,25 @@ impl App {
     }
 
     /// Renders one queued asset preview (thumbnails, material inspector) per frame.
+    /// Hands queued previews to the decoding worker and draws at most one whose files
+    /// are decoded (only the GPU upload and the render happen on this thread).
     fn render_preview(&mut self) {
         let Some(gpu) = &mut self.gpu else { return };
-        let Some(task) = self.ui.previews.next_job(&self.core) else {
+        self.ui.previews.dispatch(&self.core, &self.egui_ctx);
+        let Some((task, prepared)) = self.ui.previews.take_prepared() else {
             return;
         };
-        let result = crate::host::preview_with(&gpu.ctx, &mut gpu.previews, &self.core, &task.job);
+        let slot = if task.job.kind == previews::PreviewKind::Hdri {
+            &mut gpu.hdri_previews
+        } else {
+            &mut gpu.previews
+        };
+        let result = prepared.and_then(|p| {
+            crate::host::render_prepared_with(&gpu.ctx, slot, &self.core, &task.job, p)
+        });
         self.ui.previews.finish(&self.egui_ctx, task, result);
         // The new texture reaches the screen with the next frame; keep going while
-        // previews are queued.
+        // previews are queued or decoding.
         self.egui_ctx.request_repaint();
     }
 

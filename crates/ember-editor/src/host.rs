@@ -92,21 +92,43 @@ pub struct HeadlessCapture {
     previews: Option<SceneRenderer>,
 }
 
-/// Renders an asset preview with the renderer in `slot`, creating it on first use.
+/// The preview renderer in `slot`, created on first use.
+fn preview_renderer<'a>(
+    ctx: &GpuContext,
+    slot: &'a mut Option<SceneRenderer>,
+) -> Result<&'a mut SceneRenderer, String> {
+    Ok(match slot {
+        Some(r) => r,
+        None => slot.insert(
+            SceneRenderer::new(ctx, wgpu::TextureFormat::Rgba8UnormSrgb)
+                .map_err(|e| format!("previews unavailable: {e}"))?,
+        ),
+    })
+}
+
+/// Renders an asset preview with the renderer in `slot`, creating it on first use. The
+/// CPU work happens in this thread (see [`render_prepared_with`] for a worker's result).
 pub fn preview_with(
     ctx: &GpuContext,
     slot: &mut Option<SceneRenderer>,
     core: &EditorCore,
     job: &crate::asset_preview::PreviewJob,
 ) -> Result<Vec<u8>, String> {
-    let renderer = match slot {
-        Some(r) => r,
-        None => slot.insert(
-            SceneRenderer::new(ctx, wgpu::TextureFormat::Rgba8UnormSrgb)
-                .map_err(|e| format!("previews unavailable: {e}"))?,
-        ),
-    };
+    let renderer = preview_renderer(ctx, slot)?;
     crate::asset_preview::render(ctx, renderer, core.assets.as_ref(), job)
+}
+
+/// Draws a preview whose CPU work a worker already did
+/// ([`crate::asset_preview::prepare`]) with the renderer in `slot`.
+pub fn render_prepared_with(
+    ctx: &GpuContext,
+    slot: &mut Option<SceneRenderer>,
+    core: &EditorCore,
+    job: &crate::asset_preview::PreviewJob,
+    prepared: crate::asset_preview::Prepared,
+) -> Result<Vec<u8>, String> {
+    let renderer = preview_renderer(ctx, slot)?;
+    crate::asset_preview::render_prepared(ctx, renderer, core.assets.as_ref(), job, prepared)
 }
 
 impl std::fmt::Debug for HeadlessCapture {

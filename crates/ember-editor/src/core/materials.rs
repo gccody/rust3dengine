@@ -17,11 +17,14 @@ use std::time::SystemTime;
 use ember_runtime::core::assets::{AssetSource, normalize_path, resolve_relative};
 use ember_runtime::core::lookdev::{self, TextureTransforms, UvTransform};
 use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
-use ember_runtime::renderer::gltf_import::{GltfMaterial, parse_gltf};
+use ember_runtime::renderer::gltf_import::{
+    GltfMaterial, ParseOptions, parse_gltf, parse_gltf_with_options,
+};
 use serde::Serialize;
 use serde_json::Value;
 
 use super::{EditorCore, EditorError, EditorResult, invalid};
+use crate::history::{Change, FileChange};
 
 /// Files written by [`EditorCore::extract_gltf_materials`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -82,6 +85,10 @@ pub struct EffectiveMaterial {
     /// The values after overrides and tint ([`lookdev::layer_material`]); for inline
     /// materials, the inline material with the overrides applied.
     pub material: Material,
+    /// The source material before overrides and tint (the slot or material asset, the
+    /// glTF material, or the inline material): what an override starts from when it is
+    /// switched on, so enabling one never changes the look.
+    pub base: Material,
     /// Problems resolving it (an asset that does not load, so another rule applied).
     pub warning: Option<String>,
 }
@@ -219,21 +226,57 @@ fn gltf_to_material(m: &GltfMaterial, textures: &[Option<String>]) -> Material {
 }
 
 /// A scene-material view of a glTF material whose texture slots are display labels.
-fn labelled_material(m: &GltfMaterial) -> Material {
+/// glTF texture indices of a material's base color, metal/rough, normal, occlusion and
+/// emissive slots, in that order.
+type TextureSlots = [Option<usize>; 5];
+
+/// The texture slots of every material of a glTF document, read from its JSON (no image is
+/// decoded).
+fn gltf_texture_slots(bytes: &[u8]) -> Vec<TextureSlots> {
+    let Some(doc) = super::import::gltf_json(bytes) else {
+        return Vec::new();
+    };
+    let index = |v: Option<&Value>| {
+        v.and_then(|t| t.get("index"))
+            .and_then(Value::as_u64)
+            .map(|i| i as usize)
+    };
+    doc.get("materials")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|m| {
+                    let pbr = m.get("pbrMetallicRoughness");
+                    [
+                        index(pbr.and_then(|p| p.get("baseColorTexture"))),
+                        index(pbr.and_then(|p| p.get("metallicRoughnessTexture"))),
+                        index(m.get("normalTexture")),
+                        index(m.get("occlusionTexture")),
+                        index(m.get("emissiveTexture")),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A glTF material as a scene material whose texture slots name the model's textures
+/// (`"<model texture 2>"`, labels for display).
+fn labelled_material(m: &GltfMaterial, slots: TextureSlots) -> Material {
     let label = |i: Option<usize>| i.map(|i| format!("<model texture {i}>"));
     let mut out = gltf_to_material(m, &[]);
-    out.base_color_texture = label(m.base_color_texture);
-    out.metallic_roughness_texture = label(m.metallic_roughness_texture);
-    out.normal_texture = label(m.normal_texture);
-    out.occlusion_texture = label(m.occlusion_texture);
-    out.emissive_texture = label(m.emissive_texture);
+    out.base_color_texture = label(slots[0]);
+    out.metallic_roughness_texture = label(slots[1]);
+    out.normal_texture = label(slots[2]);
+    out.occlusion_texture = label(slots[3]);
+    out.emissive_texture = label(slots[4]);
     out
 }
 
 impl EditorCore {
     /// The materials of a glTF model and which primitives use them (cached until the file
-    /// changes). Parsing decodes the model's textures, so the first call for a large model
-    /// takes a moment.
+    /// changes). The model's textures are not decoded (the inspector asks for this when a
+    /// mesh is selected; texture slots are read from the glTF JSON as labels).
     pub fn model_materials(&self, model: &str) -> EditorResult<Arc<ModelMaterials>> {
         let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
         let modified = self.assets.modified(&model);
@@ -352,7 +395,15 @@ impl EditorCore {
             let p = resolve_relative(&model, uri).ok()?;
             assets.read(&p).ok()
         };
-        let scene = parse_gltf(&bytes, &loader).map_err(|e| invalid(format!("{model}: {e}")))?;
+        let scene = parse_gltf_with_options(
+            &bytes,
+            &loader,
+            ParseOptions {
+                decode_textures: false,
+            },
+        )
+        .map_err(|e| invalid(format!("{model}: {e}")))?;
+        let slots = gltf_texture_slots(&bytes);
         Ok(ModelMaterials {
             names: scene
                 .materials
@@ -366,7 +417,12 @@ impl EditorCore {
                     }
                 })
                 .collect(),
-            materials: scene.materials.iter().map(labelled_material).collect(),
+            materials: scene
+                .materials
+                .iter()
+                .enumerate()
+                .map(|(i, m)| labelled_material(m, slots.get(i).copied().unwrap_or_default()))
+                .collect(),
             nodes: scene
                 .nodes
                 .iter()
@@ -449,22 +505,24 @@ impl EditorCore {
     ) -> EditorResult<(ExtractedMaterials, Vec<EntityId>)> {
         let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
         let mut settings = self.model_import_settings(&model).unwrap_or_default();
-        let extracted = match self.extract_gltf_materials(&model, out_dir, overwrite) {
-            Ok(x) => x,
+        let (extracted, fresh) = match self.extract_gltf_materials(&model, out_dir, overwrite) {
+            Ok(x) => (x, true),
             Err(e) if !overwrite && !settings.materials.is_empty() => {
                 // Already extracted: reuse what the settings remember if it still exists.
                 let existing: Vec<String> = settings.materials.iter().flatten().cloned().collect();
                 if existing.is_empty() || existing.iter().any(|p| !self.assets.exists(p)) {
                     return Err(e);
                 }
-                ExtractedMaterials {
+                let reused = ExtractedMaterials {
                     materials: existing,
                     textures: Vec::new(),
-                }
+                };
+                (reused, false)
             }
             Err(e) => return Err(e),
         };
-        if settings.materials.is_empty() || overwrite || !extracted.textures.is_empty() {
+        // A successful extraction (possibly into another folder) is what the model uses now.
+        if fresh {
             settings.materials = extracted.materials.iter().cloned().map(Some).collect();
             self.set_model_import_settings(&model, settings.clone())?;
         }
@@ -503,6 +561,7 @@ impl EditorCore {
                 source: MaterialSource::Asset,
                 label: p,
                 material: layered(&m),
+                base: m,
                 warning: None,
             }),
             Some((p, Err(e))) => {
@@ -518,6 +577,7 @@ impl EditorCore {
                     source: MaterialSource::Inline,
                     label: String::new(),
                     material: inline(),
+                    base: mr.material.clone(),
                     warning,
                 })]);
             }
@@ -535,6 +595,7 @@ impl EditorCore {
                             source: MaterialSource::Slot,
                             label: p,
                             material: layered(&m),
+                            base: m,
                             warning: None,
                         });
                         continue;
@@ -551,6 +612,7 @@ impl EditorCore {
                     source: MaterialSource::Inline,
                     label: String::new(),
                     material: inline(),
+                    base: mr.material.clone(),
                     warning: warn,
                 },
                 None => {
@@ -560,13 +622,14 @@ impl EditorCore {
                         Some(x) => x,
                         None => (
                             "default material".to_string(),
-                            labelled_material(&GltfMaterial::default()),
+                            labelled_material(&GltfMaterial::default(), [None; 5]),
                         ),
                     };
                     EffectiveMaterial {
                         source: MaterialSource::Model,
                         label,
                         material: layered(&base),
+                        base,
                         warning: warn,
                     }
                 }
@@ -615,12 +678,27 @@ impl EditorCore {
     }
 
     /// Patches an existing material asset with material JSON (only the given fields
-    /// change) and returns the result.
+    /// change) and returns the result. The write is an undo step (undo restores the
+    /// previous file); a patch that changes nothing writes nothing.
     pub fn write_material(&mut self, path: &str, patch: Value) -> EditorResult<Material> {
         let current = self.read_material(path)?;
         let material = material_from_json(&current, patch)?;
         let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
-        self.save_material(&path, &material)?;
+        if material == current {
+            return Ok(material);
+        }
+        let before = self.assets.read(&path).ok();
+        let text = lookdev::material_to_ron(&material).map_err(|e| invalid(e.to_string()))?;
+        self.write_asset_text(&path, &text)?;
+        let file = FileChange {
+            path: path.clone(),
+            before,
+            after: Some(text.into_bytes()),
+        };
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        if let Some(change) = Change::files_only(format!("Edit material {name}"), vec![file]) {
+            self.history.push(change);
+        }
         Ok(material)
     }
 
@@ -651,11 +729,9 @@ impl EditorCore {
         };
         let scene = parse_gltf(&bytes, &loader).map_err(|e| invalid(format!("{model}: {e}")))?;
         let file = model.rsplit('/').next().unwrap_or(&model);
-        let stem = file
-            .split('.')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("model");
+        // The whole name before the extension: `tree.v1.glb` and `tree.v2.glb` must not
+        // share a folder.
+        let stem = super::import::file_stem(file);
         let out_dir = match out_dir {
             Some(d) => normalize_path(d).map_err(|e| invalid(e.to_string()))?,
             None => match model.rsplit_once('/') {
@@ -940,6 +1016,92 @@ mod tests {
                 .get::<MeshRenderer>(mesh)
                 .is_none_or(|m| m.material_slots.is_empty())
         );
+    }
+
+    /// Overrides are seeded from `base`, the source material before layering: switching on
+    /// the emissive or glow override must keep the look (the layered value has the glow
+    /// strength multiplied in already).
+    #[test]
+    fn the_base_material_is_the_unlayered_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = core
+            .create_material(
+                "glow.material.ron",
+                Some(json!({"emissive": [1.0, 0.0, 0.0], "emissive_strength": 4.0})),
+                false,
+            )
+            .unwrap();
+        let id = core
+            .edit("spawn", |w, _| {
+                let id = w.spawn_named("Lamp");
+                w.insert(
+                    id,
+                    MeshRenderer {
+                        material_asset: Some(path.clone()),
+                        ..MeshRenderer::default()
+                    },
+                )
+                .unwrap();
+                Ok(id)
+            })
+            .unwrap();
+        let e = core.effective_materials(id).unwrap();
+        assert_eq!(e[0].base.emissive, glam::Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(e[0].base.emissive_strength, 4.0);
+        // Seeding both overrides from the base renders exactly as before.
+        let seeded = lookdev::MaterialOverrides {
+            emissive: Some(e[0].base.emissive),
+            emissive_strength: Some(e[0].base.emissive_strength),
+            ..lookdev::MaterialOverrides::default()
+        };
+        let mr = MeshRenderer {
+            material_overrides: seeded,
+            ..MeshRenderer::default()
+        };
+        let relayered = lookdev::layer_material(&e[0].base, &mr.material, &mr.material_overrides);
+        assert_eq!(relayered.emissive, e[0].material.emissive);
+        assert_eq!(relayered.emissive_strength, e[0].material.emissive_strength);
+    }
+
+    /// Re-extracting into another folder points the settings and slots there even when
+    /// the model has no textures; folders use the whole file stem.
+    #[test]
+    fn re_extraction_follows_the_new_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/sandbox/assets/models/morph_cube.glb");
+        let copy = dir.path().join("cube.v1.glb");
+        std::fs::copy(&src, &copy).unwrap();
+        let model = "cube.v1.glb".to_string();
+        let root = core.import_model(&model, None, None).unwrap();
+        let meshes = mesh_entities(&core, root);
+        let (first, _) = core
+            .extract_and_assign_materials(&model, None, false, None)
+            .unwrap();
+        assert!(first.textures.is_empty(), "the model has no textures");
+        assert!(
+            first.materials[0].starts_with("cube.v1_materials/"),
+            "{:?}",
+            first.materials
+        );
+        let (second, _) = core
+            .extract_and_assign_materials(&model, Some("other"), false, None)
+            .unwrap();
+        assert!(second.materials[0].starts_with("other/"));
+        let settings = core.model_import_settings(&model).unwrap();
+        assert_eq!(
+            settings.materials[0].as_deref(),
+            Some(second.materials[0].as_str())
+        );
+        let slots = &core
+            .active_world()
+            .get::<MeshRenderer>(meshes[0])
+            .unwrap()
+            .material_slots
+            .clone();
+        assert_eq!(slots[0].as_deref(), Some(second.materials[0].as_str()));
     }
 
     #[test]

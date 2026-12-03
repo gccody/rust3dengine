@@ -7,16 +7,26 @@
 //! its own (the asset plus a key light) rendered with the engine's `SceneRenderer`; give it a
 //! renderer that does not draw the scene, so the scene's cached assets and level-of-detail
 //! memory stay untouched.
+//!
+//! Rendering is split in two so the editor never stalls on a big file: [`prepare`] does
+//! the CPU work (reading and decoding the model, its textures, the HDRI) and can run on a
+//! worker thread; [`render_prepared`] uploads what was decoded and draws, on the thread that
+//! owns the GPU. [`render`] does both in a row for callers without a worker (RPC hosts).
 
-use ember_runtime::core::assets::AssetSource;
+use std::collections::BTreeSet;
+
+use ember_runtime::core::assets::{AssetSource, resolve_relative};
 use ember_runtime::core::glam::{EulerRot, Quat, Vec3, Vec4};
-use ember_runtime::core::lookdev::MATERIAL_EXTENSION;
+use ember_runtime::core::lookdev::{self, MATERIAL_EXTENSION};
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{
-    DirectionalLight, MeshRenderer, MeshSource, Primitive, Transform, World,
+    DirectionalLight, Material, MeshRenderer, MeshSource, Primitive, Transform, World,
 };
-use ember_runtime::render::{SceneRenderer, instantiate_model, load_model_nodes};
+use ember_runtime::render::{ModelLayout, SceneRenderer, instantiate_model, scene_layout};
 use ember_runtime::renderer::{CameraDesc, GpuContext};
+use ember_runtime::scene_manager::{
+    AssetUploadQueue, DecodedAsset, add_material_textures, material_asset_textures,
+};
 
 use crate::core::{EditorCore, EditorError, EditorResult};
 
@@ -63,6 +73,9 @@ pub struct PreviewJob {
     pub kind: PreviewKind,
     /// Rotation of a model's root from its import settings (Z-up models stand up).
     pub root_rotation: Quat,
+    /// A model's extracted material assets by glTF material index (its import settings):
+    /// the preview shows what placing the model shows.
+    pub materials: Vec<Option<String>>,
 }
 
 impl PreviewJob {
@@ -75,18 +88,16 @@ impl PreviewJob {
                 "`{path}` has no preview (materials, .glb/.gltf models and .hdr skies do)"
             ))
         })?;
-        let root_rotation = match kind {
-            PreviewKind::Model => core
-                .model_import_settings(&path)
-                .map(|s| s.rotation())
-                .unwrap_or(Quat::IDENTITY),
-            _ => Quat::IDENTITY,
+        let settings = match kind {
+            PreviewKind::Model => core.model_import_settings(&path).unwrap_or_default(),
+            _ => crate::core::ModelImportSettings::default(),
         };
         Ok(Self {
             path,
             size: size.clamp(SIZE_RANGE.0, SIZE_RANGE.1),
             kind,
-            root_rotation,
+            root_rotation: settings.rotation(),
+            materials: settings.materials,
         })
     }
 }
@@ -145,30 +156,160 @@ fn sphere(world: &mut World, renderer: MeshRenderer) {
     );
 }
 
-/// Renders one preview: RGBA8 (sRGB), `job.size`² pixels, top row first.
+/// The CPU half of a preview (see the module docs): decoded assets ready for upload and
+/// what the preview world needs.
+#[derive(Debug, Default)]
+pub struct Prepared {
+    /// Model, textures and HDRI decoded for upload.
+    pub decoded: Vec<DecodedAsset>,
+    /// The previewed material (material previews).
+    pub material: Option<Material>,
+    /// The model's node structure (model previews).
+    pub layout: Option<ModelLayout>,
+    /// Material slots for each node of the model, from the extracted materials.
+    pub node_slots: Vec<Vec<Option<String>>>,
+}
+
+/// Reads a material asset (bounded).
+fn read_material(assets: &dyn AssetSource, path: &str) -> Result<Material, String> {
+    let path = lookdev::material_path(path).map_err(|e| e.to_string())?;
+    let bytes = assets.read(&path).map_err(|e| format!("{path}: {e}"))?;
+    if bytes.len() > lookdev::MAX_MATERIAL_BYTES {
+        return Err(format!("{path} is too large"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"))?;
+    lookdev::parse_material(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Decodes textures for upload; ones that fail are left to the renderer (which reports
+/// them when it draws).
+fn decode_textures(
+    assets: &dyn AssetSource,
+    textures: BTreeSet<(String, bool)>,
+) -> Vec<DecodedAsset> {
+    textures
+        .into_iter()
+        .filter_map(|(path, srgb)| {
+            let bytes = assets.read(&path).ok()?;
+            let image = ember_runtime::renderer::image_data::decode_rgba8(&bytes).ok()?;
+            Some(DecodedAsset::Texture { path, srgb, image })
+        })
+        .collect()
+}
+
+/// The CPU work of a preview: reads and decodes everything the picture needs. Needs no
+/// GPU and is safe to run on a worker thread.
+pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, String> {
+    if !(SIZE_RANGE.0..=SIZE_RANGE.1).contains(&job.size) {
+        return Err(format!("preview size {} is out of range", job.size));
+    }
+    let mut out = Prepared::default();
+    match job.kind {
+        PreviewKind::Material => {
+            if !assets.exists(&job.path) {
+                return Err(format!("{} does not exist", job.path));
+            }
+            let material = read_material(assets, &job.path)?;
+            let mut textures = BTreeSet::new();
+            add_material_textures(&material, &mut textures);
+            out.decoded = decode_textures(assets, textures);
+            out.material = Some(material);
+        }
+        PreviewKind::Hdri => {
+            let size = assets.size(&job.path).unwrap_or(0);
+            if size > MAX_HDRI_BYTES {
+                return Err(format!("{} is too large to preview", job.path));
+            }
+            let bytes = assets.read(&job.path).map_err(|e| e.to_string())?;
+            let image = ember_runtime::renderer::image_data::decode_hdr(&bytes)
+                .map_err(|e| format!("{}: {e}", job.path))?;
+            out.decoded.push(DecodedAsset::Environment {
+                path: job.path.clone(),
+                image: Box::new(image),
+            });
+        }
+        PreviewKind::Model => {
+            let bytes = assets.read(&job.path).map_err(|e| e.to_string())?;
+            let loader = |uri: &str| -> Option<Vec<u8>> {
+                let p = resolve_relative(&job.path, uri).ok()?;
+                assets.read(&p).ok()
+            };
+            let scene = ember_runtime::renderer::gltf_import::parse_gltf(&bytes, &loader)
+                .map_err(|e| format!("{}: {e}", job.path))?;
+            out.layout = Some(scene_layout(&scene));
+            out.node_slots = scene
+                .nodes
+                .iter()
+                .map(|n| {
+                    n.mesh
+                        .and_then(|m| scene.meshes.get(m))
+                        .map(|prims| {
+                            prims
+                                .iter()
+                                .map(|p| {
+                                    p.material
+                                        .and_then(|i| job.materials.get(i).cloned().flatten())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+            let used: BTreeSet<String> = job.materials.iter().flatten().cloned().collect();
+            out.decoded = decode_textures(assets, material_asset_textures(assets, &used));
+            out.decoded.push(DecodedAsset::Model {
+                path: job.path.clone(),
+                scene: Box::new(scene),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Renders one preview: RGBA8 (sRGB), `job.size`² pixels, top row first. Does the CPU
+/// work ([`prepare`]) in the calling thread.
 pub fn render(
     ctx: &GpuContext,
     renderer: &mut SceneRenderer,
     assets: &dyn AssetSource,
     job: &PreviewJob,
 ) -> Result<Vec<u8>, String> {
+    let prepared = prepare(assets, job)?;
+    render_prepared(ctx, renderer, assets, job, prepared)
+}
+
+/// The GPU half of a preview: uploads what [`prepare`] decoded and draws the picture.
+pub fn render_prepared(
+    ctx: &GpuContext,
+    renderer: &mut SceneRenderer,
+    assets: &dyn AssetSource,
+    job: &PreviewJob,
+    prepared: Prepared,
+) -> Result<Vec<u8>, String> {
     if !(SIZE_RANGE.0..=SIZE_RANGE.1).contains(&job.size) {
         return Err(format!("preview size {} is out of range", job.size));
     }
-    // Files changed since the last preview are read again.
+    // Files changed since the last preview are read again, then the fresh decodes go in.
     renderer.reload_changed_materials(assets);
     renderer.reload_changed_assets(assets);
+    let mut queue = AssetUploadQueue::default();
+    for asset in prepared.decoded {
+        queue.push(asset);
+    }
+    renderer.upload_pending(ctx, assets, &mut queue, u64::MAX);
     let settings = stage_settings(job);
     let mut world = stage_world();
     let camera = match job.kind {
         PreviewKind::Material => {
-            if !assets.exists(&job.path) {
-                return Err(format!("{} does not exist", job.path));
-            }
+            // Drawn inline (same values as the asset with nothing layered on it), so the
+            // uploaded textures count as used by this world.
+            let material = prepared
+                .material
+                .ok_or_else(|| format!("{} was not prepared", job.path))?;
             sphere(
                 &mut world,
                 MeshRenderer {
-                    material_asset: Some(job.path.clone()),
+                    material,
                     ..MeshRenderer::default()
                 },
             );
@@ -176,10 +317,6 @@ pub fn render(
             CameraDesc::look_at(Vec3::new(0.0, 0.0, 1.55), Vec3::ZERO, 0.75, 0.05, 20.0)
         }
         PreviewKind::Hdri => {
-            let size = assets.size(&job.path).unwrap_or(0);
-            if size > MAX_HDRI_BYTES {
-                return Err(format!("{} is too large to preview", job.path));
-            }
             let mut mirror = MeshRenderer::default();
             mirror.material.base_color = Vec4::ONE;
             mirror.material.metallic = 1.0;
@@ -189,9 +326,25 @@ pub fn render(
             CameraDesc::look_at(Vec3::new(0.0, 0.25, 2.2), Vec3::ZERO, 1.25, 0.05, 50.0)
         }
         PreviewKind::Model => {
-            let layout = load_model_nodes(assets, &job.path)?;
+            let layout = prepared
+                .layout
+                .ok_or_else(|| format!("{} was not prepared", job.path))?;
             let name = job.path.rsplit('/').next().unwrap_or(&job.path).to_string();
             let root = instantiate_model(&mut world, &layout, &job.path, &name);
+            // Extracted materials, as on a placed instance.
+            let mut ids = world.entities();
+            ids.sort();
+            for id in ids {
+                let Some(mut mr) = world.get_mut::<MeshRenderer>(id) else {
+                    continue;
+                };
+                if let MeshSource::Gltf { node, .. } = mr.mesh
+                    && let Some(slots) = prepared.node_slots.get(node)
+                    && slots.iter().any(Option::is_some)
+                {
+                    mr.material_slots = slots.clone();
+                }
+            }
             let _ = world.insert(
                 root,
                 Transform {
@@ -363,8 +516,50 @@ mod tests {
 
         let missing = PreviewJob {
             path: "nope.glb".into(),
-            ..job
+            ..job.clone()
         };
         assert!(render(&gpu, &mut renderer, core.assets.as_ref(), &missing).is_err());
+
+        // The model shows its extracted materials (here: the red one on every primitive),
+        // drawn from what a worker prepared.
+        let red = PreviewJob {
+            materials: vec![Some("red.material.ron".into())],
+            ..job
+        };
+        let prepared = prepare(core.assets.as_ref(), &red).unwrap();
+        assert!(prepared.node_slots.iter().flatten().any(Option::is_some));
+        let pixels =
+            render_prepared(&gpu, &mut renderer, core.assets.as_ref(), &red, prepared).unwrap();
+        let centre = &pixels[(32 * 64 + 32) * 4..][..4];
+        assert!(
+            centre[0] > centre[1] * 2 && centre[0] > centre[2] * 2,
+            "the crate is red: {centre:?}"
+        );
+
+        // An HDRI sky: decoded by `prepare`, filtered and drawn by `render_prepared`.
+        let hdr = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/sandbox/assets/hdri/kloofendal_48d_partly_cloudy_puresky_1k.hdr");
+        std::fs::copy(hdr, core.project_dir.join("sky.hdr")).unwrap();
+        let sky = PreviewJob::for_asset(&core, "sky.hdr", 32).unwrap();
+        let prepared = prepare(core.assets.as_ref(), &sky).unwrap();
+        assert!(matches!(
+            prepared.decoded.as_slice(),
+            [DecodedAsset::Environment { .. }]
+        ));
+        let mut sky_renderer =
+            SceneRenderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let pixels = render_prepared(
+            &gpu,
+            &mut sky_renderer,
+            core.assets.as_ref(),
+            &sky,
+            prepared,
+        )
+        .unwrap();
+        let top = &pixels[(2 * 32 + 16) * 4..][..4];
+        assert!(
+            top[..3].iter().map(|c| u32::from(*c)).sum::<u32>() > 60,
+            "a lit sky above the ball: {top:?}"
+        );
     }
 }

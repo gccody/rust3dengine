@@ -152,6 +152,19 @@ impl Change {
         }
     }
 
+    /// A change that only writes files (e.g. saving a material asset); `None` when no file
+    /// actually changed.
+    pub fn files_only(label: impl Into<String>, files: Vec<FileChange>) -> Option<Change> {
+        let files: Vec<FileChange> = files.into_iter().filter(|f| f.before != f.after).collect();
+        (!files.is_empty()).then(|| Change {
+            label: label.into(),
+            entities: Vec::new(),
+            settings: None,
+            files,
+            renamed: None,
+        })
+    }
+
     /// Marks this change as renaming `from` (a file or folder) to `to`, so
     /// undo and redo report the move ([`Step::moved`]) and the editor can
     /// follow its open documents.

@@ -72,6 +72,24 @@ pub fn extract_materials(
     }
 }
 
+/// Opens a material asset in the inspector (until the entity selection changes). Edits of
+/// the material open before, still waiting for the end of an interaction, are saved first.
+pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    close_asset(core, ui);
+    ui.material_asset = Some(MaterialAssetEdit::new(path, core.selection.ids()));
+    ui.assets.selected = Some(path.to_string());
+}
+
+/// Closes the material asset editor, saving edits that are still pending.
+pub fn close_asset(core: &mut EditorCore, ui: &mut UiState) {
+    if let Some(mut edit) = ui.material_asset.take()
+        && !edit.path.is_empty()
+        && let Err(e) = edit.save(core)
+    {
+        ui.error(format!("{}: {e}", edit.path));
+    }
+}
+
 /// Human name of a material source.
 pub fn source_label(source: MaterialSource) -> &'static str {
     match source {
@@ -128,7 +146,9 @@ pub fn mesh_section(
             c |= tint_rows(u, id, &mut mr.material);
         }
     }
-    let base = effective.first().map(|e| e.material.clone());
+    // Overrides start from the unlayered source values (emission not yet multiplied by its
+    // strength), so switching one on keeps the look.
+    let base = effective.first().map(|e| e.base.clone());
     c |= overrides_section(
         u,
         id.0,
@@ -416,7 +436,7 @@ fn optional_number(
         match value {
             Some(v) => {
                 u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-                changed |= u.add(egui::Slider::new(v, range).max_decimals(2)).changed();
+                changed |= u.add(widgets::slider(v, range).max_decimals(2)).changed();
             }
             None => {
                 u.label(RichText::new(format!("{current:.2}")).color(PALETTE.text_faint));
@@ -575,7 +595,7 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
         Some("0 = plastic, wood, stone… 1 = bare metal."),
         |u| {
             u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(egui::Slider::new(&mut m.metallic, 0.0..=1.0).max_decimals(2))
+            u.add(widgets::slider(&mut m.metallic, 0.0..=1.0).max_decimals(2))
                 .changed()
         },
     );
@@ -585,7 +605,7 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
         Some("0 = mirror-smooth, 1 = fully matte."),
         |u| {
             u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(egui::Slider::new(&mut m.roughness, 0.0..=1.0).max_decimals(2))
+            u.add(widgets::slider(&mut m.roughness, 0.0..=1.0).max_decimals(2))
                 .changed()
         },
     );
@@ -935,6 +955,92 @@ mod tests {
         let mut missing = MaterialAssetEdit::new("gone.material.ron", &[]);
         missing.sync(&core);
         assert!(missing.material.is_none() && missing.error.is_some());
+    }
+
+    /// Draws `f` for a couple of frames (egui lays out on the first) and returns whether
+    /// any frame reported a change.
+    fn frames(mut f: impl FnMut(&mut Ui, &mut FieldCtx<'_>) -> bool) -> bool {
+        let ctx = egui::Context::default();
+        let files: Vec<String> = Vec::new();
+        let mut dragging = None;
+        let mut dragging_entities = None;
+        let mut changed = false;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+                let mut fctx = FieldCtx {
+                    files: &files,
+                    dragging_asset: &mut dragging,
+                    dragging_entities: &mut dragging_entities,
+                    entities: &[],
+                };
+                changed |= f(root, &mut fctx);
+            });
+            out.textures_delta.clear();
+        }
+        changed
+    }
+
+    /// Showing values outside the widgets' ranges must not rewrite them (egui clamps by
+    /// default and reports a change, which used to auto-save material files and add undo
+    /// steps to entities just by selecting them).
+    #[test]
+    fn out_of_range_values_survive_being_shown() {
+        let original = Material {
+            metallic: 2.0,
+            roughness: -0.5,
+            emissive_strength: 5000.0,
+            normal_scale: -1.0,
+            occlusion_strength: 3.0,
+            normal_texture: Some("n.png".into()),
+            occlusion_texture: Some("o.png".into()),
+            ..Material::default()
+        };
+        let mut m = original.clone();
+        assert!(!frames(|u, ctx| material_fields(u, 7, &mut m, ctx)));
+        assert_eq!(m, original);
+
+        let mut o = MaterialOverrides {
+            emissive_strength: Some(5000.0),
+            roughness: Some(-2.0),
+            ..MaterialOverrides::default()
+        };
+        let before = o;
+        assert!(!frames(|u, _| overrides_section(u, 7, &mut o, &original)));
+        assert_eq!(o, before);
+    }
+
+    /// Opening another material (or closing the editor) saves edits that were still
+    /// waiting for the end of an interaction; each save is one undo step.
+    #[test]
+    fn switching_materials_saves_pending_edits_as_undo_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        core.create_material("a.material.ron", None, false).unwrap();
+        core.create_material("b.material.ron", None, false).unwrap();
+        let undo_len = core.history.undo_len();
+        open_asset(&mut core, &mut ui, "a.material.ron");
+        let edit = ui.material_asset.as_mut().unwrap();
+        edit.sync(&core);
+        edit.material.as_mut().unwrap().roughness = 0.125;
+        edit.pending = true;
+        open_asset(&mut core, &mut ui, "b.material.ron");
+        assert_eq!(
+            core.read_material("a.material.ron").unwrap().roughness,
+            0.125
+        );
+        assert_eq!(ui.material_asset.as_ref().unwrap().path, "b.material.ron");
+        assert_eq!(core.history.undo_len(), undo_len + 1);
+        // Closing with nothing pending writes nothing.
+        close_asset(&mut core, &mut ui);
+        assert!(ui.material_asset.is_none());
+        assert_eq!(core.history.undo_len(), undo_len + 1);
+        // Undo restores the file.
+        core.undo().unwrap();
+        assert_eq!(
+            core.read_material("a.material.ron").unwrap().roughness,
+            Material::default().roughness
+        );
     }
 
     #[test]

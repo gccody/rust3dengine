@@ -964,7 +964,9 @@ impl EditorCore {
                     );
                 }
             }
-            if let Some((old, new, bytes)) = moved_settings {
+            // The settings go back only together with their model: a model too large to
+            // move back keeps its settings next to it.
+            if tracked && let Some((old, new, bytes)) = moved_settings {
                 files.push(FileChange {
                     path: old,
                     before: Some(bytes.clone()),
@@ -1004,8 +1006,9 @@ impl EditorCore {
     }
 
     /// Replaces quoted references to `from` (a file, or a folder prefix) by
-    /// `to` in every scene, prefab and script file except the open scene
-    /// (which is updated in memory). Text-level replacement of the exact
+    /// `to` in every scene, prefab, script, material asset (its textures) and
+    /// model import settings file (its extracted materials) except the open
+    /// scene (which is updated in memory). Text-level replacement of the exact
     /// quoted path keeps each file's formatting and comments. Returns the
     /// changes made (for undo).
     fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<FileChange> {
@@ -1027,7 +1030,9 @@ impl EditorCore {
         for file in self.assets.list() {
             let is_ref_file = file.ends_with(".scene.ron")
                 || file.ends_with(".prefab.ron")
-                || file.ends_with(".spk");
+                || file.ends_with(".spk")
+                || file.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
+                || is_import_settings(&file);
             if !is_ref_file
                 || file == self.scene_path
                 || file.split('/').any(|s| s.starts_with('.'))
@@ -1496,7 +1501,7 @@ pub use navigation::{NavBakeReport, default_navmesh_path};
 mod import;
 pub use import::{
     IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelImportSettings, UpAxis,
-    is_import_settings, is_model_path,
+    gltf_dependencies, is_import_settings, is_model_path,
 };
 mod materials;
 pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials};

@@ -200,13 +200,10 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     }
 }
 
-/// Shows a material asset in the inspector (until the entity selection changes).
-pub fn open_material(core: &EditorCore, ui: &mut UiState, path: &str) {
-    ui.material_asset = Some(super::material_ui::MaterialAssetEdit::new(
-        path,
-        core.selection.ids(),
-    ));
-    ui.assets.selected = Some(path.to_string());
+/// Shows a material asset in the inspector (until the entity selection changes), saving
+/// pending edits of the material shown before.
+pub fn open_material(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    super::material_ui::open_asset(core, ui, path);
     ui.open_tab(super::state::Tab::Inspector);
 }
 

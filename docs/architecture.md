@@ -462,9 +462,16 @@ textures as PNG files) and assigns them as per-primitive `material_slots`.
 `EditorCore::effective_materials` resolves what each primitive renders with
 by the renderer's rules (`lookdev::layer_material`), so the inspector shows
 effective values instead of inline fields that do not apply. Asset
-thumbnails and the material preview sphere are rendered by a separate
-offscreen `SceneRenderer` in the GUI (`gui::previews`, one per frame,
-cached by the modification times of the asset and its dependencies).
+thumbnails and the material preview sphere are rendered by separate
+offscreen `SceneRenderer`s in the GUI (one for materials and models, one for
+HDRIs, so neither evicts the other's environment). A worker thread reads and
+decodes each preview's files (`asset_preview::prepare`); the UI thread only
+uploads them and draws, one preview per frame (`gui::previews`). Pictures
+are cached by the modification times of the asset and its dependencies
+(textures, `.gltf` buffers and images, import settings, extracted
+materials), least recently shown first out. Imports never replace a project
+file (`fsutil::atomic_create_with`), and refuse `.gltf` dependencies that
+are symbolic links or leave the model's folder.
 
 ## Ownership & borrowing model
 

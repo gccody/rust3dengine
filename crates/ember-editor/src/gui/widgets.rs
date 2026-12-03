@@ -96,7 +96,9 @@ pub fn decimals(speed: f64) -> usize {
     }
 }
 
-/// A float drag value with consistent formatting.
+/// A float drag value with consistent formatting. The range limits what the user enters;
+/// a stored value outside it is shown as it is and never rewritten just by being displayed
+/// (egui would clamp it and report a change, saving an edit nobody made).
 pub fn drag_f32(
     ui: &mut Ui,
     v: &mut f32,
@@ -108,9 +110,16 @@ pub fn drag_f32(
         DragValue::new(v)
             .speed(speed)
             .range(range)
+            .clamp_existing_to_range(false)
             .fixed_decimals(d)
             .update_while_editing(false),
     )
+}
+
+/// A slider that clamps what the user enters but leaves an existing out-of-range value
+/// alone (see [`drag_f32`]).
+pub fn slider(v: &mut f32, range: std::ops::RangeInclusive<f32>) -> egui::Slider<'_> {
+    egui::Slider::new(v, range).clamping(egui::SliderClamping::Edits)
 }
 
 /// A float property row.
@@ -133,8 +142,7 @@ pub fn slider_row(
 ) -> bool {
     row(ui, label, |ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 72.0).max(40.0);
-        ui.add(egui::Slider::new(v, range).max_decimals(3))
-            .changed()
+        ui.add(slider(v, range).max_decimals(3)).changed()
     })
 }
 

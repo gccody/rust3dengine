@@ -574,7 +574,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.preview",
         params: "path: string, size?: int, out?: string",
-        doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: absolute or project-relative; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
+        doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
     },
     MethodDoc {
         name: "material.effective",
@@ -1008,13 +1008,15 @@ pub fn dispatch(
             let mut value =
                 serde_json::to_value(&current).map_err(|e| RpcError::app(e.to_string()))?;
             // An old client setting the linear `exposure` multiplier means
-            // "this multiplier", not "this much on top of the current EV".
+            // "this multiplier": the current `exposure_ev` is dropped so the
+            // migration converts it instead of ignoring it (a patch setting
+            // both keeps `exposure_ev`).
             let env_patch = patch.get("environment");
             if env_patch.is_some_and(|e| e.get("exposure").is_some())
                 && env_patch.is_some_and(|e| e.get("exposure_ev").is_none())
-                && let Some(env) = value.get_mut("environment")
+                && let Some(env) = value.get_mut("environment").and_then(Value::as_object_mut)
             {
-                env["exposure_ev"] = Value::from(0.0);
+                env.remove("exposure_ev");
             }
             merge(&mut value, patch);
             let mut settings: SceneSettings = serde_json::from_value(value)
@@ -1866,19 +1868,35 @@ pub fn dispatch(
                 .map_err(from_editor)?;
             let capture =
                 capture.ok_or_else(|| RpcError::app("no GPU renderer available for previews"))?;
-            let pixels = capture.preview(core, &job).map_err(RpcError::app)?;
-            let path = match opt_str(p, "out")? {
-                Some(path) if std::path::Path::new(path).is_absolute() => PathBuf::from(path),
-                Some(path) => core
-                    .assets
-                    .full_path(path)
-                    .map_err(|e| RpcError::invalid_params(e.to_string()))?,
-                None => core.project_dir.join(".ember").join("preview.png"),
-            };
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| RpcError::app(e.to_string()))?;
+            let out = opt_str(p, "out")?;
+            if out.is_some_and(|o| !o.to_ascii_lowercase().ends_with(".png")) {
+                return Err(RpcError::invalid_params("`out` must name a .png file"));
             }
-            write_png(&path, job.size, job.size, &pixels).map_err(RpcError::app)?;
+            let pixels = capture.preview(core, &job).map_err(RpcError::app)?;
+            let png = encode_png(job.size, job.size, &pixels).map_err(RpcError::app)?;
+            let path = match out {
+                // Project files go through the editor's checks (no hidden paths) and are
+                // replaced atomically.
+                Some(rel) if !std::path::Path::new(rel).is_absolute() => {
+                    crate::core::write_project_file(&core.assets, rel, &png)
+                        .map_err(from_editor)?;
+                    core.assets
+                        .full_path(rel)
+                        .map_err(|e| RpcError::invalid_params(e.to_string()))?
+                }
+                other => {
+                    let path = other.map_or_else(
+                        || core.project_dir.join(".ember").join("preview.png"),
+                        PathBuf::from,
+                    );
+                    if let Some(dir) = path.parent() {
+                        std::fs::create_dir_all(dir).map_err(|e| RpcError::app(e.to_string()))?;
+                    }
+                    ember_runtime::core::fsutil::atomic_write(&path, &png)
+                        .map_err(|e| RpcError::app(format!("{}: {e}", path.display())))?;
+                    path
+                }
+            };
             Ok(json!({"path": path.display().to_string(), "width": job.size, "height": job.size}))
         }
         "render.debug_views" => Ok(json!({
@@ -2206,6 +2224,16 @@ fn merge(target: &mut Value, patch: Value) {
     }
 }
 
+/// Encodes RGBA8 pixels as a PNG file in memory.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "pixel buffer size does not match dimensions".to_string())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
 /// Writes RGBA8 pixels as a PNG.
 pub fn write_png(
     path: &std::path::Path,
@@ -2254,6 +2282,34 @@ mod tests {
                 m.name
             );
         }
+    }
+
+    /// An old client's linear `exposure` alone means that multiplier; next to
+    /// `exposure_ev` it is ignored (never added on top).
+    #[test]
+    fn legacy_exposure_patches_convert_or_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut set = |core: &mut EditorCore, env: Value| {
+            dispatch(
+                core,
+                None,
+                "scene.set_settings",
+                &json!({"patch": {"environment": env}}),
+                &mut fx,
+            )
+            .unwrap()
+        };
+        set(&mut core, json!({"exposure_ev": 3.0}));
+        let r = set(&mut core, json!({"exposure": 4.0}));
+        assert_eq!(r["environment"]["exposure_ev"], json!(2.0));
+        assert!(r["environment"].get("exposure").is_none());
+        let r = set(&mut core, json!({"exposure_ev": 1.0, "exposure": 4.0}));
+        assert_eq!(r["environment"]["exposure_ev"], json!(1.0));
+        assert_eq!(core.settings.environment.exposure_ev, 1.0);
+        let r = set(&mut core, json!({"bloom": {"enabled": false}}));
+        assert_eq!(r["environment"]["exposure_ev"], json!(1.0), "kept");
     }
 
     #[test]
@@ -2409,6 +2465,25 @@ mod tests {
         assert_eq!(out["width"], json!(32));
         let png = image::open(dir.path().join("shots/crate.png")).unwrap();
         assert_eq!((png.width(), png.height()), (32, 32));
+        // Only .png outputs, and never hidden project paths.
+        let refused = |core: &mut EditorCore, fx: &mut Effects, out: &str| {
+            dispatch(
+                core,
+                Some(&mut Previewer),
+                "asset.preview",
+                &json!({"path": "art/textured_crate.glb", "size": 32, "out": out}),
+                fx,
+            )
+            .is_err()
+        };
+        std::fs::write(dir.path().join("main.scene.ron"), b"scene").unwrap();
+        assert!(refused(&mut core, &mut fx, "main.scene.ron"));
+        assert_eq!(
+            std::fs::read(dir.path().join("main.scene.ron")).unwrap(),
+            b"scene"
+        );
+        assert!(refused(&mut core, &mut fx, ".git/hooks/x.png"));
+        assert!(!dir.path().join(".git/hooks/x.png").exists());
     }
 
     /// A mono 16-bit PCM WAV of `seconds` of silence.

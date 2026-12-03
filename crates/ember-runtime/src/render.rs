@@ -648,7 +648,18 @@ impl SceneRenderer {
     /// Frees cached models and textures `world` does not reference. Called
     /// automatically when a different world is rendered.
     pub fn evict_unused(&mut self, world: &World) {
-        let used = scene_assets(world);
+        let mut used = scene_assets(world);
+        // Textures of the material assets the world uses stay too.
+        for path in &used.materials {
+            let key = lookdev::material_path(path).unwrap_or_else(|_| path.clone());
+            if let Some(m) = self
+                .material_assets
+                .get(&key)
+                .and_then(|c| c.material.as_ref())
+            {
+                crate::scene_manager::add_material_textures(m, &mut used.textures);
+            }
+        }
         let models: Vec<String> = self
             .models
             .keys()
@@ -752,6 +763,11 @@ impl SceneRenderer {
         }
         if self.world_generation != Some(world.generation()) {
             self.world_generation = Some(world.generation());
+            // The world's material assets are read first, so eviction keeps their
+            // textures (uploaded ahead by an asynchronous load or an asset preview).
+            for path in scene_assets(world).materials {
+                let _ = self.material_asset(assets, &path);
+            }
             self.evict_unused(world);
         }
     }
@@ -1126,7 +1142,8 @@ impl SceneRenderer {
                     None
                 };
                 for (index, (mesh, asset_material)) in n.primitives.iter().enumerate() {
-                    let slot = self.slot_material(assets, mr, index);
+                    let slot = slot_index(&model, &mr.mesh, path, *node, index)
+                        .and_then(|i| self.slot_material(assets, mr, i));
                     let material = match (slot, &override_material) {
                         (Some(m), _) => self.material(ctx, assets, &m),
                         (None, Some(m)) => *m,
@@ -1592,7 +1609,14 @@ pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLay
         },
     )
     .map_err(|e| format!("{path}: {e}"))?;
-    Ok(ModelLayout {
+    Ok(scene_layout(&scene))
+}
+
+/// Node structure and animation names of a parsed glTF document (CPU only; what
+/// [`load_model_nodes`] returns, for callers that parsed the model already, e.g. on a
+/// worker thread).
+pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayout {
+    ModelLayout {
         nodes: scene
             .nodes
             .iter()
@@ -1614,7 +1638,7 @@ pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLay
             })
             .collect(),
         animations: scene.animations.iter().map(|a| a.name.clone()).collect(),
-    })
+    }
 }
 
 /// Spawns entities mirroring a glTF model's node hierarchy. Every node with
@@ -1767,6 +1791,40 @@ fn sampler_options(m: &Material) -> SamplerOptions {
 
 /// A glTF model's own material with the entity's overrides and inline tint layered on, the
 /// same rules as [`lookdev::layer_material`] in renderer terms.
+/// Which material slot of the mesh renderer applies to primitive `index` of node `node` of
+/// the model at `path`. Slots are numbered by the primitives of the mesh renderer's own node
+/// (`own`); a LOD level drawn instead uses the slot of the own primitive with the same glTF
+/// material, so an extracted material follows the model to its coarser levels instead of
+/// landing on whatever primitive has the same position.
+fn slot_index(
+    model: &ImportedModel,
+    own: &MeshSource,
+    path: &str,
+    node: usize,
+    index: usize,
+) -> Option<usize> {
+    let MeshSource::Gltf {
+        path: own_path,
+        node: own_node,
+    } = own
+    else {
+        return None;
+    };
+    if own_path != path {
+        return None;
+    }
+    if *own_node == node {
+        return Some(index);
+    }
+    let material = (*model.nodes.get(node)?.primitive_materials.get(index)?)?;
+    model
+        .nodes
+        .get(*own_node)?
+        .primitive_materials
+        .iter()
+        .position(|m| *m == Some(material))
+}
+
 fn layer_params(mut m: MaterialParams, mr: &MeshRenderer) -> MaterialParams {
     let o = &mr.material_overrides;
     let inline = &mr.material;
@@ -1964,6 +2022,45 @@ mod tests {
         let tinted = light_color(Vec3::new(0.0, 1.0, 0.0), true, 2700.0);
         assert_eq!(tinted.x, 0.0, "multiplies the authored color");
         assert!(light_color(Vec3::ONE, true, f32::NAN).is_finite());
+    }
+
+    /// Slots number the primitives of the mesh renderer's own node; a LOD level uses the
+    /// slot of the own primitive with the same glTF material, not the same position.
+    #[test]
+    fn lod_levels_use_the_slot_of_their_gltf_material() {
+        let node = |materials: Vec<Option<usize>>| ember_renderer::ImportedNode {
+            name: String::new(),
+            parent: None,
+            translation: Vec3::ZERO,
+            rotation: glam::Quat::IDENTITY,
+            scale: Vec3::ONE,
+            primitives: Vec::new(),
+            primitive_materials: materials,
+            skin: None,
+            weights: Vec::new(),
+        };
+        let model = ImportedModel {
+            nodes: vec![
+                node(vec![Some(0), Some(1)]),
+                // A coarser level with the materials in the other order and a third one.
+                node(vec![Some(1), Some(0), Some(2), None]),
+            ],
+            ..ImportedModel::default()
+        };
+        let own = MeshSource::Gltf {
+            path: "m.glb".into(),
+            node: 0,
+        };
+        assert_eq!(slot_index(&model, &own, "m.glb", 0, 1), Some(1));
+        assert_eq!(slot_index(&model, &own, "m.glb", 1, 0), Some(1));
+        assert_eq!(slot_index(&model, &own, "m.glb", 1, 1), Some(0));
+        assert_eq!(slot_index(&model, &own, "m.glb", 1, 2), None, "no slot");
+        assert_eq!(slot_index(&model, &own, "m.glb", 1, 3), None, "default");
+        assert_eq!(slot_index(&model, &own, "other.glb", 0, 0), None);
+        assert_eq!(
+            slot_index(&model, &MeshSource::default(), "m.glb", 0, 0),
+            None
+        );
     }
 
     #[test]

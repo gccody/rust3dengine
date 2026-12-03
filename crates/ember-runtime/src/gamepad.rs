@@ -112,7 +112,8 @@ pub fn trigger_axis(button: gilrs::Button) -> Option<GamepadAxis> {
 pub struct DeviceTraits {
     /// Display name reported by the OS.
     pub name: String,
-    /// Mapped face buttons (South, East, North, West).
+    /// Mapped face buttons (South, East, North, West; see
+    /// [`face_button_count`] for devices without an SDL mapping).
     pub face_buttons: usize,
     /// Mapped analog sticks (a stick counts when its X axis is mapped).
     pub sticks: usize,
@@ -125,10 +126,10 @@ impl DeviceTraits {
     pub fn of(pad: &gilrs::Gamepad<'_>) -> Self {
         use gilrs::Axis as A;
         use gilrs::Button as B;
-        let face_buttons = [B::South, B::East, B::North, B::West]
-            .into_iter()
-            .filter(|b| pad.button_code(*b).is_some())
-            .count();
+        let face_buttons = face_button_count(
+            |b| pad.button_code(b).is_some(),
+            pad.mapping_source() != gilrs::MappingSource::SdlMappings,
+        );
         let sticks = [A::LeftStickX, A::RightStickX]
             .into_iter()
             .filter(|a| pad.axis_code(*a).is_some())
@@ -146,6 +147,21 @@ impl DeviceTraits {
             dpad,
         }
     }
+}
+
+/// How many face buttons a device really has, given which buttons its
+/// mapping reports (`mapped`) and whether gilrs uses its default mapping (no
+/// SDL mapping for the device). The default mapping never drops East, even
+/// on devices without it (gilrs checks `BTN_WEST` twice and `BTN_EAST`
+/// never), so East counts only for SDL-mapped devices; otherwise every
+/// keyboard interface would start with one phantom face button.
+pub fn face_button_count(mapped: impl Fn(gilrs::Button) -> bool, default_mapping: bool) -> usize {
+    use gilrs::Button as B;
+    [B::South, B::East, B::North, B::West]
+        .into_iter()
+        .filter(|b| !(default_mapping && *b == B::East))
+        .filter(|b| mapped(*b))
+        .count()
 }
 
 /// Name fragments of HID interfaces that are never gamepads (keyboard
@@ -540,6 +556,31 @@ mod tests {
         assert!(gamepad_rejection(&traits("Power Button", 0, 0, false)).is_some());
         // Unknown names are screened by what the device offers.
         assert!(gamepad_rejection(&traits("Mystery HID", 1, 0, false)).is_some());
+    }
+
+    /// gilrs' default mapping always reports East: it must not count, or a
+    /// device with one real face button would pass as having two.
+    #[test]
+    fn phantom_east_does_not_count_for_unmapped_devices() {
+        use gilrs::Button as B;
+        let only_east = |b: B| b == B::East;
+        assert_eq!(face_button_count(only_east, true), 0);
+        assert_eq!(face_button_count(only_east, false), 1);
+        let south_and_east = |b: B| matches!(b, B::South | B::East);
+        let unmapped = face_button_count(south_and_east, true);
+        assert_eq!(unmapped, 1);
+        assert!(
+            gamepad_rejection(&traits("Generic HID", unmapped, 0, false)).is_some(),
+            "one real button plus the phantom East is not a pad"
+        );
+        let all = |b: B| matches!(b, B::South | B::East | B::North | B::West);
+        assert_eq!(face_button_count(all, true), 3);
+        assert_eq!(face_button_count(all, false), 4);
+        assert_eq!(
+            gamepad_rejection(&traits("Generic USB Pad", 3, 0, false)),
+            None,
+            "an unmapped pad with real face buttons still passes"
+        );
     }
 
     #[test]

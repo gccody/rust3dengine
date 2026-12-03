@@ -388,8 +388,14 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   `uv_transform`, each optional) then replace single values of whichever material applies,
   keeping its textures (`lookdev::MaterialOverrides`). With an asset or the model's material
   the inline `base_color` still multiplies (tint), inline `emissive × emissive_strength` adds
-  and a non-opaque inline `alpha_mode` overrides (fading); `lookdev::layer_material` is the
-  shared rule the editor uses to show effective values. Assets are cached and re-read when their modification time changes (polled at most
+  once to the material's own `emissive × emissive_strength` and a non-opaque inline
+  `alpha_mode` overrides (fading); `lookdev::layer_material` is the shared rule the editor
+  uses to show effective values. (Before material slots, a glTF model's emissive strength
+  also multiplied the inline glow; it now adds the same way as on a material asset, so a
+  glowing model tinted with an inline glow may look slightly different.) A LOD level drawn
+  instead of the mesh renderer's own mesh uses the slot of the own primitive with the same
+  glTF material (`ImportedNode::primitive_materials`); primitives whose glTF material the
+  own node does not use keep the model's material. Assets are cached and re-read when their modification time changes (polled at most
   every 0.5 s as part of `SceneRenderer::reload_changed_assets`, alongside textures, models and
   the color LUT, or forced with `reload_changed_materials`);
   broken files are reported once through `take_errors` and the inline material is used.

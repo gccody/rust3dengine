@@ -80,6 +80,56 @@ pub fn atomic_write_with(
     Ok(())
 }
 
+/// Like [`atomic_write_with`], but never replaces anything: when `path` already exists
+/// (or appears while the content is written) the call fails with
+/// [`io::ErrorKind::AlreadyExists`] and `path` is untouched. Used for imports, which must
+/// never overwrite a project file. The new file is published with a hard link, which fails
+/// on an existing name; filesystems without hard links fall back to a checked rename.
+pub fn atomic_create_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let exists = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", path.display()),
+        )
+    };
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(exists());
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a file path", path.display()),
+        )
+    })?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let tmp = temp_path(&dir, file_name);
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let published = match fs::hard_link(&tmp, path) {
+        Ok(()) => fs::remove_file(&tmp).or(Ok(())),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(exists()),
+        Err(_) if fs::symlink_metadata(path).is_ok() => Err(exists()),
+        Err(_) => fs::rename(&tmp, path),
+    };
+    if published.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    published?;
+    sync_dir(&dir);
+    Ok(())
+}
+
 /// Flushes a directory entry change (the rename) to disk where the platform
 /// supports it. Failure only weakens durability, not atomicity, so it is
 /// ignored.
@@ -236,6 +286,21 @@ mod tests {
         atomic_write_with_backup(&p, &bak, b"three").unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"three");
         assert_eq!(fs::read(&bak).unwrap(), b"two");
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn create_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        atomic_create_with(&p, |f| f.write_all(b"new")).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        let err = atomic_create_with(&p, |f| f.write_all(b"other")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        // A folder of that name is not replaced either.
+        fs::create_dir(dir.path().join("d")).unwrap();
+        assert!(atomic_create_with(&dir.path().join("d"), |f| f.write_all(b"x")).is_err());
         assert!(temp_files(dir.path()).is_empty());
     }
 
