@@ -132,13 +132,15 @@ impl DofQuality {
 }
 
 /// Thin-lens depth of field of a camera: points away from the focus distance blur, more
-/// with a wider aperture (smaller f-number).
+/// with a wider aperture (smaller f-number). The lens model takes world units as metres;
+/// with the defaults and a 60° field of view the blur stays under half a pixel, so focus
+/// closer, open the aperture or narrow the view for a visible effect.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DepthOfField {
     /// Blur the image outside the focus plane.
     pub enabled: bool,
-    /// Distance from the camera that is in perfect focus (world units).
+    /// Distance from the camera that is in perfect focus (world units, taken as metres).
     pub focus_distance: f32,
     /// Aperture as an f-number (1.4 strong blur … 22 nearly none).
     pub f_stop: f32,
@@ -231,11 +233,316 @@ pub fn nearest_resolution(resolution: u32) -> u32 {
         .unwrap_or(128)
 }
 
-/// A post-process volume: overrides the color grading while the camera is inside its box
-/// (or everywhere when `global`). Volumes are applied in ascending priority (ties by
-/// entity id) on top of the scene's grading, each blending towards its own grading by
-/// `weight` times its influence: 1 inside the box, fading to 0 over `blend_distance`
-/// outside it.
+/// One field of [`ColorGradingSettings`] (see [`GradingOverrides`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GradingField {
+    /// `exposure_compensation`.
+    ExposureCompensation,
+    /// `temperature`.
+    Temperature,
+    /// `tint`.
+    Tint,
+    /// `contrast`.
+    Contrast,
+    /// `saturation`.
+    Saturation,
+    /// `lift`.
+    Lift,
+    /// `gamma`.
+    Gamma,
+    /// `gain`.
+    Gain,
+    /// `lut_strength`.
+    LutStrength,
+    /// `vignette_intensity`.
+    VignetteIntensity,
+    /// `vignette_smoothness`.
+    VignetteSmoothness,
+    /// `chromatic_aberration`.
+    ChromaticAberration,
+    /// `grain_intensity`.
+    GrainIntensity,
+}
+
+impl GradingField {
+    /// Every field, in inspector order.
+    pub const ALL: [Self; 13] = [
+        Self::ExposureCompensation,
+        Self::Temperature,
+        Self::Tint,
+        Self::Contrast,
+        Self::Saturation,
+        Self::Lift,
+        Self::Gamma,
+        Self::Gain,
+        Self::LutStrength,
+        Self::VignetteIntensity,
+        Self::VignetteSmoothness,
+        Self::ChromaticAberration,
+        Self::GrainIntensity,
+    ];
+
+    /// Display name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ExposureCompensation => "Exposure",
+            Self::Temperature => "Temperature",
+            Self::Tint => "Tint",
+            Self::Contrast => "Contrast",
+            Self::Saturation => "Saturation",
+            Self::Lift => "Lift",
+            Self::Gamma => "Gamma",
+            Self::Gain => "Gain",
+            Self::LutStrength => "LUT strength",
+            Self::VignetteIntensity => "Vignette",
+            Self::VignetteSmoothness => "Vignette softness",
+            Self::ChromaticAberration => "Chromatic aberration",
+            Self::GrainIntensity => "Film grain",
+        }
+    }
+
+    /// The serialized field name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ExposureCompensation => "exposure_compensation",
+            Self::Temperature => "temperature",
+            Self::Tint => "tint",
+            Self::Contrast => "contrast",
+            Self::Saturation => "saturation",
+            Self::Lift => "lift",
+            Self::Gamma => "gamma",
+            Self::Gain => "gain",
+            Self::LutStrength => "lut_strength",
+            Self::VignetteIntensity => "vignette_intensity",
+            Self::VignetteSmoothness => "vignette_smoothness",
+            Self::ChromaticAberration => "chromatic_aberration",
+            Self::GrainIntensity => "grain_intensity",
+        }
+    }
+}
+
+/// Which grading fields a post-process volume overrides. Like the per-property override
+/// checkboxes of Unity and Unreal volumes: a volume blends only the fields it overrides
+/// and leaves the others to the scene (and to lower-priority volumes), so a local
+/// vignette-only volume layers on top of the base look instead of resetting it. Every
+/// field defaults to `false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GradingOverrides {
+    /// Blend `exposure_compensation`.
+    pub exposure_compensation: bool,
+    /// Blend `temperature`.
+    pub temperature: bool,
+    /// Blend `tint`.
+    pub tint: bool,
+    /// Blend `contrast`.
+    pub contrast: bool,
+    /// Blend `saturation`.
+    pub saturation: bool,
+    /// Blend `lift`.
+    pub lift: bool,
+    /// Blend `gamma`.
+    pub gamma: bool,
+    /// Blend `gain`.
+    pub gain: bool,
+    /// Blend `lut_strength`.
+    pub lut_strength: bool,
+    /// Blend `vignette_intensity`.
+    pub vignette_intensity: bool,
+    /// Blend `vignette_smoothness`.
+    pub vignette_smoothness: bool,
+    /// Blend `chromatic_aberration`.
+    pub chromatic_aberration: bool,
+    /// Blend `grain_intensity`.
+    pub grain_intensity: bool,
+}
+
+impl GradingOverrides {
+    /// Every field overridden (a complete look, e.g. a preset or a profile).
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            exposure_compensation: true,
+            temperature: true,
+            tint: true,
+            contrast: true,
+            saturation: true,
+            lift: true,
+            gamma: true,
+            gain: true,
+            lut_strength: true,
+            vignette_intensity: true,
+            vignette_smoothness: true,
+            chromatic_aberration: true,
+            grain_intensity: true,
+        }
+    }
+
+    /// Whether any field is overridden.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.exposure_compensation
+            || self.temperature
+            || self.tint
+            || self.contrast
+            || self.saturation
+            || self.lift
+            || self.gamma
+            || self.gain
+            || self.lut_strength
+            || self.vignette_intensity
+            || self.vignette_smoothness
+            || self.chromatic_aberration
+            || self.grain_intensity
+    }
+
+    /// Whether `field` is overridden.
+    #[must_use]
+    pub fn get(&self, field: GradingField) -> bool {
+        match field {
+            GradingField::ExposureCompensation => self.exposure_compensation,
+            GradingField::Temperature => self.temperature,
+            GradingField::Tint => self.tint,
+            GradingField::Contrast => self.contrast,
+            GradingField::Saturation => self.saturation,
+            GradingField::Lift => self.lift,
+            GradingField::Gamma => self.gamma,
+            GradingField::Gain => self.gain,
+            GradingField::LutStrength => self.lut_strength,
+            GradingField::VignetteIntensity => self.vignette_intensity,
+            GradingField::VignetteSmoothness => self.vignette_smoothness,
+            GradingField::ChromaticAberration => self.chromatic_aberration,
+            GradingField::GrainIntensity => self.grain_intensity,
+        }
+    }
+
+    /// Sets whether `field` is overridden.
+    pub fn set(&mut self, field: GradingField, on: bool) {
+        *match field {
+            GradingField::ExposureCompensation => &mut self.exposure_compensation,
+            GradingField::Temperature => &mut self.temperature,
+            GradingField::Tint => &mut self.tint,
+            GradingField::Contrast => &mut self.contrast,
+            GradingField::Saturation => &mut self.saturation,
+            GradingField::Lift => &mut self.lift,
+            GradingField::Gamma => &mut self.gamma,
+            GradingField::Gain => &mut self.gain,
+            GradingField::LutStrength => &mut self.lut_strength,
+            GradingField::VignetteIntensity => &mut self.vignette_intensity,
+            GradingField::VignetteSmoothness => &mut self.vignette_smoothness,
+            GradingField::ChromaticAberration => &mut self.chromatic_aberration,
+            GradingField::GrainIntensity => &mut self.grain_intensity,
+        } = on;
+    }
+
+    /// The fields in which `a` and `b` differ.
+    #[must_use]
+    pub fn changed(a: &ColorGradingSettings, b: &ColorGradingSettings) -> Self {
+        Self {
+            exposure_compensation: a.exposure_compensation != b.exposure_compensation,
+            temperature: a.temperature != b.temperature,
+            tint: a.tint != b.tint,
+            contrast: a.contrast != b.contrast,
+            saturation: a.saturation != b.saturation,
+            lift: a.lift != b.lift,
+            gamma: a.gamma != b.gamma,
+            gain: a.gain != b.gain,
+            lut_strength: a.lut_strength != b.lut_strength,
+            vignette_intensity: a.vignette_intensity != b.vignette_intensity,
+            vignette_smoothness: a.vignette_smoothness != b.vignette_smoothness,
+            chromatic_aberration: a.chromatic_aberration != b.chromatic_aberration,
+            grain_intensity: a.grain_intensity != b.grain_intensity,
+        }
+    }
+
+    /// `self` with every field of `other` added.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        let mut out = self;
+        for field in GradingField::ALL {
+            if other.get(field) {
+                out.set(field, true);
+            }
+        }
+        out
+    }
+}
+
+/// Like [`lerp_grading`], but only the fields in `overrides` move towards `b`; the others
+/// keep `a`'s values.
+#[must_use]
+pub fn lerp_grading_masked(
+    a: &ColorGradingSettings,
+    b: &ColorGradingSettings,
+    t: f32,
+    overrides: &GradingOverrides,
+) -> ColorGradingSettings {
+    let blended = lerp_grading(a, b, t);
+    ColorGradingSettings {
+        exposure_compensation: if overrides.exposure_compensation {
+            blended.exposure_compensation
+        } else {
+            a.exposure_compensation
+        },
+        temperature: if overrides.temperature {
+            blended.temperature
+        } else {
+            a.temperature
+        },
+        tint: if overrides.tint { blended.tint } else { a.tint },
+        contrast: if overrides.contrast {
+            blended.contrast
+        } else {
+            a.contrast
+        },
+        saturation: if overrides.saturation {
+            blended.saturation
+        } else {
+            a.saturation
+        },
+        lift: if overrides.lift { blended.lift } else { a.lift },
+        gamma: if overrides.gamma {
+            blended.gamma
+        } else {
+            a.gamma
+        },
+        gain: if overrides.gain { blended.gain } else { a.gain },
+        lut_strength: if overrides.lut_strength {
+            blended.lut_strength
+        } else {
+            a.lut_strength
+        },
+        vignette_intensity: if overrides.vignette_intensity {
+            blended.vignette_intensity
+        } else {
+            a.vignette_intensity
+        },
+        vignette_smoothness: if overrides.vignette_smoothness {
+            blended.vignette_smoothness
+        } else {
+            a.vignette_smoothness
+        },
+        chromatic_aberration: if overrides.chromatic_aberration {
+            blended.chromatic_aberration
+        } else {
+            a.chromatic_aberration
+        },
+        grain_intensity: if overrides.grain_intensity {
+            blended.grain_intensity
+        } else {
+            a.grain_intensity
+        },
+    }
+}
+
+/// A post-process volume: overrides color grading fields while the camera is inside its
+/// box (or everywhere when `global`). Volumes are applied in ascending priority (ties by
+/// entity id) on top of the scene's grading, each blending the fields it `overrides`
+/// towards its own grading by `weight` times its influence: 1 inside the box, fading to 0
+/// over `blend_distance` outside it. Fields it does not override keep the value from the
+/// scene and the volumes below it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PostProcessVolume {
@@ -249,8 +556,10 @@ pub struct PostProcessVolume {
     pub priority: i32,
     /// Strength of the volume (0–1).
     pub weight: f32,
-    /// The grading this volume blends towards.
+    /// The grading this volume blends towards (only its overridden fields matter).
     pub grading: ColorGradingSettings,
+    /// The grading fields this volume overrides (none by default).
+    pub overrides: GradingOverrides,
 }
 
 impl Default for PostProcessVolume {
@@ -262,6 +571,7 @@ impl Default for PostProcessVolume {
             priority: 0,
             weight: 1.0,
             grading: ColorGradingSettings::default(),
+            overrides: GradingOverrides::default(),
         }
     }
 }
@@ -300,7 +610,8 @@ impl PostProcessVolume {
 }
 
 /// Blends `base` through `volumes` (`(priority, entity order key, volume, world matrix)`
-/// in any order) as seen from `point`. Returns `None` when no volume has influence there.
+/// in any order) as seen from `point`, each volume moving only the fields it overrides.
+/// Returns `None` when no volume with an override has influence there.
 #[must_use]
 pub fn resolve_post_volumes(
     base: &ColorGradingSettings,
@@ -312,9 +623,12 @@ pub fn resolve_post_volumes(
     let mut result = *base;
     let mut touched = false;
     for (_, _, volume, world) in order {
+        if !volume.overrides.any() {
+            continue;
+        }
         let t = volume.influence(world, point);
         if t > 0.0 {
-            result = lerp_grading(&result, &volume.grading, t);
+            result = lerp_grading_masked(&result, &volume.grading, t, &volume.overrides);
             touched = true;
         }
     }
@@ -644,6 +958,7 @@ mod tests {
             weight: 1.0,
             priority: 1,
             grading: GradingPreset::Warm.grading(),
+            overrides: GradingOverrides::all(),
             ..PostProcessVolume::default()
         };
         let noir = PostProcessVolume {
@@ -651,6 +966,7 @@ mod tests {
             weight: 0.5,
             priority: 2,
             grading: GradingPreset::Noir.grading(),
+            overrides: GradingOverrides::all(),
             ..PostProcessVolume::default()
         };
         let id = Mat4::IDENTITY;
@@ -670,6 +986,104 @@ mod tests {
         let far = Mat4::from_translation(Vec3::splat(100.0));
         assert!(resolve_post_volumes(&base, &[(0, 0, local, far)], Vec3::ZERO).is_none());
         assert!(resolve_post_volumes(&base, &[], Vec3::ZERO).is_none());
+        // A volume that overrides nothing changes nothing.
+        let inert = PostProcessVolume {
+            overrides: GradingOverrides::default(),
+            ..warm
+        };
+        assert!(resolve_post_volumes(&base, &[(0, 0, inert, id)], Vec3::ZERO).is_none());
+    }
+
+    /// Before per-field overrides, a local vignette-only volume blended every field and
+    /// reset the scene's temperature and lift/gamma/gain to neutral inside its box.
+    #[test]
+    fn a_vignette_only_volume_keeps_the_rest_of_the_look() {
+        let base = GradingPreset::Cinematic.grading();
+        let mut overrides = GradingOverrides::default();
+        overrides.set(GradingField::VignetteIntensity, true);
+        let vignette = PostProcessVolume {
+            weight: 1.0,
+            grading: ColorGradingSettings {
+                vignette_intensity: 0.8,
+                ..ColorGradingSettings::default()
+            },
+            overrides,
+            ..PostProcessVolume::default()
+        };
+        let graded =
+            resolve_post_volumes(&base, &[(0, 0, vignette, Mat4::IDENTITY)], Vec3::ZERO).unwrap();
+        assert_eq!(graded.vignette_intensity, 0.8);
+        assert_eq!(
+            ColorGradingSettings {
+                vignette_intensity: base.vignette_intensity,
+                ..graded
+            },
+            base,
+            "every other field keeps the scene's value"
+        );
+        // Layering: a lower-priority warm volume's temperature survives the vignette one.
+        let mut warm_only = GradingOverrides::default();
+        warm_only.set(GradingField::Temperature, true);
+        let warm = PostProcessVolume {
+            global: true,
+            priority: -1,
+            grading: ColorGradingSettings {
+                temperature: 40.0,
+                ..ColorGradingSettings::default()
+            },
+            overrides: warm_only,
+            ..PostProcessVolume::default()
+        };
+        let layered = resolve_post_volumes(
+            &base,
+            &[
+                (0, 0, vignette, Mat4::IDENTITY),
+                (-1, 1, warm, Mat4::IDENTITY),
+            ],
+            Vec3::ZERO,
+        )
+        .unwrap();
+        assert_eq!(
+            (layered.temperature, layered.vignette_intensity),
+            (40.0, 0.8)
+        );
+        assert_eq!(layered.gain, base.gain);
+    }
+
+    #[test]
+    fn grading_overrides_cover_every_field_and_round_trip() {
+        let mut o = GradingOverrides::default();
+        assert!(!o.any());
+        for field in GradingField::ALL {
+            assert!(!o.get(field));
+            o.set(field, true);
+            assert!(o.get(field), "{}", field.name());
+        }
+        assert_eq!(o, GradingOverrides::all());
+        // Every field of the grading has a flag: changing each one is detected.
+        let a = ColorGradingSettings::default();
+        let b = GradingPreset::Vintage.grading();
+        let changed = GradingOverrides::changed(&a, &b);
+        assert!(changed.any() && changed.vignette_intensity && !changed.chromatic_aberration);
+        assert_eq!(
+            GradingOverrides::changed(&a, &a),
+            GradingOverrides::default()
+        );
+        assert_eq!(
+            changed.union(GradingOverrides::all()),
+            GradingOverrides::all()
+        );
+        // Partial RON: unspecified flags are off.
+        let parsed: GradingOverrides = ron::from_str("(temperature: true)").unwrap();
+        assert!(parsed.temperature && !parsed.tint);
+        let names: std::collections::HashSet<_> =
+            GradingField::ALL.iter().map(|f| f.name()).collect();
+        assert_eq!(names.len(), GradingField::ALL.len());
+        let json = serde_json::to_value(GradingOverrides::all()).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), GradingField::ALL.len());
+        for name in names {
+            assert_eq!(json[name], true, "{name}");
+        }
     }
 
     #[test]

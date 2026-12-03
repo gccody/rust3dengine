@@ -210,7 +210,7 @@ nothing matches; check with `e.valid()`.
 | `camera_ortho_size` | `float` | Half of the visible height in world units for orthographic cameras (clamped to 0.001–100000). |
 | `camera_exposure` | `float` | Per-camera exposure offset in stops (−16..16). |
 | `camera_dof` | `bool` | Depth of field of the entity's camera (blur outside the focus distance). |
-| `camera_focus_distance` | `float` | Depth-of-field focus distance in world units (clamped to 0.01–1000000); animate it for focus pulls. |
+| `camera_focus_distance` | `float` | Depth-of-field focus distance in world units, taken as metres by the thin-lens model (clamped to 0.01–1000000); animate it for focus pulls. |
 | `camera_f_stop` | `float` | Depth-of-field aperture as an f-number (clamped to 0.7–64; smaller blurs more). |
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |

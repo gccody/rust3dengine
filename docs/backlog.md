@@ -70,9 +70,9 @@ Remaining after the r4-gameplay fixes:
   imported. No screen-space reflections (r5 shipped reflection probes, which
   are static captures: they refresh on load, when moved and on *Bake
   Reflection Probes*, not when their surroundings change; at most 4 per
-  frame). Particles render single-sampled after the MSAA resolve; lit
-  particles take no local-light shadows. Post-process volumes blend whole
-  gradings, not per-field overrides.
+  frame; captures use the main camera's culling and LOD). Lit particles take
+  no local-light shadows. Outlines need closed, opaque meshes. Depth of field
+  assumes metres.
 * Particles: CPU simulation only (no collisions, trails, sub-emitters). LOD:
   instant switches with hysteresis, no cross-fade.
 * GPU: creating/destroying several Vulkan devices at once in one process

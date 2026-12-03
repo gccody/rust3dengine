@@ -76,6 +76,16 @@ impl<T> Pool<T> {
     pub(crate) fn len(&self) -> usize {
         self.slots.len() - self.free.len()
     }
+
+    /// Whether no value is stored.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The stored values in slot order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.slots.iter().filter_map(|s| s.value.as_ref())
+    }
 }
 
 #[cfg(test)]
@@ -104,5 +114,10 @@ mod tests {
         assert_eq!(pool.get(b, gb), Some(&"b"));
         assert_eq!(pool.get(99, 0), None);
         assert_eq!(pool.len(), 2);
+        assert!(!pool.is_empty());
+        assert_eq!(pool.iter().copied().collect::<Vec<_>>(), vec!["c", "b"]);
+        pool.remove(b, gb);
+        pool.remove(c, gc);
+        assert!(pool.is_empty() && pool.iter().next().is_none());
     }
 }

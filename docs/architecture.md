@@ -290,9 +290,11 @@ entity, made when the probe first appears, moves or changes resolution, or
 when a bake is requested), not to the world or the editor model: the editor
 only counts bake requests (`EditorCore::probe_bake_generation`) and every
 renderer that sees the count change recaptures, so the viewport and the
-screenshot renderer stay consistent without sharing GPU state. Post-process
-volumes cost nothing on the GPU: before a frame, the volumes around the
-camera are blended over the scene grading on the CPU and handed to the
+screenshot renderer stay consistent without sharing GPU state. Captures run
+entirely on the GPU, one per live frame at most (screenshots take everything
+due, so they are never stale). Post-process volumes cost nothing on the GPU:
+before a frame, the volumes around the camera are blended over the scene
+grading on the CPU (each only in the fields it overrides) and handed to the
 renderer as the camera's grading. Stylised shading and depth of field are
 plain fields of `Material` and `Camera` that map onto renderer types.
 

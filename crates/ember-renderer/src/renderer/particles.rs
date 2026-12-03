@@ -2,17 +2,21 @@
 //! (validation, frustum culling, back-to-front sorting) and the instanced draws of the
 //! particle pass.
 //!
-//! Particles get their own pass after the forward pass: they are drawn into the resolved
-//! (single-sample) HDR target after the opaque scene, the sky and alpha-blended meshes,
-//! depth tested against the resolved scene depth, which is bound read-only so the same
-//! pass can also sample it for soft particles (the fade near intersecting geometry). Bright
-//! additive particles feed bloom and eye adaptation like emissive surfaces. Billboards are
-//! soft-edged, so they lose nothing by skipping MSAA. The shader module is
+//! Particles get their own pass after the forward pass, after the opaque scene, the sky
+//! and alpha-blended meshes, depth tested without writing depth. Soft particles (the fade
+//! near intersecting geometry) sample the single-sample scene depth in the same pass: with
+//! MSAA the pass draws into the multisampled color and depth (so silhouettes in front of
+//! particles and hard intersections stay anti-aliased) and the fade reads each pixel's
+//! farthest sample of the multisampled depth; the depth attachment is bound read-only,
+//! which lets the pass sample it too.
+//! Bright additive particles feed bloom and eye adaptation like emissive surfaces. The
+//! shader module is
 //! `common.wgsl + mesh.wgsl + particles.wgsl`, which lets particles reuse the view uniforms
 //! (group 0) and the lights, shadows, sky irradiance and fog of the lighting group (group 2,
 //! for optionally lit particles) instead of duplicating them; only the particle texture and
 //! sampler (group 1) and the scene depth (group 3) are particle specific. Pipelines (one
-//! per blend mode) and the module are created the first time a frame draws particles, so
+//! per blend mode and MSAA sample count) and the module are created the first time a frame
+//! draws particles, so
 //! scenes without particles never pay for them. All per-frame storage is reused, so a
 //! steady particle count does not allocate.
 
@@ -70,19 +74,45 @@ pub(super) struct ParticleDraw {
     depth: f32,
 }
 
+/// Scene depth access of the single-sample particle pipelines.
+const SCENE_DEPTH_SINGLE: &str = "
+@group(3) @binding(1) var t_scene_depth: texture_depth_2d;
+fn scene_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(t_scene_depth, px, 0);
+}
+";
+
+/// Scene depth access of the MSAA particle pipelines: the farthest sample of the pixel
+/// (reversed Z: the smallest value). The hardware depth test already hides the particle
+/// per sample behind a silhouette, so the soft fade must not also fade it out over the
+/// whole edge pixel because the nearest sample is the occluder.
+const SCENE_DEPTH_MSAA: &str = "
+@group(3) @binding(1) var t_scene_depth: texture_depth_multisampled_2d;
+fn scene_depth(px: vec2<i32>) -> f32 {
+    var d = textureLoad(t_scene_depth, px, 0);
+    for (var s = 1; s < i32(textureNumSamples(t_scene_depth)); s++) {
+        d = min(d, textureLoad(t_scene_depth, px, s));
+    }
+    return d;
+}
+";
+
 /// GPU state and reusable storage of the particle pass.
 #[derive(Debug)]
 pub(super) struct ParticleRenderer {
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    module: Option<wgpu::ShaderModule>,
-    layout: Option<wgpu::PipelineLayout>,
-    pipelines: HashMap<ParticleBlendMode, wgpu::RenderPipeline>,
+    /// Shader modules and pipeline layouts, single-sample (`false`) and MSAA (`true`).
+    modules: HashMap<bool, wgpu::ShaderModule>,
+    layouts: HashMap<bool, wgpu::PipelineLayout>,
+    pipelines: HashMap<(ParticleBlendMode, u32), wgpu::RenderPipeline>,
     groups: HashMap<Option<TextureHandle>, wgpu::BindGroup>,
     buffer: GrowBuffer,
     gpu: Vec<GpuParticle>,
     order: Vec<(f32, u32)>,
     draws: Vec<ParticleDraw>,
+    /// MSAA sample count of this frame's draws (selects the pipelines).
+    samples: u32,
     warned_budget: bool,
 }
 
@@ -108,9 +138,10 @@ impl ParticleRenderer {
         Self {
             texture_layout,
             sampler,
-            module: None,
-            layout: None,
+            modules: HashMap::new(),
+            layouts: HashMap::new(),
             pipelines: HashMap::new(),
+            samples: 1,
             groups: HashMap::new(),
             buffer: GrowBuffer::new(
                 device,
@@ -154,25 +185,37 @@ impl ParticleRenderer {
         );
     }
 
-    /// Creates the shader module, layout and the pipeline of `blend`. `groups` are the
-    /// view, lighting and scene depth layouts.
+    /// Creates the shader module, layout and the pipeline of `blend` at `samples`. `groups`
+    /// are the view, lighting and scene depth layouts (the multisampled depth layout with
+    /// MSAA).
     fn ensure_pipeline(
         &mut self,
         device: &wgpu::Device,
         groups: [&wgpu::BindGroupLayout; 3],
         blend: ParticleBlendMode,
+        samples: u32,
     ) {
-        if self.pipelines.contains_key(&blend) {
+        if self.pipelines.contains_key(&(blend, samples)) {
             return;
         }
-        let module = self.module.get_or_insert_with(|| {
+        let msaa = samples > 1;
+        let module = self.modules.entry(msaa).or_insert_with(|| {
             gpu_util::shader(
                 device,
                 "particle shader",
-                &[src::COMMON, src::MESH, src::PARTICLES],
+                &[
+                    src::COMMON,
+                    src::MESH,
+                    if msaa {
+                        SCENE_DEPTH_MSAA
+                    } else {
+                        SCENE_DEPTH_SINGLE
+                    },
+                    src::PARTICLES,
+                ],
             )
         });
-        let layout = self.layout.get_or_insert_with(|| {
+        let layout = self.layouts.entry(msaa).or_insert_with(|| {
             gpu_util::layout(
                 device,
                 "particle pl",
@@ -226,7 +269,10 @@ impl ParticleRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: samples.max(1),
+                ..Default::default()
+            },
             fragment: Some(wgpu::FragmentState {
                 module,
                 entry_point: Some(entry),
@@ -240,7 +286,7 @@ impl ParticleRenderer {
             multiview_mask: None,
             cache: None,
         });
-        self.pipelines.insert(blend, pipeline);
+        self.pipelines.insert((blend, samples), pipeline);
     }
 }
 
@@ -367,6 +413,7 @@ impl Renderer {
         frame: &FrameDesc<'_>,
         camera: (Vec3, Vec3),
         frustum: &Frustum,
+        samples: u32,
         enabled: bool,
     ) {
         if !enabled || frame.particle_batches.is_empty() {
@@ -385,15 +432,21 @@ impl Renderer {
         if self.particles.draws.is_empty() {
             return;
         }
+        self.particles.samples = samples;
         let device = &ctx.device;
         let layouts = [
             &self.pipelines.view_layout,
             &self.pipelines.lighting_layout,
-            &self.pipelines.particle_depth_layout,
+            if samples > 1 {
+                &self.pipelines.particle_depth_ms_layout
+            } else {
+                &self.pipelines.particle_depth_layout
+            },
         ];
         for blend in [ParticleBlendMode::Additive, ParticleBlendMode::Alpha] {
             if self.particles.draws.iter().any(|d| d.blend == blend) {
-                self.particles.ensure_pipeline(device, layouts, blend);
+                self.particles
+                    .ensure_pipeline(device, layouts, blend, samples);
             }
         }
         if self.particles.groups.len() > MAX_TEXTURE_GROUPS {
@@ -440,9 +493,10 @@ impl Renderer {
         }
         pass.set_vertex_buffer(0, p.buffer.buffer.slice(..));
         for d in &p.draws {
-            let (Some(pipeline), Some(group)) =
-                (p.pipelines.get(&d.blend), p.groups.get(&d.texture))
-            else {
+            let (Some(pipeline), Some(group)) = (
+                p.pipelines.get(&(d.blend, p.samples)),
+                p.groups.get(&d.texture),
+            ) else {
                 continue;
             };
             pass.set_pipeline(pipeline);

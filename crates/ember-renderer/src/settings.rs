@@ -395,12 +395,14 @@ impl DofQuality {
 /// matches the camera's vertical field of view: lower `f_stop` values (wider apertures) and
 /// closer focus blur more. The blur radius is limited to `max_blur` pixels of a 1080-pixel
 /// tall image (scaled with the view height, so a viewport and a screenshot look alike).
+/// World units are taken as metres. Like a real wide-angle lens, the defaults barely blur:
+/// at a 60° field of view the radius approaches ~0.35 px towards infinity at 1080 lines.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DepthOfFieldSettings {
     /// Enables the depth-of-field pass.
     pub enabled: bool,
-    /// Distance from the camera that is perfectly sharp (world units).
+    /// Distance from the camera that is perfectly sharp (world units, taken as metres).
     pub focus_distance: f32,
     /// Aperture as an f-number (`0.7..=64`; 1.4 is very shallow, 16 nearly everything sharp).
     pub f_stop: f32,

@@ -1,4 +1,5 @@
-//! Allocation-free steady state of the per-frame particle update and extraction.
+//! Allocation-free steady state of the per-frame particle update and extraction, and of the
+//! per-view reflection probe and post-process volume gathering of scenes without either.
 //!
 //! This test binary installs a counting global allocator, so it lives in its own file: the
 //! counter sees every allocation of the process, and only this binary pays for it. The
@@ -14,6 +15,7 @@ use ember_runtime::core::{
     World,
 };
 use ember_runtime::particles::{self, ParticleExtraction, ParticleSystem};
+use ember_runtime::render_effects;
 
 struct Counting;
 
@@ -43,6 +45,10 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
+
+/// The counter is process-wide: tests that measure take this lock so they do not count
+/// each other's allocations.
+static MEASURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Allocations made by `frames` particle updates plus extractions of a world with `n` looping
 /// emitters (continuous rate, repeating bursts, every shape, both spaces) moving each frame,
@@ -127,9 +133,42 @@ fn allocations(n: usize, frames: usize) -> usize {
 
 #[test]
 fn steady_state_particle_update_does_not_allocate() {
+    let _serial = MEASURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let few = allocations(4, 120);
     let many = allocations(64, 120);
     eprintln!("allocations over 120 frames: 4 emitters {few}, 64 emitters {many}");
     assert_eq!(few, 0, "4 emitters allocate {few} times in 120 frames");
     assert_eq!(many, 0, "64 emitters allocate {many} times in 120 frames");
+}
+
+/// Before the review fixes every view scanned the hierarchy for inactive entities twice per
+/// frame (probes and volumes) even in scenes without either; that scan allocates as soon as
+/// any entity is inactive.
+#[test]
+fn scenes_without_probes_or_volumes_skip_the_activation_scan() {
+    let _serial = MEASURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut world = World::new();
+    let parent = world.spawn();
+    for _ in 0..8 {
+        let child = world.spawn();
+        world.set_parent(child, Some(parent)).unwrap();
+    }
+    world.set_active(parent, false).unwrap();
+    world.update_global_transforms();
+    assert!(!world.inactive_entities().is_empty());
+    let base = ember_runtime::core::lookdev::ColorGradingSettings::default();
+    // The first queries warm up the ECS's query caches.
+    let _ = render_effects::gather_probes(&world);
+    let _ = render_effects::volume_grading(&world, &base, Vec3::ZERO);
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    for _ in 0..100 {
+        assert!(render_effects::gather_probes(&world).is_empty());
+        assert!(render_effects::volume_grading(&world, &base, Vec3::ZERO).is_none());
+    }
+    let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
+    assert_eq!(allocated, 0, "{allocated} allocations in 100 frames");
 }

@@ -6,7 +6,7 @@
 //! subsystem owns its table; `rpc.methods` and `docs/rpc.md` list every table.
 
 use ember_runtime::core::EntityId;
-use ember_runtime::core::render_features::GradingPreset;
+use ember_runtime::core::render_features::{GradingField, GradingOverrides, GradingPreset};
 use serde_json::{Value, json};
 
 use super::methods::MethodDoc;
@@ -28,12 +28,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "render.grading",
         params: "id?: int",
-        doc: "A color grading: the scene's, or with `id` that entity's post_process_volume grading (else its camera grading). Returns {grading}.",
+        doc: "A color grading: the scene's, or with `id` that entity's post_process_volume grading (else its camera grading). Returns {grading}, plus {overrides} (the fields the volume blends) for a post_process_volume.",
     },
     MethodDoc {
         name: "render.apply_grading",
         params: "preset?: string, profile?: string (.grading.ron path), grading?: object, id?: int",
-        doc: "Set a color grading from exactly one of a built-in preset name, a saved profile or a grading object (missing fields are neutral) on the scene, or with `id` on that entity's post_process_volume (else its camera, turning its override_grading on). One undo step. Returns {grading}.",
+        doc: "Set a color grading from exactly one of a built-in preset name, a saved profile or a grading object (missing fields are neutral) on the scene, or with `id` on that entity's post_process_volume (else its camera, turning its override_grading on). On a volume a preset or profile overrides every field and a grading object overrides exactly the fields it names. One undo step. Returns what render.grading returns.",
     },
     MethodDoc {
         name: "render.save_grading",
@@ -75,7 +75,24 @@ fn str_param<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, RpcError> 
 
 fn grading_json(core: &EditorCore, target: GradingTarget) -> Result<Value, RpcError> {
     let g = core.grading(target).map_err(from_editor)?;
-    Ok(json!({ "grading": serde_json::to_value(g).map_err(|e| RpcError::app(e.to_string()))? }))
+    let mut out =
+        json!({ "grading": serde_json::to_value(g).map_err(|e| RpcError::app(e.to_string()))? });
+    if let Some(overrides) = core.grading_overrides(target) {
+        out["overrides"] =
+            serde_json::to_value(overrides).map_err(|e| RpcError::app(e.to_string()))?;
+    }
+    Ok(out)
+}
+
+/// The grading fields a JSON grading object names (the fields a volume then overrides).
+fn named_fields(grading: &Value) -> GradingOverrides {
+    let mut fields = GradingOverrides::default();
+    for field in GradingField::ALL {
+        if grading.get(field.name()).is_some() {
+            fields.set(field, true);
+        }
+    }
+    fields
 }
 
 /// Executes one rendering method, or returns `None` if `method` is not one of [`METHODS`].
@@ -120,7 +137,8 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             } else if let Some(value) = grading {
                 let g = serde_json::from_value(value.clone())
                     .map_err(|e| RpcError::invalid_params(format!("`grading`: {e}")))?;
-                core.set_grading(target, g).map_err(from_editor)?;
+                core.set_grading_fields(target, g, named_fields(value))
+                    .map_err(from_editor)?;
             }
             grading_json(core, target)
         })(),

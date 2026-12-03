@@ -161,9 +161,15 @@ impl ReflectionProbeDesc {
     }
 }
 
-/// Picks at most [`MAX_FRAME_PROBES`] probes for a frame: those whose volume passes
-/// `visible`, ordered by priority (highest first), then distance from `eye` to the volume
-/// (inside first), then volume (smallest first), then submission order. Returns indices.
+/// Picks at most [`MAX_FRAME_PROBES`] probes for a frame and returns their indices in
+/// blend order.
+///
+/// *Which* probes are kept depends on the camera: those whose volume passes `visible`,
+/// ranked by priority (highest first), then distance from `eye` to the volume (inside
+/// first), then volume (smallest first), then submission order. The returned *order*,
+/// which the shader layers from first to last, does not: priority (highest first), then
+/// volume (smallest first), then submission order. So a small probe nested in a big one
+/// wins inside its box wherever the camera is, and walking into it does not pop.
 #[must_use]
 pub fn select_probes(
     probes: &[ReflectionProbeDesc],
@@ -189,11 +195,9 @@ pub fn select_probes(
             .then(a.2.total_cmp(&b.2))
             .then(a.3.cmp(&b.3))
     });
-    ranked
-        .into_iter()
-        .take(MAX_FRAME_PROBES)
-        .map(|r| r.3)
-        .collect()
+    ranked.truncate(MAX_FRAME_PROBES);
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3)));
+    ranked.into_iter().map(|r| r.3).collect()
 }
 
 /// The camera basis `(forward, up)` used to render cube face `face` (`+X, −X, +Y, −Y, +Z,
@@ -208,40 +212,6 @@ pub fn cube_face_basis(face: usize) -> (Vec3, Vec3) {
         4 => (Vec3::Z, Vec3::Y),
         _ => (Vec3::NEG_Z, Vec3::Y),
     }
-}
-
-/// Face index and `(x, y)` in `[-1, 1]` (x right, y up on the rendered image) of a direction
-/// for the cameras of [`cube_face_basis`].
-#[must_use]
-pub fn cube_face_coords(dir: Vec3) -> (usize, f32, f32) {
-    let a = dir.abs();
-    let face = if a.x >= a.y && a.x >= a.z {
-        if dir.x > 0.0 { 0 } else { 1 }
-    } else if a.y >= a.z {
-        if dir.y > 0.0 { 2 } else { 3 }
-    } else if dir.z > 0.0 {
-        4
-    } else {
-        5
-    };
-    let (forward, up) = cube_face_basis(face);
-    let right = forward.cross(up).normalize();
-    let up = right.cross(forward);
-    let depth = dir.dot(forward).max(1e-6);
-    (face, dir.dot(right) / depth, dir.dot(up) / depth)
-}
-
-/// The direction of equirectangular pixel `(u, v)` (`0..1`, v down), matching the IBL
-/// generator's lat-long convention.
-#[must_use]
-pub fn equirect_dir(u: f32, v: f32) -> Vec3 {
-    let phi = (u - 0.5) * std::f32::consts::TAU;
-    let theta = v * std::f32::consts::PI;
-    Vec3::new(
-        theta.sin() * phi.cos(),
-        theta.cos(),
-        theta.sin() * phi.sin(),
-    )
 }
 
 #[cfg(test)]
@@ -274,24 +244,16 @@ mod tests {
     }
 
     #[test]
-    fn cube_faces_and_equirect_round_trip() {
+    fn cube_face_cameras_cover_every_axis() {
+        // `ibl_faces.wgsl` mirrors this table: six orthonormal cameras, one per axis.
+        let mut forwards: Vec<_> = (0..6).map(|f| cube_face_basis(f).0).collect();
         for face in 0..6 {
-            let (forward, _) = cube_face_basis(face);
-            let (f, x, y) = cube_face_coords(forward);
-            assert_eq!(f, face);
-            assert!(x.abs() < 1e-6 && y.abs() < 1e-6);
+            let (forward, up) = cube_face_basis(face);
+            assert!(forward.dot(up).abs() < 1e-6 && up.is_normalized());
         }
-        // The +Z face camera looks along +Z with +Y up: +Y lands at the image top.
-        let (f, _, y) = cube_face_coords(Vec3::new(0.0, 0.5, 1.0));
-        assert_eq!((f, y > 0.0), (4, true));
-        // The lat-long convention of `ibl_equirect.wgsl`: u = atan2(z, x) / 2π + 0.5,
-        // v = acos(y) / π.
-        for (u, v) in [(0.1, 0.3), (0.5, 0.5), (0.9, 0.8)] {
-            let d = equirect_dir(u, v);
-            let back_u = d.z.atan2(d.x) / std::f32::consts::TAU + 0.5;
-            let back_v = d.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
-            assert!((back_u - u).abs() < 1e-5 && (back_v - v).abs() < 1e-5);
-        }
+        forwards.dedup();
+        assert_eq!(forwards.len(), 6);
+        assert_eq!(forwards.iter().copied().sum::<Vec3>(), Vec3::ZERO);
     }
 
     fn probe(center: Vec3, half: f32, priority: i32) -> ReflectionProbeDesc {
@@ -328,8 +290,18 @@ mod tests {
         ];
         let all = |_: &crate::Aabb| true;
         let picked = select_probes(&probes, Vec3::ZERO, &all);
-        // Priority first; then the two containing the eye (smaller first); then the nearest.
-        assert_eq!(picked, vec![3, 2, 1, 4]);
+        // Kept: priority first, then the two containing the eye, then the nearest (the far
+        // probe 0 is dropped). Blend order: priority, then size, whatever the distance.
+        assert_eq!(picked, vec![3, 4, 2, 1]);
+        // A small probe nested in a big one is layered first from inside and outside it.
+        let nested = [probe(Vec3::ZERO, 10.0, 0), probe(Vec3::ZERO, 1.5, 0)];
+        for eye in [
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(0.0, 0.0, 40.0),
+        ] {
+            assert_eq!(select_probes(&nested, eye, &all), vec![1, 0], "eye {eye}");
+        }
         let none = |_: &crate::Aabb| false;
         assert!(select_probes(&probes, Vec3::ZERO, &none).is_empty());
         assert_eq!(probes[1].half_extents(), Vec3::splat(10.0));

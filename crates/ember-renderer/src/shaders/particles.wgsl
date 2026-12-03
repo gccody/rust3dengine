@@ -34,8 +34,8 @@ struct ParticleOut {
 
 @group(1) @binding(7) var t_particle: texture_2d<f32>;
 @group(1) @binding(8) var s_particle: sampler;
-// The resolved opaque scene depth (reversed Z).
-@group(3) @binding(1) var t_scene_depth: texture_depth_2d;
+// The opaque scene depth (group 3) and `scene_depth(px)` are declared by a prelude chosen
+// per MSAA mode (see `renderer/particles.rs`).
 
 // Largest value written into the half-float HDR target.
 const PARTICLE_MAX_HALF: f32 = 60000.0;
@@ -84,7 +84,7 @@ fn soft_fade(in: ParticleOut) -> f32 {
     if distance <= 0.0 {
         return 1.0;
     }
-    let scene = particle_view_depth(textureLoad(t_scene_depth, vec2<i32>(in.clip.xy), 0));
+    let scene = particle_view_depth(scene_depth(vec2<i32>(in.clip.xy)));
     let own = particle_view_depth(in.clip.z);
     let t = clamp((scene - own) / distance, 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);

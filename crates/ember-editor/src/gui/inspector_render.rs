@@ -15,9 +15,9 @@ use egui::{RichText, Ui};
 use ember_runtime::core::EntityId;
 use ember_runtime::core::lookdev::ColorGradingSettings;
 use ember_runtime::core::render_features::{
-    DepthOfField, DofQuality, GRADING_PROFILE_EXTENSION, GradingPreset, MAX_OUTLINE_WIDTH,
-    MAX_TOON_BANDS, MAX_VOLUME_SIZE, PROBE_RESOLUTIONS, PostProcessVolume, ReflectionProbe,
-    StylizedShading, nearest_resolution,
+    DepthOfField, DofQuality, GRADING_PROFILE_EXTENSION, GradingField, GradingOverrides,
+    GradingPreset, MAX_OUTLINE_WIDTH, MAX_TOON_BANDS, MAX_VOLUME_SIZE, PROBE_RESOLUTIONS,
+    PostProcessVolume, ReflectionProbe, StylizedShading, nearest_resolution,
 };
 use serde_json::Value as Json;
 
@@ -436,14 +436,30 @@ pub fn post_process_volume_ui(
     if row_with_tip(
         u,
         "Preset",
-        Some("Start from a built-in look, then adjust the values below."),
+        Some("Start from a built-in look (overriding every field), then adjust the values below."),
         |u| widgets::combo(u, ("ppv_preset", id.0), &mut pi, &options),
     ) && let Some(p) = GradingPreset::ALL.get(pi)
     {
         v.grading = p.grading();
+        v.overrides = GradingOverrides::all();
         c = true;
     }
-    c |= grading_rows(u, &mut v.grading);
+    let before = v.grading;
+    if grading_rows(u, &mut v.grading) {
+        mark_edited_overrides(&mut v, &before);
+        c = true;
+    }
+
+    heading(u, icons::CHECK, "Overrides");
+    u.label(
+        RichText::new(
+            "The volume blends only the checked fields; the others keep the scene's look. \
+             Editing a value checks it.",
+        )
+        .small()
+        .color(PALETTE.text_dim),
+    );
+    c |= override_rows(u, &mut v.overrides);
 
     let mut action = None;
     let mut pick: Option<String> = None;
@@ -490,9 +506,63 @@ pub fn post_process_volume_ui(
     (c, action)
 }
 
+/// Turns on the override of every grading field that differs from `before` (editing a
+/// volume's value means the volume should apply it).
+fn mark_edited_overrides(v: &mut PostProcessVolume, before: &ColorGradingSettings) {
+    v.overrides = v
+        .overrides
+        .union(GradingOverrides::changed(before, &v.grading));
+}
+
+/// One checkbox per grading field, plus all/none buttons. Returns whether any changed.
+fn override_rows(u: &mut Ui, overrides: &mut GradingOverrides) -> bool {
+    let mut c = false;
+    u.horizontal(|u| {
+        if u.small_button("All").clicked() && *overrides != GradingOverrides::all() {
+            *overrides = GradingOverrides::all();
+            c = true;
+        }
+        if u.small_button("None").clicked() && overrides.any() {
+            *overrides = GradingOverrides::default();
+            c = true;
+        }
+    });
+    for field in GradingField::ALL {
+        let mut on = overrides.get(field);
+        if row_with_tip(u, field.label(), None, |u| {
+            u.checkbox(&mut on, "").changed()
+        }) {
+            overrides.set(field, on);
+            c = true;
+        }
+    }
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_volume_value_overrides_just_that_field() {
+        let mut v = PostProcessVolume::default();
+        let before = v.grading;
+        v.grading.vignette_intensity = 0.6;
+        mark_edited_overrides(&mut v, &before);
+        assert!(v.overrides.vignette_intensity);
+        let mut expected = GradingOverrides::default();
+        expected.set(GradingField::VignetteIntensity, true);
+        assert_eq!(v.overrides, expected);
+        // Earlier overrides stay on; an unchanged edit adds nothing.
+        let before = v.grading;
+        v.grading.temperature = -20.0;
+        mark_edited_overrides(&mut v, &before);
+        assert!(v.overrides.vignette_intensity && v.overrides.temperature);
+        let snapshot = v.overrides;
+        let before = v.grading;
+        mark_edited_overrides(&mut v, &before);
+        assert_eq!(v.overrides, snapshot);
+    }
 
     #[test]
     fn presets_are_recognised_and_custom_is_last() {

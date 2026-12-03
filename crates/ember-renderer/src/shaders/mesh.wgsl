@@ -394,8 +394,9 @@ fn probe_direction(p: Probe, world_pos: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
     return world_pos + r * t - p.capture_mips.xyz;
 }
 
-// Image-based light from the probes covering a point (highest priority first), with the
-// sky lighting the uncovered remainder.
+// Image-based light from the probes covering a point, layered in slot order (highest
+// priority, then smallest volume first: see `select_probes`), with the sky lighting the
+// uncovered remainder.
 struct Ambient {
     radiance: vec3<f32>,
     irradiance: vec3<f32>,

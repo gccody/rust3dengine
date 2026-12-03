@@ -175,6 +175,9 @@ struct GpuMesh {
     index: Option<wgpu::Buffer>,
     index_count: u32,
     aabb: Option<Aabb>,
+    /// The mesh encloses a volume ([`MeshData::is_closed`]): only closed meshes get
+    /// outline hulls.
+    closed: bool,
     /// Deformation resources (`None` for rigid meshes).
     deform: Option<GpuDeform>,
     /// Unique triangle edges as a line list, built the first time the wireframe debug view
@@ -390,12 +393,10 @@ pub struct Renderer {
     /// The tonemap bind group reading the depth-of-field output instead of the HDR target.
     tonemap_dof_group: Option<wgpu::BindGroup>,
     probes_buffer: wgpu::Buffer,
-    /// Captured reflection probe cubemaps.
-    probe_envs: Pool<Environment>,
+    /// Captured reflection probes (their filtered cubemaps).
+    probe_envs: Pool<crate::ibl::ProbeMaps>,
     /// The cube arrays the shader samples probes from (filled from `probe_envs`).
     probe_atlas: probes::ProbeAtlas,
-    /// Probes bound in the lighting group's probe slots (it is rebuilt when they change).
-
     /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
     capturing: bool,
 }
@@ -648,6 +649,7 @@ impl Renderer {
                     index: None,
                     index_count: 0,
                     aabb: None,
+                    closed: false,
                     deform: None,
                     wire: None,
                     wire_tried: false,
@@ -710,6 +712,7 @@ impl Renderer {
                 index_count
             },
             aabb: data.aabb(),
+            closed: data.is_closed(),
             deform,
             wire: None,
             wire_tried: false,
@@ -1231,6 +1234,14 @@ impl Renderer {
         self.tonemap_dof_group = None;
     }
 
+    /// Whether the depth-of-field targets exist. They are created the first time a frame
+    /// uses the effect (a full-resolution HDR image and two small tile images) and then kept
+    /// with the view's other size-dependent targets.
+    #[must_use]
+    pub fn depth_of_field_allocated(&self) -> bool {
+        self.targets.as_ref().is_some_and(|t| t.dof.is_some())
+    }
+
     /// Whether a color LUT is set.
     #[must_use]
     pub fn has_color_lut(&self) -> bool {
@@ -1321,7 +1332,6 @@ impl Renderer {
                 bloom: &self.bloom_buffer,
                 exposure_params: &self.exposure_params_buffer,
                 exposure_state: &self.exposure_state_buffer,
-                dof: &self.dof_buffer,
             },
             (width, height),
             samples,
@@ -1391,7 +1401,9 @@ impl Renderer {
                 ],
             ));
         }
-        if self.tonemap_group.is_none() || self.tonemap_dof_group.is_none() {
+        let dof_missing = self.tonemap_dof_group.is_none()
+            && self.targets.as_ref().is_some_and(|t| t.dof.is_some());
+        if self.tonemap_group.is_none() || dof_missing {
             let targets = self.targets.as_ref().expect("targets exist before tonemap");
             let group = |label: &str, source: &wgpu::TextureView| {
                 bind_group(
@@ -1409,7 +1421,10 @@ impl Renderer {
                 )
             };
             self.tonemap_group = Some(group("tonemap bind group", &targets.hdr_view));
-            self.tonemap_dof_group = Some(group("tonemap (dof) bind group", &targets.dof_view));
+            self.tonemap_dof_group = targets
+                .dof
+                .as_ref()
+                .map(|dof| group("tonemap (dof) bind group", &dof.view));
         }
     }
 

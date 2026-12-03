@@ -16,9 +16,9 @@ use std::collections::HashMap;
 
 use crate::frame::{SamplerOptions, TextureFilter, TextureWrap};
 use crate::gpu_util::{
-    self, AO_FORMAT, DEPTH_FORMAT, FullscreenPipeline, HDR_FORMAT, NORMAL_FORMAT, float_texture,
-    fullscreen_pipeline, layout, sampler_entry, shader, src, storage_entry, texture_entry,
-    uniform_entry,
+    self, AO_FORMAT, DEPTH_FORMAT, DOF_TILE_FORMAT, FullscreenPipeline, HDR_FORMAT, NORMAL_FORMAT,
+    float_texture, fullscreen_pipeline, layout, sampler_entry, shader, src, storage_entry,
+    texture_entry, uniform_entry,
 };
 use crate::mesh::{SkinVertex, Vertex};
 use crate::uniforms::LineVertex;
@@ -104,10 +104,12 @@ pub(crate) struct Pipelines {
     pub fxaa_layout: wgpu::BindGroupLayout,
     pub exposure_layout: wgpu::BindGroupLayout,
     pub resolve_layout: wgpu::BindGroupLayout,
-    /// Depth of field: HDR color, scene depth, parameters.
+    /// Depth of field: HDR color, scene depth, parameters, tile CoCs.
     pub dof_layout: wgpu::BindGroupLayout,
-    /// Group 3 of the particle pipelines: the scene depth (soft particles).
+    /// Group 3 of the particle pipelines: the scene depth (soft particles), single-sample
+    /// and multisampled (MSAA).
     pub particle_depth_layout: wgpu::BindGroupLayout,
+    pub particle_depth_ms_layout: wgpu::BindGroupLayout,
 
     mesh_module: wgpu::ShaderModule,
     /// `[rigid, deformed]`.
@@ -128,6 +130,9 @@ pub(crate) struct Pipelines {
     pub bloom_upsample: wgpu::RenderPipeline,
     pub exposure: wgpu::ComputePipeline,
     pub resolve: wgpu::RenderPipeline,
+    /// Depth of field: near-field CoC per tile, its dilation, and the gather.
+    pub dof_tile: wgpu::RenderPipeline,
+    pub dof_dilate: wgpu::RenderPipeline,
     pub dof: wgpu::RenderPipeline,
 
     tonemap_module: wgpu::ShaderModule,
@@ -514,8 +519,14 @@ impl Pipelines {
                 float_texture(0, FS, false),
                 depth_texture(1),
                 uniform_entry(2, FS, false),
+                float_texture(3, FS, false),
             ],
         });
+        let particle_depth_ms_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle depth layout (msaa)"),
+                entries: &[multisampled_texture(1, wgpu::TextureSampleType::Depth)],
+            });
         let particle_depth_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("particle depth layout"),
@@ -651,9 +662,26 @@ impl Pipelines {
         );
 
         let dof_module = shader(device, "depth of field", &[src::FULLSCREEN, src::DOF]);
+        let dof_pl = layout(device, "depth of field pl", &[&dof_layout]);
+        let dof_tile = fullscreen(
+            "depth of field tile pipeline",
+            &dof_pl,
+            &dof_module,
+            "fs_dof_tile",
+            DOF_TILE_FORMAT,
+            None,
+        );
+        let dof_dilate = fullscreen(
+            "depth of field dilate pipeline",
+            &dof_pl,
+            &dof_module,
+            "fs_dof_dilate",
+            DOF_TILE_FORMAT,
+            None,
+        );
         let dof = fullscreen(
             "depth of field pipeline",
-            &layout(device, "depth of field pl", &[&dof_layout]),
+            &dof_pl,
             &dof_module,
             "fs_dof",
             HDR_FORMAT,
@@ -682,6 +710,7 @@ impl Pipelines {
             resolve_layout,
             dof_layout,
             particle_depth_layout,
+            particle_depth_ms_layout,
             mesh_module,
             mesh_layouts,
             shadow: [None, None],
@@ -699,6 +728,8 @@ impl Pipelines {
             bloom_upsample,
             exposure,
             resolve,
+            dof_tile,
+            dof_dilate,
             dof,
             tonemap_module,
             tonemap_pl,

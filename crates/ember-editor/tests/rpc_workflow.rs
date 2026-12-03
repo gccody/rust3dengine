@@ -1963,6 +1963,22 @@ fn agent_authors_stylized_rendering_probes_and_grading() {
         );
         assert_eq!(warm["grading"]["temperature"], 40.0);
         assert_eq!(warm["grading"]["saturation"], 1.0, "missing fields neutral");
+        // On a volume, a grading object overrides exactly the fields it names.
+        let overrides = warm["overrides"].as_object().unwrap();
+        let mut on: Vec<&str> = overrides
+            .iter()
+            .filter(|(_, v)| **v == true)
+            .map(|(k, _)| k.as_str())
+            .collect();
+        on.sort_unstable();
+        assert_eq!(on, ["contrast", "temperature"]);
+        let volume_json = call(
+            &mut c,
+            "component.get",
+            json!({"id": volume, "component": "post_process_volume"}),
+        );
+        assert_eq!(volume_json["overrides"]["temperature"], true);
+        assert_eq!(volume_json["overrides"]["saturation"], false);
         let saved = call(
             &mut c,
             "render.save_grading",

@@ -3,13 +3,19 @@
 //! their entities, and resolves post-process volumes into the view's color grading.
 //!
 //! Reflection probes are captured by the renderer from the extracted frame (the same draws
-//! and lights the view renders). A capture costs six small renders plus a read-back, so
-//! [`ProbeCache`] decides when one is due: when a probe first appears (scene load), when it
-//! moves or its resolution changes (throttled while it is dragged in the editor), when a
-//! different world is shown, and when a bake is requested explicitly (after editing the
-//! surroundings: *Bake Reflection Probes* in the editor, `render.bake_probes` over RPC).
-//! Probe captures do not follow other scene changes on their own: that would re-render the
-//! scene six times whenever anything moves.
+//! and lights the view renders, so the view camera's culling and level-of-detail choices
+//! apply to the capture too). A capture stays on the GPU but still costs six small frames
+//! of rendering plus the filtering, so [`ProbeCache`] decides when one is due: when a probe
+//! first appears (scene load), when it moves or its resolution changes, when a different
+//! world is shown, and when a bake is requested explicitly (after editing the surroundings:
+//! *Bake Reflection Probes* in the editor, `render.bake_probes` over RPC). Live views
+//! ([`CaptureMode::Live`]) capture at most [`MAX_CAPTURES_PER_FRAME`] probe per frame and
+//! recapture a moving probe at most every [`RECAPTURE_INTERVAL`], so a scene with many
+//! probes or a probe dragged in the editor spreads its captures over frames instead of
+//! hitching. Offscreen renders (screenshots, [`CaptureMode::Immediate`]) capture everything
+//! that is due before drawing, so they never show a stale probe. Probes are meant to stay
+//! where they are at run time; captures do not follow other scene changes on their own,
+//! which would re-render the scene six times whenever anything moves.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -26,8 +32,18 @@ use ember_renderer::{
 
 /// Shortest interval between two captures of a probe that keeps moving.
 pub const RECAPTURE_INTERVAL: Duration = Duration::from_millis(300);
-/// Most probe captures per rendered frame (the rest follow on the next frames).
-pub const MAX_CAPTURES_PER_FRAME: usize = 8;
+/// Most probe captures per live frame (the rest follow on the next frames).
+pub const MAX_CAPTURES_PER_FRAME: usize = 1;
+
+/// How [`ProbeCache::update`] schedules captures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// A live view: at most [`MAX_CAPTURES_PER_FRAME`] captures, moving probes throttled
+    /// to one capture per [`RECAPTURE_INTERVAL`].
+    Live,
+    /// An offscreen render (screenshot): every due capture now, unthrottled.
+    Immediate,
+}
 /// Movement below this distance does not trigger a recapture (world units).
 const MOVE_EPSILON: f32 = 1e-3;
 
@@ -66,12 +82,10 @@ pub fn depth_of_field(d: &DepthOfField) -> Option<DepthOfFieldSettings> {
 /// Active post-process volumes as `(priority, entity order key, volume, world matrix)`.
 #[must_use]
 pub fn gather_volumes(world: &World) -> Vec<(i32, u64, PostProcessVolume, Mat4)> {
-    let inactive = world.inactive_entities();
     let mut volumes: Vec<_> = world
         .ecs()
         .query::<(&Uid, &PostProcessVolume, Option<&GlobalTransform>)>()
         .iter()
-        .filter(|(u, _, _)| !inactive.contains(&u.0))
         .map(|(u, v, g)| {
             (
                 v.priority,
@@ -81,6 +95,12 @@ pub fn gather_volumes(world: &World) -> Vec<(i32, u64, PostProcessVolume, Mat4)>
             )
         })
         .collect();
+    // Most scenes have no volume: skip the activation scan for them.
+    if volumes.is_empty() {
+        return volumes;
+    }
+    let inactive = world.inactive_entities();
+    volumes.retain(|(_, id, _, _)| !inactive.contains(&EntityId(*id)));
     volumes.sort_by_key(|(priority, id, _, _)| (*priority, *id));
     volumes
 }
@@ -128,12 +148,10 @@ impl ProbeEntity {
 /// Active reflection probe entities in ascending id order.
 #[must_use]
 pub fn gather_probes(world: &World) -> Vec<ProbeEntity> {
-    let inactive = world.inactive_entities();
     let mut probes: Vec<ProbeEntity> = world
         .ecs()
         .query::<(&Uid, &ReflectionProbe, Option<&GlobalTransform>)>()
         .iter()
-        .filter(|(u, _, _)| !inactive.contains(&u.0))
         .map(|(u, p, g)| ProbeEntity {
             id: u.0,
             probe: *p,
@@ -141,6 +159,12 @@ pub fn gather_probes(world: &World) -> Vec<ProbeEntity> {
         })
         .filter(|p| p.world.is_finite())
         .collect();
+    // Most scenes have no probe: skip the activation scan for them.
+    if probes.is_empty() {
+        return probes;
+    }
+    let inactive = world.inactive_entities();
+    probes.retain(|p| !inactive.contains(&p.id));
     probes.sort_by_key(|p| p.id);
     probes
 }
@@ -167,7 +191,8 @@ pub enum ProbeAction {
 }
 
 /// Decides whether a cached probe at `(position, resolution)` captured at `captured`
-/// must be recaptured for an entity now at `(new_position, new_resolution)`.
+/// must be recaptured for an entity now at `(new_position, new_resolution)`. With
+/// `throttle`, a changed probe captured less than [`RECAPTURE_INTERVAL`] ago waits.
 #[must_use]
 pub fn probe_action(
     cached: Option<(Vec3, u32, Instant)>,
@@ -175,6 +200,7 @@ pub fn probe_action(
     new_resolution: u32,
     now: Instant,
     bake: bool,
+    throttle: bool,
 ) -> ProbeAction {
     let Some((position, resolution, captured)) = cached else {
         return ProbeAction::Capture;
@@ -185,7 +211,7 @@ pub fn probe_action(
     let changed = position.distance(new_position) > MOVE_EPSILON || resolution != new_resolution;
     if !changed {
         ProbeAction::Keep
-    } else if now.duration_since(captured) >= RECAPTURE_INTERVAL {
+    } else if !throttle || now.duration_since(captured) >= RECAPTURE_INTERVAL {
         ProbeAction::Capture
     } else {
         ProbeAction::Wait
@@ -231,6 +257,16 @@ impl ProbeCache {
         self.bake_pending || !self.bake_queue.is_empty()
     }
 
+    /// Where the current capture of probe `id` was taken (`None` before its first
+    /// capture or after a failed one).
+    #[must_use]
+    pub fn capture_position(&self, id: EntityId) -> Option<Vec3> {
+        self.probes
+            .get(&id)
+            .filter(|p| p.handle.is_some())
+            .map(|p| p.position)
+    }
+
     /// Number of probes with a capture.
     #[must_use]
     pub fn captured_count(&self) -> usize {
@@ -260,13 +296,15 @@ impl ProbeCache {
     }
 
     /// Captures what is due (see the module docs) using `frame` (the extracted view; its
-    /// camera only provides the far plane) and fills this frame's probe volumes.
+    /// camera only provides the far plane) and fills this frame's probe volumes. `mode`
+    /// budgets and throttles live views; screenshots capture everything due.
     pub fn update(
         &mut self,
         ctx: &GpuContext,
         renderer: &mut Renderer,
         world: &World,
         frame: &FrameDesc<'_>,
+        mode: CaptureMode,
     ) {
         if self.world_generation != Some(world.generation()) {
             self.world_generation = Some(world.generation());
@@ -292,6 +330,10 @@ impl ProbeCache {
             self.bake_queue
                 .retain(|id| entities.binary_search_by_key(id, |p| p.id).is_ok());
         }
+        let budget = match mode {
+            CaptureMode::Live => MAX_CAPTURES_PER_FRAME,
+            CaptureMode::Immediate => usize::MAX,
+        };
         let mut captures = 0;
         for entity in &entities {
             let position = entity.position();
@@ -303,8 +345,9 @@ impl ProbeCache {
                 resolution,
                 now,
                 self.bake_queue.contains(&entity.id),
+                mode == CaptureMode::Live,
             );
-            if action != ProbeAction::Capture || captures >= MAX_CAPTURES_PER_FRAME {
+            if action != ProbeAction::Capture || captures >= budget {
                 // Over the per-frame budget: first captures and the bake queue continue on
                 // the next frames.
                 continue;
@@ -403,32 +446,37 @@ mod tests {
         let soon = t0 + RECAPTURE_INTERVAL / 3;
         let cached = Some((Vec3::ZERO, 128, t0));
         assert_eq!(
-            probe_action(None, Vec3::ZERO, 128, t0, false),
+            probe_action(None, Vec3::ZERO, 128, t0, false, true),
             ProbeAction::Capture
         );
         assert_eq!(
-            probe_action(cached, Vec3::ZERO, 128, later, false),
+            probe_action(cached, Vec3::ZERO, 128, later, false, true),
             ProbeAction::Keep
         );
         assert_eq!(
-            probe_action(cached, Vec3::ZERO, 128, soon, true),
+            probe_action(cached, Vec3::ZERO, 128, soon, true, true),
             ProbeAction::Capture,
             "a bake always recaptures"
         );
         assert_eq!(
-            probe_action(cached, Vec3::X, 128, soon, false),
+            probe_action(cached, Vec3::X, 128, soon, false, true),
             ProbeAction::Wait
         );
         assert_eq!(
-            probe_action(cached, Vec3::X, 128, later, false),
+            probe_action(cached, Vec3::X, 128, soon, false, false),
+            ProbeAction::Capture,
+            "screenshots are not throttled"
+        );
+        assert_eq!(
+            probe_action(cached, Vec3::X, 128, later, false, true),
             ProbeAction::Capture
         );
         assert_eq!(
-            probe_action(cached, Vec3::ZERO, 64, later, false),
+            probe_action(cached, Vec3::ZERO, 64, later, false, true),
             ProbeAction::Capture
         );
         assert_eq!(
-            probe_action(cached, Vec3::splat(1e-4), 128, later, false),
+            probe_action(cached, Vec3::splat(1e-4), 128, later, false, false),
             ProbeAction::Keep
         );
     }
@@ -458,6 +506,10 @@ mod tests {
                         grading: ColorGradingSettings {
                             saturation: 0.0,
                             ..ColorGradingSettings::default()
+                        },
+                        overrides: render_features::GradingOverrides {
+                            saturation: true,
+                            ..Default::default()
                         },
                         ..PostProcessVolume::default()
                     },

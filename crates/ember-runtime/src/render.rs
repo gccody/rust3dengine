@@ -1266,7 +1266,8 @@ impl SceneRenderer {
         let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
         self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
         let render_settings = render_settings(&settings.environment);
-        self.update_probes(ctx, world, &render_settings, camera, sun);
+        let mode = crate::render_effects::CaptureMode::Live;
+        self.update_probes(ctx, world, &render_settings, camera, sun, mode);
         let camera = graded_camera(world, settings, camera);
         self.lines.extend_from_slice(overlay);
         let now = Instant::now();
@@ -1321,7 +1322,9 @@ impl SceneRenderer {
         );
         self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
         let render_settings = render_settings(&settings.environment);
-        self.update_probes(ctx, world, &render_settings, camera, sun);
+        // Screenshots capture every due probe now: never a stale or missing reflection.
+        let mode = crate::render_effects::CaptureMode::Immediate;
+        self.update_probes(ctx, world, &render_settings, camera, sun, mode);
         let camera = graded_camera(world, settings, camera);
         // Screenshots adapt instantly (no eye-adaptation history).
         let frame = FrameDesc {
@@ -1361,6 +1364,7 @@ impl SceneRenderer {
         settings: &RenderSettings,
         camera: CameraDesc,
         sun: Option<DirectionalLightDesc>,
+        mode: crate::render_effects::CaptureMode,
     ) {
         let frame = FrameDesc {
             sun,
@@ -1372,14 +1376,15 @@ impl SceneRenderer {
             morph_weights: &self.morph_weights,
             ..FrameDesc::new(camera, settings)
         };
-        self.probes.update(ctx, &mut self.renderer, world, &frame);
+        self.probes
+            .update(ctx, &mut self.renderer, world, &frame, mode);
         self.errors.extend(self.probes.take_errors());
     }
 
     /// Recaptures every reflection probe, starting with the next rendered frame (after
-    /// the scene around them changed). At most
-    /// [`crate::render_effects::MAX_CAPTURES_PER_FRAME`] probes are captured per frame, so a
-    /// bake of many probes completes over several frames.
+    /// the scene around them changed). Live frames capture at most
+    /// [`crate::render_effects::MAX_CAPTURES_PER_FRAME`] probe each, so a bake of many
+    /// probes completes over several frames; an offscreen render finishes it at once.
     pub fn bake_reflection_probes(&mut self) {
         self.probes.request_bake();
     }
@@ -1394,6 +1399,12 @@ impl SceneRenderer {
     /// anyway).
     pub fn sync_probe_bakes(&mut self, generation: u64) {
         self.probes.sync_bake_generation(generation);
+    }
+
+    /// Where the current capture of reflection probe entity `id` was taken (`None` before
+    /// its first capture).
+    pub fn reflection_probe_capture_position(&self, id: EntityId) -> Option<Vec3> {
+        self.probes.capture_position(id)
     }
 
     /// Number of reflection probes with a capture.

@@ -10,12 +10,16 @@
 //!
 //! Gradings are edited like any other scene data (undoable, through [`EditorCore::edit`]).
 //! A profile is a small RON file holding one `ColorGradingSettings`, so a look made for
-//! one scene, area or camera can be saved and reused elsewhere.
+//! one scene, area or camera can be saved and reused elsewhere. A post-process volume
+//! blends only the fields it overrides: a preset or profile applied to a volume is a
+//! complete look and overrides every field, a partial grading overrides just the fields it
+//! names (see [`EditorCore::set_grading_fields`]).
 
 use ember_runtime::core::assets::{AssetSource, normalize_path};
 use ember_runtime::core::lookdev::ColorGradingSettings;
 use ember_runtime::core::render_features::{
-    self, GRADING_PROFILE_EXTENSION, GradingPreset, PostProcessVolume, ReflectionProbe,
+    self, GRADING_PROFILE_EXTENSION, GradingOverrides, GradingPreset, MAX_GRADING_PROFILE_BYTES,
+    PostProcessVolume, ReflectionProbe,
 };
 use ember_runtime::core::{Camera, EntityId, World};
 
@@ -59,18 +63,43 @@ impl EditorCore {
         }
     }
 
-    /// Replaces the grading of `target` (one undo step).
+    /// The grading fields `target` overrides: `Some` only for a post-process volume.
+    pub fn grading_overrides(&self, target: GradingTarget) -> Option<GradingOverrides> {
+        let world = match &self.play {
+            Some(p) => &p.sim.state.world,
+            None => &self.world,
+        };
+        match target {
+            GradingTarget::Scene => None,
+            GradingTarget::Entity(id) => world.get::<PostProcessVolume>(id).map(|v| v.overrides),
+        }
+    }
+
+    /// Replaces the grading of `target` with a complete look (one undo step). A
+    /// post-process volume then overrides every field.
     pub fn set_grading(
         &mut self,
         target: GradingTarget,
         grading: ColorGradingSettings,
+    ) -> EditorResult<()> {
+        self.set_grading_fields(target, grading, GradingOverrides::all())
+    }
+
+    /// Replaces the grading of `target` (one undo step). On a post-process volume only
+    /// `fields` are overridden afterwards (its other fields go back to the scene's look);
+    /// the scene and cameras take the whole grading.
+    pub fn set_grading_fields(
+        &mut self,
+        target: GradingTarget,
+        grading: ColorGradingSettings,
+        fields: GradingOverrides,
     ) -> EditorResult<()> {
         self.edit("Color grading", move |world, settings| match target {
             GradingTarget::Scene => {
                 settings.environment.grading = grading;
                 Ok(())
             }
-            GradingTarget::Entity(id) => set_entity_grading(world, id, grading),
+            GradingTarget::Entity(id) => set_entity_grading(world, id, grading, fields),
         })
     }
 
@@ -102,6 +131,14 @@ impl EditorCore {
     /// Loads a profile from project path `path` into `target` (one undo step).
     pub fn load_grading_profile(&mut self, path: &str, target: GradingTarget) -> EditorResult<()> {
         let path = profile_path(path)?;
+        // Refuse oversized files before reading them into memory.
+        if let Some(size) = self.assets.size(&path)
+            && size > MAX_GRADING_PROFILE_BYTES as u64
+        {
+            return Err(invalid(format!(
+                "{path}: the profile is {size} bytes (the limit is {MAX_GRADING_PROFILE_BYTES})"
+            )));
+        }
         let bytes = self
             .assets
             .read(&path)
@@ -155,12 +192,14 @@ fn set_entity_grading(
     world: &mut World,
     id: EntityId,
     grading: ColorGradingSettings,
+    fields: GradingOverrides,
 ) -> EditorResult<()> {
     if !world.contains(id) {
         return Err(invalid(format!("no entity {id}")));
     }
     if let Some(mut v) = world.get_mut::<PostProcessVolume>(id) {
         v.grading = grading;
+        v.overrides = fields;
         return Ok(());
     }
     if let Some(mut c) = world.get_mut::<Camera>(id) {

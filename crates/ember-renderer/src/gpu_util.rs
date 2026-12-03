@@ -9,6 +9,10 @@ pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Fl
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub(crate) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(crate) const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// Depth-of-field tile targets: the near-field circle of confusion per tile, in pixels.
+pub(crate) const DOF_TILE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+/// Edge of a depth-of-field tile in pixels (`DOF_TILE` in `dof.wgsl`).
+pub(crate) const DOF_TILE: u32 = 16;
 /// Tonemapped, sRGB-encoded intermediate image read by FXAA.
 pub(crate) const LDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -30,6 +34,7 @@ pub(crate) mod src {
     pub const MSAA_RESOLVE: &str = include_str!("shaders/msaa_resolve.wgsl");
     pub const IBL_COMMON: &str = include_str!("shaders/ibl_common.wgsl");
     pub const IBL_EQUIRECT: &str = include_str!("shaders/ibl_equirect.wgsl");
+    pub const IBL_FACES: &str = include_str!("shaders/ibl_faces.wgsl");
     pub const IBL_DOWNSAMPLE: &str = include_str!("shaders/ibl_downsample.wgsl");
     pub const IBL_IRRADIANCE: &str = include_str!("shaders/ibl_irradiance.wgsl");
     pub const IBL_PREFILTER: &str = include_str!("shaders/ibl_prefilter.wgsl");

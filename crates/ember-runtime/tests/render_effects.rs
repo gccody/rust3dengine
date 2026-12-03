@@ -1,7 +1,7 @@
 //! GPU tests of the stylised and lens features from scene data to pixels through the
 //! `SceneRenderer`: stylised materials, camera depth of field, reflection probe entities
-//! (captured at load, recaptured on move and on bake, dropped with their entity, bakes of
-//! many probes spread over frames) and
+//! (captured at load, recaptured on move and on bake, dropped with their entity, one
+//! capture per live frame, everything due in screenshots) and
 //! post-process volumes. Skips without a GPU adapter.
 
 use std::sync::OnceLock;
@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 use ember_runtime::core::assets::FsAssetSource;
 use ember_runtime::core::glam::{Vec3, Vec4};
 use ember_runtime::core::render_features::{
-    DepthOfField, GradingPreset, PostProcessVolume, ReflectionProbe, StylizedShading,
+    DepthOfField, GradingOverrides, GradingPreset, PostProcessVolume, ReflectionProbe,
+    StylizedShading,
 };
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{Camera, EntityId, Material, MeshRenderer, Primitive, Transform, World};
@@ -161,51 +162,121 @@ fn probe_entities_capture_at_load_and_follow_their_entity() {
     assert_eq!(back, sky);
 }
 
+/// One live (windowed) frame: `SceneRenderer::render` into a throwaway target.
+fn live_frame(
+    renderer: &mut SceneRenderer,
+    ctx: &GpuContext,
+    world: &World,
+    settings: &SceneSettings,
+) {
+    let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live frame"),
+        size: wgpu::Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let assets = FsAssetSource::new(std::env::temp_dir());
+    renderer.render(
+        ctx,
+        world,
+        settings,
+        &assets,
+        camera(),
+        &[],
+        &[],
+        &[],
+        &view,
+        SIZE,
+        SIZE,
+    );
+}
+
+/// Before the review fixes a live frame captured up to 8 probes (each one a blocking
+/// read-back) and screenshots were throttled like live frames, so a screenshot right
+/// after moving a probe showed its old capture.
 #[test]
-fn bakes_of_many_probes_spread_over_frames_and_finish() {
+fn live_frames_spread_captures_and_screenshots_capture_everything_due() {
     let Some(ctx) = gpu() else {
         return;
     };
     let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
     let settings = settings();
     let mut world = red_room();
-    let count = ember_runtime::render_effects::MAX_CAPTURES_PER_FRAME + 3;
-    for i in 0..count {
-        let probe = world.spawn_named("Probe");
-        world
-            .insert(
-                probe,
-                Transform::from_translation(Vec3::new(i as f32 * 0.5 - 3.0, 0.0, -2.0)),
-            )
-            .unwrap();
-        world
-            .insert(
-                probe,
-                ReflectionProbe {
-                    size: Vec3::splat(2.0),
-                    resolution: 32,
-                    ..ReflectionProbe::default()
-                },
-            )
-            .unwrap();
-    }
+    let count = 3;
+    let probes: Vec<EntityId> = (0..count)
+        .map(|i| {
+            let probe = world.spawn_named("Probe");
+            world
+                .insert(
+                    probe,
+                    Transform::from_translation(Vec3::new(i as f32 * 0.5 - 3.0, 0.0, -2.0)),
+                )
+                .unwrap();
+            world
+                .insert(
+                    probe,
+                    ReflectionProbe {
+                        size: Vec3::splat(2.0),
+                        resolution: 32,
+                        ..ReflectionProbe::default()
+                    },
+                )
+                .unwrap();
+            probe
+        })
+        .collect();
     world.update_global_transforms();
-    // First captures are budgeted per frame too.
-    shoot(&mut renderer, &ctx, &world, &settings, camera());
-    assert_eq!(
-        renderer.reflection_probe_count(),
-        ember_runtime::render_effects::MAX_CAPTURES_PER_FRAME
-    );
-    shoot(&mut renderer, &ctx, &world, &settings, camera());
-    assert_eq!(renderer.reflection_probe_count(), count);
-    // A bake recaptures every probe once, then stops (it never restarts from the first).
+    // Live frames: one capture each.
+    let budget = ember_runtime::render_effects::MAX_CAPTURES_PER_FRAME;
+    assert_eq!(budget, 1);
+    for frame in 1..=count {
+        live_frame(&mut renderer, &ctx, &world, &settings);
+        assert_eq!(renderer.reflection_probe_count(), frame * budget);
+    }
+    // A bake also proceeds one probe per live frame, then stops.
     renderer.bake_reflection_probes();
-    assert!(renderer.reflection_probe_bake_pending());
-    shoot(&mut renderer, &ctx, &world, &settings, camera());
-    assert!(renderer.reflection_probe_bake_pending(), "3 probes left");
+    for _ in 0..count - 1 {
+        live_frame(&mut renderer, &ctx, &world, &settings);
+        assert!(renderer.reflection_probe_bake_pending());
+    }
+    live_frame(&mut renderer, &ctx, &world, &settings);
+    assert!(!renderer.reflection_probe_bake_pending());
+    // A screenshot finishes a whole bake at once.
+    renderer.bake_reflection_probes();
     shoot(&mut renderer, &ctx, &world, &settings, camera());
     assert!(!renderer.reflection_probe_bake_pending());
     assert_eq!(renderer.reflection_probe_count(), count);
+
+    // Move a probe right after its capture: a live frame waits (throttled), a screenshot
+    // recaptures it at once.
+    let moved = probes[0];
+    let before = renderer.reflection_probe_capture_position(moved).unwrap();
+    let target = Vec3::new(1.0, 0.5, -1.0);
+    world
+        .insert(moved, Transform::from_translation(target))
+        .unwrap();
+    world.update_global_transforms();
+    live_frame(&mut renderer, &ctx, &world, &settings);
+    assert_eq!(
+        renderer.reflection_probe_capture_position(moved),
+        Some(before),
+        "live frames throttle a moving probe"
+    );
+    shoot(&mut renderer, &ctx, &world, &settings, camera());
+    assert_eq!(
+        renderer.reflection_probe_capture_position(moved),
+        Some(target),
+        "screenshots never show a stale probe"
+    );
     assert!(renderer.take_errors().is_empty());
 }
 
@@ -320,6 +391,7 @@ fn post_process_volumes_grade_the_view_around_the_camera() {
                 size: Vec3::splat(4.0),
                 blend_distance: 2.0,
                 grading: GradingPreset::Noir.grading(),
+                overrides: GradingOverrides::all(),
                 ..PostProcessVolume::default()
             },
         )

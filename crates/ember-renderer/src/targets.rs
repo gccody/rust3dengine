@@ -6,7 +6,9 @@
 //! that SSAO, the blur, eye adaptation, debug lines and the wireframe overlay read. Without
 //! MSAA those single-sample targets are rendered directly.
 
-use crate::gpu_util::{AO_FORMAT, DEPTH_FORMAT, HDR_FORMAT, LDR_FORMAT, NORMAL_FORMAT};
+use crate::gpu_util::{
+    AO_FORMAT, DEPTH_FORMAT, DOF_TILE, DOF_TILE_FORMAT, HDR_FORMAT, LDR_FORMAT, NORMAL_FORMAT,
+};
 use crate::pipelines::{Pipelines, Samplers};
 use crate::uniforms::bloom_mip_count;
 
@@ -102,10 +104,10 @@ pub(crate) struct Targets {
     /// Tonemapped image (sRGB encoded) consumed by FXAA.
     pub ldr_view: wgpu::TextureView,
     pub fxaa_group: wgpu::BindGroup,
-    /// Depth-of-field output (HDR), read by the tonemap pass when the effect is on.
-    pub dof_view: wgpu::TextureView,
-    pub dof_group: wgpu::BindGroup,
-    /// The resolved scene depth for soft particles (group 3 of the particle pipelines).
+    /// Depth-of-field targets, created the first time a frame uses the effect.
+    pub dof: Option<DofTargets>,
+    /// The scene depth for soft particles (group 3 of the particle pipelines): the
+    /// multisampled depth with MSAA, so the fade can use each pixel's farthest sample.
     pub particle_depth_group: wgpu::BindGroup,
 }
 
@@ -115,7 +117,80 @@ pub(crate) struct TargetBuffers<'a> {
     pub bloom: &'a wgpu::Buffer,
     pub exposure_params: &'a wgpu::Buffer,
     pub exposure_state: &'a wgpu::Buffer,
-    pub dof: &'a wgpu::Buffer,
+}
+
+/// Depth-of-field targets: the HDR output (read by the tonemap pass instead of the scene
+/// color) and two tile-resolution images of the near-field circle of confusion.
+#[derive(Debug)]
+pub(crate) struct DofTargets {
+    pub view: wgpu::TextureView,
+    pub tile_view: wgpu::TextureView,
+    pub dilated_view: wgpu::TextureView,
+    /// Tile pass (reads depth), dilate pass (reads `tile_view`), gather (reads
+    /// `dilated_view`).
+    pub tile_group: wgpu::BindGroup,
+    pub dilate_group: wgpu::BindGroup,
+    pub gather_group: wgpu::BindGroup,
+}
+
+impl DofTargets {
+    /// Targets for `targets`' size, bound to the parameters in `params`.
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        pipelines: &Pipelines,
+        targets: &Targets,
+        params: &wgpu::Buffer,
+    ) -> Self {
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let size = (targets.width, targets.height);
+        let tiles = (size.0.div_ceil(DOF_TILE), size.1.div_ceil(DOF_TILE));
+        let out = view(&target(
+            device,
+            "depth of field target",
+            size,
+            HDR_FORMAT,
+            1,
+            1,
+        ));
+        let tile_view = view(&target(
+            device,
+            "depth of field tiles",
+            tiles,
+            DOF_TILE_FORMAT,
+            1,
+            1,
+        ));
+        let dilated_view = view(&target(
+            device,
+            "depth of field dilated tiles",
+            tiles,
+            DOF_TILE_FORMAT,
+            1,
+            1,
+        ));
+        let group = |label: &str, tiles: &wgpu::TextureView| {
+            bind_group(
+                device,
+                label,
+                &pipelines.dof_layout,
+                &[
+                    wgpu::BindingResource::TextureView(&targets.hdr_view),
+                    wgpu::BindingResource::TextureView(&targets.depth_view),
+                    params.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(tiles),
+                ],
+            )
+        };
+        Self {
+            // The tile pass writes `tile_view`; it binds the dilated image, which it ignores.
+            tile_group: group("depth of field tile bind group", &dilated_view),
+            dilate_group: group("depth of field dilate bind group", &tile_view),
+            gather_group: group("depth of field bind group", &dilated_view),
+            view: out,
+            tile_view,
+            dilated_view,
+        }
+    }
 }
 
 impl Targets {
@@ -260,30 +335,16 @@ impl Targets {
             ],
         );
 
-        let dof_view = view(&target(
-            device,
-            "depth of field target",
-            size,
-            HDR_FORMAT,
-            1,
-            1,
-        ));
-        let dof_group = bind_group(
-            device,
-            "depth of field bind group",
-            &pipelines.dof_layout,
-            &[
-                wgpu::BindingResource::TextureView(&hdr),
-                wgpu::BindingResource::TextureView(&depth),
-                buffers.dof.as_entire_binding(),
-            ],
-        );
+        let (particle_layout, particle_depth) = match &msaa {
+            Some(ms) => (&pipelines.particle_depth_ms_layout, &ms.depth_view),
+            None => (&pipelines.particle_depth_layout, &depth),
+        };
         let particle_depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("particle depth bind group"),
-            layout: &pipelines.particle_depth_layout,
+            layout: particle_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&depth),
+                resource: wgpu::BindingResource::TextureView(particle_depth),
             }],
         });
 
@@ -291,8 +352,7 @@ impl Targets {
             width,
             height,
             samples,
-            dof_view,
-            dof_group,
+            dof: None,
             particle_depth_group,
             depth_view: depth,
             normal_view: normal,

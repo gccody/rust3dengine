@@ -271,7 +271,7 @@ pub(crate) struct DofUniform {
     pub inv_proj: [[f32; 4]; 4],
     /// x: CoC scale (px), y: focus distance, z: max radius (px), w: sample count.
     pub params: [f32; 4],
-    /// x, y: size in pixels, z, w: reciprocals.
+    /// x, y: size in pixels, z: tile size (px), w: tile dilation range (tiles).
     pub screen: [f32; 4],
 }
 

@@ -18,13 +18,13 @@ use super::{
 use crate::color::white_balance_matrix;
 use crate::context::GpuContext;
 use crate::frame::{AlphaMode, DebugView, DrawItem, FrameDesc};
-use crate::gpu_util::LDR_FORMAT;
+use crate::gpu_util::{DOF_TILE, LDR_FORMAT};
 use crate::lights::{LocalLightPlan, LocalShadowConfig, directional_lights, plan_local_lights};
 use crate::math::Frustum;
 use crate::mesh::Aabb;
 use crate::pipelines::OutputPipelines;
 use crate::shadow::{Cascade, CascadeParams, compute_cascades};
-use crate::targets::Targets;
+use crate::targets::{DofTargets, Targets};
 use crate::uniforms::{
     Batch, BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform,
     LineVertex, MAX_HALF, MAX_SSAO_SAMPLES, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
@@ -230,6 +230,7 @@ impl Renderer {
             frame,
             (view.position, forward.normalize_or(Vec3::NEG_Z)),
             &view.frustum,
+            samples,
             !debug.is_data_view(),
         );
         let (depth_line_vertices, line_vertices) = self.upload_lines(ctx, frame, scratch);
@@ -459,7 +460,14 @@ impl Renderer {
                     scratch.transparent.push((distance, sort));
                 } else {
                     scratch.visible.push(sort);
-                    if item.material.stylized.has_outline() {
+                    // Outlines: closed meshes only (an open mesh's hull shows through it),
+                    // opaque materials only (the hull has no alpha test), and not in the
+                    // data debug views.
+                    if item.material.stylized.has_outline()
+                        && mesh.closed
+                        && item.material.alpha_mode == AlphaMode::Opaque
+                        && !frame.debug_view.is_data_view()
+                    {
                         // The hull only needs the outline pipelines' culling and winding.
                         scratch.outlines.push(SortItem {
                             double_sided: false,
@@ -966,7 +974,9 @@ impl Renderer {
     /// Uploads the depth-of-field parameters. Returns whether the effect runs this frame:
     /// enabled by the camera (or the settings when the camera has none), a perspective
     /// view, a shaded debug view and a blur radius of at least half a pixel.
-    fn upload_dof(&self, ctx: &GpuContext, frame: &FrameDesc<'_>, view: &FrameCamera) -> bool {
+    /// Uploads the depth-of-field parameters; returns whether the effect runs this frame
+    /// (creating its targets the first time it does).
+    fn upload_dof(&mut self, ctx: &GpuContext, frame: &FrameDesc<'_>, view: &FrameCamera) -> bool {
         let dof = frame
             .camera
             .depth_of_field
@@ -984,12 +994,23 @@ impl Renderer {
             screen: [
                 view.width as f32,
                 view.height as f32,
-                1.0 / view.width as f32,
-                1.0 / view.height as f32,
+                DOF_TILE as f32,
+                (max / DOF_TILE as f32).ceil() + 1.0,
             ],
         };
         ctx.queue
             .write_buffer(&self.dof_buffer, 0, bytemuck::bytes_of(&uniform));
+        if let Some(targets) = self.targets.as_mut()
+            && targets.dof.is_none()
+        {
+            targets.dof = Some(DofTargets::new(
+                &ctx.device,
+                &self.pipelines,
+                targets,
+                &self.dof_buffer,
+            ));
+            self.tonemap_dof_group = None;
+        }
         true
     }
 
@@ -1005,8 +1026,16 @@ impl Renderer {
         self.encode_shadows(encoder, plan, scratch);
         self.encode_prepass(encoder, plan, scratch, targets);
         self.encode_ssao(encoder, plan, targets);
-        self.encode_forward(encoder, plan, scratch, targets);
-        if plan.debug != DebugView::Overdraw && self.has_particle_draws() {
+        let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
+        self.encode_forward(encoder, plan, scratch, targets, particles);
+        // With MSAA the hulls are only in the multisampled depth: resolve it again so soft
+        // particles, depth of field, lines and the wireframe see the outlines.
+        if let Some(ms) = &targets.msaa
+            && !plan.outline_batches.is_empty()
+        {
+            Self::encode_depth_resolve(&self.pipelines.resolve, encoder, targets, ms);
+        }
+        if particles {
             self.encode_particles(encoder, targets);
         }
         if plan.auto_exposure {
@@ -1019,13 +1048,28 @@ impl Renderer {
             pass.dispatch_workgroups(1, 1, 1);
         }
         self.encode_bloom(encoder, plan, targets);
-        if plan.dof_active {
+        if let (true, Some(dof)) = (plan.dof_active, &targets.dof) {
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            fullscreen_pass(
+                encoder,
+                "depth of field tiles",
+                &dof.tile_view,
+                Some((&self.pipelines.dof_tile, &dof.tile_group)),
+                clear,
+            );
+            fullscreen_pass(
+                encoder,
+                "depth of field tile dilation",
+                &dof.dilated_view,
+                Some((&self.pipelines.dof_dilate, &dof.dilate_group)),
+                clear,
+            );
             fullscreen_pass(
                 encoder,
                 "depth of field pass",
-                &targets.dof_view,
-                Some((&self.pipelines.dof, &targets.dof_group)),
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                &dof.view,
+                Some((&self.pipelines.dof, &dof.gather_group)),
+                clear,
             );
         }
         self.encode_output(encoder, plan, targets, target);
@@ -1038,19 +1082,37 @@ impl Renderer {
             .lighting_group
             .as_ref()
             .expect("lighting group created");
+        // With MSAA: into the multisampled color, depth tested per sample against the
+        // multisampled depth (so silhouettes in front of particles stay anti-aliased),
+        // resolving the color at the end. The soft fade samples that depth too (each
+        // pixel's farthest sample); the attachment is read-only, which allows it.
+        let (color_view, resolve_target, depth_view, store) = match &targets.msaa {
+            Some(ms) => (
+                &ms.hdr_view,
+                Some(&targets.hdr_view),
+                &ms.depth_view,
+                wgpu::StoreOp::Discard,
+            ),
+            None => (
+                &targets.hdr_view,
+                None,
+                &targets.depth_view,
+                wgpu::StoreOp::Store,
+            ),
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("particle pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.hdr_view,
+                view: color_view,
                 depth_slice: None,
-                resolve_target: None,
+                resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
+                    store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &targets.depth_view,
+                view: depth_view,
                 depth_ops: None,
                 stencil_ops: None,
             }),
@@ -1191,7 +1253,19 @@ impl Renderer {
             }
         }
         if let Some(ms) = &targets.msaa {
-            // Nearest-sample resolve of depth and normals for SSAO, lines and wireframe.
+            Self::encode_depth_resolve(&self.pipelines.resolve, encoder, targets, ms);
+        }
+    }
+
+    /// Nearest-sample resolve of the multisampled depth and normals into the single-sample
+    /// targets read by SSAO, soft particles, depth of field, lines and the wireframe.
+    fn encode_depth_resolve(
+        pipeline: &wgpu::RenderPipeline,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &Targets,
+        ms: &crate::targets::MsaaTargets,
+    ) {
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("msaa depth/normal resolve"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1215,7 +1289,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipelines.resolve);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &ms.resolve_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -1256,6 +1330,7 @@ impl Renderer {
         plan: &FramePlan,
         scratch: &Scratch,
         targets: &Targets,
+        particles: bool,
     ) {
         let lighting_group = self
             .lighting_group
@@ -1268,17 +1343,32 @@ impl Renderer {
         } else {
             plan.clear_color
         };
-        let (color_view, resolve_target, depth_view, store) = match &targets.msaa {
-            Some(ms) => (
-                &ms.hdr_view,
-                Some(&targets.hdr_view),
-                &ms.depth_view,
-                wgpu::StoreOp::Discard,
-            ),
+        // With MSAA the color resolves here unless the particle pass follows (it draws into
+        // the multisampled color and resolves it); the multisampled depth is kept when the
+        // particles or the post-outline depth resolve read it.
+        let (color_view, resolve_target, depth_view, color_store, depth_store) = match &targets.msaa
+        {
+            Some(ms) => {
+                let keep = |b: bool| {
+                    if b {
+                        wgpu::StoreOp::Store
+                    } else {
+                        wgpu::StoreOp::Discard
+                    }
+                };
+                (
+                    &ms.hdr_view,
+                    (!particles).then_some(&targets.hdr_view),
+                    &ms.depth_view,
+                    keep(particles),
+                    keep(particles || !plan.outline_batches.is_empty()),
+                )
+            }
             None => (
                 &targets.hdr_view,
                 None,
                 &targets.depth_view,
+                wgpu::StoreOp::Store,
                 wgpu::StoreOp::Store,
             ),
         };
@@ -1295,14 +1385,14 @@ impl Renderer {
                         b: f64::from(clear.z),
                         a: 1.0,
                     }),
-                    store,
+                    store: color_store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store,
+                    store: depth_store,
                 }),
                 stencil_ops: None,
             }),
