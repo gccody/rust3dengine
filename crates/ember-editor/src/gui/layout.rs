@@ -77,6 +77,9 @@ impl TabViewer for Tabs<'_> {
     }
 
     fn ui(&mut self, u: &mut Ui, tab: &mut Tab) {
+        // Remember where the panel was drawn (an undocked panel is its own
+        // window): presses there hand the keyboard to it.
+        super::focus::record_panel(self.ui, u.layer_id(), tab);
         // Lay panels out within what is visible: the dock can hand a tab a
         // region wider than its clip rect, and content would then run off
         // the right edge (and keep the panel wide on later frames).
@@ -268,6 +271,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.separator();
             commands::menu_item(m, Command::Save, core, ui);
             commands::menu_item(m, Command::SaveAs, core, ui);
+            commands::menu_item(m, Command::CloseTab, core, ui);
             m.separator();
             commands::menu_item(m, Command::NewScript, core, ui);
             m.separator();
@@ -392,6 +396,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.menu_button("Play", |m| {
             for c in [
                 Command::PlayToggle,
+                Command::Stop,
                 Command::PlayFromHere,
                 Command::Pause,
                 Command::Step,
@@ -430,17 +435,10 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             });
         });
         m.menu_button("Help", |m| {
-            for (label, file) in [
-                ("Getting Started tutorial", "getting-started.md"),
-                ("Scripting API reference", "scripting-api.md"),
-                ("Spark language reference", "spark/spec.md"),
-                ("Editor automation (JSON-RPC)", "rpc.md"),
-            ] {
+            commands::menu_item(m, Command::GettingStarted, core, ui);
+            for (label, page) in super::doc_viewer::HELP_PAGES.iter().skip(1) {
                 if m.button(format!("{}  {label}", icons::BOOK_OPEN)).clicked() {
-                    match commands::open_doc(file) {
-                        Ok(()) => ui.status(format!("Opened {label}")),
-                        Err(e) => ui.error(e),
-                    }
+                    super::doc_viewer::open(ui, page);
                     m.close();
                 }
             }
@@ -476,10 +474,15 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 core.project_dir.display(),
                 core.scene_path
             ));
-            if widgets::icon_button(m, icons::MAGNIFYING_GLASS, "Command palette (Ctrl+K)")
-                .clicked()
-            {
-                ui.palette = Some(Default::default());
+            let keys = Command::Palette.shortcut_text(m.ctx());
+            let tip = if keys.is_empty() {
+                "Command palette".to_string()
+            } else {
+                format!("Command palette ({keys})")
+            };
+            if widgets::icon_button(m, icons::MAGNIFYING_GLASS, &tip).clicked() {
+                let ctx = m.ctx().clone();
+                commands::run(Command::Palette, &ctx, core, ui);
             }
         });
     });
@@ -495,10 +498,30 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .inner_margin(egui::Margin::symmetric(4, 1))
         .show(m, |m| {
             m.horizontal(|m| {
+                let keys = |c: Command| {
+                    let k = c.shortcut_text(&ctx);
+                    if k.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({k})")
+                    }
+                };
                 let (icon, color, tip) = if playing {
-                    (icons::STOP, PALETTE.error, "Stop (Ctrl+P / F5)")
+                    (
+                        icons::STOP,
+                        PALETTE.error,
+                        format!("Stop{}", keys(Command::PlayToggle))
+                            + &match Command::Stop.shortcut_text(&ctx) {
+                                k if k.is_empty() => String::new(),
+                                k => format!(" · {k} also stops"),
+                            },
+                    )
                 } else {
-                    (icons::PLAY, PALETTE.success, "Play (Ctrl+P / F5)")
+                    (
+                        icons::PLAY,
+                        PALETTE.success,
+                        format!("Play{}", keys(Command::PlayToggle)),
+                    )
                 };
                 let b = egui::Button::new(RichText::new(icon).size(16.0).color(color))
                     .min_size(egui::vec2(32.0, 24.0))
@@ -507,11 +530,11 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let tip = if can_play {
                     tip
                 } else {
-                    "Return to the scene to play (you are editing a prefab)"
+                    "Return to the scene to play (you are editing a prefab)".to_string()
                 };
                 if m.add_enabled(can_play, b)
-                    .on_hover_text(tip)
-                    .on_disabled_hover_text(tip)
+                    .on_hover_text(&tip)
+                    .on_disabled_hover_text(&tip)
                     .clicked()
                 {
                     commands::run(Command::PlayToggle, &ctx, core, ui);
@@ -525,7 +548,7 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     .min_size(egui::vec2(32.0, 24.0))
                     .selected(paused);
                 if m.add_enabled(playing, b)
-                    .on_hover_text("Pause / resume (Ctrl+Shift+P)")
+                    .on_hover_text(format!("Pause / resume{}", keys(Command::Pause)))
                     .clicked()
                 {
                     commands::run(Command::Pause, &ctx, core, ui);
@@ -533,7 +556,7 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let b = egui::Button::new(RichText::new(icons::SKIP_FORWARD).size(16.0))
                     .min_size(egui::vec2(32.0, 24.0));
                 if m.add_enabled(playing, b)
-                    .on_hover_text("Step one frame (Ctrl+Alt+P / F10)")
+                    .on_hover_text(format!("Step one frame{}", keys(Command::Step)))
                     .clicked()
                 {
                     commands::run(Command::Step, &ctx, core, ui);
@@ -543,42 +566,86 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
 }
 
+/// The status bar's hint line, with the effective keys.
+pub fn status_hint(ctx: &egui::Context, core: &EditorCore, ui: &UiState) -> String {
+    let map = super::keymap::current(ctx);
+    let key = |c: Command| map.primary_text(ctx, c);
+    let join =
+        |parts: Vec<Option<String>>| parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    if core.is_playing() {
+        if ui.game_input {
+            "Game has the keyboard and mouse · Shift+Esc to release".into()
+        } else {
+            join(vec![
+                Some("Playing · click the Scene view to control the game".into()),
+                key(Command::Stop).map(|k| format!("{k} to stop")),
+            ])
+        }
+    } else {
+        let tools: Vec<String> = [Command::ToolMove, Command::ToolRotate, Command::ToolScale]
+            .into_iter()
+            .filter_map(key)
+            .collect();
+        join(vec![
+            Some("Right-drag: look + WASD fly · Middle-drag: pan · Wheel: zoom".into()),
+            key(Command::Frame).map(|k| format!("{k}: frame")),
+            (tools.len() == 3).then(|| format!("{}: move/rotate/scale", tools.join("/"))),
+            key(Command::Palette).map(|k| format!("{k}: commands")),
+        ])
+    }
+}
+
 fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
     u.horizontal(|u| {
         match &ui.status {
             Some((msg, err, at)) if at.elapsed().as_secs() < 6 => {
-                let (icon, color) = if *err { (icons::WARNING_CIRCLE, PALETTE.error) } else { (icons::CHECK, PALETTE.text) };
+                let (icon, color) = if *err {
+                    (icons::WARNING_CIRCLE, PALETTE.error)
+                } else {
+                    (icons::CHECK, PALETTE.text)
+                };
                 u.label(RichText::new(format!("{icon}  {msg}")).color(color).small());
             }
             _ => {
-                let hint = if core.is_playing() {
-                    if ui.game_input {
-                        "Game has the keyboard and mouse · Shift+Esc to release"
-                    } else {
-                        "Playing · click the Scene view to control the game · Ctrl+P to stop"
-                    }
-                } else {
-                    "Right-drag: look + WASD fly · Middle-drag: pan · Wheel: zoom · F: frame · W/E/R: move/rotate/scale · Ctrl+K: commands"
-                };
+                let hint = status_hint(u.ctx(), core, ui);
                 u.label(RichText::new(hint).small().color(PALETTE.text_faint));
             }
         }
         u.with_layout(Layout::right_to_left(Align::Center), |u| {
             if let Some(p) = &core.play {
                 u.label(
-                    RichText::new(format!("frame {}  ·  {:.1}s{}", p.sim.state.time.frame, p.sim.state.time.elapsed, if p.sim.is_debug_paused() { "  ·  stopped in the debugger" } else if p.paused { "  ·  paused" } else { "" }))
-                        .small()
-                        .monospace()
-                        .color(PALETTE.accent),
+                    RichText::new(format!(
+                        "frame {}  ·  {:.1}s{}",
+                        p.sim.state.time.frame,
+                        p.sim.state.time.elapsed,
+                        if p.sim.is_debug_paused() {
+                            "  ·  stopped in the debugger"
+                        } else if p.paused {
+                            "  ·  paused"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .small()
+                    .monospace()
+                    .color(PALETTE.accent),
                 );
                 u.separator();
             }
             let n = core.selection.len();
             if n > 0 {
-                u.label(RichText::new(format!("{n} selected")).small().color(PALETTE.text_dim));
+                u.label(
+                    RichText::new(format!("{n} selected"))
+                        .small()
+                        .color(PALETTE.text_dim),
+                );
                 u.separator();
             }
-            u.label(RichText::new(format!("{} entities", core.active_world().len())).small().color(PALETTE.text_faint));
+            u.label(
+                RichText::new(format!("{} entities", core.active_world().len()))
+                    .small()
+                    .color(PALETTE.text_faint),
+            );
         });
     });
 }
@@ -623,6 +690,11 @@ fn toasts(ctx: &egui::Context, ui: &mut UiState) {
 pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Thumbnails) {
     let ctx = root.ctx().clone();
     ui.screen = ctx.content_rect().size();
+    // Every menu, tooltip and shortcut reads the user's keymap.
+    let keymap = ui.keymap.get(&ui.prefs.keymap);
+    super::keymap::install(&ctx, keymap);
+    // Hand the keyboard to the panel pressed in (before panels draw).
+    super::focus::begin_frame(&ctx, ui);
     debugger::frame_update(core, ui);
     // Keep the project file list fresh even when the Assets tab is hidden
     // (pickers and the palette use it).
@@ -664,6 +736,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
                 .show_inside(u, &mut tabs);
         });
     ui.dock = dock;
+    super::focus::end_dock(ui);
     ui.apply_tab_requests();
 
     assets::drag_preview(&ctx, ui);
@@ -682,6 +755,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     {
         ui.hierarchy.dragging = None;
     }
+    super::doc_viewer::show(&ctx, ui);
     dialogs::show(&ctx, core, ui);
     dialogs::palette(&ctx, core, ui);
     toasts(&ctx, ui);

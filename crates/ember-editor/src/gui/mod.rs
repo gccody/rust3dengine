@@ -11,19 +11,29 @@ pub mod completion;
 pub mod console;
 pub mod debugger;
 pub mod dialogs;
+pub mod doc_viewer;
 pub mod export_dialog;
+pub mod external_editor;
 pub mod field_hints;
 pub mod find;
+pub mod focus;
+#[cfg(test)]
+mod harness;
 pub mod hierarchy;
 pub mod icons;
+#[cfg(test)]
+mod input_tests;
 pub mod inspector;
 pub mod inspector_vfx;
+pub mod keymap;
+pub mod keymap_ui;
 pub mod launcher;
 pub mod layout;
 pub mod level_tools;
 pub mod nav_tools;
 pub mod palette;
 pub mod prefab_ui;
+pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
 pub mod script_editor;
@@ -148,39 +158,178 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
-fn prefs_path() -> Option<PathBuf> {
+/// The editor preferences file (`None` without a config directory).
+pub fn prefs_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("editor_prefs.json"))
 }
 
-/// Loads preferences (defaults when missing or unreadable).
-pub fn load_prefs(path: Option<&Path>) -> Prefs {
-    let mut p: Prefs = path
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .filter(|t| t.len() < 1024 * 1024)
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    p.sanitize();
-    p
+/// Largest preferences file read.
+const MAX_PREFS_BYTES: usize = 1024 * 1024;
+
+/// Do two JSON values say the same thing? Numbers compare by value at the
+/// precision preferences keep (`f32`): a hand-written `2` and the saved
+/// `2.0` are equal, and so are `0.1` and its `f32` round trip.
+fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            x.as_f64().map(|v| v as f32) == y.as_f64().map(|v| v as f32)
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same_json(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| same_json(v, w)))
+        }
+        _ => a == b,
+    }
 }
 
-/// Writes a file atomically (temp file + rename) so a crash never leaves a
-/// truncated settings file.
+/// Reads preferences leniently, setting by setting: a value this version
+/// cannot read falls back to its default and every other setting is kept
+/// (one bad keymap entry must not reset the recent projects and the UI
+/// scale). Returns the preferences and what could not be kept as written
+/// (unreadable or unknown settings, values replaced or clamped): saving
+/// would lose those, so the caller backs the file up first.
+pub fn parse_prefs(text: &str) -> (Prefs, Vec<String>) {
+    use serde_json::Value;
+    let file = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(m)) => m,
+        Ok(_) => {
+            return (
+                Prefs::default(),
+                vec!["the file is not a JSON object".into()],
+            );
+        }
+        Err(e) => {
+            return (
+                Prefs::default(),
+                vec![format!("the file is not valid JSON ({e})")],
+            );
+        }
+    };
+    let mut problems = Vec::new();
+    let mut merged = match serde_json::to_value(Prefs::default()) {
+        Ok(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    for (key, value) in &file {
+        if !merged.contains_key(key) {
+            problems.push(format!("unknown setting `{key}`"));
+            continue;
+        }
+        let mut trial = merged.clone();
+        trial.insert(key.clone(), value.clone());
+        match serde_json::from_value::<Prefs>(Value::Object(trial.clone())) {
+            Ok(_) => merged = trial,
+            Err(e) => problems.push(format!("`{key}` is unreadable ({e})")),
+        }
+    }
+    let mut prefs: Prefs = serde_json::from_value(Value::Object(merged)).unwrap_or_default();
+    prefs.sanitize();
+    // Values the lenient readers or the sanitizer replaced (an unknown
+    // keymap preset, a clamped scale) would also be lost on save.
+    if let Ok(Value::Object(now)) = serde_json::to_value(&prefs) {
+        for (key, value) in &file {
+            let reported = problems.iter().any(|p| p.contains(&format!("`{key}`")));
+            if !reported && now.get(key).is_some_and(|v| !same_json(v, value)) {
+                problems.push(format!(
+                    "`{key}` was replaced by a value this version accepts"
+                ));
+            }
+        }
+    }
+    (prefs, problems)
+}
+
+/// Where a preferences file that could not be read as written is kept.
+pub fn prefs_backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+/// Loads preferences (defaults when the file is missing). A file that
+/// cannot be read as written is copied to [`prefs_backup_path`] first, so
+/// the next save never destroys settings this version did not understand;
+/// when even that fails, the preferences are marked unsaveable.
+pub fn load_prefs(path: Option<&Path>) -> Prefs {
+    let Some(path) = path else {
+        return Prefs::default();
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Prefs::default(),
+        Err(e) => {
+            log::warn!(
+                "cannot read editor preferences {}: {e}; they will not be saved this session",
+                path.display()
+            );
+            return Prefs {
+                save_blocked: true,
+                ..Prefs::default()
+            };
+        }
+    };
+    let (mut prefs, problems) = if bytes.len() > MAX_PREFS_BYTES {
+        (Prefs::default(), vec!["the file is too large".to_string()])
+    } else {
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => parse_prefs(text),
+            Err(_) => (Prefs::default(), vec!["the file is not UTF-8 text".into()]),
+        }
+    };
+    if !problems.is_empty() {
+        let backup = prefs_backup_path(path);
+        match write_atomic(&backup, &bytes) {
+            Ok(()) => log::warn!(
+                "editor preferences {}: {}. The original file was kept as {}.",
+                path.display(),
+                problems.join("; "),
+                backup.display()
+            ),
+            Err(e) => {
+                log::warn!(
+                    "editor preferences {}: {}. Cannot keep a copy ({e}), so they will not be saved this session.",
+                    path.display(),
+                    problems.join("; ")
+                );
+                prefs.save_blocked = true;
+            }
+        }
+    }
+    prefs
+}
+
+/// Writes a file atomically ([`ember_runtime::core::fsutil::atomic_write`]:
+/// temp file, fsync, rename) after creating its folder, so a crash never
+/// leaves a truncated settings file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    ember_runtime::core::fsutil::atomic_write(path, bytes)
 }
 
 fn save_prefs(prefs: &Prefs) {
+    if prefs.save_blocked {
+        return;
+    }
     if let Some(p) = prefs_path()
-        && let Ok(text) = serde_json::to_string_pretty(prefs)
-        && let Err(e) = write_atomic(&p, text.as_bytes())
+        && let Err(e) = store_prefs(&p, prefs)
     {
         log::warn!("cannot save editor preferences to {}: {e}", p.display());
     }
+}
+
+/// Writes preferences to `path` atomically.
+pub fn store_prefs(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(prefs).map_err(std::io::Error::other)?;
+    write_atomic(path, text.as_bytes())
 }
 
 fn session_path(project: &Path) -> PathBuf {
@@ -809,6 +958,13 @@ impl App {
                 save_prefs(&self.ui.prefs);
             }
         }
+        // Choices made on purpose (shortcuts, the external editor) are
+        // written right away rather than with the periodic save.
+        if self.ui.prefs_save_now {
+            self.ui.prefs_save_now = false;
+            self.ui.prefs_dirty = false;
+            save_prefs(&self.ui.prefs);
+        }
         self.egui_ctx.set_zoom_factor(self.ui.prefs.ui_scale);
 
         // Bounds of the primary selection for the resize tool.
@@ -1237,6 +1393,63 @@ mod tests {
         assert_eq!(prefs.camera_speed, 2.0);
         std::fs::write(&p, "not json").unwrap();
         assert_eq!(load_prefs(Some(&p)), Prefs::default());
+        // The unreadable file was kept.
+        assert_eq!(
+            std::fs::read_to_string(prefs_backup_path(&p)).unwrap(),
+            "not json"
+        );
+    }
+
+    #[test]
+    fn one_bad_value_keeps_every_other_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("editor_prefs.json");
+        let text = r#"{
+            "ui_scale": 1.5,
+            "recent_projects": ["/a", "/b"],
+            "invert_y": "yes please",
+            "keymap": {"preset": "godot", "overrides": {"frame": "F6"}},
+            "from_a_newer_editor": 1
+        }"#;
+        std::fs::write(&p, text).unwrap();
+        let prefs = load_prefs(Some(&p));
+        assert_eq!(prefs.ui_scale, 1.5);
+        assert_eq!(prefs.recent_projects.len(), 2);
+        assert!(!prefs.invert_y, "unreadable value: default");
+        assert_eq!(prefs.keymap.preset, keymap::KeymapPreset::Godot);
+        assert_eq!(prefs.keymap.overrides["frame"], vec!["F6".to_string()]);
+        assert!(!prefs.save_blocked);
+        // Saving would drop the unreadable and unknown values: the file
+        // was copied before anything can overwrite it.
+        assert_eq!(
+            std::fs::read_to_string(prefs_backup_path(&p)).unwrap(),
+            text
+        );
+        let (_, problems) = parse_prefs(text);
+        assert!(
+            problems.iter().any(|m| m.contains("invert_y")),
+            "{problems:?}"
+        );
+        assert!(problems.iter().any(|m| m.contains("from_a_newer_editor")));
+        // An unknown preset name is reported (saving would replace it).
+        let (prefs, problems) = parse_prefs(r#"{"keymap":{"preset":"Blender"}}"#);
+        assert_eq!(prefs.keymap.preset, keymap::KeymapPreset::Ember);
+        assert!(
+            problems.iter().any(|m| m.contains("keymap")),
+            "{problems:?}"
+        );
+        // A file this version wrote itself loads without problems.
+        let mut mine = Prefs {
+            camera_speed: 2.0,
+            ..Prefs::default()
+        };
+        mine.touch_recent(dir.path());
+        let text = serde_json::to_string_pretty(&mine).unwrap();
+        assert_eq!(parse_prefs(&text), (mine, Vec::new()));
+        assert!(
+            parse_prefs(r#"{"camera_speed": 2}"#).1.is_empty(),
+            "2 == 2.0"
+        );
     }
 
     #[test]
@@ -1246,7 +1459,15 @@ mod tests {
         write_atomic(&p, b"one").unwrap();
         write_atomic(&p, b"two").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
-        assert!(!p.with_extension("tmp").exists());
+        let names: Vec<_> = std::fs::read_dir(p.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("c.json")],
+            "no temp left"
+        );
     }
 
     #[test]

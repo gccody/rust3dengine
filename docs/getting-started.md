@@ -41,13 +41,38 @@ game, as in the launcher.)
 | **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line. **Collapse** shows an error reported by many entities once, with a count; expand it to see (and select) the entities. |
 | **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. |
 
-In a script, **Ctrl+F** finds and **Ctrl+H** replaces; typing `.` after a
-value lists what that value has (`len` on arrays, `get` on maps, the fields
-of your structs, …).
+In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the
+tab; typing `.` after a value lists what that value has (`len` on arrays,
+`get` on maps, the fields of your structs, …). In the suggestion list
+**Tab** always takes the highlighted entry; **Enter** takes it when you have
+typed the start of a longer name (`ret` → `return`) or picked it with the
+arrow keys, and is a plain new line when the word is already complete.
+Prefer VS Code, Rider or another editor? **File → Preferences → External
+script editor** opens scripts there instead (double-click in Assets, console
+errors, the inspector's script button).
 
 Every command is in the menus and in the command palette (**Ctrl+K**), which
 also finds files, entities and components to add to the selection.
-**Help → Keyboard Shortcuts** lists all shortcuts.
+**Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
+click a key to record a new one, **+** adds a second key, and a key that
+another command already uses asks before it moves. Presets make the editor
+feel like **Unity** (Ctrl+P plays) or **Godot** (F5 plays, F8 stops); each
+preset keeps its own changes, so trying another one loses nothing. Your
+changes are saved with your preferences and every menu shows the keys you
+chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be
+recorded (they run whatever is bound to them, Copy, Cut and Paste by
+default); the hierarchy's arrow keys and the script editor's Ctrl+Space and
+Ctrl+/ are fixed. The **Help** menu also opens this tutorial and the other guides in a
+documentation window inside the editor.
+
+The panel you last clicked owns the keyboard, and an undocked panel is no
+different. Scene commands — Select All, Delete, Duplicate, the W/E/R/T
+tools, F to frame, H to hide — work while the Scene view or the Hierarchy
+has it (or the mouse is over them), so a stray Ctrl+A after clicking next
+to an inspector field, or inside a window floating over the scene, cannot
+select the whole scene. When
+Select All did select everything, the inspector says so in a yellow banner,
+because an edit then changes every entity.
 
 ## 3. Make the player ball
 
@@ -58,9 +83,10 @@ also finds files, entities and components to add to the selection.
 2. In the hierarchy press **F2** and rename it to `Player`.
 3. In the inspector, in the header, type `player` into **+ add tag** and press
    Enter. Tags let scripts recognise objects.
-4. Press **Play** (or **Ctrl+P** / **F5**). The ball drops onto the floor.
-   Press **Play** again (it shows a stop square while playing) to stop —
-   everything goes back to how it was.
+4. Press **Play** (or **Ctrl+P** / **F5**, which also work while you type in
+   a script). The ball drops onto the floor. Press **Play** again (it shows
+   a stop square while playing) or **Shift+F5** to stop — everything goes
+   back to how it was.
 
 ## 4. Make it move with a script
 
@@ -75,7 +101,8 @@ also finds files, entities and components to add to the selection.
 4. In the inspector, scroll to **Rigid Body** and tick **Lock rotation** so
    the ball slides instead of tumbling (untick it later for a rolling ball).
 5. Press **Play**, then **click the Scene view** so the game receives the
-   keyboard. Move with **W A S D**, jump with **Space**. Press
+   keyboard (that click also reaches the game, so it can press a menu
+   button right away). Move with **W A S D**, jump with **Space**. Press
    **Shift+Esc** to give the mouse and keyboard back to the editor.
 
 Change `speed` in the inspector while playing — the change applies

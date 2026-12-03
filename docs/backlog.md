@@ -39,6 +39,24 @@ file.
   the navmesh fill overlay is drawn without depth and tints walls in front
   of it (the outline lines are depth-tested).
 
+## Editor input (round-5 follow-ups)
+
+* Editor preferences (keymap, external script editor, recent projects) are
+  GUI-only: RPC cannot read or change them (they are per-user settings, not
+  project state, like the other preferences).
+* The documentation window renders a Markdown subset: headings, paragraphs,
+  lists, code blocks, quotes, tables and links; images are not drawn (they
+  appear as a link to the image file).
+* The external script editor is a command template with presets; installed
+  editors are not detected, and the editor does not learn when the external
+  program saves (the file watcher reloads clean script tabs).
+* Debug Pause takes its key from a running game even when it is a plain
+  letter (only the debugger's keys reach the editor while the game has the
+  input); the shortcut editor does not warn about binding it to one.
+* A running editor saves its whole preferences file, so a recent project
+  removed in another editor's launcher comes back when the first editor
+  saves (the launcher itself now writes only the recent list).
+
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:

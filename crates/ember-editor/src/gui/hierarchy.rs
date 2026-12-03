@@ -14,7 +14,7 @@ use ember_runtime::core::{
     MeshSource, ParticleEmitter, PointLight, Primitive, RigidBody, Script, World,
 };
 
-use super::commands::{self, create_menu};
+use super::commands::{self, Command, create_menu};
 use super::icons;
 use super::inspector::entity_label;
 use super::state::{Dialog, UiState};
@@ -239,7 +239,6 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 
     let mut drop_target: Option<Drop> = None;
-    let mut clicked_row = false;
     let dragging = ui.hierarchy.dragging.clone();
     let reveal_id = if ui.hierarchy.reveal {
         ui.hierarchy.reveal = false;
@@ -269,7 +268,6 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         for i in range {
             let Some(row) = rows.get(i) else { break };
             let r = draw_row(u, core, ui, row, &rows, &edit_ids, dragging.as_deref());
-            clicked_row |= r.clicked;
             if r.drop.is_some() {
                 drop_target = r.drop;
             }
@@ -291,7 +289,6 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if rest.clicked() {
         core.selection.clear();
-        ui.hierarchy.focused = true;
     }
     rest.context_menu(|m| create_menu(m, core, ui, None));
 
@@ -336,16 +333,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         ui.dragging_asset = None;
     }
 
-    if clicked_row {
-        ui.hierarchy.focused = true;
-    }
-    if ui.hierarchy.focused && u.ctx().memory(|m| m.focused().is_none()) && ui.renaming.is_none() {
+    // Arrow keys work while the hierarchy owns the keyboard (it was the
+    // last panel clicked; see `focus`).
+    if super::focus::has_keyboard(ui, &super::state::Tab::Hierarchy)
+        && u.ctx().memory(|m| m.focused().is_none())
+        && ui.renaming.is_none()
+    {
         keyboard(u, core, ui, &rows);
     }
 }
 
 struct RowResult {
-    clicked: bool,
     drop: Option<Drop>,
 }
 
@@ -358,10 +356,7 @@ fn draw_row(
     edit_ids: &std::collections::HashSet<EntityId>,
     dragging: Option<&[EntityId]>,
 ) -> RowResult {
-    let mut out = RowResult {
-        clicked: false,
-        drop: None,
-    };
+    let mut out = RowResult { drop: None };
     let id = row.id;
     let (rect, resp) = u.allocate_exact_size(
         egui::vec2(u.available_width(), ROW_H),
@@ -576,7 +571,6 @@ fn draw_row(
 
     // Selection.
     if resp.clicked() && !caret_clicked && !eye_clicked && !renaming_this {
-        out.clicked = true;
         let (ctrl, shift) = u.input(|i| (i.modifiers.command, i.modifiers.shift));
         if shift {
             let anchor = ui
@@ -788,36 +782,34 @@ pub fn apply_drop(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], tar
 pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: EntityId) {
     let many = core.selection.len() > 1;
     let sel_roots = core.selection.roots(core.active_world());
+    let ctx = m.ctx().clone();
     if !many
-        && m.button(format!("{}  Rename        F2", icons::PENCIL_SIMPLE))
+        && m.add(Command::Rename.button(&ctx, format!("{}  Rename", icons::PENCIL_SIMPLE)))
             .clicked()
     {
         ui.renaming = Some((id, core.active_world().name(id)));
         m.close();
     }
-    if m.button(format!("{}  Frame        F", icons::FRAME_CORNERS))
+    if m.add(Command::Frame.button(&ctx, format!("{}  Frame", icons::FRAME_CORNERS)))
         .clicked()
     {
         ui.actions.push(super::state::Action::FrameSelection);
         m.close();
     }
     m.separator();
-    if m.button(format!("{}  Copy        Ctrl+C", icons::COPY))
+    if m.add(Command::Copy.button(&ctx, format!("{}  Copy", icons::COPY)))
         .clicked()
     {
         commands::copy_selection(core, ui, m.ctx());
         m.close();
     }
-    if m.button(format!(
-        "{}  Paste as child        Ctrl+Shift+V",
-        icons::CLIPBOARD
-    ))
-    .clicked()
+    if m.add(Command::PasteAsChild.button(&ctx, format!("{}  Paste as child", icons::CLIPBOARD)))
+        .clicked()
     {
         commands::paste(core, ui, m.ctx(), Some(id));
         m.close();
     }
-    if m.button(format!("{}  Duplicate        Ctrl+D", icons::COPY))
+    if m.add(Command::Duplicate.button(&ctx, format!("{}  Duplicate", icons::COPY)))
         .clicked()
     {
         commands::duplicate_selection(core, ui);
@@ -943,14 +935,14 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
 }
 
 fn keyboard(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rows: &[Row]) {
-    let (up, down, left, right, f2, h) = u.input(|i| {
+    // F2 (Rename) and H (Hide / Show Selection) are keymap commands; the
+    // arrows are fixed navigation keys (see `keymap::FIXED_KEYS`).
+    let (up, down, left, right) = u.input(|i| {
         (
             i.key_pressed(egui::Key::ArrowUp),
             i.key_pressed(egui::Key::ArrowDown),
             i.key_pressed(egui::Key::ArrowLeft),
             i.key_pressed(egui::Key::ArrowRight),
-            i.key_pressed(egui::Key::F2),
-            i.key_pressed(egui::Key::H) && !i.modifiers.any(),
         )
     });
     let current = core
@@ -995,19 +987,6 @@ fn keyboard(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rows: &[Row]) {
         }
         if right && row.has_children && !row.expanded {
             ui.hierarchy.collapsed.remove(&row.id);
-        }
-        if f2 {
-            ui.renaming = Some((row.id, core.active_world().name(row.id)));
-        }
-        if h {
-            let vis = core
-                .active_world()
-                .get::<MeshRenderer>(row.id)
-                .map(|m| m.visible);
-            if let Some(v) = vis {
-                let ids = core.selection.ids().to_vec();
-                commands::set_visible(core, ui, &ids, !v);
-            }
         }
     }
 }

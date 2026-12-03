@@ -145,7 +145,7 @@ pub fn active_script(ui: &mut UiState) -> Option<String> {
 pub fn request_find(ui: &mut UiState, request: FindRequest) {
     match active_script(ui).and_then(|p| ui.scripts.get_mut(&p)) {
         Some(doc) => doc.find_request = Some(request),
-        None => ui.status("Open a script to search in it (Ctrl+Shift+F searches every script)"),
+        None => ui.status("Open a script to search in it (Find in Files in the command palette searches every script)"),
     }
 }
 

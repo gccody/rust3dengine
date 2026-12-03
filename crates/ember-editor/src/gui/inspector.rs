@@ -337,15 +337,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     .on_hover_text("Entity id (stable; scripts and the API refer to entities by id)");
             });
             if !others.is_empty() {
-                u.label(
-                    RichText::new(format!(
-                        "{}  {} entities selected — edits apply to all of them that have the component.",
-                        icons::STACK,
-                        selected.len()
-                    ))
-                    .color(PALETTE.accent)
-                    .small(),
-                );
+                super::focus::multi_edit_banner(u, core, ui);
             }
             // Tags as chips.
             u.horizontal_wrapped(|u| {
@@ -634,7 +626,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     for a in actions {
         match a {
-            InspectorAction::OpenScript(p) => super::script_editor::open(core, ui, &p),
+            InspectorAction::OpenScript(p) => {
+                super::external_editor::open_script(core, ui, &p, None)
+            }
             InspectorAction::NewScript => {
                 ui.dialog = Some(Dialog::NewScript {
                     name: commands::script_name_for(&core.active_world().name(id)),

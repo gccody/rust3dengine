@@ -4,7 +4,7 @@ use egui::{Align2, Color32, Key, RichText, Ui};
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::{EntityId, Script, Transform};
 
-use super::commands::{self, Command};
+use super::commands;
 use super::icons;
 use super::state::{Dialog, PendingAction, UiState};
 use super::theme::PALETTE;
@@ -394,7 +394,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     if let Some(id) = attach_to {
                         commands::attach_script(core, ui, id, &path);
                     }
-                    super::script_editor::open(core, ui, &path);
+                    super::external_editor::open_script(core, ui, &path, None);
                 }
             } else {
                 ui.dialog = Some(Dialog::NewScript {
@@ -664,7 +664,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             if let Some((p, l, c)) = open {
                 ui.dialog = None;
                 if l > 0 {
-                    super::script_editor::open_at(core, ui, &p, Some((l, c)));
+                    super::external_editor::open_script(core, ui, &p, Some((l, c)));
                 }
             } else if cancel || esc {
                 ui.dialog = None;
@@ -674,115 +674,87 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
         Dialog::Preferences => {
-            let (ok, esc) = modal(ctx, "prefs", "Preferences", icons::GEAR, 440.0, |u| {
-                let mut c = false;
-                u.label(RichText::new("Interface").color(PALETTE.text_dim));
-                c |= widgets::row(u, "UI scale", |u| {
-                    u.add(egui::Slider::new(&mut ui.prefs.ui_scale, 0.6..=2.5).step_by(0.05))
-                        .changed()
+            let max_h = (ui.screen.y * 0.7).max(240.0);
+            let (ok, esc) = modal(ctx, "prefs", "Preferences", icons::GEAR, 480.0, |u| {
+                egui::ScrollArea::vertical().max_height(max_h).show(u, |u| {
+                    let mut c = false;
+                    u.label(RichText::new("Interface").color(PALETTE.text_dim));
+                    c |= widgets::row(u, "UI scale", |u| {
+                        u.add(egui::Slider::new(&mut ui.prefs.ui_scale, 0.6..=2.5).step_by(0.05))
+                            .changed()
+                    });
+                    c |= widgets::bool_row(
+                        u,
+                        "Clear console on play",
+                        &mut ui.prefs.clear_console_on_play,
+                    );
+                    u.add_space(6.0);
+                    u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
+                    c |= widgets::f32_row(
+                        u,
+                        "Fly speed",
+                        &mut ui.prefs.camera_speed,
+                        0.05,
+                        0.05..=50.0,
+                    );
+                    c |= widgets::f32_row(
+                        u,
+                        "Look sensitivity",
+                        &mut ui.prefs.look_sensitivity,
+                        0.05,
+                        0.1..=5.0,
+                    );
+                    c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
+                    u.add_space(6.0);
+                    u.label(RichText::new("Snapping").color(PALETTE.text_dim));
+                    c |= widgets::f32_row(
+                        u,
+                        "Move step",
+                        &mut ui.prefs.snap_translate,
+                        0.01,
+                        0.001..=1000.0,
+                    );
+                    c |= widgets::f32_row(
+                        u,
+                        "Rotate step (°)",
+                        &mut ui.prefs.snap_rotate,
+                        0.5,
+                        0.1..=180.0,
+                    );
+                    c |= widgets::f32_row(
+                        u,
+                        "Scale step",
+                        &mut ui.prefs.snap_scale,
+                        0.01,
+                        0.001..=100.0,
+                    );
+                    u.add_space(6.0);
+                    if super::keymap_ui::prefs_section(u, ui) {
+                        ui.prefs_save_now = true;
+                        c = true;
+                    }
+                    u.add_space(6.0);
+                    // Not sanitized while typing (an emptied command field would
+                    // snap back); saved when the window closes.
+                    if super::external_editor::prefs_section(u, ui) {
+                        ui.prefs_dirty = true;
+                    }
+                    if c {
+                        ui.prefs.sanitize();
+                        ui.prefs_dirty = true;
+                    }
                 });
-                c |= widgets::bool_row(
-                    u,
-                    "Clear console on play",
-                    &mut ui.prefs.clear_console_on_play,
-                );
-                u.add_space(6.0);
-                u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
-                c |= widgets::f32_row(
-                    u,
-                    "Fly speed",
-                    &mut ui.prefs.camera_speed,
-                    0.05,
-                    0.05..=50.0,
-                );
-                c |= widgets::f32_row(
-                    u,
-                    "Look sensitivity",
-                    &mut ui.prefs.look_sensitivity,
-                    0.05,
-                    0.1..=5.0,
-                );
-                c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
-                u.add_space(6.0);
-                u.label(RichText::new("Snapping").color(PALETTE.text_dim));
-                c |= widgets::f32_row(
-                    u,
-                    "Move step",
-                    &mut ui.prefs.snap_translate,
-                    0.01,
-                    0.001..=1000.0,
-                );
-                c |= widgets::f32_row(
-                    u,
-                    "Rotate step (°)",
-                    &mut ui.prefs.snap_rotate,
-                    0.5,
-                    0.1..=180.0,
-                );
-                c |= widgets::f32_row(
-                    u,
-                    "Scale step",
-                    &mut ui.prefs.snap_scale,
-                    0.01,
-                    0.001..=100.0,
-                );
-                if c {
-                    ui.prefs.sanitize();
-                    ui.prefs_dirty = true;
-                }
                 u.add_space(10.0);
                 button_row(u, |u| widgets::primary_button(u, "Done").clicked()).inner
             });
             if ok || esc {
-                ui.dialog = None;
+                if ui.dialog == Some(Dialog::Preferences) {
+                    ui.dialog = None;
+                }
+                ui.prefs_save_now |= ui.prefs_dirty;
             }
         }
-        Dialog::Shortcuts => {
-            let (done, esc) = modal(
-                ctx,
-                "shortcuts",
-                "Keyboard Shortcuts",
-                icons::KEYBOARD,
-                520.0,
-                |u| {
-                    egui::ScrollArea::vertical().max_height(ui.screen.y * 0.6).show(u, |u| {
-                    egui::Grid::new("shortcut_grid").num_columns(2).striped(true).spacing([24.0, 6.0]).show(u, |u| {
-                        for &c in Command::ALL {
-                            let s = c.shortcut_text(u.ctx());
-                            if s.is_empty() {
-                                continue;
-                            }
-                            u.label(format!("{}  {}", c.icon(), c.label()));
-                            u.label(RichText::new(s).monospace().color(PALETTE.accent));
-                            u.end_row();
-                        }
-                        for (k, v) in [
-                            ("Right mouse + drag", "Look around (WASD / Q E to fly, Shift faster, scroll = speed)"),
-                            ("Middle mouse + drag", "Pan"),
-                            ("Alt + left drag", "Orbit around the focus"),
-                            ("Mouse wheel", "Zoom"),
-                            ("Double-click (hierarchy)", "Frame the entity"),
-                            ("Ctrl / Shift + click", "Add to selection"),
-                            ("Left drag on empty space", "Box select"),
-                            ("Hold Ctrl while dragging", "Snap"),
-                            ("F5", "Play / stop"),
-                            ("Shift + Esc", "Release the mouse from the game"),
-                            ("Ctrl + F (script)", "Find in file"),
-                        ] {
-                            u.label(v);
-                            u.label(RichText::new(k).monospace().color(PALETTE.accent));
-                            u.end_row();
-                        }
-                    });
-                });
-                    u.add_space(8.0);
-                    button_row(u, |u| widgets::primary_button(u, "Close").clicked()).inner
-                },
-            );
-            if done || esc {
-                ui.dialog = None;
-            }
-        }
+        Dialog::Shortcuts => super::keymap_ui::dialog(ctx, ui),
         Dialog::About => {
             let (done, esc) = modal(ctx, "about", "About Ember", icons::FIRE, 380.0, |u| {
                 u.label(format!("Ember Editor {}", env!("CARGO_PKG_VERSION")));

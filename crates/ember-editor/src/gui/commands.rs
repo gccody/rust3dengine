@@ -53,6 +53,8 @@ pub enum Command {
     Deselect,
     /// Rename the primary selection.
     Rename,
+    /// Hide or show the selected entities' meshes.
+    ToggleVisibility,
     /// Frame the selection.
     Frame,
     /// Group the selection under a new empty entity.
@@ -75,6 +77,8 @@ pub enum Command {
     ToggleMaximize,
     /// Toggle play mode.
     PlayToggle,
+    /// Stop play mode.
+    Stop,
     /// Pause / resume.
     Pause,
     /// Advance one frame.
@@ -152,6 +156,10 @@ pub enum Command {
     DebugToggleBreakpoint,
     /// Show the Debug panel.
     ShowDebug,
+    /// Close the active script tab (asking about unsaved edits).
+    CloseTab,
+    /// Open the Getting Started tutorial in the documentation viewer.
+    GettingStarted,
     /// Find in the active script.
     Find,
     /// Find and replace in the active script.
@@ -182,6 +190,7 @@ impl Command {
         Command::SelectAll,
         Command::Deselect,
         Command::Rename,
+        Command::ToggleVisibility,
         Command::Frame,
         Command::Group,
         Command::AlignX,
@@ -197,6 +206,7 @@ impl Command {
         Command::DebugPause,
         Command::DebugToggleBreakpoint,
         Command::PlayToggle,
+        Command::Stop,
         Command::PlayFromHere,
         Command::ToggleMaximize,
         Command::Pause,
@@ -229,9 +239,11 @@ impl Command {
         Command::Replace,
         Command::FindInFiles,
         Command::FindUsages,
+        Command::CloseTab,
         Command::ResetLayout,
         Command::Preferences,
         Command::Shortcuts,
+        Command::GettingStarted,
         Command::Palette,
         Command::Quit,
     ];
@@ -256,6 +268,7 @@ impl Command {
             Command::SelectAll => "Select All",
             Command::Deselect => "Deselect",
             Command::Rename => "Rename",
+            Command::ToggleVisibility => "Hide / Show Selection",
             Command::Frame => "Frame Selection",
             Command::Group => "Group Selection",
             Command::AlignX => "Align X to Active",
@@ -267,6 +280,7 @@ impl Command {
             Command::PlayFromHere => "Play From Here",
             Command::ToggleMaximize => "Maximize Scene View",
             Command::PlayToggle => "Play / Stop",
+            Command::Stop => "Stop Playing",
             Command::Pause => "Pause / Resume",
             Command::Step => "Step One Frame",
             Command::ToolMove => "Move Tool",
@@ -309,6 +323,8 @@ impl Command {
             Command::Replace => "Replace in Script…",
             Command::FindInFiles => "Find in Files…",
             Command::FindUsages => "Find Usages of Selected Asset",
+            Command::CloseTab => "Close Script Tab",
+            Command::GettingStarted => "Getting Started Tutorial",
         }
     }
 
@@ -329,6 +345,7 @@ impl Command {
             Command::SelectAll => icons::SELECTION_ALL,
             Command::Deselect => icons::SELECTION,
             Command::Rename => icons::PENCIL_SIMPLE,
+            Command::ToggleVisibility => icons::EYE_SLASH,
             Command::Frame => icons::FRAME_CORNERS,
             Command::Group => icons::FOLDER_SIMPLE,
             Command::AlignX | Command::AlignY | Command::AlignZ => icons::ARROWS_LEFT_RIGHT,
@@ -337,6 +354,7 @@ impl Command {
             Command::PlayFromHere => icons::PERSON_SIMPLE_RUN,
             Command::ToggleMaximize => icons::CORNERS_OUT,
             Command::PlayToggle => icons::PLAY,
+            Command::Stop => icons::STOP,
             Command::Pause => icons::PAUSE,
             Command::Step => icons::SKIP_FORWARD,
             Command::ToolMove => icons::ARROWS_OUT_CARDINAL,
@@ -376,6 +394,8 @@ impl Command {
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
             Command::Replace => icons::ARROWS_LEFT_RIGHT,
             Command::FindUsages => icons::LINK,
+            Command::CloseTab => icons::X,
+            Command::GettingStarted => icons::BOOK_OPEN,
         }
     }
 
@@ -405,12 +425,14 @@ impl Command {
             Command::SelectAll => k(c, Key::A),
             Command::Deselect => k(n, Key::Escape),
             Command::Rename => k(n, Key::F2),
+            Command::ToggleVisibility => k(n, Key::H),
             Command::Frame => k(n, Key::F),
             Command::Group => k(c, Key::G),
             Command::DropToFloor => k(n, Key::End),
             Command::ToggleMaximize => k(Modifiers::SHIFT, Key::Space),
             Command::PlayFromHere => k(Modifiers::COMMAND | Modifiers::SHIFT, Key::F5),
             Command::PlayToggle => k(c, Key::P),
+            Command::Stop => k(Modifiers::SHIFT, Key::F5),
             Command::Pause => k(cs, Key::P),
             Command::Step => k(Modifiers::COMMAND | Modifiers::ALT, Key::P),
             Command::ToolMove => k(n, Key::W),
@@ -428,6 +450,7 @@ impl Command {
             Command::Find => k(c, Key::F),
             Command::Replace => k(c, Key::H),
             Command::FindInFiles => k(cs, Key::F),
+            Command::CloseTab => k(c, Key::W),
             _ => None,
         }
     }
@@ -453,17 +476,70 @@ impl Command {
         }
     }
 
-    /// Shortcut text for menus.
+    /// Text of the command's effective bindings for menus and tooltips
+    /// (`"Ctrl+P, F5"`; empty when unbound). Reads the keymap installed in
+    /// `ctx` (see [`super::keymap`]), so remapped keys show everywhere.
     pub fn shortcut_text(self, ctx: &egui::Context) -> String {
-        match self.shortcut() {
-            Some(s) => ctx.format_shortcut(&s),
-            None => String::new(),
+        super::keymap::current(ctx).text(ctx, self)
+    }
+
+    /// `text` followed by the command's keys in brackets (`"Save (Ctrl+S)"`),
+    /// or just `text` when the command is unbound: for tooltips of buttons
+    /// that run the command.
+    pub fn tip(self, ctx: &egui::Context, text: &str) -> String {
+        let keys = self.shortcut_text(ctx);
+        if keys.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{text} ({keys})")
         }
     }
 
-    /// Single-key shortcuts must not fire while typing or flying.
-    fn is_plain_key(self) -> bool {
-        self.shortcut().is_some_and(|s| s.modifiers.is_none())
+    /// A menu button with `text` showing the command's effective keys on
+    /// the right (for menus that run the command their own way).
+    pub fn button(
+        self,
+        ctx: &egui::Context,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Button<'static> {
+        egui::Button::new(text).shortcut_text(self.shortcut_text(ctx))
+    }
+
+    /// Where the command's keyboard shortcuts work (see [`CommandScope`]).
+    pub fn scope(self) -> CommandScope {
+        match self {
+            Command::Copy
+            | Command::Cut
+            | Command::Paste
+            | Command::PasteAsChild
+            | Command::Duplicate
+            | Command::DuplicateArray
+            | Command::Delete
+            | Command::SelectAll
+            | Command::Deselect
+            | Command::Rename
+            | Command::ToggleVisibility
+            | Command::Frame
+            | Command::Group
+            | Command::AlignX
+            | Command::AlignY
+            | Command::AlignZ
+            | Command::DistributeX
+            | Command::DistributeZ
+            | Command::DropToFloor
+            | Command::ToolMove
+            | Command::ToolRotate
+            | Command::ToolScale
+            | Command::ToolResize
+            | Command::ToggleSpace
+            | Command::ToggleSnap
+            | Command::SnapStepHalve
+            | Command::SnapStepDouble
+            | Command::ToggleSurfaceSnap
+            | Command::UiNativeSize
+            | Command::UiAnchorPreset(..) => CommandScope::Scene,
+            _ => CommandScope::Global,
+        }
     }
 
     /// Debugger commands: their function keys also work while a text field
@@ -501,10 +577,12 @@ impl Command {
             | Command::DistributeX
             | Command::DistributeZ => core.selection.len() > 1 && !playing,
             Command::Rename => core.selection.len() == 1,
+            Command::ToggleVisibility => !playing && has_sel,
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
             Command::NewScene => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
+            Command::Stop => playing,
             Command::DebugContinue
             | Command::DebugStepOver
             | Command::DebugStepInto
@@ -574,10 +652,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::Duplicate => duplicate_selection(core, ui),
         Command::Delete => delete_selection(core, ui),
-        Command::SelectAll => {
-            let ids = core.active_world().entities();
-            core.selection.set_many(ids);
-        }
+        Command::SelectAll => super::focus::select_all(core, ui),
         Command::Deselect => core.selection.clear(),
         Command::Rename => {
             if let Some(id) = core.selection.primary() {
@@ -586,6 +661,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 super::hierarchy::reveal(core.active_world(), ui, id);
             }
         }
+        Command::ToggleVisibility => toggle_visibility(core, ui),
         Command::Frame => ui.actions.push(Action::FrameSelection),
         Command::Group => group_selection(core, ui),
         Command::AlignX => align_selection(core, ui, Align::X),
@@ -597,6 +673,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::PlayFromHere => play_from_here(core, ui),
         Command::ToggleMaximize => ui.toggle_maximize(),
         Command::PlayToggle => toggle_play(core, ui),
+        Command::Stop => stop_play(core, ui),
         Command::Pause => {
             let paused = core.play.as_ref().is_some_and(|p| p.paused);
             let _ = core.set_paused(!paused);
@@ -669,6 +746,31 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             Some(path) => super::search_panel::show_usages(core, ui, &path),
             None => ui.status("Select an asset in the Assets panel first"),
         },
+        Command::CloseTab => match active_script(ui) {
+            Some(path) => super::script_editor::request_close(ui, &path),
+            None => ui.status("No script tab is active"),
+        },
+        Command::GettingStarted => super::doc_viewer::open(ui, "getting-started.md"),
+    }
+}
+
+/// Where a command's keyboard shortcuts work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandScope {
+    /// From every panel (Save, Undo, Play, the palette).
+    Global,
+    /// Acts on the scene selection or the viewport: only while the Scene
+    /// view or the Hierarchy owns the keyboard or is under the pointer
+    /// (see [`super::focus`]), so a key pressed in the inspector never
+    /// changes the scene.
+    Scene,
+}
+
+/// The script of the active tab in the focused dock leaf.
+pub fn active_script(ui: &mut UiState) -> Option<String> {
+    match ui.dock.find_active_focused() {
+        Some((_, Tab::Script(p))) => Some(p.clone()),
+        _ => None,
     }
 }
 
@@ -683,10 +785,15 @@ pub fn menu_item(m: &mut Ui, cmd: Command, core: &mut EditorCore, ui: &mut UiSta
     }
 }
 
-/// Handles global keyboard shortcuts. `text_focus` disables plain-key and
-/// editing shortcuts while a text field has focus; `code_focus` means the
-/// focused widget is the script editor (which handles its own Ctrl+S, undo
-/// and clipboard).
+/// Handles the keyboard shortcuts of every command, with the effective
+/// keymap (see [`super::keymap`]):
+///
+/// * While a text field has focus, plain keys and text-editing chords
+///   (Ctrl+A/C/V/X/Z, …) belong to the field; function keys of global
+///   commands still work (F5 plays from the script editor).
+/// * Scene commands only run while the Scene view or the Hierarchy owns
+///   the keyboard or is under the pointer ([`super::focus`]).
+/// * Flying the camera (right mouse held) keeps the plain keys for WASD.
 pub fn handle_shortcuts(
     ctx: &egui::Context,
     core: &mut EditorCore,
@@ -700,57 +807,99 @@ pub fn handle_shortcuts(
     // reach the editor.
     let game = ui.game_input;
     let text_focus = ctx.memory(|m| m.focused().is_some());
+    let scene_ok = super::focus::scene_keys_active(ctx, ui);
+    let keymap = super::keymap::current(ctx);
     let mut fire = Vec::new();
+    let mut refused: Option<(Command, KeyboardShortcut)> = None;
     ctx.input_mut(|i| {
-        for (cmd, shortcut, alternate) in shortcut_order() {
+        for (cmd, shortcut, _) in keymap.match_order() {
             if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
                 continue;
             }
-            let blocked_by_text = !cmd.is_debug()
-                && text_focus
-                && (cmd.is_plain_key()
-                    || matches!(
-                        cmd,
-                        Command::Undo
-                            | Command::Redo
-                            | Command::Copy
-                            | Command::Cut
-                            | Command::Paste
-                            | Command::PasteAsChild
-                            | Command::SelectAll
-                            | Command::Duplicate
-                            | Command::DuplicateArray
-                            | Command::ToggleMaximize
-                    ));
-            if blocked_by_text || (flying && cmd.is_plain_key()) {
+            if (text_focus && blocked_by_text(cmd, &shortcut))
+                || (flying && shortcut.modifiers.is_none())
+            {
                 continue;
             }
-            if alternate && text_focus && shortcut.modifiers.is_none() {
+            if cmd.scope() == CommandScope::Scene && !scene_ok {
+                // Swallow the key so nothing else acts on it, and explain
+                // chords (a stray letter needs no message).
+                if super::keymap::consume_exact(i, &shortcut)
+                    && (!shortcut.modifiers.is_none() || cmd == Command::Delete)
+                {
+                    refused = Some((cmd, shortcut));
+                }
                 continue;
             }
-            if i.consume_shortcut(&shortcut) && !fire.contains(&cmd) {
+            if super::keymap::consume_exact(i, &shortcut) && !fire.contains(&cmd) {
                 fire.push(cmd);
             }
         }
-        // The windowing layer turns Ctrl+C / Ctrl+X into clipboard events
-        // instead of key presses; outside text fields they are the editor's
-        // Copy / Cut.
-        if !text_focus && !game {
-            for cmd in clipboard_commands(&i.events) {
+        // The windowing layer turns Ctrl+C / Ctrl+X / Ctrl+V into clipboard
+        // events instead of key presses; outside text fields they run what
+        // the keymap binds to those chords (nothing when unbound).
+        if !text_focus {
+            for (cmd, op) in clipboard_commands(&i.events, &keymap) {
+                if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
+                    continue;
+                }
+                if cmd.scope() == CommandScope::Scene && !scene_ok {
+                    refused = Some((cmd, op.chords()[0]));
+                    continue;
+                }
                 if !fire.contains(&cmd) {
                     fire.push(cmd);
                 }
             }
         }
     });
+    if let Some((cmd, shortcut)) = refused {
+        ui.status(format!(
+            "{} ({}) works in the Scene view or the Hierarchy; the {} has the keyboard. Click the scene or the hierarchy first.",
+            cmd.label(),
+            ctx.format_shortcut(&shortcut),
+            super::focus::scope_name(ui)
+        ));
+    }
     for cmd in fire {
         run(cmd, ctx, core, ui);
     }
 }
 
+/// Does a focused text field own this key? Plain keys and the text-editing
+/// chords do; function keys of global commands (F5, F1, …) type nothing and
+/// stay the editor's, and a chord bound to Close Script Tab (Ctrl+W)
+/// closes the tab from its code.
+pub fn blocked_by_text(cmd: Command, shortcut: &KeyboardShortcut) -> bool {
+    if cmd.scope() == CommandScope::Global
+        && super::keymap::is_function_key(shortcut.logical_key)
+        && !shortcut.modifiers.command
+    {
+        return false;
+    }
+    if cmd == Command::CloseTab && !shortcut.modifiers.is_none() {
+        return false;
+    }
+    shortcut.modifiers.is_none()
+        || matches!(
+            cmd,
+            Command::Undo
+                | Command::Redo
+                | Command::Copy
+                | Command::Cut
+                | Command::Paste
+                | Command::PasteAsChild
+                | Command::SelectAll
+                | Command::Duplicate
+                | Command::DuplicateArray
+                | Command::ToggleMaximize
+        )
+}
+
 /// Runs the shortcuts that text fields would otherwise swallow, before the
-/// panels are drawn: egui's text widgets treat Ctrl+H as Backspace, which
-/// would delete a character instead of opening Replace.
+/// panels are drawn: egui's text widgets treat Ctrl+H as Backspace and
+/// Ctrl+W as "delete word", which would edit the script instead of opening
+/// Replace or closing the tab. The user's keymap decides the keys.
 pub fn intercept_text_shortcuts(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
     if ui.game_input || ui.dialog.is_some() || ui.palette.is_some() {
         return;
@@ -766,72 +915,48 @@ pub fn intercept_text_shortcuts(ctx: &egui::Context, core: &mut EditorCore, ui: 
     if !in_script {
         return;
     }
-    let cmd = Command::Replace;
-    if let Some(s) = cmd.shortcut()
-        && ctx.input_mut(|i| i.consume_shortcut(&s))
-    {
-        run(cmd, ctx, core, ui);
+    let keymap = super::keymap::current(ctx);
+    for cmd in [Command::Replace, Command::CloseTab] {
+        // Exact modifiers (Ctrl+Shift+W is not Ctrl+W), and the text-field
+        // rule: a plain key bound here types into the script instead.
+        let hit = keymap
+            .bindings(cmd)
+            .iter()
+            .filter(|s| !blocked_by_text(cmd, s))
+            .any(|s| ctx.input_mut(|i| super::keymap::consume_exact(i, s)));
+        if hit && cmd.enabled(core) {
+            run(cmd, ctx, core, ui);
+        }
     }
 }
 
 // ---------------------------------------------------------------- helpers
 
-/// Every shortcut of every command (`true`: an alternate one) in the order
-/// they are matched: shortcuts with more modifiers first. egui matches a
-/// shortcut while extra Shift/Alt are held, so Ctrl+D would otherwise
-/// swallow Ctrl+Shift+D (Ctrl+S Ctrl+Shift+S, Ctrl+Z Ctrl+Shift+Z).
+/// Every default binding of every command (`true`: not its first one) in
+/// the order they are matched (see [`super::keymap::Keymap::match_order`]).
 pub fn shortcut_order() -> Vec<(Command, KeyboardShortcut, bool)> {
-    let mut order: Vec<(Command, KeyboardShortcut, bool)> = Vec::new();
-    for &cmd in Command::ALL {
-        if let Some(s) = cmd.shortcut() {
-            order.push((cmd, s, false));
-        }
-        for &(m, k) in cmd.alt_shortcuts() {
-            order.push((cmd, KeyboardShortcut::new(m, k), true));
-        }
-    }
-    // A stable sort keeps the palette order among equals.
-    order.sort_by_key(|(_, s, _)| {
-        let m = s.modifiers;
-        std::cmp::Reverse(
-            u8::from(m.command || m.ctrl || m.mac_cmd) + u8::from(m.shift) + u8::from(m.alt),
-        )
-    });
-    order
+    super::keymap::Keymap::default().match_order()
 }
 
-/// Editor commands for the clipboard events of a frame (`Copy`, `Cut`).
-pub fn clipboard_commands(events: &[egui::Event]) -> Vec<Command> {
-    let mut out = Vec::new();
+/// Editor commands for the clipboard events of a frame (`Copy`, `Cut`,
+/// `Paste`): the commands the keymap binds to the chords that produce them
+/// (by default Copy, Cut and Paste; nothing when the user unbound them).
+pub fn clipboard_commands(
+    events: &[egui::Event],
+    keymap: &super::keymap::Keymap,
+) -> Vec<(Command, super::keymap::ClipboardOp)> {
+    let mut out: Vec<(Command, super::keymap::ClipboardOp)> = Vec::new();
     for e in events {
-        let cmd = match e {
-            egui::Event::Copy => Command::Copy,
-            egui::Event::Cut => Command::Cut,
-            _ => continue,
+        let Some(op) = super::keymap::ClipboardOp::of_event(e) else {
+            continue;
         };
-        if !out.contains(&cmd) {
-            out.push(cmd);
+        if let Some(cmd) = keymap.clipboard_command(op)
+            && !out.iter().any(|(c, _)| *c == cmd)
+        {
+            out.push((cmd, op));
         }
     }
     out
-}
-
-/// Opens a documentation page: the local copy next to the editor when one
-/// exists (development builds and packaged editors ship `docs/`), else the
-/// online version.
-pub fn open_doc(file: &str) -> Result<(), String> {
-    let local = std::env::current_exe().ok().and_then(|exe| {
-        exe.ancestors()
-            .skip(1)
-            .take(5)
-            .map(|d| d.join("docs").join(file))
-            .find(|p| p.is_file())
-    });
-    let target = match local {
-        Some(p) => p.display().to_string(),
-        None => format!("https://github.com/gccody/rust3dengine/blob/main/docs/{file}"),
-    };
-    open_external(&target)
 }
 
 /// Opens a file, folder or URL with the desktop's default application.
@@ -1003,9 +1128,7 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
 /// Starts or stops play mode. Starting with script errors asks first.
 pub fn toggle_play(core: &mut EditorCore, ui: &mut UiState) {
     if core.is_playing() {
-        core.stop_play();
-        ui.game_input = false;
-        ui.status("Stopped");
+        stop_play(core, ui);
         return;
     }
     // Only scripts the scene actually uses can break play mode.
@@ -1033,6 +1156,16 @@ pub fn toggle_play(core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     start_play(core, ui);
+}
+
+/// Leaves play mode (the scene returns to its edited state).
+pub fn stop_play(core: &mut EditorCore, ui: &mut UiState) {
+    if !core.is_playing() {
+        return;
+    }
+    core.stop_play();
+    ui.game_input = false;
+    ui.status("Stopped");
 }
 
 /// Enters play mode unconditionally.
@@ -1133,6 +1266,22 @@ pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
     if let Some(g) = ui.report(r, |_| "Grouped".into()) {
         core.selection.set(Some(g));
         ui.renaming = Some((g, "Group".into()));
+    }
+}
+
+/// Hides the selection's meshes when the primary entity's mesh is shown,
+/// shows them otherwise (the Hide / Show Selection command, H).
+pub fn toggle_visibility(core: &mut EditorCore, ui: &mut UiState) {
+    let Some(primary) = core.selection.primary() else {
+        return;
+    };
+    let vis = core
+        .active_world()
+        .get::<MeshRenderer>(primary)
+        .map(|m| m.visible);
+    if let Some(v) = vis {
+        let ids = core.selection.ids().to_vec();
+        set_visible(core, ui, &ids, !v);
     }
 }
 
@@ -1888,10 +2037,28 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_events_map_to_copy_and_cut() {
-        let evs = vec![egui::Event::Copy, egui::Event::Copy, egui::Event::Cut];
-        assert_eq!(clipboard_commands(&evs), vec![Command::Copy, Command::Cut]);
-        assert!(clipboard_commands(&[egui::Event::Text("c".into())]).is_empty());
+    fn clipboard_events_map_through_the_keymap() {
+        use super::super::keymap::{ClipboardOp, Keymap, KeymapPrefs};
+        let map = Keymap::default();
+        let evs = vec![
+            egui::Event::Copy,
+            egui::Event::Copy,
+            egui::Event::Cut,
+            egui::Event::Paste("x".into()),
+        ];
+        assert_eq!(
+            clipboard_commands(&evs, &map),
+            vec![
+                (Command::Copy, ClipboardOp::Copy),
+                (Command::Cut, ClipboardOp::Cut),
+                (Command::Paste, ClipboardOp::Paste)
+            ]
+        );
+        assert!(clipboard_commands(&[egui::Event::Text("c".into())], &map).is_empty());
+        let mut prefs = KeymapPrefs::default();
+        prefs.set(Command::Copy, &[]);
+        let unbound = Keymap::new(&prefs);
+        assert!(clipboard_commands(&[egui::Event::Copy], &unbound).is_empty());
     }
 
     #[test]
