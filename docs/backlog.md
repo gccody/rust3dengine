@@ -105,14 +105,26 @@ Remaining after the r4-gameplay fixes:
 
 ## Beginner gameplay (r6 notes)
 
-* The trigger checks (`triggers.check`, the inspector note) work on
-  world-space bounding boxes: exact for upright boxes, conservative for
-  rotated or round colliders; "buried" is only reported inside an
-  axis-aligned solid box. **Make it reach up** stretches upright box
-  triggers only.
-* The `world.find("literal")` warning knows the names of the open worlds
-  and the project's scene and prefab files, not glTF node names or names
-  built at run time (those give a warning that can be ignored).
+* "The lava never fires" had two real causes, both now reported (inspector
+  in red, play-start console line, `triggers.check`): a trigger whose top is
+  within a character controller's 2 cm skin of the floor (flush or sunk; a
+  thin slab sticking out of the floor fires, only about 0.2 m of travel
+  later than a thick one), and a hazard or pickup waiting for a tag nobody
+  carries. The checks work on world-space bounding boxes: exact for
+  upright boxes, conservative for rotated or round colliders; "buried" is
+  only reported more than 2 cm inside an axis-aligned solid box. **Make it
+  reach up** stretches upright box triggers only (turned around Y is fine).
+  A floor made of a mesh collider is not seen by the checks.
+* The tag checks know the tags of the open world, the project's prefabs
+  and literal `add_tag("…")` calls of its scripts; a tag built at run time
+  from strings gives a warning that can be ignored. The play-mode hint of
+  the Hazard and Collectible templates is printed once per hazard or pickup
+  (the console's Collapse groups them).
+* The script checker's name and tag warnings read the project at most once
+  per editor write or every 5 seconds (files changed by other programs are
+  seen after that). Names built from strings at run time and glTF node
+  names of models spawned by a computed path give a warning that can be
+  ignored.
 * A character model on a rolling ball rolls with it; the Character
   animation script is meant for character controllers (it reads a rigid
   body's velocity but does not counter its spin).

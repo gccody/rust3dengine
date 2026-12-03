@@ -27,6 +27,7 @@ mod disk_sync;
 mod effects;
 mod find_lint;
 mod gameplay;
+mod script_attach;
 mod sound_log;
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
 mod level;
@@ -34,7 +35,7 @@ mod log_groups;
 mod organize;
 pub mod trigger_check;
 pub use character_model::{
-    ANIMATION_SCRIPT, CHARACTER_MODEL_TAG, CharacterModel, ClipChoice, character_of,
+    ANIMATION_SCRIPT, CHARACTER_MODEL_TAG, CharacterModel, ClipChoice, character_drop_target,
 };
 pub use disk_sync::DiskDiff;
 mod prefab_health;
@@ -191,8 +192,8 @@ pub struct EditorCore {
     model_materials: std::cell::RefCell<materials::ModelMaterialCache>,
     /// Reflection probe bake requests (see [`EditorCore::probe_bake_generation`]).
     probe_bakes: u64,
-    /// Entity names of the project's scene and prefab files, for the
-    /// `world.find` check (see [`find_lint`]).
+    /// Entity names and tags of the project's scenes, prefabs and scripts,
+    /// for the script checks and the trigger checks (see [`find_lint`]).
     find_names: find_lint::NameIndex,
     /// The game's sounds already reported in the console.
     sound_watch: sound_log::SoundWatch,
@@ -1817,13 +1818,16 @@ pub(crate) fn write_project_file(
             .map_err(|e| EditorError::Io(format!("{}: {e}", dir.display())))?;
     }
     // Atomic: a crash mid-save keeps the previous scene/script intact.
-    ember_runtime::core::fsutil::atomic_write(&full, bytes)
-        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))
+    let written = ember_runtime::core::fsutil::atomic_write(&full, bytes)
+        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())));
+    find_lint::project_files_changed();
+    written
 }
 
 /// Deletes a project file (missing files are fine).
 pub(crate) fn remove_project_file(assets: &FsAssetSource, path: &str) -> EditorResult<()> {
     let (_, full) = writable_path(assets, path)?;
+    find_lint::project_files_changed();
     match std::fs::remove_file(&full) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

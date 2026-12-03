@@ -8,6 +8,10 @@
 //! Audio Source section shows what is playing, so a silent sound that *did* start points
 //! at the volume or the speakers, and a missing line points at the script.
 //!
+//! A line says when the sound cannot be heard although it plays: without an audio
+//! output device (the game falls back to silent output) or at a volume of zero, so
+//! "Playing" never claims a sound reached the speakers when it could not have.
+//!
 //! The game's audio keeps every voice in start order with increasing ids, so remembering
 //! the newest id seen is enough to find the new ones after each frame.
 
@@ -72,11 +76,35 @@ fn describe(audio: &Audio, world: &World, voice: VoiceId) -> String {
     {
         details.push(format!("from {}", world.name(owner)));
     }
+    if let Some(why) = inaudible(audio, voice) {
+        details.push(format!("not heard: {why}"));
+    }
     if details.is_empty() {
         format!("Playing {clip}")
     } else {
         format!("Playing {clip} ({})", details.join(", "))
     }
+}
+
+/// Why a playing voice cannot be heard, if it cannot: no output device, or a volume of
+/// zero somewhere between the voice and the speakers.
+fn inaudible(audio: &Audio, voice: VoiceId) -> Option<&'static str> {
+    if !audio.has_device() {
+        return Some("no audio output device");
+    }
+    if audio.output_volume() <= 0.0 {
+        return Some("the master volume is 0");
+    }
+    let bus = audio.voice_bus(voice);
+    if bus.is_some_and(|b| audio.bus_muted(b).unwrap_or(false))
+        || bus.is_some_and(|b| audio.bus_volume(b).is_ok_and(|v| v <= 0.0))
+    {
+        return Some("its bus is muted");
+    }
+    if audio.voice_volume(voice).is_some_and(|v| v <= 0.0) {
+        return Some("its volume is 0");
+    }
+    None
 }
 
 impl EditorCore {
@@ -213,7 +241,7 @@ mod tests {
         core.step(2, 1.0 / 60.0).unwrap();
         assert_eq!(
             sound_lines(&core),
-            vec!["Playing sounds/hum.wav (3D, looping, from Speaker)".to_string()]
+            vec!["Playing sounds/hum.wav (3D, looping, from Speaker, not heard: no audio output device)".to_string()]
         );
         let playing = core.sounds_playing(speaker);
         assert_eq!(playing.len(), 1);
@@ -235,8 +263,8 @@ mod tests {
         assert_eq!(
             sound_lines(&core),
             vec![
-                "Playing sounds/hum.wav (3D, looping, from Speaker)".to_string(),
-                "Playing sounds/coin.wav".to_string(),
+                "Playing sounds/hum.wav (3D, looping, from Speaker, not heard: no audio output device)".to_string(),
+                "Playing sounds/coin.wav (not heard: no audio output device)".to_string(),
             ]
         );
 
@@ -246,5 +274,45 @@ mod tests {
         core.start_play().unwrap();
         core.step(1, 1.0 / 60.0).unwrap();
         assert_eq!(sound_lines(&core).len(), 3);
+    }
+
+    #[test]
+    fn a_line_says_when_a_playing_sound_cannot_be_heard() {
+        let world = World::new();
+        let mut audio = Audio::simulated_device();
+        audio.load_clip("a.wav", wav()).unwrap();
+        let v = audio
+            .play("a.wav", ember_runtime::audio::PlayParams::default())
+            .unwrap();
+        assert_eq!(describe(&audio, &world, v), "Playing a.wav");
+        audio.set_master_volume(0.0);
+        assert_eq!(
+            describe(&audio, &world, v),
+            "Playing a.wav (not heard: the master volume is 0)"
+        );
+        audio.set_master_volume(1.0);
+        let quiet = audio
+            .play(
+                "a.wav",
+                ember_runtime::audio::PlayParams {
+                    volume: 0.0,
+                    ..ember_runtime::audio::PlayParams::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            describe(&audio, &world, quiet),
+            "Playing a.wav (not heard: its volume is 0)"
+        );
+        // No device: the game plays silently.
+        let mut silent = Audio::silent();
+        silent.load_clip("a.wav", wav()).unwrap();
+        let v = silent
+            .play("a.wav", ember_runtime::audio::PlayParams::default())
+            .unwrap();
+        assert_eq!(
+            describe(&silent, &world, v),
+            "Playing a.wav (not heard: no audio output device)"
+        );
     }
 }

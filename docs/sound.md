@@ -132,6 +132,8 @@ throttle. See [scripting-api.md](scripting-api.md#particles) for the rest.
 |--------------|---------------------|
 | No *Playing …* line in the console | The script line never ran (add a `print` next to it), or the game stopped at an error (red line above). |
 | A red error about the file | The path is wrong: copy it from **Assets** (right-click → **Copy path**). |
+| *Playing … (not heard: no audio output device)* | The game found no sound device (no speakers or headphones connected, or the system's sound is not running) and plays silently; the line still tells you the sound would have played. Plug something in and restart the editor. |
+| *Playing … (not heard: … volume is 0 / bus is muted)* | A script or the settings turned the volume down: check `audio.set_master_volume`, `audio.set_bus_volume`, `audio.set_bus_muted` and the volume the sound was played with. |
 | *Playing …*, but silence | Speakers or system volume; the Audio Source's **Volume**; a 3D sound beyond its **Max distance** from the camera. |
 | A 3D sound is too quiet | It is quieter with distance from the camera (the listener); raise **Max distance** or put an **Audio Listener** on the player. |
 | Particles do not show | The emitter is not playing (**Play on start** off), or it is tiny or far away: try a preset from **Create → Effects** next to it to compare. |

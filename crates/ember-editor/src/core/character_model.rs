@@ -101,7 +101,7 @@ pub struct CharacterModel {
     pub model: EntityId,
     /// The clips the animation script plays (all `None` for a model without clips).
     pub clips: ClipChoice,
-    /// Uniform scale given to the model to match the character's height.
+    /// The model's uniform world scale, matching the character's height.
     pub scale: f32,
     /// The animation script attached to the model, if it is animated.
     pub script: Option<String>,
@@ -131,26 +131,38 @@ impl CharacterModel {
     }
 }
 
-/// The character `id` belongs to: `id` itself or its nearest ancestor with a character
-/// controller, or tagged `player` with a rigid body (a rolling ball). Dropping a model
-/// onto a character's current model therefore swaps it.
+/// The character a model dropped onto `id` dresses: `id` itself when it is a character
+/// (an entity with a character controller, or a moving rigid body tagged `player`, like a
+/// rolling ball), or the character whose current model `id` is part of — dropping a model
+/// onto the old one swaps it. Other children of a character (a weapon socket, a camera)
+/// are not the character: a model dropped there is imported as usual.
 #[must_use]
-pub fn character_of(world: &World, id: EntityId) -> Option<EntityId> {
-    let mut cur = Some(id);
-    let mut depth = 0;
-    while let Some(e) = cur {
-        if is_character(world, e) {
-            return Some(e);
+pub fn character_drop_target(world: &World, id: EntityId) -> Option<EntityId> {
+    if is_character(world, id) {
+        return Some(id);
+    }
+    let mut cur = id;
+    for _ in 0..256 {
+        let parent = world.parent(cur)?;
+        if is_model_root(world, cur) {
+            return is_character(world, parent).then_some(parent);
         }
-        depth += 1;
-        if depth > 256 {
+        if is_character(world, parent) {
             return None;
         }
-        cur = world.parent(e);
+        cur = parent;
     }
     None
 }
 
+/// The root of a character's model (tagged [`CHARACTER_MODEL_TAG`]).
+fn is_model_root(world: &World, id: EntityId) -> bool {
+    world
+        .get::<Tags>(id)
+        .is_some_and(|t| t.0.iter().any(|t| t == CHARACTER_MODEL_TAG))
+}
+
+/// An entity with a character controller, or a moving rigid body tagged `player`.
 fn is_character(world: &World, id: EntityId) -> bool {
     world.has::<CharacterController>(id)
         || (moving_body(world, id)
@@ -187,12 +199,41 @@ fn collider_extent(c: &Collider) -> Option<(f32, f32)> {
 }
 
 impl EditorCore {
+    /// The bottom and height of character `id` in its own units: from its collider, else
+    /// from its own mesh, else from the model it wears (`None` when nothing tells).
+    fn character_extent(&mut self, id: EntityId) -> Option<(f32, f32)> {
+        if let Some(e) = self
+            .world
+            .get::<Collider>(id)
+            .and_then(|c| collider_extent(&c))
+        {
+            return Some(e);
+        }
+        let to_local = self.world.live_global_transform(id).matrix().inverse();
+        let mut corners = level::entity_mesh_corners(&self.world, &mut self.level, id);
+        if corners.is_empty() {
+            for child in self.world.children(id) {
+                if is_model_root(&self.world, child) {
+                    corners.extend(level::subtree_corners(&self.world, &mut self.level, child));
+                }
+            }
+        }
+        let (lo, hi) = corners
+            .iter()
+            .map(|c| to_local.transform_point3(*c))
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.y), hi.max(p.y))
+            });
+        (lo.is_finite() && hi.is_finite() && hi - lo > 1e-4).then_some((lo, hi - lo))
+    }
+
     /// Puts the glTF/GLB `model` on the character `id` (see the module docs). One undo
     /// step. Edit mode only.
     ///
     /// # Errors
     /// While playing; unknown entity; an entity that is not a character (no character
-    /// controller or moving rigid body); a path that is not a readable model.
+    /// controller, nor a moving rigid body tagged `player`); a path that is not a readable
+    /// model.
     pub fn set_character_model(
         &mut self,
         id: EntityId,
@@ -206,9 +247,9 @@ impl EditorCore {
         if !self.world.contains(id) {
             return Err(invalid(format!("entity {id} does not exist")));
         }
-        if !self.world.has::<CharacterController>(id) && !moving_body(&self.world, id) {
+        if !is_character(&self.world, id) {
             return Err(invalid(format!(
-                "`{}` is not a character: drop the model onto an entity with a Character Controller (Create > Physics > Player Character)",
+                "`{}` is not a character: drop the model onto an entity with a Character Controller (Create > Physics > Player Character), or onto a moving rigid body tagged `player` (a rolling ball)",
                 self.world.name(id)
             )));
         }
@@ -226,27 +267,38 @@ impl EditorCore {
             (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
             |(lo, hi), p| (lo.min(*p), hi.max(*p)),
         );
-        let (feet, height) = self
+        // Where the feet are and how tall the character is, in its own units.
+        let (feet, height) = self.character_extent(id).unwrap_or((0.0, DEFAULT_HEIGHT));
+        // The character may be scaled, even unevenly (a player stretched to 1 x 2 x 1):
+        // the model gets a uniform world scale and its local transform undoes the
+        // character's scale, so it keeps its proportions.
+        let (world_scale, _, _) = self
             .world
-            .get::<Collider>(id)
-            .and_then(|c| collider_extent(&c))
-            .unwrap_or((0.0, DEFAULT_HEIGHT));
+            .live_global_transform(id)
+            .matrix()
+            .to_scale_rotation_translation();
+        let parent_scale = if world_scale.is_finite() && world_scale.min_element() > 1e-6 {
+            world_scale
+        } else {
+            Vec3::ONE
+        };
         let measured = lo.is_finite() && hi.is_finite() && hi.y - lo.y > 1e-4;
         let scale = if measured {
-            (height / (hi.y - lo.y)).clamp(1e-3, 1e3)
+            (height * parent_scale.y / (hi.y - lo.y)).clamp(1e-3, 1e3)
         } else {
-            1.0
+            parent_scale.y
         };
         let translation = if measured {
             let centre = (lo + hi) * 0.5;
-            Vec3::new(-centre.x * scale, feet - lo.y * scale, -centre.z * scale)
+            Vec3::new(-centre.x * scale, -lo.y * scale, -centre.z * scale) / parent_scale
+                + Vec3::new(0.0, feet, 0.0)
         } else {
             Vec3::new(0.0, feet, 0.0)
         };
         let placement = Transform {
             translation,
             rotation: Quat::IDENTITY,
-            scale: Vec3::splat(scale),
+            scale: Vec3::splat(scale) / parent_scale,
         };
 
         let clips = ClipChoice::pick(&plan.layout.animations);
@@ -262,10 +314,7 @@ impl EditorCore {
         let label = format!("Set character model {}", plan.name);
         let model_root = self.edit(&label, |w, _| {
             for child in w.children(id) {
-                let tagged = w
-                    .get::<Tags>(child)
-                    .is_some_and(|t| t.0.iter().any(|t| t == CHARACTER_MODEL_TAG));
-                if tagged {
+                if is_model_root(w, child) {
                     w.despawn(child).map_err(|e| invalid(e.to_string()))?;
                 }
             }
@@ -381,21 +430,42 @@ mod tests {
     }
 
     #[test]
-    fn characters_are_found_from_their_model() {
+    fn models_dress_the_character_or_its_current_model_only() {
         let mut w = World::new();
         let player = w.spawn_named("Player");
         w.insert(player, CharacterController::default()).unwrap();
         let model = w.spawn_named("hero.glb");
+        w.insert(model, Tags(vec![CHARACTER_MODEL_TAG.into()]))
+            .unwrap();
         w.set_parent(model, Some(player)).unwrap();
         let bone = w.spawn_named("Hips");
         w.set_parent(bone, Some(model)).unwrap();
-        assert_eq!(character_of(&w, bone), Some(player));
-        assert_eq!(character_of(&w, player), Some(player));
+        assert_eq!(character_drop_target(&w, bone), Some(player));
+        assert_eq!(character_drop_target(&w, model), Some(player));
+        assert_eq!(character_drop_target(&w, player), Some(player));
+        // A weapon socket or a camera under the player is not the player.
+        let socket = w.spawn_named("Hand socket");
+        w.set_parent(socket, Some(player)).unwrap();
+        let sword = w.spawn_named("Sword");
+        w.set_parent(sword, Some(socket)).unwrap();
+        assert_eq!(character_drop_target(&w, socket), None);
+        assert_eq!(character_drop_target(&w, sword), None);
+        // Bodies: a tagged ball is a character, an untagged crate or a fixed floor is not.
         let crate_ = w.spawn_named("Crate");
         w.insert(crate_, RigidBody::default()).unwrap();
-        assert_eq!(character_of(&w, crate_), None, "a body without the tag");
+        assert_eq!(
+            character_drop_target(&w, crate_),
+            None,
+            "a body without the tag"
+        );
         w.insert(crate_, Tags(vec!["player".into()])).unwrap();
-        assert_eq!(character_of(&w, crate_), Some(crate_), "a tagged ball");
+        assert_eq!(
+            character_drop_target(&w, crate_),
+            Some(crate_),
+            "a tagged ball"
+        );
+        w.get_mut::<RigidBody>(crate_).unwrap().body_type = ember_runtime::core::BodyType::Fixed;
+        assert_eq!(character_drop_target(&w, crate_), None, "a fixed body");
     }
 
     fn tagged(w: &World, id: EntityId) -> bool {
@@ -572,10 +642,126 @@ mod tests {
             core.set_character_model(floor, "assets/models/arm.glb")
                 .is_err()
         );
+        // A moving body is a character only when tagged `player` (as in the editor's
+        // drop): a crate is refused.
+        let crate_ = core
+            .edit("Crate", |w, _| {
+                let c = w.spawn_named("Crate");
+                w.insert(c, Transform::default()).unwrap();
+                w.insert(c, RigidBody::default()).unwrap();
+                Ok(c)
+            })
+            .unwrap();
+        let err = core
+            .set_character_model(crate_, "assets/models/arm.glb")
+            .unwrap_err();
+        assert!(err.to_string().contains("tagged `player`"), "{err}");
         core.start_play().unwrap();
         assert!(
             core.set_character_model(p, "assets/models/arm.glb")
                 .is_err()
         );
+    }
+
+    /// The model's world-space bounds.
+    fn bounds(core: &mut EditorCore, id: EntityId) -> (Vec3, Vec3) {
+        level::subtree_corners(&core.world, &mut core.level, id)
+            .into_iter()
+            .fold(
+                (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+                |(lo, hi), c| (lo.min(c), hi.max(c)),
+            )
+    }
+
+    #[test]
+    fn a_stretched_character_keeps_its_model_in_proportion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+        core.write_asset_bytes("assets/models/arm.glb", &glb)
+            .unwrap();
+        // The unscaled reference.
+        let plain = player(&mut core);
+        let r = core
+            .set_character_model(plain, "assets/models/arm.glb")
+            .unwrap();
+        let (lo, hi) = bounds(&mut core, r.model);
+        let plain_size = hi - lo;
+        // Stretched to 1 x 2 x 1 at y 2: its capsule runs from 0 to 4 m.
+        let tall = player(&mut core);
+        core.edit("Stretch", |w, _| {
+            let mut t = w.get_mut::<Transform>(tall).unwrap();
+            t.translation = Vec3::new(5.0, 2.0, 0.0);
+            t.scale = Vec3::new(1.0, 2.0, 1.0);
+            Ok(())
+        })
+        .unwrap();
+        let r = core
+            .set_character_model(tall, "assets/models/arm.glb")
+            .unwrap();
+        let (s, _, _) = core
+            .world
+            .live_global_transform(r.model)
+            .matrix()
+            .to_scale_rotation_translation();
+        assert!(
+            (s.x - s.y).abs() < 1e-3 && (s.z - s.y).abs() < 1e-3,
+            "uniform world scale, not {s}"
+        );
+        assert!((s.y - r.scale).abs() < 1e-3, "{s} vs {}", r.scale);
+        let (lo, hi) = bounds(&mut core, r.model);
+        assert!(lo.y.abs() < 0.05, "feet at {lo}");
+        assert!((hi.y - lo.y - 4.0).abs() < 0.05, "height {}", hi.y - lo.y);
+        // Twice as tall, twice as wide: the same proportions.
+        let size = hi - lo;
+        assert!(
+            (size.x / size.y - plain_size.x / plain_size.y).abs() < 0.01,
+            "{size} vs {plain_size}"
+        );
+        assert!(
+            (((lo.x + hi.x) * 0.5) - 5.0).abs() < 0.05,
+            "centred on the body"
+        );
+    }
+
+    #[test]
+    fn without_a_collider_the_model_stands_on_the_mesh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+        core.write_asset_bytes("assets/models/arm.glb", &glb)
+            .unwrap();
+        // A ball tagged `player` with a sphere mesh (0.5 m radius) at y 3, no collider.
+        let ball = core
+            .edit("Ball", |w, _| {
+                let b = w.spawn_named("Ball");
+                w.insert(b, Transform::from_translation(Vec3::new(0.0, 3.0, 0.0)))
+                    .unwrap();
+                w.insert(b, RigidBody::default()).unwrap();
+                w.insert(b, Tags(vec!["player".into()])).unwrap();
+                w.insert(
+                    b,
+                    MeshRenderer::primitive(
+                        ember_runtime::core::Primitive::Sphere,
+                        ember_runtime::core::Material::default(),
+                    ),
+                )
+                .unwrap();
+                Ok(b)
+            })
+            .unwrap();
+        let r = core
+            .set_character_model(ball, "assets/models/arm.glb")
+            .unwrap();
+        let (lo, hi) = bounds(&mut core, r.model);
+        assert!((lo.y - 2.5).abs() < 0.05, "feet at {lo}");
+        assert!((hi.y - lo.y - 1.0).abs() < 0.05, "height {}", hi.y - lo.y);
+        // Again: the mesh is gone, the old model tells where the feet are.
+        let r = core
+            .set_character_model(ball, "assets/models/arm.glb")
+            .unwrap();
+        let (lo, hi) = bounds(&mut core, r.model);
+        assert!((lo.y - 2.5).abs() < 0.05, "feet at {lo}");
+        assert!((hi.y - lo.y - 1.0).abs() < 0.05, "height {}", hi.y - lo.y);
     }
 }

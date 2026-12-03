@@ -94,18 +94,19 @@ because an edit then changes every entity.
    stop — everything goes back to how it was.
 
 **Rather have a rolling ball?** Use **Create → Physics Sphere** instead: a
-ball with a *Dynamic* **Rigid Body**, moved by physics. Type `player` into
-**+ add tag**, and in the next step the editor suggests the **Rolling ball**
-template, which spins the ball with the keys and jumps with **Space**.
+ball with a *Dynamic* **Rigid Body**, moved by physics. In the next step the
+editor suggests the **Rolling ball** template, which spins the ball with the
+keys, jumps with **Space** and tags the ball `player` when you attach it.
 Everything else in this tutorial works the same for the ball: coins, lava
 and the game script find the player by its `player` tag, whatever its name.
 
 **Have your own character model?** Drag a glTF or GLB file from **Assets**
 onto `Player` in the hierarchy (or onto it in the Scene view). The model
 becomes the player's look — standing on the capsule's feet, sized to it —
-the capsule hides, and if the model has animations, a **Character
-animation** script plays its idle, walk, run and jump clips from the
-controller's speed. See [Use your own character](#use-your-own-character).
+the capsule mesh is removed (its collider stays), and if the model has
+animations, a **Character animation** script plays its idle, walk, run and
+jump clips from the controller's speed. See
+[Use your own character](#use-your-own-character).
 
 ## 4. Make it move with a script
 
@@ -327,19 +328,19 @@ hurts the player: touch it three times and you lose.
 2. In **Mesh Renderer → Material**, set **Base color** to `#FF4A1C` and
    **Emissive** to `#FF3300` so it glows.
 3. **Add Component → Collider** (a box that fits the cube) and tick **Is
-   trigger**: the player walks into the lava instead of onto it. The
-   inspector now warns that the trigger *reaches only 9 cm above the
-   floor*. A trigger fires only where shapes really overlap, and a capsule
-   or ball standing on the floor dips just its lowest few centimetres into a
-   10 cm slab — it would have to be well onto the lava first. Click **Make
-   it reach up**: the trigger (which you cannot see) now reaches 1 m above
-   the floor while the slab looks the same, so anything over the lava
-   touches it.
+   trigger**: the player walks into the lava instead of onto it. A trigger
+   fires when another collider overlaps it; the slab sticks 9 cm out of the
+   floor, so the player touches it as it steps onto the edge. (A slab level
+   with the floor would never fire: a walking character floats 2 cm above
+   what it stands on. The inspector says so in red under the collider, and
+   **Make it reach up** fixes it.)
 4. Right-click `Lava` → **Attach new script…**. The editor suggests the
    **Hazard** template; keep it and click **Create**. A hazard sends
    `damage` to whatever tagged `player` touches it, again every
    `repeat_every` seconds while it stays, and throws it back (`knockback`).
-   All three are `export var`s: tune them on the `Lava` in the inspector.
+   These are `export var`s: tune them on the `Lava` in the inspector. If
+   nothing in the scene is tagged `player` (`target_tag`), the inspector
+   says so in red, and the console says so when something touches the lava.
 5. Press **Play**, click the view and walk into the lava. The player is
    thrown back and blinks for a moment (it cannot be hurt again while it
    blinks), and the console shows `ouch! health 2.0`: the Player controller
@@ -592,7 +593,10 @@ faster than **Run speed** (4 m/s) the run clip, and jumping or falling the
 jump and fall clips, blended over **Blend** seconds. The model turns to face
 where it walks. Pick other clips in the inspector (the script's fields on
 the model; leave one empty to skip that state). Dropping another model onto
-the player replaces the old one.
+the player (or onto the model it wears) replaces the old one; a model
+dropped onto another child of the player, or while the game runs, is
+imported as an object of its own. On a player you stretched (a scale of
+1, 2, 1, say) the model keeps its proportions.
 
 The script expects the model to face +Z, as glTF models do; if yours faces
 another way, turn the model (the child of `Player`) around Y in its

@@ -22,6 +22,9 @@ pub struct ScriptTemplate {
     pub description: &'static str,
     /// The script source.
     pub source: &'static str,
+    /// Tags the template's entity needs (other templates find it by them): added when
+    /// the script is attached (`EditorCore::attach_script`).
+    pub tags: &'static [&'static str],
 }
 
 /// Every template, in the order the dialog lists them.
@@ -30,58 +33,84 @@ pub const SCRIPT_TEMPLATES: &[ScriptTemplate] = &[
         name: "Empty",
         description: "Lifecycle hooks only.",
         source: include_str!("../templates/scripts/empty.spk"),
+        tags: &[],
     },
     ScriptTemplate {
         name: "Player controller",
         description: "WASD / arrow keys walk, Space jumps; climbs steps and slopes, rides platforms, takes damage. Uses a Character Controller (Create > Physics > Player Character).",
         source: include_str!("../templates/scripts/player_controller.spk"),
+        tags: &["player"],
     },
     ScriptTemplate {
         name: "Rolling ball",
         description: "WASD / arrow keys roll a physics ball, Space jumps; it rolls down slopes and bounces off walls, takes damage. For a sphere with a Dynamic rigid body (Create > Physics > Physics Sphere).",
         source: include_str!("../templates/scripts/rolling_ball.spk"),
+        tags: &["player"],
     },
     ScriptTemplate {
         name: "Follow camera",
         description: "Follows a target from behind and above and moves in front of walls that would block the view. Put it on the camera.",
         source: include_str!("../templates/scripts/follow_camera.spk"),
+        tags: &[],
     },
     ScriptTemplate {
         name: "Collectible",
         description: "Destroys itself when something tagged \"player\" touches it. Make its collider a trigger.",
         source: include_str!("../templates/scripts/collectible.spk"),
+        tags: &[],
     },
     ScriptTemplate {
         name: "Hazard",
         description: "Hurts and knocks back the player when touched (lava, spikes). A trigger or a solid collider.",
         source: include_str!("../templates/scripts/hazard.spk"),
+        tags: &[],
     },
     ScriptTemplate {
         name: "Moving platform",
         description: "Moves back and forth and carries characters. Needs a Kinematic Position rigid body and a collider.",
         source: include_str!("../templates/scripts/moving_platform.spk"),
+        tags: &[],
     },
     ScriptTemplate {
         name: "Health",
         description: "Takes damage from hazards and scripts, flashes, and is destroyed at zero.",
         source: include_str!("../templates/scripts/health.spk"),
+        tags: &[],
     },
     ScriptTemplate {
         name: "Timer",
         description: "Counts down and shows m:ss in a UI text (or at the top of the screen); sets time_up at zero.",
         source: include_str!("../templates/scripts/timer.spk"),
+        tags: &[],
     },
     ScriptTemplate {
         name: "Character animation",
         description: "Plays a character model's idle, walk, run and jump clips from how its parent moves, and turns it to face the way it goes. Put it on the model under the player (dropping a model onto a Player Character does that).",
         source: include_str!("../templates/scripts/character_animation.spk"),
+        tags: &[],
     },
     ScriptTemplate {
         name: "Rotator",
         description: "Spins the entity around its up axis.",
         source: include_str!("../templates/scripts/rotator.spk"),
+        tags: &[],
     },
 ];
+
+/// The template a script was made from, recognised by its first line (each template
+/// starts with its own comment, which edits below it keep). `None` for other scripts.
+pub fn template_of(source: &str) -> Option<&'static ScriptTemplate> {
+    let first = |s: &str| {
+        s.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+    };
+    let line = first(source)?;
+    SCRIPT_TEMPLATES
+        .iter()
+        .find(|t| first(t.source).as_deref() == Some(line.as_str()))
+}
 
 /// The source of the template called `name` (empty when there is none).
 pub fn source(name: &str) -> &'static str {
@@ -148,6 +177,25 @@ pub fn suggested(world: &ember_runtime::core::World, id: ember_runtime::core::En
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn templates_are_recognised_by_their_first_line_and_players_need_the_tag() {
+        for t in SCRIPT_TEMPLATES {
+            assert_eq!(template_of(t.source).map(|f| f.name), Some(t.name));
+        }
+        let edited = source("Rolling ball").replace(
+            "export var speed: float = 7.0",
+            "export var speed: float = 9.0",
+        );
+        assert_eq!(template_of(&edited).map(|t| t.tags), Some(&["player"][..]));
+        assert_eq!(
+            template_of(source("Player controller")).map(|t| t.tags),
+            Some(&["player"][..])
+        );
+        assert_eq!(template_of(source("Hazard")).map(|t| t.tags), Some(&[][..]));
+        assert_eq!(template_of("fn on_start() {}\n"), None);
+        assert_eq!(template_of(""), None);
+    }
     use crate::core::EditorCore;
     use ember_runtime::core::{
         BodyType, Camera, CharacterController, Collider, ColliderShape, RigidBody, World,
@@ -156,7 +204,25 @@ mod tests {
     #[test]
     fn every_template_compiles_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let core = EditorCore::open(dir.path(), true).unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        // Before there is a player, the checker says the templates waiting for one find
+        // nobody tagged `player` (and nothing else).
+        for t in SCRIPT_TEMPLATES {
+            let d = core.lint_script_source("scripts/t.spk", t.source);
+            assert!(
+                d.iter()
+                    .all(|d| d.message.contains("no entity is tagged \"player\"")),
+                "template {} has problems: {:?}",
+                t.name,
+                d.iter().map(|d| d.to_string()).collect::<Vec<_>>()
+            );
+        }
+        core.edit("Player", |w, _| {
+            let p = w.spawn_named("Player");
+            w.insert(p, ember_runtime::core::Tags(vec!["player".into()]))
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
         for t in SCRIPT_TEMPLATES {
             let d = core.lint_script_source("scripts/t.spk", t.source);
             assert!(

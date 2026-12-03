@@ -14,8 +14,18 @@ export var avoid_walls: bool = true
 // How close the camera may come to walls (m).
 export var wall_margin: float = 0.3
 
+// Seconds until the next look for a tagged target (none yet: a player that
+// appears later, like a respawned one, is found within a third of a second
+// without searching every frame).
+var search_in = 0.0
+
 fn on_update(dt: float) {
     if not target.valid() {
+        search_in -= dt
+        if search_in > 0.0 {
+            return
+        }
+        search_in = 0.33
         target = world.find_tagged(target_tag)
         if not target.valid() {
             return

@@ -298,8 +298,8 @@ nothing matches; check with `e.valid()`.
 | `world.instantiate(prefab: str, position: vec3)` | `entity` | Instantiate a prefab asset (e.g. `"prefabs/crate.prefab.ron"`) with prefabs nested in it expanded, its root at `position` (the prefab's rotation and scale are kept). Runtime copies are plain entities, not linked to the prefab. References from the prefab to entities outside it are invalid. |
 | `world.spawn_model(path: str, position: vec3)` | `entity` | Spawn a glTF/GLB model as an entity hierarchy (one entity per node). Skinned meshes get a `skin`; an animated model's root gets an `animator` (see [Animation](#animation)). |
 | `world.destroy(e: entity)` | | Destroy at the end of the frame (`on_destroy` runs; children too). `e.valid()` is false immediately. |
-| `world.find(name: str)` | `entity` | First entity with that name (invalid if none). The editor's script checker warns when the name is a literal that no entity in the project's scenes and prefabs has. |
-| `world.find_tagged(tag: str)` | `entity` | First entity (lowest id) with a tag, invalid if none. Prefer it to `find` for "the player": tags keep working when the entity is renamed. |
+| `world.find(name: str)` | `entity` | First entity with that name (invalid if none). The editor's script checker warns when the name is a literal that no entity has: not in the open scene, the project's scenes and prefabs, nor given by a script (`world.spawn("…")`, `.name = "…"`, `world.spawn_primitive`, the nodes of a model spawned with `world.spawn_model("literal path", …)`). |
+| `world.find_tagged(tag: str)` | `entity` | First entity (lowest id) with a tag, invalid if none. Prefer it to `find` for "the player": tags keep working when the entity is renamed. The script checker warns when a literal tag here, in `find_all`, `has_tag` or an `export var target_tag: str` default is carried by no entity of the open scene, the project's scenes and prefabs, nor added by a script's `add_tag("…")`. |
 | `world.find_all(tag: str)` | `[entity]` | All entities with a tag, in id order. |
 | `world.count()` | `int` | Number of live entities. |
 

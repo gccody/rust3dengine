@@ -813,10 +813,13 @@ impl App {
                         _ => o + d * 10.0,
                     };
                     let lower = path.to_lowercase();
-                    // Models dropped onto a player character become its look.
+                    // Models dropped onto a player character (or the model it wears)
+                    // become its look; in play mode they are imported as usual.
                     let onto_character = (lower.ends_with(".glb") || lower.ends_with(".gltf"))
+                        && !self.core.is_playing()
                         && hit.is_some_and(|(id, _)| {
-                            crate::core::character_of(self.core.active_world(), id).is_some()
+                            crate::core::character_drop_target(self.core.active_world(), id)
+                                .is_some()
                         });
                     let onto = if onto_character
                         || lower.ends_with(".spk")

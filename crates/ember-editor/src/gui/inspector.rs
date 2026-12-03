@@ -617,8 +617,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     if let Some(shape) = fitted_shape(world, id)
                         && let Some(mut c) = world.get_mut::<Collider>(id)
                     {
-                        c.shape = shape;
-                        c.offset = Vec3::ZERO;
+                        // A trigger made to reach up keeps its reach.
+                        *c = crate::core::trigger_check::fitted_keeping_reach(&c, shape);
                     }
                 }
                 InspectorAction::AddFittedCollider => {
@@ -1195,7 +1195,10 @@ fn component_body(
         "collider" => {
             if let Some(col) = &mut rec.collider {
                 c |= collider_ui(u, id, col, &core.manifest.simulation.collision_layers);
-                if col.is_sensor && super::trigger_note::show(u, core.active_world(), id) {
+                if let Some(size) = super::trigger_note::world_size_note(core.active_world(), id) {
+                    widgets::hint(u, &size);
+                }
+                if super::trigger_note::show(u, core, id) {
                     actions.push(InspectorAction::TriggerReachUp);
                 }
                 if rec
@@ -1203,7 +1206,9 @@ fn component_body(
                     .as_ref()
                     .is_some_and(|m| matches!(m.mesh, MeshSource::Primitive(_)))
                     && u.small_button(format!("{}  Fit to mesh", icons::BOUNDING_BOX))
-                        .on_hover_text("Match the collider to the mesh shape")
+                        .on_hover_text(
+                            "Match the collider to the mesh shape (a trigger made to reach up keeps its reach)",
+                        )
                         .clicked()
                 {
                     actions.push(InspectorAction::FitCollider);

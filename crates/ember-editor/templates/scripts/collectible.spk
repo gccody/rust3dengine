@@ -1,14 +1,32 @@
 // A pickup: disappears when the player touches it.
-// Make this entity's collider a trigger (Is trigger) and tag the player "player".
+// Make this entity's collider a trigger (Is trigger). It reacts to entities
+// tagged `target_tag` (the Player controller and Rolling ball templates tag
+// their entity "player").
+export var target_tag: str = "player"
 export var spin_degrees: float = 120.0
+
+// Set once the console was told about an untagged player (see `hint`).
+var hinted = false
 
 fn on_update(dt: float) {
     self.rotate(quat.from_euler(0, math.radians(spin_degrees) * dt, 0))
 }
 
 fn on_collision(other: entity) {
-    if other.has_tag("player") {
+    if other.has_tag(target_tag) {
         print("picked up " + self.name)
         world.destroy(self)
+    } else {
+        hint(other)
     }
+}
+
+// Says once why touching the pickup does nothing when nothing in the game
+// carries `target_tag` (an untagged player, or a typo in Target Tag).
+fn hint(other: entity) {
+    if hinted or world.find_tagged(target_tag).valid() {
+        return
+    }
+    hinted = true
+    print(other.name + " touched a pickup, but nothing is tagged \"" + target_tag + "\", so nothing happens: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
 }

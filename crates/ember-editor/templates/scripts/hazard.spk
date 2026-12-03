@@ -14,8 +14,12 @@ export var knockback: float = 4.0
 var touching: [entity] = []
 var timers: [float] = []
 
+// Set once the console was told about an untagged player (see `hint`).
+var hinted = false
+
 fn on_collision(other: entity) {
     if not other.has_tag(target_tag) {
+        hint(other)
         return
     }
     hurt(other)
@@ -71,4 +75,14 @@ fn hurt(other: entity) {
         // Pushes only move dynamic bodies, never platforms or walls.
         other.apply_impulse((throw - other.velocity) * other.mass)
     }
+}
+
+// Says once why touching the hazard does nothing when nothing in the game
+// carries `target_tag` (an untagged player, or a typo in Target Tag).
+fn hint(other: entity) {
+    if hinted or world.find_tagged(target_tag).valid() {
+        return
+    }
+    hinted = true
+    print(other.name + " touched a hazard, but nothing is tagged \"" + target_tag + "\", so nothing happens: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
 }

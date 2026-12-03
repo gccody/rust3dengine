@@ -199,7 +199,10 @@ scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
   variable directly instead of `self.get_float(...)`.
 * `invalid entity (did world.find fail?)` — check `e.valid()` first; prefer
   `world.find_tagged("player")` over names users may change (the editor
-  warns when `world.find("Name")` names no entity in the project).
+  warns when `world.find("Name")` names no entity in the project, and when
+  a literal tag in `find_tagged`, `find_all`, `has_tag` or a `target_tag`
+  default is carried by nothing). The Player controller and Rolling ball
+  templates tag their entity `player` when attached in the editor.
 * `instruction budget exceeded` — an infinite loop; the hook is aborted.
 * Exported vars need constant initializers (`export var p = self.position` is
   rejected; assign it in `on_start`).

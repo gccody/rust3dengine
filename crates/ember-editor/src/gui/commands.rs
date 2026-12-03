@@ -2188,8 +2188,10 @@ pub fn drop_asset(
         }
     } else if lower.ends_with(".glb") || lower.ends_with(".gltf") {
         // Onto a player character (or its current model): the model becomes its look.
-        if let Some(character) =
-            onto.and_then(|o| crate::core::character_of(core.active_world(), o))
+        // Not in play mode (a character's look is edited in the scene): imported as usual.
+        if let Some(character) = onto
+            .filter(|_| !core.is_playing())
+            .and_then(|o| crate::core::character_drop_target(core.active_world(), o))
         {
             let r = core.set_character_model(character, path);
             if ui
@@ -2302,21 +2304,22 @@ pub fn assign_material(core: &mut EditorCore, ui: &mut UiState, id: EntityId, pa
 
 /// Attaches (or replaces) the script of an entity.
 pub fn attach_script(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
-    let p = path.to_string();
-    let r = core.edit("Attach script", move |w, _| {
-        let mut s = w
-            .get::<Script>(id)
-            .map(|s| (*s).clone())
-            .unwrap_or_default();
-        if s.path != p {
-            s.path = p;
-            s.fields.clear();
-        }
-        w.insert(id, s)
-            .map_err(|e| EditorError::Invalid(e.to_string()))
-    });
+    let r = core.attach_script(id, path);
     let name = core.active_world().name(id);
-    ui.report(r, |_| format!("Attached {path} to {name}"));
+    ui.report(r, |added| {
+        if added.is_empty() {
+            format!("Attached {path} to {name}")
+        } else {
+            format!(
+                "Attached {path} to {name} and tagged it {} (hazards, pickups and the follow camera find the player by its tag)",
+                added
+                    .iter()
+                    .map(|t| format!("\"{t}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    });
 }
 
 /// A file-name-safe stem for an entity or asset name ("Big Crate" → "big_crate").
@@ -2870,7 +2873,10 @@ mod tests {
             .find(|c| core.world.has::<ember_runtime::core::Animator>(*c))
             .expect("the model is the player's child");
         assert!(core.world.len() > before);
-        assert!(!core.world.has::<MeshRenderer>(player), "the capsule hides");
+        assert!(
+            !core.world.has::<MeshRenderer>(player),
+            "the capsule mesh is removed"
+        );
         assert_eq!(
             core.world.get::<Script>(model).map(|s| s.path.clone()),
             Some(crate::core::ANIMATION_SCRIPT.to_string())
@@ -2884,8 +2890,38 @@ mod tests {
             Some(model),
         );
         assert!(!core.world.contains(model));
+        let worn = |core: &EditorCore| -> Vec<EntityId> {
+            core.world
+                .children(player)
+                .into_iter()
+                .filter(|c| core.world.has::<ember_runtime::core::Animator>(*c))
+                .collect()
+        };
+        let model = worn(&core);
+        assert_eq!(model.len(), 1);
+        // Dropped onto another child of the player (a camera, a weapon socket): imported
+        // as its own object; the player keeps its look.
+        let socket = core
+            .edit("Socket", |w, _| {
+                let s = w.spawn_named("Hand socket");
+                w.insert(s, Transform::default()).unwrap();
+                w.set_parent(s, Some(player)).unwrap();
+                Ok(s)
+            })
+            .unwrap();
+        ui.actions.clear();
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            None,
+            Some(socket),
+        );
+        assert!(matches!(ui.actions.last(), Some(Action::ImportModel(..))));
+        assert_eq!(worn(&core), model);
         // Dropped onto anything else (or nothing): imported as its own object.
         let floor = core.world.find_by_name("Floor").unwrap();
+        ui.actions.clear();
         drop_asset(
             &mut core,
             &mut ui,
@@ -2894,6 +2930,25 @@ mod tests {
             Some(floor),
         );
         assert!(matches!(ui.actions.last(), Some(Action::ImportModel(..))));
+        // While the game runs a drop onto the player imports, as it always did.
+        core.start_play().unwrap();
+        ui.actions.clear();
+        ui.status = None;
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "assets/models/arm.glb",
+            None,
+            Some(player),
+        );
+        assert!(matches!(ui.actions.last(), Some(Action::ImportModel(..))));
+        assert!(
+            !ui.status.as_ref().is_some_and(|s| s.1),
+            "no \"stop the game first\" error: {:?}",
+            ui.status
+        );
+        core.stop_play();
+        assert_eq!(worn(&core), model);
     }
 
     #[test]

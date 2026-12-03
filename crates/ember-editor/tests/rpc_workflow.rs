@@ -2333,7 +2333,7 @@ fn agent_authors_stylized_rendering_probes_and_grading() {
 }
 
 #[test]
-fn agent_adds_effects_dresses_the_player_and_fixes_a_flat_trigger() {
+fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = EditorCore::open(dir.path(), true).unwrap();
     core.set_audio_enabled(false);
@@ -2418,7 +2418,8 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_flat_trigger() {
             .unwrap_err();
         assert_eq!(err.code, codes::INVALID_PARAMS);
 
-        // A 10 cm lava slab on a floor: reported, then made to reach up.
+        // A lava slab level with the floor: a walking character never touches it.
+        // Reported, then made to reach up.
         call(
             &mut c,
             "entity.create",
@@ -2432,7 +2433,7 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_flat_trigger() {
             &mut c,
             "entity.create",
             json!({"name": "Lava", "components": {
-                "transform": {"translation": [4.0, 0.05, 0.0], "scale": [3.0, 0.1, 3.0]},
+                "transform": {"translation": [4.0, 0.005, 0.0], "scale": [3.0, 0.01, 3.0]},
                 "collider": {"is_sensor": true},
             }}),
         )["id"]
@@ -2441,9 +2442,9 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_flat_trigger() {
         let problems = call(&mut c, "triggers.check", json!({}));
         assert_eq!(problems.as_array().unwrap().len(), 1, "{problems}");
         assert_eq!(problems[0]["id"], lava);
-        assert_eq!(problems[0]["kind"], "shallow");
+        assert_eq!(problems[0]["kind"], "under_feet");
         assert_eq!(problems[0]["fixable"], true);
-        assert_eq!(problems[0]["never_fires"], false);
+        assert_eq!(problems[0]["never_fires"], true);
         let r = call(&mut c, "triggers.reach_up", json!({"id": lava}));
         assert_eq!(r["changed"], true);
         assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
@@ -2462,5 +2463,61 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_flat_trigger() {
             1,
             "undone"
         );
+        call(&mut c, "triggers.reach_up", json!({"id": lava}));
+
+        // A hazard on the lava while nothing is tagged `player`: it never hurts anyone.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/lava.spk",
+                   "source": include_str!("../templates/scripts/hazard.spk")}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": lava, "path": "scripts/lava.spk"}),
+        );
+        assert_eq!(r["tags_added"], json!([]));
+        let problems = call(&mut c, "triggers.check", json!({}));
+        assert_eq!(problems[0]["kind"], "no_target", "{problems}");
+        assert_eq!(problems[0]["fixable"], false);
+        // Attaching the Player controller template tags the hero: fixed.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/hero.spk",
+                   "source": include_str!("../templates/scripts/player_controller.spk")}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": player, "path": "scripts/hero.spk"}),
+        );
+        assert_eq!(r["tags_added"], json!(["player"]));
+        assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
+        for bad in [
+            json!({"id": 99999, "path": "scripts/hero.spk"}),
+            json!({"id": player, "path": "../outside.spk"}),
+            json!({"id": player}),
+        ] {
+            let err = c.call("script.attach", bad).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS);
+        }
+        // Now a tagged moving body could wear a model too; an untagged one cannot.
+        let crate_ = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Crate", "components": {"rigid_body": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let err = c
+            .call(
+                "character.set_model",
+                json!({"id": crate_, "model": "assets/models/arm.glb"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
     });
 }

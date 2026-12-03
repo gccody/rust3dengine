@@ -27,17 +27,22 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "character.set_model",
         params: "id: int, model: string",
-        doc: "Put a glTF/GLB model on a character (an entity with a character controller or a moving rigid body): the model becomes its visual child, standing on the collider's feet and scaled to its height, the entity's own mesh is hidden, a previous model is replaced, and an animated model gets the Character animation script with its idle/walk/run/jump clips picked by name. One undo step. Returns {model, clips: {idle, walk, run, jump, fall}, scale, script}.",
+        doc: "Put a glTF/GLB model on a character (an entity with a character controller, or a moving rigid body tagged `player`, like a rolling ball), in edit mode: the model becomes its visual child, standing on the collider's feet (or the entity's mesh's, without a collider), scaled to its height and keeping its proportions on a stretched character, the entity's own mesh is removed, a previous model is replaced, and an animated model gets the Character animation script with its idle/walk/run/jump/fall clips picked by name. One undo step. Returns {model, clips: {idle, walk, run, jump, fall}, scale (the model's uniform world scale), script}.",
+    },
+    MethodDoc {
+        name: "script.attach",
+        params: "id: int, path: string",
+        doc: "Attach the script at `path` to an entity (replacing its script; field overrides are kept when it is the same script). A script made from the Player controller or Rolling ball template also tags the entity `player`, which hazards, pickups and the follow camera look for. One undo step. Returns {tags_added}.",
     },
     MethodDoc {
         name: "triggers.check",
         params: "",
-        doc: "Triggers of the active world that can never fire (no size, no collision layer, buried in a solid) or can hardly be touched (flat pads reaching under 15 cm above the floor), in id order: [{id, name, kind: no_size|no_layers|buried|shallow, never_fires, fixable, message}]. Play mode logs the same list when it starts.",
+        doc: "Triggers of the active world that can never fire, in id order: [{id, name, kind, never_fires, fixable, message}]. Kinds: no_size (scaled flat), no_layers, buried (deep inside a solid), under_feet (its top within a character controller's skin of the floor it lies on, or sunk into it: a character walking on the floor never touches it; fixable with triggers.reach_up), no_target (its script reacts to a tag that no entity, prefab or script has). Play mode logs the same list when it starts.",
     },
     MethodDoc {
         name: "triggers.reach_up",
-        params: "id: int, height?: number (1)",
-        doc: "Stretch a box trigger upright so it reaches `height` metres above the surface it lies on (its bottom stays; the mesh is unchanged), so anything over it touches it. One undo step. Returns {changed} (false: it already reached that high).",
+        params: "id: int, height?: number (0.25)",
+        doc: "Stretch an upright box trigger (turning around Y is fine) so it reaches `height` metres above the floor it lies on (its bottom stays; the mesh is unchanged), so characters walking over it touch it. One undo step. Returns {changed} (false: it already reached that high).",
     },
 ];
 
@@ -125,6 +130,13 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let model = req_str(p, "model")?;
             let result = core.set_character_model(id, model).map_err(from_editor)?;
             Ok(result.to_json())
+        })(),
+        "script.attach" => (|| {
+            let id = entity(p, "id")?
+                .ok_or_else(|| RpcError::invalid_params("missing entity parameter `id`"))?;
+            let path = req_str(p, "path")?;
+            let added = core.attach_script(id, path).map_err(from_editor)?;
+            Ok(json!({"tags_added": added}))
         })(),
         "triggers.check" => {
             let world = core.active_world();
