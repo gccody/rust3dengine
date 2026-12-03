@@ -5,11 +5,18 @@
 //! The work itself lives in [`EditorCore`] (`nav_bake`, `nav_clear`, `nav_debug_geometry`),
 //! shared with the `nav.*` RPC methods; this module only presents it. The overlay geometry is
 //! rebuilt only when what it shows changes: the navmesh revision (a rebake, an asset reload,
-//! carving in play mode) and the obstacles and links drawn on top of it, so drawing a large
-//! navmesh costs nothing per frame beyond handing the cached lines to the renderer.
+//! carving in play mode) and the obstacles and links drawn on top of it. Per frame the scene
+//! view compares the obstacles and links with the last ones seen (no allocation once warm),
+//! asks for the revision at most every [`REVISION_POLL`] in edit mode (it checks the asset
+//! file on disk), and reuses the projected fill while the camera stands still; the renderer
+//! gets the cached lines as a slice.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Rect};
-use ember_runtime::core::glam::{Vec2, Vec3, Vec4};
+use ember_runtime::core::glam::{Mat4, Vec2, Vec3, Vec4};
+use ember_runtime::core::world::Uid;
 use ember_runtime::core::{
     EntityId, NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle, World,
 };
@@ -21,20 +28,43 @@ use super::state::UiState;
 use crate::camera::world_to_screen;
 use crate::core::EditorCore;
 
-/// Cached overlay geometry and the key it was built for.
+/// How often the edit-mode overlay asks whether the baked asset changed on disk (bakes and
+/// clears made in the editor refresh it at once).
+pub const REVISION_POLL: Duration = Duration::from_millis(500);
+
+/// Cached overlay geometry and what it was built from.
 #[derive(Debug, Default)]
 pub struct NavToolsState {
-    key: Option<OverlayKey>,
+    /// The navmesh revision the geometry shows (`Some(None)`: no navmesh); `None` forces a
+    /// rebuild.
+    revision: Option<Option<(u64, u64)>>,
+    /// When the revision was last asked for.
+    checked: Option<Instant>,
+    /// The obstacles and links drawn, as last seen.
+    scene: Vec<Placed>,
+    /// Scratch buffer for the current frame's obstacles and links.
+    scratch: Vec<Placed>,
     lines: Vec<DebugLine>,
     triangles: Vec<([Vec3; 3], Vec4)>,
+    fill: Option<Fill>,
 }
 
-/// What the overlay depends on: the navmesh revision and a fingerprint of the obstacles and
-/// links drawn over it (`None` revision: no navmesh).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OverlayKey {
-    revision: Option<(u64, u64)>,
-    scene: u64,
+/// An obstacle or link and where its entity is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Placed {
+    id: EntityId,
+    active: bool,
+    xform: Mat4,
+    obstacle: Option<NavObstacle>,
+    link: Option<NavLink>,
+}
+
+/// The fill as projected for one camera and view rect.
+#[derive(Debug)]
+struct Fill {
+    camera: CameraDesc,
+    rect: Rect,
+    mesh: Arc<egui::Mesh>,
 }
 
 /// Display metadata `(title, icon, category, description)` of the navigation components.
@@ -115,31 +145,25 @@ pub fn overlay_visible(core: &EditorCore, ui: &UiState) -> bool {
         .any(|&id| world.contains(id) && has_nav_component(world, id))
 }
 
-/// Fingerprint of the scene data the overlay draws besides the mesh: obstacle and link
-/// components and where their entities are.
-fn scene_fingerprint(world: &World) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    let mut ids: Vec<EntityId> = world
-        .entities()
-        .into_iter()
-        .filter(|&e| world.has::<NavObstacle>(e) || world.has::<NavLink>(e))
-        .collect();
-    ids.sort_unstable();
-    for e in ids {
-        e.hash(&mut h);
-        world.is_active(e).hash(&mut h);
-        for f in world.global_transform(e).matrix().to_cols_array() {
-            f.to_bits().hash(&mut h);
-        }
-        if let Some(o) = world.get::<NavObstacle>(e) {
-            format!("{:?}", *o).hash(&mut h);
-        }
-        if let Some(l) = world.get::<NavLink>(e) {
-            format!("{:?}", *l).hash(&mut h);
-        }
+/// Collects the scene data the overlay draws besides the mesh into `out` (cleared first):
+/// obstacle and link components and where their entities are.
+fn collect_scene(world: &World, out: &mut Vec<Placed>) {
+    out.clear();
+    let place = |id: EntityId, obstacle: Option<NavObstacle>, link: Option<NavLink>| Placed {
+        id,
+        active: world.is_active(id),
+        xform: world.global_transform(id).matrix(),
+        obstacle,
+        link,
+    };
+    for (u, o) in world.ecs().query::<(&Uid, &NavObstacle)>().iter() {
+        out.push(place(u.0, Some(*o), None));
     }
-    h.finish()
+    for (u, l) in world.ecs().query::<(&Uid, &NavLink)>().iter() {
+        out.push(place(u.0, None, Some(*l)));
+    }
+    // Query order follows storage; sort so equal scenes compare equal.
+    out.sort_by_key(|p| (p.id, p.link.is_some()));
 }
 
 /// Converts debug geometry segments into depth-tested renderer lines (hidden behind walls,
@@ -156,48 +180,87 @@ pub fn to_lines(segments: &[(Vec3, Vec3, Vec4)]) -> Vec<DebugLine> {
         .collect()
 }
 
-/// Brings the cache up to date with the navmesh the editor shows. Returns true when it was
-/// rebuilt.
-pub fn refresh(core: &EditorCore, state: &mut NavToolsState) -> bool {
-    let key = OverlayKey {
-        revision: core.nav_revision(),
-        scene: scene_fingerprint(core.active_world()),
-    };
-    if state.key == Some(key) {
+/// Brings the cache up to date with the navmesh the editor shows (call once per frame while
+/// the overlay is visible; `now` paces the asset check). Returns true when it was rebuilt.
+pub fn refresh(core: &EditorCore, state: &mut NavToolsState, now: Instant) -> bool {
+    collect_scene(core.active_world(), &mut state.scratch);
+    let scene_changed = state.scratch != state.scene;
+    if scene_changed {
+        std::mem::swap(&mut state.scene, &mut state.scratch);
+    }
+    let poll_due = state
+        .checked
+        .is_none_or(|t| now.saturating_duration_since(t) >= REVISION_POLL);
+    // In play mode the revision is the running game's (no disk access, and carving changes
+    // it often), so it is asked for every frame.
+    if !(scene_changed || state.revision.is_none() || core.is_playing() || poll_due) {
+        return false;
+    }
+    state.checked = Some(now);
+    let revision = core.nav_revision();
+    if !scene_changed && state.revision == Some(revision) {
         return false;
     }
     let geo = core.nav_debug_geometry().unwrap_or_default();
     state.lines = to_lines(&geo.lines);
     state.triangles = geo.triangles;
-    state.key = Some(key);
+    state.revision = Some(revision);
+    state.fill = None;
     true
 }
 
-/// The overlay lines to add to the scene view this frame (empty when hidden).
-pub fn overlay_lines(core: &EditorCore, ui: &mut UiState) -> Vec<DebugLine> {
+/// Forces the next [`refresh`] to rebuild (after a bake or clear).
+pub fn invalidate(state: &mut NavToolsState) {
+    state.revision = None;
+}
+
+/// The overlay lines to add to the scene view this frame (empty when hidden), as refreshed
+/// by the scene view earlier in the frame.
+pub fn overlay_lines<'a>(core: &EditorCore, ui: &'a UiState) -> &'a [DebugLine] {
     if !overlay_visible(core, ui) {
-        return Vec::new();
+        return &[];
     }
-    refresh(core, &mut ui.nav_tools);
-    ui.nav_tools.lines.clone()
+    &ui.nav_tools.lines
 }
 
 /// Paints the navmesh's walkable surface, tinted by area, as a translucent fill over the
-/// scene view (the lines come from [`overlay_lines`]). Triangles crossing the near plane are
+/// scene view (the lines come from [`overlay_lines`]; call after [`refresh`]). The projected
+/// mesh is reused while the camera and view stay put. Triangles crossing the near plane are
 /// skipped rather than clipped; they are tiny at editing distances.
 pub fn paint_fill(
     painter: &egui::Painter,
-    core: &EditorCore,
-    ui: &UiState,
+    state: &mut NavToolsState,
     cam: &CameraDesc,
     rect: Rect,
 ) {
-    if !overlay_visible(core, ui) || ui.nav_tools.triangles.is_empty() {
+    if state.triangles.is_empty() {
         return;
     }
+    if let Some(f) = &state.fill
+        && f.camera == *cam
+        && f.rect == rect
+    {
+        if !f.mesh.is_empty() {
+            painter.add(egui::Shape::mesh(f.mesh.clone()));
+        }
+        return;
+    }
+    let mesh = Arc::new(project_fill(&state.triangles, cam, rect));
+    if !mesh.is_empty() {
+        painter.add(egui::Shape::mesh(mesh.clone()));
+    }
+    state.fill = Some(Fill {
+        camera: *cam,
+        rect,
+        mesh,
+    });
+}
+
+/// Projects the fill triangles into the view `rect`.
+fn project_fill(triangles: &[([Vec3; 3], Vec4)], cam: &CameraDesc, rect: Rect) -> egui::Mesh {
     let size = Vec2::new(rect.width(), rect.height());
     let mut mesh = egui::Mesh::default();
-    for (tri, color) in &ui.nav_tools.triangles {
+    for (tri, color) in triangles {
         let mut pts = [Pos2::ZERO; 3];
         let mut ok = true;
         for (k, p) in tri.iter().enumerate() {
@@ -223,9 +286,7 @@ pub fn paint_fill(
         }
         mesh.add_triangle(base, base + 1, base + 2);
     }
-    if !mesh.is_empty() {
-        painter.add(egui::Shape::mesh(mesh));
-    }
+    mesh
 }
 
 /// Screen color of an area fill: the debug color at a lighter opacity, so the scene stays
@@ -248,7 +309,7 @@ pub fn bake(core: &mut EditorCore, ui: &mut UiState) {
         }
         msg
     });
-    ui.nav_tools.key = None;
+    invalidate(&mut ui.nav_tools);
 }
 
 /// Deletes the baked navmesh asset.
@@ -262,7 +323,7 @@ pub fn clear(core: &mut EditorCore, ui: &mut UiState) {
             format!("No baked navmesh at {path}")
         }
     });
-    ui.nav_tools.key = None;
+    invalidate(&mut ui.nav_tools);
 }
 
 /// Can the scene be baked (it has a surface, and is not a prefab being edited)?
@@ -348,24 +409,94 @@ mod tests {
         assert_eq!((r, g), (255, 0), "channels are clamped");
     }
 
+    fn scene(w: &World) -> Vec<Placed> {
+        let mut v = Vec::new();
+        collect_scene(w, &mut v);
+        v
+    }
+
     #[test]
-    fn fingerprint_follows_obstacles_only() {
+    fn scene_snapshot_follows_obstacles_and_links_only() {
         let mut w = World::new();
         let a = w.spawn_named("a");
-        let base = scene_fingerprint(&w);
+        let base = scene(&w);
         w.insert(a, ember_runtime::core::Transform::default())
             .unwrap();
-        assert_eq!(
-            scene_fingerprint(&w),
-            base,
-            "unrelated entities do not matter"
-        );
+        assert_eq!(scene(&w), base, "unrelated entities do not matter");
         w.insert(a, NavObstacle::default()).unwrap();
-        let with = scene_fingerprint(&w);
+        let with = scene(&w);
         assert_ne!(with, base);
+        assert_eq!(scene(&w), with, "stable while nothing changes");
         w.insert(a, ember_runtime::core::Transform::from_translation(Vec3::X))
             .unwrap();
         w.update_global_transforms();
-        assert_ne!(scene_fingerprint(&w), with, "moving an obstacle changes it");
+        assert_ne!(scene(&w), with, "moving an obstacle changes it");
+        let moved = scene(&w);
+        w.insert(a, NavLink::default()).unwrap();
+        assert_ne!(scene(&w), moved, "links count too");
+    }
+
+    #[test]
+    fn refresh_rebuilds_only_on_change_and_paces_the_asset_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        let mut state = NavToolsState::default();
+        let t0 = Instant::now();
+        assert!(refresh(&core, &mut state, t0), "first call builds");
+        assert!(!refresh(&core, &mut state, t0), "nothing changed");
+        assert!(
+            !refresh(&core, &mut state, t0 + REVISION_POLL * 2),
+            "polling an unchanged asset rebuilds nothing"
+        );
+        invalidate(&mut state);
+        assert!(
+            refresh(&core, &mut state, t0),
+            "bakes and clears force a rebuild"
+        );
+    }
+
+    #[test]
+    fn fill_is_projected_once_per_camera() {
+        let mut state = NavToolsState {
+            triangles: vec![(
+                [
+                    Vec3::new(-1.0, 0.0, -5.0),
+                    Vec3::new(1.0, 0.0, -5.0),
+                    Vec3::new(0.0, 1.0, -5.0),
+                ],
+                Vec4::new(0.0, 0.5, 1.0, 0.35),
+            )],
+            ..NavToolsState::default()
+        };
+        let cam = CameraDesc::look_at(
+            Vec3::new(0.0, 0.5, 0.0),
+            Vec3::new(0.0, 0.5, -5.0),
+            60f32.to_radians(),
+            0.1,
+            100.0,
+        );
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            paint_fill(&painter, &mut state, &cam, rect);
+            let first = state.fill.as_ref().unwrap().mesh.clone();
+            assert!(!first.is_empty(), "the triangle is in view");
+            paint_fill(&painter, &mut state, &cam, rect);
+            assert!(
+                Arc::ptr_eq(&first, &state.fill.as_ref().unwrap().mesh),
+                "reused"
+            );
+            let moved = CameraDesc {
+                position: Vec3::new(0.2, 0.5, 0.0),
+                ..cam
+            };
+            paint_fill(&painter, &mut state, &moved, rect);
+            assert!(
+                !Arc::ptr_eq(&first, &state.fill.as_ref().unwrap().mesh),
+                "reprojected"
+            );
+        });
+        out.textures_delta.clear();
     }
 }

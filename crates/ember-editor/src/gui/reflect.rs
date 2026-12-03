@@ -583,19 +583,13 @@ fn edit_hinted(
             }
             Some(changed)
         }
-        (FieldHint::Asset(exts), Value::String(s)) => {
-            let mut val = (!s.is_empty()).then(|| s.clone());
+        (FieldHint::Asset(exts), Value::String(_))
+        | (FieldHint::OptionalAsset(exts), Value::String(_) | Value::Null) => {
+            let optional = matches!(hint, FieldHint::OptionalAsset(_));
+            let mut val = v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
             let changed = widgets::row(ui, label, |ui| asset_field(ui, id, &mut val, exts, ctx));
             if changed {
-                *s = val.unwrap_or_default();
-            }
-            Some(changed)
-        }
-        (FieldHint::Asset(exts), Value::Null) => {
-            let mut val = None;
-            let changed = widgets::row(ui, label, |ui| asset_field(ui, id, &mut val, exts, ctx));
-            if changed && let Some(p) = val {
-                *v = Value::String(p);
+                *v = field_hints::asset_value(val, optional);
             }
             Some(changed)
         }

@@ -721,6 +721,8 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        // Ages the cached scene-view UI layout (see `ui_tools::ViewLayout`).
+        self.ui.ui_tools.frame += 1;
         let dt = now.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = now;
         let ms = (dt * 1000.0) as f32;
@@ -849,7 +851,7 @@ impl App {
             };
             viewport::overlay_lines(core, &self.ui, &bounds)
         };
-        overlay.extend(nav_tools::overlay_lines(&self.core, &mut self.ui));
+        overlay.extend_from_slice(nav_tools::overlay_lines(&self.core, &self.ui));
         let gpu = self.gpu.as_mut().expect("gpu initialized");
 
         // Scene into the viewport texture (only when the Scene tab is visible).
@@ -901,12 +903,17 @@ impl App {
                             self.ui.game_scale,
                         );
                         let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
+                        let (layout, cmds) =
+                            self.core.ui_preview_with(map.screen, map.dpi, &camera);
+                        // The next frame's handles, picking and inspector reuse this layout.
+                        self.ui.ui_tools.view = Some(ui_tools::ViewLayout {
+                            layout,
+                            map,
+                            camera,
+                            frame: self.ui.ui_tools.frame,
+                        });
                         std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
-                            &self
-                                .core
-                                .ui_preview_commands_with(map.screen, map.dpi, &camera),
-                            map.screen,
-                            view,
+                            &cmds, map.screen, view,
                         ))
                     }
                     _ => std::borrow::Cow::Borrowed(&[][..]),

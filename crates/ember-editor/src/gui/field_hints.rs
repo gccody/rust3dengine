@@ -24,8 +24,11 @@ pub enum FieldHint {
     Tagged(&'static [(&'static str, fn() -> Value)]),
     /// An [`ember_runtime::core::EntityId`] (0 = none).
     Entity,
-    /// A project asset path with one of these extensions.
+    /// A project asset path with one of these extensions (a `String`; none is `""`).
     Asset(&'static [&'static str]),
+    /// An optional project asset path (an `Option<String>`; none is `null`, never `""`,
+    /// which the engine would try to load).
+    OptionalAsset(&'static [&'static str]),
     /// Free text that may span lines.
     Multiline,
     /// An optional 3-vector (`null` or `[x, y, z]`) that starts at this value when enabled.
@@ -100,8 +103,8 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
         ("fog", "mode") => Enum(&["Linear", "Exponential", "ExponentialSquared"]),
         ("material", "filter") => Enum(&["Linear", "Nearest"]),
         ("material", "wrap_u" | "wrap_v") => Enum(WRAP),
-        ("mesh_renderer", "material_asset") => Asset(&[MATERIAL_EXT]),
-        (_, "color_lut") => Asset(LUT_EXTS),
+        ("mesh_renderer", "material_asset") => OptionalAsset(&[MATERIAL_EXT]),
+        (_, "color_lut") => OptionalAsset(LUT_EXTS),
         _ => return None,
     })
 }
@@ -126,6 +129,16 @@ pub fn variant_label(variant: &str) -> String {
         prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
     }
     out
+}
+
+/// The JSON value an asset picker stores: the path, or "none" as `null` for optional fields
+/// and `""` for plain string fields.
+pub fn asset_value(path: Option<String>, optional: bool) -> Value {
+    match path {
+        Some(p) if !p.is_empty() => Value::String(p),
+        _ if optional => Value::Null,
+        _ => Value::String(String::new()),
+    }
 }
 
 /// Interprets a JSON entity reference (a non-negative integer; 0 is "none").
@@ -219,10 +232,13 @@ mod tests {
             hint("ui_text", "font"),
             Some(FieldHint::Asset(&[".ttf", ".otf"]))
         );
-        assert_eq!(hint("env", "color_lut"), Some(FieldHint::Asset(LUT_EXTS)));
+        assert_eq!(
+            hint("env", "color_lut"),
+            Some(FieldHint::OptionalAsset(LUT_EXTS))
+        );
         assert_eq!(
             hint("mesh_renderer", "material_asset"),
-            Some(FieldHint::Asset(&[".material.ron"]))
+            Some(FieldHint::OptionalAsset(&[".material.ron"]))
         );
         assert_eq!(
             hint("ui_button.transition", "hover_image"),
@@ -233,6 +249,21 @@ mod tests {
         assert_eq!(hint("ui_canvas", "sort_order"), None);
         // The owner is the last path segment only.
         assert_eq!(hint("fog.material", "mode"), None);
+    }
+
+    #[test]
+    fn clearing_an_optional_asset_writes_null() {
+        assert_eq!(asset_value(None, true), Value::Null);
+        assert_eq!(asset_value(Some(String::new()), true), Value::Null);
+        assert_eq!(asset_value(None, false), json!(""));
+        assert_eq!(asset_value(Some("a.cube".into()), true), json!("a.cube"));
+        // The optional fields really are options: null loads as "no asset".
+        let env: ember_runtime::core::scene::EnvironmentSettings =
+            serde_json::from_value(json!({"color_lut": null})).unwrap();
+        assert!(env.color_lut.is_none());
+        let mr: ember_runtime::core::MeshRenderer =
+            serde_json::from_value(json!({"material_asset": null})).unwrap();
+        assert!(mr.material_asset.is_none());
     }
 
     #[test]

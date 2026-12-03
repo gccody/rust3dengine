@@ -46,10 +46,6 @@ file.
   world-space canvases (today those elements are edited in the inspector);
   the navmesh fill overlay is drawn without depth and tints walls in front
   of it (the outline lines are depth-tested).
-* **Game UI activation:** `ember_runtime::ui::layout::compute_layout`
-  ignores entity activation, so a deactivated canvas or element is still
-  laid out, drawn (in play and in the editor preview) and hit; it should
-  skip entities that are inactive in the hierarchy like every other system.
 
 ## Gameplay services (independent review)
 

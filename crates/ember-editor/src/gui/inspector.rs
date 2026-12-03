@@ -38,6 +38,17 @@ pub struct InspectorState {
     add_filter: String,
 }
 
+impl InspectorState {
+    /// Closes the inspector's pending edit, so a tool that opens its own undo step (a
+    /// viewport handle drag) does not merge into it or close it under the wrong label.
+    pub fn end_edit(&mut self, core: &mut EditorCore) {
+        if self.editing {
+            core.end_edit();
+            self.editing = false;
+        }
+    }
+}
+
 /// Display metadata of a component kind.
 #[derive(Debug)]
 pub struct ComponentInfo {
@@ -398,6 +409,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         component_body(
                             u,
                             core,
+                            &ui.ui_tools,
                             id,
                             kind,
                             &mut rec,
@@ -728,6 +740,7 @@ fn fitted_shape(world: &World, id: EntityId) -> Option<ColliderShape> {
 fn component_body(
     u: &mut Ui,
     core: &EditorCore,
+    ui_tools: &super::ui_tools::UiToolsState,
     id: EntityId,
     kind: ComponentKind,
     rec: &mut EntityRecord,
@@ -1207,7 +1220,9 @@ fn component_body(
             }
         }
         _ => {
-            if let Some(changed) = super::ui_tools::component_body(u, core, id, kind.name(), rec) {
+            if let Some(changed) =
+                super::ui_tools::component_body(u, core, ui_tools, id, kind.name(), rec)
+            {
                 return changed;
             }
             if let Some(j) = json.get_mut(&kind) {

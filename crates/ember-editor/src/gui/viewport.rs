@@ -282,13 +282,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // ---- Navmesh fill (lines come from `overlay_lines` through the renderer).
     let cam = core.editor_camera.desc();
     if super::nav_tools::overlay_visible(core, ui) {
-        super::nav_tools::refresh(core, &mut ui.nav_tools);
-        super::nav_tools::paint_fill(&painter, core, ui, &cam, rect);
+        // Once per frame; the renderer's overlay lines read the same cache.
+        super::nav_tools::refresh(core, &mut ui.nav_tools, std::time::Instant::now());
+        super::nav_tools::paint_fill(&painter, &mut ui.nav_tools, &cam, rect);
     }
 
-    // ---- Game UI laid out for this view (edit mode): handles and click picking.
+    // ---- Game UI laid out for this view (edit mode): handles and click picking. The
+    // preview's layout is reused while it fits (see `ui_tools::ViewLayout`).
     let ui_map = ui_tools::ViewMap::new(rect, ui.viewport_pixels, ui.game_scale);
-    let ui_layout = (!playing).then(|| ui_tools::layout_for_view(core, &ui_map));
+    ui.ui_tools.map = Some(ui_map);
+    if playing && ui.ui_tools.drag.is_some() {
+        ui.ui_tools.finish_drag(core);
+    }
+    let mut ui_view = (!playing && ui_tools::layout_needed(core))
+        .then(|| ui.ui_tools.take_view(core, ui_map, &cam));
 
     // ---- Gizmo (edit mode only). UI elements get rect handles instead.
     let roots = if playing {
@@ -343,8 +350,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // pixels and may already be off a thin axis line.
     let (press_origin, pressed_now) =
         ctx.input(|i| (i.pointer.press_origin(), i.pointer.primary_pressed()));
-    let ui_busy = match &ui_layout {
-        Some(l) if ui.drag.is_none() && ui.marquee.is_none() => {
+    let ui_busy = match &ui_view {
+        Some(v) if ui.drag.is_none() && ui.marquee.is_none() => {
             let input = ui_tools::ViewInput {
                 response: &response,
                 pointer,
@@ -353,7 +360,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 primary_down: primary,
                 snap: ui.snap || modifiers.command,
             };
-            ui_tools::viewport_tools(&painter, core, ui, l, &ui_map, &input)
+            ui_tools::viewport_tools(&painter, core, ui, &v.layout, &ui_map, &input)
         }
         _ => false,
     };
@@ -535,15 +542,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !modifiers.alt
         && let Some(p) = pointer
     {
-        let ui_hit = if ui.view.game_ui {
-            ui_layout.as_ref().and_then(|l| {
-                ui_tools::pick(
-                    core.active_world(),
-                    l,
-                    ui_map.to_px(p),
-                    core.selection.ids(),
-                )
-            })
+        let ui_hit = if ui.view.game_ui && !playing {
+            let v = match ui_view.take() {
+                Some(v) => v,
+                None => ui.ui_tools.take_view(core, ui_map, &cam),
+            };
+            let hit = ui_tools::pick(
+                core.active_world(),
+                &v.layout,
+                ui_map.to_px(p),
+                core.selection.ids(),
+            );
+            ui_view = Some(v);
+            hit
         } else {
             None
         };
@@ -658,8 +669,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             PALETTE.accent,
         );
     }
+    if let Some(v) = ui_view {
+        ui.ui_tools.view = Some(v);
+    }
     if !playing {
-        ui_tools::overlay(&ctx, core, ui, rect, &ui_map);
+        ui_tools::overlay(&ctx, core, ui, rect);
     }
     overlays(u, core, ui, rect);
     let _ = flying;

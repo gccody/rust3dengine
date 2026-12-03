@@ -113,6 +113,9 @@ pub enum Command {
     NavClear,
     /// Size the selected UI image to its texture.
     UiNativeSize,
+    /// Apply an anchor preset to the selected UI element: `(preset, also set the pivot,
+    /// also move it onto the anchors)`. Picked from a grid, so it is not in [`Command::ALL`].
+    UiAnchorPreset(ember_runtime::ui::layout::AnchorPreset, bool, bool),
     /// Show the scene viewport.
     ShowScene,
     /// Show the hierarchy.
@@ -235,6 +238,7 @@ impl Command {
             Command::NavBake => "Bake Navigation Mesh",
             Command::NavClear => "Clear Baked Navigation Mesh",
             Command::UiNativeSize => "Set UI Image to Native Size",
+            Command::UiAnchorPreset(..) => "Apply Anchor Preset",
             Command::ShowScene => "Show Scene View",
             Command::ShowHierarchy => "Show Hierarchy",
             Command::ShowInspector => "Show Inspector",
@@ -288,6 +292,7 @@ impl Command {
             Command::NavBake => icons::FIRE,
             Command::NavClear => icons::TRASH,
             Command::UiNativeSize => icons::FRAME_CORNERS,
+            Command::UiAnchorPreset(..) => icons::ANCHOR,
             Command::ShowScene => icons::CUBE,
             Command::ShowHierarchy => icons::TREE_STRUCTURE,
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
@@ -397,6 +402,7 @@ impl Command {
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
             Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
+            Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
             _ => true,
         }
     }
@@ -508,6 +514,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::NavBake => super::nav_tools::bake(core, ui),
         Command::NavClear => super::nav_tools::clear(core, ui),
         Command::UiNativeSize => super::ui_tools::set_native_size(core, ui),
+        Command::UiAnchorPreset(preset, set_pivot, snap) => {
+            super::ui_tools::apply_anchor_preset(core, ui, preset, set_pivot, snap)
+        }
         Command::ShowScene => ui.focus_tab(Tab::Scene),
         Command::ShowHierarchy => ui.focus_tab(Tab::Hierarchy),
         Command::ShowInspector => ui.focus_tab(Tab::Inspector),

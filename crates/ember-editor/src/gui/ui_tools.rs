@@ -5,11 +5,16 @@
 //! The scene view lays the UI out exactly as the game will at the view's size, with
 //! world-space canvases projected by the *editor* camera, so the outlines and handles sit on
 //! what the edit-mode preview draws (see `gui::mod`, which renders the preview with the same
-//! parameters through [`ViewMap`]). Dragging a handle computes the element's new `ui_rect`
-//! with [`EditorCore::ui_rect_for`], the same solver behind the `ui.set_rect` RPC method,
-//! applies it live, and records the whole drag as one undo step. Everything that can be
-//! decided without egui (handle hit testing, drag arithmetic, snapping, preset matching) is
-//! a plain function with unit tests.
+//! parameters through [`ViewMap`]). Laying out a large UI is not free, so it happens about
+//! once per frame: the preview stores the layout it drew as a [`ViewLayout`], and the next
+//! frame's handles, picking and UI Rect inspector reuse it while it still matches the view
+//! (the scene view lays out again only when the preview is off and a UI element is
+//! selected, or when the camera moved a world-space canvas). Dragging a handle computes the
+//! element's new `ui_rect` with [`EditorCore::ui_rect_for_snapped`], the solver behind the
+//! `ui.set_rect` RPC method, applies it live, and records the whole drag as one undo step.
+//! Everything that can be decided without egui (handle hit testing, drag arithmetic,
+//! snapping, preset matching, picking, the drag's undo step) is a plain function with unit
+//! tests.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui};
 use ember_runtime::core::glam::{Affine2, Vec2};
@@ -19,14 +24,15 @@ use ember_runtime::core::ui::{
     UiToggle,
 };
 use ember_runtime::core::{EntityId, World};
-use ember_runtime::ui::layout::{AnchorPreset, ComputedLayout, Rect2};
+use ember_runtime::renderer::CameraDesc;
+use ember_runtime::ui::layout::{AnchorPreset, CanvasMap, ComputedLayout, Rect2, UiNode};
 
 use super::commands::Command;
 use super::icons;
 use super::state::UiState;
 use super::theme::PALETTE;
 use super::widgets::{self, row_with_tip};
-use crate::core::EditorCore;
+use crate::core::{EditorCore, UiSnap};
 
 /// A part of a selected element's rect that can be dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,15 +232,19 @@ pub fn drag_rect(start: Rect2, h: Handle, delta: Vec2, mods: DragMods) -> Rect2 
     Rect2 { min, max }
 }
 
-/// Rounds a rect's position and size to multiples of `step` canvas units (`step <= 0`
-/// leaves it unchanged).
-pub fn snap_rect(rect: &mut UiRect, step: f32) {
-    if !(step.is_finite() && step > 0.0) {
-        return;
+/// How a drag with handle `h` rounds to `step` canvas units: a move rounds the position and
+/// keeps the size, a resize rounds the edges that move (both edges of an axis in a symmetric
+/// resize), so nothing the user did not drag changes.
+pub fn drag_snap(h: Handle, mods: DragMods, step: f32) -> UiSnap {
+    if h == Handle::Move {
+        return UiSnap::Move(step);
     }
-    let snap = |v: f32| (v / step).round() * step;
-    rect.position = Vec2::new(snap(rect.position.x), snap(rect.position.y));
-    rect.size = Vec2::new(snap(rect.size.x), snap(rect.size.y));
+    let [mut l, mut t, mut r, mut b] = h.edges();
+    if mods.symmetric {
+        (l, r) = (l || r, l || r);
+        (t, b) = (t || b, t || b);
+    }
+    UiSnap::Edges(step, [l, t, r, b])
 }
 
 /// The anchor preset `rect` currently uses, if its anchors match one exactly.
@@ -339,8 +349,41 @@ pub struct RectDrag {
     pub start_rect: Rect2,
     /// Pointer position when the drag started (layout pixels).
     pub start_pointer: Vec2,
-    /// The rect at the last update (drawn instead of the stale layout).
+    /// The rect as stored at the last update, on screen (drawn instead of the stale layout).
     pub current: Rect2,
+    /// Did this drag open the pending undo step? Only then does it close it.
+    pub owns_edit: bool,
+}
+
+/// A layout of the game UI for the scene view, kept for reuse within about a frame.
+#[derive(Debug)]
+pub struct ViewLayout {
+    /// The layout.
+    pub layout: ComputedLayout,
+    /// The view it was computed for.
+    pub map: ViewMap,
+    /// The camera world-space canvases were projected with.
+    pub camera: CameraDesc,
+    /// [`UiToolsState::frame`] when it was computed.
+    pub frame: u64,
+}
+
+impl ViewLayout {
+    /// Is the layout still right for `map` and `camera` in frame `frame`? It must come from
+    /// this frame or the previous one (the preview of the previous frame laid out the world
+    /// after that frame's edits), for the same view, and for the same camera unless no
+    /// world-space canvas depends on it.
+    pub fn fits(&self, map: &ViewMap, camera: &CameraDesc, frame: u64) -> bool {
+        self.frame + 1 >= frame
+            && self.frame <= frame
+            && self.map == *map
+            && (self.camera == *camera
+                || self
+                    .layout
+                    .canvases
+                    .iter()
+                    .all(|c| matches!(c.map, CanvasMap::Screen { .. })))
+    }
 }
 
 /// Scene-view state of the UI tools.
@@ -350,6 +393,60 @@ pub struct UiToolsState {
     pub drag: Option<RectDrag>,
     /// Handle under the pointer.
     pub hovered: Option<Handle>,
+    /// The latest scene-view layout (see [`ViewLayout::fits`]).
+    pub view: Option<ViewLayout>,
+    /// The scene view's mapping as last drawn (the inspector's anchor presets use it).
+    pub map: Option<ViewMap>,
+    /// Frame counter, advanced once per editor frame by `gui::App`.
+    pub frame: u64,
+}
+
+impl UiToolsState {
+    /// The cached layout if it fits `map` and `camera` this frame, else a new one (which is
+    /// kept for the rest of the frame). The caller puts it back into [`UiToolsState::view`]
+    /// when done.
+    pub fn take_view(
+        &mut self,
+        core: &EditorCore,
+        map: ViewMap,
+        camera: &CameraDesc,
+    ) -> ViewLayout {
+        match self.view.take() {
+            Some(v) if v.fits(&map, camera, self.frame) => v,
+            _ => ViewLayout {
+                layout: core.ui_layout_with(map.screen, map.dpi, camera),
+                map,
+                camera: *camera,
+                frame: self.frame,
+            },
+        }
+    }
+
+    /// Ends a handle drag: closes its undo step if it opened it and the step is still open.
+    pub fn finish_drag(&mut self, core: &mut EditorCore) {
+        if let Some(d) = self.drag.take()
+            && d.owns_edit
+            && core.is_editing()
+        {
+            core.end_edit();
+        }
+    }
+}
+
+/// Starts a drag: closes a pending inspector edit first (so both keep their own undo step
+/// and label), then opens the drag's step.
+pub fn start_drag(core: &mut EditorCore, ui: &mut UiState, mut drag: RectDrag) {
+    ui.inspector.end_edit(core);
+    let open = core.is_editing();
+    core.begin_edit(drag.handle.label());
+    drag.owns_edit = !open && core.is_editing();
+    ui.ui_tools.drag = Some(drag);
+}
+
+/// Can the drag keep writing? Not once its undo step was closed behind its back (Ctrl+Z
+/// mid-drag, play mode starting): its writes would be neither undoable nor saved.
+pub fn drag_alive(core: &EditorCore, d: &RectDrag) -> bool {
+    d.owns_edit && core.is_editing() && !core.is_playing()
 }
 
 /// Is `id` a UI element placed inside a canvas (as opposed to a canvas root or a 3D
@@ -358,20 +455,33 @@ pub fn is_ui_element(world: &World, id: EntityId) -> bool {
     world.has::<UiRect>(id) && ember_runtime::bindings_ui::canvas_of(world, id).is_some()
 }
 
-/// Does the element draw something (so clicking it in the view should select it)?
-fn has_visual(world: &World, id: EntityId) -> bool {
-    world.has::<UiImage>(id)
-        || world.has::<UiText>(id)
+/// Alpha below which an element counts as invisible for picking.
+const INVISIBLE: f32 = 0.01;
+
+/// Does the element visibly draw something (so clicking it in the view should select it)?
+/// Faded-out groups, fully transparent images and texts, and entities that no longer exist
+/// are skipped, so an invisible overlay cannot swallow clicks meant for the scene.
+fn pickable(world: &World, n: &UiNode) -> bool {
+    let id = n.entity;
+    if n.alpha <= INVISIBLE || !world.contains(id) || !world.is_active(id) {
+        return false;
+    }
+    world
+        .get::<UiImage>(id)
+        .is_some_and(|i| i.color.w > INVISIBLE)
+        || world
+            .get::<UiText>(id)
+            .is_some_and(|t| t.color.w > INVISIBLE && !t.text.is_empty())
         || ember_runtime::ui::is_widget(world, id)
         || world.has::<UiScrollView>(id)
 }
 
-/// The UI element a click at layout pixel `p` selects: the topmost element that draws
-/// something there, except that a click on a widget's part (a button's label, a slider's
-/// handle) selects the widget first, and a second click drills down to the part (the way a
-/// click on a model selects the model before its pieces).
+/// The UI element a click at layout pixel `p` selects: the topmost element that visibly
+/// draws something there, except that a click on a widget's part (a button's label, a
+/// slider's handle) selects the widget first, and a second click drills down to the part
+/// (the way a click on a model selects the model before its pieces).
 pub fn pick(world: &World, l: &ComputedLayout, p: Vec2, selected: &[EntityId]) -> Option<EntityId> {
-    let i = l.hit_test(p, |n| has_visual(world, n.entity))?;
+    let i = l.hit_test(p, |n| pickable(world, n))?;
     let chain: Vec<EntityId> = l.chain(i).into_iter().map(|j| l.nodes[j].entity).collect();
     let hit = chain[0];
     let widget = chain
@@ -384,9 +494,35 @@ pub fn pick(world: &World, l: &ComputedLayout, p: Vec2, selected: &[EntityId]) -
     }
 }
 
-/// Lays the active world's UI out for the scene view.
-pub fn layout_for_view(core: &EditorCore, map: &ViewMap) -> ComputedLayout {
-    core.ui_layout_with(map.screen, map.dpi, &core.editor_camera.desc())
+/// Does the scene view need the UI layout every frame (to outline and handle a selected UI
+/// element)? Picking needs it only on a click.
+pub fn layout_needed(core: &EditorCore) -> bool {
+    let world = core.active_world();
+    core.selection
+        .ids()
+        .iter()
+        .any(|&id| world.contains(id) && is_ui_element(world, id))
+}
+
+/// Why an element without handles has none, shown while hovering it.
+pub fn no_handles_reason(l: &ComputedLayout, i: usize) -> &'static str {
+    let n = &l.nodes[i];
+    if n.controlled {
+        return "Placed by its parent's layout: size it with a UI Layout Element";
+    }
+    let rotated_parent = n.parent.is_some_and(|p| {
+        let m = l.nodes[p].xform.matrix2;
+        m.x_axis.y.abs() > 1e-4 || m.y_axis.x.abs() > 1e-4 || m.x_axis.x < 0.0 || m.y_axis.y < 0.0
+    });
+    let world_canvas = l
+        .canvases
+        .get(n.canvas)
+        .is_some_and(|c| matches!(c.map, CanvasMap::World(_)));
+    if world_canvas && !rotated_parent {
+        "On a world-space canvas seen at an angle: edit its rect in the Inspector"
+    } else {
+        "Inside a rotated parent: edit its rect in the Inspector"
+    }
 }
 
 /// The per-frame inputs of [`viewport_tools`].
@@ -433,12 +569,14 @@ pub fn viewport_tools(
     }
     let primary = core.selection.primary();
     let node = primary.and_then(|id| l.index_of(id).map(|i| (id, i)));
-    // A drag ends when its element is no longer the primary selection.
-    if let Some(d) = &ui.ui_tools.drag
-        && (primary != Some(d.entity) || node.is_none())
-    {
-        ui.ui_tools.drag = None;
-        core.end_edit();
+    // A drag ends when its element is no longer the primary selection, and is dropped when
+    // its undo step was closed behind its back (undo, play).
+    if let Some(d) = &ui.ui_tools.drag {
+        if !drag_alive(core, d) {
+            ui.ui_tools.drag = None;
+        } else if primary != Some(d.entity) || node.is_none() {
+            ui.ui_tools.finish_drag(core);
+        }
     }
     let Some((id, i)) = node else {
         ui.ui_tools.hovered = None;
@@ -512,14 +650,27 @@ pub fn viewport_tools(
     {
         let start = map.to_px(origin);
         if let Some(h) = handle_hit(r, start, grab) {
-            core.begin_edit(h.label());
-            ui.ui_tools.drag = Some(RectDrag {
-                entity: id,
-                handle: h,
-                start_rect: r,
-                start_pointer: start,
-                current: r,
-            });
+            start_drag(
+                core,
+                ui,
+                RectDrag {
+                    entity: id,
+                    handle: h,
+                    start_rect: r,
+                    start_pointer: start,
+                    current: r,
+                    owns_edit: false,
+                },
+            );
+            if !ui
+                .ui_tools
+                .drag
+                .as_ref()
+                .is_some_and(|d| drag_alive(core, d))
+            {
+                // No undo step could be opened: do not edit at all.
+                ui.ui_tools.drag = None;
+            }
         }
     }
 
@@ -534,24 +685,24 @@ pub fn viewport_tools(
                 keep_aspect: input.modifiers.shift,
             };
             let target = drag_rect(d.start_rect, d.handle, p - d.start_pointer, mods);
-            match core.ui_rect_for(l, d.entity, target) {
-                Ok(mut new_rect) => {
-                    if input.snap {
-                        snap_rect(&mut new_rect, 10.0);
-                    } else {
-                        snap_rect(&mut new_rect, 1.0);
+            let step = if input.snap { 10.0 } else { 1.0 };
+            let snap = drag_snap(d.handle, mods, step);
+            match core.ui_rect_for_snapped(l, d.entity, target, Some(snap)) {
+                Ok(new_rect) => {
+                    d.current = core
+                        .ui_screen_rect_for(l, d.entity, &new_rect)
+                        .unwrap_or(target);
+                    if let Err(e) = core.world.insert(d.entity, new_rect) {
+                        log::debug!("ui handle drag: {e}");
                     }
-                    let _ = core.world.insert(d.entity, new_rect);
-                    d.current = target;
                     let scale = l.canvases.get(n.canvas).map_or(1.0, |c| c.scale.max(1e-6));
-                    readout = Some((p, target.size() / scale));
+                    readout = Some((p, d.current.size() / scale));
                 }
                 Err(e) => log::debug!("ui handle drag: {e}"),
             }
         }
         if !input.primary_down {
-            ui.ui_tools.drag = None;
-            core.end_edit();
+            ui.ui_tools.finish_drag(core);
         }
     }
 
@@ -611,11 +762,7 @@ pub fn viewport_tools(
         && Rect::from_points(&outline).contains(p)
     {
         // Explain the missing handles while the pointer is over the element.
-        let why = if n.controlled {
-            "Placed by its parent's layout: size it with a UI Layout Element"
-        } else {
-            "Inside a rotated parent: edit its rect in the Inspector"
-        };
+        let why = no_handles_reason(l, i);
         let galley =
             painter.layout_no_wrap(why.to_string(), FontId::proportional(11.5), Color32::WHITE);
         let r = Rect::from_min_size(
@@ -835,6 +982,25 @@ pub fn anchor_button(
     picked
 }
 
+/// A drag value whose range limits dragging only: a value already outside it (from a
+/// script or a file) is shown as is instead of being clamped and written back.
+fn drag_unclamped(
+    u: &mut Ui,
+    v: &mut f32,
+    speed: f64,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    u.add(
+        egui::DragValue::new(v)
+            .speed(speed)
+            .range(range)
+            .clamp_existing_to_range(false)
+            .fixed_decimals(widgets::decimals(speed))
+            .update_while_editing(false),
+    )
+    .changed()
+}
+
 /// Two drag values in one row.
 fn vec2_row(
     u: &mut Ui,
@@ -847,23 +1013,53 @@ fn vec2_row(
     row_with_tip(u, label, Some(tip), |u| {
         let mut c = false;
         for x in [&mut v.x, &mut v.y] {
-            c |= widgets::drag_f32(u, x, speed, range.clone()).changed();
+            c |= drag_unclamped(u, x, speed, range.clone());
         }
         c
     })
 }
 
-/// The UI Rect inspector body. Anchor presets keep the on-screen rect (computed for the
-/// editor's reference game view, see [`EditorCore::ui_default_screen`]).
-pub fn rect_body(u: &mut Ui, core: &EditorCore, id: EntityId, rect: &mut UiRect) -> bool {
+/// The layout the UI Rect inspector works on: the scene view's own (so anchor presets keep
+/// the rect where the scene view shows it), laid out again for the scene view's size when
+/// the cached one is stale, or for the editor's reference game view
+/// ([`EditorCore::ui_default_screen`]) before the scene view was ever drawn.
+pub fn inspector_layout<'a>(
+    core: &EditorCore,
+    tools: &'a UiToolsState,
+    owned: &'a mut Option<ComputedLayout>,
+) -> &'a ComputedLayout {
+    let camera = core.editor_camera.desc();
+    if let (Some(v), Some(map)) = (&tools.view, &tools.map)
+        && v.fits(map, &camera, tools.frame)
+    {
+        return &v.layout;
+    }
+    owned.insert(match &tools.map {
+        Some(map) => core.ui_layout_with(map.screen, map.dpi, &camera),
+        None => core.ui_layout(core.ui_default_screen(), core.ui_default_dpi()),
+    })
+}
+
+/// The UI Rect inspector body; `layout` is [`inspector_layout`]'s.
+pub fn rect_body(
+    u: &mut Ui,
+    core: &EditorCore,
+    layout: &ComputedLayout,
+    id: EntityId,
+    rect: &mut UiRect,
+) -> bool {
     let mut c = false;
-    let screen = core.ui_default_screen();
-    let layout = core.ui_layout(screen, core.ui_default_dpi());
     let node = layout.node(id);
+    let driven = core.ui_anchors_driven(layout, id);
     if node.is_some_and(|n| n.controlled) {
         widgets::hint(
             u,
             "Placed by the parent's Layout Group: its anchors and size come from there (use a Layout Element to change its size).",
+        );
+    } else if driven {
+        widgets::hint(
+            u,
+            "Its anchors follow the slider's value: position and size are offsets from there.",
         );
     }
     let current = preset_of(rect);
@@ -874,7 +1070,9 @@ pub fn rect_body(u: &mut Ui, core: &EditorCore, id: EntityId, rect: &mut UiRect)
         Some("Where the element sits in its parent and on which axes it stretches with it."),
         |u| {
             u.horizontal(|u| {
-                picked = anchor_button(u, ("anchors", id.0), current);
+                u.add_enabled_ui(!driven, |u| {
+                    picked = anchor_button(u, ("anchors", id.0), current);
+                });
                 u.label(
                     egui::RichText::new(current.map_or("Custom".to_string(), preset_label))
                         .color(PALETTE.text_dim),
@@ -883,20 +1081,22 @@ pub fn rect_body(u: &mut Ui, core: &EditorCore, id: EntityId, rect: &mut UiRect)
         },
     );
     if let Some((preset, set_pivot, snap)) = picked {
-        match core.ui_anchor_preset_rect(&layout, id, preset, set_pivot, snap) {
-            Ok(r) => {
-                *rect = r;
-                c = true;
+        if node.is_none() {
+            // Not laid out (hidden, inactive or outside a canvas): set the anchors only.
+            let (a, b) = preset.anchors();
+            rect.anchor_min = a;
+            rect.anchor_max = b;
+            if set_pivot {
+                rect.pivot = preset.pivot();
             }
-            Err(_) => {
-                // Not laid out (hidden, or outside a canvas): set the anchors only.
-                let (a, b) = preset.anchors();
-                rect.anchor_min = a;
-                rect.anchor_max = b;
-                if set_pivot {
-                    rect.pivot = preset.pivot();
+            c = true;
+        } else {
+            match core.ui_anchor_preset_rect(layout, id, preset, set_pivot, snap) {
+                Ok(r) => {
+                    *rect = r;
+                    c = true;
                 }
-                c = true;
+                Err(e) => log::debug!("anchor preset: {e}"),
             }
         }
     }
@@ -952,7 +1152,7 @@ pub fn rect_body(u: &mut Ui, core: &EditorCore, id: EntityId, rect: &mut UiRect)
             u,
             "Rotation",
             Some("Clockwise, in degrees (visual only)."),
-            |u| widgets::drag_f32(u, &mut rect.rotation, 0.5, -36000.0..=36000.0).changed(),
+            |u| drag_unclamped(u, &mut rect.rotation, 0.5, -36000.0..=36000.0),
         );
         c |= vec2_row(
             u,
@@ -967,8 +1167,12 @@ pub fn rect_body(u: &mut Ui, core: &EditorCore, id: EntityId, rect: &mut UiRect)
             "Z order",
             Some("Higher draws above its siblings."),
             |u| {
-                u.add(egui::DragValue::new(&mut rect.z_order).range(-10000..=10000))
-                    .changed()
+                u.add(
+                    egui::DragValue::new(&mut rect.z_order)
+                        .range(-10000..=10000)
+                        .clamp_existing_to_range(false),
+                )
+                .changed()
             },
         );
     });
@@ -1002,12 +1206,18 @@ pub fn rect_body(u: &mut Ui, core: &EditorCore, id: EntityId, rect: &mut UiRect)
 pub fn component_body(
     u: &mut Ui,
     core: &EditorCore,
+    tools: &UiToolsState,
     id: EntityId,
     kind: &str,
     rec: &mut EntityRecord,
 ) -> Option<bool> {
     match kind {
-        "ui_rect" => rec.ui_rect.as_mut().map(|r| rect_body(u, core, id, r)),
+        "ui_rect" => {
+            let rect = rec.ui_rect.as_mut()?;
+            let mut owned = None;
+            let layout = inspector_layout(core, tools, &mut owned);
+            Some(rect_body(u, core, layout, id, rect))
+        }
         _ => None,
     }
 }
@@ -1183,14 +1393,8 @@ pub fn entity_icon(world: &World, id: EntityId) -> Option<&'static str> {
 }
 
 /// The floating UI toolbar of the scene view (anchor presets and native size of the
-/// selected element), under the transform tools.
-pub fn overlay(
-    ctx: &egui::Context,
-    core: &mut EditorCore,
-    ui: &mut UiState,
-    rect: Rect,
-    map: &ViewMap,
-) {
+/// selected element), under the transform tools. Its buttons run [`super::commands`].
+pub fn overlay(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
     let Some(id) = core.selection.primary() else {
         return;
     };
@@ -1201,6 +1405,7 @@ pub fn overlay(
         return;
     };
     let current = preset_of(&ur);
+    let preset_enabled = Command::UiAnchorPreset(AnchorPreset::Center, false, false).enabled(core);
     let mut picked = None;
     let mut native = false;
     egui::Area::new(egui::Id::unique("viewport_ui_tools"))
@@ -1214,16 +1419,21 @@ pub fn overlay(
                             .color(PALETTE.text_dim),
                     );
                     let label = current.map_or("Custom anchors".to_string(), preset_label);
-                    a.menu_button(format!("{}  {label}", icons::ANCHOR), |m| {
-                        picked = anchor_grid(m, current);
-                        if picked.is_some() {
-                            m.close();
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "Anchor presets (Shift: also set pivot, Alt: also set position)",
-                    );
+                    a.add_enabled_ui(preset_enabled, |a| {
+                        a.menu_button(format!("{}  {label}", icons::ANCHOR), |m| {
+                            picked = anchor_grid(m, current);
+                            if picked.is_some() {
+                                m.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Anchor presets (Shift: also set pivot, Alt: also set position)",
+                        )
+                        .on_disabled_hover_text(
+                            "Its anchors follow its slider's value (or it is not laid out)",
+                        );
+                    });
                     if can_set_native_size(core)
                         && widgets::icon_button(
                             a,
@@ -1238,17 +1448,64 @@ pub fn overlay(
             });
         });
     if let Some((preset, set_pivot, snap)) = picked {
-        let r = core.ui_anchor_preset(id, preset, set_pivot, snap, map.screen, map.dpi);
-        ui.report(r, |_| format!("Anchors: {}", preset_label(preset)));
+        super::commands::run(
+            Command::UiAnchorPreset(preset, set_pivot, snap),
+            ctx,
+            core,
+            ui,
+        );
     }
     if native {
-        set_native_size(core, ui);
+        super::commands::run(Command::UiNativeSize, ctx, core, ui);
     }
+}
+
+/// Applies an anchor preset to the primary selection, keeping its rect where the scene
+/// view shows it (`snap` moves it onto the anchors instead, `set_pivot` moves the pivot).
+pub fn apply_anchor_preset(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    preset: AnchorPreset,
+    set_pivot: bool,
+    snap: bool,
+) {
+    let Some(id) = core.selection.primary() else {
+        return;
+    };
+    let (screen, dpi) = ui
+        .ui_tools
+        .map
+        .map_or((core.ui_default_screen(), core.ui_default_dpi()), |m| {
+            (m.screen, m.dpi)
+        });
+    let r = core.ui_anchor_preset(id, preset, set_pivot, snap, screen, dpi);
+    ui.report(r, |_| format!("Anchors: {}", preset_label(preset)));
+}
+
+/// Can an anchor preset be applied to the primary selection (a UI element whose anchors no
+/// slider drives)? Cheap enough for every frame: it lays nothing out.
+pub fn can_apply_anchor_preset(core: &EditorCore) -> bool {
+    let world = core.active_world();
+    !core.is_playing()
+        && core
+            .selection
+            .primary()
+            .is_some_and(|id| is_ui_element(world, id) && !slider_part(world, id))
+}
+
+/// Is `id` a slider's fill or handle (whose anchors the slider's value drives)?
+pub fn slider_part(world: &World, id: EntityId) -> bool {
+    world
+        .ecs()
+        .query::<&UiSlider>()
+        .iter()
+        .any(|s| s.fill == id || s.handle == id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ember_runtime::core::glam::{Quat, Vec3};
 
     fn r(x: f32, y: f32, w: f32, h: f32) -> Rect2 {
         Rect2::from_min_size(Vec2::new(x, y), Vec2::new(w, h))
@@ -1337,18 +1594,21 @@ mod tests {
 
     #[test]
     fn snapping_and_presets() {
-        let mut rect = UiRect {
-            position: Vec2::new(12.4, -7.6),
-            size: Vec2::new(99.5, 31.0),
-            ..UiRect::default()
+        let none = DragMods::default();
+        assert_eq!(drag_snap(Handle::Move, none, 10.0), UiSnap::Move(10.0));
+        assert_eq!(
+            drag_snap(Handle::TopRight, none, 1.0),
+            UiSnap::Edges(1.0, [false, true, true, false])
+        );
+        // A symmetric resize moves (and rounds) both edges of the dragged axis.
+        let sym = DragMods {
+            symmetric: true,
+            keep_aspect: false,
         };
-        snap_rect(&mut rect, 10.0);
-        assert_eq!(rect.position, Vec2::new(10.0, -10.0));
-        assert_eq!(rect.size, Vec2::new(100.0, 30.0));
-        let before = rect.clone();
-        snap_rect(&mut rect, 0.0);
-        snap_rect(&mut rect, f32::NAN);
-        assert_eq!(rect, before);
+        assert_eq!(
+            drag_snap(Handle::Right, sym, 10.0),
+            UiSnap::Edges(10.0, [true, false, true, false])
+        );
         assert_eq!(preset_of(&UiRect::default()), Some(AnchorPreset::Center));
         assert_eq!(
             preset_of(&UiRect::stretch()),
@@ -1443,6 +1703,251 @@ mod tests {
         // child's rotated parent does.
         assert!(edit_rect(&l, l.index_of(panel).unwrap()).is_some());
         assert!(edit_rect(&l, l.index_of(text).unwrap()).is_none());
+        assert!(no_handles_reason(&l, l.index_of(text).unwrap()).contains("rotated parent"));
+    }
+
+    fn ui_project() -> (tempfile::TempDir, EditorCore) {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        (dir, core)
+    }
+
+    #[test]
+    fn invisible_elements_are_not_picked() {
+        use ember_runtime::core::ui::UiGroup;
+        let (_dir, mut core) = ui_project();
+        let button = core.create_ui(crate::core::UiPreset::Button, None).unwrap();
+        let canvas = core.world.parent(button).unwrap();
+        let overlay = core
+            .create_ui(crate::core::UiPreset::Panel, Some(canvas))
+            .unwrap();
+        core.edit("cover", |w, _| {
+            *w.get_mut::<UiRect>(overlay).unwrap() = UiRect::stretch();
+            Ok(())
+        })
+        .unwrap();
+        let screen = Vec2::new(1280.0, 720.0);
+        let at = |core: &EditorCore| {
+            let l = core.ui_layout(screen, 1.0);
+            let p = l.screen_rect(l.index_of(button).unwrap()).center();
+            pick(core.active_world(), &l, p, &[])
+        };
+        assert_eq!(at(&core), Some(overlay), "a visible overlay is picked");
+        // A faded-out group draws nothing: clicks go through it.
+        core.edit("fade", |w, _| {
+            w.insert(
+                overlay,
+                UiGroup {
+                    alpha: 0.0,
+                    ..UiGroup::default()
+                },
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(at(&core), Some(button));
+        // So does a fully transparent image.
+        core.edit("clear", |w, _| {
+            w.remove::<UiGroup>(overlay);
+            w.get_mut::<UiImage>(overlay).unwrap().color.w = 0.0;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(at(&core), Some(button));
+        // And an inactive one.
+        core.edit("opaque", |w, _| {
+            w.get_mut::<UiImage>(overlay).unwrap().color.w = 1.0;
+            w.set_active(overlay, false).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(at(&core), Some(button));
+    }
+
+    #[test]
+    fn view_layouts_are_reused_only_while_they_fit() {
+        let (_dir, core) = ui_project();
+        let mut tools = UiToolsState::default();
+        let map = ViewMap::new(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 450.0)),
+            (800, 450),
+            1.0,
+        );
+        let cam = core.editor_camera.desc();
+        tools.frame = 5;
+        let v = tools.take_view(&core, map, &cam);
+        assert_eq!((v.frame, v.layout.screen), (5, map.screen));
+        tools.view = Some(v);
+        // The next frame reuses it (the preview's layout of the previous frame).
+        tools.frame = 6;
+        let v = tools.take_view(&core, map, &cam);
+        assert_eq!(v.frame, 5, "reused");
+        assert!(v.fits(&map, &cam, 6));
+        assert!(!v.fits(&map, &cam, 7), "two frames old");
+        let other = ViewMap {
+            screen: Vec2::new(640.0, 360.0),
+            ..map
+        };
+        assert!(!v.fits(&other, &cam, 6), "another view size");
+        // Screen canvases do not depend on the camera; world-space canvases do.
+        let moved = CameraDesc {
+            position: cam.position + Vec3::X,
+            ..cam
+        };
+        assert!(v.fits(&map, &moved, 6), "no world-space canvas");
+        tools.view = Some(v);
+        tools.frame = 8;
+        assert_eq!(
+            tools.take_view(&core, map, &cam).frame,
+            8,
+            "stale: laid out again"
+        );
+    }
+
+    #[test]
+    fn the_inspector_uses_the_scene_views_layout() {
+        let (_dir, core) = ui_project();
+        let mut tools = UiToolsState::default();
+        let mut owned = None;
+        let l = inspector_layout(&core, &tools, &mut owned);
+        assert_eq!(l.screen, core.ui_default_screen(), "no scene view yet");
+        let map = ViewMap::new(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 360.0)),
+            (640, 360),
+            1.0,
+        );
+        tools.map = Some(map);
+        let mut owned = None;
+        assert_eq!(
+            inspector_layout(&core, &tools, &mut owned).screen,
+            map.screen
+        );
+        assert!(owned.is_some(), "laid out for the scene view's size");
+        tools.view = Some(tools.take_view(&core, map, &core.editor_camera.desc()));
+        let mut owned = None;
+        assert_eq!(
+            inspector_layout(&core, &tools, &mut owned).screen,
+            map.screen
+        );
+        assert!(owned.is_none(), "the cached layout is reused");
+    }
+
+    #[test]
+    fn the_rect_inspector_does_not_rewrite_out_of_range_values() {
+        let (_dir, mut core) = ui_project();
+        let panel = core.create_ui(crate::core::UiPreset::Panel, None).unwrap();
+        let mut rect = UiRect {
+            size: Vec2::new(2.0e6, 10.0),
+            anchor_min: Vec2::new(-0.5, 0.0),
+            anchor_max: Vec2::new(1.5, 1.0),
+            rotation: 50_000.0,
+            z_order: 20_000,
+            ..UiRect::default()
+        };
+        let before = rect.clone();
+        let layout = core.ui_layout(Vec2::new(1280.0, 720.0), 1.0);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |u| {
+                assert!(!rect_body(u, &core, &layout, panel, &mut rect));
+                // The rows of the collapsed section use the same drag value.
+                let mut anchor = -0.5;
+                assert!(!drag_unclamped(u, &mut anchor, 0.005, 0.0..=1.0));
+                assert_eq!(anchor, -0.5);
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(rect, before);
+    }
+
+    #[test]
+    fn drags_own_their_undo_step() {
+        let (_dir, mut core) = ui_project();
+        let mut ui = UiState::default();
+        let panel = core.create_ui(crate::core::UiPreset::Panel, None).unwrap();
+        core.selection.set(Some(panel));
+        let r = Rect2::from_min_size(Vec2::ZERO, Vec2::ONE);
+        let drag = |h| RectDrag {
+            entity: panel,
+            handle: h,
+            start_rect: r,
+            start_pointer: Vec2::ZERO,
+            current: r,
+            owns_edit: false,
+        };
+        let nudge = |core: &mut EditorCore| {
+            core.world.get_mut::<UiRect>(panel).unwrap().position.x += 5.0;
+        };
+        // Another tool's open step is neither joined nor closed by the drag.
+        core.begin_edit("Other tool");
+        start_drag(&mut core, &mut ui, drag(Handle::Move));
+        let d = ui.ui_tools.drag.clone().unwrap();
+        assert!(!d.owns_edit && !drag_alive(&core, &d));
+        ui.ui_tools.finish_drag(&mut core);
+        assert!(core.is_editing(), "the other step stays open");
+        nudge(&mut core);
+        core.end_edit();
+        assert_eq!(core.history.undo_label(), Some("Other tool"));
+        // A normal drag is one step under its own label.
+        start_drag(&mut core, &mut ui, drag(Handle::Right));
+        assert!(drag_alive(&core, ui.ui_tools.drag.as_ref().unwrap()));
+        nudge(&mut core);
+        ui.ui_tools.finish_drag(&mut core);
+        assert!(!core.is_editing() && ui.ui_tools.drag.is_none());
+        assert_eq!(core.history.undo_label(), Some("Resize UI element"));
+        // Undo mid-drag closes (and undoes) the step: the drag must stop writing.
+        start_drag(&mut core, &mut ui, drag(Handle::Move));
+        nudge(&mut core);
+        core.undo().unwrap();
+        assert!(!drag_alive(&core, ui.ui_tools.drag.as_ref().unwrap()));
+        ui.ui_tools.finish_drag(&mut core);
+        assert!(!core.is_editing());
+    }
+
+    #[test]
+    fn anchor_presets_run_as_commands() {
+        let (_dir, mut core) = ui_project();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        let panel = core.create_ui(crate::core::UiPreset::Panel, None).unwrap();
+        let cmd = Command::UiAnchorPreset(AnchorPreset::TopLeft, false, false);
+        assert!(!cmd.enabled(&core), "nothing selected");
+        core.selection.set(Some(panel));
+        assert!(cmd.enabled(&core));
+        ui.ui_tools.map = Some(ViewMap::new(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 450.0)),
+            (800, 450),
+            1.0,
+        ));
+        super::super::commands::run(cmd, &ctx, &mut core, &mut ui);
+        let r = (*core.world.get::<UiRect>(panel).unwrap()).clone();
+        assert_eq!((r.anchor_min, r.anchor_max), (Vec2::ZERO, Vec2::ZERO));
+        assert_eq!(core.history.undo_label(), Some("Anchor preset"));
+        // A slider's handle follows its value: presets are unavailable.
+        let slider = core.create_ui(crate::core::UiPreset::Slider, None).unwrap();
+        let handle = core.world.get::<UiSlider>(slider).unwrap().handle;
+        core.selection.set(Some(handle));
+        assert!(!cmd.enabled(&core));
+    }
+
+    #[test]
+    fn missing_handles_are_explained() {
+        let (_dir, mut core) = ui_project();
+        let canvas = core
+            .create_ui(crate::core::UiPreset::WorldCanvas, None)
+            .unwrap();
+        let panel = core.world.children(canvas)[0];
+        core.edit("tilt", |w, _| {
+            let mut t = w.get_mut::<ember_runtime::core::Transform>(canvas).unwrap();
+            t.rotation = Quat::from_rotation_y(0.9);
+            Ok(())
+        })
+        .unwrap();
+        let l = core.ui_layout_with(Vec2::new(1280.0, 720.0), 1.0, &core.editor_camera.desc());
+        let i = l.index_of(panel).expect("visible");
+        assert!(edit_rect(&l, i).is_none(), "seen at an angle");
+        assert!(no_handles_reason(&l, i).contains("world-space canvas"));
     }
 
     #[test]
