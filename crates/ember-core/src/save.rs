@@ -20,14 +20,28 @@
 //!
 //! ```text
 //! EMBERSAVE 2 <fnv1a-64 of the body, 16 hex digits> <body length>\n
-//! {"values":{"coins":{"t":"int","v":12},"spawn":{"t":"vec3","v":[0.0,1.0,0.0]}}}
+//! {"values":{"coins":{"t":"int","v":12},"spawn":{"t":"vec3","v":[0.0,1.0,0.0]}},
+//!  "meta":{"name":"Forest"},"schema":3,"saved_at":1767225600}
 //! ```
+//!
+//! Besides the values, a document carries string *metadata* for load
+//! screens (display name, level, play time; read without loading the slot,
+//! see [`SaveSystem::slot_info`]), the commit time, and the game's own
+//! *schema version*: a number the game bumps when the meaning of its keys
+//! changes, so the code that loads an old save knows which migration to
+//! run. All three are optional in the file, so saves from before they
+//! existed load unchanged.
 //!
 //! The checksum and length catch truncated and corrupted files, which load
 //! as an error (scripts see `false` and the reason is logged) instead of as
 //! garbage. The version allows migrations: version 1 — the untyped JSON
 //! document `{"format":"ember-save","version":1,"values":{...}}` used before
 //! typed values existed — is still read and converted on load.
+//!
+//! Slot names are case-insensitive (see [`backend`]); the previous version
+//! of every slot is kept as a backup and loaded automatically when the
+//! newest one is damaged; commits can run on a background thread (see
+//! [`system`]).
 //!
 //! Every input is untrusted: slot names are validated ([`validate_slot_name`]
 //! rejects path tricks such as `../x`, Windows device names such as `CON`,
@@ -36,14 +50,18 @@
 //! [`MAX_SAVE_BYTES`].
 
 use std::collections::BTreeMap;
-use std::fmt;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::pak::fnv1a64;
+
+pub mod backend;
+pub mod system;
+
+pub use backend::{
+    BACKUP_EXTENSION, FsSaveBackend, MemorySaveBackend, SaveBackend, StoreKind, canonical_slot_name,
+};
+pub use system::{SaveSystem, SlotInfo};
 
 /// Magic at the start of every current-format save file.
 pub const SAVE_MAGIC: &str = "EMBERSAVE";
@@ -65,6 +83,20 @@ pub const MAX_SLOTS: usize = 1000;
 pub const SAVE_EXTENSION: &str = "sav";
 /// The slot name preferences are stored under (in the prefs store).
 pub const PREFS_SLOT: &str = "prefs";
+/// Most metadata entries per document.
+pub const MAX_META_ENTRIES: usize = 32;
+/// Longest metadata key, in bytes.
+pub const MAX_META_KEY: usize = 64;
+/// Longest metadata value, in bytes.
+pub const MAX_META_VALUE: usize = 1024;
+
+/// Seconds since the Unix epoch (0 if the clock is before 1970).
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Errors from save-game operations.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -130,7 +162,10 @@ pub fn is_reserved_name(name: &str) -> bool {
 /// letters, digits, `_` and `-`, and not a Windows device name. Everything
 /// else (separators, `..`, dots, spaces, NUL and other control characters,
 /// non-ASCII) is rejected, so a slot name can never address a file outside
-/// the save directory.
+/// the save directory. Names are case-insensitive: backends store the
+/// lowercase form ([`canonical_slot_name`]). A display name the player
+/// types belongs in the save's metadata ([`SaveData::set_meta`]), which
+/// accepts any text.
 pub fn validate_slot_name(name: &str) -> Result<(), SaveError> {
     let invalid = |reason| SaveError::InvalidSlot {
         name: name.chars().take(80).flat_map(char::escape_debug).collect(),
@@ -219,10 +254,49 @@ impl SaveValue {
     }
 }
 
-/// A key/value document (one save slot, or the preferences).
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// A key/value document (one save slot, or the preferences), with optional
+/// metadata, schema version and commit time (see the module docs).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SaveData {
     values: BTreeMap<String, SaveValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    meta: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    schema: i64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    saved_at: u64,
+}
+
+fn validate_meta(key: &str, value: &str) -> Result<(), SaveError> {
+    let bad = |reason: String| SaveError::InvalidValue {
+        key: key.to_string(),
+        reason,
+    };
+    if key.is_empty() || key.len() > MAX_META_KEY || key.chars().any(char::is_control) {
+        return Err(SaveError::InvalidKey(format!(
+            "metadata keys must be 1-{MAX_META_KEY} bytes without control characters"
+        )));
+    }
+    if value.len() > MAX_META_VALUE {
+        return Err(bad(format!(
+            "metadata values are limited to {MAX_META_VALUE} bytes (got {})",
+            value.len()
+        )));
+    }
+    if value.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(bad(
+            "metadata values may not contain control characters".into()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -277,9 +351,66 @@ impl SaveData {
         self.values.is_empty()
     }
 
-    /// Removes every key.
+    /// Removes every key and every metadata entry (the schema version is
+    /// kept: it describes the game, not the progress).
     pub fn clear(&mut self) {
         self.values.clear();
+        self.meta.clear();
+    }
+
+    /// Sets a metadata entry (any text up to [`MAX_META_VALUE`] bytes, no
+    /// control characters except newlines; at most [`MAX_META_ENTRIES`]).
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<(), SaveError> {
+        validate_meta(key, value)?;
+        if !self.meta.contains_key(key) && self.meta.len() >= MAX_META_ENTRIES {
+            return Err(SaveError::InvalidKey(format!(
+                "a save holds at most {MAX_META_ENTRIES} metadata entries"
+            )));
+        }
+        self.meta.insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+
+    /// A metadata entry.
+    pub fn meta(&self, key: &str) -> Option<&str> {
+        self.meta.get(key).map(String::as_str)
+    }
+
+    /// Removes a metadata entry; returns whether it existed.
+    pub fn remove_meta(&mut self, key: &str) -> bool {
+        self.meta.remove(key).is_some()
+    }
+
+    /// All metadata entries in key order.
+    pub fn meta_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.meta.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    /// The game's schema version of this document (0 if never set).
+    pub fn schema_version(&self) -> i64 {
+        self.schema
+    }
+
+    /// Sets the game's schema version (must be >= 0).
+    pub fn set_schema_version(&mut self, version: i64) -> Result<(), SaveError> {
+        if version < 0 {
+            return Err(SaveError::InvalidValue {
+                key: "schema version".into(),
+                reason: format!("must be >= 0, got {version}"),
+            });
+        }
+        self.schema = version;
+        Ok(())
+    }
+
+    /// When the document was last committed (Unix seconds; 0 if never).
+    pub fn saved_at(&self) -> u64 {
+        self.saved_at
+    }
+
+    /// Records the commit time (done by [`SaveSystem::commit`]).
+    pub fn set_saved_at(&mut self, unix_secs: u64) {
+        self.saved_at = unix_secs;
     }
 
     /// All entries in key order.
@@ -315,12 +446,16 @@ impl SaveData {
             Self::decode_v1(bytes)?
         };
         // Re-validate: the file is untrusted even when its checksum matches.
+        let corrupt = |e: SaveError| SaveError::Corrupt(e.to_string());
         let mut checked = SaveData::new();
         for (k, v) in data.values {
-            checked
-                .set(&k, v)
-                .map_err(|e| SaveError::Corrupt(e.to_string()))?;
+            checked.set(&k, v).map_err(corrupt)?;
         }
+        for (k, v) in &data.meta {
+            checked.set_meta(k, v).map_err(corrupt)?;
+        }
+        checked.set_schema_version(data.schema).map_err(corrupt)?;
+        checked.saved_at = data.saved_at;
         Ok(checked)
     }
 
@@ -419,363 +554,10 @@ fn migrate_v1_value(v: &serde_json::Value) -> Option<SaveValue> {
     })
 }
 
-/// Which store a slot lives in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum StoreKind {
-    /// Save games (named slots).
-    Saves,
-    /// Preferences (one slot, [`PREFS_SLOT`]).
-    Prefs,
-}
-
-impl StoreKind {
-    /// Directory / display name.
-    pub fn name(self) -> &'static str {
-        match self {
-            StoreKind::Saves => "saves",
-            StoreKind::Prefs => "prefs",
-        }
-    }
-
-    /// Parses `"saves"`/`"save"` or `"prefs"`.
-    pub fn from_name(name: &str) -> Option<StoreKind> {
-        match name {
-            "saves" | "save" => Some(StoreKind::Saves),
-            "prefs" => Some(StoreKind::Prefs),
-            _ => None,
-        }
-    }
-}
-
-/// Where save files are kept. Implementations validate slot names
-/// themselves, so callers cannot bypass [`validate_slot_name`].
-pub trait SaveBackend: Send + Sync + fmt::Debug {
-    /// Reads a slot (`None` if it does not exist).
-    fn read(&self, store: StoreKind, slot: &str) -> Result<Option<Vec<u8>>, SaveError>;
-    /// Replaces a slot atomically.
-    fn write(&self, store: StoreKind, slot: &str, bytes: &[u8]) -> Result<(), SaveError>;
-    /// Deletes a slot; returns whether it existed.
-    fn delete(&self, store: StoreKind, slot: &str) -> Result<bool, SaveError>;
-    /// Slot names of a store, sorted.
-    fn list(&self, store: StoreKind) -> Result<Vec<String>, SaveError>;
-    /// Human-readable location (for logs and the editor).
-    fn location(&self) -> String;
-}
-
-/// Saves as files under a directory: `<root>/saves/<slot>.sav` and
-/// `<root>/prefs/prefs.sav`.
-#[derive(Debug, Clone)]
-pub struct FsSaveBackend {
-    root: PathBuf,
-}
-
-impl FsSaveBackend {
-    /// A backend rooted at `root` (created on first write).
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    /// The root directory.
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    fn dir(&self, store: StoreKind) -> PathBuf {
-        self.root.join(store.name())
-    }
-
-    fn path(&self, store: StoreKind, slot: &str) -> Result<PathBuf, SaveError> {
-        validate_slot_name(slot)?;
-        Ok(self.dir(store).join(format!("{slot}.{SAVE_EXTENSION}")))
-    }
-}
-
-fn io_err(path: &Path, e: std::io::Error) -> SaveError {
-    SaveError::Io(format!("{}: {e}", path.display()))
-}
-
-impl SaveBackend for FsSaveBackend {
-    fn read(&self, store: StoreKind, slot: &str) -> Result<Option<Vec<u8>>, SaveError> {
-        let path = self.path(store, slot)?;
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io_err(&path, e)),
-        };
-        // Never read more than a valid save can be (a hostile or damaged
-        // file could be gigabytes).
-        let limit = (MAX_SAVE_BYTES + 129) as u64;
-        let mut bytes = Vec::new();
-        file.take(limit)
-            .read_to_end(&mut bytes)
-            .map_err(|e| io_err(&path, e))?;
-        if bytes.len() as u64 >= limit {
-            return Err(SaveError::TooLarge);
-        }
-        Ok(Some(bytes))
-    }
-
-    fn write(&self, store: StoreKind, slot: &str, bytes: &[u8]) -> Result<(), SaveError> {
-        let path = self.path(store, slot)?;
-        if bytes.len() > MAX_SAVE_BYTES + 128 {
-            return Err(SaveError::TooLarge);
-        }
-        let dir = self.dir(store);
-        std::fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
-        if !path.exists() && self.list(store)?.len() >= MAX_SLOTS {
-            return Err(SaveError::TooManySlots);
-        }
-        crate::fsutil::atomic_write(&path, bytes).map_err(|e| io_err(&path, e))
-    }
-
-    fn delete(&self, store: StoreKind, slot: &str) -> Result<bool, SaveError> {
-        let path = self.path(store, slot)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(io_err(&path, e)),
-        }
-    }
-
-    fn list(&self, store: StoreKind) -> Result<Vec<String>, SaveError> {
-        let dir = self.dir(store);
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io_err(&dir, e)),
-        };
-        crate::fsutil::remove_stale_temp_files(&dir);
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(stem) = name.strip_suffix(&format!(".{SAVE_EXTENSION}")) else {
-                continue;
-            };
-            if validate_slot_name(stem).is_ok() && entry.file_type().is_ok_and(|t| t.is_file()) {
-                out.push(stem.to_string());
-            }
-        }
-        out.sort();
-        Ok(out)
-    }
-
-    fn location(&self) -> String {
-        self.root.display().to_string()
-    }
-}
-
-/// Saves kept in memory (tests, editor play mode). Clones share the same
-/// storage, so a store outlives the simulation that wrote it.
-#[derive(Debug, Clone, Default)]
-pub struct MemorySaveBackend {
-    files: Arc<Mutex<BTreeMap<(StoreKind, String), Vec<u8>>>>,
-}
-
-impl MemorySaveBackend {
-    /// An empty in-memory store.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn files(&self) -> std::sync::MutexGuard<'_, BTreeMap<(StoreKind, String), Vec<u8>>> {
-        // A panic while holding the lock cannot leave the map half-updated
-        // (every operation is a single insert/remove), so poisoning is
-        // safe to ignore.
-        self.files.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Removes every slot of every store.
-    pub fn clear(&self) {
-        self.files().clear();
-    }
-}
-
-impl SaveBackend for MemorySaveBackend {
-    fn read(&self, store: StoreKind, slot: &str) -> Result<Option<Vec<u8>>, SaveError> {
-        validate_slot_name(slot)?;
-        Ok(self.files().get(&(store, slot.to_string())).cloned())
-    }
-
-    fn write(&self, store: StoreKind, slot: &str, bytes: &[u8]) -> Result<(), SaveError> {
-        validate_slot_name(slot)?;
-        if bytes.len() > MAX_SAVE_BYTES + 128 {
-            return Err(SaveError::TooLarge);
-        }
-        let mut files = self.files();
-        let key = (store, slot.to_string());
-        if !files.contains_key(&key)
-            && files.keys().filter(|(s, _)| *s == store).count() >= MAX_SLOTS
-        {
-            return Err(SaveError::TooManySlots);
-        }
-        files.insert(key, bytes.to_vec());
-        Ok(())
-    }
-
-    fn delete(&self, store: StoreKind, slot: &str) -> Result<bool, SaveError> {
-        validate_slot_name(slot)?;
-        Ok(self.files().remove(&(store, slot.to_string())).is_some())
-    }
-
-    fn list(&self, store: StoreKind) -> Result<Vec<String>, SaveError> {
-        Ok(self
-            .files()
-            .keys()
-            .filter(|(s, _)| *s == store)
-            .map(|(_, n)| n.clone())
-            .collect())
-    }
-
-    fn location(&self) -> String {
-        "memory".to_string()
-    }
-}
-
-/// The running game's save state: the working save document, the
-/// preferences and the backend they persist to. All operations are
-/// synchronous, so several commits in one frame happen in call order and
-/// the last one wins.
-#[derive(Debug)]
-pub struct SaveSystem {
-    backend: Arc<dyn SaveBackend>,
-    /// The working save game (`save.*` in scripts).
-    pub data: SaveData,
-    /// The preferences (`prefs.*` in scripts).
-    pub prefs: SaveData,
-    prefs_dirty: bool,
-}
-
-impl Default for SaveSystem {
-    fn default() -> Self {
-        Self::new(Arc::new(MemorySaveBackend::new())).0
-    }
-}
-
-impl SaveSystem {
-    /// A save system on `backend`. Preferences are loaded immediately; if
-    /// they cannot be read the defaults are used and the error is returned
-    /// alongside (for the log).
-    pub fn new(backend: Arc<dyn SaveBackend>) -> (Self, Option<SaveError>) {
-        let mut s = Self {
-            backend,
-            data: SaveData::new(),
-            prefs: SaveData::new(),
-            prefs_dirty: false,
-        };
-        let warning = s.reload_prefs().err();
-        (s, warning)
-    }
-
-    /// The backend in use.
-    pub fn backend(&self) -> &Arc<dyn SaveBackend> {
-        &self.backend
-    }
-
-    /// Writes the working save document to `slot`.
-    pub fn commit(&mut self, slot: &str) -> Result<(), SaveError> {
-        validate_slot_name(slot)?;
-        let bytes = self.data.encode()?;
-        self.backend.write(StoreKind::Saves, slot, &bytes)
-    }
-
-    /// Replaces the working document with `slot`. Returns `Ok(false)` if the
-    /// slot does not exist; corrupt slots are errors and leave the working
-    /// document unchanged.
-    pub fn load(&mut self, slot: &str) -> Result<bool, SaveError> {
-        match self.backend.read(StoreKind::Saves, slot)? {
-            None => Ok(false),
-            Some(bytes) => {
-                self.data = SaveData::decode(&bytes)?;
-                Ok(true)
-            }
-        }
-    }
-
-    /// Does the slot exist?
-    pub fn exists(&self, slot: &str) -> Result<bool, SaveError> {
-        validate_slot_name(slot)?;
-        Ok(self
-            .backend
-            .list(StoreKind::Saves)?
-            .iter()
-            .any(|s| s == slot))
-    }
-
-    /// Deletes a slot; returns whether it existed.
-    pub fn delete(&mut self, slot: &str) -> Result<bool, SaveError> {
-        self.backend.delete(StoreKind::Saves, slot)
-    }
-
-    /// Existing slot names, sorted.
-    pub fn list(&self) -> Result<Vec<String>, SaveError> {
-        self.backend.list(StoreKind::Saves)
-    }
-
-    /// Sets a preference (persisted by [`SaveSystem::save_prefs`]).
-    pub fn set_pref(&mut self, key: &str, value: SaveValue) -> Result<(), SaveError> {
-        self.prefs.set(key, value)?;
-        self.prefs_dirty = true;
-        Ok(())
-    }
-
-    /// Removes a preference.
-    pub fn remove_pref(&mut self, key: &str) -> bool {
-        let removed = self.prefs.remove(key);
-        self.prefs_dirty |= removed;
-        removed
-    }
-
-    /// Were preferences changed since they were last saved or loaded?
-    pub fn prefs_dirty(&self) -> bool {
-        self.prefs_dirty
-    }
-
-    /// Writes the preferences.
-    pub fn save_prefs(&mut self) -> Result<(), SaveError> {
-        let bytes = self.prefs.encode()?;
-        self.backend.write(StoreKind::Prefs, PREFS_SLOT, &bytes)?;
-        self.prefs_dirty = false;
-        Ok(())
-    }
-
-    /// Writes the preferences if they changed (e.g. when the game exits).
-    pub fn flush_prefs(&mut self) -> Result<(), SaveError> {
-        if self.prefs_dirty {
-            self.save_prefs()
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Re-reads the preferences, discarding unsaved changes. On error the
-    /// preferences are reset to empty defaults.
-    pub fn reload_prefs(&mut self) -> Result<(), SaveError> {
-        self.prefs_dirty = false;
-        let result = self
-            .backend
-            .read(StoreKind::Prefs, PREFS_SLOT)
-            .and_then(|bytes| bytes.map(|b| SaveData::decode(&b)).transpose());
-        match result {
-            Ok(Some(prefs)) => {
-                self.prefs = prefs;
-                Ok(())
-            }
-            Ok(None) => {
-                self.prefs = SaveData::new();
-                Ok(())
-            }
-            Err(e) => {
-                self.prefs = SaveData::new();
-                Err(e)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn every_type() -> SaveData {
         let mut d = SaveData::new();
@@ -1004,7 +786,7 @@ mod tests {
         assert_eq!(saves.list().unwrap(), vec!["slot1", "slot2"]);
         assert!(saves.exists("slot2").unwrap() && !saves.exists("slot3").unwrap());
         assert!(saves.load("slot1").unwrap());
-        assert_eq!(saves.data, every_type());
+        assert!(saves.data.iter().eq(every_type().iter()));
         assert!(saves.load("slot2").unwrap());
         assert_eq!(saves.data.get("int"), Some(&SaveValue::Int(2)));
         assert!(saves.delete("slot2").unwrap());
@@ -1107,10 +889,18 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), good);
         assert!(saves.load("slot").unwrap());
-        assert_eq!(saves.data, every_type());
+        assert!(saves.data.iter().eq(every_type().iter()));
         // A torn file written by a non-atomic tool is detected, not loaded.
         std::fs::write(&path, &next[..next.len() - 7]).unwrap();
+        // Without an intact backup it is an error...
         assert!(matches!(saves.load("slot"), Err(SaveError::Corrupt(_))));
+        // ...with one, the previous version loads and a warning says so.
+        saves.commit("slot").unwrap();
+        saves.commit("slot").unwrap();
+        std::fs::write(&path, &next[..next.len() - 7]).unwrap();
+        assert!(saves.load("slot").unwrap());
+        assert!(saves.data.iter().eq(every_type().iter()));
+        assert_eq!(saves.take_warnings().len(), 1);
     }
 
     #[test]

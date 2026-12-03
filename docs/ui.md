@@ -234,7 +234,8 @@ host renders to. Everything is computed on the CPU deterministically.
   bounding box; world-space canvases have no depth test and are culled
   entirely when partly behind the camera.
 * The text-field clipboard is internal to the game (hosts may sync
-  `UiSystem::clipboard` with the OS clipboard); IME composition is shown
-  only when committed.
+  `UiSystem::clipboard` with the OS clipboard); text fields show IME text
+  only when committed (the in-progress composition is available to scripts
+  as `input.composition()`).
 * Navigation reads keys (`NavBindings`: arrows, Tab, Enter/Space, Escape),
   not yet input actions or gamepad buttons.

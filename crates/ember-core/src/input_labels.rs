@@ -251,7 +251,10 @@ mod tests {
         let f = ControllerFamily::from_device_name;
         assert_eq!(f("Xbox Wireless Controller"), ControllerFamily::Xbox);
         assert_eq!(f("Microsoft X-Box 360 pad"), ControllerFamily::Xbox);
-        assert_eq!(f("DualSense Wireless Controller"), ControllerFamily::PlayStation);
+        assert_eq!(
+            f("DualSense Wireless Controller"),
+            ControllerFamily::PlayStation
+        );
         assert_eq!(
             f("Sony Interactive Entertainment Wireless Controller"),
             ControllerFamily::PlayStation
@@ -282,16 +285,25 @@ mod tests {
         assert_eq!(l("button:RT", ControllerFamily::PlayStation), "R2");
         assert_eq!(l("axis:RightTrigger+", ControllerFamily::Xbox), "RT");
         assert_eq!(l("axis:LeftX+", ControllerFamily::Xbox), "Left Stick Right");
-        assert_eq!(l("axis:RightY-", ControllerFamily::Xbox), "Right Stick Down");
+        assert_eq!(
+            l("axis:RightY-", ControllerFamily::Xbox),
+            "Right Stick Down"
+        );
         assert_eq!(l("axis:LeftY", ControllerFamily::Xbox), "Left Stick Y");
         assert_eq!(l("key:Space", ControllerFamily::Xbox), "Space");
         assert_eq!(l("key:LeftBracket", ControllerFamily::Xbox), "Left Bracket");
         assert_eq!(l("mouse:Right", ControllerFamily::Xbox), "Right Mouse");
         assert_eq!(l("keys:W,S,A,D", ControllerFamily::Xbox), "W/A/S/D");
-        assert_eq!(l("keyaxis:Left,Right", ControllerFamily::Xbox), "Left/Right");
+        assert_eq!(
+            l("keyaxis:Left,Right", ControllerFamily::Xbox),
+            "Left/Right"
+        );
         assert_eq!(l("chord:Control+S", ControllerFamily::Xbox), "Ctrl+S");
         assert_eq!(l("stick:DPad", ControllerFamily::Xbox), "D-Pad");
-        assert_eq!(l("stick:Right@0.2:axial", ControllerFamily::Xbox), "Right Stick");
+        assert_eq!(
+            l("stick:Right@0.2:axial", ControllerFamily::Xbox),
+            "Right Stick"
+        );
         // Every button has a non-empty label in every family.
         for f in ControllerFamily::ALL {
             for b in GamepadButton::ALL {

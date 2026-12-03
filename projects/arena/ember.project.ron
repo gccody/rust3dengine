@@ -1,6 +1,7 @@
 (
   name: "Cinderfall Arena",
   version: "0.1.0",
+  identifier: "cinderfall-arena",
   startup_scene: "scenes/arena.scene.ron",
   window: (
     title: "Cinderfall Arena",

@@ -232,10 +232,9 @@ fn unknown_actions_are_errors() {
 
 #[test]
 fn malformed_files_report_locations() {
-    let err = ActionMap::from_ron(
-        "(\n  actions: {\n    \"jump\": (bindings: [Key(Spase)]),\n  },\n)",
-    )
-    .unwrap_err();
+    let err =
+        ActionMap::from_ron("(\n  actions: {\n    \"jump\": (bindings: [Key(Spase)]),\n  },\n)")
+            .unwrap_err();
     match &err {
         ActionsError::Parse { line, message, .. } => {
             assert_eq!(*line, 3);
@@ -262,10 +261,8 @@ fn malformed_files_report_locations() {
     );
     assert!(ActionMap::from_ron("(actions: {\"a\": (bindings: [Stick()])})").is_err());
     assert!(
-        ActionMap::from_ron(
-            "(actions: {\"a\": (bindings: [Axis(axis: LeftX, deadzone: 2.0)])})"
-        )
-        .is_err()
+        ActionMap::from_ron("(actions: {\"a\": (bindings: [Axis(axis: LeftX, deadzone: 2.0)])})")
+            .is_err()
     );
     assert!(ActionMap::from_ron("(actions: {\"a\": (threshold: 0.0)})").is_err());
     assert!(ActionMap::from_ron("(actions: {\"a\": (threshold: NaN)})").is_err());
@@ -544,14 +541,14 @@ fn duplicate_names_are_located_errors() {
     match &err {
         ActionsError::Parse { line, message, .. } => {
             assert_eq!(*line, 4, "{err}");
-            assert!(message.contains("jump") && message.contains("twice"), "{message}");
+            assert!(
+                message.contains("jump") && message.contains("twice"),
+                "{message}"
+            );
         }
         other => panic!("{other:?}"),
     }
-    let err = ActionMap::from_ron(
-        "(contexts: {\"ui\": (), \"ui\": ()}, actions: {})",
-    )
-    .unwrap_err();
+    let err = ActionMap::from_ron("(contexts: {\"ui\": (), \"ui\": ()}, actions: {})").unwrap_err();
     assert!(matches!(err, ActionsError::Parse { .. }), "{err}");
 }
 
@@ -602,13 +599,11 @@ fn chords_need_the_modifier_first() {
 
 #[test]
 fn interactions_hold_tap_double_tap() {
-    let mut a = set(
-        r#"(actions: {
+    let mut a = set(r#"(actions: {
             "charge": (bindings: [Key(E)], interaction: Hold(time: 0.1)),
             "dash": (bindings: [Key(Q)], interaction: Tap(max_time: 0.05)),
             "roll": (bindings: [Key(R)], interaction: DoubleTap(max_gap: 0.1)),
-        })"#,
-    );
+        })"#);
     let mut input = InputState::new();
     // Hold: fires once, after 0.1 s of holding.
     input.press_key(Key::E);
@@ -637,7 +632,10 @@ fn interactions_hold_tap_double_tap() {
         frame(&mut a, &mut input, "dash");
     }
     input.release_key(Key::Q);
-    assert!(!frame(&mut a, &mut input, "dash").triggered, "held too long");
+    assert!(
+        !frame(&mut a, &mut input, "dash").triggered,
+        "held too long"
+    );
     // A tap within one frame triggers.
     input.press_key(Key::Q);
     input.release_key(Key::Q);
@@ -732,16 +730,17 @@ fn contexts_enable_and_consume() {
     let s = frame(&mut a, &mut input, "pause");
     assert!(s.down && !s.pressed, "{s:?}");
     let s = a.sample("back", false).unwrap();
-    assert!(!s.down && s.released, "a disabled action reports its release");
+    assert!(
+        !s.down && s.released,
+        "a disabled action reports its release"
+    );
     // Priorities can change at run time.
     a.set_context_priority("overlay", 20).unwrap();
     assert_eq!(a.context_priority("overlay"), Ok(20));
     assert!(a.set_context_priority("overlay", 5000).is_err());
     assert!(a.set_context_enabled("nope", true).is_err());
     // Undeclared contexts are rejected when loading.
-    assert!(
-        ActionMap::from_ron(r#"(actions: {"a": (context: "ghost", bindings: [])})"#).is_err()
-    );
+    assert!(ActionMap::from_ron(r#"(actions: {"a": (context: "ghost", bindings: [])})"#).is_err());
     assert!(ActionMap::from_ron(r#"(contexts: {"x": (priority: 9999)})"#).is_err());
 }
 

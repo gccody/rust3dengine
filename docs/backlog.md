@@ -55,34 +55,19 @@ file.
 
 ## Gameplay services (independent review)
 
-Major:
-1. IME is never enabled in the player (`set_ime_allowed` is not called
-   outside text fields); add `input.begin_text_input`/`end_text_input`.
-2. Action edges lose a re-press within one frame while the key is held
-   (`actions.rs`, `pressed = !was_down && (down || tapped)`).
-3. Presses made while paused fire fixed-step *actions* on resume (only raw
-   fixed edges are discarded).
-4. `FsSaveBackend::list()` deletes other writers' in-flight temp files.
-5. Inactive entities still receive messages.
-6. `on_start` runs for an entity deactivated earlier in the same pass.
-7. gilrs' default deadzone filter stacks with the engine's deadzones.
-8. Surface recovery gives up after ~30 frames; use time-based backoff.
-9. Reading a save key whose type changed aborts the hook; return the default
-   and warn.
-10. No frame-rate cap; likely busy loop while minimized.
+Remaining after the r4-gameplay fixes:
 
-Minor: jointed bodies log errors when pooled; typed text in
-`on_fixed_update` is duplicated; rebinding to a held key fires a press;
-composite-aware binding conflicts; stale edges on same-frame pad reconnect;
-duplicate action names accepted; grapheme-aware backspace; case-insensitive
-slot names; asynchronous `save.commit` with a backup; exclusive fullscreen
-default mode; log size cap; crash reports embed build paths (use
-`--remap-path-prefix`); axis resync on focus regain; stable save identifier
-at export; an input-action editor and `input.ron` hot reload.
-
-Missing: per-player device assignment, action maps/contexts, structured save
-values and slot metadata, a rebinding toolkit, input interactions (hold,
-tap, chords), display settings helper.
+* Editor: no input-action editor; RPC cannot rebind actions or seed save
+  slots (`save.write`).
+* Per-player device assignment and per-player action instances (actions
+  merge every pad, so local co-op must use raw `gamepad.*`).
+* Structured save values (arrays, maps, structs); cloud/platform save hooks.
+* Input modifiers: invert, sensitivity, response curves, an input buffer.
+* Display: monitor choice and render scale; text fields do not draw the IME
+  composition (scripts can read `input.composition()`); no minidumps or GPU
+  info in crash reports.
+* A real IME test (an input method under `vdesk`); the player's IME policy
+  is unit-tested through `text_input::ImeApplier` only.
 
 ## Engine (from merged branches' own notes)
 

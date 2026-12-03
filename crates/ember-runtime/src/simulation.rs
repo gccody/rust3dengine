@@ -15,14 +15,31 @@
 //! `on_fixed_update` (see [`ember_core::input`]). Frames that run no fixed
 //! step carry fixed edges over to the next step, except while gameplay
 //! time is stopped (`time.set_scale(0)`): presses made in a pause menu are
-//! discarded instead of being delivered to gameplay on resume.
+//! discarded instead of being delivered to gameplay on resume, and the
+//! fixed action layer is settled every paused frame
+//! ([`ActionSet::settle`]) so a key pressed during the pause and held
+//! through the resume is not a gameplay press either. A frame that merely
+//! has a zero duration (time not stopped) keeps its edges for the next step.
+//!
+//! The frame action layer runs on unscaled time (hold and tap interactions
+//! in menus keep working while the game is paused); the fixed layer on the
+//! fixed step.
 //!
 //! ## Inactive entities
 //!
 //! Entities that are not active in the hierarchy
 //! ([`ember_core::activation`]) receive no hooks: their scripts are not
 //! instantiated (and `on_start` does not run) until they first become
-//! active, and running instances pause, keeping their state.
+//! active — even when an earlier `on_start` of the same lifecycle pass
+//! deactivated them — and running instances pause, keeping their state.
+//! Messages sent to inactive entities are dropped (see
+//! [`crate::messages`]).
+//!
+//! ## Hot reload of input actions
+//!
+//! The action map (`input.ron`) is watched like other assets: an edit is
+//! applied while the game runs, the player's runtime rebinding is kept on
+//! top of the new defaults, and a malformed edit is reported and ignored.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -90,6 +107,9 @@ impl Simulation {
             state.log.warn("engine", w);
         }
         state.actions = ActionSet::new(actions);
+        if !settings.input_actions.is_empty() {
+            state.watch_asset(&settings.input_actions);
+        }
         let fixed = 1.0 / settings.fixed_hz.clamp(1.0, 1000.0);
         state.time.fixed_delta = fixed;
         state.physics.set_solver_substeps(settings.physics_substeps);
@@ -236,7 +256,8 @@ impl Simulation {
         // UI input first: clicks on UI are captured before gameplay (scripts and input
         // actions) sees them, and the `on_ui_*` hooks run before this frame's updates.
         crate::ui::begin_frame(&mut self.state);
-        self.update_actions();
+        let unscaled = self.state.time.unscaled_delta;
+        self.update_actions(unscaled);
         if !self.state.ui_system.events().is_empty() {
             self.dispatch_ui_events();
             self.process_lifecycle();
@@ -245,10 +266,18 @@ impl Simulation {
         for _ in 0..steps {
             self.fixed_step();
         }
-        if steps == 0 && self.state.time.delta <= 0.0 {
+        if steps == 0 && self.state.time.time_scale <= 0.0 {
             // Gameplay time is stopped: edges belong to whatever runs in
-            // `on_update` (a pause menu), not to the next fixed step.
+            // `on_update` (a pause menu), not to the next fixed step, and
+            // keys held now are not gameplay presses when time resumes.
             self.state.input.end_fixed_step();
+            self.state.input.set_fixed_context(true);
+            let state = &mut self.state;
+            match state.ui_system.unconsumed_input(&state.input) {
+                Some(view) => state.actions.settle(&view),
+                None => state.actions.settle(&state.input),
+            }
+            self.state.input.set_fixed_context(false);
         }
         self.state.time.fixed_alpha = self.stepper.alpha().clamp(0.0, 1.0);
         // Render poses between the last two steps; scripts can read them
@@ -279,6 +308,7 @@ impl Simulation {
         // The UI is laid out and drawn from the frame's final state.
         crate::ui::end_frame(&mut self.state);
         self.state.input.end_frame();
+        self.report_saves();
         if let Some(path) = self.state.requested_scene.take() {
             // A synchronous load wins over one in flight.
             self.state.cancel_scene_load();
@@ -309,12 +339,33 @@ impl Simulation {
         }
     }
 
-    /// Updates the input actions from the input the UI did not consume.
-    fn update_actions(&mut self) {
+    /// Updates the input actions from the input the UI did not consume;
+    /// `dt` is the time since the layer's previous update.
+    fn update_actions(&mut self, dt: f64) {
         let state = &mut self.state;
         match state.ui_system.unconsumed_input(&state.input) {
-            Some(view) => state.actions.update(&view),
-            None => state.actions.update(&state.input),
+            Some(view) => state.actions.update(&view, dt),
+            None => state.actions.update(&state.input, dt),
+        }
+    }
+
+    /// Logs the outcome of background save commits and recovered save
+    /// problems (a damaged slot loaded from its backup).
+    fn report_saves(&mut self) {
+        let state = &mut self.state;
+        for (slot, result) in state.saves.take_commit_results() {
+            match result {
+                Ok(()) => state.save_error.clear(),
+                Err(e) => {
+                    state
+                        .log
+                        .error("save", format!("save.commit_async(\"{slot}\") failed: {e}"));
+                    state.save_error = format!("{slot}: {e}");
+                }
+            }
+        }
+        for warning in state.saves.take_warnings() {
+            state.log.warn("save", warning);
         }
     }
 
@@ -404,7 +455,7 @@ impl Simulation {
         let fixed = self.stepper.step();
         // Everything in a fixed step reads the fixed-step input layer.
         self.state.input.set_fixed_context(true);
-        self.update_actions();
+        self.update_actions(fixed);
         self.scripts
             .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
         self.update_navigation(fixed);
@@ -557,6 +608,12 @@ impl Simulation {
                 .map(|(id, _)| *id)
                 .collect();
             for id in to_start {
+                // An earlier `on_start` of this pass may have deactivated it
+                // (a manager hiding its panels): it starts when it is first
+                // active instead.
+                if !self.state.is_alive(id) || !self.state.world.is_active(id) {
+                    continue;
+                }
                 if let Some(slot) = self.state.instances.get_mut(&id) {
                     slot.started = true;
                 }
@@ -921,6 +978,11 @@ impl Simulation {
         let files = self.state.asset_watch.changed(assets.as_ref());
         let mut models_changed = false;
         for path in files {
+            if path == self.settings.input_actions {
+                self.reload_input_actions();
+                changed.push(path);
+                continue;
+            }
             if self.state.model_cache.remove(&path).is_some() || path_is_model(&path) {
                 models_changed = true;
             }
@@ -954,6 +1016,23 @@ impl Simulation {
         changed.sort();
         changed.dedup();
         changed
+    }
+
+    /// Re-reads the action map after its file changed (see the module docs).
+    fn reload_input_actions(&mut self) {
+        let path = self.settings.input_actions.clone();
+        match load_input_actions(self.state.assets.as_ref(), &path) {
+            Ok(map) => {
+                for warning in self.state.actions.replace_defaults(map) {
+                    self.state.log.warn("engine", format!("{path}: {warning}"));
+                }
+            }
+            Err(e) => {
+                self.state
+                    .log
+                    .error("engine", format!("{e}; keeping the previous input actions"));
+            }
+        }
     }
 
     /// Re-reads every loaded script (and every script it imports) from the

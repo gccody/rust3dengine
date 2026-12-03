@@ -616,8 +616,6 @@ fn hostile_save_input_is_a_script_error() {
             if step == 1 { save.commit("../../etc/passwd") }
             if step == 2 { save.load("CON") }
             if step == 3 { save.set_float("x", 0.0 / 0.0) }
-            if step == 4 { save.set_int("n", 1)
-                           let f = save.get_float("n", 0.0) }
         }
     "#;
     let scene = scene_with(|w| {
@@ -632,7 +630,6 @@ fn hostile_save_input_is_a_script_error() {
     );
     assert!(errs.contains("invalid save slot name `CON`"), "{errs}");
     assert!(errs.contains("not finite"), "{errs}");
-    assert!(errs.contains("holds a int, not a float"), "{errs}");
     assert!(s.state.saves.list().unwrap().is_empty());
 }
 

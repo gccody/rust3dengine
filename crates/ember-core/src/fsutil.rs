@@ -92,23 +92,65 @@ fn sync_dir(dir: &Path) {
     let _ = dir;
 }
 
+/// How old an orphaned temporary must be before
+/// [`remove_stale_temp_files`] callers delete it: far longer than any write
+/// takes, so a file another process (a second game instance, the editor, a
+/// sync tool) is writing right now is never touched.
+pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// Removes temporary files orphaned in `dir` by a crash during
-/// [`atomic_write`]. Returns how many were removed.
-pub fn remove_stale_temp_files(dir: &Path) -> usize {
+/// [`atomic_write`] whose last modification is at least `min_age` ago.
+/// Younger temporaries may belong to a write in progress in another process
+/// and are kept. Returns how many were removed.
+pub fn remove_stale_temp_files(dir: &Path, min_age: std::time::Duration) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
+    let now = std::time::SystemTime::now();
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_str().is_some_and(is_temp_file_name)
-            && entry.file_type().is_ok_and(|t| t.is_file())
-            && fs::remove_file(entry.path()).is_ok()
-        {
+        if !name.to_str().is_some_and(is_temp_file_name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        // A modification time in the future (clock changes) counts as fresh.
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= min_age);
+        if meta.is_file() && old_enough && fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+/// Like [`atomic_write`], but the file being replaced is first kept as
+/// `backup` (same directory), so the previous version survives even if the
+/// new content turns out to be bad (a game saving a broken state, a disk
+/// that corrupts the new file). The backup is made with a hard link (no
+/// data is copied) where the filesystem supports it, else with a copy; it
+/// is itself replaced atomically, and the primary file is never missing at
+/// any point. Failing to make the backup does not prevent the write.
+pub fn atomic_write_with_backup(path: &Path, backup: &Path, bytes: &[u8]) -> io::Result<()> {
+    if path.is_file()
+        && let Some(file_name) = backup.file_name().and_then(|n| n.to_str())
+    {
+        let dir = match backup.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let tmp = temp_path(&dir, file_name);
+        let linked = fs::hard_link(path, &tmp)
+            .or_else(|_| fs::copy(path, &tmp).map(|_| ()))
+            .and_then(|()| fs::rename(&tmp, backup));
+        if linked.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    atomic_write(path, bytes)
 }
 
 #[cfg(test)]
@@ -159,10 +201,42 @@ mod tests {
         let p = dir.path().join("x");
         atomic_write(&p, b"ok").unwrap();
         // A process killed mid-write leaves its temporary behind.
-        fs::write(dir.path().join(format!("{TEMP_PREFIX}1-0-x")), b"partial").unwrap();
-        assert_eq!(remove_stale_temp_files(dir.path()), 1);
+        let orphan = dir.path().join(format!("{TEMP_PREFIX}1-0-x"));
+        fs::write(&orphan, b"partial").unwrap();
+        // Fresh temporaries may be another process's write in progress.
+        assert_eq!(remove_stale_temp_files(dir.path(), STALE_TEMP_AGE), 0);
+        assert!(orphan.exists());
+        let old = std::time::SystemTime::now() - 2 * STALE_TEMP_AGE;
+        File::options()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(remove_stale_temp_files(dir.path(), STALE_TEMP_AGE), 1);
+        assert!(!orphan.exists());
         assert_eq!(fs::read(&p).unwrap(), b"ok");
-        assert_eq!(remove_stale_temp_files(&dir.path().join("missing")), 0);
+        assert_eq!(
+            remove_stale_temp_files(&dir.path().join("missing"), STALE_TEMP_AGE),
+            0
+        );
+    }
+
+    #[test]
+    fn backup_keeps_the_previous_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("slot.sav");
+        let bak = dir.path().join("slot.sav.bak");
+        atomic_write_with_backup(&p, &bak, b"one").unwrap();
+        assert!(!bak.exists(), "nothing to back up yet");
+        atomic_write_with_backup(&p, &bak, b"two").unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), b"one");
+        // The new primary is a new file: the hard-linked backup keeps the
+        // old content.
+        atomic_write_with_backup(&p, &bak, b"three").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"three");
+        assert_eq!(fs::read(&bak).unwrap(), b"two");
+        assert!(temp_files(dir.path()).is_empty());
     }
 
     #[test]

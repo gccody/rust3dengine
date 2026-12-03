@@ -9,7 +9,18 @@
 //! panics leave a crash report, both in the game's per-user data directory
 //! (see `ember_core::userdata`). Save games and preferences live there too.
 //! Lost surfaces and lost GPU devices are recovered step by step (see
-//! `ember_runtime::surface_recovery`).
+//! `ember_runtime::surface_recovery`); the window stays open while no GPU
+//! device can be created, and device creation is retried with backoff.
+//!
+//! Frames are paced instead of polled: the event loop sleeps until the next
+//! frame is due (`ember_runtime::frame_pacing`: the game's frame cap, a
+//! lower rate while unfocused, a trickle while minimized or without a GPU
+//! device). While nothing is presented the frame runs directly from the
+//! event loop, because some platforms stop delivering redraw requests to
+//! hidden windows and the game must keep simulating.
+//!
+//! Text input goes through the platform input method (IME) while a UI text
+//! field is edited or a script asked for it (`ember_runtime::text_input`).
 
 // Release builds of a game must not open a console window on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -34,6 +45,7 @@ use ember_runtime::core::userdata;
 use ember_runtime::crash::{self, CrashInfo};
 use ember_runtime::display;
 use ember_runtime::export::bundle_for_executable;
+use ember_runtime::frame_pacing::WindowSituation;
 use ember_runtime::gamepad::GamepadBackend;
 use ember_runtime::hud::{UiCommand, scale_commands};
 use ember_runtime::input_map::{map_key, map_mouse_button};
@@ -41,12 +53,14 @@ use ember_runtime::logfile;
 use ember_runtime::render::{SceneRenderer, game_camera};
 use ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET;
 use ember_runtime::surface_recovery::{AcquireOutcome, RecoveryAction, SurfaceRecovery};
+use ember_runtime::text_input::{ImeApplier, ImeTarget, ime_request};
 use ember_runtime::window::{GpuHealth, create_window_gpu, recreate_window_surface, watch_device};
 use ember_runtime::window_settings::{
-    FullscreenMode, VideoMode, choose_video_mode, distinct_resolutions,
+    FullscreenMode, VideoMode, choose_video_mode, distinct_refresh_rates, distinct_resolutions,
+    exclusive_size,
 };
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
@@ -54,6 +68,11 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 const LOG_FILTER: &str =
     "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,sctk_adwaita=error,arboard=error,gilrs=warn";
+
+/// A redraw request not delivered within this time means the platform
+/// stopped drawing the window (hidden, on another workspace): the frame then
+/// runs from the event loop at the idle rate.
+const REDRAW_TIMEOUT: Duration = Duration::from_millis(250);
 
 struct Gfx {
     window: Arc<Window>,
@@ -67,17 +86,44 @@ struct Player {
     /// Cursor lock and visibility currently applied to the window.
     cursor_applied: (bool, bool),
     focused: bool,
-    /// IME (text composition) currently enabled on the window.
-    ime_applied: bool,
+    /// Was the last frame presented (not minimized, failed or without a GPU
+    /// device)?
+    presenting: bool,
+    /// The window system reported the window as hidden.
+    occluded: bool,
+    /// When a redraw was requested and has not been delivered yet.
+    redraw_requested: Option<Instant>,
+    /// Input-method state applied to the window.
+    ime: ImeApplier,
     manifest: ProjectManifest,
     sim: Simulation,
+    /// The game window; kept while `gfx` is gone (the GPU device is being
+    /// recreated).
+    window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
     gamepads: GamepadBackend,
     recovery: SurfaceRecovery,
+    /// When the last frame started.
     last_frame: Instant,
     /// Last check for changed asset files (hot reload).
     last_asset_poll: Instant,
     error: Option<anyhow::Error>,
+}
+
+/// The input method of a winit window.
+struct WindowIme<'a>(&'a Window);
+
+impl ImeTarget for WindowIme<'_> {
+    fn set_ime_allowed(&self, allowed: bool) {
+        self.0.set_ime_allowed(allowed);
+    }
+
+    fn set_ime_cursor_area(&self, position: Vec2, size: Vec2) {
+        self.0.set_ime_cursor_area(
+            PhysicalPosition::new(position.x.max(0.0) as u32, position.y.max(0.0) as u32),
+            PhysicalSize::new(size.x.max(1.0) as u32, size.y.max(1.0) as u32),
+        );
+    }
 }
 
 fn fullscreen_mode(window: &Window) -> FullscreenMode {
@@ -120,6 +166,7 @@ impl Player {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = Arc::new(event_loop.create_window(attrs).context("creating window")?);
+        self.window = Some(window.clone());
         self.gfx = Some(self.build_gfx(event_loop, window)?);
         self.sync_window_state();
         Ok(())
@@ -141,30 +188,88 @@ impl Player {
         })
     }
 
-    /// Reports the window's real state (mode, size, monitor resolutions,
-    /// display scale) to the game.
+    /// Reports the window's real state (mode, size, monitor resolutions and
+    /// refresh rates, display scale) to the game.
     fn sync_window_state(&mut self) {
-        let Some(gfx) = &self.gfx else { return };
-        let size = gfx.window.inner_size();
+        let Some(window) = &self.window else { return };
+        let size = window.inner_size();
         let state = &mut self.sim.state;
         let vsync = state.window.vsync;
-        state.window.set_actual(
-            fullscreen_mode(&gfx.window),
-            (size.width, size.height),
-            vsync,
-        );
-        let modes: Vec<VideoMode> = monitor_modes(&gfx.window)
-            .into_iter()
-            .map(|(m, _)| m)
-            .collect();
+        state
+            .window
+            .set_actual(fullscreen_mode(window), (size.width, size.height), vsync);
+        let modes: Vec<VideoMode> = monitor_modes(window).into_iter().map(|(m, _)| m).collect();
         state.window.resolutions = distinct_resolutions(&modes);
-        state.scale_factor = (gfx.window.scale_factor() as f32).clamp(0.25, 8.0);
+        state.window.refresh_rates = distinct_refresh_rates(&modes);
+        state.scale_factor = (window.scale_factor() as f32).clamp(0.25, 8.0);
+    }
+
+    /// The window's situation for frame pacing.
+    fn situation(&self) -> WindowSituation {
+        WindowSituation {
+            focused: self.focused,
+            presenting: self.presenting && !self.occluded && self.gfx.is_some(),
+        }
+    }
+
+    /// Paces frames (see the module docs): runs on every event-loop
+    /// iteration and decides when the next frame happens.
+    fn schedule(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        if self.gfx.is_none() {
+            match self.recovery.poll_rebuild(now) {
+                RecoveryAction::RecreateDevice => self.rebuild_device(event_loop),
+                RecoveryAction::GiveUp(reason) => {
+                    self.error = Some(anyhow::anyhow!(reason));
+                    event_loop.exit();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self
+            .redraw_requested
+            .is_some_and(|t| now.duration_since(t) >= REDRAW_TIMEOUT)
+        {
+            // The platform stopped drawing the window.
+            self.presenting = false;
+            self.redraw_requested = None;
+        }
+        let pacer = self.sim.state.window.pacing;
+        let situation = self.situation();
+        let mut due = pacer.next_frame(self.last_frame, situation).unwrap_or(now);
+        if self.gfx.is_none()
+            && let Some(step) = self.recovery.next_step_at()
+        {
+            due = due.min(step.max(now));
+        }
+        if now < due {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(due));
+            return;
+        }
+        if situation.presenting {
+            if self.redraw_requested.is_none() {
+                self.redraw_requested = Some(now);
+                window.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + REDRAW_TIMEOUT));
+        } else {
+            self.redraw(event_loop);
+            let next = pacer
+                .next_frame(self.last_frame, self.situation())
+                .unwrap_or(now);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        }
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = now;
+        self.redraw_requested = None;
         self.gamepads.poll(&mut self.sim.state.input, self.focused);
         if let Some(gfx) = &self.gfx {
             let (w, h) = gfx.surface.size();
@@ -205,14 +310,15 @@ impl Player {
             return;
         }
         if let Some(reason) = self.gfx.as_ref().and_then(|g| g.health.take_lost()) {
-            let (action, msg) = self.recovery.on_device_lost(&reason);
+            let (action, msg) = self.recovery.on_device_lost(&reason, Instant::now());
             self.recover(event_loop, action, msg);
             return;
         }
-        self.present(event_loop);
-        if let Some(gfx) = &self.gfx {
-            gfx.window.request_redraw();
+        if self.window.as_ref().and_then(|w| w.is_minimized()) == Some(true) {
+            self.presenting = false;
+            return;
         }
+        self.present(event_loop);
     }
 
     fn present(&mut self, event_loop: &ActiveEventLoop) {
@@ -222,7 +328,8 @@ impl Player {
             Ok(None) => (AcquireOutcome::Skipped, None),
             Err(e) => (AcquireOutcome::Failed(e.to_string()), None),
         };
-        let (action, msg) = self.recovery.on_acquire(&outcome);
+        self.presenting = outcome == AcquireOutcome::Frame;
+        let (action, msg) = self.recovery.on_acquire(&outcome, Instant::now());
         match (action, frame) {
             (RecoveryAction::Render, Some(frame)) => {
                 if let Some(msg) = msg {
@@ -315,7 +422,8 @@ impl Player {
                             }
                             Err(e) => {
                                 log::error!("cannot recreate the renderer: {e}");
-                                self.rebuild_device(event_loop, window);
+                                drop(window);
+                                self.rebuild_device(event_loop);
                             }
                         }
                     }
@@ -323,51 +431,46 @@ impl Player {
                         log::error!("cannot recreate the surface: {e}");
                         drop(renderer);
                         drop(ctx);
-                        self.rebuild_device(event_loop, window);
+                        drop(window);
+                        self.rebuild_device(event_loop);
                     }
                 }
             }
             RecoveryAction::RecreateDevice => {
-                let Some(old) = self.gfx.take() else { return };
-                let window = old.window.clone();
-                drop(old);
-                self.rebuild_device(event_loop, window);
+                // The old device goes away before a new one is created.
+                self.gfx = None;
+                self.rebuild_device(event_loop);
             }
             RecoveryAction::GiveUp(reason) => {
                 self.error = Some(anyhow::anyhow!(reason));
                 event_loop.exit();
-                return;
             }
-        }
-        if let Some(gfx) = &self.gfx {
-            gfx.window.request_redraw();
         }
     }
 
-    /// Recreates the device, surface and renderer for an existing window.
-    fn rebuild_device(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>) {
+    /// Recreates the device, surface and renderer for the window. On
+    /// failure the window stays open without graphics and
+    /// [`Player::schedule`] retries with backoff until recovery gives up.
+    fn rebuild_device(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
         match self.build_gfx(event_loop, window) {
             Ok(gfx) => {
-                gfx.window.request_redraw();
                 self.gfx = Some(gfx);
+                self.presenting = true;
                 self.recovery.on_recreated();
                 log::info!("GPU device recreated");
             }
             Err(e) => {
-                let (action, msg) = self.recovery.on_device_lost(&format!("{e:#}"));
-                match action {
-                    RecoveryAction::GiveUp(reason) => {
-                        self.error = Some(anyhow::anyhow!(reason));
-                        event_loop.exit();
-                    }
-                    _ => {
-                        if let Some(msg) = msg {
-                            log::warn!("{msg}");
-                        }
-                        // Without a window handle to retry with, give up.
-                        self.error = Some(e.context("recreating the GPU device"));
-                        event_loop.exit();
-                    }
+                let (action, msg) = self
+                    .recovery
+                    .on_recreate_failed(&format!("{e:#}"), Instant::now());
+                if let RecoveryAction::GiveUp(reason) = action {
+                    self.error = Some(e.context(reason));
+                    event_loop.exit();
+                } else if let Some(msg) = msg {
+                    log::warn!("{msg}");
                 }
             }
         }
@@ -401,6 +504,11 @@ impl Player {
                         .set_fullscreen(Some(Fullscreen::Borderless(None)));
                 }
                 FullscreenMode::Exclusive => {
+                    let monitor = gfx.window.current_monitor().map(|m| {
+                        let s = m.size();
+                        (s.width, s.height)
+                    });
+                    let size = exclusive_size(changes.size, monitor, state.size);
                     let modes = monitor_modes(&gfx.window);
                     let list: Vec<VideoMode> = modes.iter().map(|(m, _)| *m).collect();
                     let chosen = choose_video_mode(&list, size.0, size.1)
@@ -425,16 +533,13 @@ impl Player {
         self.sync_window_state();
     }
 
-    /// Enables text composition (IME) while a UI text field is being edited.
+    /// Enables the input method (IME) while a UI text field is edited or a
+    /// script requested text input, and places its candidate window.
     fn apply_ime(&mut self) {
-        let want = self.sim.state.ui_system.wants_text_input();
-        if want == self.ime_applied {
-            return;
-        }
-        if let Some(gfx) = &self.gfx {
-            gfx.window.set_ime_allowed(want);
-        }
-        self.ime_applied = want;
+        let Some(window) = &self.window else { return };
+        let request = ime_request(&self.sim.state);
+        let scale = self.sim.state.scale_factor;
+        self.ime.apply(request, scale, &WindowIme(window));
     }
 
     /// Mirrors the script-requested cursor lock and visibility onto the
@@ -465,9 +570,17 @@ impl Player {
         self.cursor_applied = (lock, visible);
     }
 
-    /// Persists preferences the game changed but did not save.
+    /// Finishes background save commits and persists preferences the game
+    /// changed but did not save.
     fn shutdown(&mut self) {
-        if let Err(e) = self.sim.state.saves.flush_prefs() {
+        let saves = &mut self.sim.state.saves;
+        saves.flush_commits();
+        for (slot, result) in saves.take_commit_results() {
+            if let Err(e) = result {
+                log::error!("could not save slot `{slot}`: {e}");
+            }
+        }
+        if let Err(e) = saves.flush_prefs() {
             log::error!("could not save preferences: {e}");
         }
     }
@@ -496,9 +609,11 @@ impl ApplicationHandler for Player {
             return;
         }
         self.last_frame = Instant::now();
-        if let Some(gfx) = &self.gfx {
-            gfx.window.request_redraw();
-        }
+        self.presenting = true;
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.schedule(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -514,6 +629,11 @@ impl ApplicationHandler for Player {
             }
             WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Moved(_) => {
                 self.sync_window_state();
+            }
+            WindowEvent::Occluded(occluded) => {
+                // While hidden, frames run from the event loop at the idle
+                // rate (see `Player::schedule`).
+                self.occluded = occluded;
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
@@ -542,7 +662,14 @@ impl ApplicationHandler for Player {
                     input.push_text(text);
                 }
             }
-            WindowEvent::Ime(Ime::Commit(text)) => input.push_text(&text),
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                input.set_composition(&text, cursor.map(|(start, _)| start));
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                input.set_composition("", None);
+                input.push_text(&text);
+            }
+            WindowEvent::Ime(Ime::Disabled) => input.set_composition("", None),
             WindowEvent::CursorMoved { position, .. } => {
                 // Logical pixels, matching the HUD coordinates.
                 let p = Vec2::new(position.x as f32, position.y as f32) / scale;
@@ -567,7 +694,10 @@ impl ApplicationHandler for Player {
                 };
                 input.add_scroll(d);
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::RedrawRequested => {
+                self.presenting = true;
+                self.redraw(event_loop);
+            }
             _ => {}
         }
     }
@@ -694,13 +824,17 @@ fn run(
         bail!("{}", display::no_display_message());
     }
     let event_loop = EventLoop::new().context("creating event loop")?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut player = Player {
         cursor_applied: (false, true),
-        ime_applied: false,
         focused: true,
+        presenting: true,
+        occluded: false,
+        redraw_requested: None,
+        ime: ImeApplier::new(),
         manifest,
         sim,
+        window: None,
         gfx: None,
         gamepads: GamepadBackend::new(),
         recovery: SurfaceRecovery::new(),

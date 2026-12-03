@@ -85,6 +85,10 @@ pub struct GameState {
     pub scale_factor: f32,
     /// Scripts want the cursor hidden and locked for mouse-look.
     pub cursor_locked: bool,
+    /// Where a script is taking text input (`input.begin_text_input`); the
+    /// window host enables the input method (IME) while it is set (see
+    /// [`crate::text_input`]).
+    pub text_input: Option<crate::text_input::TextInputArea>,
     /// Scene requested via `scene.load`, applied at the end of the frame.
     pub requested_scene: Option<String>,
     /// Set by `game.quit()`.
@@ -96,6 +100,8 @@ pub struct GameState {
     pub asset_uploads: AssetUploadQueue,
     pub(crate) scenes: SceneState,
     pub(crate) asset_watch: AssetWatch,
+    /// Outcome of the last finished background commit (`""` = success).
+    pub(crate) save_error: String,
     /// The entity whose script hook is running (attributes sounds started
     /// by scripts to their entity).
     pub(crate) current_entity: Option<EntityId>,
@@ -167,6 +173,8 @@ impl GameState {
             screen_size: Vec2::new(1280.0, 720.0),
             scale_factor: 1.0,
             cursor_locked: false,
+            text_input: None,
+            save_error: String::new(),
             requested_scene: None,
             quit_requested: false,
             prefabs,

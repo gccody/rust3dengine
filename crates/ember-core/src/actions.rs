@@ -190,7 +190,9 @@ pub enum ActionKind {
 }
 
 /// Which part of an axis' range a binding reads.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub enum AxisHalf {
     /// The whole signed range.
     #[default]
@@ -516,9 +518,9 @@ impl Binding {
                 }
             }
             "chord" => {
-                let (modifier, k) = rest
-                    .split_once('+')
-                    .ok_or_else(|| bad("expected `chord:modifier+key`, e.g. `chord:Control+S`".into()))?;
+                let (modifier, k) = rest.split_once('+').ok_or_else(|| {
+                    bad("expected `chord:modifier+key`, e.g. `chord:Control+S`".into())
+                })?;
                 Binding::Chord {
                     modifier: key(modifier)?,
                     key: key(k)?,
@@ -1535,11 +1537,7 @@ impl ActionSet {
             return Err(ActionsError::UnknownAction(name.to_string()));
         }
         let layer = if fixed { &self.fixed } else { &self.frame };
-        Ok(layer
-            .states
-            .get(name)
-            .map(|s| s.sample)
-            .unwrap_or_default())
+        Ok(layer.states.get(name).map(|s| s.sample).unwrap_or_default())
     }
 
     /// Marks actions for re-baselining in both layers (see the module docs)
@@ -1547,7 +1545,12 @@ impl ActionSet {
     fn touch(&mut self, name: Option<&str>) {
         self.masks = None;
         let names: Vec<&String> = match name {
-            Some(n) => self.map.actions.keys().filter(|k| k.as_str() == n).collect(),
+            Some(n) => self
+                .map
+                .actions
+                .keys()
+                .filter(|k| k.as_str() == n)
+                .collect(),
             None => self.map.actions.keys().collect(),
         };
         for layer in [&mut self.frame, &mut self.fixed] {
@@ -1874,7 +1877,11 @@ fn step_action(
         Interaction::Press => triggered = pressed,
         Interaction::Tap { max_time } => {
             if released {
-                let held_for = if was_down { state.sample.hold_time } else { 0.0 };
+                let held_for = if was_down {
+                    state.sample.hold_time
+                } else {
+                    0.0
+                };
                 triggered = held_for <= max_time;
             }
         }
@@ -1921,7 +1928,6 @@ fn step_action(
         vector: raw.vector,
     };
 }
-
 
 #[cfg(test)]
 mod tests;

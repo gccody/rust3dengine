@@ -9,6 +9,15 @@
 //! ([`ember_core::userdata::crashes_dir`]), where a player can find it and
 //! attach it to a bug report. Only the most recent [`MAX_CRASH_REPORTS`]
 //! reports are kept.
+//!
+//! Reports are meant to be shared, so they must not leak who built the game
+//! or who plays it: panic locations and backtraces embed absolute source
+//! paths of the build machine (`/home/<developer>/...`, the engine checkout,
+//! the cargo registry), and messages can contain the player's home
+//! directory. Exported games reuse a prebuilt player binary, so compile-time
+//! path remapping cannot be relied on; [`scrub_paths`] rewrites every
+//! report instead: the engine checkout becomes `<ember>` and any user's home
+//! directory becomes `~`.
 
 use std::fmt::Write as _;
 use std::io;
@@ -78,9 +87,75 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Where this engine was built (the workspace root), for [`scrub_paths`].
+fn build_root() -> &'static str {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    // `<root>/crates/ember-runtime`
+    manifest
+        .rsplit_once(['/', '\\'])
+        .and_then(|(crates, _)| crates.rsplit_once(['/', '\\']))
+        .map_or(manifest, |(root, _)| root)
+}
+
+/// Replaces each home-directory prefix (`marker`, such as `/home/`, plus
+/// the user name after it) with `~`. `windows` markers match
+/// case-insensitively and take a drive letter (`C:`) before them along;
+/// Windows user names may contain spaces.
+fn scrub_homes(text: &str, marker: &str, windows: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let found = if windows {
+            rest.to_ascii_lowercase().find(&marker.to_ascii_lowercase())
+        } else {
+            rest.find(marker)
+        };
+        let Some(at) = found else {
+            out.push_str(rest);
+            return out;
+        };
+        let after = &rest[at + marker.len()..];
+        let user_len = after
+            .find(|c: char| {
+                matches!(c, '/' | '\\' | '"' | '\'' | '\n') || (!windows && c.is_whitespace())
+            })
+            .unwrap_or(after.len());
+        if user_len == 0 {
+            out.push_str(&rest[..at + marker.len()]);
+            rest = after;
+            continue;
+        }
+        // A drive letter (`C:`) right before a Windows marker goes too.
+        let mut start = at;
+        if windows && at >= 2 && rest.as_bytes()[at - 1] == b':' && rest.is_char_boundary(at - 2) {
+            start = at - 2;
+        }
+        out.push_str(&rest[..start]);
+        out.push('~');
+        rest = &after[user_len..];
+    }
+}
+
+/// Removes build-machine and user paths from crash-report text (see the
+/// module docs).
+pub fn scrub_paths(text: &str) -> String {
+    let mut text = text.to_string();
+    let root = build_root();
+    if root.len() > 1 {
+        text = text.replace(root, "<ember>");
+    }
+    text = scrub_homes(&text, "/home/", false);
+    text = scrub_homes(&text, "/Users/", false);
+    scrub_homes(&text, "\\Users\\", true)
+}
+
 impl CrashReport {
-    /// The report as text.
+    /// The report as text, with paths scrubbed ([`scrub_paths`]).
     pub fn render(&self) -> String {
+        scrub_paths(&self.render_raw())
+    }
+
+    fn render_raw(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "{} crashed", self.info.game);
         let _ = writeln!(out);
@@ -226,6 +301,33 @@ mod tests {
         let mut r = report(0);
         r.location = None;
         assert!(r.render().contains("Location:       unknown"));
+    }
+
+    #[test]
+    fn reports_do_not_leak_paths() {
+        let mut r = report(0);
+        r.location = Some(format!(
+            "{}/crates/ember-core/src/save.rs:10:5",
+            build_root()
+        ));
+        r.message = "cannot open /home/alice/.local/share/game/save.sav".into();
+        r.backtrace = "0: gilrs at /Users/bob/.cargo/registry/src/x/gilrs/src/lib.rs:3\n\
+                       1: main at C:\\Users\\Carol Smith\\proj\\main.rs:1\n\
+                       2: core at /rustc/abc123/library/core/src/panic.rs:9"
+            .into();
+        let text = r.render();
+        for leak in ["alice", "bob", "Carol", "Smith", build_root()] {
+            assert!(!text.contains(leak), "{leak:?} leaked in\n{text}");
+        }
+        assert!(
+            text.contains("<ember>/crates/ember-core/src/save.rs:10:5"),
+            "{text}"
+        );
+        assert!(text.contains("~/.local/share/game/save.sav"), "{text}");
+        assert!(text.contains("~/.cargo/registry/src/x/gilrs"), "{text}");
+        assert!(text.contains("/rustc/abc123/library/core"), "{text}");
+        // Text without paths is unchanged; a bare marker is left alone.
+        assert_eq!(scrub_paths("no paths here /home/"), "no paths here /home/");
     }
 
     #[test]

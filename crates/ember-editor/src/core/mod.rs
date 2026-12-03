@@ -1291,6 +1291,17 @@ impl EditorCore {
             },
         )
         .map_err(|e| EditorError::State(e.to_string()))?;
+        if let Some(id) = &report.identifier_assigned {
+            // The export wrote it into the manifest on disk; keep the
+            // in-memory copy in sync so a later save does not drop it.
+            self.manifest.identifier = id.clone();
+            self.log.info(
+                "editor",
+                format!(
+                    "save identifier set to `{id}` in the project manifest; it keeps players' saves when the game is renamed"
+                ),
+            );
+        }
         self.log.info(
             "editor",
             format!(

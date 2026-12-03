@@ -1,6 +1,7 @@
 (
   name: "Ember Tetris",
   version: "0.1.0",
+  identifier: "ember-tetris",
   startup_scene: "scenes/main.scene.ron",
   window: (title: "Ember Tetris", width: 720, height: 960, vsync: true, fullscreen: false, resizable: true),
 )

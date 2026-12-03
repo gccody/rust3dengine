@@ -1,11 +1,14 @@
-//! Spark bindings for the platform around the game: window settings
-//! (`display.*`), real time (`time.unscaled_*`), the display scale
+//! Spark bindings for the platform around the game: window settings and
+//! frame caps (`display.*`), the player's settings as a whole
+//! (`prefs.save_settings` / `prefs.apply_settings`, see
+//! [`crate::settings`]), real time (`time.unscaled_*`), the display scale
 //! (`ui.scale_factor`) and entity activation (`e.active`).
 
 use ember_core::glam::Vec2;
 use spark::{HostRegistry, Type, Value};
 
 use crate::bindings::{alive, boolean, entity, int, string, unit};
+use crate::frame_pacing::validate_fps;
 use crate::state::GameState;
 use crate::window_settings::FullscreenMode;
 
@@ -18,6 +21,8 @@ macro_rules! reg {
 /// Registers the bindings.
 pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     register_window(r)?;
+    register_pacing(r)?;
+    register_settings(r)?;
     register_time(r)?;
     register_activation(r)?;
     Ok(())
@@ -117,6 +122,108 @@ fn register_window(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[],
         Type::Float,
         |s: &mut GameState, _a: &[Value]| { Ok(Value::Float(f64::from(s.scale_factor))) }
+    ));
+    Ok(())
+}
+
+fn register_pacing(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "display",
+        "max_fps",
+        &[],
+        Type::Int,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Int(i64::from(s.window.pacing.max_fps))) }
+    ));
+    reg!(r.function(
+        "display",
+        "set_max_fps",
+        &[Type::Int],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            s.window.pacing.max_fps = validate_fps(int(a, 0)?)?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "display",
+        "background_fps",
+        &[],
+        Type::Int,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Int(i64::from(s.window.pacing.background_fps)))
+        }
+    ));
+    reg!(r.function(
+        "display",
+        "set_background_fps",
+        &[Type::Int],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            s.window.pacing.background_fps = validate_fps(int(a, 0)?)?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "display",
+        "refresh_rates",
+        &[],
+        Type::array(Type::Int),
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::array(
+                s.window
+                    .refresh_rates
+                    .iter()
+                    .map(|r| Value::Int(i64::from(*r)))
+                    .collect(),
+            ))
+        }
+    ));
+    Ok(())
+}
+
+fn register_settings(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "prefs",
+        "save_settings",
+        &[],
+        Type::Bool,
+        |s: &mut GameState, _a: &[Value]| {
+            match crate::settings::save(s) {
+                Ok(()) => Ok(Value::Bool(true)),
+                Err(e) => {
+                    s.log
+                        .error("save", format!("prefs.save_settings() failed: {e}"));
+                    Ok(Value::Bool(false))
+                }
+            }
+        }
+    ));
+    reg!(r.function(
+        "prefs",
+        "apply_settings",
+        &[],
+        Type::Int,
+        |s: &mut GameState, _a: &[Value]| {
+            let applied = crate::settings::apply(s);
+            for w in applied.warnings {
+                s.log
+                    .warn("save", format!("prefs.apply_settings: skipped {w}"));
+            }
+            Ok(Value::Int(
+                i64::try_from(applied.applied).unwrap_or(i64::MAX),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "prefs",
+        "forget_settings",
+        &[],
+        Type::Int,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Int(
+                i64::try_from(crate::settings::forget(s)).unwrap_or(i64::MAX),
+            ))
+        }
     ));
     Ok(())
 }

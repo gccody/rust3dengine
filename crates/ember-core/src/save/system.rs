@@ -1,0 +1,576 @@
+//! The running game's save state: the working document, the preferences,
+//! slot summaries, backups and background commits.
+//!
+//! A synchronous commit encodes, writes and `fsync`s on the calling thread;
+//! a multi-megabyte save on a slow disk (or behind an antivirus scanner)
+//! takes longer than a frame. [`SaveSystem::commit_async`] therefore
+//! encodes a snapshot on the calling thread (so later edits of the working
+//! document do not leak into it) and hands the bytes to one background
+//! writer thread, which writes jobs in submission order. Every other slot
+//! operation first waits for queued writes of the same system, so reads,
+//! deletes and synchronous commits always observe the order the game asked
+//! for, and dropping the system waits for queued writes to finish.
+//!
+//! When a slot turns out to be damaged on load, the backup the backend kept
+//! of its previous version (see [`super::SaveBackend::read_backup`]) is
+//! loaded instead and a warning is queued ([`SaveSystem::take_warnings`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use super::{
+    MemorySaveBackend, PREFS_SLOT, SaveBackend, SaveData, SaveError, StoreKind, canonical_slot_name,
+};
+
+/// What a load screen shows about a slot without loading it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlotInfo {
+    /// Slot name (lowercase).
+    pub slot: String,
+    /// When the slot was committed, in seconds since the Unix epoch (0 if
+    /// the save predates timestamps).
+    pub saved_at: u64,
+    /// Size of the save file in bytes.
+    pub size: usize,
+    /// The game's schema version stored with the save.
+    pub schema_version: i64,
+    /// The save's metadata (display name, level, play time, ...).
+    pub meta: BTreeMap<String, String>,
+}
+
+enum Job {
+    Write {
+        store: StoreKind,
+        slot: String,
+        bytes: Vec<u8>,
+    },
+    Flush(mpsc::Sender<()>),
+}
+
+/// State shared with the writer thread.
+#[derive(Default)]
+struct Shared {
+    /// Queued or running writes per slot.
+    in_flight: BTreeMap<String, usize>,
+    /// Results not yet taken by [`SaveSystem::take_commit_results`].
+    finished: Vec<(String, Result<(), SaveError>)>,
+}
+
+/// The background writer (see the module docs).
+struct AsyncWriter {
+    jobs: Option<mpsc::Sender<Job>>,
+    shared: Arc<Mutex<Shared>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
+    // Every critical section is a few map operations that cannot leave the
+    // state inconsistent, so a poisoned lock is still usable.
+    shared.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl AsyncWriter {
+    fn spawn(backend: Arc<dyn SaveBackend>) -> std::io::Result<AsyncWriter> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("ember-save".into())
+            .spawn(move || {
+                for job in rx {
+                    match job {
+                        Job::Write { store, slot, bytes } => {
+                            let result = backend.write(store, &slot, &bytes);
+                            let mut s = lock(&worker_shared);
+                            if let Some(n) = s.in_flight.get_mut(&slot) {
+                                *n -= 1;
+                                if *n == 0 {
+                                    s.in_flight.remove(&slot);
+                                }
+                            }
+                            s.finished.push((slot, result));
+                        }
+                        Job::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(AsyncWriter {
+            jobs: Some(tx),
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn submit(&self, store: StoreKind, slot: String, bytes: Vec<u8>) -> Result<(), SaveError> {
+        let Some(jobs) = &self.jobs else {
+            return Err(SaveError::Io("the save writer has stopped".into()));
+        };
+        *lock(&self.shared)
+            .in_flight
+            .entry(slot.clone())
+            .or_default() += 1;
+        jobs.send(Job::Write {
+            store,
+            slot: slot.clone(),
+            bytes,
+        })
+        .map_err(|_| {
+            let mut s = lock(&self.shared);
+            s.in_flight.remove(&slot);
+            SaveError::Io("the save writer has stopped".into())
+        })
+    }
+
+    /// Blocks until every job submitted so far has run.
+    fn flush(&self) {
+        if lock(&self.shared).in_flight.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if let Some(jobs) = &self.jobs
+            && jobs.send(Job::Flush(tx)).is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+}
+
+impl Drop for AsyncWriter {
+    fn drop(&mut self) {
+        // Closing the channel lets the thread finish the queue and exit.
+        self.jobs.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The running game's save state: the working save document, the
+/// preferences and the backend they persist to. Operations happen in call
+/// order: several commits in one frame (synchronous or not) are written in
+/// that order and the last one wins.
+pub struct SaveSystem {
+    backend: Arc<dyn SaveBackend>,
+    /// The working save game (`save.*` in scripts).
+    pub data: SaveData,
+    /// The preferences (`prefs.*` in scripts).
+    pub prefs: SaveData,
+    prefs_dirty: bool,
+    writer: Option<AsyncWriter>,
+    info_cache: BTreeMap<String, SlotInfo>,
+    warnings: Vec<String>,
+    warned: BTreeSet<(StoreKind, String)>,
+}
+
+impl std::fmt::Debug for SaveSystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveSystem")
+            .field("backend", &self.backend)
+            .field("keys", &self.data.len())
+            .field("prefs", &self.prefs.len())
+            .field("prefs_dirty", &self.prefs_dirty)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for SaveSystem {
+    fn default() -> Self {
+        Self::new(Arc::new(MemorySaveBackend::new())).0
+    }
+}
+
+impl SaveSystem {
+    /// A save system on `backend`. Preferences are loaded immediately; if
+    /// they cannot be read the defaults are used and the error is returned
+    /// alongside (for the log).
+    pub fn new(backend: Arc<dyn SaveBackend>) -> (Self, Option<SaveError>) {
+        let mut s = Self {
+            backend,
+            data: SaveData::new(),
+            prefs: SaveData::new(),
+            prefs_dirty: false,
+            writer: None,
+            info_cache: BTreeMap::new(),
+            warnings: Vec::new(),
+            warned: BTreeSet::new(),
+        };
+        let warning = s.reload_prefs().err();
+        (s, warning)
+    }
+
+    /// The backend in use.
+    pub fn backend(&self) -> &Arc<dyn SaveBackend> {
+        &self.backend
+    }
+
+    /// Waits for every queued background commit.
+    pub fn flush_commits(&self) {
+        if let Some(w) = &self.writer {
+            w.flush();
+        }
+    }
+
+    /// Encodes the working document for `slot`, stamping the commit time.
+    fn encode_for(&mut self, slot: &str) -> Result<(String, Vec<u8>), SaveError> {
+        let slot = canonical_slot_name(slot)?;
+        self.data.set_saved_at(super::unix_now());
+        let bytes = self.data.encode()?;
+        self.info_cache.remove(&slot);
+        Ok((slot, bytes))
+    }
+
+    /// Writes the working save document to `slot` and waits for the disk.
+    pub fn commit(&mut self, slot: &str) -> Result<(), SaveError> {
+        let (slot, bytes) = self.encode_for(slot)?;
+        self.flush_commits();
+        self.backend.write(StoreKind::Saves, &slot, &bytes)
+    }
+
+    /// Queues a write of the working save document to `slot` and returns
+    /// at once (see the module docs). Validation and encoding errors are
+    /// returned immediately; the outcome of the write is reported by
+    /// [`SaveSystem::take_commit_results`]. If no background thread can be
+    /// started the write happens synchronously.
+    pub fn commit_async(&mut self, slot: &str) -> Result<(), SaveError> {
+        let (slot, bytes) = self.encode_for(slot)?;
+        if self.writer.is_none() {
+            match AsyncWriter::spawn(Arc::clone(&self.backend)) {
+                Ok(w) => self.writer = Some(w),
+                Err(e) => {
+                    self.warnings.push(format!(
+                        "cannot start the background save writer ({e}); saving synchronously"
+                    ));
+                    return self.backend.write(StoreKind::Saves, &slot, &bytes);
+                }
+            }
+        }
+        match &self.writer {
+            Some(w) => w.submit(StoreKind::Saves, slot, bytes),
+            None => Ok(()),
+        }
+    }
+
+    /// Background commits not finished yet.
+    pub fn pending_commits(&self) -> usize {
+        self.writer
+            .as_ref()
+            .map_or(0, |w| lock(&w.shared).in_flight.values().sum())
+    }
+
+    /// Outcomes of finished background commits since the last call, in
+    /// completion order, as `(slot, result)`.
+    pub fn take_commit_results(&mut self) -> Vec<(String, Result<(), SaveError>)> {
+        self.writer
+            .as_ref()
+            .map(|w| std::mem::take(&mut lock(&w.shared).finished))
+            .unwrap_or_default()
+    }
+
+    /// Warnings about recovered problems (a damaged slot loaded from its
+    /// backup) since the last call.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// Returns `true` the first time it is called for `(store, key)`: lets
+    /// callers warn once per key about values of an unexpected type.
+    pub fn first_warning_for(&mut self, store: StoreKind, key: &str) -> bool {
+        self.warned.insert((store, key.to_string()))
+    }
+
+    /// Reads and decodes a slot, falling back to its backup when it is
+    /// damaged. `None` if it does not exist.
+    fn read_slot(&mut self, slot: &str) -> Result<Option<(SaveData, usize)>, SaveError> {
+        let slot = canonical_slot_name(slot)?;
+        self.flush_commits();
+        let primary = match self.backend.read(StoreKind::Saves, &slot)? {
+            None => return Ok(None),
+            Some(bytes) => SaveData::decode(&bytes).map(|d| (d, bytes.len())),
+        };
+        match primary {
+            Ok(found) => Ok(Some(found)),
+            Err(e @ (SaveError::Corrupt(_) | SaveError::TooLarge)) => {
+                let backup = self
+                    .backend
+                    .read_backup(StoreKind::Saves, &slot)
+                    .ok()
+                    .flatten()
+                    .and_then(|b| SaveData::decode(&b).ok().map(|d| (d, b.len())));
+                match backup {
+                    Some(found) => {
+                        self.warnings.push(format!(
+                            "save slot `{slot}` is damaged ({e}); loaded the previous version from its backup"
+                        ));
+                        Ok(Some(found))
+                    }
+                    None => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replaces the working document with `slot`. Returns `Ok(false)` if the
+    /// slot does not exist. A damaged slot loads its backup (with a warning)
+    /// if one is intact; otherwise the error is returned and the working
+    /// document is unchanged.
+    pub fn load(&mut self, slot: &str) -> Result<bool, SaveError> {
+        match self.read_slot(slot)? {
+            None => Ok(false),
+            Some((data, _)) => {
+                self.data = data;
+                Ok(true)
+            }
+        }
+    }
+
+    /// A summary of `slot` (commit time, size, schema version, metadata)
+    /// without touching the working document. Summaries are cached until
+    /// the slot is committed or deleted through this system, or
+    /// [`SaveSystem::list`] is called.
+    pub fn slot_info(&mut self, slot: &str) -> Result<Option<SlotInfo>, SaveError> {
+        let slot = canonical_slot_name(slot)?;
+        if let Some(info) = self.info_cache.get(&slot) {
+            return Ok(Some(info.clone()));
+        }
+        let Some((data, size)) = self.read_slot(&slot)? else {
+            return Ok(None);
+        };
+        let info = SlotInfo {
+            slot: slot.clone(),
+            saved_at: data.saved_at(),
+            size,
+            schema_version: data.schema_version(),
+            meta: data
+                .meta_entries()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        self.info_cache.insert(slot, info.clone());
+        Ok(Some(info))
+    }
+
+    /// Does the slot exist (queued background commits included)?
+    pub fn exists(&self, slot: &str) -> Result<bool, SaveError> {
+        let slot = canonical_slot_name(slot)?;
+        Ok(self.list_uncached()?.contains(&slot))
+    }
+
+    /// Deletes a slot (and its backup); returns whether it existed.
+    pub fn delete(&mut self, slot: &str) -> Result<bool, SaveError> {
+        let slot = canonical_slot_name(slot)?;
+        self.flush_commits();
+        self.info_cache.remove(&slot);
+        self.backend.delete(StoreKind::Saves, &slot)
+    }
+
+    fn list_uncached(&self) -> Result<Vec<String>, SaveError> {
+        let mut slots = self.backend.list(StoreKind::Saves)?;
+        if let Some(w) = &self.writer {
+            slots.extend(lock(&w.shared).in_flight.keys().cloned());
+            slots.sort();
+            slots.dedup();
+        }
+        Ok(slots)
+    }
+
+    /// Existing slot names (lowercase, sorted), including slots whose first
+    /// background commit is still queued. Clears the summary cache, so a
+    /// load screen that lists slots when it opens sees fresh summaries.
+    pub fn list(&mut self) -> Result<Vec<String>, SaveError> {
+        self.info_cache.clear();
+        self.list_uncached()
+    }
+
+    /// Sets a preference (persisted by [`SaveSystem::save_prefs`]).
+    pub fn set_pref(&mut self, key: &str, value: super::SaveValue) -> Result<(), SaveError> {
+        self.prefs.set(key, value)?;
+        self.prefs_dirty = true;
+        Ok(())
+    }
+
+    /// Removes a preference.
+    pub fn remove_pref(&mut self, key: &str) -> bool {
+        let removed = self.prefs.remove(key);
+        self.prefs_dirty |= removed;
+        removed
+    }
+
+    /// Marks the preferences as changed (after editing [`SaveSystem::prefs`]
+    /// directly, e.g. its schema version).
+    pub fn mark_prefs_dirty(&mut self) {
+        self.prefs_dirty = true;
+    }
+
+    /// Were preferences changed since they were last saved or loaded?
+    pub fn prefs_dirty(&self) -> bool {
+        self.prefs_dirty
+    }
+
+    /// Writes the preferences.
+    pub fn save_prefs(&mut self) -> Result<(), SaveError> {
+        let bytes = self.prefs.encode()?;
+        self.backend.write(StoreKind::Prefs, PREFS_SLOT, &bytes)?;
+        self.prefs_dirty = false;
+        Ok(())
+    }
+
+    /// Writes the preferences if they changed (e.g. when the game exits).
+    pub fn flush_prefs(&mut self) -> Result<(), SaveError> {
+        if self.prefs_dirty {
+            self.save_prefs()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Re-reads the preferences, discarding unsaved changes. On error the
+    /// preferences are reset to empty defaults.
+    pub fn reload_prefs(&mut self) -> Result<(), SaveError> {
+        self.prefs_dirty = false;
+        let result = self
+            .backend
+            .read(StoreKind::Prefs, PREFS_SLOT)
+            .and_then(|bytes| bytes.map(|b| SaveData::decode(&b)).transpose());
+        match result {
+            Ok(Some(prefs)) => {
+                self.prefs = prefs;
+                Ok(())
+            }
+            Ok(None) => {
+                self.prefs = SaveData::new();
+                Ok(())
+            }
+            Err(e) => {
+                self.prefs = SaveData::new();
+                Err(e)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FsSaveBackend, SaveValue};
+    use super::*;
+
+    fn system(dir: &std::path::Path) -> SaveSystem {
+        SaveSystem::new(Arc::new(FsSaveBackend::new(dir))).0
+    }
+
+    #[test]
+    fn async_commits_keep_order_and_report_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = system(dir.path());
+        for i in 0..20 {
+            s.data.set("i", SaveValue::Int(i)).unwrap();
+            s.commit_async("Slot").unwrap();
+        }
+        // Edits after queueing do not leak into the queued snapshots.
+        s.data.set("i", SaveValue::Int(-1)).unwrap();
+        assert!(s.exists("slot").unwrap(), "queued slots are listed");
+        s.flush_commits();
+        assert_eq!(s.pending_commits(), 0);
+        let results = s.take_commit_results();
+        assert_eq!(results.len(), 20);
+        assert!(results.iter().all(|(slot, r)| slot == "slot" && r.is_ok()));
+        assert!(s.take_commit_results().is_empty());
+        assert!(s.load("slot").unwrap());
+        assert_eq!(s.data.get("i"), Some(&SaveValue::Int(19)), "last one wins");
+        // A synchronous commit after async ones is written last.
+        s.data.set("i", SaveValue::Int(100)).unwrap();
+        s.commit_async("slot").unwrap();
+        s.data.set("i", SaveValue::Int(200)).unwrap();
+        s.commit("slot").unwrap();
+        assert!(s.load("slot").unwrap());
+        assert_eq!(s.data.get("i"), Some(&SaveValue::Int(200)));
+        // Validation errors are immediate.
+        assert!(s.commit_async("../x").is_err());
+    }
+
+    #[test]
+    fn dropping_the_system_finishes_queued_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut s = system(dir.path());
+            s.data
+                .set("big", SaveValue::Str("x".repeat(60_000)))
+                .unwrap();
+            for i in 0..5 {
+                s.data.set("n", SaveValue::Int(i)).unwrap();
+                s.commit_async("slot").unwrap();
+            }
+        }
+        let mut s = system(dir.path());
+        assert!(s.load("slot").unwrap());
+        assert_eq!(s.data.get("n"), Some(&SaveValue::Int(4)));
+    }
+
+    #[test]
+    fn a_damaged_slot_loads_its_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = system(dir.path());
+        s.data.set("level", SaveValue::Int(1)).unwrap();
+        s.commit("slot").unwrap();
+        s.data.set("level", SaveValue::Int(2)).unwrap();
+        s.commit("slot").unwrap();
+        // The disk damages the newest version.
+        let path = dir.path().join("saves/slot.sav");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 3;
+        bytes[last] ^= 0x20;
+        std::fs::write(&path, &bytes).unwrap();
+        s.data.clear();
+        assert!(s.load("slot").unwrap());
+        assert_eq!(s.data.get("level"), Some(&SaveValue::Int(1)));
+        let warnings = s.take_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("backup"), "{warnings:?}");
+        // Both damaged: an error, the working document is kept.
+        std::fs::write(dir.path().join("saves/slot.sav.bak"), b"junk").unwrap();
+        s.data.set("keep", SaveValue::Bool(true)).unwrap();
+        assert!(matches!(s.load("slot"), Err(SaveError::Corrupt(_))));
+        assert_eq!(s.data.get("keep"), Some(&SaveValue::Bool(true)));
+    }
+
+    #[test]
+    fn slot_info_reads_metadata_without_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = system(dir.path());
+        s.data.set("hp", SaveValue::Int(7)).unwrap();
+        s.data.set_meta("name", "Forest – day 3").unwrap();
+        s.data.set_schema_version(3).unwrap();
+        s.commit("a").unwrap();
+        s.data.clear();
+        s.data.set_schema_version(0).unwrap();
+        let info = s.slot_info("A").unwrap().unwrap();
+        assert_eq!(info.slot, "a");
+        assert_eq!(
+            info.meta.get("name").map(String::as_str),
+            Some("Forest – day 3")
+        );
+        assert_eq!(info.schema_version, 3);
+        assert!(info.saved_at > 1_600_000_000, "{}", info.saved_at);
+        assert!(info.size > 20);
+        assert!(s.data.is_empty(), "the working document is untouched");
+        assert_eq!(s.slot_info("missing").unwrap(), None);
+        // Committing refreshes the cached summary.
+        s.data.set_meta("name", "Cave").unwrap();
+        s.commit("a").unwrap();
+        assert_eq!(
+            s.slot_info("a")
+                .unwrap()
+                .unwrap()
+                .meta
+                .get("name")
+                .map(String::as_str),
+            Some("Cave")
+        );
+        assert!(s.delete("a").unwrap());
+        assert_eq!(s.slot_info("a").unwrap(), None);
+    }
+}
