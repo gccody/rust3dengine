@@ -47,12 +47,13 @@ const GROUP_KINDS: &[&str] = &[
     "persistent",
 ];
 
-/// Is `id` a plain group new pieces may go into: nothing but a name, tags
-/// and an unscaled transform (children of a scaled object would stretch),
-/// and not part of a linked prefab instance (adding to an instance would
-/// be an override of its structure).
+/// Is `id` a plain group new pieces may go into: active (a piece put into
+/// a hidden folder would be invisible), nothing but a name, tags and an
+/// unscaled transform (children of a scaled object would stretch), and
+/// not part of a linked prefab instance (adding to an instance would be
+/// an override of its structure).
 pub fn is_group(world: &World, id: EntityId) -> bool {
-    if !world.contains(id) || membership_of(world, id).is_some() {
+    if !world.contains(id) || !world.is_active(id) || membership_of(world, id).is_some() {
         return false;
     }
     let plain = world.component_kinds(id).is_ok_and(|kinds| {
@@ -211,6 +212,34 @@ mod tests {
         w.insert(stairs, Blockout::default()).unwrap();
         assert!(!is_group(&w, stairs));
         assert!(!is_group(&w, EntityId(999)));
+        w.set_active(group, false).unwrap();
+        assert!(!is_group(&w, group), "a hidden folder is not a target");
+    }
+
+    #[test]
+    fn pieces_go_next_to_a_hidden_folder_not_into_it() {
+        let mut w = world();
+        let shown = w.spawn_named("Shown");
+        let hidden = w.spawn_named("Hidden");
+        let inside = w.spawn_named("Inside");
+        w.set_parent(inside, Some(hidden)).unwrap();
+        w.set_active(hidden, false).unwrap();
+        w.update_global_transforms();
+        let nest = nest_for(&w, Some(hidden));
+        assert_eq!(
+            nest,
+            Nest {
+                parent: None,
+                index: Some(2)
+            },
+            "after the folder in the root list"
+        );
+        // Its (hidden) child selected: next to the folder too.
+        assert_eq!(nest_for(&w, Some(inside)), nest);
+        let piece = w.spawn_named("Piece");
+        apply_nest(&mut w, piece, nest).unwrap();
+        assert!(w.is_active(piece), "the new piece is visible");
+        assert_eq!(w.roots_ordered(), vec![shown, hidden, piece]);
     }
 
     #[test]

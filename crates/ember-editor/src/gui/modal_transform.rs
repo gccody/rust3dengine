@@ -114,6 +114,9 @@ struct Item {
     parent_world: Affine3A,
 }
 
+/// The smallest scale factor (like the gizmo): no zero or mirrored scale.
+pub const MIN_SCALE_FACTOR: f32 = 0.01;
+
 /// What the mouse (or typed number) asks for, in world space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Delta {
@@ -121,7 +124,10 @@ pub enum Delta {
     Move(Vec3),
     /// Turn by this angle (radians) about this unit axis, around the pivot.
     Rotate(Vec3, f32),
-    /// Scale by these factors (object-local axes) around the pivot.
+    /// Scale around the pivot: uniformly by `x` without a lock, else by the
+    /// component of the locked axis (a world-axis lock scales the object's
+    /// own axis that lies closest to it, see
+    /// [`ModalTransform::scale_axis`]).
     Scale(Vec3),
 }
 
@@ -193,6 +199,41 @@ impl ModalTransform {
             let v = [Vec3::X, Vec3::Y, Vec3::Z][c.axis.min(2)];
             if c.local { self.basis * v } else { v }
         })
+    }
+
+    /// The primary object's own axis (0..3) a scale lock stretches: the
+    /// locked local axis, or for a world-axis lock the local axis lying
+    /// closest to that world axis (scale is per local axis, so a turned
+    /// wall locked to world X stretches along world X).
+    pub fn scale_axis(&self) -> Option<usize> {
+        let c = self.constraint?;
+        if c.local {
+            return Some(c.axis.min(2));
+        }
+        let world = [Vec3::X, Vec3::Y, Vec3::Z][c.axis.min(2)];
+        (0..3).max_by(|a, b| {
+            let along = |i: usize| {
+                (self.basis * [Vec3::X, Vec3::Y, Vec3::Z][i])
+                    .dot(world)
+                    .abs()
+            };
+            along(*a).total_cmp(&along(*b))
+        })
+    }
+
+    /// The world direction a scale lock stretches along (the lock line).
+    fn scale_dir(&self) -> Option<Vec3> {
+        self.scale_axis()
+            .map(|i| self.basis * [Vec3::X, Vec3::Y, Vec3::Z][i])
+    }
+
+    /// The line the lock draws: the locked axis, or for scale the axis
+    /// that actually stretches.
+    pub fn lock_line(&self) -> Option<Vec3> {
+        match self.kind {
+            ModalKind::Scale => self.scale_dir(),
+            _ => self.axis_dir(),
+        }
     }
 
     /// What the cursor at `cursor` (view pixels; the view is `size`
@@ -268,7 +309,7 @@ impl ModalTransform {
                 Delta::Rotate(axis, angle)
             }
             ModalKind::Scale => {
-                let mut f = match typed {
+                let mut f: f32 = match typed {
                     Some(v) => v,
                     None => {
                         let a = (self.start_cursor - pivot_px).length().max(4.0);
@@ -278,6 +319,8 @@ impl ModalTransform {
                 if let (Some(s), None) = (snap, typed) {
                     f = round_to(f, s.scale);
                 }
+                // No zero, negative or NaN scale (NaN.max gives the bound).
+                let f = f.max(MIN_SCALE_FACTOR);
                 let v = match self.constraint {
                     Some(c) => {
                         let mut v = Vec3::ONE;
@@ -309,17 +352,25 @@ impl ModalTransform {
                         )
                     }
                     Delta::Scale(f) => {
-                        // Positions spread from the pivot along the same
-                        // axes (the lock's, else uniformly).
+                        // Positions spread from the pivot along the axis
+                        // that stretches (else uniformly).
                         let off = w.translation - self.pivot;
-                        let spread = match self.constraint {
-                            Some(c) => {
-                                let dir = self.axis_dir().unwrap_or(Vec3::X);
-                                off + dir * dir.dot(off) * (f[c.axis.min(2)] - 1.0)
+                        match (self.constraint, self.scale_axis(), self.scale_dir()) {
+                            (Some(c), Some(i), Some(dir)) => {
+                                let k = f[c.axis.min(2)].max(MIN_SCALE_FACTOR);
+                                let mut local = Vec3::ONE;
+                                local[i] = k;
+                                (
+                                    self.pivot + off + dir * dir.dot(off) * (k - 1.0),
+                                    w.rotation,
+                                    it.start_local.scale * local,
+                                )
                             }
-                            None => off * f.x,
-                        };
-                        (self.pivot + spread, w.rotation, it.start_local.scale * f)
+                            _ => {
+                                let k = f.x.max(MIN_SCALE_FACTOR);
+                                (self.pivot + off * k, w.rotation, it.start_local.scale * k)
+                            }
+                        }
                     }
                 };
                 let parent = Transform::from_affine(&it.parent_world);
@@ -353,14 +404,25 @@ impl ModalTransform {
         world.update_global_transforms();
     }
 
-    /// The readout: "Move  X (local)  1.5" style.
+    /// The readout: "Move  X (local)  1.5" style; a world scale lock
+    /// names the object's axis it stretches when that is another one
+    /// ("Scale  X → local Z").
     pub fn readout(&self, delta: Delta) -> String {
+        let names = ["X", "Y", "Z"];
         let lock = match self.constraint {
-            Some(c) => format!(
-                "  {}{}",
-                ["X", "Y", "Z"][c.axis.min(2)],
-                if c.local { " (local)" } else { "" }
-            ),
+            Some(c) => {
+                let stretched = match (self.kind, c.local, self.scale_axis()) {
+                    (ModalKind::Scale, false, Some(i)) if i != c.axis.min(2) => {
+                        format!(" → local {}", names[i])
+                    }
+                    _ => String::new(),
+                };
+                format!(
+                    "  {}{}{stretched}",
+                    names[c.axis.min(2)],
+                    if c.local { " (local)" } else { "" }
+                )
+            }
             None => String::new(),
         };
         let typed = if self.typed.is_empty() {
@@ -508,7 +570,11 @@ pub fn frame_check(core: &mut EditorCore, ui: &mut UiState) {
 /// Does the modal own the mouse (in progress, or its ending button still
 /// held)? The view neither selects, drags nor flies then.
 pub fn owns_pointer(ctx: &egui::Context, ui: &mut UiState) -> bool {
-    if ui.view_tools.modal_release && !ctx.input(|i| i.pointer.any_down()) {
+    // Owned until the frame after the ending button comes up: its release
+    // is a click (a pick, the context menu) the view must not act on.
+    if ui.view_tools.modal_release
+        && ctx.input(|i| !i.pointer.any_down() && !i.pointer.any_released())
+    {
         ui.view_tools.modal_release = false;
     }
     ui.view_tools.modal.is_some() || ui.view_tools.modal_release
@@ -539,6 +605,13 @@ pub fn input(
         let mut keep = Vec::with_capacity(i.events.len());
         for e in i.events.drain(..) {
             match &e {
+                // Ctrl+Z, Alt+X and the like are not axis or number keys
+                // (they are swallowed: no undo in the middle of a grab).
+                egui::Event::Key {
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl || modifiers.command || modifiers.alt || modifiers.mac_cmd => {}
                 egui::Event::Key {
                     key, pressed: true, ..
                 } => match key {
@@ -610,7 +683,7 @@ fn draw(
     let to_screen = |p: Vec3| {
         world_to_screen(cam, p, size).map(|s| Pos2::new(rect.min.x + s.x, rect.min.y + s.y))
     };
-    if let (Some(c), Some(dir)) = (m.constraint, m.axis_dir()) {
+    if let (Some(c), Some(dir)) = (m.constraint, m.lock_line()) {
         let a = to_screen(m.pivot - dir * 500.0);
         let b = to_screen(m.pivot + dir * 500.0);
         if let (Some(a), Some(b)) = (a, b) {
@@ -918,16 +991,125 @@ mod tests {
             "Escape did not deselect"
         );
         // A right click cancels without flying or opening the menu; a left
-        // click applies without selecting what is under it.
+        // click applies without selecting what is under it. (The harness
+        // runs the pick requests the view queues, as the app does: a pick
+        // on empty space would clear the selection.)
+        h.ui.actions.clear();
         h.key(Key::R, Modifiers::SHIFT);
         h.click_with(centre, PointerButton::Secondary);
+        h.idle();
         assert!(h.ui.view_tools.modal.is_none());
         assert_eq!(h.core.world.get::<Transform>(id).unwrap().scale, Vec3::ONE);
+        assert!(
+            !egui::Popup::is_any_open(&h.ctx),
+            "the cancelling right click opened no context menu"
+        );
+        assert_eq!(h.run_picks(), 0, "nor asked to pick for one");
+        assert_eq!(h.core.selection.primary(), Some(id));
         h.key(Key::G, Modifiers::NONE);
-        h.hover(centre + egui::vec2(60.0, 0.0));
-        h.click(centre + egui::vec2(60.0, 0.0));
+        let away = centre + egui::vec2(-300.0, 150.0);
+        h.hover(away);
+        h.click(away);
+        h.idle();
         assert!(h.ui.view_tools.modal.is_none());
         assert_eq!(h.core.history.undo_len(), undo + 2);
+        assert_eq!(h.run_picks(), 0, "the confirming click picked nothing");
         assert_eq!(h.core.selection.primary(), Some(id));
+        // The same click without a grab does pick (and, on empty space,
+        // clears the selection): the assertions above mean something.
+        h.click(away);
+        h.idle();
+        assert_eq!(h.run_picks(), 1);
+        assert_ne!(h.core.selection.primary(), Some(id));
+    }
+
+    #[test]
+    fn modal_scale_never_reaches_zero_or_mirrors() {
+        let (mut w, ids) = world_with(&[Vec3::ZERO]);
+        let (cam, size) = cam();
+        for typed in ["0", "-2", "0.001"] {
+            let mut m =
+                ModalTransform::new(&w, ModalKind::Scale, &ids, Vec2::new(500.0, 300.0)).unwrap();
+            for c in typed.chars() {
+                type_key(&mut m.typed, c);
+            }
+            let d = m.delta(&cam, size, Vec2::ZERO, None);
+            m.apply(&mut w, d);
+            let s = w.get::<Transform>(ids[0]).unwrap().scale;
+            assert!(
+                s.abs_diff_eq(Vec3::splat(MIN_SCALE_FACTOR), 1e-6),
+                "{typed}: {s}"
+            );
+            m.restore(&mut w);
+        }
+        // The cursor on the pivot, with an axis lock.
+        let mut m =
+            ModalTransform::new(&w, ModalKind::Scale, &ids, Vec2::new(500.0, 300.0)).unwrap();
+        m.constraint = cycle(None, 1);
+        let pivot = Vec2::new(400.0, 300.0);
+        let d = m.delta(&cam, size, pivot, None);
+        m.apply(&mut w, d);
+        let s = w.get::<Transform>(ids[0]).unwrap().scale;
+        assert_eq!(s, Vec3::new(1.0, MIN_SCALE_FACTOR, 1.0));
+        // Even a hand-made delta.
+        m.apply(&mut w, Delta::Scale(Vec3::new(1.0, -3.0, 1.0)));
+        assert!(w.get::<Transform>(ids[0]).unwrap().scale.min_element() > 0.0);
+    }
+
+    #[test]
+    fn a_world_scale_lock_stretches_along_that_world_axis() {
+        let mut w = World::new();
+        let id = w.spawn_named("Wall");
+        w.insert(
+            id,
+            Transform::default().with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
+        )
+        .unwrap();
+        w.update_global_transforms();
+        let mut m = ModalTransform::new(&w, ModalKind::Scale, &[id], Vec2::ZERO).unwrap();
+        m.constraint = cycle(None, 0);
+        // Turned a quarter about Y, its own Z lies along world X.
+        assert_eq!(m.scale_axis(), Some(2));
+        let line = m.lock_line().unwrap();
+        assert!(line.abs().abs_diff_eq(Vec3::X, 1e-5), "{line}");
+        let d = Delta::Scale(Vec3::new(2.0, 1.0, 1.0));
+        assert!(m.readout(d).contains("X → local Z"), "{}", m.readout(d));
+        m.apply(&mut w, d);
+        let g = w.global_transform(id).0;
+        let size = g.transform_vector3(Vec3::ONE).abs();
+        assert!(size.abs_diff_eq(Vec3::new(2.0, 1.0, 1.0), 1e-4), "{size}");
+        // A local lock scales the object's own axis, as before.
+        m.constraint = cycle(cycle(None, 0), 0);
+        assert_eq!(m.scale_axis(), Some(0));
+        m.apply(&mut w, d);
+        let size = w.global_transform(id).0.transform_vector3(Vec3::ONE).abs();
+        assert!(size.abs_diff_eq(Vec3::new(1.0, 1.0, 2.0), 1e-4), "{size}");
+    }
+
+    #[test]
+    fn ctrl_and_alt_keys_are_not_axis_keys_during_a_grab() {
+        use super::super::harness::Harness;
+        use egui::{Key, Modifiers};
+        let mut h = Harness::new();
+        let id = h.core.create_entity("Crate", None, None).unwrap();
+        h.core.selection.set(Some(id));
+        h.idle();
+        let centre = h.panel(&super::super::state::Tab::Scene).center();
+        h.hover(centre);
+        let undo = h.core.history.undo_len();
+        h.key(Key::G, Modifiers::NONE);
+        h.key(Key::Z, Modifiers::COMMAND);
+        h.key(Key::X, Modifiers::ALT);
+        let m = h.ui.view_tools.modal.as_ref().expect("still grabbing");
+        assert_eq!(m.constraint, None, "Ctrl+Z / Alt+X locked no axis");
+        assert_eq!(h.core.history.undo_len(), undo, "and undid nothing");
+        h.key(Key::Z, Modifiers::NONE);
+        assert_eq!(
+            h.ui.view_tools.modal.as_ref().and_then(|m| m.constraint),
+            cycle(None, 2),
+            "a plain Z still locks"
+        );
+        h.key(Key::Escape, Modifiers::NONE);
+        assert!(h.ui.view_tools.modal.is_none());
     }
 }

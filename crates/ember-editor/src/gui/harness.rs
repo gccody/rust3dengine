@@ -273,6 +273,43 @@ impl Harness {
             .map(|(_, leaf)| leaf.rect)
             .unwrap_or_else(|| panic!("no panel shows {tab:?}"))
     }
+
+    /// Runs the pick requests the scene view queued, as the app loop does
+    /// with the GPU picker, but with a CPU ray cast against the meshes: a
+    /// click selects what it hits (toggles with `add`) and clears the
+    /// selection on a miss; a menu pick keeps a selection containing the
+    /// hit. Returns how many requests ran.
+    pub fn run_picks(&mut self) -> usize {
+        use super::state::Action;
+        let rect = self.ui.viewport_rect;
+        let size = glam::Vec2::new(rect.width(), rect.height());
+        let cam = self.core.editor_camera.desc();
+        let mut ran = 0;
+        for action in std::mem::take(&mut self.ui.actions) {
+            let (pos, add, menu) = match action {
+                Action::Pick { pos, add, .. } => (pos, add, false),
+                Action::PickForMenu { pos } => (pos, false, true),
+                other => {
+                    self.ui.actions.push(other);
+                    continue;
+                }
+            };
+            ran += 1;
+            let (o, d) = crate::camera::screen_ray(&cam, pos, size);
+            let hit = self
+                .core
+                .raycast_surface(o, d, &[], false)
+                .and_then(|h| h.entity);
+            match (hit, add, menu) {
+                (Some(id), _, true) if self.core.selection.contains(id) => {}
+                (Some(id), true, false) => self.core.selection.toggle(id),
+                (Some(id), _, _) => self.core.selection.set(Some(id)),
+                (None, false, _) => self.core.selection.clear(),
+                (None, true, _) => {}
+            }
+        }
+        ran
+    }
 }
 
 fn collect_texts(shape: &Shape, out: &mut Vec<(String, Rect)>) {

@@ -102,10 +102,86 @@ pub fn validate(shape: &BlockoutShape) -> Result<(), String> {
                         "the opening ({opening_width} wide at offset {offset}) must fit in the wall's length {length}"
                     ));
                 }
+                if length - opening_width < MIN_WALL_MARGIN - FIT_EPSILON
+                    && height - opening_height < MIN_WALL_MARGIN - FIT_EPSILON
+                {
+                    return Err(format!(
+                        "the opening ({opening_width} × {opening_height}) leaves no wall: keep at least {MIN_WALL_MARGIN} m of wall beside or above it"
+                    ));
+                }
             }
             Ok(())
         }
     }
+}
+
+/// The least wall (metres) beside or above/below an opening, so a wall
+/// always has at least one part to see and pick.
+pub const MIN_WALL_MARGIN: f32 = 0.05;
+
+/// `v` within `lo..=hi`, or `fallback` (also bounded) when `v` is not a
+/// number. Unlike `f32::clamp` it never panics, whatever the bounds (an
+/// empty range gives `hi`).
+fn bounded(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    let v = if v.is_finite() { v } else { fallback };
+    v.max(lo).min(hi)
+}
+
+/// A shape every parameter of which is a finite number within the bounds
+/// [`validate`] checks: non-numbers become the kind's defaults, values out
+/// of range are pulled in, and a wall's opening is fitted
+/// ([`fit_opening`]). Scenes and prefabs are repaired with it on load
+/// ([`repair_pieces`]).
+pub fn sanitize(shape: BlockoutShape) -> BlockoutShape {
+    match shape {
+        BlockoutShape::Stairs {
+            steps,
+            rise,
+            run,
+            width,
+        } => BlockoutShape::Stairs {
+            steps: steps.clamp(1, MAX_STEPS),
+            rise: bounded(rise, 0.01, 10.0, 0.15),
+            run: bounded(run, 0.01, 10.0, 0.3),
+            width: bounded(width, 0.01, 1000.0, 2.0),
+        },
+        BlockoutShape::Ramp {
+            angle_degrees,
+            length,
+            width,
+            thickness,
+        } => BlockoutShape::Ramp {
+            angle_degrees: bounded(angle_degrees, 1.0, 80.0, 14.036_243),
+            length: bounded(length, 0.05, 1000.0, 4.0),
+            width: bounded(width, 0.01, 1000.0, 2.0),
+            thickness: bounded(thickness, 0.01, 10.0, 0.2),
+        },
+        wall @ BlockoutShape::Wall { .. } => fit_opening(wall),
+    }
+}
+
+/// Repairs the [`Blockout`] parameters of every piece in `world` that
+/// [`validate`] rejects (a hand-edited or damaged scene file), with
+/// [`sanitize`]. The parts are left as they are (they are what the game
+/// uses); the next edit of the piece rebuilds them. Returns a warning per
+/// repaired piece.
+pub fn repair_pieces(world: &mut World) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for id in world.entities() {
+        let Some(shape) = world.get::<Blockout>(id).map(|b| b.shape) else {
+            continue;
+        };
+        if let Err(e) = validate(&shape) {
+            let fixed = sanitize(shape);
+            if world.insert(id, Blockout { shape: fixed }).is_ok() {
+                warnings.push(format!(
+                    "blockout piece `{}` ({id}) had invalid parameters ({e}); they were reset to buildable values",
+                    world.name(id)
+                ));
+            }
+        }
+    }
+    warnings
 }
 
 /// A wall with its opening slid (and, only when it is bigger than the
@@ -113,7 +189,9 @@ pub fn validate(shape: &BlockoutShape) -> Result<(), String> {
 /// the inspector and the resize handles apply after every change, so a
 /// smaller wall never becomes unbuildable: the opening keeps its size and
 /// moves down or sideways first (raising the sill of a tall window stops
-/// at the top of the wall instead of eating the window).
+/// at the top of the wall instead of eating the window), and an opening
+/// as big as the wall is lowered to keep [`MIN_WALL_MARGIN`] of wall above
+/// it. Non-numbers become the default door wall's values; it never panics.
 pub fn fit_opening(shape: BlockoutShape) -> BlockoutShape {
     match shape {
         BlockoutShape::Wall {
@@ -125,11 +203,19 @@ pub fn fit_opening(shape: BlockoutShape) -> BlockoutShape {
             sill,
             offset,
         } => {
-            let length = length.max(0.0);
-            let height = height.max(0.0);
-            let opening_width = opening_width.clamp(0.0, length);
-            let opening_height = opening_height.clamp(0.0, height);
-            let sill = sill.clamp(0.0, height - opening_height);
+            let length = bounded(length, 0.1, 1000.0, 4.0);
+            let height = bounded(height, 0.1, 100.0, 3.0);
+            let thickness = bounded(thickness, 0.01, 10.0, 0.2);
+            let opening_width = bounded(opening_width, 0.0, length, DOOR_WIDTH);
+            let mut opening_height = bounded(opening_height, 0.0, height, DOOR_HEIGHT);
+            if opening_width > 0.0
+                && opening_height > 0.0
+                && length - opening_width < MIN_WALL_MARGIN
+                && height - opening_height < MIN_WALL_MARGIN
+            {
+                opening_height = height - MIN_WALL_MARGIN;
+            }
+            let sill = bounded(sill, 0.0, height - opening_height, 0.0);
             let room = (length - opening_width) * 0.5;
             BlockoutShape::Wall {
                 length,
@@ -138,12 +224,17 @@ pub fn fit_opening(shape: BlockoutShape) -> BlockoutShape {
                 opening_width,
                 opening_height,
                 sill,
-                offset: offset.clamp(-room, room),
+                offset: bounded(offset, -room, room, 0.0),
             }
         }
         other => other,
     }
 }
+
+/// The default doorway's width and height (see
+/// [`BlockoutShape::DEFAULT_DOOR_WALL`]).
+const DOOR_WIDTH: f32 = 1.2;
+const DOOR_HEIGHT: f32 = 2.1;
 
 /// Slack for "the opening fits in the wall" (rounding of typed values).
 const FIT_EPSILON: f32 = 1e-4;
@@ -616,12 +707,12 @@ mod tests {
         assert_eq!(names, ["Wall Left", "Wall Right", "Lintel"], "no sill");
         let (lmin, lmax) = bounds(&specs[0]);
         assert!(lmin.abs_diff_eq(Vec3::new(-2.0, 0.0, -0.1), 1e-5), "{lmin}");
-        assert!(lmax.abs_diff_eq(Vec3::new(-0.5, 3.0, 0.1), 1e-5), "{lmax}");
+        assert!(lmax.abs_diff_eq(Vec3::new(-0.6, 3.0, 0.1), 1e-5), "{lmax}");
         let (rmin, _) = bounds(&specs[1]);
-        assert!((rmin.x - 0.5).abs() < 1e-5);
+        assert!((rmin.x - 0.6).abs() < 1e-5);
         let (tmin, tmax) = bounds(&specs[2]);
-        assert!(tmin.abs_diff_eq(Vec3::new(-0.5, 2.1, -0.1), 1e-5), "{tmin}");
-        assert!(tmax.abs_diff_eq(Vec3::new(0.5, 3.0, 0.1), 1e-5), "{tmax}");
+        assert!(tmin.abs_diff_eq(Vec3::new(-0.6, 2.1, -0.1), 1e-5), "{tmin}");
+        assert!(tmax.abs_diff_eq(Vec3::new(0.6, 3.0, 0.1), 1e-5), "{tmax}");
         // The doorway itself is empty.
         let door = Vec3::new(0.0, 1.0, 0.0);
         assert!(specs.iter().all(|s| {
@@ -667,18 +758,21 @@ mod tests {
             offset: 1.0,
         });
         assert!(part_specs(&fitted).is_ok(), "{fitted:?}");
-        assert_eq!(
-            fitted,
-            BlockoutShape::Wall {
-                length: 2.0,
-                height: 2.0,
-                thickness: 0.2,
-                opening_width: 2.0,
-                opening_height: 2.0,
-                sill: 0.0,
-                offset: 0.0,
-            }
-        );
+        // As wide as the wall, so lowered to keep some wall; the sill
+        // slides down to make room (the wall left is below it).
+        let BlockoutShape::Wall {
+            opening_width,
+            opening_height,
+            sill,
+            offset,
+            ..
+        } = fitted
+        else {
+            unreachable!()
+        };
+        assert_eq!((opening_width, offset), (2.0, 0.0));
+        assert!((opening_height - (2.0 - MIN_WALL_MARGIN)).abs() < 1e-5);
+        assert!((sill + opening_height - 2.0).abs() < 1e-5, "{fitted:?}");
         // A window raised too far stops at the top of the wall.
         let raised = fit_opening(BlockoutShape::Wall {
             length: 4.0,
@@ -701,6 +795,93 @@ mod tests {
             fit_opening(BlockoutShape::DEFAULT_DOOR_WALL),
             BlockoutShape::DEFAULT_DOOR_WALL
         );
+    }
+
+    #[test]
+    fn non_numbers_never_panic_and_become_buildable() {
+        let nan = f32::NAN;
+        let broken = [
+            wall(nan, 2.0, 0.0, 0.0),
+            wall(1.0, nan, 0.0, 0.0),
+            wall(1.0, 2.0, nan, nan),
+            BlockoutShape::Wall {
+                length: nan,
+                height: f32::INFINITY,
+                thickness: nan,
+                opening_width: nan,
+                opening_height: nan,
+                sill: nan,
+                offset: nan,
+            },
+            BlockoutShape::Stairs {
+                steps: 0,
+                rise: nan,
+                run: -1.0,
+                width: f32::INFINITY,
+            },
+            BlockoutShape::Ramp {
+                angle_degrees: nan,
+                length: 0.0,
+                width: nan,
+                thickness: 99.0,
+            },
+        ];
+        for shape in broken {
+            assert!(validate(&shape).is_err(), "{shape:?}");
+            let fitted = sanitize(shape);
+            assert!(validate(&fitted).is_ok(), "{shape:?} -> {fitted:?}");
+            assert!(!part_specs(&fitted).unwrap().is_empty());
+        }
+        // A NaN opening height gets the default door's.
+        let BlockoutShape::Wall { opening_height, .. } = fit_opening(wall(1.0, nan, 0.0, 0.0))
+        else {
+            unreachable!()
+        };
+        assert_eq!(opening_height, DOOR_HEIGHT);
+    }
+
+    #[test]
+    fn a_wall_always_keeps_some_wall_around_its_opening() {
+        let whole = BlockoutShape::Wall {
+            length: 1.0,
+            height: 2.0,
+            thickness: 0.2,
+            opening_width: 1.0,
+            opening_height: 2.0,
+            sill: 0.0,
+            offset: 0.0,
+        };
+        let msg = validate(&whole).unwrap_err();
+        assert!(msg.contains("leaves no wall"), "{msg}");
+        let fitted = fit_opening(whole);
+        assert!(validate(&fitted).is_ok(), "{fitted:?}");
+        let parts = part_specs(&fitted).unwrap();
+        assert_eq!(parts.len(), 1, "a lintel: {parts:?}");
+        assert!(parts[0].transform.scale.y >= MIN_WALL_MARGIN - 1e-5);
+        // Full width with wall above, or full height with wall beside, is
+        // fine.
+        assert!(validate(&wall(4.0, 2.0, 0.0, 0.0)).is_ok());
+        assert!(validate(&wall(3.9, 3.0, 0.0, 0.05)).is_ok());
+    }
+
+    #[test]
+    fn damaged_pieces_are_repaired_on_load() {
+        let mut w = World::new();
+        let good = w.spawn_named("Stairs");
+        w.insert(good, Blockout::default()).unwrap();
+        let bad = w.spawn_named("Wall");
+        w.insert(
+            bad,
+            Blockout {
+                shape: wall(1.0, f32::NAN, 0.0, 0.0),
+            },
+        )
+        .unwrap();
+        let warnings = repair_pieces(&mut w);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`Wall`"), "{warnings:?}");
+        assert!(validate(&w.get::<Blockout>(bad).unwrap().shape).is_ok());
+        assert_eq!(*w.get::<Blockout>(good).unwrap(), Blockout::default());
     }
 
     #[test]

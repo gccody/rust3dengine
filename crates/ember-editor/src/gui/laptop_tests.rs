@@ -242,3 +242,92 @@ fn the_maximized_view_floats_a_mini_inspector() {
     h.key(egui::Key::Space, Modifiers::SHIFT);
     assert!(h.ui.maximized.is_none());
 }
+
+/// Types `text` (one capital letter) as Shift+`key`, as a keyboard does.
+fn shift_letter(h: &mut Harness, key: egui::Key, text: &str) {
+    h.burst(vec![
+        Event::ModifiersChanged(Modifiers::SHIFT),
+        Harness::key_event(key, Modifiers::SHIFT),
+        Event::Text(text.into()),
+    ]);
+    h.frame(vec![
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        },
+        Event::ModifiersChanged(Modifiers::NONE),
+    ]);
+}
+
+#[test]
+fn capital_letters_in_a_name_field_start_no_modal_transform() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("Floor", None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let row = h
+        .find_in("Floor", h.panel(&Tab::Hierarchy))
+        .expect("row drawn");
+    h.click(row.center());
+    h.key(egui::Key::F2, Modifiers::NONE);
+    h.idle();
+    assert!(h.ui.renaming.is_some(), "renaming");
+    // " Eric", " Wes", " Rob": Shift+E, Shift+W and Shift+R are the
+    // modal rotate, move and scale keys outside a text field.
+    for (key, text) in [
+        (egui::Key::E, "E"),
+        (egui::Key::W, "W"),
+        (egui::Key::R, "R"),
+    ] {
+        shift_letter(&mut h, key, text);
+        h.idle();
+        assert!(
+            h.ui.view_tools.modal.is_none(),
+            "typing {text} started a modal transform"
+        );
+    }
+    let typed = h.ui.renaming.as_ref().map(|(_, t)| t.clone());
+    assert_eq!(typed.as_deref(), Some("FloorEWR"), "the letters were typed");
+    assert!(!h.core.is_editing());
+    // Outside the field the same chord still rotates.
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    let view = h.ui.viewport_rect.center();
+    h.click(view);
+    h.ui.actions.clear();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.key(egui::Key::E, Modifiers::SHIFT);
+    assert!(
+        h.ui.view_tools.modal.is_some(),
+        "Shift+E rotates in the view"
+    );
+    h.key(egui::Key::Escape, Modifiers::NONE);
+}
+
+#[test]
+fn the_scene_context_menu_keeps_its_labels_on_one_line() {
+    let mut h = laptop();
+    let id = h.core.create_entity("Crate", None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    let spot = h.ui.viewport_rect.center() + egui::vec2(-200.0, 120.0);
+    h.hover(spot);
+    h.click_with(spot, PointerButton::Secondary);
+    h.idle();
+    // Keep the selection (the harness has no GPU picker to run).
+    h.ui.actions.clear();
+    h.core.selection.set(Some(id));
+    h.idle();
+    let paste = h
+        .find_containing("Paste as child")
+        .expect("the context menu lists Paste as child");
+    let line = h.find_containing("Frame").expect("Frame item");
+    assert!(
+        paste.height() <= line.height() + 1.0,
+        "Paste as Child wraps: {paste:?} vs {line:?}"
+    );
+}

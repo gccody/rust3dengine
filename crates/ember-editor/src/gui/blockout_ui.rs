@@ -13,7 +13,7 @@ use egui::Ui;
 use ember_runtime::core::{Blockout, BlockoutShape, EntityId};
 
 use super::widgets::{self, row_with_tip};
-use crate::core::blockout::{MAX_STEPS, fit_opening};
+use crate::core::blockout::{MAX_STEPS, fit_opening, sanitize};
 
 /// What the user did in the section.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -144,6 +144,9 @@ pub fn edit(u: &mut Ui, id: EntityId, b: &mut Blockout) -> BlockoutEdit {
         out.changed = true;
     }
     let c = &mut out.changed;
+    // Field ranges come from a buildable copy, so a damaged value (NaN)
+    // never becomes a range bound.
+    let safe = sanitize(b.shape);
     match &mut b.shape {
         BlockoutShape::Stairs {
             steps,
@@ -212,7 +215,10 @@ pub fn edit(u: &mut Ui, id: EntityId, b: &mut Blockout) -> BlockoutEdit {
             w |= row_with_tip(u, "Thickness", Some("Thickness of the wall (m)."), |u| {
                 widgets::drag_f32(u, thickness, 0.01, 0.01..=10.0).changed()
             });
-            let (l, h) = (*length, *height);
+            let (l, h) = match safe {
+                BlockoutShape::Wall { length, height, .. } => (length, height),
+                _ => (4.0, 3.0),
+            };
             w |= row_with_tip(
                 u,
                 "Opening width",
@@ -225,7 +231,11 @@ pub fn edit(u: &mut Ui, id: EntityId, b: &mut Blockout) -> BlockoutEdit {
                 Some("Height of the door or window (m). A capsule player needs about 2 m."),
                 |u| widgets::drag_f32(u, opening_height, 0.05, 0.0..=h).changed(),
             );
-            let top = (h - *opening_height).max(0.0);
+            let top = if opening_height.is_finite() {
+                (h - *opening_height).max(0.0)
+            } else {
+                h
+            };
             w |= row_with_tip(
                 u,
                 "Sill height",
@@ -278,7 +288,7 @@ mod tests {
         assert!(matches!(back, BlockoutShape::Stairs { steps: 8, width, .. } if width == 5.0));
         let wall = switch_kind(stairs, 2);
         assert!(
-            matches!(wall, BlockoutShape::Wall { length, opening_width, .. } if length == 5.0 && opening_width == 1.0),
+            matches!(wall, BlockoutShape::Wall { length, opening_width, .. } if length == 5.0 && opening_width == 1.2),
             "{wall:?}"
         );
         assert!(
@@ -312,7 +322,7 @@ mod tests {
         );
         assert_eq!(
             summary(&BlockoutShape::DEFAULT_DOOR_WALL),
-            "4.00 × 3.00 m wall · Door 1.00 × 2.10 m"
+            "4.00 × 3.00 m wall · Door 1.20 × 2.10 m"
         );
         assert!(summary(&BlockoutShape::DEFAULT_WINDOW_WALL).contains("Window"));
     }

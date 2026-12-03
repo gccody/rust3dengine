@@ -269,7 +269,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "prefab.overrides",
         params: "id: int, all?: bool",
-        doc: "Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified|added|removed|entity_removed|entity_added), fields}]. Like the inspector, it leaves out what placing an instance changes (the root's rotation, the numbered name `Crate (2)` it gets when the prefab's root name is taken); `all: true` lists those too.",
+        doc: "Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified|added|removed|entity_removed|entity_added), fields}]. Like the inspector, it leaves out what placing an instance changes (the root's translation and rotation, the numbered name `Crate (2)` it gets when the prefab's root name is taken); `all: true` lists every override, those included.",
     },
     MethodDoc {
         name: "prefab.apply",

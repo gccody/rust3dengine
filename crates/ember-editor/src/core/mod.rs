@@ -331,6 +331,11 @@ impl EditorCore {
         for w in warnings.into_iter().chain(self.prefabs.take_warnings()) {
             self.log.warn("editor", format!("{path}: {w}"));
         }
+        // A hand-edited file may hold parameters no edit could produce
+        // (NaN, an opening bigger than its wall).
+        for w in blockout::repair_pieces(&mut world) {
+            self.log.warn("editor", format!("{path}: {w}"));
+        }
         self.world = world;
         self.reset_lod_previews();
         self.settings = scene.settings.clone();

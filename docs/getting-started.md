@@ -61,7 +61,9 @@ name (`Wall (2)`) and the Hierarchy scrolls to it. For exact moves press
 view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
 axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
 confirm; **Escape** or a right-click cancels. Hold **Ctrl** to toggle
-snapping. These keys can be changed like every other. **Edit → Arrange**
+snapping. Scaling never goes below 0.01, and a world-axis lock scales the
+object along that world axis even when it is turned. In a text field these
+Shift keys just type capitals. These keys can be changed like every other. **Edit → Arrange**
 lines up, distributes (also along Y), snaps pivots to the grid and sets
 objects' bottoms down on the surface below. **File → Preferences → Handle
 size** makes the gizmo and the blockout handles bigger. To try a jump you
@@ -147,7 +149,9 @@ stairs and kerbs that high), **Max slope degrees** (45: steeper ramps are
 walls), **Jump height** and more. Try **Create → Stairs** and **Create →
 Ramp** and walk up them, or **Create → Wall with Door** and walk through it
 (the inspector sizes and moves the opening; a sill height above 0 makes it a
-window).
+window). Its 1.2 m doorway also lets a navigation agent of the default
+0.4 m radius through; a narrower door blocks the navmesh (see
+[navigation.md](navigation.md)).
 
 If you make a mistake in a script, the code is underlined with a red wavy
 line and the problem is listed below the code; click it to jump there.

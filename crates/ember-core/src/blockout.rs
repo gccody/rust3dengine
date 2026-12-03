@@ -82,12 +82,15 @@ impl BlockoutShape {
         thickness: 0.2,
     };
 
-    /// A 4 m × 3 m wall, 20 cm thick, with a centred 1 m × 2.1 m doorway.
+    /// A 4 m × 3 m wall, 20 cm thick, with a centred 1.2 m × 2.1 m
+    /// doorway: wide enough for a navigation agent of the default 0.4 m
+    /// radius to path through at the default bake settings (an opening
+    /// must be wider than the agent's diameter plus a voxel or two).
     pub const DEFAULT_DOOR_WALL: BlockoutShape = BlockoutShape::Wall {
         length: 4.0,
         height: 3.0,
         thickness: 0.2,
-        opening_width: 1.0,
+        opening_width: 1.2,
         opening_height: 2.1,
         sill: 0.0,
         offset: 0.0,

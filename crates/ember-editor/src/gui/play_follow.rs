@@ -29,6 +29,10 @@ pub struct FollowState {
     saved: Option<([f32; 6], bool)>,
     /// The followed player and where it was last frame.
     last: Option<(EntityId, Vec3)>,
+    /// This play session already searched for a player (the search walks
+    /// every entity, so it runs once per session, again only when the
+    /// followed player goes away).
+    searched: bool,
 }
 
 impl FollowState {
@@ -60,6 +64,7 @@ pub fn update(core: &mut EditorCore, ui: &mut UiState) {
             core.editor_camera.ortho = ortho;
         }
         st.last = None;
+        st.searched = false;
         return;
     }
     if !ui.view.follow_player {
@@ -69,7 +74,21 @@ pub fn update(core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     let world = core.active_world();
-    let Some(player) = find_player(world) else {
+    let cached = st
+        .last
+        .map(|(id, _)| id)
+        .filter(|id| world.contains(*id) && world.is_active(*id));
+    let player = match cached {
+        Some(p) => Some(p),
+        // The followed player went away (despawned, respawned as a new
+        // entity): look again.
+        None if st.last.is_some() || !st.searched => {
+            st.searched = true;
+            find_player(world)
+        }
+        None => None,
+    };
+    let Some(player) = player else {
         st.last = None;
         return;
     };
@@ -111,6 +130,36 @@ mod tests {
             .unwrap();
         core.world.insert(p, Tags(vec!["player".into()])).unwrap();
         (dir, core, UiState::default(), p)
+    }
+
+    #[test]
+    fn the_player_is_looked_up_once_per_play_session() {
+        let (_dir, mut core, mut ui, p) = setup();
+        ui.view.follow_player = true;
+        core.start_play().unwrap();
+        update(&mut core, &mut ui);
+        assert_eq!(ui.view_tools.follow.last.map(|l| l.0), Some(p));
+        // Another entity tagged later is not searched for while the
+        // followed one is there.
+        let world = core.active_world_mut();
+        let other = world.spawn_named("Other");
+        world.insert(other, Tags(vec!["player".into()])).unwrap();
+        world.update_global_transforms();
+        update(&mut core, &mut ui);
+        assert_eq!(ui.view_tools.follow.last.map(|l| l.0), Some(p));
+        // The followed player goes away: the next one is found.
+        core.active_world_mut().despawn(p).unwrap();
+        update(&mut core, &mut ui);
+        assert_eq!(ui.view_tools.follow.last.map(|l| l.0), Some(other));
+        // A session without a player searches once, not every frame, and
+        // a new session searches again.
+        core.active_world_mut().despawn(other).unwrap();
+        update(&mut core, &mut ui);
+        assert!(!ui.view_tools.follow.active());
+        assert!(ui.view_tools.follow.searched);
+        core.stop_play();
+        update(&mut core, &mut ui);
+        assert!(!ui.view_tools.follow.searched);
     }
 
     #[test]

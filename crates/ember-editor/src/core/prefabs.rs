@@ -880,13 +880,18 @@ impl EditorCore {
             self.close_prefab(false)?;
         }
         self.end_edit();
-        let (world, root, warnings) = self.prefabs.edit_world(&path).map_err(prefab_error)?;
+        let (mut world, root, warnings) = self.prefabs.edit_world(&path).map_err(prefab_error)?;
+        let repaired = super::blockout::repair_pieces(&mut world);
         let header = self
             .prefabs
             .load(&path)
             .map(|p| p.header.clone())
             .unwrap_or_default();
-        for w in warnings.into_iter().chain(self.prefabs.take_warnings()) {
+        for w in warnings
+            .into_iter()
+            .chain(self.prefabs.take_warnings())
+            .chain(repaired)
+        {
             self.log.warn("editor", format!("{path}: {w}"));
         }
         // Instances in the scene record their overrides before it waits.

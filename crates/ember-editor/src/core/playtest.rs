@@ -9,8 +9,10 @@
 //! physics world sees the move as a teleport. The edited scene is never
 //! touched.
 
-use ember_runtime::core::glam::Vec3;
-use ember_runtime::core::{CharacterController, EntityId, Transform, World};
+use ember_runtime::core::glam::{Affine3A, Quat, Vec3};
+use ember_runtime::core::{
+    CharacterController, Collider, ColliderShape, EntityId, Transform, World,
+};
 
 use super::{EditorCore, EditorResult, invalid};
 
@@ -36,6 +38,77 @@ pub fn find_player(world: &World) -> Option<EntityId> {
         })
 }
 
+/// The height of the lowest point of `collider` on an entity whose world
+/// transform is `world_from_entity`, scaled the way the physics scales
+/// primitive shapes (spheres by the largest scale component, capsules and
+/// cylinders radially by the largest horizontal one). `None` for
+/// non-finite input.
+pub fn collider_bottom(collider: &Collider, world_from_entity: Affine3A) -> Option<f32> {
+    let (scale, rotation, _) = world_from_entity.to_scale_rotation_translation();
+    let s = if scale.is_finite() {
+        scale.abs()
+    } else {
+        Vec3::ONE
+    };
+    let offset = if collider.offset.is_finite() {
+        collider.offset
+    } else {
+        Vec3::ZERO
+    };
+    let centre = world_from_entity.transform_point3(offset);
+    let turn = if collider.rotation.is_finite() {
+        collider.rotation.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let r = (rotation * turn).normalize();
+    // How far each of the shape's own axes reaches down (|y| of the axis
+    // in world space).
+    let down = |axis: Vec3| (r * axis).y.abs();
+    let fin = |v: f32| if v.is_finite() { v.abs() } else { 0.0 };
+    let radial = s.x.max(s.z);
+    let depth = match collider.shape {
+        ColliderShape::Box { half_extents } => {
+            let h = Vec3::new(
+                fin(half_extents.x),
+                fin(half_extents.y),
+                fin(half_extents.z),
+            ) * s;
+            h.x * down(Vec3::X) + h.y * down(Vec3::Y) + h.z * down(Vec3::Z)
+        }
+        ColliderShape::Sphere { radius } => fin(radius) * s.max_element(),
+        ColliderShape::Capsule {
+            half_height,
+            radius,
+        } => fin(half_height) * s.y * down(Vec3::Y) + fin(radius) * radial,
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => {
+            let a = down(Vec3::Y).min(1.0);
+            fin(half_height) * s.y * a + fin(radius) * radial * (1.0 - a * a).sqrt()
+        }
+    };
+    let bottom = centre.y - depth;
+    bottom.is_finite().then_some(bottom)
+}
+
+/// The lowest point of the solid (non-sensor) colliders of `root` and its
+/// active descendants, `None` when they have none.
+pub fn lowest_collider_point(world: &World, root: EntityId) -> Option<f32> {
+    std::iter::once(root)
+        .chain(world.descendants(root))
+        .filter(|id| world.is_active(*id))
+        .filter_map(|id| {
+            let c = world.get::<Collider>(id).map(|c| *c)?;
+            if c.is_sensor {
+                return None;
+            }
+            collider_bottom(&c, world.compute_global_transform(id).0)
+        })
+        .reduce(f32::min)
+}
+
 /// Puts `id`'s origin at `pivot` (world space), converting into its
 /// parent's space and keeping rotation and scale.
 fn set_world_position(world: &mut World, id: EntityId, pivot: Vec3) {
@@ -53,15 +126,20 @@ fn set_world_position(world: &mut World, id: EntityId, pivot: Vec3) {
 }
 
 impl EditorCore {
-    /// How far below its origin the player's geometry reaches (1 m when it
-    /// has none, the height of the default capsule's half).
+    /// How far below its origin the player reaches: what stands on the
+    /// ground is its colliders (a first-person player may have no body
+    /// mesh, only a weapon at chest height), else its meshes; 1 m (the
+    /// default capsule's half height) when it has neither.
     fn feet_below_origin(&mut self, player: EntityId) -> f32 {
         let origin = self.world.compute_global_transform(player).translation();
-        let lowest = self
-            .subtree_vertices(&[player])
-            .into_iter()
-            .map(|p| p.y)
-            .fold(f32::INFINITY, f32::min);
+        let lowest = match lowest_collider_point(&self.world, player) {
+            Some(y) => y,
+            None => self
+                .subtree_vertices(&[player])
+                .into_iter()
+                .map(|p| p.y)
+                .fold(f32::INFINITY, f32::min),
+        };
         if lowest.is_finite() {
             (origin.y - lowest).max(0.0)
         } else {
@@ -96,6 +174,87 @@ impl EditorCore {
 mod tests {
     use super::*;
     use ember_runtime::core::{Material, MeshRenderer, Primitive, Tags};
+
+    #[test]
+    fn collider_bottoms_follow_shape_offset_rotation_and_scale() {
+        let at = |y: f32| Affine3A::from_translation(Vec3::new(3.0, y, -2.0));
+        let capsule = Collider {
+            shape: ColliderShape::Capsule {
+                half_height: 0.5,
+                radius: 0.4,
+            },
+            ..Collider::default()
+        };
+        assert!((collider_bottom(&capsule, at(1.0)).unwrap() - 0.1).abs() < 1e-5);
+        // Lying on its side: only the radius reaches down.
+        let lying = Collider {
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            ..capsule
+        };
+        assert!((collider_bottom(&lying, at(1.0)).unwrap() - 0.6).abs() < 1e-5);
+        // An offset box on a scaled entity.
+        let boxed = Collider {
+            shape: ColliderShape::Box {
+                half_extents: Vec3::splat(0.5),
+            },
+            offset: Vec3::new(0.0, -1.0, 0.0),
+            ..Collider::default()
+        };
+        let scaled = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::IDENTITY,
+            Vec3::new(0.0, 5.0, 0.0),
+        );
+        assert!((collider_bottom(&boxed, scaled).unwrap() - 2.0).abs() < 1e-5);
+        let sphere = Collider {
+            shape: ColliderShape::Sphere { radius: f32::NAN },
+            ..Collider::default()
+        };
+        assert_eq!(collider_bottom(&sphere, at(1.0)), Some(1.0));
+        assert_eq!(collider_bottom(&capsule, at(f32::NAN)), None);
+    }
+
+    #[test]
+    fn colliders_decide_where_the_feet_are() {
+        let mut w = World::new();
+        let p = w.spawn_named("Player");
+        w.insert(p, Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)))
+            .unwrap();
+        assert_eq!(lowest_collider_point(&w, p), None);
+        // A first-person player: a capsule on the root, a rifle child.
+        w.insert(
+            p,
+            Collider {
+                shape: ColliderShape::Capsule {
+                    half_height: 0.5,
+                    radius: 0.4,
+                },
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        let foot = w.spawn_named("Foot");
+        w.set_parent(foot, Some(p)).unwrap();
+        w.insert(foot, Transform::from_translation(Vec3::new(0.0, -1.2, 0.0)))
+            .unwrap();
+        w.insert(
+            foot,
+            Collider {
+                is_sensor: true,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        w.update_global_transforms();
+        let low = lowest_collider_point(&w, p).unwrap();
+        assert!((low - 0.1).abs() < 1e-5, "sensors do not stand: {low}");
+        w.insert(foot, Collider::default()).unwrap();
+        w.update_global_transforms();
+        let low = lowest_collider_point(&w, p).unwrap();
+        assert!((low - (-0.7)).abs() < 1e-5, "a solid child counts: {low}");
+        w.set_active(foot, false).unwrap();
+        assert!((lowest_collider_point(&w, p).unwrap() - 0.1).abs() < 1e-5);
+    }
 
     #[test]
     fn the_player_is_found_by_tag_then_by_controller() {

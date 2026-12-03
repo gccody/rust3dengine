@@ -1,5 +1,6 @@
-//! Play From Here with the real projects: the sandbox's player and the
-//! starter template's Player Character start on the chosen spot (over
+//! Play From Here with the real projects: the sandbox's player, the
+//! starter template's Player Character and the arena's first-person player
+//! (a capsule with no body mesh) start on the chosen spot (over
 //! RPC, as the scene view's command does), stay there once physics and
 //! their scripts have run, and the edited scene keeps its own start.
 
@@ -45,8 +46,8 @@ fn player(core: &EditorCore) -> EntityId {
 }
 
 /// Plays from the top of the surface under (x, z), runs a second of the
-/// game and checks the player stands there.
-fn plays_from(core: &mut EditorCore, x: f32, z: f32, top: f32) {
+/// game and checks the player stands there. Returns where it started.
+fn plays_from(core: &mut EditorCore, x: f32, z: f32, top: f32) -> Vec3 {
     let p = player(core);
     let start = core.world.global_transform(p).translation();
     let r = call(
@@ -82,6 +83,32 @@ fn plays_from(core: &mut EditorCore, x: f32, z: f32, top: f32) {
         core.world.global_transform(p).translation(),
         start,
         "the scene keeps its own start"
+    );
+    at
+}
+
+/// Copies `projects/<name>` into a temporary folder and opens it.
+fn open_copy(name: &str) -> (tempfile::TempDir, EditorCore) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../projects")
+        .join(name);
+    copy_project(&root, dir.path());
+    let mut core = EditorCore::open(dir.path(), false).unwrap();
+    core.set_audio_enabled(false);
+    (dir, core)
+}
+
+#[test]
+fn the_arena_player_starts_standing_on_its_capsule() {
+    // Arena's player has no body mesh (only a rifle at chest height): its
+    // 0.9 m capsule below the origin decides where the feet are.
+    let (_dir, mut core) = open_copy("arena");
+    // On the open floor beside the spawn (z = 10 is a jump pad).
+    let at = plays_from(&mut core, 3.0, 14.0, 0.0);
+    assert!(
+        (0.9..1.1).contains(&at.y),
+        "the capsule's bottom starts just above the floor: {at}"
     );
 }
 

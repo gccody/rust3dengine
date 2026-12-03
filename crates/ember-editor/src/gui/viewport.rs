@@ -948,6 +948,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.close();
             return;
         }
+        // Labels with their shortcuts ("Paste as Child  Ctrl+Shift+V")
+        // stay on one line on a small screen.
+        m.set_min_width(CONTEXT_MENU_MIN_WIDTH);
+        m.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         // Creating comes first and never parents the new object to what
         // was right-clicked (a child of a scaled floor would take its size
         // and position, and dragging it looked like moving the floor).
@@ -1004,6 +1008,9 @@ pub fn flicked(ctx: &egui::Context, ui: &UiState, pointer: Option<Pos2>) -> bool
 /// Width and height kept free for the statistics box in the bottom-left
 /// corner of the scene view (see `stats_overlay`).
 const STATS_BOX: egui::Vec2 = egui::vec2(268.0, 72.0);
+
+/// Least width of the scene view's context menu (points).
+const CONTEXT_MENU_MIN_WIDTH: f32 = 240.0;
 
 /// Where a hint badge of `size` goes: centred along the bottom of the
 /// view, nudged right past the statistics box when that is shown, or

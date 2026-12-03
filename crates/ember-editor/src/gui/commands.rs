@@ -1102,7 +1102,10 @@ pub fn blocked_by_text(cmd: Command, shortcut: &KeyboardShortcut) -> bool {
     if cmd == Command::CloseTab && !shortcut.modifiers.is_none() {
         return false;
     }
-    shortcut.modifiers.is_none()
+    // A Shift-only chord types a capital letter or symbol (Shift+E is "E"
+    // in a name field, not Rotate with the Mouse).
+    let types_text = shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
+    types_text
         || matches!(
             cmd,
             Command::Undo
