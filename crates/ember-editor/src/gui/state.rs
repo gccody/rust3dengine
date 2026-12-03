@@ -298,6 +298,9 @@ pub struct Prefs {
     /// Placed pieces rise away from the camera instead of arriving
     /// world-aligned (see `place_palette::placement_yaw`).
     pub place_facing_camera: bool,
+    /// Size of the gizmo and blockout handles on screen and of their hit
+    /// areas (1 = default; bigger for touchpads and high-DPI laptops).
+    pub handle_scale: f32,
 }
 
 impl Default for Prefs {
@@ -323,6 +326,7 @@ impl Default for Prefs {
             save_blocked: false,
             physical_light_units: false,
             place_facing_camera: false,
+            handle_scale: 1.0,
         }
     }
 }
@@ -338,6 +342,8 @@ impl Prefs {
         self.snap_translate = fix(self.snap_translate, 0.001, 1000.0, 0.5);
         self.snap_rotate = fix(self.snap_rotate, 0.1, 180.0, 15.0);
         self.snap_scale = fix(self.snap_scale, 0.001, 100.0, 0.1);
+        let handles = crate::gizmo::HANDLE_SCALE_RANGE;
+        self.handle_scale = fix(self.handle_scale, *handles.start(), *handles.end(), 1.0);
         self.recent_projects.truncate(12);
         let known = |name: &str| ember_runtime::export::ExportTarget::from_name(name).is_some();
         if self.export_target.as_deref().is_some_and(|t| !known(t)) {

@@ -32,11 +32,14 @@ pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod keymap;
 pub mod keymap_ui;
+#[cfg(test)]
+mod laptop_tests;
 pub mod launcher;
 pub mod layout;
 pub mod level_tools;
 pub mod light_units;
 pub mod material_ui;
+pub mod modal_transform;
 pub mod nav_tools;
 pub mod palette;
 pub mod place_palette;

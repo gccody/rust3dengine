@@ -121,8 +121,17 @@ pub struct GizmoBounds {
 
 /// Screen-space size of the gizmo in pixels.
 pub const GIZMO_PIXELS: f32 = 100.0;
-/// Pick tolerance in pixels.
-pub const PICK_PIXELS: f32 = 9.0;
+/// Pick tolerance of axis handles in pixels (at handle size 1; generous
+/// enough for a touchpad).
+pub const PICK_PIXELS: f32 = 12.0;
+/// Pick radius of the centre handle in pixels (at handle size 1).
+pub const CENTER_PICK_PIXELS: f32 = 10.0;
+/// Pick radius of the resize tool's face handles in pixels (at handle
+/// size 1).
+pub const FACE_PICK_PIXELS: f32 = 13.0;
+/// Range of the handle size preference (a factor on the gizmo's screen
+/// size and pick radii).
+pub const HANDLE_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.75..=2.5;
 const RING_SEGMENTS: usize = 64;
 /// Plane handles span this fraction of an axis, starting at `PLANE_START`.
 const PLANE_START: f32 = 0.22;
@@ -178,6 +187,9 @@ pub struct Gizmo {
     pub eye: Vec3,
     /// Bounding box for resize mode.
     pub bounds: Option<GizmoBounds>,
+    /// Handle size factor (the user's preference): scales the pick radii
+    /// (the length is scaled by [`Gizmo::with_handle_scale`]).
+    pub handle_scale: f32,
 }
 
 /// A drawable handle: a polyline (or filled quad for planes) in screen space.
@@ -291,7 +303,21 @@ impl Gizmo {
             length: GIZMO_PIXELS * world_per_pixel,
             eye,
             bounds: None,
+            handle_scale: 1.0,
         }
+    }
+
+    /// Makes the handles `scale` times bigger on screen and easier to hit
+    /// (clamped to [`HANDLE_SCALE_RANGE`]).
+    pub fn with_handle_scale(mut self, scale: f32) -> Self {
+        let s = if scale.is_finite() {
+            scale.clamp(*HANDLE_SCALE_RANGE.start(), *HANDLE_SCALE_RANGE.end())
+        } else {
+            1.0
+        };
+        self.length *= s / self.handle_scale;
+        self.handle_scale = s;
+        self
     }
 
     /// Supplies the object's bounds (required for resize handles).
@@ -421,12 +447,14 @@ impl Gizmo {
             return handles
                 .iter()
                 .map(|h| (h.points[0].distance(cursor), h.axis))
-                .filter(|(d, _)| *d <= 9.0)
+                .filter(|(d, _)| *d <= FACE_PICK_PIXELS * self.handle_scale)
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, a)| a);
         }
         for h in &handles {
-            if h.axis == Axis::Center && h.points[0].distance(cursor) <= 7.0 {
+            if h.axis == Axis::Center
+                && h.points[0].distance(cursor) <= CENTER_PICK_PIXELS * self.handle_scale
+            {
                 return Some(Axis::Center);
             }
         }
@@ -445,7 +473,7 @@ impl Gizmo {
                 .windows(2)
                 .map(|w| segment_distance(cursor, w[0], w[1]))
                 .fold(f32::INFINITY, f32::min);
-            if d < PICK_PIXELS && best.is_none_or(|(bd, _)| d < bd) {
+            if d < PICK_PIXELS * self.handle_scale && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, h.axis));
             }
         }

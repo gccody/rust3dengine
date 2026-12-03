@@ -790,6 +790,21 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         },
                     );
                     c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
+                    c |= widgets::row_with_tip(
+                        u,
+                        "Handle size",
+                        Some("Size of the move/rotate/scale gizmo and the resize and blockout handles, and how close the mouse must be to grab them. Raise it on a touchpad or a small high-DPI screen."),
+                        |u| {
+                            u.add(
+                                egui::Slider::new(
+                                    &mut ui.prefs.handle_scale,
+                                    crate::gizmo::HANDLE_SCALE_RANGE,
+                                )
+                                .step_by(0.05),
+                            )
+                            .changed()
+                        },
+                    );
                     u.add_space(6.0);
                     u.label(RichText::new("Snapping").color(PALETTE.text_dim));
                     c |= widgets::f32_row(

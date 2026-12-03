@@ -574,6 +574,16 @@ pub struct ViewToolsState {
     pub menu_point: Option<super::place_palette::Placement>,
     /// "Editor camera follows the player" between frames.
     pub follow: super::play_follow::FollowState,
+    /// Where the left button last went down over the scene view (a drag
+    /// detected after a quick release starts there).
+    pub press_pos: Option<Pos2>,
+    /// Snapping of the gizmo drag on the last frame the button was down.
+    pub drag_snap: bool,
+    /// The modal grab / rotate / scale in progress.
+    pub modal: Option<super::modal_transform::ModalTransform>,
+    /// The mouse button that ended a modal is still held (it must not
+    /// click or fly).
+    pub modal_release: bool,
 }
 
 // ------------------------------------------------------------------ selection sync

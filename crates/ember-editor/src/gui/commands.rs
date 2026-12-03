@@ -13,6 +13,7 @@ use ember_runtime::core::{
 use ember_runtime::core::assets::AssetSource;
 
 use super::icons;
+use super::modal_transform::{self, ModalKind};
 use super::place_palette::Placement;
 use super::state::{Action, Dialog, PendingAction, Tab, UiState};
 use super::view_tools::ViewCmd;
@@ -111,6 +112,12 @@ pub enum Command {
     ToolScale,
     /// Resize (bounding-box faces) gizmo.
     ToolResize,
+    /// Modal move: follow the mouse, X/Y/Z lock, type a distance.
+    ModalMove,
+    /// Modal rotate: turn with the mouse, X/Y/Z lock, type degrees.
+    ModalRotate,
+    /// Modal scale: scale with the mouse, X/Y/Z lock, type a factor.
+    ModalScale,
     /// Toggle world/local space.
     ToggleSpace,
     /// Toggle snapping.
@@ -247,6 +254,9 @@ impl Command {
         Command::ToolRotate,
         Command::ToolScale,
         Command::ToolResize,
+        Command::ModalMove,
+        Command::ModalRotate,
+        Command::ModalScale,
         Command::ToggleSpace,
         Command::ToggleSnap,
         Command::SnapStepHalve,
@@ -361,6 +371,9 @@ impl Command {
             Command::ToolRotate => "Rotate Tool",
             Command::ToolScale => "Scale Tool",
             Command::ToolResize => "Resize Tool (drag faces)",
+            Command::ModalMove => "Grab (Move with the Mouse)",
+            Command::ModalRotate => "Rotate with the Mouse",
+            Command::ModalScale => "Scale with the Mouse",
             Command::ToggleSpace => "Toggle Local / World Space",
             Command::ToggleSnap => "Toggle Snapping",
             Command::SnapStepHalve => "Halve Snap Step",
@@ -443,6 +456,9 @@ impl Command {
             Command::ToolRotate => icons::ARROWS_CLOCKWISE,
             Command::ToolScale => icons::CORNERS_OUT,
             Command::ToolResize => icons::BOUNDING_BOX,
+            Command::ModalMove => icons::HAND_GRABBING,
+            Command::ModalRotate => icons::ARROWS_CLOCKWISE,
+            Command::ModalScale => icons::CORNERS_OUT,
             Command::ToggleSpace => icons::GLOBE,
             Command::ToggleSnap | Command::SnapStepHalve | Command::SnapStepDouble => icons::MAGNET,
             Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
@@ -524,6 +540,9 @@ impl Command {
             Command::ToolRotate => k(n, Key::E),
             Command::ToolScale => k(n, Key::R),
             Command::ToolResize => k(n, Key::T),
+            Command::ModalMove => k(n, Key::G),
+            Command::ModalRotate => k(Modifiers::SHIFT, Key::E),
+            Command::ModalScale => k(Modifiers::SHIFT, Key::R),
             Command::ToggleSpace => k(n, Key::X),
             Command::Palette => k(c, Key::K),
             Command::DebugContinue => k(n, Key::F5),
@@ -557,6 +576,7 @@ impl Command {
                 Key::Z,
             )],
             Command::Palette => &[(Modifiers::NONE, Key::F1)],
+            Command::ModalMove => &[(Modifiers::SHIFT, Key::W)],
             Command::Delete => &[(Modifiers::NONE, Key::Backspace)],
             _ => &[],
         }
@@ -620,6 +640,9 @@ impl Command {
             | Command::ToolRotate
             | Command::ToolScale
             | Command::ToolResize
+            | Command::ModalMove
+            | Command::ModalRotate
+            | Command::ModalScale
             | Command::ToggleSpace
             | Command::ToggleSnap
             | Command::SnapStepHalve
@@ -656,6 +679,9 @@ impl Command {
                 | Command::DropToFloor
                 | Command::SnapToGrid
                 | Command::AlignToSurface
+                | Command::ModalMove
+                | Command::ModalRotate
+                | Command::ModalScale
                 | Command::PlayToggle
                 | Command::PlayFromHere
                 | Command::View(ViewCmd::PlaceActive)
@@ -694,7 +720,10 @@ impl Command {
             | Command::DropToFloor
             | Command::DuplicateArray
             | Command::SnapToGrid
-            | Command::AlignToSurface => has_sel && !playing,
+            | Command::AlignToSurface
+            | Command::ModalMove
+            | Command::ModalRotate
+            | Command::ModalScale => has_sel && !playing,
             Command::AlignX
             | Command::AlignY
             | Command::AlignZ
@@ -840,6 +869,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToolRotate => ui.gizmo_mode = GizmoMode::Rotate,
         Command::ToolScale => ui.gizmo_mode = GizmoMode::Scale,
         Command::ToolResize => ui.gizmo_mode = GizmoMode::Resize,
+        Command::ModalMove => modal_transform::start(core, ui, ModalKind::Move),
+        Command::ModalRotate => modal_transform::start(core, ui, ModalKind::Rotate),
+        Command::ModalScale => modal_transform::start(core, ui, ModalKind::Scale),
         Command::ToggleSpace => {
             ui.gizmo_space = match ui.gizmo_space {
                 GizmoSpace::World => GizmoSpace::Local,
@@ -958,7 +990,7 @@ pub fn handle_shortcuts(
     ui: &mut UiState,
     flying: bool,
 ) {
-    if ui.dialog.is_some() || ui.palette.is_some() {
+    if ui.dialog.is_some() || ui.palette.is_some() || ui.view_tools.modal.is_some() {
         return;
     }
     // While the game has the keyboard only the debugger's keys (Break, ...)
@@ -974,9 +1006,9 @@ pub fn handle_shortcuts(
             if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
                 continue;
             }
-            if (text_focus && blocked_by_text(cmd, &shortcut))
-                || (flying && shortcut.modifiers.is_none())
-            {
+            // Flying takes the letter keys, with Shift for speed.
+            let fly_key = shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
+            if (text_focus && blocked_by_text(cmd, &shortcut)) || (flying && fly_key) {
                 continue;
             }
             // A gizmo, handle or field drag has its undo step open: a

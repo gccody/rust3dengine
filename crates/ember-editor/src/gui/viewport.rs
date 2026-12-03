@@ -30,7 +30,7 @@ use super::ui_preview;
 use super::ui_tools;
 use super::view_tools::{self, NavMode, ViewCmd};
 use super::widgets;
-use super::{blockout_handles, icons, place_palette, play_follow};
+use super::{blockout_handles, icons, modal_transform, place_palette, play_follow};
 use crate::camera::{AxisView, screen_ray, world_to_screen};
 use crate::core::EditorCore;
 use crate::gizmo::{Axis, Gizmo, GizmoBounds, GizmoDrag, GizmoMode, GizmoSpace, Snap};
@@ -319,7 +319,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         )
     });
     let d = Vec2::new(delta.x, delta.y);
-    let navigating_here = response.dragged() || response.hovered();
+    // A modal grab owns the mouse (its right click cancels, not flies).
+    let navigating_here = (response.dragged() || response.hovered())
+        && ui.view_tools.modal.is_none()
+        && !ui.view_tools.modal_release;
     let nav = if navigating_here {
         view_tools::nav_mode(
             ui.prefs.middle_drag,
@@ -450,12 +453,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         &cam,
                         size,
                     )
-                    .with_bounds(ui.primary_bounds.map(|(min, max)| {
-                        GizmoBounds {
-                            min,
-                            max,
-                            scale: g.scale,
-                        }
+                    .with_handle_scale(ui.prefs.handle_scale)
+                    .with_bounds(ui.primary_bounds.map(|(min, max)| GizmoBounds {
+                        min,
+                        max,
+                        scale: g.scale,
                     })),
                 )
             })
@@ -470,7 +472,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // like the scene shortcuts: not while typing or another panel has it.
     let scene_keys =
         ctx.memory(|m| m.focused().is_none()) && super::focus::scene_keys_active(&ctx, ui);
-    let tool_busy = if !playing && view_tools::cancel_tools(&ctx, ui) {
+    let tool_busy = if modal_transform::input(&ctx, core, ui, &painter, &cam, size, rect, pointer)
+        || modal_transform::owns_pointer(&ctx, ui)
+    {
+        true
+    } else if !playing && view_tools::cancel_tools(&ctx, ui) {
         true
     } else if ui.view_tools.handle_drag.is_some() {
         blockout_handles::input(
@@ -525,6 +531,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if pressed_now && press_ok && response.hovered() {
         ui.press_axis = ui.hovered_axis;
+        ui.view_tools.press_pos = press_origin.or(pointer);
         // Clicking the scene takes keyboard focus away from text fields and
         // the code editor, so shortcuts and fly keys reach the viewport.
         if let Some(f) = ctx.memory(|m| m.focused()) {
@@ -553,11 +560,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     } else {
         ui.press_axis.or(ui.hovered_axis)
     };
+    // egui reports no drag at all for a press on a handle followed by a
+    // move and the release in one frame (a quick flick on a touchpad).
+    let flick = ui.press_axis.is_some() && ui.drag.is_none() && flicked(&ctx, ui, pointer);
     if press_ok
-        && response.drag_started_by(egui::PointerButton::Primary)
+        && (response.drag_started_by(egui::PointerButton::Primary) || flick)
         && !modifiers.alt
         && !tool_busy
-        && let (Some((pid, g)), Some(axis), Some(p)) = (gizmo, grab_axis, press_origin.or(pointer))
+        && let (Some((pid, g)), Some(axis), Some(p)) = (
+            gizmo,
+            grab_axis,
+            // A flick can press, move and release between two frames: the
+            // drag then starts after the release, from where it was pressed.
+            press_origin.or(ui.view_tools.press_pos).or(pointer),
+        )
     {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
@@ -608,6 +624,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 GizmoMode::Resize => "Resize",
             };
             core.begin_edit(label);
+            ui.view_tools.drag_snap = snap;
             if axis == Axis::Center
                 && ui.gizmo_mode == GizmoMode::Translate
                 && !vertex_grab
@@ -637,9 +654,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         core.end_edit();
     }
     level_tools::hover_marker(core, ui, &cam, size, pointer.map(to_local), vertex_key);
-    // Apply only while the button is down: on the release frame modifiers
-    // (Ctrl for snapping) may already be up, which would un-snap the result.
-    if primary && let (Some(drags), Some(p)) = (ui.drag.clone(), pointer) {
+    // On the release frame modifiers (Ctrl for snapping) may already be up:
+    // the snapping of the last frame the button was down applies. The
+    // release position still counts, so a quick flick moves the object.
+    let snap = if primary {
+        ui.view_tools.drag_snap = snap;
+        snap
+    } else {
+        ui.view_tools.drag_snap
+    };
+    if let (Some(drags), Some(p)) = (ui.drag.clone(), pointer) {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
         if let Some((first, pid)) = drags.first()
@@ -953,6 +977,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let _ = flying;
 }
 
+/// Was the left button released this frame, after a press on the scene
+/// view (see `ViewToolsState::press_pos`) more than a click's distance
+/// from where it is now? egui reports neither a click nor a drag for such
+/// a flick, so the tools treat it as a whole drag.
+pub fn flicked(ctx: &egui::Context, ui: &UiState, pointer: Option<Pos2>) -> bool {
+    let released = ctx.input(|i| i.pointer.primary_released());
+    match (released, ui.view_tools.press_pos, pointer) {
+        (true, Some(from), Some(to)) => from.distance(to) > 3.0,
+        _ => false,
+    }
+}
+
 /// Width and height kept free for the statistics box in the bottom-left
 /// corner of the scene view (see `stats_overlay`).
 const STATS_BOX: egui::Vec2 = egui::vec2(268.0, 72.0);
@@ -1014,9 +1050,10 @@ fn draw_gizmo(
             .iter()
             .map(|p| Pos2::new(p.x + rect.min.x, p.y + rect.min.y))
             .collect();
+        let hs = g.handle_scale;
         if matches!(h.axis, Axis::Face(_)) {
             painter.rect(
-                Rect::from_center_size(pts[0], EVec2::splat(if hot { 12.0 } else { 9.0 })),
+                Rect::from_center_size(pts[0], EVec2::splat(if hot { 13.0 } else { 10.0 } * hs)),
                 2.0,
                 color,
                 Stroke::new(1.0, Color32::BLACK),
@@ -1028,13 +1065,13 @@ fn draw_gizmo(
             if g.mode == GizmoMode::Translate {
                 painter.circle(
                     pts[0],
-                    6.0,
+                    7.0 * hs,
                     color.gamma_multiply(if hot { 0.9 } else { 0.35 }),
                     Stroke::new(1.5, color),
                 );
             } else {
                 painter.rect_filled(
-                    Rect::from_center_size(pts[0], EVec2::splat(11.0)),
+                    Rect::from_center_size(pts[0], EVec2::splat(11.0 * hs)),
                     2.0,
                     color,
                 );

@@ -22,8 +22,9 @@ use crate::camera::{screen_ray, world_to_screen};
 use crate::core::EditorCore;
 use crate::core::blockout::{MAX_STEPS, validate};
 
-/// Screen radius within which a handle is grabbed.
-pub const HANDLE_PIXELS: f32 = 10.0;
+/// Screen radius within which a handle is grabbed (at handle size 1; see
+/// `Prefs::handle_scale`).
+pub const HANDLE_PIXELS: f32 = 13.0;
 
 /// A resize handle of a piece.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,13 +244,15 @@ fn world_matrix(core: &EditorCore, id: EntityId) -> Affine3A {
     core.active_world().global_transform(id).0
 }
 
-/// The handle under `cursor` (view pixels), skipping handles whose axis
+/// The handle under `cursor` (view pixels) within [`HANDLE_PIXELS`] times
+/// `scale` (the handle size preference), skipping handles whose axis
 /// points along the view (they cannot be dragged there).
 pub fn hovered(
     core: &EditorCore,
     cam: &CameraDesc,
     viewport: Vec2,
     cursor: Vec2,
+    scale: f32,
 ) -> Option<Handle> {
     let (id, shape) = target(core)?;
     let m = world_matrix(core, id);
@@ -265,7 +268,7 @@ pub fn hovered(
             continue;
         };
         let d = s.distance(cursor);
-        if d <= HANDLE_PIXELS && best.is_none_or(|(bd, _)| d < bd) {
+        if d <= HANDLE_PIXELS * scale && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, h));
         }
     }
@@ -317,10 +320,12 @@ pub fn input(
         return false;
     }
     let press = response.ctx.input(|i| i.pointer.press_origin());
-    let hover = pointer.and_then(|p| hovered(core, cam, viewport, to_local(p)));
-    if response.drag_started_by(egui::PointerButton::Primary)
-        && let Some(p) = press.or(pointer)
-        && let Some(h) = hovered(core, cam, viewport, to_local(p))
+    let scale = ui.prefs.handle_scale;
+    let hover = pointer.and_then(|p| hovered(core, cam, viewport, to_local(p), scale));
+    let flick = super::viewport::flicked(&response.ctx, ui, pointer);
+    if (response.drag_started_by(egui::PointerButton::Primary) || flick)
+        && let Some(p) = press.or(ui.view_tools.press_pos).or(pointer)
+        && let Some(h) = hovered(core, cam, viewport, to_local(p), scale)
         && let Some((id, shape)) = target(core)
     {
         let m = world_matrix(core, id);
@@ -444,11 +449,10 @@ pub fn draw(
     }
     let m = world.global_transform(id).0;
     let local_cursor = pointer.map(|p| Vec2::new(p.x - rect.min.x, p.y - rect.min.y));
-    let hover = ui
-        .view_tools
-        .handle_drag
-        .map(|d| d.handle)
-        .or_else(|| local_cursor.and_then(|c| hovered(core, cam, size, c)));
+    let hover =
+        ui.view_tools.handle_drag.map(|d| d.handle).or_else(|| {
+            local_cursor.and_then(|c| hovered(core, cam, size, c, ui.prefs.handle_scale))
+        });
     let e = extents(&shape);
     for h in Handle::ALL {
         let color = match h {
@@ -465,7 +469,7 @@ pub fn draw(
             painter.line_segment([s, tip], Stroke::new(1.5, color));
         }
         let on = hover == Some(h);
-        let r = if on { 7.0 } else { 5.5 };
+        let r = if on { 8.0 } else { 6.5 } * ui.prefs.handle_scale;
         painter.rect(
             Rect::from_center_size(s, egui::vec2(r * 2.0, r * 2.0)),
             2.0,

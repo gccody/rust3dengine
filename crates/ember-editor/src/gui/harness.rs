@@ -32,6 +32,8 @@ pub struct Harness {
     /// The system clipboard as the editor last set it (egui-winit pastes
     /// its text on Ctrl+V).
     pub clipboard: String,
+    /// Window size in logical points.
+    pub screen: Vec2,
     _dir: tempfile::TempDir,
 }
 
@@ -47,6 +49,12 @@ impl Harness {
     /// A fresh project with the default dock layout, rendered twice so
     /// every panel has a rect.
     pub fn new() -> Self {
+        Self::with_screen(SCREEN)
+    }
+
+    /// [`Harness::new`] in a window of `screen` points (a laptop's
+    /// 1366×768, say).
+    pub fn with_screen(screen: Vec2) -> Self {
         let dir = tempfile::tempdir().unwrap();
         ember_runtime::core::project::create_project(dir.path(), "Harness").unwrap();
         let mut core = EditorCore::open(dir.path(), false).unwrap();
@@ -62,6 +70,7 @@ impl Harness {
             texts: Vec::new(),
             pointer: Pos2::new(1.0, 1.0),
             clipboard: String::new(),
+            screen,
             _dir: dir,
         };
         h.idle();
@@ -72,7 +81,7 @@ impl Harness {
     /// Runs one frame with `events`.
     pub fn frame(&mut self, events: Vec<Event>) {
         let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
             events,
             focused: true,
             ..Default::default()

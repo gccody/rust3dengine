@@ -720,6 +720,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     super::focus::begin_frame(&ctx, ui);
     debugger::frame_update(core, ui);
     super::play_follow::update(core, ui);
+    super::modal_transform::frame_check(core, ui);
     // Keep the project file list fresh even when the Assets tab is hidden
     // (pickers and the palette use it).
     assets::refresh(core, ui, false);
