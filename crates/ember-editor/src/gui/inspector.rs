@@ -258,6 +258,19 @@ pub(super) fn primitive_name(p: Primitive) -> &'static str {
 /// Draws the inspector for the selection.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     super::light_units::sync_pref(u.ctx(), &mut ui.prefs.physical_light_units);
+    // An image, HDRI or LUT opened from the Assets panel shows until the entity selection
+    // changes or it is closed.
+    if ui
+        .texture_asset
+        .as_ref()
+        .is_some_and(|v| v.still_current(core.selection.ids()))
+    {
+        if super::texture_ui::show(u, core, ui) {
+            return;
+        }
+    } else {
+        ui.texture_asset = None;
+    }
     // A material asset opened from the Assets panel shows until the entity selection
     // changes.
     if ui

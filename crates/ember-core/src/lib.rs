@@ -38,6 +38,9 @@
 //! * [`particles`] — the particle emitter component (simulated by the runtime,
 //!   drawn as billboards by the renderer).
 //! * [`lod`] — the level-of-detail component and its selection rule.
+//! * [`import_settings`] — per-asset `.import.ron` settings of textures (colour
+//!   space, size, mipmaps) and models (placement, normals, tangents, optimisation,
+//!   generated levels of detail and colliders).
 //! * [`render_features`] — stylised shading, depth of field, reflection probes,
 //!   post-process volumes and color grading presets/profiles.
 
@@ -52,6 +55,7 @@ pub mod components;
 pub mod fsutil;
 pub mod hierarchy;
 pub mod id;
+pub mod import_settings;
 pub mod input;
 pub mod input_labels;
 pub mod lod;

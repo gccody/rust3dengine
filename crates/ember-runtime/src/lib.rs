@@ -13,6 +13,7 @@
 //! [`crash`] (crash reports).
 
 pub mod animation;
+pub mod asset_import;
 pub mod bindings;
 pub mod bindings_animation;
 pub mod bindings_audio;

@@ -31,6 +31,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `Renderer::new(ctx, output_format)` | Builds the pipelines, the BRDF LUT and the procedural sky environment |
 | `create_mesh` / `try_create_mesh` / `destroy_mesh` / `mesh_bounds` | `MeshData` → `MeshHandle` (generational, `Copy + Eq + Hash`) |
 | `create_texture_from_bytes` / `create_texture_rgba8` / `destroy_texture` / `texture_size` | PNG/JPEG or raw RGBA8 → `TextureHandle` with a full mip chain generated on the GPU. `srgb` selects color or data sampling |
+| `create_texture_from_bytes_with` / `create_texture_image_with` | The same with `TextureOptions { srgb, max_size, mipmaps }`: larger images are downscaled on the CPU first (`texture_options::fit_image`, in linear light with premultiplied alpha for color), mipmaps can be turned off (see *Import settings*) |
 | `import_gltf(ctx, bytes, loader)` | glTF/GLB → `ImportedModel { nodes, meshes, textures, skins, animations }`. External URIs go through `loader` |
 | `set_environment_hdr(ctx, Option<&[u8]>)` | Radiance `.hdr` panorama → IBL. `None` restores the procedural sky. `_with_options` adds sun clamping (`EnvironmentOptions::max_radiance`) |
 | `render(ctx, frame, view, w, h)` | Renders into any `w`×`h` view of `output_format` |
@@ -54,7 +55,9 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 
 The CPU building blocks are public and usable without a GPU: `mesh` (generators, tangent and
 normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf` /
-`parse_gltf_with_options` (skip texture decoding for CPU-only consumers), `image_data`
+`parse_gltf_with_options` (skip texture decoding for CPU-only consumers; `ParseOptions::processing`
+applies `mesh_process`), `mesh_process` (crease-angle normals, mesh optimisation, simplification
+and generated levels of detail), `texture_options` (texture size fitting), `image_data`
 (PNG/JPEG/HDR decoding, `ProceduralSky`), `shadow` (cascade math), `math::Frustum`,
 `glb::GlbBuilder` (a small glTF writer with skins, morph targets and animations), `samples`
 (procedural sample assets, including the rigged arm, the morph cube, the `_LOD<n>` rock and a
@@ -475,6 +478,50 @@ caster selection and transparent sorting.
 `KHR_texture_transform` (offset, rotation, scale) is imported per texture slot and applied in the
 fragment shader (`MaterialParams::uv_transforms`, order: base color, metallic-roughness,
 normal, occlusion, emissive). A `texCoord` override other than 0 is reported and ignored.
+
+### Import settings
+
+Textures and models can have *import settings* next to them in `<asset>.import.ron`
+(`ember_core::import_settings`). They belong to the project, not the editor: every load reads
+them through the `AssetSource` (`ember_runtime::asset_import`), so the editor viewport, asset
+previews, the player and exported games (the files are packed with their assets) load the
+same thing. A missing file means the defaults (the editor deletes the file when settings return
+to them); an unreadable one is reported and the defaults are used. Changing a settings file
+hot-reloads the asset like changing the asset itself.
+
+**Textures** (PNG/JPEG; the inspector shows them when an image is clicked in the Assets panel,
+over RPC `texture.import_settings` / `texture.set_import_settings`):
+
+| Setting | Values | Effect |
+|---|---|---|
+| `color_space` | `Auto` (default), `Srgb`, `Linear` | `Auto` follows the use: base colour and emissive slots sample sRGB, normal/metallic-roughness/occlusion slots linear, and an image whose name says it is a data map (`rock_normal.png`, `metal_rough.png`, `_nrm`, `_ao`, `_orm`, `_mask`, ...) is linear even in a colour slot. `Srgb`/`Linear` force it |
+| `max_size` | `None` (default) or 32–8192 (powers of two) | Images with a longer edge are downscaled on load, keeping the aspect ratio (colour in linear light with premultiplied alpha, data on its stored values) |
+| `mipmaps` | `true` (default) | Off: one level (pixel art, UI images shown at their size) |
+
+Not implemented: GPU block compression (BC7/ASTC would need an encoder and per-platform
+format selection; textures stay RGBA8, which `max_size` keeps in check), and per-texture
+filter and wrap modes (the sampler is chosen per material, `MaterialParams::sampler`).
+Textures embedded in a glTF model follow the model, not these settings.
+
+**Models** (`.glb`/`.gltf`; the *Import settings…* dialog of the asset's context menu, over RPC
+`model.import_settings` / `model.set_import_settings`). Placement settings are applied when the
+model is placed in a scene (`scale`, `up_axis`, extracted `materials`, and `collision`: a box
+fitted to each mesh's bounds, its convex hull or its exact triangles, on every mesh entity
+except skinned ones). Geometry settings are applied by the glTF importer on every load
+(`ParseOptions::processing`, `mesh_process`):
+
+| Setting | Effect |
+|---|---|
+| `normals: Import \| Smooth \| Flat`, `smoothing_angle` | Smooth: angle-weighted vertex normals where faces meeting at more than the angle (default 60°) keep a hard edge; texture seams keep their own vertices. Flat: faceted. Both regenerate tangents |
+| `tangents: Import \| Generate` | Regenerate tangents from normals and UVs (files with wrong tangents) |
+| `optimize` | Merge exactly identical vertices (skin and morph data included), drop degenerate triangles, reorder triangles for a 32-entry vertex cache (Forsyth) and number vertices in first-use order |
+| `lod_count` (0–4), `lod_reduction` (0.1–0.9) | Generated levels of detail: each level keeps `lod_reduction` of the previous level's triangles (quadric-error edge collapse onto existing vertices, so every attribute, skin weight and morph delta is kept; borders and UV/normal seams only collapse along themselves; collapses that flip a triangle or pinch the surface are refused). They become sibling nodes `<node>_LOD1`... appended after the file's nodes (node indices stay valid), which `instantiate_model` groups into a `Lod` like hand-made levels. Nodes that already have `_LOD<n>` siblings keep theirs; meshes above 1,000,000 triangles are not simplified (warning) |
+
+Consumers that only need a model's structure (layouts for placement, clip libraries, physics
+mesh colliders) parse with `ModelDetail::Layout`: the same nodes, generated levels pointing at
+the original meshes, no processing work. Generating levels costs about half a second per
+100,000 triangles in a debug build on every load of the model; levels added after a model was
+placed need the model placed again to get their `Lod` entries.
 
 ### Image-based lighting (computed on the GPU at load)
 

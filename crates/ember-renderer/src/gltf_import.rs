@@ -22,6 +22,7 @@ use crate::error::RenderError;
 use crate::frame::{AlphaMode, UvTransform};
 use crate::image_data::{Rgba8Image, decode_base64, decode_rgba8_limited};
 use crate::mesh::{MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
+use crate::mesh_process::{MeshProcessing, process_scene};
 
 /// Upper bound (1 GiB) on the memory a single import may allocate: external/data-URI buffers, decoded
 /// textures and mesh data together. Imports that would exceed it fail with
@@ -235,18 +236,23 @@ pub struct GltfScene {
     pub warnings: Vec<String>,
 }
 
-/// What [`parse_gltf_with_options`] decodes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What [`parse_gltf_with_options`] decodes and how it processes the geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParseOptions {
     /// Decode texture images. CPU-only consumers (node structure, animation clips) skip
     /// this, the most expensive part of an import; materials then reference no textures.
     pub decode_textures: bool,
+    /// Normals, tangents, optimisation and generated levels of detail (see
+    /// [`crate::mesh_process`]). Generated LOD nodes are appended after the document's
+    /// nodes, so node indices of the file stay valid.
+    pub processing: MeshProcessing,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
             decode_textures: true,
+            processing: MeshProcessing::default(),
         }
     }
 }
@@ -411,7 +417,7 @@ pub(crate) fn parse_gltf_with_budget(
     let mut nodes = read_nodes(document)?;
     let mut warnings = Vec::new();
     resolve_skins_and_weights(document, &mut nodes, &meshes, &skins, &mut warnings);
-    Ok(GltfScene {
+    let mut scene = GltfScene {
         nodes,
         meshes,
         materials,
@@ -419,7 +425,9 @@ pub(crate) fn parse_gltf_with_budget(
         skins,
         animations,
         warnings,
-    })
+    };
+    process_scene(&mut scene, &options.processing);
+    Ok(scene)
 }
 
 /// Builds a [`UvTransform`] from `KHR_texture_transform` values, replacing non-finite
@@ -2164,6 +2172,7 @@ mod tests {
             &no_loader,
             ParseOptions {
                 decode_textures: false,
+                ..ParseOptions::default()
             },
         )
         .unwrap();

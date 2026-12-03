@@ -50,6 +50,8 @@ pub enum AssetKind {
     Image,
     /// HDR environment.
     Hdri,
+    /// Colour LUT (`.cube`; PNG strips are images).
+    Lut,
     /// Sound.
     Audio,
     /// Anything else.
@@ -73,6 +75,8 @@ pub fn kind_of(path: &str) -> AssetKind {
         AssetKind::Image
     } else if p.ends_with(".hdr") {
         AssetKind::Hdri
+    } else if p.ends_with(".cube") {
+        AssetKind::Lut
     } else if [".wav", ".ogg", ".mp3", ".flac"]
         .iter()
         .any(|e| p.ends_with(e))
@@ -117,6 +121,11 @@ pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
             Color32::from_rgb(0xf0, 0xcf, 0x6a),
             "Sky (HDRI)",
         ),
+        AssetKind::Lut => (
+            icons::CIRCLE_HALF,
+            Color32::from_rgb(0xd8, 0x9c, 0x6a),
+            "Colour LUT",
+        ),
         AssetKind::Audio => (
             icons::MUSIC_NOTES,
             Color32::from_rgb(0xc9, 0x9c, 0xe8),
@@ -135,7 +144,10 @@ fn open_hint(k: AssetKind) -> &'static str {
         AssetKind::Model => "Double-click or drag into the scene to place it",
         AssetKind::Hdri => "Double-click or drag into the scene to use as the sky",
         AssetKind::Audio => "Drag into the scene or onto an entity to add a sound",
-        AssetKind::Image => "Drag onto a texture slot in the inspector",
+        AssetKind::Image => {
+            "Click for its import settings · drag onto a texture slot in the inspector"
+        }
+        AssetKind::Lut => "Click to preview · drag onto Color LUT in Scene Settings",
         AssetKind::Material => "Click to edit · drag onto a mesh or a material slot",
         AssetKind::Other => "",
     }
@@ -152,7 +164,7 @@ pub fn refresh(core: &EditorCore, ui: &mut UiState, force: bool) {
             .into_iter()
             .filter(|f| !f.split('/').any(|s| s.starts_with('.')))
             .filter(|f| !is_build_output(f))
-            // A model's import settings are edited through the model (Import settings…).
+            // Import settings are edited through their model or texture.
             .filter(|f| !crate::core::is_import_settings(f))
             .collect();
         ui.assets.dirs = core
@@ -194,15 +206,22 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
             commands::drop_asset(core, ui, path, None, None)
         }
         AssetKind::Material => open_material(core, ui, path),
-        AssetKind::Image | AssetKind::Other => {
-            ui.status(format!("{path}: drag it onto a field that uses it"))
-        }
+        AssetKind::Image | AssetKind::Lut => open_image(core, ui, path),
+        AssetKind::Other => ui.status(format!("{path}: drag it onto a field that uses it")),
     }
+}
+
+/// Shows an image, HDRI or LUT in the inspector (until the entity selection changes):
+/// import settings, previews and sizes.
+pub fn open_image(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    super::texture_ui::open(core, ui, path);
+    ui.open_tab(super::state::Tab::Inspector);
 }
 
 /// Shows a material asset in the inspector (until the entity selection changes), saving
 /// pending edits of the material shown before.
 pub fn open_material(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    ui.texture_asset = None;
     super::material_ui::open_asset(core, ui, path);
     ui.open_tab(super::state::Tab::Inspector);
 }
@@ -535,7 +554,8 @@ fn thumbnail(
         // Materials, models and skies are rendered (see `previews`).
         return previews.request(core, path, super::previews::THUMBNAIL_SIZE);
     }
-    if kind_of(path) != AssetKind::Image {
+    let kind = kind_of(path);
+    if kind != AssetKind::Image && kind != AssetKind::Lut {
         return None;
     }
     if let Some(t) = thumbs.map.get(path) {
@@ -556,6 +576,18 @@ fn thumbnail(
     let tex = core.assets.read(path).ok().and_then(|bytes| {
         if bytes.len() > 64 * 1024 * 1024 {
             return None;
+        }
+        if kind == AssetKind::Lut {
+            // A LUT's thumbnail is the reference picture it grades.
+            let lut = ember_runtime::renderer::ColorLut::from_file_bytes(path, &bytes).ok()?;
+            let graded = super::texture_ui::grade(&lut, &super::texture_ui::lut_reference());
+            let size = [graded.width as usize, graded.height as usize];
+            let color = egui::ColorImage::from_rgba_unmultiplied(size, &graded.pixels);
+            return Some(u.ctx().load_texture(
+                format!("thumb:{path}"),
+                color,
+                egui::TextureOptions::LINEAR,
+            ));
         }
         let img = image::load_from_memory(&bytes).ok()?;
         let small = img.thumbnail(128, 128).to_rgba8();
@@ -593,6 +625,7 @@ fn asset_context_menu(
             AssetKind::Prefab => Some("Edit prefab"),
             AssetKind::Model => Some("Place in scene"),
             AssetKind::Hdri => Some("Use as sky"),
+            AssetKind::Image | AssetKind::Lut => Some("Show in inspector"),
             AssetKind::Audio => Some("Add to scene"),
             _ => None,
         };
@@ -692,7 +725,7 @@ fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path
         m.close();
     }
     if m.button(format!("{}  Import settings…", icons::SLIDERS_HORIZONTAL))
-        .on_hover_text("Scale and up axis applied when the model is placed")
+        .on_hover_text("Placement (scale, up axis, colliders) and geometry (normals, tangents, optimisation, levels of detail)")
         .clicked()
     {
         super::import_dialog::open_settings(core, ui, path);
@@ -795,8 +828,12 @@ fn tile_widget(
         };
     if resp.clicked() && !previewed {
         ui.assets.selected = Some(path.to_string());
-        if !is_dir && kind == AssetKind::Material {
-            open_material(core, ui, path);
+        if !is_dir {
+            match kind {
+                AssetKind::Material => open_material(core, ui, path),
+                AssetKind::Image | AssetKind::Hdri | AssetKind::Lut => open_image(core, ui, path),
+                _ => {}
+            }
         }
     }
     begin_drag(&resp, ui, path, is_dir);
@@ -873,8 +910,12 @@ fn list_row(
         };
     if resp.clicked() && !previewed {
         ui.assets.selected = Some(path.to_string());
-        if !is_dir && kind == AssetKind::Material {
-            open_material(core, ui, path);
+        if !is_dir {
+            match kind {
+                AssetKind::Material => open_material(core, ui, path),
+                AssetKind::Image | AssetKind::Hdri | AssetKind::Lut => open_image(core, ui, path),
+                _ => {}
+            }
         }
     }
     begin_drag(&resp, ui, path, is_dir);
@@ -923,6 +964,7 @@ mod tests {
         assert_eq!(kind_of("m/x.GLB"), AssetKind::Model);
         assert_eq!(kind_of("t/a.jpeg"), AssetKind::Image);
         assert_eq!(kind_of("sky.hdr"), AssetKind::Hdri);
+        assert_eq!(kind_of("grading/Warm.CUBE"), AssetKind::Lut);
         assert_eq!(kind_of("a/b.ogg"), AssetKind::Audio);
         assert_eq!(kind_of("readme.txt"), AssetKind::Other);
         assert_eq!(kind_of("m/Rust.Material.RON"), AssetKind::Material);

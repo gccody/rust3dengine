@@ -1235,8 +1235,8 @@ impl EditorCore {
             std::fs::remove_file(&full)
         }
         .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))?;
-        if meta.is_file() && is_model_path(&normalized) {
-            // The model's import settings mean nothing without it.
+        if meta.is_file() && has_import_settings(&normalized) {
+            // The asset's import settings mean nothing without it.
             remove_project_file(&self.assets, &import::settings_path(&normalized))?;
         }
         self.log.info("editor", format!("deleted {normalized}"));
@@ -1690,8 +1690,10 @@ mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path};
 mod import;
 pub use import::{
-    IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelImportSettings, UpAxis,
-    gltf_dependencies, is_import_settings, is_model_path,
+    CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,
+    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureImportSettings,
+    TextureInfo, UpAxis, gltf_dependencies, has_import_settings, is_import_settings, is_model_path,
+    is_texture_path, settings_path as import_settings_path,
 };
 mod materials;
 pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials};

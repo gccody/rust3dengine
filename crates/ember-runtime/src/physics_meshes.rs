@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ember_core::MeshSource;
-use ember_core::assets::{AssetSource, resolve_relative};
+use ember_core::assets::AssetSource;
 use ember_core::glam::Vec3;
 use ember_physics::{MeshGeometry, MeshProvider};
 use ember_renderer::MeshData;
@@ -53,14 +53,15 @@ impl AssetMeshProvider {
     }
 
     fn load_model(&self, path: &str) -> ModelGeometry {
-        let bytes = self.assets.read(path).map_err(|e| e.to_string())?;
-        let assets = &self.assets;
-        let loader = |uri: &str| -> Option<Vec<u8>> {
-            let p = resolve_relative(path, uri).ok()?;
-            assets.read(&p).ok()
-        };
-        let scene = ember_renderer::gltf_import::parse_gltf(&bytes, &loader)
-            .map_err(|e| format!("{path}: {e}"))?;
+        // The model's import settings give it the same node list as the instantiated
+        // entities (generated level-of-detail nodes reuse the original geometry here; the
+        // simplified triangles are a rendering concern).
+        let scene = crate::asset_import::parse_model(
+            self.assets.as_ref(),
+            path,
+            crate::asset_import::ModelDetail::Layout,
+        )?
+        .scene;
         Ok(scene
             .nodes
             .iter()

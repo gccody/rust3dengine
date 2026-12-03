@@ -15,7 +15,8 @@
 
 use std::collections::BTreeSet;
 
-use ember_runtime::core::assets::{AssetSource, resolve_relative};
+use ember_runtime::asset_import::{self, ModelDetail};
+use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{EulerRot, Quat, Vec3, Vec4};
 use ember_runtime::core::lookdev::{self, MATERIAL_EXTENSION};
 use ember_runtime::core::scene::SceneSettings;
@@ -190,9 +191,14 @@ fn decode_textures(
     textures
         .into_iter()
         .filter_map(|(path, srgb)| {
-            let bytes = assets.read(&path).ok()?;
-            let image = ember_runtime::renderer::image_data::decode_rgba8(&bytes).ok()?;
-            Some(DecodedAsset::Texture { path, srgb, image })
+            let (options, _) = asset_import::texture_options(assets, &path, srgb);
+            let image = asset_import::decode_texture(assets, &path, &options).ok()?;
+            Some(DecodedAsset::Texture {
+                path,
+                srgb,
+                options,
+                image,
+            })
         })
         .collect()
 }
@@ -229,13 +235,8 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
             });
         }
         PreviewKind::Model => {
-            let bytes = assets.read(&job.path).map_err(|e| e.to_string())?;
-            let loader = |uri: &str| -> Option<Vec<u8>> {
-                let p = resolve_relative(&job.path, uri).ok()?;
-                assets.read(&p).ok()
-            };
-            let scene = ember_runtime::renderer::gltf_import::parse_gltf(&bytes, &loader)
-                .map_err(|e| format!("{}: {e}", job.path))?;
+            let parsed = asset_import::parse_model(assets, &job.path, ModelDetail::Full)?;
+            let scene = parsed.scene;
             out.layout = Some(scene_layout(&scene));
             out.node_slots = scene
                 .nodes
@@ -260,6 +261,7 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
             out.decoded.push(DecodedAsset::Model {
                 path: job.path.clone(),
                 scene: Box::new(scene),
+                files: parsed.files,
             });
         }
     }

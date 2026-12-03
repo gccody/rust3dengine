@@ -33,13 +33,13 @@
 //! assets the new world does not reference are freed, so GPU memory does
 //! not grow across scene changes.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use ember_core::assets::{AssetSource, resolve_relative};
+use ember_core::assets::AssetSource;
 use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
+use ember_core::import_settings::settings_path;
 use ember_core::lookdev::{self, TextureFilter, TextureWrap};
 use ember_core::physics::render_transform;
 use ember_core::scene::{EnvironmentSettings, FogMode, SceneSettings, Tonemapping};
@@ -723,31 +723,34 @@ impl SceneRenderer {
             spent += asset.size_bytes();
             count += 1;
             match asset {
-                DecodedAsset::Texture { path, srgb, image } => {
+                DecodedAsset::Texture {
+                    path,
+                    srgb,
+                    options,
+                    image,
+                } => {
                     let key = (path.clone(), srgb);
                     if self.textures.contains_key(&key) {
                         continue;
                     }
-                    let texture = match self.renderer.create_texture_rgba8(
-                        ctx,
-                        image.width,
-                        image.height,
-                        &image.pixels,
-                        srgb,
-                    ) {
+                    let texture = match self
+                        .renderer
+                        .create_texture_image_with(ctx, image, &options)
+                    {
                         Ok(t) => Some(t),
                         Err(e) => {
                             self.errors.push(format!("{path}: {e}"));
                             None
                         }
                     };
-                    let files = file_times(assets, [path]);
+                    let settings = settings_path(&path);
+                    let files = file_times(assets, [path, settings]);
                     self.textures.insert(key, CachedTexture { texture, files });
                 }
                 DecodedAsset::Environment { path, image } => {
                     self.predecoded_environment = Some((path, image));
                 }
-                DecodedAsset::Model { path, scene } => {
+                DecodedAsset::Model { path, scene, files } => {
                     if self.models.contains_key(&path) {
                         continue;
                     }
@@ -758,7 +761,7 @@ impl SceneRenderer {
                             None
                         }
                     };
-                    let files = file_times(assets, [path.clone()]);
+                    let files = file_times(assets, files);
                     self.models.insert(path, CachedModel { model, files });
                 }
             }
@@ -814,33 +817,28 @@ impl SceneRenderer {
         if let Some(m) = self.models.get(path) {
             return m.model.clone();
         }
-        // External buffers and images are watched for changes as well.
-        let read: RefCell<Vec<String>> = RefCell::new(vec![path.to_string()]);
-        let result = assets
-            .read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                let loader = |uri: &str| -> Option<Vec<u8>> {
-                    let p = resolve_relative(path, uri).ok()?;
-                    read.borrow_mut().push(p.clone());
-                    assets.read(&p).ok()
-                };
-                self.renderer
-                    .import_gltf(ctx, &bytes, &loader)
-                    .map_err(|e| e.to_string())
-            });
-        let entry = match result {
-            Ok(m) => {
-                self.errors
-                    .extend(m.warnings.iter().map(|w| format!("{path}: {w}")));
-                Some(Arc::new(m))
+        // External buffers, images and the import settings are watched for changes as well.
+        let (entry, files) = match crate::asset_import::parse_model(
+            assets,
+            path,
+            crate::asset_import::ModelDetail::Full,
+        ) {
+            Ok(parsed) => {
+                self.errors.extend(parsed.warnings);
+                match self.renderer.import_parsed_gltf(ctx, &parsed.scene) {
+                    Ok(m) => (Some(Arc::new(m)), parsed.files),
+                    Err(e) => {
+                        self.errors.push(format!("{path}: {e}"));
+                        (None, parsed.files)
+                    }
+                }
             }
             Err(e) => {
-                self.errors.push(format!("{path}: {e}"));
-                None
+                self.errors.push(e);
+                (None, vec![path.to_string(), settings_path(path)])
             }
         };
-        let files = file_times(assets, read.into_inner());
+        let files = file_times(assets, files);
         self.models.insert(
             path.to_string(),
             CachedModel {
@@ -862,10 +860,12 @@ impl SceneRenderer {
         if let Some(t) = self.textures.get(&key) {
             return t.texture;
         }
-        let files = file_times(assets, [path.to_string()]);
+        let files = file_times(assets, [path.to_string(), settings_path(path)]);
+        let (options, problem) = crate::asset_import::texture_options(assets, path, srgb);
+        self.errors.extend(problem);
         let result = assets.read(path).map_err(|e| e.to_string()).and_then(|b| {
             self.renderer
-                .create_texture_from_bytes(ctx, &b, srgb)
+                .create_texture_from_bytes_with(ctx, &b, &options)
                 .map_err(|e| e.to_string())
         });
         let entry = match result {
@@ -1637,6 +1637,10 @@ pub struct ModelNode {
     pub has_mesh: bool,
     /// Joint node indices of the node's (valid) skin, in skin order.
     pub skin: Option<Vec<usize>>,
+    /// Local-space bounds (min, max) of the node's mesh in its rest pose, when known (CPU
+    /// parses know them, layouts of GPU-imported models do not). Used to fit generated
+    /// colliders.
+    pub bounds: Option<(Vec3, Vec3)>,
 }
 
 /// The node structure of a glTF model plus the names of its animation clips.
@@ -1676,6 +1680,7 @@ pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
                     .skin
                     .and_then(|s| model.skins.get(s))
                     .map(|s| s.joints.clone()),
+                bounds: None,
             })
             .collect(),
         animations: model.animations.iter().map(|a| a.name.clone()).collect(),
@@ -1685,20 +1690,9 @@ pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
 /// Parses a glTF/GLB asset on the CPU (no GPU needed, textures are not
 /// decoded) and returns its node structure and animation names.
 pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLayout, String> {
-    let bytes = assets.read(path).map_err(|e| e.to_string())?;
-    let loader = |uri: &str| -> Option<Vec<u8>> {
-        let p = resolve_relative(path, uri).ok()?;
-        assets.read(&p).ok()
-    };
-    let scene = ember_renderer::gltf_import::parse_gltf_with_options(
-        &bytes,
-        &loader,
-        ember_renderer::gltf_import::ParseOptions {
-            decode_textures: false,
-        },
-    )
-    .map_err(|e| format!("{path}: {e}"))?;
-    Ok(scene_layout(&scene))
+    let parsed =
+        crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
+    Ok(scene_layout(&parsed.scene))
 }
 
 /// Node structure and animation names of a parsed glTF document (CPU only; what
@@ -1724,6 +1718,16 @@ pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayo
                     .skin
                     .and_then(|s| scene.skins.get(s))
                     .map(|s| s.joints.clone()),
+                bounds: n
+                    .mesh
+                    .and_then(|m| scene.meshes.get(m))
+                    .and_then(|prims| {
+                        prims
+                            .iter()
+                            .filter_map(|p| p.mesh.aabb())
+                            .reduce(|a, b| a.union(&b))
+                    })
+                    .map(|b| (b.min, b.max)),
             })
             .collect(),
         animations: scene.animations.iter().map(|a| a.name.clone()).collect(),
@@ -2306,6 +2310,7 @@ mod tests {
             },
             has_mesh,
             skin: None,
+            bounds: None,
         };
         let nodes = ModelLayout {
             nodes: vec![node("root", None, false), node("child", Some(0), true)],
