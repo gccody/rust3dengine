@@ -138,6 +138,27 @@ pub fn decimals(speed: f64) -> usize {
     }
 }
 
+/// The most decimals (at most `wanted`) with which `v` fits a number
+/// field `width` points wide in `ui`'s button font.
+pub fn fit_decimals(ui: &Ui, v: f32, wanted: usize, width: f32) -> usize {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let room = width - 2.0 * ui.spacing().button_padding.x;
+    let mut d = wanted;
+    while d > 0 {
+        let text = format!("{v:.d$}");
+        let w = ui
+            .painter()
+            .layout_no_wrap(text, font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= room {
+            break;
+        }
+        d -= 1;
+    }
+    d
+}
+
 /// A float drag value with consistent formatting. The range limits what the user enters;
 /// a stored value outside it is shown as it is and never rewritten just by being displayed
 /// (egui would clamp it and report a change, saving an edit nobody made).
@@ -233,17 +254,37 @@ fn axis_field(
     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let _ = resp;
     ui.add_space(-4.0);
-    let d = decimals(speed);
-    changed |= ui
-        .add_sized(
-            [width, ROW_HEIGHT - 2.0],
+    changed |= narrow_drag_value(ui, v, speed, width);
+    changed
+}
+
+/// A number field `width` points wide. In a narrow panel it *shows* fewer
+/// decimals so the number fits instead of running past the panel's edge,
+/// but the value keeps its precision: while the field is typed in or
+/// dragged it uses the full decimals (egui writes the field's text back
+/// when it loses focus, and rounds drags to the decimals it uses).
+fn narrow_drag_value(ui: &mut Ui, v: &mut f32, speed: f64, width: f32) -> bool {
+    let full = decimals(speed);
+    let layout = Layout::centered_and_justified(ui.layout().main_dir());
+    ui.allocate_ui_with_layout(egui::vec2(width, ROW_HEIGHT - 2.0), layout, |u| {
+        // The id the drag value will take, to see whether it is in use.
+        let id = u.next_auto_id();
+        let in_use = u.memory(|m| m.has_focus(id)) || u.ctx().is_being_dragged(id);
+        let shown = if in_use {
+            full
+        } else {
+            fit_decimals(u, *v, full, width)
+        };
+        u.add(
             DragValue::new(v)
                 .speed(speed)
-                .fixed_decimals(d)
+                .fixed_decimals(full)
+                .custom_formatter(move |x, _| format!("{x:.shown$}"))
                 .update_while_editing(false),
         )
-        .changed();
-    changed
+    })
+    .inner
+    .changed()
 }
 
 /// An XYZ vector editor (without a label).
@@ -259,7 +300,9 @@ pub fn vec3_fields(ui: &mut Ui, v: &mut Vec3, speed: f64) -> bool {
     // Each axis is a 14 pt badge overlapping its field by 4 pt; five item
     // gaps separate the six widgets.
     let gap = ui.spacing().item_spacing.x;
-    let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(28.0, 120.0);
+    // Never wider than the room left, so the Z field cannot run past the
+    // panel's right edge.
+    let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(16.0, 120.0);
     let mut c = false;
     c |= axis_field(ui, "X", PALETTE.axis_x, &mut v.x, speed, w);
     c |= axis_field(ui, "Y", PALETTE.axis_y, &mut v.y, speed, w);
@@ -635,6 +678,107 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(checked);
+    }
+
+    #[test]
+    fn vector_fields_stay_inside_a_narrow_panel() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for width in [200.0f32, 240.0, 318.0] {
+            let mut right = 0.0f32;
+            let mut panel_right = 0.0f32;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+                egui::CentralPanel::default().show(root, |u| {
+                    u.set_max_width(width);
+                    panel_right = u.max_rect().max.x;
+                    let mut v = Vec3::new(-123.456, 7.5, -1000.25);
+                    vec3_row(u, "Collider size", &mut v, 0.01);
+                    right = u.min_rect().max.x;
+                });
+            });
+            out.textures_delta.clear();
+            assert!(
+                right <= panel_right + 0.5,
+                "{width}: {right} > {panel_right}"
+            );
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+            egui::CentralPanel::default().show(root, |u| {
+                assert_eq!(fit_decimals(u, 1.5, 3, 200.0), 3);
+                assert!(fit_decimals(u, -1000.125, 3, 34.0) < 3);
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_narrow_field_shows_fewer_decimals_but_keeps_the_value() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut v = 98765.43f32;
+        let frame = |events: Vec<egui::Event>, v: &mut f32| {
+            let mut field = egui::Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |root| {
+                egui::CentralPanel::default().show(root, |u| {
+                    field = u
+                        .horizontal(|u| narrow_drag_value(u, v, 0.01, 40.0))
+                        .response
+                        .rect;
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    texts.push(t.galley.text().to_string());
+                }
+            }
+            (texts, field)
+        };
+        let (shown, field) = frame(vec![], &mut v);
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.starts_with("98765") && !t.contains(".430")),
+            "fewer decimals shown: {shown:?}"
+        );
+        // Click into the field, then Tab away without typing.
+        let at = egui::pos2(field.min.x + 20.0, field.center().y);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(at)], &mut v);
+        frame(vec![press(true)], &mut v);
+        frame(vec![press(false)], &mut v);
+        let (editing, _) = frame(vec![], &mut v);
+        assert!(
+            editing.iter().any(|t| t.contains("98765.430")),
+            "the full value is typed in: {editing:?}"
+        );
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![tab], &mut v);
+        frame(vec![], &mut v);
+        assert!(
+            (v - 98765.43).abs() < 1e-2,
+            "the value kept its decimals: {v}"
+        );
     }
 
     #[test]

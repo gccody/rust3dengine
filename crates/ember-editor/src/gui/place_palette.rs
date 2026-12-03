@@ -9,7 +9,17 @@
 //! menu and then dragging every new piece from the middle of the view into
 //! place is what made level designers ask for a hotbar. Placement uses
 //! the same presets as the Create menus ([`super::commands`]) and the same
-//! prefab placement as RPC ([`EditorCore::place_prefab`]).
+//! prefab placement as RPC ([`EditorCore::place_prefab_in`]).
+//!
+//! Pieces arrive world-aligned (their local axes along the world's), so
+//! typed sizes stretch the axis one expects; the Rotate Placement key (`.`)
+//! turns the next pieces a quarter turn, and a preference makes them face
+//! away from the camera instead. New pieces go into the selected group or
+//! next to the selection with numbered names (see
+//! [`crate::core::placement`]).
+//!
+//! The strip has a band of its own along the bottom of the scene tab
+//! ([`strip_height`]): it never covers the bottom of the image.
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Stroke};
 use ember_runtime::core::EntityId;
@@ -20,7 +30,6 @@ use super::commands::{self, facing_yaw};
 use super::icons;
 use super::state::UiState;
 use super::theme::PALETTE;
-use super::viewport::overlay_frame;
 use super::widgets;
 use crate::camera::{screen_ray, world_to_screen};
 use crate::core::EditorCore;
@@ -69,24 +78,77 @@ pub enum PaletteItem {
     Prefab(String),
 }
 
-/// Gap between the strip's bottom edge and the bottom of the scene view.
-const STRIP_GAP: f32 = 44.0;
-/// Height reserved for the strip itself (one row of icon buttons).
-const STRIP_HEIGHT: f32 = 36.0;
+/// Height of the band the strip takes below the image (one row of icon
+/// buttons and its frame).
+pub const STRIP_HEIGHT: f32 = 34.0;
 
-/// How far above the bottom of the scene view other bottom-anchored
-/// overlays (the statistics box) must sit so they do not hide the strip.
-pub fn bottom_clearance(palette_open: bool) -> f32 {
-    if palette_open {
-        STRIP_GAP + STRIP_HEIGHT + 6.0
+/// Height the scene tab gives the strip below the image: [`STRIP_HEIGHT`]
+/// while it is shown (open, not playing), else nothing.
+pub fn strip_height(palette_open: bool, playing: bool) -> f32 {
+    if palette_open && !playing {
+        STRIP_HEIGHT
     } else {
-        8.0
+        0.0
     }
+}
+
+/// How far above the bottom of the image other bottom-anchored overlays
+/// (the statistics box) sit. The strip has its own band below the image,
+/// so it never needs more than a margin.
+pub fn bottom_clearance(_palette_open: bool) -> f32 {
+    8.0
+}
+
+/// The yaw new pieces get: the Rotate Placement turns
+/// ([`super::view_tools::ViewToolsState::place_yaw`]), added to the
+/// camera-facing yaw when the "face the camera" preference is on (else
+/// world-aligned). Radians, canonical in (-π, π].
+pub fn placement_yaw(core: &EditorCore, ui: &UiState) -> f32 {
+    let base = if ui.prefs.place_facing_camera {
+        facing_yaw(&core.editor_camera)
+    } else {
+        0.0
+    };
+    canonical_yaw(base + ui.view_tools.place_yaw)
+}
+
+/// `yaw` wrapped into (-π, π], with quarter turns made exact.
+pub fn canonical_yaw(yaw: f32) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    if !yaw.is_finite() {
+        return 0.0;
+    }
+    let mut y = yaw.rem_euclid(TAU);
+    if y > PI {
+        y -= TAU;
+    }
+    let quarter = y / FRAC_PI_2;
+    if (quarter - quarter.round()).abs() < 1e-4 {
+        y = quarter.round() * FRAC_PI_2;
+    }
+    if y <= -PI + 1e-4 {
+        PI
+    } else if y == 0.0 {
+        0.0
+    } else {
+        y
+    }
+}
+
+/// Turns the pieces placed next by a quarter turn about +Y.
+pub fn rotate_placement(ui: &mut UiState) {
+    ui.view_tools.place_yaw = canonical_yaw(ui.view_tools.place_yaw + std::f32::consts::FRAC_PI_2);
+    ui.status(format!(
+        "Placed pieces turn {:.0}°",
+        ui.view_tools.place_yaw.to_degrees().rem_euclid(360.0)
+    ));
 }
 
 /// The presets on the strip: (name, icon, footprint X × Z in metres).
 pub const PIECES: &[(&str, &str, [f32; 2])] = &[
     ("Wall", icons::SQUARE, [4.0, 0.25]),
+    ("Wall with Door", icons::HOUSE, [4.0, 0.2]),
+    ("Wall with Window", icons::FRAME_CORNERS, [4.0, 0.2]),
     ("Platform", icons::SQUARES_FOUR, [4.0, 4.0]),
     ("Ramp", icons::TRIANGLE, [2.0, 4.0]),
     ("Stairs", icons::STACK, [2.0, 2.4]),
@@ -163,14 +225,17 @@ pub fn placement_under(
     let hit = placement_at(core, cam, viewport, cursor, placement_snap(ui))?;
     Some(Placement {
         ground: hit.point,
-        yaw: facing_yaw(&core.editor_camera),
+        yaw: placement_yaw(core, ui),
         normal: hit.normal,
     })
 }
 
-/// Places `item` on `hit`: presets stand on the point facing away from the
-/// camera, prefabs rest on the surface. Selects and returns the new object
-/// (one undo step); errors go to the status bar.
+/// Places `item` on `hit`: presets stand on the point world-aligned (see
+/// [`placement_yaw`]), prefabs rest on the surface turned by the placement
+/// turns. The new object goes into the selected group or next to the
+/// selection ([`EditorCore::placement_nest`]) under a numbered name.
+/// Selects, reveals and returns it (one undo step); errors go to the
+/// status bar.
 pub fn place(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -181,17 +246,20 @@ pub fn place(
         ui.status("Stop the game to place objects");
         return None;
     }
+    let nest = core.placement_nest();
+    let yaw = placement_yaw(core, ui);
     let id = match item {
         PaletteItem::Preset(name) => {
             let at = Placement {
                 ground: hit.point,
-                yaw: facing_yaw(&core.editor_camera),
+                yaw,
                 normal: hit.normal,
             };
-            commands::create_preset_at(core, ui, name, None, Some(at))?
+            commands::create_preset_nested(core, ui, name, None, Some(at), Some(nest))?
         }
         PaletteItem::Prefab(path) => {
-            let r = core.place_prefab(path, hit.point, hit.normal);
+            let r =
+                core.place_prefab_in(path, hit.point, hit.normal, ui.view_tools.place_yaw, nest);
             let id = ui.report(r, |_| format!("Placed {}", commands::file_title(path)))?;
             core.selection.set(Some(id));
             super::hierarchy::reveal(core.active_world(), ui, id);
@@ -307,19 +375,17 @@ pub fn draw_ghost(
                 }
                 .up()
             };
-            (
-                hit.point,
-                item.footprint(),
-                facing_yaw(&core.editor_camera),
-                n,
-            )
+            (hit.point, item.footprint(), placement_yaw(core, ui), n)
         }
         PaletteItem::Prefab(path) => {
-            // Prefabs keep their own orientation: their real extent, flat.
+            // Prefabs keep their own orientation (turned by the placement
+            // turns): their real extent, flat.
             let (lo, hi) = prefab_extent_cached(core, ui, path);
             let c = (lo + hi) * 0.5;
             let size = Vec2::new(hi.x - lo.x, hi.z - lo.z).max(Vec2::splat(0.2));
-            (hit.point + Vec3::new(c.x, 0.0, c.z), size, 0.0, Vec3::Y)
+            let yaw = ui.view_tools.place_yaw;
+            let offset = Quat::from_rotation_y(yaw) * Vec3::new(c.x, 0.0, c.z);
+            (hit.point + offset, size, yaw, Vec3::Y)
         }
     };
     let corners = footprint_corners(center + normal * 0.01, size, yaw, normal);
@@ -391,78 +457,119 @@ fn prefab_extent_cached(core: &mut EditorCore, ui: &UiState, path: &str) -> (Vec
     e
 }
 
-/// The strip along the bottom of the scene view.
-pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
-    if !ui.view_tools.palette_open || core.is_playing() {
+/// The strip in its band `band` below the scene image (see
+/// [`strip_height`]); it scrolls sideways when the view is narrower than
+/// the strip.
+pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, band: Rect) {
+    if !ui.view_tools.palette_open || core.is_playing() || band.height() < 1.0 {
         return;
     }
     super::assets::refresh(core, ui, false);
     let prefabs = prefabs(&ui.assets.files);
-    egui::Area::new(egui::Id::unique("placement_palette"))
+    let id = egui::Id::unique("placement_palette");
+    // An area's first frame only measures it (drawn invisibly): draw again
+    // at once so the strip appears without waiting for the next input.
+    let layer = egui::LayerId::new(egui::Order::Middle, id);
+    if !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+        ctx.request_repaint();
+    }
+    let area = egui::Area::new(id)
         .order(egui::Order::Middle)
-        .pivot(Align2::CENTER_BOTTOM)
-        .fixed_pos(egui::pos2(rect.center().x, rect.max.y - STRIP_GAP))
-        .constrain_to(rect)
+        .fixed_pos(band.min)
+        .constrain_to(band)
         .show(ctx, |a| {
-            overlay_frame().show(a, |a| {
-                a.horizontal(|a| {
-                    a.label(RichText::new("Place").small().color(PALETTE.text_dim));
-                    for (name, icon, _) in PIECES {
-                        let item = PaletteItem::Preset(name);
-                        let on = ui.view_tools.placing.as_ref() == Some(&item);
-                        let tip = place_tip(a.ctx(), name);
-                        if widgets::icon_toggle(a, on, icon, &tip).clicked() {
-                            arm(ui, if on { None } else { Some(item) });
-                        }
-                    }
-                    a.separator();
-                    let armed_prefab = match &ui.view_tools.placing {
-                        Some(PaletteItem::Prefab(p)) => Some(commands::file_title(p)),
-                        _ => None,
-                    };
-                    let title = match &armed_prefab {
-                        Some(t) => format!("{}  {t}", icons::PACKAGE),
-                        None => format!("{}  Prefabs", icons::PACKAGE),
-                    };
-                    a.menu_button(title, |m| {
-                        if prefabs.is_empty() {
-                            m.label(
-                                RichText::new(
-                                    "No prefabs yet: right-click an object → Create Prefab",
-                                )
-                                .color(PALETTE.text_dim),
-                            );
-                        }
-                        for path in &prefabs {
-                            let item = PaletteItem::Prefab(path.clone());
+            a.set_clip_rect(band);
+            a.set_max_size(band.size());
+            egui::ScrollArea::horizontal()
+                .max_width(band.width())
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(a, |a| {
+                    a.set_min_height(band.height());
+                    a.horizontal_centered(|a| {
+                        a.add_space(6.0);
+                        a.label(RichText::new("Place").small().color(PALETTE.text_dim));
+                        for (name, icon, _) in PIECES {
+                            let item = PaletteItem::Preset(name);
                             let on = ui.view_tools.placing.as_ref() == Some(&item);
-                            if m.add(egui::Button::new(commands::file_title(path)).selected(on))
-                                .on_hover_text(path)
-                                .clicked()
-                            {
-                                arm(ui, Some(item));
-                                m.close();
+                            let tip = place_tip(a.ctx(), name);
+                            if widgets::icon_toggle(a, on, icon, &tip).clicked() {
+                                arm(ui, if on { None } else { Some(item) });
                             }
                         }
-                    });
-                    a.separator();
-                    let mut snapped = !ui.view_tools.palette_free;
-                    if a.checkbox(&mut snapped, "Grid")
-                        .on_hover_text(format!(
-                            "Round placements to the move snap step ({} m)",
-                            ui.prefs.snap_translate
-                        ))
+                        a.separator();
+                        let armed_prefab = match &ui.view_tools.placing {
+                            Some(PaletteItem::Prefab(p)) => Some(commands::file_title(p)),
+                            _ => None,
+                        };
+                        let title = match &armed_prefab {
+                            Some(t) => format!("{}  {t}", icons::PACKAGE),
+                            None => format!("{}  Prefabs", icons::PACKAGE),
+                        };
+                        a.menu_button(title, |m| {
+                            if prefabs.is_empty() {
+                                m.label(
+                                    RichText::new(
+                                        "No prefabs yet: right-click an object → Create Prefab",
+                                    )
+                                    .color(PALETTE.text_dim),
+                                );
+                            }
+                            for path in &prefabs {
+                                let item = PaletteItem::Prefab(path.clone());
+                                let on = ui.view_tools.placing.as_ref() == Some(&item);
+                                if m.add(egui::Button::new(commands::file_title(path)).selected(on))
+                                    .on_hover_text(path)
+                                    .clicked()
+                                {
+                                    arm(ui, Some(item));
+                                    m.close();
+                                }
+                            }
+                        });
+                        a.separator();
+                        let mut snapped = !ui.view_tools.palette_free;
+                        if a.checkbox(&mut snapped, "Grid")
+                            .on_hover_text(format!(
+                                "Round placements to the move snap step ({} m)",
+                                ui.prefs.snap_translate
+                            ))
+                            .changed()
+                        {
+                            ui.view_tools.palette_free = !snapped;
+                        }
+                        a.separator();
+                        let turn = ui.view_tools.place_yaw.to_degrees().rem_euclid(360.0);
+                        let rotate_tip =
+                            commands::Command::View(super::view_tools::ViewCmd::PlaceRotate)
+                                .tip(a.ctx(), "Turn the pieces placed next a quarter turn");
+                        if a.add(egui::Button::new(format!(
+                            "{}  {turn:.0}°",
+                            icons::ARROWS_CLOCKWISE
+                        )))
+                        .on_hover_text(rotate_tip)
+                        .clicked()
+                        {
+                            rotate_placement(ui);
+                        }
+                        let mut facing = ui.prefs.place_facing_camera;
+                        if a.checkbox(&mut facing, "Face camera")
+                        .on_hover_text(
+                            "Off: pieces arrive world-aligned (stairs and ramps rise along +Z). \
+                             On: they rise away from the camera.",
+                        )
                         .changed()
                     {
-                        ui.view_tools.palette_free = !snapped;
+                        ui.prefs.place_facing_camera = facing;
+                        ui.prefs_dirty = true;
                     }
-                    if widgets::icon_toggle(a, false, icons::X, "Close the palette").clicked() {
-                        ui.view_tools.palette_open = false;
-                        ui.view_tools.placing = None;
-                    }
+                        if widgets::icon_toggle(a, false, icons::X, "Close the palette").clicked() {
+                            ui.view_tools.palette_open = false;
+                            ui.view_tools.placing = None;
+                        }
+                    });
                 });
-            });
         });
+    super::focus::record_scene_overlay(ui, area.response.layer_id);
 }
 
 /// Arms (or with `None` disarms) a piece; the ruler ends while placing.
@@ -516,9 +623,38 @@ mod tests {
     }
 
     #[test]
-    fn overlays_clear_the_open_strip() {
+    fn the_strip_has_its_own_band() {
+        // Bottom overlays need no room for the strip: it sits below the image.
         assert_eq!(bottom_clearance(false), 8.0);
-        assert!(bottom_clearance(true) >= STRIP_GAP + STRIP_HEIGHT);
+        assert_eq!(bottom_clearance(true), 8.0);
+        assert_eq!(strip_height(true, false), STRIP_HEIGHT);
+        assert_eq!(strip_height(false, false), 0.0);
+        assert_eq!(strip_height(true, true), 0.0, "hidden while playing");
+    }
+
+    #[test]
+    fn placement_yaw_is_world_aligned_and_turns_in_quarters() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let (_d, core) = project();
+        let mut ui = UiState::default();
+        assert_eq!(placement_yaw(&core, &ui), 0.0, "world-aligned by default");
+        rotate_placement(&mut ui);
+        assert_eq!(placement_yaw(&core, &ui), FRAC_PI_2);
+        rotate_placement(&mut ui);
+        assert_eq!(placement_yaw(&core, &ui), PI);
+        rotate_placement(&mut ui);
+        assert_eq!(placement_yaw(&core, &ui), -FRAC_PI_2);
+        rotate_placement(&mut ui);
+        assert_eq!(placement_yaw(&core, &ui), 0.0, "four turns come back");
+        ui.prefs.place_facing_camera = true;
+        assert_eq!(
+            placement_yaw(&core, &ui),
+            facing_yaw(&core.editor_camera),
+            "the preference turns pieces away from the camera"
+        );
+        assert_eq!(canonical_yaw(f32::NAN), 0.0);
+        assert_eq!(canonical_yaw(-PI), PI);
+        assert_eq!(canonical_yaw(5.0 * FRAC_PI_2), FRAC_PI_2);
     }
 
     #[test]
@@ -571,7 +707,8 @@ mod tests {
             "unit cube resting on the point"
         );
         assert_eq!(ui.view_tools.last_placed, Some(PaletteItem::Preset("Cube")));
-        // A ramp stands on the point and rises away from the camera.
+        // A ramp stands on the point world-aligned, whatever the view.
+        core.editor_camera.set_view(2.1, 0.5);
         let ramp = place(
             &mut core,
             &mut ui,
@@ -581,7 +718,32 @@ mod tests {
         .unwrap();
         let t = core.world.global_transform(ramp).to_transform();
         assert_eq!(t.translation, Vec3::new(5.0, 0.0, 5.0));
-        let up_slope = t.rotation * Vec3::Z;
+        assert!(
+            t.rotation.abs_diff_eq(Quat::IDENTITY, 1e-5),
+            "world-aligned"
+        );
+        // `.` turns the next piece a quarter; "Face camera" turns it to
+        // rise away from the viewer.
+        rotate_placement(&mut ui);
+        let turned = place(
+            &mut core,
+            &mut ui,
+            &PaletteItem::Preset("Ramp"),
+            &ground_hit(Vec3::new(8.0, 0.0, 5.0)),
+        )
+        .unwrap();
+        let r = core.world.global_transform(turned).to_transform().rotation;
+        assert!((r * Vec3::Z).abs_diff_eq(Vec3::X, 1e-4), "a quarter turn");
+        ui.view_tools.place_yaw = 0.0;
+        ui.prefs.place_facing_camera = true;
+        let facing = place(
+            &mut core,
+            &mut ui,
+            &PaletteItem::Preset("Ramp"),
+            &ground_hit(Vec3::new(11.0, 0.0, 5.0)),
+        )
+        .unwrap();
+        let up_slope = core.world.global_transform(facing).to_transform().rotation * Vec3::Z;
         let fwd = core.editor_camera.forward();
         assert!(
             up_slope.dot(Vec3::new(fwd.x, 0.0, fwd.z)) > 0.0,

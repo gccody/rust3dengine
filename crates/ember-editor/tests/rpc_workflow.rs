@@ -1445,6 +1445,21 @@ fn agent_blocks_out_a_level_with_snapping_and_arrays() {
             .unwrap();
         let made = call(&mut c, "entity.get", json!({"id": made}));
         assert_eq!(made["children"].as_array().map(Vec::len), Some(3));
+        // A wall with a window: wall either side, lintel and sill.
+        let wall = call(
+            &mut c,
+            "level.blockout_create",
+            json!({"blockout": {"shape": {"Wall": {"length": 5.0, "height": 3.0, "thickness": 0.25, "opening_width": 1.5, "opening_height": 1.2, "sill": 0.9, "offset": 1.0}}}, "position": [0.0, 0.0, -8.0]}),
+        );
+        assert_eq!(wall["parts"].as_array().unwrap().len(), 4);
+        let blocked = c
+            .call(
+                "level.blockout_create",
+                json!({"blockout": {"shape": {"Wall": {"length": 2.0, "height": 3.0, "thickness": 0.25, "opening_width": 1.5, "opening_height": 1.2, "sill": 0.9, "offset": 1.0}}}}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(blocked.code, codes::INVALID_PARAMS, "the window sticks out");
     });
 }
 

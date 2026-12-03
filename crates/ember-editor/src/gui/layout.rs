@@ -128,6 +128,12 @@ impl TabViewer for Tabs<'_> {
         !matches!(tab, Tab::Scene)
     }
 
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if response.double_clicked() {
+            self.ui.maximize_request = Some(tab.clone());
+        }
+    }
+
     fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
         if let Tab::Script(p) = tab {
             if u.button(format!("{}  Save", icons::FLOPPY_DISK)).clicked() {
@@ -345,10 +351,13 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.menu_button(format!("{}  Arrange", icons::ARROWS_LEFT_RIGHT), |m| {
                 for c in [
                     Command::DropToFloor,
+                    Command::AlignToSurface,
+                    Command::SnapToGrid,
                     Command::AlignX,
                     Command::AlignY,
                     Command::AlignZ,
                     Command::DistributeX,
+                    Command::DistributeY,
                     Command::DistributeZ,
                 ] {
                     commands::menu_item(m, c, core, ui);
@@ -399,7 +408,10 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             m.separator();
             commands::menu_item(m, Command::ToggleMaximize, core, ui);
-            commands::menu_item(m, Command::ResetLayout, core, ui);
+            m.menu_button(format!("{}  Layout", icons::SQUARES_FOUR), |m| {
+                commands::menu_item(m, Command::ResetLayout, core, ui);
+                commands::menu_item(m, Command::CompactLayout, core, ui);
+            });
             commands::menu_item(m, Command::Palette, core, ui);
         });
         m.menu_button("Play", |m| {
@@ -412,6 +424,11 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            m.checkbox(&mut ui.view.follow_player, "Editor camera follows the player")
+                .on_hover_text(
+                    "While playing, show the editor's camera riding along with the player \
+                     (orbit and zoom freely) instead of the game camera",
+                );
             m.separator();
             for c in [
                 Command::DebugContinue,
@@ -601,7 +618,7 @@ pub fn status_hint(ctx: &egui::Context, core: &EditorCore, ui: &UiState) -> Stri
         };
         join(vec![
             Some(format!(
-                "Right-drag: look + WASD fly · {middle} · Wheel: zoom"
+                "Right-drag: look + WASD fly (wheel: fly speed) · {middle} · Wheel: zoom"
             )),
             key(Command::Frame).map(|k| format!("{k}: frame")),
             (tools.len() == 3).then(|| format!("{}: move/rotate/scale", tools.join("/"))),
@@ -705,6 +722,7 @@ fn toasts(ctx: &egui::Context, ui: &mut UiState) {
 pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Thumbnails) {
     let ctx = root.ctx().clone();
     ui.screen = ctx.content_rect().size();
+    super::layouts::auto_choose(ui);
     // Every menu, tooltip and shortcut reads the user's keymap.
     let keymap = ui.keymap.get(&ui.prefs.keymap);
     super::keymap::install(&ctx, keymap);
@@ -713,6 +731,8 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     debugger::frame_update(core, ui);
     // Keys still held for the game never reach the editor's widgets.
     super::input_guard::begin_frame(&ctx, &mut ui.input_guard, ui.game_input);
+    super::play_follow::update(core, ui);
+    super::modal_transform::frame_check(core, ui);
     // Keep the project file list fresh even when the Assets tab is hidden
     // (pickers and the palette use it).
     assets::refresh(core, ui, false);
@@ -778,6 +798,10 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     ui.dock = dock;
     super::focus::end_dock(ui);
     ui.apply_tab_requests();
+    // A double-clicked tab title maximizes its panel (or restores).
+    if let Some(tab) = ui.maximize_request.take() {
+        ui.toggle_maximize_tab(tab);
+    }
 
     assets::drag_preview(&ctx, ui);
     // Releasing a dragged asset anywhere ends the drag.

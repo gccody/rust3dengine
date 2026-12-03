@@ -38,16 +38,22 @@ pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod keymap;
 pub mod keymap_ui;
+#[cfg(test)]
+mod laptop_tests;
 pub mod launcher;
 pub mod layout;
+pub mod layouts;
 pub mod level_tools;
 pub mod light_units;
 #[cfg(test)]
 mod lookdev_tests;
 pub mod material_ui;
+pub mod mini_inspector;
+pub mod modal_transform;
 pub mod nav_tools;
 pub mod palette;
 pub mod place_palette;
+pub mod play_follow;
 pub mod prefab_ui;
 pub mod previews;
 pub mod prop_rows;
@@ -68,6 +74,7 @@ pub mod theme;
 mod tutorial_tests;
 pub mod ui_preview;
 pub mod ui_tools;
+pub mod view_menu;
 pub mod view_tools;
 pub mod viewport;
 pub mod widgets;
@@ -1135,7 +1142,9 @@ impl App {
                 ),
                 None => (&self.core.world, &self.core.settings, &[][..]),
             };
-            let game_view = self.core.is_playing() && self.ui.view.game_camera;
+            let game_view = play_follow::through_game_camera(&self.core, &self.ui);
+            // The game's HUD is also drawn over the view that follows the player.
+            let hud = play_follow::game_owns_view(&self.core, &self.ui);
             let camera = if game_view {
                 game_camera(world)
             } else {
@@ -1143,7 +1152,7 @@ impl App {
             };
             // HUD commands are in logical pixels; scale them to the view.
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
-                match (&self.core.play, game_view) {
+                match (&self.core.play, hud) {
                     (Some(p), true) => std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
                         p.sim.hud_commands(),
                         p.sim.state.screen_size,
@@ -1448,7 +1457,13 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         // Only accept layouts that still contain the scene view.
         if layout.iter_all_tabs().any(|(_, t)| *t == state::Tab::Scene) {
             ui.dock = layout;
+        } else {
+            ui.layout_auto = true;
         }
+    } else {
+        // First time on this project: the first frame picks the layout
+        // for the screen (compact on a laptop).
+        ui.layout_auto = true;
     }
     if let Some(c) = session.camera {
         core.editor_camera.set_from_array(c);

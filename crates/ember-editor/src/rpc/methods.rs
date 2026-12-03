@@ -287,12 +287,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "prefab.info",
         params: "id: int",
-        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities).",
+        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities; `overrides` counts what the inspector shows, see prefab.overrides).",
     },
     MethodDoc {
         name: "prefab.overrides",
-        params: "id: int",
-        doc: "Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified|added|removed|entity_removed|entity_added), fields}].",
+        params: "id: int, all?: bool",
+        doc: "Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified|added|removed|entity_removed|entity_added), fields}]. Like the inspector, it leaves out what placing an instance changes (the root's translation and rotation, the numbered name `Crate (2)` it gets when the prefab's root name is taken); `all: true` lists every override, those included.",
     },
     MethodDoc {
         name: "prefab.apply",
@@ -1318,7 +1318,11 @@ pub fn dispatch(
                     let overrides = if core.is_playing() {
                         Value::Null
                     } else {
-                        json!(core.prefab_overrides(id).map_err(from_editor)?.len())
+                        json!(
+                            core.prefab_visible_overrides(id)
+                                .map_err(from_editor)?
+                                .len()
+                        )
                     };
                     Ok(json!({
                         "linked": true,
@@ -1333,7 +1337,12 @@ pub fn dispatch(
         }
         "prefab.overrides" => {
             let id = req_id(p, "id")?;
-            let list = core.prefab_overrides(id).map_err(from_editor)?;
+            let list = if opt_bool(p, "all")?.unwrap_or(false) {
+                core.prefab_overrides(id)
+            } else {
+                core.prefab_visible_overrides(id)
+            }
+            .map_err(from_editor)?;
             serde_json::to_value(list).map_err(|e| RpcError::app(e.to_string()))
         }
         "prefab.apply" | "prefab.revert" => {

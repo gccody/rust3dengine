@@ -13,10 +13,13 @@ use ember_runtime::core::{
 use ember_runtime::core::assets::AssetSource;
 
 use super::icons;
+use super::modal_transform::{self, ModalKind};
 use super::place_palette::Placement;
 use super::state::{Action, Dialog, PendingAction, Tab, UiState};
 use super::view_tools::ViewCmd;
 use crate::camera::AxisView;
+use crate::core::arrange::Arrange;
+use crate::core::placement::{Nest, apply_nest};
 use crate::core::{EditorCore, EditorError};
 use crate::gizmo::{GizmoMode, GizmoSpace};
 
@@ -79,10 +82,16 @@ pub enum Command {
     AlignZ,
     /// Distribute selection evenly along X.
     DistributeX,
+    /// Distribute selection evenly along Y.
+    DistributeY,
     /// Distribute selection evenly along Z.
     DistributeZ,
     /// Drop the selection onto the surface below.
     DropToFloor,
+    /// Round the selection's origins (pivots) to the move snap grid.
+    SnapToGrid,
+    /// Rest the selection on the surface below it, turned to its slope.
+    AlignToSurface,
     /// Start playing with the player placed at the camera's view.
     PlayFromHere,
     /// Maximize / restore the scene view.
@@ -103,6 +112,12 @@ pub enum Command {
     ToolScale,
     /// Resize (bounding-box faces) gizmo.
     ToolResize,
+    /// Modal move: follow the mouse, X/Y/Z lock, type a distance.
+    ModalMove,
+    /// Modal rotate: turn with the mouse, X/Y/Z lock, type degrees.
+    ModalRotate,
+    /// Modal scale: scale with the mouse, X/Y/Z lock, type a factor.
+    ModalScale,
     /// Toggle world/local space.
     ToggleSpace,
     /// Toggle snapping.
@@ -119,6 +134,8 @@ pub enum Command {
     Palette,
     /// Reset the dock layout.
     ResetLayout,
+    /// Switch to the compact (laptop) layout.
+    CompactLayout,
     /// Preferences window.
     Preferences,
     /// Shortcut list.
@@ -220,8 +237,11 @@ impl Command {
         Command::AlignY,
         Command::AlignZ,
         Command::DistributeX,
+        Command::DistributeY,
         Command::DistributeZ,
         Command::DropToFloor,
+        Command::SnapToGrid,
+        Command::AlignToSurface,
         Command::DebugContinue,
         Command::DebugStepOver,
         Command::DebugStepInto,
@@ -238,6 +258,9 @@ impl Command {
         Command::ToolRotate,
         Command::ToolScale,
         Command::ToolResize,
+        Command::ModalMove,
+        Command::ModalRotate,
+        Command::ModalScale,
         Command::ToggleSpace,
         Command::ToggleSnap,
         Command::SnapStepHalve,
@@ -277,6 +300,7 @@ impl Command {
         Command::View(ViewCmd::GridUp),
         Command::View(ViewCmd::GridDown),
         Command::View(ViewCmd::GridToSelection),
+        Command::View(ViewCmd::PlaceRotate),
         Command::ToggleStats,
         Command::ToggleGameUi,
         Command::ToggleNavMesh,
@@ -299,6 +323,7 @@ impl Command {
         Command::FindUsages,
         Command::CloseTab,
         Command::ResetLayout,
+        Command::CompactLayout,
         Command::Preferences,
         Command::Shortcuts,
         Command::GettingStarted,
@@ -337,8 +362,11 @@ impl Command {
             Command::AlignY => "Align Y to Active",
             Command::AlignZ => "Align Z to Active",
             Command::DistributeX => "Distribute Along X",
+            Command::DistributeY => "Distribute Along Y",
             Command::DistributeZ => "Distribute Along Z",
             Command::DropToFloor => "Drop to Floor",
+            Command::SnapToGrid => "Snap Pivot to Grid",
+            Command::AlignToSurface => "Align Bottom to Surface",
             Command::PlayFromHere => "Play From Here",
             Command::ToggleMaximize => "Maximize Scene View",
             Command::PlayToggle => "Play / Stop",
@@ -349,6 +377,9 @@ impl Command {
             Command::ToolRotate => "Rotate Tool",
             Command::ToolScale => "Scale Tool",
             Command::ToolResize => "Resize Tool (drag faces)",
+            Command::ModalMove => "Grab (Move with the Mouse)",
+            Command::ModalRotate => "Rotate with the Mouse",
+            Command::ModalScale => "Scale with the Mouse",
             Command::ToggleSpace => "Toggle Local / World Space",
             Command::ToggleSnap => "Toggle Snapping",
             Command::SnapStepHalve => "Halve Snap Step",
@@ -356,7 +387,8 @@ impl Command {
             Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
-            Command::ResetLayout => "Reset Layout",
+            Command::ResetLayout => "Default Layout",
+            Command::CompactLayout => "Compact Layout (Laptop)",
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
             Command::ToggleGrid => "Toggle Grid",
@@ -418,8 +450,10 @@ impl Command {
             Command::Frame => icons::FRAME_CORNERS,
             Command::Group => icons::FOLDER_SIMPLE,
             Command::AlignX | Command::AlignY | Command::AlignZ => icons::ARROWS_LEFT_RIGHT,
-            Command::DistributeX | Command::DistributeZ => icons::DOTS_THREE,
+            Command::DistributeX | Command::DistributeY | Command::DistributeZ => icons::DOTS_THREE,
             Command::DropToFloor => icons::DOWNLOAD_SIMPLE,
+            Command::SnapToGrid => icons::GRID_FOUR,
+            Command::AlignToSurface => icons::STACK_SIMPLE,
             Command::PlayFromHere => icons::PERSON_SIMPLE_RUN,
             Command::ToggleMaximize => icons::CORNERS_OUT,
             Command::PlayToggle => icons::PLAY,
@@ -430,12 +464,16 @@ impl Command {
             Command::ToolRotate => icons::ARROWS_CLOCKWISE,
             Command::ToolScale => icons::CORNERS_OUT,
             Command::ToolResize => icons::BOUNDING_BOX,
+            Command::ModalMove => icons::HAND_GRABBING,
+            Command::ModalRotate => icons::ARROWS_CLOCKWISE,
+            Command::ModalScale => icons::CORNERS_OUT,
             Command::ToggleSpace => icons::GLOBE,
             Command::ToggleSnap | Command::SnapStepHalve | Command::SnapStepDouble => icons::MAGNET,
             Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
             Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
+            Command::CompactLayout => icons::FRAME_CORNERS,
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
             Command::ToggleGrid => icons::GRID_FOUR,
@@ -511,6 +549,9 @@ impl Command {
             Command::ToolRotate => k(n, Key::E),
             Command::ToolScale => k(n, Key::R),
             Command::ToolResize => k(n, Key::T),
+            Command::ModalMove => k(n, Key::G),
+            Command::ModalRotate => k(Modifiers::SHIFT, Key::E),
+            Command::ModalScale => k(Modifiers::SHIFT, Key::R),
             Command::ToggleSpace => k(n, Key::X),
             Command::Palette => k(c, Key::K),
             Command::DebugContinue => k(n, Key::F5),
@@ -545,6 +586,7 @@ impl Command {
                 Key::Z,
             )],
             Command::Palette => &[(Modifiers::NONE, Key::F1)],
+            Command::ModalMove => &[(Modifiers::SHIFT, Key::W)],
             Command::Delete => &[(Modifiers::NONE, Key::Backspace)],
             _ => &[],
         }
@@ -599,12 +641,18 @@ impl Command {
             | Command::AlignY
             | Command::AlignZ
             | Command::DistributeX
+            | Command::DistributeY
             | Command::DistributeZ
             | Command::DropToFloor
+            | Command::SnapToGrid
+            | Command::AlignToSurface
             | Command::ToolMove
             | Command::ToolRotate
             | Command::ToolScale
             | Command::ToolResize
+            | Command::ModalMove
+            | Command::ModalRotate
+            | Command::ModalScale
             | Command::ToggleSpace
             | Command::ToggleSnap
             | Command::SnapStepHalve
@@ -636,8 +684,14 @@ impl Command {
                 | Command::AlignY
                 | Command::AlignZ
                 | Command::DistributeX
+                | Command::DistributeY
                 | Command::DistributeZ
                 | Command::DropToFloor
+                | Command::SnapToGrid
+                | Command::AlignToSurface
+                | Command::ModalMove
+                | Command::ModalRotate
+                | Command::ModalScale
                 | Command::PlayToggle
                 | Command::PlayFromHere
                 | Command::View(ViewCmd::PlaceActive)
@@ -672,11 +726,19 @@ impl Command {
             | Command::Duplicate
             | Command::Delete
             | Command::Frame => has_sel,
-            Command::Group | Command::DropToFloor | Command::DuplicateArray => has_sel && !playing,
+            Command::Group
+            | Command::DropToFloor
+            | Command::DuplicateArray
+            | Command::SnapToGrid
+            | Command::AlignToSurface
+            | Command::ModalMove
+            | Command::ModalRotate
+            | Command::ModalScale => has_sel && !playing,
             Command::AlignX
             | Command::AlignY
             | Command::AlignZ
             | Command::DistributeX
+            | Command::DistributeY
             | Command::DistributeZ => core.selection.len() > 1 && !playing,
             Command::Rename => core.selection.len() == 1,
             Command::ToggleVisibility => !playing && has_sel,
@@ -790,12 +852,18 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToggleVisibility => toggle_visibility(core, ui),
         Command::Frame => ui.actions.push(Action::FrameSelection),
         Command::Group => group_selection(core, ui),
-        Command::AlignX => align_selection(core, ui, Align::X),
-        Command::AlignY => align_selection(core, ui, Align::Y),
-        Command::AlignZ => align_selection(core, ui, Align::Z),
-        Command::DistributeX => align_selection(core, ui, Align::DistributeX),
-        Command::DistributeZ => align_selection(core, ui, Align::DistributeZ),
+        Command::AlignX => align_selection(core, ui, Arrange::Align(0)),
+        Command::AlignY => align_selection(core, ui, Arrange::Align(1)),
+        Command::AlignZ => align_selection(core, ui, Arrange::Align(2)),
+        Command::DistributeX => align_selection(core, ui, Arrange::Distribute(0)),
+        Command::DistributeY => align_selection(core, ui, Arrange::Distribute(1)),
+        Command::DistributeZ => align_selection(core, ui, Arrange::Distribute(2)),
         Command::DropToFloor => ui.actions.push(Action::DropToFloor),
+        Command::SnapToGrid => {
+            let step = ui.prefs.snap_translate;
+            align_selection(core, ui, Arrange::SnapToGrid(step))
+        }
+        Command::AlignToSurface => align_selection(core, ui, Arrange::AlignToSurface),
         Command::PlayFromHere => play_from_here(core, ui),
         Command::ToggleMaximize => ui.toggle_maximize(),
         Command::PlayToggle => toggle_play(core, ui),
@@ -813,6 +881,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToolRotate => ui.gizmo_mode = GizmoMode::Rotate,
         Command::ToolScale => ui.gizmo_mode = GizmoMode::Scale,
         Command::ToolResize => ui.gizmo_mode = GizmoMode::Resize,
+        Command::ModalMove => modal_transform::start(core, ui, ModalKind::Move),
+        Command::ModalRotate => modal_transform::start(core, ui, ModalKind::Rotate),
+        Command::ModalScale => modal_transform::start(core, ui, ModalKind::Scale),
         Command::ToggleSpace => {
             ui.gizmo_space = match ui.gizmo_space {
                 GizmoSpace::World => GizmoSpace::Local,
@@ -828,7 +899,11 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::DuplicateArray => super::level_tools::open_array_dialog(core, ui),
         Command::Palette => ui.palette = Some(Default::default()),
-        Command::ResetLayout => ui.reset_layout(),
+        Command::ResetLayout => {
+            ui.reset_layout();
+            ui.view.orientation = true;
+        }
+        Command::CompactLayout => super::layouts::apply(ui, super::layouts::LayoutPreset::Compact),
         Command::Preferences => ui.dialog = Some(Dialog::Preferences),
         Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
@@ -934,7 +1009,7 @@ pub fn handle_shortcuts(
     ui: &mut UiState,
     flying: bool,
 ) {
-    if ui.dialog.is_some() || ui.palette.is_some() {
+    if ui.dialog.is_some() || ui.palette.is_some() || ui.view_tools.modal.is_some() {
         return;
     }
     // While the game has the keyboard only the debugger's keys (Break, ...)
@@ -950,9 +1025,9 @@ pub fn handle_shortcuts(
             if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
                 continue;
             }
-            if (text_focus && blocked_by_text(cmd, &shortcut))
-                || (flying && shortcut.modifiers.is_none())
-            {
+            // Flying takes the letter keys, with Shift for speed.
+            let fly_key = shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
+            if (text_focus && blocked_by_text(cmd, &shortcut)) || (flying && fly_key) {
                 continue;
             }
             // A gizmo, handle or field drag has its undo step open: a
@@ -1037,7 +1112,10 @@ pub fn blocked_by_text(cmd: Command, shortcut: &KeyboardShortcut) -> bool {
     if cmd == Command::CloseTab && !shortcut.modifiers.is_none() {
         return false;
     }
-    shortcut.modifiers.is_none()
+    // A Shift-only chord types a capital letter or symbol (Shift+E is "E"
+    // in a name field, not Rotate with the Mouse).
+    let types_text = shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
+    types_text
         || matches!(
             cmd,
             Command::Undo
@@ -1645,6 +1723,8 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         "Level blockout",
         &[
             ("Wall", icons::SQUARE),
+            ("Wall with Door", icons::HOUSE),
+            ("Wall with Window", icons::FRAME_CORNERS),
             ("Platform", icons::SQUARES_FOUR),
             ("Ramp", icons::TRIANGLE),
             ("Stairs", icons::STACK),
@@ -1767,11 +1847,17 @@ pub fn create_preset(
 
 /// Whether a Create preset is a blockout piece (always stands upright).
 pub fn is_blockout_preset(preset: &str) -> bool {
-    matches!(preset, "Wall" | "Platform" | "Ramp" | "Stairs" | "Pillar")
+    matches!(
+        preset,
+        "Wall" | "Wall with Door" | "Wall with Window" | "Platform" | "Ramp" | "Stairs" | "Pillar"
+    )
 }
 
 /// Creates a preset entity standing at `at` (the placement palette), or
-/// at the spawn point; selects it and returns it.
+/// at the spawn point; selects it and returns it. Without a `parent` the
+/// new object goes where placed pieces go (into the selected group or
+/// next to the selection, under a numbered name: see
+/// [`crate::core::placement`]); with one it becomes its child.
 pub fn create_preset_at(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -1779,14 +1865,30 @@ pub fn create_preset_at(
     parent: Option<EntityId>,
     at: Option<Placement>,
 ) -> Option<EntityId> {
+    let nest = parent.is_none().then(|| core.placement_nest());
+    create_preset_nested(core, ui, preset, parent, at, nest)
+}
+
+/// [`create_preset_at`] with an explicit hierarchy spot: with `nest` the
+/// object keeps its world placement there and gets a unique name; else it
+/// goes under `parent` (at its origin unless `at` places it).
+pub fn create_preset_nested(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    preset: &str,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+    nest: Option<Nest>,
+) -> Option<EntityId> {
+    let placed = at.is_some();
     let at = at.unwrap_or_else(|| {
         Placement::upright(
             spawn_point_snapped(core, ui.prefs.snap_translate),
-            facing_yaw(&core.editor_camera),
+            super::place_palette::placement_yaw(core, ui),
         )
     });
     if is_blockout_preset(preset) {
-        return create_blockout(core, ui, preset, parent, at);
+        return create_blockout(core, ui, preset, parent, at, nest);
     }
     let ground = at.ground;
     // Objects stand off the surface along its normal (on a wall, against
@@ -1818,7 +1920,10 @@ pub fn create_preset_at(
         p => p,
     };
     let result = core.edit(&format!("Create {display}"), |w, _| {
-        let id = w.spawn_named(display);
+        let id = match nest {
+            Some(_) => w.spawn_named(crate::core::unique_instance_name(w, display)),
+            None => w.spawn_named(display),
+        };
         let mut t = Transform::from_translation(pos);
         if preset == "Static Floor" {
             t.scale = Vec3::new(10.0, 0.2, 10.0);
@@ -1927,9 +2032,14 @@ pub fn create_preset_at(
         if let Some(p) = parent {
             w.set_parent_keep_world(id, Some(p))
                 .map_err(|e| EditorError::Invalid(e.to_string()))?;
-            if preset != "Static Floor" {
+            // "Create child" puts it at the parent's origin; a placed
+            // object stays where it was put.
+            if preset != "Static Floor" && !placed {
                 let _ = w.insert(id, Transform::default());
             }
+        }
+        if let Some(n) = nest {
+            apply_nest(w, id, n).map_err(|e| EditorError::Invalid(e.to_string()))?;
         }
         Ok(id)
     });
@@ -1950,6 +2060,7 @@ pub fn create_blockout(
     preset: &str,
     parent: Option<EntityId>,
     at: Placement,
+    nest: Option<Nest>,
 ) -> Option<EntityId> {
     let ground = at.ground;
     // Ramps and stairs rise along local +Z: away from the camera.
@@ -1969,24 +2080,37 @@ pub fn create_blockout(
         );
         let _ = w.insert(id, Collider::default());
     };
-    // Stairs and ramps are parametric pieces (regenerated from the
-    // inspector when a parameter changes).
+    // Stairs, ramps and walls with an opening are parametric pieces
+    // (regenerated from the inspector when a parameter changes).
     let parametric = match preset {
         "Stairs" => Some(BlockoutShape::DEFAULT_STAIRS),
         "Ramp" => Some(BlockoutShape::DEFAULT_RAMP),
+        "Wall with Door" => Some(BlockoutShape::DEFAULT_DOOR_WALL),
+        "Wall with Window" => Some(BlockoutShape::DEFAULT_WINDOW_WALL),
         _ => None,
     };
     if let Some(shape) = parametric {
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
-        let r = core.create_blockout(shape, parent, t);
-        let id = ui.report(r, |_| format!("Created {preset} — the arrow points uphill"))?;
+        let r = match nest {
+            Some(n) => core.create_blockout_in(shape, t, n),
+            None => core.create_blockout(shape, parent, t),
+        };
+        let id = ui.report(r, |_| match shape {
+            BlockoutShape::Wall { .. } => {
+                format!("Created {preset} — size the opening in the inspector")
+            }
+            _ => format!("Created {preset} — the arrow points uphill"),
+        })?;
         core.selection.set(Some(id));
         super::hierarchy::reveal(core.active_world(), ui, id);
         return Some(id);
     }
     let r = core.edit(&format!("Create {preset}"), |w, _| {
-        let root = w.spawn_named(preset);
+        let root = match nest {
+            Some(_) => w.spawn_named(crate::core::unique_instance_name(w, preset)),
+            None => w.spawn_named(preset),
+        };
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
         match preset {
@@ -2016,6 +2140,9 @@ pub fn create_blockout(
             w.set_parent_keep_world(root, Some(p))
                 .map_err(|e| EditorError::Invalid(e.to_string()))?;
         }
+        if let Some(n) = nest {
+            apply_nest(w, root, n).map_err(|e| EditorError::Invalid(e.to_string()))?;
+        }
         Ok(root)
     });
     let id = ui.report(r, |_| format!("Created {preset}"))?;
@@ -2024,100 +2151,72 @@ pub fn create_blockout(
     Some(id)
 }
 
-/// Sets an entity's world position (keeping rotation/scale), converting
-/// into its parent's space.
-fn set_world_translation(w: &mut ember_runtime::core::World, id: EntityId, pos: Vec3) {
-    let parent = w.parent(id).map(|p| w.global_transform(p).0);
-    if let Some(mut t) = w.get::<Transform>(id).map(|t| *t) {
-        t.translation = match parent {
-            Some(p) => p.inverse().transform_point3(pos),
-            None => pos,
-        };
-        let _ = w.insert(id, t);
-    }
-}
-
-/// How to line up the selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Align {
-    /// Same X as the primary.
-    X,
-    /// Same Y as the primary.
-    Y,
-    /// Same Z as the primary.
-    Z,
-    /// Evenly spaced along X between the outermost objects.
-    DistributeX,
-    /// Evenly spaced along Z between the outermost objects.
-    DistributeZ,
-}
-
-/// Aligns or distributes the selected objects (by their origins) as one
-/// undo step.
-pub fn align_selection(core: &mut EditorCore, ui: &mut UiState, how: Align) {
-    let roots = core.selection.roots(&core.world);
+/// Arranges the selected objects (see [`crate::core::arrange`]) as one
+/// undo step; the primary selection is the object others align to.
+pub fn align_selection(core: &mut EditorCore, ui: &mut UiState, how: Arrange) {
     let Some(primary) = core.selection.primary() else {
         return;
     };
-    if roots.len() < 2 {
-        ui.status("Select two or more objects to align them");
+    let mut ids = vec![primary];
+    ids.extend(
+        core.selection
+            .ids()
+            .iter()
+            .copied()
+            .filter(|&i| i != primary),
+    );
+    if core.selection.roots(core.active_world()).len() < how.min_objects() {
+        ui.status(format!(
+            "Select {} or more objects to {}",
+            how.min_objects(),
+            how.label().to_lowercase()
+        ));
         return;
     }
-    let target = core.world.global_transform(primary).translation();
-    let r = core.edit("Align", |w, _| {
-        let mut pos: Vec<(EntityId, Vec3)> = roots
-            .iter()
-            .map(|&id| (id, w.global_transform(id).translation()))
-            .collect();
-        match how {
-            Align::X | Align::Y | Align::Z => {
-                for (id, p) in &mut pos {
-                    match how {
-                        Align::X => p.x = target.x,
-                        Align::Y => p.y = target.y,
-                        _ => p.z = target.z,
-                    }
-                    set_world_translation(w, *id, *p);
-                }
-            }
-            Align::DistributeX | Align::DistributeZ => {
-                let axis = if how == Align::DistributeX { 0 } else { 2 };
-                pos.sort_by(|a, b| a.1[axis].total_cmp(&b.1[axis]));
-                let (lo, hi) = (pos[0].1[axis], pos[pos.len() - 1].1[axis]);
-                let n = (pos.len() - 1) as f32;
-                for (i, (id, p)) in pos.iter_mut().enumerate() {
-                    p[axis] = lo + (hi - lo) * i as f32 / n;
-                    set_world_translation(w, *id, *p);
-                }
-            }
-        }
-        w.update_global_transforms();
-        Ok(())
+    let r = core.arrange(&ids, how);
+    ui.report(r, |n| match n {
+        0 => "Already in place".to_string(),
+        1 => format!("{}: moved 1 object", how.label()),
+        n => format!("{}: moved {n} objects", how.label()),
     });
-    ui.report(r, |_| "Aligned".into());
 }
 
-/// Starts play mode and puts the entity tagged `player` at the point the
-/// editor camera looks at, to test a spot without moving the player in the
-/// scene.
+/// Play From Here: starts (or restarts) the game with the player standing
+/// on the surface under the mouse pointer when it is over the scene view
+/// (in edit mode), else on the spot the editor camera looks at.
 pub fn play_from_here(core: &mut EditorCore, ui: &mut UiState) {
-    let spot = spawn_point(core) + Vec3::Y * 1.0;
-    if core.is_playing() {
-        core.stop_play();
-    }
-    let r = core.start_play();
-    if ui.report(r, |_| String::new()).is_none() {
-        return;
-    }
-    let Some(play) = &mut core.play else { return };
-    let world = &mut play.sim.state.world;
-    match world.find_by_tag("player").first().copied() {
-        Some(p) => {
-            set_world_translation(world, p, spot);
-            world.update_global_transforms();
-            ui.status("Playing from the camera's view — the player was placed there");
-        }
-        None => ui.status("Playing — tag your player entity `player` to start it here"),
+    let spot = (!core.is_playing())
+        .then(|| cursor_ground(core, ui))
+        .flatten()
+        .unwrap_or_else(|| spawn_point(core));
+    play_from_spot(core, ui, spot);
+}
+
+/// The surface point under the mouse pointer when it is over the scene
+/// view.
+fn cursor_ground(core: &mut EditorCore, ui: &UiState) -> Option<Vec3> {
+    let rect = ui.viewport_rect;
+    let p = ui.viewport_hover.filter(|p| rect.contains(*p))?;
+    let cam = core.editor_camera.desc();
+    let size = Vec2::new(rect.width(), rect.height());
+    let local = Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
+    super::place_palette::placement_at(core, &cam, size, local, None).map(|h| h.point)
+}
+
+/// Starts (or restarts) the game with the player standing on `spot`
+/// ([`EditorCore::start_play_from`]); the outcome goes to the status bar.
+pub fn play_from_spot(core: &mut EditorCore, ui: &mut UiState, spot: Vec3) {
+    let r = core.start_play_from(spot);
+    match ui.report(r, |_| String::new()) {
+        Some(Some(_)) => ui.status(format!(
+            "Playing from ({:.1}, {:.1}, {:.1})",
+            spot.x, spot.y, spot.z
+        )),
+        Some(None) => ui.status(
+            "Playing — tag your player entity `player` (or give it a Character Controller) \
+             to start it here",
+        ),
+        None => return,
     }
     ui.focus_tab(Tab::Scene);
 }
@@ -2846,6 +2945,9 @@ mod tests {
                 let expected = match *name {
                     "Stairs" => 9,
                     "Ramp" => 2,
+                    // Root, wall either side, lintel (and a sill).
+                    "Wall with Door" => 4,
+                    "Wall with Window" => 5,
                     _ => 1,
                 };
                 assert_eq!(core.world.len(), before + expected, "{name}");
@@ -2864,7 +2966,8 @@ mod tests {
         // character controller, standing on the ground.
         create_preset(&mut core, &mut ui, "Player Character", None);
         let id = core.selection.primary().unwrap();
-        assert_eq!(core.world.name(id), "Player");
+        // The loop above made one already: this one is numbered.
+        assert_eq!(core.world.name(id), "Player (2)");
         assert!(core.world.has::<CharacterController>(id));
         assert_eq!(
             core.world.get::<RigidBody>(id).unwrap().body_type,
@@ -2962,7 +3065,7 @@ mod tests {
             })
             .collect();
         core.selection.set_many(ids.clone());
-        align_selection(&mut core, &mut ui, Align::Y);
+        align_selection(&mut core, &mut ui, Arrange::Align(1));
         for id in &ids {
             assert_eq!(
                 core.world.global_transform(*id).translation().y,
@@ -2970,7 +3073,7 @@ mod tests {
                 "aligned to the primary (last)"
             );
         }
-        align_selection(&mut core, &mut ui, Align::DistributeX);
+        align_selection(&mut core, &mut ui, Arrange::Distribute(0));
         let mut xs: Vec<f32> = ids
             .iter()
             .map(|i| core.world.global_transform(*i).translation().x)
