@@ -233,13 +233,17 @@ pub fn wheel(u: &mut Ui, v: &mut Vec3, spec: &WheelSpec, width: f32) -> bool {
                 changed = true;
             }
         });
-        u.spacing_mut().slider_width = (width - 46.0).max(24.0);
+        // The value box needs about 58 points; narrow wheels show the
+        // slider alone (the numbers are under "Values" and in the tooltip),
+        // so the three wheels never grow wider than the panel.
+        let show_value = width >= 100.0;
+        u.spacing_mut().slider_width = if show_value { width - 58.0 } else { width - 4.0 };
         let (lo, hi) = spec.master_range;
         if u
             .add(
                 widgets::slider(&mut master, lo..=hi)
                     .max_decimals(2)
-                    .show_value(true),
+                    .show_value(show_value),
             )
             .on_hover_text(format!(
                 "{} master: added to all three channels (0 = neutral).",

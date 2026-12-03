@@ -81,8 +81,8 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     u.add_enabled_ui(!env.show_skybox, |u| {
         c |= prop_rows::color(
             u,
-            "Background colour",
-            "The flat background colour (with Background set to Solid colour).",
+            "Solid colour",
+            "The flat background colour, used when Background is Solid colour.",
             &mut env.clear_color,
             d.clear_color,
         );

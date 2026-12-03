@@ -120,6 +120,12 @@ section in `ember-editor/src/gui/inspector.rs`, document it, and add tests.
 static signature, validate arguments (`finite3`, `alive`), document it in
 `docs/scripting-api.md`, and add a check to `api_test.spk`.
 
+**Add a Scene Settings section:** one file in
+`ember-editor/src/gui/scene_settings/` with a `pub const SECTION: Section`
+(rows from `gui::prop_rows`, disabled not hidden), `pub mod` it in
+`scene_settings/mod.rs` and add one line to `SECTIONS` in `sections.rs`; see
+`docs/architecture.md` ("Editor look-development panels").
+
 **Add an RPC method:** add a `MethodDoc` to `METHODS` and a match arm in
 `ember-editor/src/rpc/methods.rs`, implement the logic in `EditorCore`, add a
 row to `docs/rpc.md` (a test enforces this) and test it.

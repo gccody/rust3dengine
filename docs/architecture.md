@@ -558,6 +558,51 @@ readable).
   count; crowds update agents in entity-id order from a snapshot of the
   previous state; `nav.random_point` uses a seeded generator.
 
+## Editor look-development panels
+
+**Scene Settings** (`ember-editor/src/gui/scene_settings/`) is a list of
+sections, each a `Section` value in its own file (title, icon, search
+keywords, the dotted `SceneSettings` JSON paths it owns, an optional
+header-checkbox setting, and a `body` function drawing its rows), listed in
+order in `scene_settings/sections.rs`. The panel gives every section the same
+card (enable checkbox, "modified" dot, reset / copy / paste menu, search)
+from that value, so a renderer feature adds its settings with one file and
+one line. To add a section:
+
+1. Write `scene_settings/my_feature.rs` with
+   `pub const SECTION: Section = Section { id, title, icon, keywords, owns: &["environment.my_feature"], enabled: Some(|s| &mut s.environment.my_feature.enabled), default_open: false, body }`
+   and a `fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool` built
+   from `gui::prop_rows` (sliders with units and ranges, log sliders,
+   dropdowns of valid values, colour swatches, toggles, min/max pairs); every
+   row gets a reset arrow and a tooltip. Rows that do not apply are disabled
+   with `u.add_enabled_ui`, never hidden. Bake buttons push
+   `PanelAction::Command(..)`.
+2. Add `pub mod my_feature;` to `scene_settings/mod.rs` and one line to
+   `SECTIONS`.
+
+A test fails when an environment setting belongs to no section (it would
+otherwise be edited generically under "Other settings") or two sections own
+the same path. Edits are one undo step per gesture ("Scene settings"); while
+playing they change the running game only. The Sun section edits the
+scene's first shadowed directional light in place with the light
+inspector's rows. `scene.set_settings` refuses values the renderer does not
+support (`SceneSettings::validate`).
+
+**Shared rows.** Colour grading (`gui/grading_ui.rs`: white balance, tone,
+lift/gamma/gain colour wheels from `gui/color_wheels.rs`, LUT, lens) is the
+same code in Scene Settings and on post-process volumes. Every colour field
+is `gui/color_field.rs` (swatch, picker, a hex field that commits a typed
+6-digit value). Lights share `gui/inspector_lights.rs` (colour,
+temperature in Kelvin with presets, intensity in Ember units or lux/cd,
+range, cone angles, elevation/azimuth, shadows); lights turn in local space
+under the rotate gizmo so the pitch ring changes elevation alone.
+
+**Stable widget ids.** Inspector rows scope their widgets' ids by the row
+label and its occurrence (`gui/stable_ids.rs`), not by position: two cards
+with a "Colour" row (a light and a particle emitter on one entity) once
+shared one hex field's text buffer, and rows appearing above a field moved
+typed text into another field.
+
 ## Editor ↔ AI control
 
 The editor runs a JSON-RPC 2.0 server on `127.0.0.1` (port and per-session

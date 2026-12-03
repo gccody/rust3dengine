@@ -168,31 +168,54 @@ pub fn temperature_row(u: &mut Ui, use_temperature: &mut bool, kelvin: &mut f32)
         "Tint the light with the colour of a black body at this temperature (Kelvin), multiplied with Colour. Lower is warmer: a candle is about 1900 K, daylight 5600 K, a blue sky 10000 K.",
         differs,
         |u| {
-            let mut c = u.checkbox(use_temperature, "").changed();
-            u.add_enabled_ui(*use_temperature, |u| {
-                let (rect, _) = u.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                u.painter().rect_filled(rect, 3.0, kelvin_swatch(*kelvin));
-                u.spacing_mut().slider_width = (u.available_width() - 96.0).max(40.0);
-                c |= u
-                    .add(
-                        egui::Slider::new(kelvin, MIN_KELVIN..=20000.0)
-                            .logarithmic(true)
-                            .clamping(egui::SliderClamping::Never)
-                            .suffix(" K")
-                            .fixed_decimals(0),
-                    )
-                    .changed();
-                u.menu_button(RichText::new(icons::CARET_DOWN).size(12.0), |m| {
-                    for (name, k) in TEMPERATURE_PRESETS {
-                        if m.button(format!("{name}  ·  {k:.0} K")).clicked() {
-                            *kelvin = k;
-                            c = true;
-                            m.close();
+            let mut c = false;
+            // The presets menu is placed first, at the right end, so the
+            // slider takes what is left and the row never grows past the
+            // panel (a wider row widens every row after it).
+            u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                u.add_enabled_ui(*use_temperature, |u| {
+                    u.menu_button(RichText::new(icons::CARET_DOWN).size(12.0), |m| {
+                        for (name, k) in TEMPERATURE_PRESETS {
+                            if m.button(format!("{name}  ·  {k:.0} K")).clicked() {
+                                *kelvin = k;
+                                c = true;
+                                m.close();
+                            }
                         }
-                    }
-                })
-                .response
-                .on_hover_text("Common light temperatures");
+                    })
+                    .response
+                    .on_hover_text("Common light temperatures");
+                });
+                u.with_layout(egui::Layout::left_to_right(egui::Align::Center), |u| {
+                    c |= u.checkbox(use_temperature, "").changed();
+                    u.add_enabled_ui(*use_temperature, |u| {
+                        let (rect, _) =
+                            u.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        u.painter().rect_filled(rect, 3.0, kelvin_swatch(*kelvin));
+                        // The value box ("20000 K") needs about 84 points; in
+                        // a narrow panel the slider gives way to the box alone.
+                        let room = u.available_width() - 84.0;
+                        c |= if room >= 40.0 {
+                            u.spacing_mut().slider_width = room;
+                            u.add(
+                                egui::Slider::new(kelvin, MIN_KELVIN..=20000.0)
+                                    .logarithmic(true)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .suffix(" K")
+                                    .fixed_decimals(0),
+                            )
+                        } else {
+                            u.add(
+                                egui::DragValue::new(kelvin)
+                                    .range(MIN_KELVIN..=MAX_KELVIN)
+                                    .speed(10.0)
+                                    .suffix(" K")
+                                    .fixed_decimals(0),
+                            )
+                        }
+                        .changed();
+                    });
+                });
             });
             c
         },

@@ -37,6 +37,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `DrawItem::deform`, `FrameDesc::{joint_matrices, morph_weights}` | Skinning palettes and morph-target weights of deformed draws (see *Skinning and morph targets*) |
 | `render_with_format(..)` | The same, for a target with another color format (pipelines are created on first use) |
 | `render_to_rgba(ctx, frame, w, h)` | Offscreen render and readback: tightly packed sRGB RGBA8 |
+| `frame_stats()` | `FrameStats { draw_calls, triangles, gpu_passes }` of the last frame (see *Frame statistics*) |
 | `set_color_lut(ctx, Option<&ColorLut>)` | The 3D LUT of the color grading (`ColorLut::from_cube`, `from_strip_image`, `from_file_bytes`, `identity`) |
 | `FrameDesc::{sun, directional_lights, point_lights, spot_lights}` | Lights (see *Lights and shadows*) |
 | `FrameDesc::debug_view` | `DebugView` of this call (see *Debug views*); `DebugView::{ALL, name, from_name}` |
@@ -207,7 +208,7 @@ The tonemap pass, in order: chromatic aberration (red/blue HDR samples offset ra
 exposure (`exposure × 2^(grading.exposure_compensation + camera.exposure_compensation)`, times
 `2^−EV` with eye adaptation) + bloom → white balance (von Kries in LMS from a white point
 shifted by `temperature`/`tint`, matrix built on the CPU, exact identity when neutral) →
-contrast (log space around 0.18) → saturation → ACES/AgX/clamp → lift/gamma/gain
+contrast (log space around 0.18) → saturation → tonemapper (see below) → lift/gamma/gain
 (`gain · (c + lift · (1 − c))`, then `c^(1/gamma)`, display-linear) → 3D LUT on sRGB-encoded
 values (`lut_strength` blend; an identity LUT is a no-op within 1/255, tested) → vignette
 (corners darkened by `vignette_intensity`, falloff width `vignette_smoothness`) → film grain
@@ -215,6 +216,23 @@ values (`lut_strength` blend; an identity LUT is a no-op within 1/255, tested) �
 files (sizes 2–65, `DOMAIN_MIN/MAX` honoured, values clamped to 0–1) or PNG/JPEG strips of
 `size² × size` pixels (red along x, green along y, blue selecting the slice) and are stored as a
 `Rgb10a2Unorm` 3D texture. `CameraDesc::grading` replaces the settings' grading for that view.
+
+### Tonemappers
+
+`Tonemapper::{Aces, AgX, HuePreserving, None}` (scene setting `environment.tonemapping`,
+`Tonemapping::{Aces, AgX, HuePreserving, None}`):
+
+| Tonemapper | Curve | Use |
+|------------|-------|-----|
+| `Aces` (default) | Stephen Hill's fitted ACES RRT+ODT, per channel | Filmic contrast. Bright saturated colours shift towards yellow/white (an orange emissive of 20 ends near-white) because every channel saturates on its own |
+| `AgX` | AgX base with the punchy look | Neutral highlights; saturated colours desaturate gracefully instead of skewing in hue |
+| `HuePreserving` | The ACES curve applied to the brightest channel, the colour scaled with it | Emissives, neon, fire and lasers keep their hue at any brightness; past a peak of 4 (exposed scene units) the colour blends at most half way towards white (`1 − e^−(peak−4)/64`) so extreme highlights still read as bright. Grey maps exactly like ACES |
+| `None` | Clamp | Unlit or UI-like looks, debugging |
+
+`color::hue_preserving_tonemap` and `color::aces_fitted` are CPU twins of the shader
+functions; a GPU test (`tests/tonemapping.rs`) renders an orange (20, 5, 0.5) emissive wall
+under ACES and hue-preserving tonemapping and checks the shader against the CPU reference.
+The editor's Tone Mapping section explains the trade-off next to the menu.
 
 ### Eye adaptation
 
@@ -264,6 +282,21 @@ best of 10 interleaved rounds; `cargo test --release -p ember-runtime --test loo
 --ignored --nocapture`): 3.17 ms with the new passes off and FXAA; fog +0.02 ms; grading with a
 LUT +0.10 ms; local shadows for one spot and one point light (7 tiles of 512²) +0.04 ms; eye
 adaptation +0.01 ms; MSAA 4× instead of FXAA +0.18 ms (3.52 ms in total).
+
+### Frame statistics
+
+`Renderer::frame_stats()` reports the last frame (reflection probe captures excluded):
+`draw_calls` and `triangles` count the mesh draws of the shadow, depth prepass, forward and
+outline passes (instances included; full-screen passes are not counted), and `gpu_passes`
+holds the GPU time of seven pass groups (`GPU_PASS_GROUPS`: shadows, depth prepass, ambient
+occlusion, opaque & transparent, particles, post (exposure, bloom, DoF), tone map & output).
+Timing writes a timestamp between the groups (`CommandEncoder::write_timestamp`), resolves the
+query set at the end of the frame into one of three readback buffers, maps it after the
+submission and reads it a frame or two later without waiting (`PollType::Poll`), so it never
+stalls the GPU. A pass added to `encode_passes` counts towards the group it is encoded in. It
+needs `TIMESTAMP_QUERY` and `TIMESTAMP_QUERY_INSIDE_ENCODERS`, which the device requests when
+the adapter has them; elsewhere `gpu_passes` is `None`. The editor's statistics overlay and
+the `render.stats` RPC show these numbers.
 
 ### Transparency
 
