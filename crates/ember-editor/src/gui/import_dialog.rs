@@ -621,7 +621,7 @@ pub fn show_settings(
             }
             widgets::hint(
                 u,
-                "Geometry: applies every time the model loads, so placed instances update too (new levels of detail need the model placed again).",
+                "Geometry: applies every time the model loads, so placed instances update too. Saving rewrites the levels of detail of the instances in the open scene; in other scenes, levels that no longer exist draw the next finer one.",
             );
             buttons(u, "Save", true)
         },

@@ -62,6 +62,9 @@ pub struct Decoded {
     pub error: Option<String>,
 }
 
+/// Modification times of a texture's settings file and image.
+type FileStamps = (Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+
 /// The asset shown in the inspector (see the module docs).
 pub struct TextureAssetView {
     /// Project path of the image, HDRI or LUT.
@@ -75,8 +78,10 @@ pub struct TextureAssetView {
     pub edited: TextureImportSettings,
     /// File and loaded size (textures).
     pub info: Option<TextureInfo>,
-    /// Modification time of the settings file the values were read from.
-    settings_stamp: Option<std::time::SystemTime>,
+    /// Modification times of the settings file and the image when they were last read
+    /// (successfully or not): the panel reads them again only when either changes, never
+    /// every frame, even while the image cannot be read.
+    read_stamps: Option<FileStamps>,
     /// Decoded pixels, once the worker is done.
     pub decoded: Option<Decoded>,
     /// The worker's result channel.
@@ -87,6 +92,8 @@ pub struct TextureAssetView {
     extra: Vec<TextureHandle>,
     /// The last error of reading or applying settings.
     pub error: Option<String>,
+    /// An entity was clicked since it opened (see [`TextureAssetView::dismiss`]).
+    dismissed: bool,
 }
 
 impl std::fmt::Debug for TextureAssetView {
@@ -111,18 +118,26 @@ impl TextureAssetView {
             saved: TextureImportSettings::default(),
             edited: TextureImportSettings::default(),
             info: None,
-            settings_stamp: None,
+            read_stamps: None,
             decoded: None,
             pending: None,
             picture: None,
             extra: Vec::new(),
             error: None,
+            dismissed: false,
         }
     }
 
-    /// Whether the view still applies (the entity selection did not change).
+    /// Whether the view still applies (the entity selection did not change and no entity
+    /// was clicked).
     pub fn still_current(&self, selection: &[EntityId]) -> bool {
-        self.selection == selection
+        !self.dismissed && self.selection == selection
+    }
+
+    /// Gives way to the entity inspector: an entity was clicked, even one that was already
+    /// selected (the selection does not change then, but the click asks for the entity).
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
     }
 
     /// Whether the edited settings differ from the saved ones.
@@ -130,16 +145,23 @@ impl TextureAssetView {
         self.edited.sanitized() != self.saved
     }
 
-    /// Reads the settings and info again when the settings file changed on disk (edits not
-    /// applied yet are kept).
+    /// The current modification times of the settings file and the image.
+    fn stamps(&self, core: &EditorCore) -> FileStamps {
+        (
+            core.assets
+                .modified(&crate::core::import_settings_path(&self.path)),
+            core.assets.modified(&self.path),
+        )
+    }
+
+    /// Reads the settings and info again when the settings file or the image changed on
+    /// disk (edits not applied yet are kept). A failure is kept until one of them changes.
     pub fn sync(&mut self, core: &EditorCore) {
         if kind_of(&self.path) != AssetKind::Image {
             return;
         }
-        let stamp = core
-            .assets
-            .modified(&crate::core::import_settings_path(&self.path));
-        if self.info.is_some() && stamp == self.settings_stamp {
+        let stamps = self.stamps(core);
+        if self.read_stamps == Some(stamps) {
             return;
         }
         let keep_edits = self.info.is_some() && self.dirty();
@@ -160,7 +182,7 @@ impl TextureAssetView {
                 self.error = Some(e.to_string());
             }
         }
-        self.settings_stamp = stamp;
+        self.read_stamps = Some(stamps);
     }
 
     /// Stores the edited settings.
@@ -171,9 +193,7 @@ impl TextureAssetView {
         self.saved = stored;
         self.edited = stored;
         self.info = core.texture_info(&self.path).ok();
-        self.settings_stamp = core
-            .assets
-            .modified(&crate::core::import_settings_path(&self.path));
+        self.read_stamps = Some(self.stamps(core));
         Ok(())
     }
 
@@ -850,6 +870,53 @@ mod tests {
             height: h,
             pixels: rgba.repeat((w * h) as usize),
         }
+    }
+
+    /// An unreadable image is read once, not every frame: the failure stays until the image
+    /// (or its settings file) changes on disk.
+    #[test]
+    fn failures_are_kept_until_the_files_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        let file = dir.path().join("art/wall.png");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"not a png").unwrap();
+        let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let mut view = TextureAssetView::new("art/wall.png", &[]);
+        view.sync(&core);
+        assert!(view.info.is_none() && view.error.is_some());
+        // Replace the bytes but keep the time: a second sync does not read the file again.
+        let png = ember_runtime::renderer::glb::encode_png(8, 4, &[9; 8 * 4 * 4]).unwrap();
+        std::fs::write(&file, &png).unwrap();
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.set_modified(stamp).unwrap();
+        drop(f);
+        view.sync(&core);
+        assert!(view.info.is_none(), "the failure is cached");
+        // A new modification time reads it again.
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.set_modified(stamp + std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(f);
+        view.sync(&core);
+        assert_eq!(
+            view.info.as_ref().map(|i| (i.width, i.height)),
+            Some((8, 4))
+        );
+        assert!(view.error.is_none());
+    }
+
+    #[test]
+    fn clicking_an_entity_leaves_the_view() {
+        let selected = [EntityId(4)];
+        let mut ui = UiState {
+            texture_asset: Some(TextureAssetView::new("art/wall.png", &selected)),
+            ..UiState::default()
+        };
+        assert!(ui.texture_asset.as_ref().unwrap().still_current(&selected));
+        // The same entity clicked again: the selection is unchanged, the view still goes.
+        ui.entity_clicked();
+        assert!(!ui.texture_asset.as_ref().unwrap().still_current(&selected));
     }
 
     #[test]

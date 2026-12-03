@@ -244,3 +244,278 @@ fn renderers_reload_assets_whose_settings_change() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(r.is_cached("t/wall.png"));
 }
+
+fn lod_settings(count: u32) -> ModelImportSettings {
+    ModelImportSettings {
+        lod_count: count,
+        optimize: true,
+        ..ModelImportSettings::default()
+    }
+}
+
+/// Processed geometry is stored once per model in the project's cache and read back while
+/// the model and its settings are unchanged; a settings change or a damaged entry
+/// processes again and replaces the entry.
+#[test]
+fn processed_geometry_is_cached_per_model_and_settings() {
+    use ember_runtime::asset_import::{geometry_cache_file, mesh_processing};
+    use ember_runtime::renderer::geometry_cache;
+    use ember_runtime::renderer::gltf_import::{ParseOptions, parse_gltf_with_options};
+
+    let (dir, assets) = project();
+    let model = "m/crate.glb";
+    let file = geometry_cache_file(assets.as_ref(), model).unwrap();
+    assert!(file.starts_with(dir.path().join(".ember/cache")));
+    // Identity settings never touch the cache.
+    parse_model(assets.as_ref(), model, ModelDetail::Full).unwrap();
+    assert!(!file.exists());
+
+    settings_file(dir.path(), model, &lod_settings(2));
+    let first = parse_model(assets.as_ref(), model, ModelDetail::Full).unwrap();
+    let entry = std::fs::read(&file).expect("the processed geometry was stored");
+    let second = parse_model(assets.as_ref(), model, ModelDetail::Geometry).unwrap();
+    assert_eq!(first.scene.nodes, second.scene.nodes);
+    assert_eq!(first.scene.meshes, second.scene.meshes);
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        entry,
+        "a hit leaves the entry alone"
+    );
+    // Layouts agree with the cached geometry.
+    let layout = load_model_nodes(assets.as_ref(), model).unwrap();
+    assert_eq!(layout.nodes.len(), first.scene.nodes.len());
+
+    // The entry really is what later loads use: plant one made for the same input with
+    // other settings, and the next load returns its (different) result.
+    let bytes = std::fs::read(dir.path().join(model)).unwrap();
+    let raw = parse_gltf_with_options(&bytes, &|_| None, ParseOptions::default()).unwrap();
+    let p = mesh_processing(&lod_settings(2));
+    let key = geometry_cache::key(&raw, &p);
+    let planted = geometry_cache::process_and_encode(
+        &mut raw.clone(),
+        &mesh_processing(&lod_settings(1)),
+        key,
+    );
+    std::fs::write(&file, &planted).unwrap();
+    let from_cache = parse_model(assets.as_ref(), model, ModelDetail::Geometry).unwrap();
+    assert!(from_cache.scene.nodes.len() < first.scene.nodes.len());
+
+    // A settings change misses and replaces the entry.
+    settings_file(dir.path(), model, &lod_settings(3));
+    let third = parse_model(assets.as_ref(), model, ModelDetail::Full).unwrap();
+    assert!(third.scene.nodes.len() > first.scene.nodes.len());
+    assert_ne!(std::fs::read(&file).unwrap(), planted);
+    let raw_key = geometry_cache::key(&raw, &mesh_processing(&lod_settings(3)));
+    let mut restored = raw.clone();
+    geometry_cache::apply(&mut restored, &std::fs::read(&file).unwrap(), raw_key).unwrap();
+    assert_eq!(restored.nodes, third.scene.nodes);
+
+    // A damaged entry is processed again.
+    std::fs::write(&file, b"garbage").unwrap();
+    let again = parse_model(assets.as_ref(), model, ModelDetail::Full).unwrap();
+    assert_eq!(again.scene.nodes, third.scene.nodes);
+    assert_eq!(again.scene.meshes, third.scene.meshes);
+    assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+    assert!(std::fs::read(&file).unwrap().len() > 100);
+    // The cache is tool state, not an asset.
+    assert!(!assets.list().iter().any(|p| p.contains(".ember")));
+}
+
+/// Two sibling nodes with the same name (instanced props) and generated levels: each is
+/// drawn exactly once, through its own `Lod`.
+#[test]
+fn same_named_nodes_with_generated_levels_draw_once_each() {
+    use ember_runtime::render::scene_layout;
+    use ember_runtime::renderer::MeshData;
+    use ember_runtime::renderer::glam::{Quat, Vec2, Vec3};
+    use ember_runtime::renderer::gltf_import::{GltfNode, GltfPrimitive, GltfScene};
+    use ember_runtime::renderer::mesh_process::{MeshProcessing, process_scene};
+
+    let node = |x: f32| GltfNode {
+        name: "Crate".into(),
+        parent: None,
+        translation: Vec3::new(x, 0.0, 0.0),
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+        mesh: Some(0),
+        skin: None,
+        weights: Vec::new(),
+    };
+    let mut scene = GltfScene {
+        nodes: vec![node(0.0), node(3.0)],
+        meshes: vec![vec![GltfPrimitive {
+            mesh: MeshData::plane(Vec2::splat(2.0), 8),
+            material: None,
+        }]],
+        ..GltfScene::default()
+    };
+    let p = MeshProcessing {
+        lod_count: 2,
+        ..MeshProcessing::default()
+    };
+    process_scene(&mut scene, &p.layout_only());
+    let layout = scene_layout(&scene);
+    let mut world = World::new();
+    instantiate_model(&mut world, &layout, "m.glb", "M");
+    let mut drawn: Vec<(usize, usize)> = world
+        .ecs()
+        .query::<(&MeshRenderer, &Lod)>()
+        .iter()
+        .map(|(m, lod)| {
+            let node = match &m.mesh {
+                ember_runtime::core::MeshSource::Gltf { node, .. } => *node,
+                other => panic!("{other:?}"),
+            };
+            (node, lod.levels.len())
+        })
+        .collect();
+    drawn.sort_unstable();
+    assert_eq!(drawn, vec![(0, 2), (1, 2)], "two crates, each drawn once");
+    assert_eq!(world.ecs().query::<&MeshRenderer>().iter().count(), 2);
+}
+
+/// A minimal `.gltf` with one triangle whose base colour comes from an external image.
+fn external_image_model(dir: &Path) {
+    let positions: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    write(dir, "m/tri.bin", &positions);
+    write(dir, "m/wall color.png", &png(512, 256));
+    let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"Tri","mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+        "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+        "textures":[{"source":0}],"images":[{"uri":"wall%20color.png"}],
+        "buffers":[{"uri":"tri.bin","byteLength":36}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",
+            "min":[0,0,0],"max":[1,1,0]}]}"#;
+    write(dir, "m/tri.gltf", json.as_bytes());
+}
+
+/// An image file used by an external `.gltf` keeps its own import settings inside the
+/// model (size and colour space), and editing them reloads the model.
+#[test]
+fn external_gltf_images_honour_their_settings() {
+    use ember_runtime::core::import_settings::ColorSpace;
+    let (dir, assets) = project();
+    external_image_model(dir.path());
+    let plain = parse_model(assets.as_ref(), "m/tri.gltf", ModelDetail::Full).unwrap();
+    let t = &plain.scene.textures[0];
+    assert_eq!((t.image.width, t.image.height), (512, 256));
+    assert!(t.srgb, "a base colour slot");
+    assert_eq!(t.uri.as_deref(), Some("wall color.png"));
+    assert!(
+        plain
+            .files
+            .contains(&"m/wall color.png.import.ron".to_string()),
+        "{:?}",
+        plain.files
+    );
+
+    settings_file(
+        dir.path(),
+        "m/wall color.png",
+        &TextureImportSettings {
+            color_space: ColorSpace::Linear,
+            max_size: Some(64),
+            mipmaps: true,
+        },
+    );
+    let fitted = parse_model(assets.as_ref(), "m/tri.gltf", ModelDetail::Full).unwrap();
+    let t = &fitted.scene.textures[0];
+    assert_eq!((t.image.width, t.image.height), (64, 32));
+    assert!(!t.srgb, "forced linear");
+    assert!(fitted.warnings.is_empty(), "{:?}", fitted.warnings);
+
+    write(dir.path(), "m/wall color.png.import.ron", b"((((");
+    let broken = parse_model(assets.as_ref(), "m/tri.gltf", ModelDetail::Full).unwrap();
+    assert_eq!(broken.scene.textures[0].image.width, 512, "defaults");
+    assert!(
+        broken
+            .warnings
+            .iter()
+            .any(|w| w.contains("wall color.png.import.ron")),
+        "{:?}",
+        broken.warnings
+    );
+}
+
+/// A `Lod` made for more levels than its model now generates (the level count was lowered
+/// after placing it, in a scene the editor did not rewrite) draws the finest remaining
+/// level instead of nothing.
+#[test]
+fn levels_whose_node_is_gone_draw_the_next_finer_level() {
+    use ember_runtime::core::{LodLevel, MeshSource, Transform};
+    use ember_runtime::render::SceneRenderer;
+    use ember_runtime::renderer::glam::Vec3;
+    use ember_runtime::renderer::wgpu::TextureFormat;
+    use ember_runtime::renderer::{CameraDesc, GpuContext};
+    let Ok(ctx) = GpuContext::new_headless() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let (_dir, assets) = project();
+    let mut world = World::new();
+    let id = world.spawn_named("Crate");
+    world.insert(id, Transform::default()).unwrap();
+    world
+        .insert(
+            id,
+            MeshRenderer {
+                mesh: MeshSource::Gltf {
+                    path: "m/crate.glb".into(),
+                    node: 0,
+                },
+                ..MeshRenderer::default()
+            },
+        )
+        .unwrap();
+    world.update_global_transforms();
+    let settings = SceneSettings::default();
+    let camera = CameraDesc::look_at(Vec3::new(1.5, 1.5, 3.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let mut r = SceneRenderer::new(&ctx, TextureFormat::Rgba8UnormSrgb).unwrap();
+    let shoot = |r: &mut SceneRenderer, world: &World| {
+        r.render_to_rgba(
+            &ctx,
+            world,
+            &settings,
+            assets.as_ref(),
+            camera,
+            &[],
+            &[],
+            48,
+            48,
+        )
+        .unwrap()
+    };
+    let plain = shoot(&mut r, &world);
+    let missing = |node| LodLevel {
+        mesh: MeshSource::Gltf {
+            path: "m/crate.glb".into(),
+            node,
+        },
+        screen_size: 0.5,
+    };
+    world
+        .insert(
+            id,
+            Lod {
+                levels: vec![missing(999), missing(1000)],
+                force_level: Some(2),
+                ..Lod::default()
+            },
+        )
+        .unwrap();
+    let stale = shoot(&mut r, &world);
+    assert!(
+        plain.chunks(4).any(|p| p != &plain[..4]),
+        "the crate is in view"
+    );
+    assert_eq!(
+        stale, plain,
+        "level 0 is drawn when levels 1 and 2 are gone"
+    );
+    assert!(r.take_errors().is_empty());
+}

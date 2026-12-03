@@ -1078,7 +1078,13 @@ impl SceneRenderer {
             let mesh = match &lod {
                 Some(lod) => {
                     match self.select_lod(ctx, assets, camera, id, lod, &mr.mesh, &transform) {
-                        LodChoice::Level(i) => lod.mesh(i, &mr.mesh),
+                        // A level whose model node is gone (its model now generates fewer
+                        // levels than the component was made for) draws the next finer
+                        // level that exists instead of nothing.
+                        LodChoice::Level(i) => (0..=i)
+                            .rev()
+                            .filter_map(|level| lod.mesh(level, &mr.mesh))
+                            .find(|mesh| self.mesh_node_exists(ctx, assets, mesh)),
                         LodChoice::Culled => None,
                     }
                 }
@@ -1253,6 +1259,22 @@ impl SceneRenderer {
                     });
                 }
             }
+        }
+    }
+
+    /// Whether `mesh` names something drawable: a node of a loaded model that exists (a
+    /// model that fails to load counts as missing); other sources always exist.
+    fn mesh_node_exists(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        mesh: &MeshSource,
+    ) -> bool {
+        match mesh {
+            MeshSource::Gltf { path, node } => self
+                .model(ctx, assets, path)
+                .is_some_and(|m| *node < m.nodes.len()),
+            _ => true,
         }
     }
 

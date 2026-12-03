@@ -122,6 +122,11 @@ pub struct GltfTexture {
     pub image: Rgba8Image,
     /// `true` for color data (base color, emissive), `false` for linear data.
     pub srgb: bool,
+    /// The external image file this texture was decoded from, as passed to the loader (the
+    /// document's URI, percent-decoded, relative to the model), so the host can apply that
+    /// image's own import settings; `None` for images embedded in a buffer or a `data:`
+    /// URI.
+    pub uri: Option<String>,
 }
 
 /// One triangle-list primitive.
@@ -322,9 +327,16 @@ pub(crate) fn parse_gltf_with_budget(
             return Ok(Some(slot));
         }
         let decoded = load_image(&image, &buffers, loader, &mut budget)?;
+        let uri = match image.source() {
+            gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:") => {
+                Some(percent_decode(uri))
+            }
+            _ => None,
+        };
         textures.push(GltfTexture {
             image: decoded,
             srgb,
+            uri,
         });
         texture_slots.insert(key, textures.len() - 1);
         Ok(Some(textures.len() - 1))
@@ -1568,6 +1580,7 @@ mod tests {
         let json = sample_scene().to_gltf_data_uri().unwrap();
         let scene = parse_gltf(&json, &no_loader).unwrap();
         assert_eq!(scene.textures.len(), 3);
+        assert!(scene.textures.iter().all(|t| t.uri.is_none()), "embedded");
     }
 
     #[test]

@@ -2097,7 +2097,10 @@ pub fn dispatch(
                 .filter(|v| v.is_object())
                 .cloned()
                 .ok_or_else(|| RpcError::invalid_params("`settings` must be an object"))?;
-            let current = core.model_import_settings(path).map_err(from_editor)?;
+            // A broken settings file is replaced (with a console warning), not an error.
+            let current = core
+                .model_import_settings_for_edit(path)
+                .map_err(from_editor)?;
             let mut value =
                 serde_json::to_value(&current).map_err(|e| RpcError::app(e.to_string()))?;
             merge(&mut value, patch);
@@ -2120,7 +2123,9 @@ pub fn dispatch(
                 .filter(|v| v.is_object())
                 .cloned()
                 .ok_or_else(|| RpcError::invalid_params("`settings` must be an object"))?;
-            let current = core.texture_import_settings(path).map_err(from_editor)?;
+            let current = core
+                .texture_import_settings_for_edit(path)
+                .map_err(from_editor)?;
             let mut value =
                 serde_json::to_value(current).map_err(|e| RpcError::app(e.to_string()))?;
             merge(&mut value, patch);
@@ -2553,6 +2558,133 @@ mod tests {
             .count();
         // One hull for the rock's LOD group, not one per level.
         assert_eq!(hulls, 1);
+    }
+
+    /// Changing a model's level count rewrites the `Lod` of its placed instances (keeping
+    /// their tuning, as one undo step), and broken settings files are replaced instead of
+    /// blocking the change.
+    #[test]
+    fn model_settings_rewrite_placed_lods_and_repair_broken_files() {
+        use ember_runtime::core::{Lod, LodLevel, MeshRenderer, MeshSource};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let crate_glb = ember_runtime::renderer::samples::crate_glb().unwrap();
+        core.write_asset_bytes("art/crate.glb", &crate_glb).unwrap();
+        let lods = |n: u32| json!({"path": "art/crate.glb", "settings": {"lod_count": n}});
+        rpc(&mut core, "model.set_import_settings", lods(3)).unwrap();
+        let root = rpc(&mut core, "model.import", json!({"path": "art/crate.glb"})).unwrap();
+        let root = EntityId(root["id"].as_u64().unwrap());
+        let mesh_entity = core
+            .world
+            .descendants(root)
+            .into_iter()
+            .find(|id| core.world.has::<Lod>(*id))
+            .expect("a Lod");
+        let lod = |core: &EditorCore| core.world.get::<Lod>(mesh_entity).as_deref().cloned();
+        let placed = lod(&core).unwrap();
+        assert_eq!(placed.levels.len(), 3);
+        // Tune the instance.
+        let mut tuned = placed.clone();
+        tuned.levels[0].screen_size = 0.42;
+        tuned.cull_distance = 80.0;
+        core.world.insert(mesh_entity, tuned).unwrap();
+
+        rpc(&mut core, "model.set_import_settings", lods(1)).unwrap();
+        let fewer = lod(&core).unwrap();
+        assert_eq!(fewer.levels.len(), 1);
+        assert_eq!(
+            fewer.levels[0].mesh, placed.levels[0].mesh,
+            "LOD1 kept its node"
+        );
+        assert_eq!(fewer.levels[0].screen_size, 0.42, "tuning kept");
+        assert_eq!(fewer.cull_distance, 80.0);
+        core.undo().unwrap();
+        assert_eq!(lod(&core).unwrap().levels.len(), 3, "one undo step");
+        core.redo().unwrap();
+
+        rpc(&mut core, "model.set_import_settings", lods(2)).unwrap();
+        let more = lod(&core).unwrap();
+        assert_eq!(more.levels.len(), 2);
+        assert_eq!(
+            more.levels[1].mesh, placed.levels[1].mesh,
+            "same nodes as placed"
+        );
+        rpc(&mut core, "model.set_import_settings", lods(0)).unwrap();
+        assert!(lod(&core).is_none(), "levels gone");
+
+        // A hand-made Lod that lists other meshes is left alone.
+        let manual = Lod {
+            levels: vec![LodLevel {
+                mesh: MeshSource::default(),
+                screen_size: 0.3,
+            }],
+            ..Lod::default()
+        };
+        core.world.insert(mesh_entity, manual.clone()).unwrap();
+        rpc(&mut core, "model.set_import_settings", lods(2)).unwrap();
+        assert_eq!(lod(&core), Some(manual));
+        assert!(core.world.has::<MeshRenderer>(mesh_entity));
+
+        // Broken settings files are replaced with the defaults plus the change.
+        std::fs::write(dir.path().join("art/crate.glb.import.ron"), "((((").unwrap();
+        assert!(
+            rpc(
+                &mut core,
+                "model.import_settings",
+                json!({"path": "art/crate.glb"})
+            )
+            .is_err()
+        );
+        let repaired = rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "art/crate.glb", "settings": {"optimize": true}}),
+        )
+        .unwrap();
+        assert_eq!(repaired["optimize"], json!(true));
+        assert_eq!(
+            repaired["lod_count"],
+            json!(0),
+            "defaults, not the broken file"
+        );
+        let warned = |core: &EditorCore, needle: &str| {
+            core.log
+                .entries()
+                .any(|e| e.message.contains(needle) && e.message.contains("default settings"))
+        };
+        assert!(warned(&core, "crate.glb.import.ron"));
+        rpc(
+            &mut core,
+            "model.import_settings",
+            json!({"path": "art/crate.glb"}),
+        )
+        .unwrap();
+
+        let png = encode_png(64, 64, &vec![128; 64 * 64 * 4]).unwrap();
+        core.write_asset_bytes("art/wall.png", &png).unwrap();
+        std::fs::write(dir.path().join("art/wall.png.import.ron"), "not ron").unwrap();
+        let r = rpc(
+            &mut core,
+            "texture.set_import_settings",
+            json!({"path": "art/wall.png", "settings": {"max_size": 32}}),
+        )
+        .unwrap();
+        assert_eq!(r["settings"]["max_size"], json!(32));
+        assert_eq!(r["info"]["loaded_width"], json!(32));
+        assert!(warned(&core, "wall.png.import.ron"));
+        // Invalid paths are still errors.
+        assert!(
+            rpc(
+                &mut core,
+                "texture.set_import_settings",
+                json!({"path": "scripts/x.spk", "settings": {}}),
+            )
+            .is_err()
+        );
     }
 
     #[test]
