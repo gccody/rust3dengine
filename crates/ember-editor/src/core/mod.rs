@@ -180,6 +180,8 @@ pub struct EditorCore {
     viewport: viewport::ViewportState,
     /// Parsed glTF materials for the inspector (see [`EditorCore::model_materials`]).
     model_materials: std::cell::RefCell<materials::ModelMaterialCache>,
+    /// Reflection probe bake requests (see [`EditorCore::probe_bake_generation`]).
+    probe_bakes: u64,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -253,6 +255,7 @@ impl EditorCore {
             sound_preview: preview::SoundPreview::default(),
             viewport: viewport::ViewportState::default(),
             model_materials: Default::default(),
+            probe_bakes: 0,
         };
         core.load_debug_settings();
         core.load_viewport_state();
@@ -1692,6 +1695,8 @@ pub use import::{
 };
 mod materials;
 pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials};
+mod rendering;
+pub use rendering::{GradingTarget, probe_count, profile_path};
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]

@@ -1685,6 +1685,10 @@ pub fn overlay_lines(
                 Vec4::new(0.8, 0.6, 1.0, 0.7),
             );
         }
+        let scale = g.to_transform().scale;
+        for (min, max, color) in super::render_tools::volume_boxes(world, id, scale) {
+            box_lines(&mut lines, m, min, max, color);
+        }
     }
     lines
 }

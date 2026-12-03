@@ -200,6 +200,8 @@ impl EditorCamera {
             ortho_half_height: self.ortho.then(|| self.ortho_half_height()),
             exposure_compensation: 0.0,
             grading: None,
+            // The editor view stays sharp; depth of field belongs to game cameras.
+            depth_of_field: None,
         }
     }
 

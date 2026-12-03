@@ -217,6 +217,7 @@ fn capture_lit(
         CameraChoice::Editor => core.editor_camera.desc(),
     };
     renderer.set_lod_overrides(core.lod_previews());
+    renderer.sync_probe_bakes(core.probe_bake_generation());
     let pixels = renderer
         .render_to_rgba(
             ctx,

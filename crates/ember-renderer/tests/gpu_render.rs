@@ -707,6 +707,7 @@ fn garbage_frame_values_do_not_break_rendering() {
         ortho_half_height: None,
         exposure_compensation: 0.0,
         grading: None,
+        depth_of_field: None,
     };
     let frame = FrameDesc {
         sun: Some(DirectionalLightDesc {

@@ -45,6 +45,7 @@ pub mod particles;
 pub mod pause_menu;
 pub mod physics_meshes;
 pub mod render;
+pub mod render_effects;
 pub mod scene_manager;
 pub mod scripts;
 pub mod settings;

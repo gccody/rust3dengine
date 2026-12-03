@@ -1,6 +1,11 @@
 //! Image based lighting precomputation on the GPU: equirectangular -> cubemap conversion,
 //! environment mip chain, diffuse irradiance convolution, GGX specular prefiltering and the
 //! split-sum BRDF lookup table.
+//!
+//! Reflection probes take a shorter path: their six rendered faces are remapped into a
+//! cubemap by a compute pass (no read-back, no panorama), filtered like the sky, and only
+//! the irradiance and prefiltered cubes are kept ([`ProbeMaps`]); the source cube is
+//! dropped as soon as the filtering commands are submitted.
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -19,6 +24,11 @@ pub(crate) const BRDF_LUT_SIZE: u32 = 256;
 const MAX_PREFILTER_SIZE: u32 = 256;
 /// Maximum number of roughness levels in the prefiltered cubemap.
 const MAX_PREFILTER_MIPS: u32 = 6;
+/// Prefiltered cubemap size of reflection probes: fixed, so every probe fits a slot of the
+/// probe atlas (a cube array) and shares its roughness-to-mip mapping.
+pub(crate) const PROBE_PREFILTER_SIZE: u32 = 128;
+/// Prefiltered mip count of reflection probes (128 down to 4 texels).
+pub(crate) const PROBE_PREFILTER_MIPS: u32 = 6;
 /// GGX samples per texel for prefiltering.
 const PREFILTER_SAMPLES: u32 = 512;
 
@@ -58,11 +68,41 @@ pub(crate) struct Environment {
     pub prefiltered_mips: u32,
 }
 
+/// The filtered cubemaps of a reflection probe (the source cube is not kept).
+#[derive(Debug)]
+pub(crate) struct ProbeMaps {
+    /// Prefiltered specular cube ([`PROBE_PREFILTER_SIZE`], [`PROBE_PREFILTER_MIPS`]).
+    pub prefiltered_texture: wgpu::Texture,
+    /// Diffuse irradiance cube ([`IRRADIANCE_SIZE`]).
+    pub irradiance_texture: wgpu::Texture,
+    /// Number of mips in the prefiltered cubemap.
+    pub prefiltered_mips: u32,
+}
+
+impl ProbeMaps {
+    /// GPU memory of the maps in bytes.
+    pub(crate) fn gpu_bytes(&self) -> u64 {
+        cube_bytes(PROBE_PREFILTER_SIZE, self.prefiltered_mips) + cube_bytes(IRRADIANCE_SIZE, 1)
+    }
+}
+
+/// Bytes of an `HDR_FORMAT` cubemap of edge `size` with `mips` levels.
+pub(crate) fn cube_bytes(size: u32, mips: u32) -> u64 {
+    (0..mips)
+        .map(|m| {
+            let s = u64::from((size >> m).max(1));
+            s * s * 6 * 8
+        })
+        .sum()
+}
+
 /// Pipelines for environment processing plus the shared BRDF LUT.
 #[derive(Debug)]
 pub(crate) struct IblGenerator {
     equirect_layout: wgpu::BindGroupLayout,
     equirect_pipeline: wgpu::ComputePipeline,
+    faces_layout: wgpu::BindGroupLayout,
+    faces_pipeline: wgpu::ComputePipeline,
     downsample_layout: wgpu::BindGroupLayout,
     downsample_pipeline: wgpu::ComputePipeline,
     convolve_layout: wgpu::BindGroupLayout,
@@ -84,7 +124,9 @@ fn cube_texture(device: &wgpu::Device, label: &str, size: u32, mips: u32) -> wgp
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: HDR_FORMAT,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
@@ -134,6 +176,18 @@ impl IblGenerator {
                 storage_texture_entry(1, wgpu::TextureViewDimension::D2Array),
             ],
         });
+        let faces_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ibl faces layout"),
+            entries: &[
+                gpu_util::texture_entry(
+                    0,
+                    cs,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                    wgpu::TextureViewDimension::D2Array,
+                ),
+                storage_texture_entry(1, wgpu::TextureViewDimension::D2Array),
+            ],
+        });
         let downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ibl downsample layout"),
             entries: &[
@@ -170,6 +224,7 @@ impl IblGenerator {
             "ibl equirect",
             &[src::IBL_COMMON, src::IBL_EQUIRECT],
         );
+        let faces_module = shader(device, "ibl faces", &[src::IBL_COMMON, src::IBL_FACES]);
         let downsample_module = shader(device, "ibl downsample", &[src::IBL_DOWNSAMPLE]);
         let irradiance_module = shader(
             device,
@@ -189,6 +244,13 @@ impl IblGenerator {
             &layout(device, "ibl equirect pl", &[&equirect_layout]),
             &equirect_module,
             "cs_equirect_to_cube",
+        );
+        let faces_pipeline = compute_pipeline(
+            device,
+            "ibl faces pipeline",
+            &layout(device, "ibl faces pl", &[&faces_layout]),
+            &faces_module,
+            "cs_faces_to_cube",
         );
         let downsample_pipeline = compute_pipeline(
             device,
@@ -263,6 +325,8 @@ impl IblGenerator {
         Self {
             equirect_layout,
             equirect_pipeline,
+            faces_layout,
+            faces_pipeline,
             downsample_layout,
             downsample_pipeline,
             convolve_layout,
@@ -280,6 +344,193 @@ impl IblGenerator {
         queue: &wgpu::Queue,
         equirect: &RgbaF32Image,
         options: &EnvironmentOptions,
+    ) -> Result<Environment, RenderError> {
+        self.generate_sized(device, queue, equirect, options, None)
+    }
+
+    /// Filters the six rendered faces of a reflection probe capture (`faces`: a
+    /// `size`² 2D array of 6 `HDR_FORMAT` layers, cameras of
+    /// [`crate::effects::cube_face_basis`]) into [`ProbeMaps`]. Everything runs on the GPU:
+    /// the commands are submitted and nothing is waited for.
+    pub(crate) fn generate_probe(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        faces: &wgpu::Texture,
+        size: u32,
+    ) -> ProbeMaps {
+        let env_mips = mip_count(size, size);
+        let env = cube_texture(device, "probe source cubemap", size, env_mips);
+        let env_mip_views: Vec<wgpu::TextureView> =
+            (0..env_mips).map(|m| array_mip_view(&env, m)).collect();
+        let faces_view = faces.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("probe faces view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("probe ibl encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("probe faces to cube"),
+                timestamp_writes: None,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("probe faces bind group"),
+                layout: &self.faces_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&faces_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&env_mip_views[0]),
+                    },
+                ],
+            });
+            pass.set_pipeline(&self.faces_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(groups(size), groups(size), 6);
+            self.downsample_chain(device, &mut pass, &env_mip_views, size);
+        }
+        let (irradiance, prefiltered) = self.filter(
+            device,
+            &mut encoder,
+            &cube_view(&env),
+            (size, env_mips),
+            65504.0,
+            (PROBE_PREFILTER_SIZE, PROBE_PREFILTER_MIPS),
+        );
+        queue.submit([encoder.finish()]);
+        // `env` drops here; wgpu keeps it alive until the submitted work is done.
+        ProbeMaps {
+            prefiltered_texture: prefiltered,
+            irradiance_texture: irradiance,
+            prefiltered_mips: PROBE_PREFILTER_MIPS,
+        }
+    }
+
+    /// Fills mips `1..` of a cube from mip 0 (`views`: one 2D-array view per mip).
+    fn downsample_chain(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::ComputePass<'_>,
+        views: &[wgpu::TextureView],
+        size: u32,
+    ) {
+        pass.set_pipeline(&self.downsample_pipeline);
+        for mip in 1..views.len() {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("env downsample bind group"),
+                layout: &self.downsample_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&views[mip - 1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&views[mip]),
+                    },
+                ],
+            });
+            let size = (size >> mip).max(1);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(groups(size), groups(size), 6);
+        }
+    }
+
+    /// Records the irradiance convolution and GGX prefiltering of the cube `env_view`
+    /// (`env`: size and mips) and returns `(irradiance, prefiltered)`.
+    fn filter(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        env_view: &wgpu::TextureView,
+        env: (u32, u32),
+        max_radiance: f32,
+        (prefilter_size, prefiltered_mips): (u32, u32),
+    ) -> (wgpu::Texture, wgpu::Texture) {
+        let (env_size, env_mips) = env;
+        let irradiance = cube_texture(device, "irradiance cubemap", IRRADIANCE_SIZE, 1);
+        let prefiltered = cube_texture(
+            device,
+            "prefiltered cubemap",
+            prefilter_size,
+            prefiltered_mips,
+        );
+        let convolve_bg = |target: &wgpu::TextureView, roughness: f32, samples: u32| {
+            let params = ConvolveParams {
+                params: [roughness, env_size as f32, samples as f32, env_mips as f32],
+                limits: [max_radiance, 0.0, 0.0, 0.0],
+            };
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ibl convolve params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ibl convolve bind group"),
+                layout: &self.convolve_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(env_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(target),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: buffer.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("ibl convolution pass"),
+            timestamp_writes: None,
+        });
+        let irr_view = array_mip_view(&irradiance, 0);
+        let bg = convolve_bg(&irr_view, 0.0, 0);
+        pass.set_pipeline(&self.irradiance_pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(groups(IRRADIANCE_SIZE), groups(IRRADIANCE_SIZE), 6);
+
+        pass.set_pipeline(&self.prefilter_pipeline);
+        for mip in 0..prefiltered_mips {
+            let roughness = if prefiltered_mips > 1 {
+                mip as f32 / (prefiltered_mips - 1) as f32
+            } else {
+                0.0
+            };
+            let view = array_mip_view(&prefiltered, mip);
+            let bg = convolve_bg(&view, roughness, PREFILTER_SAMPLES);
+            let size = (prefilter_size >> mip).max(1);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(groups(size), groups(size), 6);
+        }
+        drop(pass);
+        (irradiance, prefiltered)
+    }
+
+    /// Environment processing; `prefilter` fixes the prefiltered cubemap's `(size, mips)`
+    /// instead of deriving them from the source.
+    fn generate_sized(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        equirect: &RgbaF32Image,
+        options: &EnvironmentOptions,
+        prefilter: Option<(u32, u32)>,
     ) -> Result<Environment, RenderError> {
         let max_radiance = if options.max_radiance.is_finite() && options.max_radiance > 0.0 {
             options.max_radiance.min(65504.0)
@@ -336,16 +587,11 @@ impl IblGenerator {
         let env_size = env_size_for(equirect.width, max_dim);
         let env_mips = mip_count(env_size, env_size);
         let env = cube_texture(device, "environment cubemap", env_size, env_mips);
-        let irradiance = cube_texture(device, "irradiance cubemap", IRRADIANCE_SIZE, 1);
-        let prefilter_size = env_size.min(MAX_PREFILTER_SIZE);
-        let prefiltered_mips = (mip_count(prefilter_size, prefilter_size).saturating_sub(2))
-            .clamp(1, MAX_PREFILTER_MIPS);
-        let prefiltered = cube_texture(
-            device,
-            "prefiltered cubemap",
-            prefilter_size,
-            prefiltered_mips,
-        );
+        let prefilter = prefilter.unwrap_or_else(|| {
+            let size = env_size.min(MAX_PREFILTER_SIZE);
+            let mips = (mip_count(size, size).saturating_sub(2)).clamp(1, MAX_PREFILTER_MIPS);
+            (size, mips)
+        });
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ibl encoder"),
@@ -375,94 +621,25 @@ impl IblGenerator {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(groups(env_size), groups(env_size), 6);
 
-            pass.set_pipeline(&self.downsample_pipeline);
-            for mip in 1..env_mips as usize {
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("env downsample bind group"),
-                    layout: &self.downsample_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&env_mip_views[mip - 1]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&env_mip_views[mip]),
-                        },
-                    ],
-                });
-                let size = (env_size >> mip).max(1);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(groups(size), groups(size), 6);
-            }
+            self.downsample_chain(device, &mut pass, &env_mip_views, env_size);
         }
         let env_view = cube_view(&env);
 
-        let convolve_bg = |target: &wgpu::TextureView, roughness: f32, samples: u32| {
-            let params = ConvolveParams {
-                params: [roughness, env_size as f32, samples as f32, env_mips as f32],
-                limits: [max_radiance, 0.0, 0.0, 0.0],
-            };
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ibl convolve params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ibl convolve bind group"),
-                layout: &self.convolve_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&env_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(target),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: buffer.as_entire_binding(),
-                    },
-                ],
-            })
-        };
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ibl convolution pass"),
-                timestamp_writes: None,
-            });
-            let irr_view = array_mip_view(&irradiance, 0);
-            let bg = convolve_bg(&irr_view, 0.0, 0);
-            pass.set_pipeline(&self.irradiance_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups(IRRADIANCE_SIZE), groups(IRRADIANCE_SIZE), 6);
-
-            pass.set_pipeline(&self.prefilter_pipeline);
-            for mip in 0..prefiltered_mips {
-                let roughness = if prefiltered_mips > 1 {
-                    mip as f32 / (prefiltered_mips - 1) as f32
-                } else {
-                    0.0
-                };
-                let view = array_mip_view(&prefiltered, mip);
-                let bg = convolve_bg(&view, roughness, PREFILTER_SAMPLES);
-                let size = (prefilter_size >> mip).max(1);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(groups(size), groups(size), 6);
-            }
-        }
+        let (irradiance, prefiltered) = self.filter(
+            device,
+            &mut encoder,
+            &env_view,
+            (env_size, env_mips),
+            max_radiance,
+            prefilter,
+        );
         queue.submit([encoder.finish()]);
 
         Ok(Environment {
             env_view,
             irradiance_view: cube_view(&irradiance),
             prefiltered_view: cube_view(&prefiltered),
-            prefiltered_mips,
+            prefiltered_mips: prefilter.1,
         })
     }
 }

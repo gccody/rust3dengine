@@ -1,0 +1,728 @@
+//! GPU tests for the round-5 rendering features: stylised shading (toon bands, rim light,
+//! outlines), depth of field, reflection probes (capture, volumes, box projection) and soft
+//! and lit particles. Skip without an adapter.
+
+mod common;
+
+use common::*;
+use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ember_renderer::{
+    CameraDesc, DepthOfFieldSettings, DirectionalLightDesc, DofQuality, DrawItem, FrameDesc,
+    MaterialParams, MeshData, ParticleBatch, ParticleBlendMode, ParticleInstance,
+    ReflectionProbeDesc, RenderSettings, StylizedShading, Tonemapper,
+};
+
+const SIZE: u32 = 128;
+
+/// No IBL, no sky, no post effects, linear clamp tonemapping: output = linear color.
+fn flat_settings() -> RenderSettings {
+    let mut s = plain_settings();
+    s.show_skybox = false;
+    s.clear_color = Vec3::ZERO;
+    s.ibl_intensity = 0.0;
+    s.tonemapper = Tonemapper::None;
+    s.fxaa = false;
+    s
+}
+
+fn camera() -> CameraDesc {
+    CameraDesc::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.8, 0.1, 100.0)
+}
+
+fn sun(direction: Vec3, intensity: f32) -> DirectionalLightDesc {
+    DirectionalLightDesc {
+        direction,
+        color: Vec3::ONE,
+        intensity,
+        cast_shadows: false,
+    }
+}
+
+fn emissive(color: Vec3) -> MaterialParams {
+    MaterialParams {
+        emissive: color,
+        emissive_strength: 1.0,
+        ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+    }
+}
+
+/// Fraction of the given luma values that fall into the `bins` most common values.
+fn concentration(values: &[u8], bins: usize) -> f32 {
+    let mut histogram = [0usize; 256];
+    for v in values {
+        histogram[*v as usize] += 1;
+    }
+    let mut counts: Vec<usize> = histogram.to_vec();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    counts[..bins].iter().sum::<usize>() as f32 / values.len().max(1) as f32
+}
+
+#[test]
+fn toon_bands_quantize_the_lighting() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let sphere = renderer.create_mesh(&ctx, &MeshData::uv_sphere(1.0, 64, 32));
+    let settings = flat_settings();
+    let shade = |renderer: &mut ember_renderer::Renderer, stylized: StylizedShading| {
+        let draws = [draw(
+            sphere,
+            MaterialParams {
+                stylized,
+                ..gray(0.8, 0.6)
+            },
+            Mat4::IDENTITY,
+            false,
+        )];
+        let frame = FrameDesc {
+            draws: &draws,
+            sun: Some(sun(Vec3::new(-1.0, -0.6, -0.8), 2.5)),
+            ..FrameDesc::new(camera(), &settings)
+        };
+        render(renderer, &ctx, &frame, SIZE, SIZE)
+    };
+    let lit_values = |img: &Image| -> Vec<u8> {
+        let mut values = Vec::new();
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let l = img.luma(x, y);
+                if l > 4.0 {
+                    values.push(l.round() as u8);
+                }
+            }
+        }
+        values
+    };
+    let pbr = shade(&mut renderer, StylizedShading::default());
+    pbr.save("effects_toon_off");
+    let toon = shade(
+        &mut renderer,
+        StylizedShading {
+            toon_bands: 3,
+            band_smoothness: 0.02,
+            ..StylizedShading::default()
+        },
+    );
+    toon.save("effects_toon_on");
+    let (pbr_values, toon_values) = (lit_values(&pbr), lit_values(&toon));
+    assert!(toon_values.len() > 1000, "the lit side is visible");
+    let (pbr_c, toon_c) = (
+        concentration(&pbr_values, 3),
+        concentration(&toon_values, 3),
+    );
+    assert!(toon_c > 0.85, "three flat bands: {toon_c}");
+    assert!(pbr_c < 0.4, "smooth PBR falloff: {pbr_c}");
+}
+
+#[test]
+fn rim_light_brightens_the_silhouette() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let sphere = renderer.create_mesh(&ctx, &MeshData::uv_sphere(1.0, 64, 32));
+    let settings = flat_settings();
+    let draws = [draw(
+        sphere,
+        MaterialParams {
+            stylized: StylizedShading {
+                rim_color: Vec3::new(1.0, 0.2, 0.0),
+                rim_strength: 2.0,
+                rim_power: 2.0,
+                ..StylizedShading::default()
+            },
+            ..gray(0.0, 0.8)
+        },
+        Mat4::IDENTITY,
+        false,
+    )];
+    let frame = FrameDesc {
+        draws: &draws,
+        ..FrameDesc::new(camera(), &settings)
+    };
+    let img = render(&mut renderer, &ctx, &frame, SIZE, SIZE);
+    img.save("effects_rim");
+    let (cx, cy) = project(&camera(), SIZE, SIZE, Vec3::ZERO);
+    assert!(img.pixel(cx, cy)[0] < 10, "{:?}", img.pixel(cx, cy));
+    // Near the silhouette (the point of the sphere seen at a grazing angle).
+    let edge = img.mean_rgb(cx - 36, cy, 1);
+    assert!(edge.x > 150.0 && edge.x > edge.z + 100.0, "{edge}");
+}
+
+#[test]
+fn outlines_surround_the_silhouette_at_a_fixed_pixel_width() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let sphere = renderer.create_mesh(&ctx, &MeshData::uv_sphere(1.0, 64, 32));
+    let settings = flat_settings();
+    let (cx, cy) = project(&camera(), SIZE, SIZE, Vec3::ZERO);
+    // Horizontal pixel radius of the silhouette.
+    let radius = {
+        let tangent = (1.0f32 / 15.0).sqrt();
+        (tangent / 0.4f32.tan() * SIZE as f32 * 0.5) as u32
+    };
+    let outlined = |renderer: &mut ember_renderer::Renderer, width: f32, transform: Mat4| {
+        let draws = [draw(
+            sphere,
+            MaterialParams {
+                stylized: StylizedShading {
+                    outline_width: width,
+                    outline_color: Vec3::new(0.0, 1.0, 0.0),
+                    ..StylizedShading::default()
+                },
+                ..emissive(Vec3::new(0.5, 0.0, 0.0))
+            },
+            transform,
+            false,
+        )];
+        let frame = FrameDesc {
+            draws: &draws,
+            ..FrameDesc::new(camera(), &settings)
+        };
+        render(renderer, &ctx, &frame, SIZE, SIZE)
+    };
+    let plain = outlined(&mut renderer, 0.0, Mat4::IDENTITY);
+    let img = outlined(&mut renderer, 5.0, Mat4::IDENTITY);
+    img.save("effects_outline");
+    let just_outside = img.pixel(cx + radius + 3, cy);
+    assert!(
+        just_outside[1] > 200 && just_outside[0] < 30,
+        "{just_outside:?}"
+    );
+    assert!(plain.pixel(cx + radius + 3, cy)[1] < 10);
+    assert!(img.pixel(cx + radius + 12, cy)[1] < 10, "only a few pixels");
+    let centre = img.pixel(cx, cy);
+    assert!(centre[0] > 150 && centre[1] < 10, "{centre:?}");
+    // Mirrored transforms still outline (the mirrored hull pipeline).
+    let mirrored = outlined(
+        &mut renderer,
+        5.0,
+        Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)),
+    );
+    let p = mirrored.pixel(cx + radius + 3, cy);
+    assert!(p[1] > 200 && mirrored.pixel(cx, cy)[0] > 150, "{p:?}");
+}
+
+/// Pixels with a luma strictly between 15% and 85% of `peak` along row `y`, `x0..x1`.
+fn edge_width(img: &Image, y: u32, x0: u32, x1: u32, peak: f32) -> usize {
+    (x0..x1)
+        .filter(|x| {
+            let l = img.luma(*x, y);
+            l > peak * 0.15 && l < peak * 0.85
+        })
+        .count()
+}
+
+#[test]
+fn depth_of_field_blurs_out_of_focus_objects_only() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    // A telephoto lens focused at 4 m.
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.2, 0.1, 100.0);
+    let near_pos = Vec3::new(-0.15, 0.0, 0.0);
+    let far_pos = Vec3::new(1.2, 0.0, -26.0);
+    let draws = [
+        draw(
+            cube,
+            emissive(Vec3::ONE),
+            Mat4::from_scale_rotation_translation(Vec3::splat(0.2), Quat::IDENTITY, near_pos),
+            false,
+        ),
+        draw(
+            cube,
+            emissive(Vec3::ONE),
+            Mat4::from_scale_rotation_translation(Vec3::splat(1.5), Quat::IDENTITY, far_pos),
+            false,
+        ),
+    ];
+    let dof = DepthOfFieldSettings {
+        enabled: true,
+        focus_distance: 4.0,
+        f_stop: 1.4,
+        max_blur: 64.0,
+        quality: DofQuality::High,
+    };
+    let mut settings = flat_settings();
+    settings.msaa_samples = 1;
+    let shot = |renderer: &mut ember_renderer::Renderer,
+                settings: &RenderSettings,
+                camera_dof: Option<DepthOfFieldSettings>| {
+        let frame = FrameDesc {
+            draws: &draws,
+            ..FrameDesc::new(
+                CameraDesc {
+                    depth_of_field: camera_dof,
+                    ..camera
+                },
+                settings,
+            )
+        };
+        render(renderer, &ctx, &frame, SIZE, SIZE)
+    };
+    let sharp = shot(&mut renderer, &settings, None);
+    let blurred = shot(&mut renderer, &settings, Some(dof));
+    sharp.save("effects_dof_off");
+    blurred.save("effects_dof_on");
+    let (nx, ny) = project(&camera, SIZE, SIZE, near_pos);
+    let (fx, fy) = project(&camera, SIZE, SIZE, far_pos);
+    let peak = sharp.luma(fx, fy);
+    assert!(peak > 200.0, "{peak}");
+    // The far cube's right edge spreads over many pixels, the focused cube's stays crisp.
+    let far_sharp = edge_width(&sharp, fy, fx, (fx + 30).min(SIZE), peak);
+    let far_blurred = edge_width(&blurred, fy, fx, (fx + 30).min(SIZE), peak);
+    assert!(far_sharp <= 2, "{far_sharp}");
+    assert!(far_blurred >= 5, "{far_blurred}");
+    let near_blurred = edge_width(&blurred, ny, nx, nx + 15, peak);
+    assert!(
+        near_blurred <= 2,
+        "the focus plane stays sharp: {near_blurred}"
+    );
+    assert!(blurred.luma(nx, ny) > 200.0);
+
+    // The settings enable it for cameras without their own; a camera can switch it off.
+    let mut with_dof = settings.clone();
+    with_dof.depth_of_field = dof;
+    let from_settings = shot(&mut renderer, &with_dof, None);
+    assert!(edge_width(&from_settings, fy, fx, (fx + 30).min(SIZE), peak) >= 5);
+    let off = DepthOfFieldSettings {
+        enabled: false,
+        ..dof
+    };
+    let overridden = shot(&mut renderer, &with_dof, Some(off));
+    assert!(edge_width(&overridden, fy, fx, (fx + 30).min(SIZE), peak) <= 2);
+
+    // Garbage parameters never break the frame.
+    let garbage = DepthOfFieldSettings {
+        enabled: true,
+        focus_distance: f32::NAN,
+        f_stop: -1.0,
+        max_blur: f32::INFINITY,
+        quality: DofQuality::Low,
+    };
+    let img = shot(&mut renderer, &settings, Some(garbage));
+    assert!(img.luma(nx, ny) > 100.0 || img.luma(fx, fy) > 100.0);
+}
+
+/// A chrome sphere inside a closed, emissive red room lit by the default sky IBL.
+struct Room {
+    draws: Vec<DrawItem>,
+    settings: RenderSettings,
+    camera: CameraDesc,
+}
+
+fn red_room(renderer: &mut ember_renderer::Renderer, ctx: &ember_renderer::GpuContext) -> Room {
+    let cube = renderer.create_mesh(ctx, &MeshData::cube(20.0));
+    let sphere = renderer.create_mesh(ctx, &MeshData::uv_sphere(1.0, 64, 32));
+    let mut settings = plain_settings();
+    settings.show_skybox = false;
+    settings.tonemapper = Tonemapper::None;
+    settings.fxaa = false;
+    let walls = MaterialParams {
+        double_sided: true,
+        ..emissive(Vec3::new(0.8, 0.0, 0.0))
+    };
+    Room {
+        draws: vec![
+            draw(cube, walls, Mat4::IDENTITY, false),
+            draw(
+                sphere,
+                gray(1.0, 0.05).with_metallic(1.0),
+                Mat4::IDENTITY,
+                false,
+            ),
+        ],
+        settings,
+        camera: camera(),
+    }
+}
+
+trait WithMetallic {
+    fn with_metallic(self, metallic: f32) -> Self;
+}
+
+impl WithMetallic for MaterialParams {
+    fn with_metallic(self, metallic: f32) -> Self {
+        Self { metallic, ..self }
+    }
+}
+
+#[test]
+fn reflection_probes_replace_the_sky_inside_their_volume() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let room = red_room(&mut renderer, &ctx);
+    let frame = FrameDesc {
+        draws: &room.draws,
+        ..FrameDesc::new(room.camera, &room.settings)
+    };
+    let (cx, cy) = project(&room.camera, SIZE, SIZE, Vec3::ZERO);
+    let before = render(&mut renderer, &ctx, &frame, SIZE, SIZE);
+    before.save("effects_probe_none");
+    let sky = before.mean_rgb(cx, cy, 2);
+    assert!(
+        sky.z > sky.x,
+        "without a probe the chrome reflects the sky: {sky}"
+    );
+
+    let probe = renderer
+        .capture_reflection_probe(&ctx, &frame, Vec3::ZERO, 64)
+        .expect("capture");
+    assert_eq!(renderer.reflection_probe_count(), 1);
+    // Capturing leaves the regular view untouched.
+    let again = render(&mut renderer, &ctx, &frame, SIZE, SIZE);
+    assert_eq!(
+        again.pixels, before.pixels,
+        "capture must not disturb the view"
+    );
+
+    let volume = |scale: f32, translation: Vec3| ReflectionProbeDesc {
+        probe,
+        transform: Mat4::from_scale_rotation_translation(
+            Vec3::splat(scale),
+            Quat::IDENTITY,
+            translation,
+        ),
+        capture_position: Vec3::ZERO,
+        box_projection: true,
+        blend_distance: 0.0,
+        intensity: 1.0,
+        priority: 0,
+    };
+    let probes = [volume(10.0, Vec3::ZERO)];
+    let with_probe = FrameDesc {
+        reflection_probes: &probes,
+        ..frame
+    };
+    let img = render(&mut renderer, &ctx, &with_probe, SIZE, SIZE);
+    img.save("effects_probe_room");
+    let red = img.mean_rgb(cx, cy, 2);
+    assert!(
+        red.x > 120.0 && red.x > red.z * 3.0,
+        "the probe reflects the red room: {red}"
+    );
+
+    // A volume elsewhere does not light the sphere; intensity scales the probe.
+    let away = [volume(1.0, Vec3::new(0.0, 0.0, -8.0))];
+    let img = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            reflection_probes: &away,
+            ..frame
+        },
+        SIZE,
+        SIZE,
+    );
+    let c = img.mean_rgb(cx, cy, 2);
+    assert!(c.z > c.x, "outside the volume the sky lights it: {c}");
+    let dim = [ReflectionProbeDesc {
+        intensity: 0.25,
+        ..probes[0]
+    }];
+    let img = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            reflection_probes: &dim,
+            ..frame
+        },
+        SIZE,
+        SIZE,
+    );
+    assert!(img.mean_rgb(cx, cy, 2).x < red.x - 30.0);
+
+    // Destroyed probes are ignored (the sky comes back), handles are not reused blindly.
+    assert!(renderer.destroy_reflection_probe(probe));
+    assert!(!renderer.destroy_reflection_probe(probe));
+    assert!(!renderer.is_reflection_probe(probe));
+    let img = render(&mut renderer, &ctx, &with_probe, SIZE, SIZE);
+    assert_eq!(img.pixels, before.pixels);
+
+    // Invalid captures are errors, not panics.
+    assert!(
+        renderer
+            .capture_reflection_probe(&ctx, &frame, Vec3::NAN, 64)
+            .is_err()
+    );
+    // Out-of-range resolutions are clamped.
+    let tiny = renderer
+        .capture_reflection_probe(&ctx, &frame, Vec3::ZERO, 0)
+        .expect("clamped capture");
+    assert!(renderer.is_reflection_probe(tiny));
+}
+
+#[test]
+fn box_projection_corrects_reflection_parallax() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // A dark 10 m room whose +Z wall is blue for x < 2 and green for x > 2.
+    let room = renderer.create_mesh(&ctx, &MeshData::cube(10.4));
+    let sphere = renderer.create_mesh(&ctx, &MeshData::uv_sphere(0.5, 48, 24));
+    let blue_wall = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::new(7.0, 10.0), 0));
+    let green_wall = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::new(3.0, 10.0), 0));
+    // The plane faces +Y; turned to face -Z, into the room.
+    let wall = |x: f32| {
+        Mat4::from_translation(Vec3::new(x, 0.0, 4.9))
+            * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+    };
+    let two_sided = |m: MaterialParams| MaterialParams {
+        double_sided: true,
+        ..m
+    };
+    let draws = [
+        draw(room, two_sided(gray(0.0, 1.0)), Mat4::IDENTITY, false),
+        draw(
+            blue_wall,
+            two_sided(emissive(Vec3::new(0.0, 0.0, 1.0))),
+            wall(-1.5),
+            false,
+        ),
+        draw(
+            green_wall,
+            two_sided(emissive(Vec3::new(0.0, 1.0, 0.0))),
+            wall(3.5),
+            false,
+        ),
+        draw(
+            sphere,
+            gray(1.0, 0.05).with_metallic(1.0),
+            Mat4::from_translation(Vec3::new(4.0, 0.0, 0.0)),
+            false,
+        ),
+    ];
+    let mut settings = plain_settings();
+    settings.show_skybox = false;
+    settings.ibl_intensity = 0.0;
+    settings.tonemapper = Tonemapper::None;
+    settings.fxaa = false;
+    let camera = CameraDesc::look_at(
+        Vec3::new(4.0, 0.0, 3.0),
+        Vec3::new(4.0, 0.0, 0.0),
+        0.6,
+        0.1,
+        100.0,
+    );
+    let frame = FrameDesc {
+        draws: &draws,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let probe = renderer
+        .capture_reflection_probe(&ctx, &frame, Vec3::ZERO, 128)
+        .expect("capture");
+    let probes = |box_projection: bool| {
+        [ReflectionProbeDesc {
+            probe,
+            transform: Mat4::from_scale(Vec3::splat(5.0)),
+            capture_position: Vec3::ZERO,
+            box_projection,
+            blend_distance: 0.0,
+            intensity: 1.0,
+            priority: 0,
+        }]
+    };
+    let (cx, cy) = project(&camera, SIZE, SIZE, Vec3::new(4.0, 0.0, 0.0));
+    // The sphere's centre reflects straight back (+Z), hitting the wall at x = 4: green.
+    let projected = probes(true);
+    let img = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            reflection_probes: &projected,
+            ..frame
+        },
+        SIZE,
+        SIZE,
+    );
+    img.save("effects_probe_box_projection");
+    let c = img.mean_rgb(cx, cy, 1);
+    assert!(c.y > 80.0 && c.y > c.z * 2.0, "box projected: {c}");
+    // Without box projection the cubemap is read as if infinitely far away: the +Z
+    // direction from the capture point sees the blue part of the wall.
+    let infinite = probes(false);
+    let img = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            reflection_probes: &infinite,
+            ..frame
+        },
+        SIZE,
+        SIZE,
+    );
+    img.save("effects_probe_infinite");
+    let c = img.mean_rgb(cx, cy, 1);
+    assert!(c.z > 80.0 && c.z > c.y * 2.0, "infinite: {c}");
+}
+
+#[test]
+fn probe_blend_distance_fades_at_the_volume_edge() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let room = red_room(&mut renderer, &ctx);
+    let frame = FrameDesc {
+        draws: &room.draws,
+        ..FrameDesc::new(room.camera, &room.settings)
+    };
+    let probe = renderer
+        .capture_reflection_probe(&ctx, &frame, Vec3::ZERO, 32)
+        .expect("capture");
+    let (cx, cy) = project(&room.camera, SIZE, SIZE, Vec3::ZERO);
+    let red_at = |renderer: &mut ember_renderer::Renderer, blend: f32| {
+        // The sphere's front point (z = 1) is 1 m inside the volume's +Z face.
+        let probes = [ReflectionProbeDesc {
+            probe,
+            transform: Mat4::from_scale(Vec3::splat(2.0)),
+            capture_position: Vec3::ZERO,
+            box_projection: false,
+            blend_distance: blend,
+            intensity: 1.0,
+            priority: 0,
+        }];
+        let img = render(
+            renderer,
+            &ctx,
+            &FrameDesc {
+                reflection_probes: &probes,
+                ..frame
+            },
+            SIZE,
+            SIZE,
+        );
+        img.mean_rgb(cx, cy, 1)
+    };
+    let hard = red_at(&mut renderer, 0.0);
+    let soft = red_at(&mut renderer, 4.0);
+    // A quarter of the probe at the sphere's front, the sky (bright, bluish) fills the rest.
+    assert!(hard.x > soft.x + 10.0, "{hard} vs {soft}");
+    assert!(soft.z > hard.z + 100.0, "{hard} vs {soft}");
+}
+
+#[test]
+fn soft_particles_fade_near_geometry() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let wall = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(10.0), 0));
+    let settings = flat_settings();
+    // A black wall 0.2 m behind the particle.
+    let draws = [draw(
+        wall,
+        gray(0.0, 1.0),
+        Mat4::from_translation(Vec3::new(0.0, 0.0, -0.2))
+            * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2),
+        false,
+    )];
+    let particles = [ParticleInstance {
+        position: Vec3::ZERO,
+        size: 2.0,
+        color: Vec4::ONE,
+        rotation: 0.0,
+        frame: 0,
+    }];
+    let (cx, cy) = project(&camera(), SIZE, SIZE, Vec3::ZERO);
+    let brightness = |renderer: &mut ember_renderer::Renderer, soft_distance: f32, samples| {
+        let batches = [ParticleBatch {
+            count: 1,
+            soft_distance,
+            ..ParticleBatch::default()
+        }];
+        let mut settings = settings.clone();
+        settings.msaa_samples = samples;
+        let frame = FrameDesc {
+            draws: &draws,
+            particle_batches: &batches,
+            particles: &particles,
+            ..FrameDesc::new(camera(), &settings)
+        };
+        let img = render(renderer, &ctx, &frame, SIZE, SIZE);
+        img.save(&format!("effects_soft_{soft_distance}_{samples}"));
+        img.luma(cx, cy)
+    };
+    for samples in [1, 4] {
+        let hard = brightness(&mut renderer, 0.0, samples);
+        let short = brightness(&mut renderer, 0.05, samples);
+        let soft = brightness(&mut renderer, 1.0, samples);
+        assert!(hard > 240.0, "{hard}");
+        assert!(
+            (short - hard).abs() < 3.0,
+            "beyond the fade distance: {short}"
+        );
+        // 0.2 of a 1 m fade: smoothstep(0.2) ≈ 0.1 linear → ~90 in sRGB.
+        assert!(soft < 130.0 && soft > 40.0, "faded near the wall: {soft}");
+    }
+}
+
+#[test]
+fn lit_particles_take_the_scene_light() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = flat_settings();
+    settings.clear_color = Vec3::new(0.0, 0.0, 1.0);
+    let particles = [ParticleInstance {
+        position: Vec3::ZERO,
+        size: 2.0,
+        color: Vec4::ONE,
+        rotation: 0.0,
+        frame: 0,
+    }];
+    let (cx, cy) = project(&camera(), SIZE, SIZE, Vec3::ZERO);
+    let shot = |renderer: &mut ember_renderer::Renderer, lit: f32, light: Option<f32>| {
+        let batches = [ParticleBatch {
+            count: 1,
+            lit,
+            blend: ParticleBlendMode::Alpha,
+            ..ParticleBatch::default()
+        }];
+        let frame = FrameDesc {
+            particle_batches: &batches,
+            particles: &particles,
+            // Travelling towards -Z: lights the camera-facing side.
+            sun: light.map(|i| sun(Vec3::NEG_Z, i)),
+            ..FrameDesc::new(camera(), &settings)
+        };
+        render(renderer, &ctx, &frame, SIZE, SIZE).pixel(cx, cy)
+    };
+    let unlit = shot(&mut renderer, 0.0, None);
+    assert!(
+        unlit[0] > 245 && unlit[2] > 245,
+        "emissive white: {unlit:?}"
+    );
+    let dark = shot(&mut renderer, 1.0, None);
+    assert!(
+        dark[0] < 10 && dark[2] < 30,
+        "no light reaches it: {dark:?}"
+    );
+    let half = shot(&mut renderer, 0.5, None);
+    assert!(half[0] > 150 && half[0] < 220, "half lit: {half:?}");
+    // A sun of intensity π: wrapped diffuse 1 at the centre → white again.
+    let sunlit = shot(&mut renderer, 1.0, Some(std::f32::consts::PI));
+    assert!(sunlit[0] > 235, "{sunlit:?}");
+    // Point lights reach it too.
+    let point = [ember_renderer::PointLightDesc {
+        position: Vec3::new(0.0, 0.0, 1.0),
+        color: Vec3::ONE,
+        intensity: 20.0,
+        range: 5.0,
+        cast_shadows: false,
+    }];
+    let batches = [ParticleBatch {
+        count: 1,
+        lit: 1.0,
+        blend: ParticleBlendMode::Alpha,
+        ..ParticleBatch::default()
+    }];
+    let frame = FrameDesc {
+        particle_batches: &batches,
+        particles: &particles,
+        point_lights: &point,
+        ..FrameDesc::new(camera(), &settings)
+    };
+    let p = render(&mut renderer, &ctx, &frame, SIZE, SIZE).pixel(cx, cy);
+    assert!(p[0] > 100, "{p:?}");
+}

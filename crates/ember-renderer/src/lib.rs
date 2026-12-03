@@ -3,7 +3,8 @@
 //! The wgpu renderer of the Ember engine: physically based forward shading with image based
 //! lighting, directional, point and spot lights (cascaded sun shadows and a budgeted shadow
 //! atlas for local lights), fog, SSAO, MSAA/FXAA, bloom, eye adaptation, ACES/AgX
-//! tonemapping with color grading and LUTs, instanced particle billboards, debug views and
+//! tonemapping with color grading and LUTs, depth of field, box-projected reflection probes,
+//! stylised (toon, rim, outline) materials, soft and lit particle billboards, debug views and
 //! debug lines.
 //!
 //! The renderer is decoupled from the ECS. Every frame the runtime describes the scene with a
@@ -19,6 +20,7 @@
 
 pub mod color;
 mod context;
+pub mod effects;
 pub mod error;
 pub mod frame;
 pub mod glb;
@@ -51,6 +53,7 @@ pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, M
 /// Re-export of the wgpu version the renderer is built against.
 pub use wgpu;
 
+pub use effects::{ProbeHandle, ReflectionProbeDesc, StylizedShading};
 pub use error::RenderError;
 pub use frame::{
     AlphaMode, CameraDesc, DebugLine, DebugView, Deform, DirectionalLightDesc, DrawItem, FrameDesc,
@@ -58,8 +61,8 @@ pub use frame::{
     TextureHandle, TextureWrap, UvTransform,
 };
 pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
-pub use particles::{ParticleBatch, ParticleBlendMode, ParticleInstance};
+pub use particles::{MAX_SOFT_DISTANCE, ParticleBatch, ParticleBlendMode, ParticleInstance};
 pub use settings::{
-    AutoExposureSettings, BloomSettings, ColorGradingSettings, FogMode, FogSettings,
-    RenderSettings, ShadowSettings, SsaoSettings, Tonemapper,
+    AutoExposureSettings, BloomSettings, ColorGradingSettings, DepthOfFieldSettings, DofQuality,
+    FogMode, FogSettings, RenderSettings, ShadowSettings, SsaoSettings, Tonemapper,
 };

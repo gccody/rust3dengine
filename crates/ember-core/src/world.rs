@@ -21,6 +21,7 @@ use crate::particles::ParticleEmitter;
 use crate::persistent::Persistent;
 use crate::physics::{CharacterController, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
+use crate::render_features::{PostProcessVolume, ReflectionProbe};
 use crate::ui::{
     UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
     UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
@@ -359,6 +360,8 @@ define_components! {
     Blockout => blockout: Blockout,
     ParticleEmitter => particle_emitter: ParticleEmitter,
     Lod => lod: Lod,
+    ReflectionProbe => reflection_probe: ReflectionProbe,
+    PostProcessVolume => post_process_volume: PostProcessVolume,
 }
 
 /// What [`World::instantiate_records`] does with entity references (parent

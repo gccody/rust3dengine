@@ -110,10 +110,14 @@ Remaining after the r4-gameplay fixes:
 * Game UI: no dropdown, no right-to-left text, world-space canvases have no
   depth test.
 * Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not
-  imported.
-* Particles: CPU simulation only (no collisions, trails, sub-emitters, soft
-  depth fade or lighting). LOD: instant switches with hysteresis, no
-  cross-fade.
+  imported. No screen-space reflections (r5 shipped reflection probes, which
+  are static captures: they refresh on load, when moved and on *Bake
+  Reflection Probes*, not when their surroundings change; at most 4 per
+  frame; captures use the main camera's culling and LOD). Lit particles take
+  no local-light shadows. Outlines need closed, opaque meshes. Depth of field
+  assumes metres.
+* Particles: CPU simulation only (no collisions, trails, sub-emitters). LOD:
+  instant switches with hysteresis, no cross-fade.
 * GPU: creating/destroying several Vulkan devices at once in one process
   can deadlock inside the NVIDIA driver (threads parked in
   `rt_mutex_schedule`). This was the intermittent `rpc_workflow` hang

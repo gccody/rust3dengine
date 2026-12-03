@@ -179,6 +179,18 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Physics",
             "Collision from a model's triangles, its convex hull, or a heightfield.",
         ),
+        "reflection_probe" => (
+            "Reflection Probe",
+            icons::SPHERE,
+            "Rendering",
+            "Captures the surroundings for accurate reflections and ambient light inside its box.",
+        ),
+        "post_process_volume" => (
+            "Post-process Volume",
+            icons::PALETTE,
+            "Rendering",
+            "Color grading that blends in as the camera enters its box (or everywhere when global).",
+        ),
         "blockout" => (
             "Blockout",
             icons::STACK,
@@ -509,6 +521,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::Particles(_)
                 | InspectorAction::LodPreview(_)
                 | InspectorAction::Material(_)
+                | InspectorAction::Grading(_)
         ) {
             continue;
         }
@@ -687,6 +700,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let r = core.set_lod_preview(id, level);
                 ui.report(r, |_| String::new());
             }
+            InspectorAction::Grading(a) => {
+                let target = crate::core::GradingTarget::Entity(id);
+                match a {
+                    super::inspector_render::GradingAction::Load(path) => {
+                        let r = core.load_grading_profile(&path, target);
+                        ui.report(r, |_| format!("Loaded color grading {path}"));
+                    }
+                    super::inspector_render::GradingAction::Save(path) => {
+                        let r = core.save_grading_profile(&path, target);
+                        ui.report(r, |p| format!("Saved color grading {p}"));
+                    }
+                }
+            }
             InspectorAction::Material(request) => {
                 // Close the inspector's own edit first so extraction is its own undo step.
                 if ui.inspector.editing {
@@ -822,6 +848,8 @@ enum InspectorAction {
     LodPreview(Option<u32>),
     /// A material operation (extraction, opening a material asset); not an inline edit.
     Material(super::material_ui::MaterialRequest),
+    /// Load or save a post-process volume's grading profile (its own undo step).
+    Grading(super::inspector_render::GradingAction),
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -924,6 +952,7 @@ fn component_body(
                     Some("The primary camera renders the game when playing."),
                     |u| u.checkbox(&mut cam.primary, "").changed(),
                 );
+                c |= super::inspector_render::depth_of_field_ui(u, id, &mut cam.depth_of_field);
                 camera_buttons(u, core, actions);
             }
         }
@@ -1317,6 +1346,22 @@ fn component_body(
                 let (changed, preview) = super::inspector_vfx::lod_ui(u, core, id, j, ctx);
                 c |= changed;
                 actions.extend(preview.map(InspectorAction::LodPreview));
+            }
+        }
+        "reflection_probe" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let (changed, cmd) = super::inspector_render::reflection_probe_ui(u, id, j, ctx);
+                c |= changed;
+                actions.extend(cmd.map(InspectorAction::Command));
+            }
+        }
+        "post_process_volume" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let name = core.active_world().name(id);
+                let (changed, action) =
+                    super::inspector_render::post_process_volume_ui(u, id, &name, j, ctx);
+                c |= changed;
+                actions.extend(action.map(InspectorAction::Grading));
             }
         }
         _ => {

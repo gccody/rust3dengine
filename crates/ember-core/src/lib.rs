@@ -38,6 +38,8 @@
 //! * [`particles`] — the particle emitter component (simulated by the runtime,
 //!   drawn as billboards by the renderer).
 //! * [`lod`] — the level-of-detail component and its selection rule.
+//! * [`render_features`] — stylised shading, depth of field, reflection probes,
+//!   post-process volumes and color grading presets/profiles.
 
 pub mod actions;
 pub mod activation;
@@ -61,6 +63,7 @@ pub mod persistent;
 pub mod physics;
 pub mod prefab;
 pub mod project;
+pub mod render_features;
 pub mod save;
 pub mod scene;
 pub mod time;

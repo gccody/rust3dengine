@@ -227,42 +227,6 @@ fn color32(c: Vec4) -> Color32 {
     egui::Rgba::from_rgba_unmultiplied(c.x, c.y, c.z, c.w).into()
 }
 
-/// The curve as a small plot (0..1 horizontally, 0..max(2, keys) vertically) with key dots.
-fn curve_plot(u: &mut Ui, curve: &ParticleCurve) {
-    let width = u.available_width().max(60.0);
-    let (rect, _) = u.allocate_exact_size(egui::vec2(width, 44.0), Sense::hover());
-    let p = u.painter_at(rect);
-    p.rect_filled(rect, 3.0, PALETTE.bg_deep);
-    let top = curve
-        .keys
-        .iter()
-        .map(|k| k.value)
-        .filter(|v| v.is_finite())
-        .fold(1.0f32, f32::max)
-        .max(1.0);
-    let at = |t: f32, v: f32| {
-        egui::pos2(
-            rect.left() + t * rect.width(),
-            rect.bottom() - 3.0 - (v / top).clamp(0.0, 1.0) * (rect.height() - 6.0),
-        )
-    };
-    let points: Vec<egui::Pos2> = (0..=32)
-        .map(|i| {
-            let t = i as f32 / 32.0;
-            at(t, curve.evaluate(t))
-        })
-        .collect();
-    p.add(egui::Shape::line(
-        points,
-        egui::Stroke::new(1.5, PALETTE.accent),
-    ));
-    for k in &curve.keys {
-        if k.t.is_finite() && k.value.is_finite() {
-            p.circle_filled(at(k.t.clamp(0.0, 1.0), k.value), 3.0, PALETTE.text);
-        }
-    }
-}
-
 /// The gradient as a bar over a checkerboard (so alpha shows).
 fn gradient_bar(u: &mut Ui, gradient: &ParticleGradient) {
     let width = u.available_width().max(60.0);
@@ -292,13 +256,13 @@ fn gradient_bar(u: &mut Ui, gradient: &ParticleGradient) {
     }
 }
 
-/// Key rows of a curve: time, value, remove; plus an add button.
+/// The draggable curve graph, then key rows (time, value, remove) and an add button.
 fn curve_editor(u: &mut Ui, salt: (&str, u64), curve: &mut ParticleCurve) -> bool {
     let mut c = false;
     // Keys are re-sorted when a time edit ends, not while dragging: a key dragged past its
     // neighbour would otherwise swap rows under the pointer.
     let mut resort = false;
-    curve_plot(u, curve);
+    c |= super::curve_graph::curve_graph(u, salt, curve);
     let mut remove = None;
     for (i, k) in curve.keys.iter_mut().enumerate() {
         u.push_id((salt, i), |u| {
@@ -706,6 +670,26 @@ pub(super) fn particle_emitter_ui(
         };
         c = true;
     }
+    c |= row_with_tip(
+        u,
+        "Soft fade",
+        Some(
+            "Soft particles: fade out over this distance (metres) in front of the surface behind them, hiding hard lines where they cut into geometry. 0 = off.",
+        ),
+        |u| widgets::drag_f32(u, &mut e.soft_distance, 0.01, 0.0..=100.0).changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Lit",
+        Some(
+            "How much scene light (sky, sun with shadows, lamps) shades the particles: 0 = self-lit (fire, sparks), 1 = fully lit (smoke, dust).",
+        ),
+        |u| {
+            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
+            u.add(egui::Slider::new(&mut e.lit, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
+    );
 
     heading(u, icons::GEAR, "Advanced");
     c |= row_with_tip(

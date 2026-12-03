@@ -823,6 +823,8 @@ pub fn extract(
             flipbook: e.flipbook.grid(),
             first,
             count,
+            soft_distance: e.soft_distance_clamped(),
+            lit: e.lit_clamped(),
         });
     }
 }

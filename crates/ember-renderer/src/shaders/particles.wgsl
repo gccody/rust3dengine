@@ -1,6 +1,8 @@
 // Particle billboards. Appended to common.wgsl and mesh.wgsl, whose view uniforms (group 0)
-// and fog (group 2) it uses; the particle texture lives in group 1 at bindings that mesh.wgsl
-// does not use. Particles are unlit: their color (HDR, may exceed 1) times the texture.
+// and lighting group (group 2: lights, shadows, sky irradiance, fog) it uses; the particle
+// texture lives in group 1 at bindings that mesh.wgsl does not use and the resolved scene
+// depth in group 3 (soft particles). A particle's color (HDR, may exceed 1) times the texture
+// is its emission; `lit` blends towards that color modulated by the scene's light.
 
 struct ParticleIn {
     @builtin(vertex_index) vertex: u32,
@@ -9,7 +11,8 @@ struct ParticleIn {
     @location(1) color: vec4<f32>,
     // xy: texture offset, zw: texture scale of the flipbook frame.
     @location(2) uv_rect: vec4<f32>,
-    // x: rotation (radians), y: 1 textured / 0 soft dot.
+    // x: rotation (radians), y: 1 textured / 0 soft dot, z: soft fade distance (world units,
+    // 0 = hard), w: lit amount (0..1).
     @location(3) misc: vec4<f32>,
 };
 
@@ -23,10 +26,16 @@ struct ParticleOut {
     @location(4) @interpolate(flat) textured: f32,
     // The flipbook frame's rectangle in the texture (offset, scale).
     @location(5) @interpolate(flat) rect: vec4<f32>,
+    // x: soft fade distance, y: lit amount.
+    @location(6) @interpolate(flat) soft_lit: vec2<f32>,
+    // Sphere-like normal of the billboard (lit particles).
+    @location(7) normal: vec3<f32>,
 };
 
 @group(1) @binding(7) var t_particle: texture_2d<f32>;
 @group(1) @binding(8) var s_particle: sampler;
+// The opaque scene depth (group 3) and `scene_depth(px)` are declared by a prelude chosen
+// per MSAA mode (see `renderer/particles.rs`).
 
 // Largest value written into the half-float HDR target.
 const PARTICLE_MAX_HALF: f32 = 60000.0;
@@ -54,7 +63,77 @@ fn vs_particle(in: ParticleIn) -> ParticleOut {
     out.local = corner;
     out.textured = in.misc.y;
     out.rect = in.uv_rect;
+    out.soft_lit = in.misc.zw;
+    // Bent towards the corner like a sphere's normal, so lit puffs read as volumes.
+    let to_camera = view_dir_to_camera(in.pos_size.xyz);
+    out.normal = to_camera + (right * corner.x + up * corner.y) * 1.4;
     return out;
+}
+
+// Distance from the camera plane of a reversed-Z depth value.
+fn particle_view_depth(d: f32) -> f32 {
+    let v = view.inv_proj * vec4<f32>(0.0, 0.0, d, 1.0);
+    let w = select(v.w, 1e-8, abs(v.w) < 1e-8);
+    return -v.z / w;
+}
+
+// Soft particles: coverage fades out as the billboard approaches the opaque surface behind
+// it, instead of cutting a hard line where the quad intersects geometry.
+fn soft_fade(in: ParticleOut) -> f32 {
+    let distance = in.soft_lit.x;
+    if distance <= 0.0 {
+        return 1.0;
+    }
+    let scene = particle_view_depth(scene_depth(vec2<i32>(in.clip.xy)));
+    let own = particle_view_depth(in.clip.z);
+    let t = clamp((scene - own) / distance, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Light reaching a particle: sky irradiance, the sun (with its shadows), the other
+// directional lights and the local lights, with wrapped diffuse so the unlit side is not
+// black (particles are translucent). Per unit albedo.
+fn particle_light(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let n = normalize(normal);
+    let tint = lights.env_tint.rgb * lights.env_params.x;
+    var light = textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
+    let wrap = 0.5;
+    if lights.sun_direction.w > 0.5 {
+        let l = lights.sun_direction.xyz;
+        let view_depth = -(view.view * vec4<f32>(world_pos, 1.0)).z;
+        let shadow = sun_shadow(world_pos, l, 1.0, view_depth);
+        let w = clamp((dot(n, l) + wrap) / (1.0 + wrap), 0.0, 1.0);
+        light += lights.sun_color.rgb * (w * shadow / PI);
+    }
+    let dir_count = min(lights.counts.y, MAX_DIR_LIGHTS);
+    for (var i = 0u; i < dir_count; i++) {
+        let dl = lights.dir_lights[i];
+        let w = clamp((dot(n, dl.direction.xyz) + wrap) / (1.0 + wrap), 0.0, 1.0);
+        light += dl.color.rgb * (w / PI);
+    }
+    let local_count = min(lights.counts.x, MAX_LOCAL_LIGHTS);
+    for (var i = 0u; i < local_count; i++) {
+        let ll = lights.local_lights[i];
+        let to_light = ll.position_range.xyz - world_pos;
+        let dist = length(to_light);
+        if dist < ll.position_range.w && dist > 1e-5 {
+            let l = to_light / dist;
+            let w = clamp((dot(n, l) + wrap) / (1.0 + wrap), 0.0, 1.0);
+            let falloff = range_attenuation(dist, ll.position_range.w) * cone_attenuation(ll, l);
+            light += ll.color_shadow.rgb * (w * falloff / PI);
+        }
+    }
+    return light;
+}
+
+// The particle's color with lighting and the soft fade applied.
+fn particle_shaded(in: ParticleOut) -> vec4<f32> {
+    var c = particle_color(in);
+    let lit = clamp(in.soft_lit.y, 0.0, 1.0);
+    if lit > 0.0 {
+        c = vec4<f32>(mix(c.rgb, c.rgb * particle_light(in.world_pos, in.normal), lit), c.a);
+    }
+    return vec4<f32>(c.rgb, c.a * soft_fade(in));
 }
 
 // Color and coverage of a particle fragment. The texture is always sampled (uniform control
@@ -83,7 +162,7 @@ fn particle_color(in: ParticleOut) -> vec4<f32> {
 // Alpha-blended particles: fogged like surfaces, premultiplied (One, OneMinusSrcAlpha).
 @fragment
 fn fs_particle_alpha(in: ParticleOut) -> @location(0) vec4<f32> {
-    let c = particle_color(in);
+    let c = particle_shaded(in);
     let rgb = min(apply_fog(c.rgb, in.world_pos), vec3<f32>(PARTICLE_MAX_HALF));
     return vec4<f32>(rgb * c.a, c.a);
 }
@@ -91,7 +170,7 @@ fn fs_particle_alpha(in: ParticleOut) -> @location(0) vec4<f32> {
 // Additive particles (One, One): fog hides the light they add instead of tinting it.
 @fragment
 fn fs_particle_add(in: ParticleOut) -> @location(0) vec4<f32> {
-    let c = particle_color(in);
+    let c = particle_shaded(in);
     var visible = 1.0;
     if fog.extra.x > 0.5 {
         visible = 1.0 - fog_opacity(in.world_pos);

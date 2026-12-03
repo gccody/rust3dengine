@@ -10,6 +10,7 @@ pub mod blockout_ui;
 pub mod commands;
 pub mod completion;
 pub mod console;
+pub mod curve_graph;
 pub mod data_safety;
 pub mod debugger;
 pub mod dialogs;
@@ -27,6 +28,7 @@ pub mod import_dialog;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;
+pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod keymap;
 pub mod keymap_ui;
@@ -1133,6 +1135,8 @@ impl App {
             };
             gpu.scene.set_debug_view(view);
             gpu.scene.set_lod_overrides(self.core.lod_previews());
+            gpu.scene
+                .sync_probe_bakes(self.core.probe_bake_generation());
             gpu.scene.render(
                 &gpu.ctx,
                 world,

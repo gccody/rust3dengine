@@ -31,7 +31,7 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, debug views, GPU skinning and morph targets, instanced particle billboards; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, toon/rim/outline materials, debug views, GPU skinning and morph targets, instanced soft and lit particle billboards; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
@@ -282,6 +282,24 @@ handed to `SceneRenderer::set_lod_overrides`, never component data. glTF models
 with `<name>_LOD<n>` siblings become one entity with a `lod` component at
 import. Status of the parity checklist items "particles/VFX" and
 "LOD": done (see `renderer.md` for the component fields and limitations).
+
+## Reflection probes, post-process volumes, stylised shading
+
+The data lives in `ember_core::render_features` (pure, GPU-free math: volume
+influence, grading blends, presets, `.grading.ron` profiles) and the mapping
+in `ember-runtime/src/render_effects.rs`. Probe captures are GPU resources, so
+they belong to each `SceneRenderer` (`ProbeCache`: one capture per probe
+entity, made when the probe first appears, moves or changes resolution, or
+when a bake is requested), not to the world or the editor model: the editor
+only counts bake requests (`EditorCore::probe_bake_generation`) and every
+renderer that sees the count change recaptures, so the viewport and the
+screenshot renderer stay consistent without sharing GPU state. Captures run
+entirely on the GPU, one per live frame at most (screenshots take everything
+due, so they are never stale). Post-process volumes cost nothing on the GPU:
+before a frame, the volumes around the camera are blended over the scene
+grading on the CPU (each only in the fields it overrides) and handed to the
+renderer as the camera's grading. Stylised shading and depth of field are
+plain fields of `Material` and `Camera` that map onto renderer types.
 
 ## Navigation
 

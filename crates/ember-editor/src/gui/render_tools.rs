@@ -1,5 +1,7 @@
 //! Inspector rows for the look-development fields of meshes: the `.material.ron` asset a
-//! mesh renderer uses, and a material's texture sampling (filter and wrap modes).
+//! mesh renderer uses, and a material's texture sampling (filter and wrap modes); plus the
+//! scene-view helper boxes of reflection probes and post-process volumes (their extent and
+//! blend band are invisible otherwise, so placing them by eye needs the outline).
 //!
 //! The mesh renderer has a hand-made inspector (see [`super::inspector`]), so fields added
 //! to it later do not appear through the JSON reflection by themselves. These rows live
@@ -8,8 +10,10 @@
 //! silently writing a value the engine rejects.
 
 use egui::Ui;
+use ember_runtime::core::glam::{Vec3, Vec4};
 use ember_runtime::core::lookdev::{TextureFilter, TextureWrap};
-use ember_runtime::core::{EntityId, Material, MeshRenderer};
+use ember_runtime::core::render_features::{PostProcessVolume, ReflectionProbe};
+use ember_runtime::core::{EntityId, Material, MeshRenderer, World};
 
 use super::field_hints::MATERIAL_EXT;
 use super::reflect::{self, FieldCtx};
@@ -103,9 +107,104 @@ pub fn sampler_rows(u: &mut Ui, salt: u64, m: &mut Material) -> bool {
     c
 }
 
+/// Colour of a reflection probe's helper boxes.
+pub const PROBE_HELPER_COLOR: Vec4 = Vec4::new(0.45, 0.9, 1.0, 0.9);
+/// Colour of a post-process volume's helper boxes.
+pub const VOLUME_HELPER_COLOR: Vec4 = Vec4::new(0.95, 0.5, 1.0, 0.9);
+
+/// Wire boxes the scene view draws around a selected reflection probe or post-process
+/// volume, as `(min, max, color)` in the entity's local space (`scale` is its world scale,
+/// to turn world-unit blend distances into local ones). A probe shows its box and, inside
+/// it, where the fade-in ends; a volume shows its box and, outside it, where the fade-in
+/// starts (nothing for a global volume, which has no extent).
+pub fn volume_boxes(world: &World, id: EntityId, scale: Vec3) -> Vec<(Vec3, Vec3, Vec4)> {
+    let scale = Vec3::from_array(
+        scale
+            .abs()
+            .to_array()
+            .map(|c| if c.is_finite() && c > 1e-6 { c } else { 1.0 }),
+    );
+    let blend_local = |d: f32| Vec3::splat(if d.is_finite() { d.max(0.0) } else { 0.0 }) / scale;
+    let mut out = Vec::new();
+    if let Some(p) = world.get::<ReflectionProbe>(id).map(|p| *p) {
+        let half = p.size_clamped() * 0.5;
+        out.push((-half, half, PROBE_HELPER_COLOR));
+        let inner = (half - blend_local(p.blend_distance)).max(Vec3::ZERO);
+        if inner != half {
+            out.push((
+                -inner,
+                inner,
+                PROBE_HELPER_COLOR * Vec4::new(1.0, 1.0, 1.0, 0.45),
+            ));
+        }
+    }
+    if let Some(v) = world.get::<PostProcessVolume>(id).map(|v| *v)
+        && !v.global
+    {
+        let half = v.size_clamped() * 0.5;
+        out.push((-half, half, VOLUME_HELPER_COLOR));
+        let outer = half + blend_local(v.blend_distance);
+        if outer != half {
+            out.push((
+                -outer,
+                outer,
+                VOLUME_HELPER_COLOR * Vec4::new(1.0, 1.0, 1.0, 0.45),
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_and_volume_helpers_show_their_blend_bands() {
+        let mut world = World::new();
+        let probe = world.spawn();
+        world
+            .insert(
+                probe,
+                ReflectionProbe {
+                    size: Vec3::new(4.0, 2.0, 6.0),
+                    blend_distance: 0.5,
+                    ..ReflectionProbe::default()
+                },
+            )
+            .unwrap();
+        let boxes = volume_boxes(&world, probe, Vec3::ONE);
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[0].1, Vec3::new(2.0, 1.0, 3.0));
+        assert_eq!(boxes[1].1, Vec3::new(1.5, 0.5, 2.5), "fade ends inside");
+        // A scaled entity: blend distances are world units.
+        let scaled = volume_boxes(&world, probe, Vec3::new(2.0, 1.0, 1.0));
+        assert_eq!(scaled[1].1, Vec3::new(1.75, 0.5, 2.5));
+
+        let volume = world.spawn();
+        world
+            .insert(
+                volume,
+                PostProcessVolume {
+                    size: Vec3::splat(2.0),
+                    blend_distance: 1.0,
+                    ..PostProcessVolume::default()
+                },
+            )
+            .unwrap();
+        let boxes = volume_boxes(&world, volume, Vec3::ONE);
+        assert_eq!(boxes[1].1, Vec3::splat(2.0), "fade starts outside");
+        world.get_mut::<PostProcessVolume>(volume).unwrap().global = true;
+        assert!(volume_boxes(&world, volume, Vec3::ONE).is_empty());
+        // No blend: just the box; nothing for other entities.
+        world
+            .get_mut::<ReflectionProbe>(probe)
+            .unwrap()
+            .blend_distance = f32::NAN;
+        assert_eq!(volume_boxes(&world, probe, Vec3::ONE).len(), 1);
+        let plain = world.spawn();
+        assert!(volume_boxes(&world, plain, Vec3::ONE).is_empty());
+    }
 
     #[test]
     fn option_tables_cover_every_variant_once() {

@@ -148,6 +148,16 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 (`scene.get` / `scene.set_settings`, `environment.fog`, `environment.grading`,
 ...); spot lights are the `spot_light` component.
 
+Stylised materials (`material.stylized`: toon bands, rim light, outlines), camera
+depth of field (`camera.depth_of_field`), reflection probes (`reflection_probe`)
+and post-process volumes (`post_process_volume`) are component data, authored with
+`entity.create` / `component.patch`. Probes capture themselves when they appear or
+move; `render.bake_probes` recaptures them all after the surroundings changed.
+Color gradings start from built-in presets (`render.grading_presets`), are applied
+to the scene, a volume or a camera with `render.apply_grading`, and are saved and
+reused as `.grading.ron` profiles (`render.save_grading`, then
+`render.apply_grading` with `profile`).
+
 ## Particles and level of detail
 
 Particle emitters (`particle_emitter`) and LOD setups (`lod`) are components, so
@@ -480,3 +490,8 @@ ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "o
 | `level.place_prefab` | `path: string, origin: [x,y,z], direction: [x,y,z], snap?: float` | Instantiate a linked prefab with its lowest point resting on `level.placement_point`, uniquely named. One undo step. Returns `{id, point}`. |
 | `level.bounds` | `ids?: [int]` (default: the selection) | World bounding box of the objects' visible meshes (objects without meshes count with their origin): `{min, max, size, center}`. |
 | `level.measure` | `from: [x,y,z], to: [x,y,z]` | Distance between two points, like the ruler: `{distance, horizontal, delta}`. |
+| `render.bake_probes` | — | Recapture every reflection probe of the shown world in the editor's renderers (viewport and screenshots) on their next frame, after the surroundings changed. Probes also capture by themselves when they appear or move. Returns `{probes, generation}` (active probes, bake request count). |
+| `render.grading_presets` | — | The built-in color grading presets: `{presets: [{name, grading}]}`. |
+| `render.grading` | `id?: int` | A color grading: the scene's, or with `id` that entity's `post_process_volume` grading (else its camera grading). Returns `{grading}`, plus `{overrides}` (the fields the volume blends) for a `post_process_volume`. |
+| `render.apply_grading` | `preset?: string, profile?: string, grading?: object, id?: int` | Set a color grading from exactly one of a preset name, a saved `.grading.ron` profile or a grading object (missing fields are neutral) on the scene, or with `id` on that entity's `post_process_volume` (else its camera, turning `override_grading` on). On a volume a preset or profile overrides every field and a grading object overrides exactly the fields it names. One undo step. Returns what `render.grading` returns. |
+| `render.save_grading` | `path: string (.grading.ron), id?: int` | Save the scene's (or the entity's) color grading as a profile file, written atomically. Returns `{path}`. |

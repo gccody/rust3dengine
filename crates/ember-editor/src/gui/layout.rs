@@ -359,6 +359,11 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     commands::menu_item(m, c, core, ui);
                 }
             });
+            m.menu_button(format!("{}  Rendering", icons::SPHERE), |m| {
+                for c in [Command::BakeReflectionProbes, Command::ToggleParticlePreview] {
+                    commands::menu_item(m, c, core, ui);
+                }
+            });
         });
         m.menu_button("Create", |m| {
             let parent = None;

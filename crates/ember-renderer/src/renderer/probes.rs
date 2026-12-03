@@ -1,0 +1,427 @@
+//! Reflection probes: capture into prefiltered cubemaps and per-frame selection.
+//!
+//! A capture renders the scene six times (one 90° view per cube face) with the regular
+//! frame graph into the layers of a small HDR texture array, with the tonemap pass switched
+//! to a raw-radiance pass-through. A compute pass remaps the faces into a cubemap, which
+//! goes through the sky's filtering (environment mips, irradiance convolution, GGX
+//! prefiltering), so the shader treats probes and sky alike. Everything stays on the GPU:
+//! nothing is read back and nothing is waited for, so a capture costs the CPU about six
+//! frame encodings and the GPU six small frames plus the filtering. Only the filtered maps
+//! are kept; the faces and the source cube are freed once the GPU is done with them.
+//!
+//! The capture runs on the renderer's own pipelines; the size-dependent targets of the
+//! regular view are set aside during the capture and restored afterwards, so capturing does
+//! not disturb the next frame. Probes are captured without other probes (one bounce) and
+//! without particles, debug lines, bloom, eye adaptation or depth of field.
+//!
+//! Every probe keeps its own cubemaps, but the shader samples the (up to four) probes of a
+//! frame from two cube arrays, the probe atlas: separate cubemaps would need eight more
+//! sampled textures than the WebGPU per-stage limit leaves. A probe is copied into its atlas
+//! slot when it becomes bound, so a steady view copies nothing. The atlas is allocated the
+//! first time a probe is drawn; scenes without probes only hold a placeholder.
+
+use bytemuck::Zeroable;
+use glam::Vec3;
+
+use super::Renderer;
+use super::passes::finite_or;
+use crate::context::GpuContext;
+use crate::effects::{
+    MAX_FRAME_PROBES, PROBE_RESOLUTION_RANGE, ProbeHandle, cube_face_basis, select_probes,
+};
+use crate::error::RenderError;
+use crate::frame::{CameraDesc, DebugView, FrameDesc};
+use crate::gpu_util::HDR_FORMAT;
+use crate::ibl::{
+    IRRADIANCE_SIZE, PROBE_PREFILTER_MIPS, PROBE_PREFILTER_SIZE, ProbeMaps, cube_bytes,
+};
+use crate::math::Frustum;
+use crate::uniforms::{GpuProbe, MAX_HALF, ProbesUniform};
+
+/// Near plane of the capture cameras.
+const CAPTURE_NEAR: f32 = 0.05;
+
+/// The cube arrays the shader reads probes from: slot `i` is layers `6i..6i + 6`.
+#[derive(Debug)]
+pub(super) struct ProbeAtlas {
+    specular: wgpu::Texture,
+    irradiance: wgpu::Texture,
+    pub(super) specular_view: wgpu::TextureView,
+    pub(super) irradiance_view: wgpu::TextureView,
+    /// The probe copied into each slot.
+    slots: [Option<ProbeHandle>; MAX_FRAME_PROBES],
+    /// False for the 1×1 placeholder bound until a frame draws a probe.
+    allocated: bool,
+}
+
+impl ProbeAtlas {
+    /// A minimal atlas to bind while no probe is drawn (never sampled: the probe count is 0).
+    pub(super) fn placeholder(device: &wgpu::Device) -> Self {
+        Self::create(device, (1, 1), (1, 1), false)
+    }
+
+    fn allocate(device: &wgpu::Device) -> Self {
+        Self::create(
+            device,
+            (PROBE_PREFILTER_SIZE, PROBE_PREFILTER_MIPS),
+            (IRRADIANCE_SIZE, 1),
+            true,
+        )
+    }
+
+    fn create(
+        device: &wgpu::Device,
+        specular: (u32, u32),
+        irradiance: (u32, u32),
+        allocated: bool,
+    ) -> Self {
+        let layers = if allocated {
+            6 * MAX_FRAME_PROBES as u32
+        } else {
+            6
+        };
+        let texture = |label: &str, (size, mips): (u32, u32)| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: mips,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let view = |texture: &wgpu::Texture| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("probe atlas view"),
+                dimension: Some(wgpu::TextureViewDimension::CubeArray),
+                array_layer_count: Some(layers),
+                ..Default::default()
+            })
+        };
+        let specular = texture("probe atlas (prefiltered)", specular);
+        let irradiance = texture("probe atlas (irradiance)", irradiance);
+        Self {
+            specular_view: view(&specular),
+            irradiance_view: view(&irradiance),
+            specular,
+            irradiance,
+            slots: [None; MAX_FRAME_PROBES],
+            allocated,
+        }
+    }
+
+    /// GPU memory of the atlas in bytes (0 for the placeholder).
+    fn gpu_bytes(&self) -> u64 {
+        if !self.allocated {
+            return 0;
+        }
+        (cube_bytes(PROBE_PREFILTER_SIZE, PROBE_PREFILTER_MIPS) + cube_bytes(IRRADIANCE_SIZE, 1))
+            * MAX_FRAME_PROBES as u64
+    }
+
+    /// Records copies of `env`'s cubemaps into `slot`.
+    fn copy_into(&mut self, encoder: &mut wgpu::CommandEncoder, slot: usize, env: &ProbeMaps) {
+        let layer = 6 * slot as u32;
+        let copy = |encoder: &mut wgpu::CommandEncoder,
+                    source: &wgpu::Texture,
+                    target: &wgpu::Texture,
+                    mips: u32| {
+            for mip in 0..mips.min(source.mip_level_count()) {
+                let size = (target.width() >> mip).max(1);
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: source,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: target,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: size,
+                        height: size,
+                        depth_or_array_layers: 6,
+                    },
+                );
+            }
+        };
+        copy(
+            encoder,
+            &env.prefiltered_texture,
+            &self.specular,
+            PROBE_PREFILTER_MIPS,
+        );
+        copy(encoder, &env.irradiance_texture, &self.irradiance, 1);
+    }
+}
+
+impl Renderer {
+    /// Captures a reflection probe at `position`: renders `frame`'s draws and lights in all
+    /// six directions into `resolution`² cube faces (clamped to
+    /// [`PROBE_RESOLUTION_RANGE`], rounded to a power of two) and prefilters them like the
+    /// sky. The frame's camera, debug view, particles, lines and probes are ignored; its
+    /// draws are used as given (the caller's culling and level-of-detail choices apply).
+    ///
+    /// The work is submitted to the GPU and not waited for, but it is still about six
+    /// frames of rendering: capture on load and on change, not every frame.
+    pub fn capture_reflection_probe(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        position: Vec3,
+        resolution: u32,
+    ) -> Result<ProbeHandle, RenderError> {
+        let environment = self.capture_environment(ctx, frame, position, resolution)?;
+        let (index, generation) = self.probe_envs.insert(environment);
+        Ok(ProbeHandle { index, generation })
+    }
+
+    /// Frees a captured probe. Returns `false` if the handle was already invalid.
+    pub fn destroy_reflection_probe(&mut self, probe: ProbeHandle) -> bool {
+        let removed = self
+            .probe_envs
+            .remove(probe.index, probe.generation)
+            .is_some();
+        // A new probe may reuse the slot of the pool: forget the copy.
+        for slot in &mut self.probe_atlas.slots {
+            if *slot == Some(probe) {
+                *slot = None;
+            }
+        }
+        removed
+    }
+
+    /// Number of live reflection probes.
+    #[must_use]
+    pub fn reflection_probe_count(&self) -> usize {
+        self.probe_envs.len()
+    }
+
+    /// GPU memory held for reflection probes in bytes: every capture's filtered cubemaps
+    /// (the same for every capture resolution) plus the probe atlas while it is allocated.
+    #[must_use]
+    pub fn reflection_probe_memory(&self) -> u64 {
+        self.probe_envs
+            .iter()
+            .map(ProbeMaps::gpu_bytes)
+            .sum::<u64>()
+            + self.probe_atlas.gpu_bytes()
+    }
+
+    /// Whether `probe` refers to a live capture.
+    #[must_use]
+    pub fn is_reflection_probe(&self, probe: ProbeHandle) -> bool {
+        self.probe_envs.get(probe.index, probe.generation).is_some()
+    }
+
+    fn capture_environment(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        position: Vec3,
+        resolution: u32,
+    ) -> Result<ProbeMaps, RenderError> {
+        if !position.is_finite() {
+            return Err(RenderError::InvalidInput(
+                "reflection probe position is not finite".into(),
+            ));
+        }
+        let size = resolution
+            .clamp(PROBE_RESOLUTION_RANGE.0, PROBE_RESOLUTION_RANGE.1)
+            .next_power_of_two()
+            .min(PROBE_RESOLUTION_RANGE.1);
+        let mut settings = frame.settings.clone();
+        settings.auto_exposure.enabled = false;
+        settings.bloom.enabled = false;
+        settings.fxaa = false;
+        settings.msaa_samples = 1;
+        settings.depth_of_field.enabled = false;
+        let (_, far, _) = frame.camera.sanitized();
+        let faces = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("probe capture faces"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        // Set the regular view's targets aside; capture-sized ones are created on demand.
+        let saved_targets = self.targets.take();
+        self.lighting_group = None;
+        self.tonemap_group = None;
+        self.tonemap_dof_group = None;
+        self.capturing = true;
+        for face in 0..6 {
+            {
+                let (forward, up) = cube_face_basis(face);
+                let camera = CameraDesc {
+                    view: glam::camera::rh::view::look_at_mat4(position, position + forward, up),
+                    position,
+                    fov_y_radians: std::f32::consts::FRAC_PI_2,
+                    near: CAPTURE_NEAR,
+                    far: far.max(CAPTURE_NEAR * 2.0),
+                    ortho_half_height: None,
+                    exposure_compensation: 0.0,
+                    grading: None,
+                    depth_of_field: None,
+                };
+                let face_frame = FrameDesc {
+                    camera,
+                    settings: &settings,
+                    debug_lines: &[],
+                    debug_view: DebugView::Lit,
+                    delta_time: 0.0,
+                    particle_batches: &[],
+                    particles: &[],
+                    reflection_probes: &[],
+                    ..*frame
+                };
+                let view = faces.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("probe capture face"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: face as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                let mut encoder =
+                    ctx.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("probe capture face"),
+                        });
+                self.encode_frame(
+                    ctx,
+                    &mut encoder,
+                    &face_frame,
+                    &view,
+                    HDR_FORMAT,
+                    size,
+                    size,
+                );
+                // Submitted per face: every face rewrites the same uniform buffers.
+                ctx.queue.submit([encoder.finish()]);
+            }
+        }
+        self.capturing = false;
+        self.targets = saved_targets;
+        self.lighting_group = None;
+        self.tonemap_group = None;
+        self.tonemap_dof_group = None;
+        Ok(self
+            .ibl
+            .generate_probe(&ctx.device, &ctx.queue, &faces, size))
+    }
+
+    /// Picks this frame's probes, uploads their parameters and copies newly bound probes
+    /// into the atlas (allocating it, and rebinding the lighting group, on first use).
+    pub(super) fn prepare_probes(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        eye: Vec3,
+        frustum: &Frustum,
+    ) {
+        let mut uniform = ProbesUniform::zeroed();
+        let mut bound = [None; MAX_FRAME_PROBES];
+        let live: Vec<_> = frame
+            .reflection_probes
+            .iter()
+            .filter(|p| self.is_reflection_probe(p.probe))
+            .copied()
+            .collect();
+        let selected = select_probes(&live, eye, &|b| frustum.intersects_aabb(b));
+        for (slot, index) in selected.into_iter().enumerate() {
+            let p = &live[index];
+            let Some(env) = self.probe_envs.get(p.probe.index, p.probe.generation) else {
+                continue;
+            };
+            let h = p.half_extents();
+            uniform.probes[slot] = GpuProbe {
+                world_to_box: p.transform.inverse().to_cols_array_2d(),
+                capture_mips: p
+                    .capture_position
+                    .extend((env.prefiltered_mips.saturating_sub(1)) as f32)
+                    .to_array(),
+                extents_blend: h
+                    .extend(finite_or(p.blend_distance, 0.0).clamp(0.0, 1e4))
+                    .to_array(),
+                params: [
+                    finite_or(p.intensity, 1.0).clamp(0.0, MAX_HALF),
+                    if p.box_projection { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                ],
+            };
+            bound[slot] = Some(p.probe);
+            uniform.count[0] = slot as u32 + 1;
+        }
+        // Capture positions outside the finite range would poison the shader math.
+        for probe in &mut uniform.probes[..uniform.count[0] as usize] {
+            if !probe.capture_mips.iter().all(|v| v.is_finite()) {
+                probe.params[1] = 0.0;
+            }
+        }
+        ctx.queue
+            .write_buffer(&self.probes_buffer, 0, bytemuck::bytes_of(&uniform));
+        if uniform.count[0] == 0 {
+            // Every probe is gone: give the atlas back (a probe merely out of view keeps
+            // it, so looking away and back does not reallocate).
+            if self.probe_atlas.allocated && self.probe_envs.is_empty() {
+                self.probe_atlas = ProbeAtlas::placeholder(&ctx.device);
+                self.lighting_group = None;
+            }
+            return;
+        }
+        if !self.probe_atlas.allocated {
+            self.probe_atlas = ProbeAtlas::allocate(&ctx.device);
+            self.lighting_group = None;
+        }
+        let mut encoder = None;
+        for (slot, probe) in bound.iter().enumerate() {
+            let Some(probe) = *probe else { continue };
+            if self.probe_atlas.slots[slot] == Some(probe) {
+                continue;
+            }
+            let Some(env) = self.probe_envs.get(probe.index, probe.generation) else {
+                continue;
+            };
+            let encoder = encoder.get_or_insert_with(|| {
+                ctx.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("probe atlas update"),
+                    })
+            });
+            self.probe_atlas.copy_into(encoder, slot, env);
+            self.probe_atlas.slots[slot] = Some(probe);
+        }
+        // Submitted now: queue order puts the copies before the frame that samples them.
+        if let Some(encoder) = encoder {
+            ctx.queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// Whether the frame being encoded is a probe capture (raw radiance output).
+    pub(super) fn is_capturing(&self) -> bool {
+        self.capturing
+    }
+}

@@ -2,9 +2,10 @@
 //! budget, uniform uploads) and the encoding of every pass.
 //!
 //! Pass order: sun cascades and the local-light shadow atlas, depth/normal prepass (MSAA
-//! resolve), SSAO with a separable bilateral blur, forward PBR + sky + transparents (or the
-//! overdraw view), eye adaptation, bloom, tonemap/grading (+ FXAA), wireframe overlay and
-//! debug lines.
+//! resolve), SSAO with a separable bilateral blur, forward PBR + outlines + sky +
+//! transparents (or the overdraw view), particles (single sample, read-only depth), eye
+//! adaptation, bloom, depth of field, tonemap/grading (+ FXAA), wireframe overlay and debug
+//! lines.
 
 use std::sync::mpsc;
 
@@ -17,18 +18,21 @@ use super::{
 use crate::color::white_balance_matrix;
 use crate::context::GpuContext;
 use crate::frame::{AlphaMode, DebugView, DrawItem, FrameDesc};
-use crate::gpu_util::LDR_FORMAT;
+use crate::gpu_util::{DOF_TILE, LDR_FORMAT};
 use crate::lights::{LocalLightPlan, LocalShadowConfig, directional_lights, plan_local_lights};
 use crate::math::Frustum;
 use crate::mesh::Aabb;
 use crate::pipelines::OutputPipelines;
 use crate::shadow::{Cascade, CascadeParams, compute_cascades};
-use crate::targets::Targets;
+use crate::targets::{DofTargets, Targets};
 use crate::uniforms::{
-    Batch, BloomUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex, MAX_HALF,
-    MAX_SSAO_SAMPLES, SkyUniform, SortItem, SsaoUniform, TonemapUniform, UvTransformUniform,
-    ViewUniform, build_batches, clamp_radiance, merge_batches,
+    Batch, BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform,
+    LineVertex, MAX_HALF, MAX_SSAO_SAMPLES, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
+    UvTransformUniform, ViewUniform, build_batches, clamp_radiance, merge_batches,
 };
+
+/// Tonemapper id of the raw-radiance pass-through used by reflection probe captures.
+const CAPTURE_TONEMAPPER: f32 = 3.0;
 
 /// Largest number of indices read back at once to build a wireframe edge list.
 const MAX_WIRE_INDICES: u32 = 1 << 26;
@@ -114,7 +118,7 @@ impl Renderer {
         );
         let collect_casters = sun_shadows || !local.views.is_empty();
 
-        let (main_batches, transparent_batches) =
+        let (main_batches, transparent_batches, outline_batches) =
             self.collect_draws(device, frame, &view, collect_casters, scratch);
         self.pipelines.ensure_mesh(device, false, samples);
         if scratch.any_deformed {
@@ -218,6 +222,8 @@ impl Renderer {
             },
         );
         let post = self.upload_post_params(ctx, frame, &view);
+        let dof_active = self.upload_dof(ctx, frame, &view);
+        self.prepare_probes(ctx, frame, view.position, &view.frustum);
         let forward = -Vec3::new(view.view.x_axis.z, view.view.y_axis.z, view.view.z_axis.z);
         self.prepare_particles(
             ctx,
@@ -236,6 +242,8 @@ impl Renderer {
             debug,
             main_batches,
             transparent_batches,
+            outline_batches,
+            dof_active,
             cascade_batches,
             tile_batches,
             tile_viewports: local.views.iter().map(|v| v.viewport).collect(),
@@ -352,7 +360,8 @@ impl Renderer {
 
     /// Fills the draw data, culls against the camera and collects shadow casters
     /// (for the sun cascades and the local shadow atlas).
-    /// Returns the opaque/masked batches and the back-to-front sorted transparent batches.
+    /// Returns the opaque/masked batches, the back-to-front sorted transparent batches and
+    /// the outline batches.
     fn collect_draws(
         &mut self,
         device: &wgpu::Device,
@@ -360,8 +369,9 @@ impl Renderer {
         view: &FrameCamera,
         collect_casters: bool,
         scratch: &mut Scratch,
-    ) -> (Vec<Batch>, Vec<Batch>) {
+    ) -> (Vec<Batch>, Vec<Batch>, Vec<Batch>) {
         scratch.draws.clear();
+        scratch.outlines.clear();
         scratch.instances.clear();
         scratch.visible.clear();
         scratch.transparent.clear();
@@ -450,6 +460,21 @@ impl Renderer {
                     scratch.transparent.push((distance, sort));
                 } else {
                     scratch.visible.push(sort);
+                    // Outlines: closed meshes only (an open mesh's hull shows through it),
+                    // opaque materials only (the hull has no alpha test), and not in the
+                    // data debug views.
+                    if item.material.stylized.has_outline()
+                        && mesh.closed
+                        && item.material.alpha_mode == AlphaMode::Opaque
+                        && !frame.debug_view.is_data_view()
+                    {
+                        // The hull only needs the outline pipelines' culling and winding.
+                        scratch.outlines.push(SortItem {
+                            double_sided: false,
+                            masked: false,
+                            ..sort
+                        });
+                    }
                 }
             }
             // Blended surfaces cast no shadow; masked ones cast cut-out shadows.
@@ -483,7 +508,8 @@ impl Renderer {
             .sorted_transparent
             .extend(scratch.transparent.iter().map(|(_, item)| *item));
         let transparent = merge_batches(&scratch.sorted_transparent, &mut scratch.instances);
-        (main, transparent)
+        let outlines = build_batches(&mut scratch.outlines, &mut scratch.instances);
+        (main, transparent, outlines)
     }
 
     /// Copies a draw's joint palette and morph weights into the frame buffers. Returns the
@@ -905,7 +931,11 @@ impl Renderer {
         let tonemap = TonemapUniform {
             params: [
                 exposure,
-                settings.tonemapper.shader_id() as f32,
+                if self.is_capturing() {
+                    CAPTURE_TONEMAPPER
+                } else {
+                    settings.tonemapper.shader_id() as f32
+                },
                 finite_or(bloom.intensity, 0.0).max(0.0) / bloom_levels.max(1) as f32,
                 if bloom_active { 1.0 } else { 0.0 },
             ],
@@ -941,6 +971,49 @@ impl Renderer {
         }
     }
 
+    /// Uploads the depth-of-field parameters. Returns whether the effect runs this frame:
+    /// enabled by the camera (or the settings when the camera has none), a perspective
+    /// view, a shaded debug view and a blur radius of at least half a pixel.
+    /// Uploads the depth-of-field parameters; returns whether the effect runs this frame
+    /// (creating its targets the first time it does).
+    fn upload_dof(&mut self, ctx: &GpuContext, frame: &FrameDesc<'_>, view: &FrameCamera) -> bool {
+        let dof = frame
+            .camera
+            .depth_of_field
+            .unwrap_or(frame.settings.depth_of_field);
+        if !dof.enabled || view.ortho_half_height.is_some() || frame.debug_view.is_data_view() {
+            return false;
+        }
+        let (scale, focus, max) = dof.coc_params(view.fov, view.height);
+        if max < 0.5 || scale <= 0.0 || !scale.is_finite() {
+            return false;
+        }
+        let uniform = DofUniform {
+            inv_proj: view.proj.inverse().to_cols_array_2d(),
+            params: [scale, focus, max, dof.quality.samples() as f32],
+            screen: [
+                view.width as f32,
+                view.height as f32,
+                DOF_TILE as f32,
+                (max / DOF_TILE as f32).ceil() + 1.0,
+            ],
+        };
+        ctx.queue
+            .write_buffer(&self.dof_buffer, 0, bytemuck::bytes_of(&uniform));
+        if let Some(targets) = self.targets.as_mut()
+            && targets.dof.is_none()
+        {
+            targets.dof = Some(DofTargets::new(
+                &ctx.device,
+                &self.pipelines,
+                targets,
+                &self.dof_buffer,
+            ));
+            self.tonemap_dof_group = None;
+        }
+        true
+    }
+
     /// Records every pass of the frame.
     fn encode_passes(
         &self,
@@ -953,7 +1026,18 @@ impl Renderer {
         self.encode_shadows(encoder, plan, scratch);
         self.encode_prepass(encoder, plan, scratch, targets);
         self.encode_ssao(encoder, plan, targets);
-        self.encode_forward(encoder, plan, scratch, targets);
+        let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
+        self.encode_forward(encoder, plan, scratch, targets, particles);
+        // With MSAA the hulls are only in the multisampled depth: resolve it again so soft
+        // particles, depth of field, lines and the wireframe see the outlines.
+        if let Some(ms) = &targets.msaa
+            && !plan.outline_batches.is_empty()
+        {
+            Self::encode_depth_resolve(&self.pipelines.resolve, encoder, targets, ms);
+        }
+        if particles {
+            self.encode_particles(encoder, targets);
+        }
         if plan.auto_exposure {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("eye adaptation"),
@@ -964,7 +1048,82 @@ impl Renderer {
             pass.dispatch_workgroups(1, 1, 1);
         }
         self.encode_bloom(encoder, plan, targets);
+        if let (true, Some(dof)) = (plan.dof_active, &targets.dof) {
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            fullscreen_pass(
+                encoder,
+                "depth of field tiles",
+                &dof.tile_view,
+                Some((&self.pipelines.dof_tile, &dof.tile_group)),
+                clear,
+            );
+            fullscreen_pass(
+                encoder,
+                "depth of field tile dilation",
+                &dof.dilated_view,
+                Some((&self.pipelines.dof_dilate, &dof.dilate_group)),
+                clear,
+            );
+            fullscreen_pass(
+                encoder,
+                "depth of field pass",
+                &dof.view,
+                Some((&self.pipelines.dof, &dof.gather_group)),
+                clear,
+            );
+        }
         self.encode_output(encoder, plan, targets, target);
+    }
+
+    /// Particle billboards over the resolved HDR image, depth tested against (and fading
+    /// near) the resolved scene depth, which is bound read-only.
+    fn encode_particles(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets) {
+        let lighting_group = self
+            .lighting_group
+            .as_ref()
+            .expect("lighting group created");
+        // With MSAA: into the multisampled color, depth tested per sample against the
+        // multisampled depth (so silhouettes in front of particles stay anti-aliased),
+        // resolving the color at the end. The soft fade samples that depth too (each
+        // pixel's farthest sample); the attachment is read-only, which allows it.
+        let (color_view, resolve_target, depth_view, store) = match &targets.msaa {
+            Some(ms) => (
+                &ms.hdr_view,
+                Some(&targets.hdr_view),
+                &ms.depth_view,
+                wgpu::StoreOp::Discard,
+            ),
+            None => (
+                &targets.hdr_view,
+                None,
+                &targets.depth_view,
+                wgpu::StoreOp::Store,
+            ),
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("particle pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.view_group, &[0]);
+        pass.set_bind_group(2, lighting_group, &[]);
+        pass.set_bind_group(3, &targets.particle_depth_group, &[]);
+        self.draw_particles(&mut pass);
     }
 
     /// Draws depth-only shadow batches with the shadow pipelines.
@@ -1094,7 +1253,19 @@ impl Renderer {
             }
         }
         if let Some(ms) = &targets.msaa {
-            // Nearest-sample resolve of depth and normals for SSAO, lines and wireframe.
+            Self::encode_depth_resolve(&self.pipelines.resolve, encoder, targets, ms);
+        }
+    }
+
+    /// Nearest-sample resolve of the multisampled depth and normals into the single-sample
+    /// targets read by SSAO, soft particles, depth of field, lines and the wireframe.
+    fn encode_depth_resolve(
+        pipeline: &wgpu::RenderPipeline,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &Targets,
+        ms: &crate::targets::MsaaTargets,
+    ) {
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("msaa depth/normal resolve"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1118,7 +1289,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipelines.resolve);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &ms.resolve_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -1159,6 +1330,7 @@ impl Renderer {
         plan: &FramePlan,
         scratch: &Scratch,
         targets: &Targets,
+        particles: bool,
     ) {
         let lighting_group = self
             .lighting_group
@@ -1171,17 +1343,32 @@ impl Renderer {
         } else {
             plan.clear_color
         };
-        let (color_view, resolve_target, depth_view, store) = match &targets.msaa {
-            Some(ms) => (
-                &ms.hdr_view,
-                Some(&targets.hdr_view),
-                &ms.depth_view,
-                wgpu::StoreOp::Discard,
-            ),
+        // With MSAA the color resolves here unless the particle pass follows (it draws into
+        // the multisampled color and resolves it); the multisampled depth is kept when the
+        // particles or the post-outline depth resolve read it.
+        let (color_view, resolve_target, depth_view, color_store, depth_store) = match &targets.msaa
+        {
+            Some(ms) => {
+                let keep = |b: bool| {
+                    if b {
+                        wgpu::StoreOp::Store
+                    } else {
+                        wgpu::StoreOp::Discard
+                    }
+                };
+                (
+                    &ms.hdr_view,
+                    (!particles).then_some(&targets.hdr_view),
+                    &ms.depth_view,
+                    keep(particles),
+                    keep(particles || !plan.outline_batches.is_empty()),
+                )
+            }
             None => (
                 &targets.hdr_view,
                 None,
                 &targets.depth_view,
+                wgpu::StoreOp::Store,
                 wgpu::StoreOp::Store,
             ),
         };
@@ -1198,14 +1385,14 @@ impl Renderer {
                         b: f64::from(clear.z),
                         a: 1.0,
                     }),
-                    store,
+                    store: color_store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store,
+                    store: depth_store,
                 }),
                 stencil_ops: None,
             }),
@@ -1247,6 +1434,25 @@ impl Renderer {
             }
             self.draw_batch(&mut pass, batch);
         }
+        // Inverted hulls of outlined materials: back faces only, so the surface itself
+        // covers the hull everywhere but at the silhouette.
+        let mut current_pipeline: Option<(bool, bool)> = None;
+        let mut current_material: Option<usize> = None;
+        for batch in &plan.outline_batches {
+            let Some(set) = self.pipelines.forward(batch.deformed, plan.samples) else {
+                continue;
+            };
+            if current_pipeline != Some((batch.deformed, batch.mirrored)) {
+                pass.set_pipeline(&set.outline[usize::from(batch.mirrored)]);
+                current_pipeline = Some((batch.deformed, batch.mirrored));
+            }
+            // The outline shader reads only the draw data; the layout still needs group 1.
+            if current_material != Some(batch.material) {
+                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                current_material = Some(batch.material);
+            }
+            self.draw_batch(&mut pass, batch);
+        }
         if plan.show_skybox
             && let Some(sky) = self.pipelines.sky(plan.samples)
         {
@@ -1272,8 +1478,6 @@ impl Renderer {
             }
             self.draw_batch(&mut pass, batch);
         }
-        // Particle billboards over everything, back to front by system.
-        self.draw_particles(&mut pass, plan.samples);
     }
 
     fn encode_bloom(
@@ -1322,7 +1526,12 @@ impl Renderer {
         target: &wgpu::TextureView,
     ) {
         let output = &plan.output;
-        let tonemap_group = self.tonemap_group.as_ref().expect("tonemap group created");
+        let tonemap_group = if plan.dof_active {
+            self.tonemap_dof_group.as_ref()
+        } else {
+            self.tonemap_group.as_ref()
+        }
+        .expect("tonemap group created");
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         if let Some(ldr) = &plan.ldr_output {
             fullscreen_pass(
@@ -1469,6 +1678,10 @@ struct FramePlan {
     main_batches: Vec<Batch>,
     /// Alpha-blended draws, back to front.
     transparent_batches: Vec<Batch>,
+    /// Inverted hulls of outlined opaque/masked draws.
+    outline_batches: Vec<Batch>,
+    /// The depth-of-field pass runs and the tonemap pass reads its output.
+    dof_active: bool,
     cascade_batches: Vec<Vec<Batch>>,
     /// Caster batches of each local shadow atlas tile.
     tile_batches: Vec<Vec<Batch>>,

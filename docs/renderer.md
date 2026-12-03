@@ -8,15 +8,18 @@ frames apart from GPU resources (meshes, textures, environment).
 ```
 runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_lights, spot_lights,
                                 draws, debug_lines, settings, joint_matrices, morph_weights,
-                                debug_view, delta_time }
+                                debug_view, delta_time, particle_batches, particles,
+                                reflection_probes }
                           │
                           ▼
                 Renderer::render(ctx, &frame, &target_view, w, h)
                           │  (one CommandEncoder, one queue.submit per call)
                           ▼
-   sun cascades + local shadow atlas → depth/normal prepass (→ MSAA resolve) → SSAO + bilateral
-   blur → forward PBR + fog + sky + transparents (MSAA) → eye adaptation → bloom chain
-   → tonemap + grading + LUT (→ FXAA) → wireframe overlay + debug lines → target view
+   (probe atlas copies) → sun cascades + local shadow atlas → depth/normal prepass (→ MSAA
+   resolve) → SSAO + bilateral blur → forward PBR + outlines + fog + sky + transparents (MSAA)
+   → particles (MSAA, then resolve) → eye adaptation → bloom chain → depth of field (tiles,
+   dilate, gather) → tonemap + grading + LUT
+   (→ FXAA) → wireframe overlay + debug lines → target view
 ```
 
 ## Public API
@@ -42,6 +45,12 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `MaterialParams::{uv_transform, sampler}` | Material-wide UV tiling/offset/rotation and `SamplerOptions { filter, wrap_u, wrap_v }` |
 | `FrameDesc::{particle_batches, particles}` | Camera-facing particle billboards (see *Particles*): `ParticleInstance` slices grouped by `ParticleBatch` (texture, flipbook grid, `ParticleBlendMode`) |
 | `drawn_particle_count()` | Particles drawn by the last frame after culling |
+| `ParticleBatch::{soft_distance, lit}` | Soft-particle depth fade distance and scene-lighting amount of a batch (see *Particles*) |
+| `MaterialParams::stylized` | `StylizedShading`: toon bands, hard highlight, rim light, outline (see *Stylised materials*) |
+| `CameraDesc::depth_of_field`, `RenderSettings::depth_of_field` | `DepthOfFieldSettings { enabled, focus_distance, f_stop, max_blur, quality }` (see *Depth of field*) |
+| `capture_reflection_probe(ctx, frame, position, resolution)` / `destroy_reflection_probe` / `reflection_probe_count` / `is_reflection_probe` / `reflection_probe_memory` | Render the scene of `frame` around `position` into a prefiltered cubemap → `ProbeHandle`; GPU bytes held by probes and their atlas (see *Reflection probes*) |
+| `depth_of_field_allocated()` | Whether the depth-of-field targets exist (they are created on first use) |
+| `FrameDesc::reflection_probes` | `ReflectionProbeDesc` volumes of this frame (box transform, capture position, box projection, blend distance, intensity, priority) |
 
 The CPU building blocks are public and usable without a GPU: `mesh` (generators, tangent and
 normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf` /
@@ -78,7 +87,8 @@ strip parsing).
 ## Per-frame data flow
 
 1. **Extraction (CPU).** For every `DrawItem` with a live mesh, the renderer writes one `GpuDraw`
-   (208 bytes: model matrix, normal matrix, material factors, deformation ranges) into a
+   (256 bytes: model matrix, normal matrix, material factors, stylised shading, deformation
+   ranges) into a
    growable **storage buffer**. Material factors travel with the draw, so scripts can change
    colors every frame without material objects. Draws are frustum-culled with their world AABB
    (for deformed draws, the deformed bounds; see *Skinning and morph targets*).
@@ -109,12 +119,14 @@ strip parsing).
 | 1 | Shadow cascades (1–4) | `Depth32Float` 2D array, `resolution²` per layer | Primary sun only. Depth-only, no culling (single-sided planes still cast shadows), slope-scaled bias. Cascades are fitted with bounding spheres of practical-split frustum slices (boxes for orthographic cameras), so their size does not change when the camera rotates. Centers are snapped to whole texels in light space, which stops shimmering. Depth range extends toward the light to include off-screen casters |
 | 1b | Local shadow atlas | `Depth32Float`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces). Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
 | 2 | Depth + normal prepass | Reversed-Z depth, `Rgba16Float` view-space normals (multisampled with MSAA) | Same vertex shader as the main pass (`@invariant` position) |
-| 2b | MSAA resolve | Single-sample depth + normals | Only with MSAA: a fullscreen pass keeps each pixel's nearest sample (and its normal) for SSAO, the blur, debug lines and the wireframe overlay (hardware depth resolve is not portable) |
+| 2b | MSAA resolve | Single-sample depth + normals | Only with MSAA: a fullscreen pass keeps each pixel's nearest sample (and its normal) for SSAO, the blur, debug lines and the wireframe overlay (hardware depth resolve is not portable). When outlines are drawn, the depth is resolved again after the forward pass, so their hulls reach depth of field and the debug lines |
 | 3 | SSAO | `R8Unorm` raw | 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
 | 3b | SSAO blur | `R8Unorm` ×2 | Separable 7-tap bilateral Gaussian (horizontal then vertical) weighted by linear-depth and normal similarity, so noise disappears without bleeding across silhouettes or creases. With SSAO disabled the target is cleared to 1 |
-| 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted. SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*) |
+| 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*) |
+| 4a | Particles | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth bound read-only (attachment and sampled) | With MSAA the particles draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased; the soft fade reads each pixel's farthest depth sample. Without MSAA the depth attachment is read-only, which lets the pass sample it too (see *Particles*). Skipped when there are no particle draws and in the overdraw view |
 | 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
 | 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
+| 5b | Depth of field | `R16Float` near-blur tiles (1/16 size) ×2, full-resolution `Rgba16Float`; all allocated on first use | Only when the view's depth of field is enabled, the camera is perspective and the view is not a data debug view (see *Depth of field*). Three passes: near-field tile maximum, tile dilation, gather. Tonemapping then reads this image instead of the forward result; bloom is built from the sharp image |
 | 6 | Tonemap + grading | Output format, or `Rgba8Unorm` when FXAA is on | See *Color grading*. sRGB is encoded in the shader for non-sRGB targets (`override ENCODE_SRGB`) |
 | 6b | FXAA | Output format | Runs on the sRGB-encoded image. It decodes to linear when the target is an sRGB format |
 | 7 | Wireframe overlay + debug lines | Output format + scene depth | Wireframe view only: every drawn mesh's unique edges as a `LineList` (orange, alpha-blended, depth-tested against the scene, pulled 0.2 % towards the camera). Then debug lines: lines with `depth_test` are drawn first with `GreaterEqual` against the scene depth, overlay lines follow |
@@ -271,6 +283,102 @@ ghosts still glow. Consecutive back-to-front draws with the same mesh, texture s
 pipeline still merge into one instanced call (instance order is draw order). Double-sided and
 mirrored variants exist for every mode.
 
+### Stylised materials
+
+`MaterialParams::stylized` (`StylizedShading`, sanitized on upload: bands ≤ 16, outline ≤ 32
+px, every factor finite and bounded) adds three independent looks to any material; the
+default is plain PBR and costs nothing.
+
+- **Toon bands.** With `toon_bands = n > 0`, every direct light (sun, extra directional
+  lights, point and spot lights) goes through a ramp: `N·L × shadow` is quantised into `n`
+  lit steps whose edges are smoothed over `band_smoothness` (0 hard … 1 smooth), and the
+  shadow edge is a band edge too, since shadowing and `N·L` share the ramp. The diffuse
+  colour is the PBR one, so metallic and base colour still read. `toon_specular` adds a
+  hard Blinn–Phong highlight (gloss from the roughness) that is itself thresholded. Ambient
+  and IBL light stay smooth, so a toon object still sits in its environment.
+- **Rim light.** `rim_color × rim_strength × (1 − N·V)^rim_power` is added before fog, on
+  top of whatever shading the material uses (it works on PBR materials too).
+- **Outlines.** `outline_width > 0` (pixels) draws the mesh a second time as an inverted
+  hull: front faces culled, each vertex pushed out along its clip-space normal by the width,
+  scaled by `w` so the line has the same pixel width at every distance and resolution. Hulls
+  draw after the opaque batches with depth test and write (so they sit behind the object and
+  in front of the background), use the same instancing, skinning and morph deformation as
+  the object and are fogged like it. Only opaque materials on closed meshes get a hull:
+  blended surfaces would show the hull through themselves, the hull ignores a masked
+  material's alpha cut-outs, and on an open mesh (a plane, a single-sided shell) the
+  back-facing hull would fill the whole silhouette when seen from behind. A mesh is closed
+  when, with positions welded, every edge is shared by an even number of triangles (UV and
+  normal seams do not count). Data debug views (normals, roughness, ...) draw no outlines.
+  Hard edges with split normals (a cube) show small gaps at the corners, as inverted hulls
+  always do.
+
+### Depth of field
+
+`DepthOfFieldSettings` (in `RenderSettings`, overridden per view by
+`CameraDesc::depth_of_field`) is a thin lens: the focal length follows from the vertical
+field of view on a 24 mm sensor, the aperture is `focal / f_stop`, and the circle of
+confusion of a point at view depth `d` is `aperture × focal / (focus − focal) × |d − focus|
+/ d`, converted to pixels for the view height. `max_blur` caps the radius (in pixels at 1080
+lines, scaled with the view height). A thin lens assumes world units are metres (like the physics and audio): in a game built at another scale, scale `focus_distance` and expect the blur to differ. The lens is physical, so wide
+angles keep a deep focus: with the defaults (focus 10 m, f/2.8) and a 60° field of view the
+radius only approaches ~0.35 px towards infinity at 1080 lines (1.4 px at 2 m). For a
+visible effect focus closer, open the aperture (f/1.4) or narrow the field of view.
+
+The pass is a scatter-as-gather in three steps. A tile pass stores the largest near-field
+(in front of the focus) radius of every 16×16 pixel tile, and a dilation pass spreads it
+over the tiles that radius can reach. The gather then takes 16, 32 or 64 samples
+(`quality`) over a disc whose radius is the larger of the pixel's own circle and the dilated
+near-field radius, so the disc fits the blur at that pixel rather than the largest blur on
+screen: samples sit at `r = R · t^0.75` along a golden-angle spiral rotated per pixel by
+interleaved gradient noise, so moderate blur stays smooth instead of showing ghost copies of
+the image at the sample offsets. A sample counts when its own circle reaches the centre
+pixel and is weighted by the inverse of its circle's area, so a blurred foreground spills
+over sharp background as a real lens does, while samples behind the centre are limited to
+the centre's circle, so a sharp foreground is never smeared by the blurred background. The
+CoC comes from the resolved depth, so transparent surfaces and particles blur with what is
+behind them. Orthographic cameras and data debug views skip the pass, and its targets are
+only created when a view first uses it.
+
+### Reflection probes
+
+A reflection probe is a cubemap captured at a point and used instead of the sky's
+image-based lighting inside a box.
+
+- **Capture.** `capture_reflection_probe(ctx, frame, position, resolution)` renders `frame`
+  (its draws, lights and settings; not its particles, debug lines or probes, and without
+  bloom, eye adaptation or depth of field) six times with a 90° camera at `position`, at
+  `resolution²` per face (16–512, rounded to a power of two), through the normal pipeline up
+  to the HDR image, with tonemapping replaced by a raw pass-through. The regular view's
+  targets are set aside meanwhile, so the next frame is undisturbed. The faces land in a
+  6-layer texture that a compute pass turns into a cubemap, which the IBL generator filters
+  into a 128² specular cube with 6 roughness mips and a 32² irradiance cube. Everything stays
+  on the GPU (no read-back, nothing is waited for), and only the two filtered cubes are kept
+  (about 1.1 MB per probe at any resolution); the capture faces and source cube are
+  dropped. Captures see the sky but not other probes (one bounce), and include the dynamic
+  objects present at that moment. They use the draws of `frame` as given, so the culling and LOD choices of the
+  view the frame was built for (the runtime passes the main camera's) also apply to the
+  capture: objects culled or simplified for that camera are missing or coarse in the probe.
+  A capture renders six views, so probes are meant to stay put: the runtime captures on
+  load, on change and on a bake, at most one probe per frame.
+- **Shading.** `FrameDesc::reflection_probes` lists the volumes of the frame (a box transform
+  mapping `[-1, 1]³` to the world, the capture position, `box_projection`, `blend_distance`,
+  `intensity`, `priority`). Up to `MAX_FRAME_PROBES` (4) visible volumes are kept per frame,
+  chosen by priority, then distance from the camera, then size, and copied into a 4-layer
+  cube-array atlas (one array for specular, one for irradiance, so the forward shader keeps
+  within the 16 sampled textures per stage of WebGPU); a slot is only re-copied when its
+  probe changes, and the atlas is released once no probes are left. The camera distance only
+  decides which four are kept: per fragment, every kept probe whose box contains the point
+  gets a weight that rises from 0 at the box face to 1 at `blend_distance` inside it, and
+  probes are layered by priority, then from the largest box to the smallest, so a small
+  probe nested inside a large one wins inside its box wherever the camera is. The remaining
+  weight goes to the sky.
+- **Box projection.** With `box_projection` the reflection ray is intersected with the box
+  (in box space, the same parameter applies in world space) and the cubemap is sampled in
+  the direction from the capture position to the hit point, so reflections of a room's walls
+  line up with the walls instead of sliding with the viewer. Without it the captured
+  surroundings are treated as infinitely far away (right for open areas). Diffuse light
+  uses the irradiance cube unprojected.
+
 ### Particles
 
 The renderer draws particles; it does not simulate them (the runtime does, see *Scene
@@ -288,8 +396,11 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
 - **Billboards.** `vs_particle` expands each instance into a quad facing the camera (built
   from the view matrix's right and up rows, rotated in the screen plane), so no geometry is
   uploaded per particle. Flipbook frames are read left to right, top to bottom.
-- **Blending and order.** Particles render in the forward HDR pass after opaque geometry,
-  the sky and blended meshes, depth-tested against the scene without writing depth.
+- **Blending and order.** Particles render in their own pass after the forward pass (after
+  opaque geometry, the sky and blended meshes), depth-tested against the scene depth without
+  writing it. With MSAA they draw into the multisampled colour and depth, so the depth test is
+  per sample and a silhouette in front of a particle keeps its anti-aliased edge; the colour
+  is resolved after them.
   Additive batches use `One, One` (order independent, never darken; fog fades them out
   instead of tinting them). Alpha batches are premultiplied (`One, OneMinusSrcAlpha`) with fog
   applied like on surfaces, and their particles are sorted back to front by view depth every
@@ -301,9 +412,21 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
   sampler may blend, so neighbouring frames do not bleed in under bilinear filtering or
   mipmapping (until a frame is only a few texels wide in the sampled mip, where the mip
   texels themselves mix frames); the sampler clamps at the sheet's outer edges.
-  Pipelines are created on first use per blend mode and MSAA sample count. Particles are not
-  lit, cast no shadows and are skipped by the data debug views (normals, roughness, ...); the
-  overdraw view ignores them.
+  Pipelines are created on first use per blend mode. Particles cast no shadows and are
+  skipped by the data debug views (normals, roughness, ...); the overdraw view ignores them.
+- **Soft particles.** With `ParticleBatch::soft_distance > 0` (clamped to
+  `MAX_SOFT_DISTANCE`), each fragment fades with `smoothstep(0, 1, (scene depth − particle
+  depth) / soft_distance)` in view depth, read from the depth that is bound to the same
+  pass read-only (with MSAA, the farthest sample of the pixel: the per-sample depth test
+  already hides the particle behind a silhouette, so the fade must not also fade the whole
+  edge pixel). Billboards that cut into the floor or a wall lose their hard
+  intersection line. Both depths are linearized with the inverse projection, so
+  perspective and orthographic views fade alike.
+- **Lit particles.** `ParticleBatch::lit` (0–1) blends the particle colour from emissive
+  (0, fire and sparks) to lit (1, smoke and dust): the sky's irradiance, the sun with its
+  cascaded shadow, the extra directional lights and the local lights (with their range
+  window and spot cones, without local shadows) shade a camera-facing normal with wrapped
+  diffuse (wrap 0.5), so a billboard is lit from behind as well, like a thin volume.
 
 ### Skinning and morph targets
 
@@ -455,6 +578,48 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   what the last frame drew. `force_level` is authored data that ships with the game; the
   editor previews a level with `SceneRenderer::set_lod_overrides` instead (transient, never
   saved).
+- Stylised shading and depth of field: a material's `stylized` (`toon_bands`,
+  `band_smoothness`, `toon_specular`, `rim_color`, `rim_strength`, `rim_power`,
+  `outline_width`, `outline_color`) and a camera's `depth_of_field` (`enabled`,
+  `focus_distance`, `f_stop`, `max_blur`, `quality`: `Low`, `Medium`, `High`) map straight
+  onto `MaterialParams::stylized` and `CameraDesc::depth_of_field`. Material assets carry
+  `stylized` like any other material field. A particle emitter's `soft_distance` (0–100 m)
+  and `lit` (0–1) map onto its batch.
+- Reflection probes: a `reflection_probe` component (`size`: full box size in local units,
+  `box_projection`, `blend_distance` in world units, `intensity`, `resolution`: 32, 64, 128,
+  256 or 512, `priority`) on an entity. `SceneRenderer` keeps one capture per probe entity
+  (`render_effects::ProbeCache`): a probe is captured from the entity's drawn position when
+  it first appears, when it moves (more than 1 mm; at most every 0.3 s while it keeps moving) or its
+  resolution changes, and on `bake_reflection_probes()` (the editor's *Bake Reflection
+  Probes*, which also reaches the screenshot renderer through `sync_probe_bakes`). A live
+  frame (`render`) runs at most one capture (`MAX_CAPTURES_PER_FRAME`), so a bake or a level
+  with many probes spreads over frames instead of stalling one; screenshots
+  (`render_to_rgba`) capture everything due at once and are never throttled, so they never
+  show a stale probe. Captures use the culling and LOD of the camera being rendered. Probes
+  should not move during play: a moving probe recaptures every 0.3 s and its lighting jumps.
+  Inactive or removed probes are destroyed. The box follows the entity's rotation and scale.
+  A scene without probes or volumes costs no extra activation scan per frame.
+- Post-process volumes: a `post_process_volume` component (`global`, `size`,
+  `blend_distance` in world units outside the box, `priority`, `weight`, `grading`,
+  `overrides`). `overrides` (`GradingOverrides`) holds one flag per grading field
+  (`exposure_compensation`, `temperature`, `tint`, `contrast`, `saturation`, `lift`, `gamma`,
+  `gain`, `lut_strength`, `vignette_intensity`, `vignette_smoothness`,
+  `chromatic_aberration`, `grain_intensity`; all off by default, e.g. `overrides:
+  (temperature: true, vignette_intensity: true)`), like the per-property checkboxes of Unity
+  and Unreal volumes. Before each frame the volumes are blended over the scene's grading at
+  the camera position, in ascending priority (then entity id): each lerps only its
+  overridden fields towards its own by `weight × influence`, where influence is 1 inside the
+  box (or everywhere when `global`) and falls linearly to 0 at `blend_distance` outside it;
+  the other fields keep the value from the scene and the volumes below, so a vignette-only
+  volume layers on the scene's look. A volume without overrides does nothing. In the editor,
+  editing a volume's value turns its override on, and a preset or profile applied to a volume
+  overrides every field. A camera with `override_grading` keeps
+  its own grading. The result is the view's `CameraDesc::grading`, so volumes cost nothing on
+  the GPU. Gradings can be saved as `.grading.ron` profiles (one `ColorGradingSettings`,
+  written atomically, at most 64 KB, refused from the file size before it is read) and
+  reused; built-in presets: Neutral, Warm,
+  Cool, Noir, Vibrant, Bleach bypass, Cinematic and Vintage
+  (`ember_core::render_features::GradingPreset`).
 - `SceneRenderer::set_debug_view` selects the debug view of the following frames (the editor
   RPC `render.screenshot {view}` uses it). `render` passes the real time between frames as
   `delta_time`; `render_to_rgba` adapts instantly.
@@ -468,6 +633,10 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 - The shadow map is recreated when `cascades` or `resolution` changes. The local shadow atlas
   is created when a frame first needs a tile, kept while local shadows stay enabled (resized
   when the atlas setting changes) and released when they are disabled. MSAA targets exist only while `msaa_samples > 1`.
+- Depth-of-field targets are created when a view first enables it (and with each resize after
+  that). The reflection probe atlas is created for the first probe and released when the
+  last one is destroyed; each probe keeps only its filtered cubes
+  (`reflection_probe_memory` reports the total).
 - The draw, instance-index and line buffers grow to the next power of two and never shrink.
 - Handles are generational. A stale `MeshHandle` makes its draw skip. A stale `TextureHandle`
   falls back to the default texture.
@@ -543,6 +712,21 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   testing, HDRI IBL, glTF rendering, double-sided materials, point lights, non-sRGB targets,
   invalid input and NaN/garbage frame values. They share one device per test binary and skip
   when no adapter exists.
+- Effects GPU tests (`tests/effects.rs`) check that toon bands quantize the lighting into the
+  requested number of steps, that the rim light brightens only the silhouette, that outlines
+  surround the silhouette with the requested pixel width, that depth of field blurs only out
+  of focus objects, that a reflection probe replaces the sky inside its volume (and not
+  outside), that box projection moves a reflection to where the wall really is, that the
+  probe blend distance fades at the volume edge, and soft and lit particles.
+  `tests/effects_regressions.rs` holds a regression test for every review finding: a nested
+  probe wins inside its box from any camera position, moderate depth of field widens
+  smoothly (no repeated copies), depth-of-field targets are allocated on first use, open
+  meshes, masked materials and data views get no outlines, MSAA silhouettes in front of
+  particles keep their fringe, MSAA outlines reach the resolved depth, captures keep every
+  direction in place, and probes keep only their filtered maps and release the atlas. The
+  runtime's `tests/render_effects.rs` covers probe entities (capture at load, bake,
+  deactivation, one capture per live frame, unthrottled screenshots), stylised materials
+  with camera depth of field and post-process volume blending through `SceneRenderer`.
 - Particle GPU tests (`tests/particles.rs`) check the additive soft dot, alpha blending and
   back-to-front sorting, depth testing against geometry, textures and flipbook frames (and a
   destroyed texture's fallback), MSAA and the data debug views, and garbage input (NaN
@@ -576,9 +760,22 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   but culling bounds are computed per primitive.
 - One sampler per material (shared by its five textures); glTF sampler settings are not
   imported.
-- Particles are unlit billboards simulated on the CPU (no GPU simulation, collisions, soft
-  depth fade, trails/ribbons, mesh particles or sub-emitters). Alpha particles are sorted
-  within a batch; separate alpha emitters that overlap in depth are ordered per batch.
+- Particles are billboards simulated on the CPU (no GPU simulation, collisions,
+  trails/ribbons, mesh particles or sub-emitters). Alpha particles are sorted within a
+  batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
+  particles take no local light shadows.
+- No screen-space reflections: glossy reflections come from the sky or reflection probes, so
+  dynamic objects only appear in reflections captured by a probe (as of its last capture).
+- Reflection probes are static captures: they update on load, when moved and on a bake, not
+  when their surroundings change, and should not move at run time. At most 4 probes shade a
+  frame, a capture sees other probes' areas lit by the sky, and captures use the culling and
+  LOD of the camera being rendered.
+- Post-process volumes blend only their overridden fields, but the scene's LUT texture is
+  shared: only its strength blends.
+- Outlines are inverted hulls: corners of meshes with split normals show gaps; blended and
+  masked materials and open meshes get none.
+- Depth of field assumes metres, and gathered blur shows slight noise at the edges of large
+  out-of-focus highlights (the per-pixel sample rotation trades banding for noise).
 - LOD switches instantly (with hysteresis) rather than cross-fading, and selection is per
   view: the shadow cascades use the camera's choice.
 - When more than 64 point (or spot) lights are visible, the 64 nearest are kept. Local shadow

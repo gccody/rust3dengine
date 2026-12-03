@@ -1358,3 +1358,62 @@ fn snapped_handle_drags_round_only_what_is_dragged() {
     );
     assert!(after.max.x > local.max.x, "it grew");
 }
+
+/// The review found `load_grading_profile` read the whole file before the 64 KiB check;
+/// an oversized (here sparse, 256 MiB) file is now refused from its size alone.
+#[test]
+fn oversized_grading_profiles_are_refused_before_reading() {
+    use ember_runtime::core::render_features::{GradingPreset, grading_profile_to_string};
+    let (dir, mut core) = project();
+    std::fs::create_dir_all(dir.path().join("gradings")).unwrap();
+    let file = std::fs::File::create(dir.path().join("gradings/huge.grading.ron")).unwrap();
+    file.set_len(256 << 20).unwrap();
+    let err = core
+        .load_grading_profile("gradings/huge.grading.ron", GradingTarget::Scene)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!("{} bytes", 256u64 << 20)) && err.contains("limit"),
+        "refused from the file size, not after reading it: {err}"
+    );
+    // A small profile still loads.
+    let text = grading_profile_to_string(&GradingPreset::Noir.grading()).unwrap();
+    std::fs::write(dir.path().join("gradings/noir.grading.ron"), text).unwrap();
+    core.load_grading_profile("gradings/noir.grading.ron", GradingTarget::Scene)
+        .unwrap();
+    assert_eq!(core.grading(GradingTarget::Scene).unwrap().saturation, 0.0);
+}
+
+/// Presets and profiles applied to a post-process volume override every field; a partial
+/// grading overrides only the fields given, so the volume layers on the scene's look.
+#[test]
+fn volume_gradings_set_their_overrides() {
+    use ember_runtime::core::render_features::{
+        GradingField, GradingOverrides, GradingPreset, PostProcessVolume,
+    };
+    let (_dir, mut core) = project();
+    let id = core.world.spawn_named("Volume");
+    core.world.insert(id, PostProcessVolume::default()).unwrap();
+    let target = GradingTarget::Entity(id);
+    assert_eq!(
+        core.grading_overrides(target),
+        Some(GradingOverrides::default())
+    );
+    assert_eq!(core.grading_overrides(GradingTarget::Scene), None);
+    core.apply_grading_preset(target, GradingPreset::Warm)
+        .unwrap();
+    assert_eq!(
+        core.grading_overrides(target),
+        Some(GradingOverrides::all())
+    );
+    let mut fields = GradingOverrides::default();
+    fields.set(GradingField::VignetteIntensity, true);
+    core.set_grading_fields(target, GradingPreset::Noir.grading(), fields)
+        .unwrap();
+    assert_eq!(core.grading_overrides(target), Some(fields));
+    core.undo().unwrap();
+    assert_eq!(
+        core.grading_overrides(target),
+        Some(GradingOverrides::all())
+    );
+}

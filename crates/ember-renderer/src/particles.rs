@@ -72,7 +72,18 @@ pub struct ParticleBatch {
     pub first: u32,
     /// Number of particles. Ranges outside the slice are clipped.
     pub count: u32,
+    /// Soft particles: distance (world units) over which a particle fades out in front of
+    /// the opaque surface behind it, hiding the hard line where the quad cuts geometry.
+    /// `0` disables the fade. Clamped to [`MAX_SOFT_DISTANCE`].
+    pub soft_distance: f32,
+    /// How much the scene's lights (sky, sun with shadows, directional, point and spot
+    /// lights) modulate the particle color: `0` unlit (emissive, the default), `1` fully lit
+    /// like a translucent diffuse puff.
+    pub lit: f32,
 }
+
+/// Largest soft-particle fade distance accepted (world units).
+pub const MAX_SOFT_DISTANCE: f32 = 1000.0;
 
 impl Default for ParticleBatch {
     fn default() -> Self {
@@ -82,6 +93,8 @@ impl Default for ParticleBatch {
             flipbook: (1, 1),
             first: 0,
             count: 0,
+            soft_distance: 0.0,
+            lit: 0.0,
         }
     }
 }
@@ -93,6 +106,17 @@ impl ParticleBatch {
         let start = (self.first as usize).min(all.len());
         let end = start.saturating_add(self.count as usize).min(all.len());
         &all[start..end]
+    }
+
+    /// `(soft distance, lit)` with non-finite values replaced by 0 and clamped to their
+    /// ranges.
+    #[must_use]
+    pub fn shading(&self) -> (f32, f32) {
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        (
+            finite(self.soft_distance).clamp(0.0, MAX_SOFT_DISTANCE),
+            finite(self.lit).clamp(0.0, 1.0),
+        )
     }
 
     /// The flipbook grid clamped to `1..=MAX_FLIPBOOK_EDGE`.
@@ -136,6 +160,23 @@ pub fn sort_back_to_front(order: &mut [(f32, u32)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_shading_is_sanitized() {
+        let batch = ParticleBatch {
+            soft_distance: f32::NAN,
+            lit: 3.0,
+            ..ParticleBatch::default()
+        };
+        assert_eq!(batch.shading(), (0.0, 1.0));
+        let batch = ParticleBatch {
+            soft_distance: 1e9,
+            lit: -1.0,
+            ..ParticleBatch::default()
+        };
+        assert_eq!(batch.shading(), (MAX_SOFT_DISTANCE, 0.0));
+        assert_eq!(ParticleBatch::default().shading(), (0.0, 0.0));
+    }
 
     #[test]
     fn flipbook_rects_tile_the_sheet() {
