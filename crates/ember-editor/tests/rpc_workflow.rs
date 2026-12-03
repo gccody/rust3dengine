@@ -1181,3 +1181,128 @@ fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
         assert_eq!(info["loaded"], false);
     });
 }
+
+#[test]
+fn agent_previews_particles_and_levels_of_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let fire = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Fire", "components": {
+                "transform": {"translation": [0.0, 0.5, 0.0]},
+                "particle_emitter": {"rate": 120.0, "lifetime": {"min": 2.0, "max": 2.0}, "seed": 3},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        // Deterministic preview stepping (the real-time preview runs from the host's tick).
+        let info = call(&mut c, "particles.preview", json!({"step": 0.5}));
+        assert_eq!(info["frames"], 30);
+        assert_eq!(info["preview"], true);
+        assert_eq!(info["emitters"][0]["id"], fire);
+        assert_eq!(info["total_particles"], 60);
+        let burst = call(
+            &mut c,
+            "particles.control",
+            json!({"id": fire, "action": "burst", "count": 40}),
+        );
+        assert_eq!(burst["emitted"], 40);
+        assert_eq!(burst["particles"], 100);
+        let stopped = call(
+            &mut c,
+            "particles.control",
+            json!({"id": fire, "action": "stop"}),
+        );
+        assert_eq!(stopped["playing"], false);
+        assert_eq!(stopped["stopped"], true);
+        let bad = c
+            .call(
+                "particles.control",
+                json!({"id": fire, "action": "explode"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+        let bad = c
+            .call("particles.preview", json!({"step": 100.0}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+        call(
+            &mut c,
+            "particles.control",
+            json!({"id": fire, "action": "restart"}),
+        );
+        call(&mut c, "particles.preview", json!({"step": 0.25}));
+        // The edit-mode preview renders through the headless host (when a GPU exists).
+        if let Ok(shot) = c
+            .call(
+                "render.screenshot",
+                json!({"path": "shots/particles.png", "width": 160, "height": 90, "camera": "editor"}),
+            )
+            .unwrap()
+        {
+            assert!(std::path::Path::new(shot["path"].as_str().unwrap()).is_file());
+        }
+        let off = call(&mut c, "particles.preview", json!({"enabled": false}));
+        assert_eq!(off["preview"], false);
+        assert_eq!(off["total_particles"], 0);
+
+        // Level of detail: a sphere that turns into a cube when small, culled far away.
+        let rock = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Rock", "components": {
+                "transform": {"translation": [2.0, 0.5, -3.0]},
+                "mesh_renderer": {"mesh": {"Primitive": "Sphere"}},
+                "lod": {"levels": [{"mesh": {"Primitive": "Cube"}, "screen_size": 0.3}], "cull_distance": 80.0},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let lod = call(&mut c, "lod.info", json!({"id": rock}));
+        assert_eq!(lod["levels"].as_array().unwrap().len(), 2);
+        assert_eq!(lod["cull_distance"], 80.0);
+        let forced = call(&mut c, "lod.preview", json!({"id": rock, "level": 1}));
+        assert_eq!(forced["force_level"], 1);
+        let bad = c
+            .call("lod.preview", json!({"id": rock, "level": 5}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+        let missing = c
+            .call("lod.preview", json!({"id": rock}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(missing.code, codes::INVALID_PARAMS);
+        call(&mut c, "history.undo", json!({}));
+        assert!(call(&mut c, "lod.info", json!({"id": rock}))["force_level"].is_null());
+
+        // Play mode: controls reach the running game's emitter.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 30}));
+        let running = call(&mut c, "particles.info", json!({}));
+        assert_eq!(running["playing"], true);
+        assert_eq!(running["total_particles"], 60);
+        let err = c
+            .call("particles.preview", json!({"step": 0.1}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR);
+        call(
+            &mut c,
+            "particles.control",
+            json!({"id": fire, "action": "clear"}),
+        );
+        assert_eq!(
+            call(&mut c, "particles.info", json!({}))["total_particles"],
+            0
+        );
+        call(&mut c, "play.stop", json!({}));
+    });
+}

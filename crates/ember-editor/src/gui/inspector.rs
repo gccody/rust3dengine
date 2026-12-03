@@ -150,6 +150,18 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Physics",
             "Walks a character with move_and_slide: steps, slopes, ground snapping, moving platforms.",
         ),
+        "particle_emitter" => (
+            "Particle Emitter",
+            icons::FIRE,
+            "Rendering",
+            "Emits camera-facing particles: fire, smoke, sparks, dust, magic.",
+        ),
+        "lod" => (
+            "Level of Detail",
+            icons::STACK,
+            "Rendering",
+            "Swaps the mesh for coarser ones (or hides it) as it gets small on screen.",
+        ),
         "mesh_collider" => (
             "Mesh Collider",
             icons::POLYGON,
@@ -200,7 +212,7 @@ fn clean_vec(v: &mut Vec3) {
     clean_zero(&mut v.z);
 }
 
-fn primitive_name(p: Primitive) -> &'static str {
+pub(super) fn primitive_name(p: Primitive) -> &'static str {
     match p {
         Primitive::Cube => "Cube",
         Primitive::Sphere => "Sphere",
@@ -456,6 +468,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             InspectorAction::OpenScript(_)
                 | InspectorAction::NewScript
                 | InspectorAction::LookThrough
+                | InspectorAction::Particles(_)
         ) {
             continue;
         }
@@ -597,6 +610,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let g = core.active_world().global_transform(id).to_transform();
                 core.editor_camera.look_from(g.translation, g.rotation);
             }
+            InspectorAction::Particles(a) => {
+                let r = core.particle_control(id, a);
+                ui.report(r.map(|_| ()), |_| String::new());
+            }
             _ => {}
         }
     }
@@ -698,6 +715,8 @@ enum InspectorAction {
     AlignWithView(Transform),
     PreviewAnimation(Option<String>, f32),
     LookThrough,
+    /// A particle preview control (not an edit).
+    Particles(crate::core::ParticleAction),
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -1188,6 +1207,19 @@ fn component_body(
         "animator" => {
             if let Some(a) = &mut rec.animator {
                 c |= animator_ui(u, core, id, a, ctx, actions);
+            }
+        }
+        "particle_emitter" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let (changed, action) =
+                    super::inspector_vfx::particle_emitter_ui(u, core, id, j, ctx);
+                c |= changed;
+                actions.extend(action.map(InspectorAction::Particles));
+            }
+        }
+        "lod" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::inspector_vfx::lod_ui(u, core, id, j, ctx);
             }
         }
         _ => {

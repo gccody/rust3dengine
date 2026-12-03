@@ -103,6 +103,8 @@ pub enum Command {
     ToggleGrid,
     /// Toggle viewport statistics.
     ToggleStats,
+    /// Toggle the live particle preview of the edited scene.
+    ToggleParticlePreview,
     /// Show the scene viewport.
     ShowScene,
     /// Show the hierarchy.
@@ -157,6 +159,7 @@ impl Command {
         Command::ToggleSnap,
         Command::ToggleGrid,
         Command::ToggleStats,
+        Command::ToggleParticlePreview,
         Command::ShowScene,
         Command::ShowHierarchy,
         Command::ShowInspector,
@@ -215,6 +218,7 @@ impl Command {
             Command::Shortcuts => "Keyboard Shortcuts…",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
+            Command::ToggleParticlePreview => "Toggle Particle Preview",
             Command::ShowScene => "Show Scene View",
             Command::ShowHierarchy => "Show Hierarchy",
             Command::ShowInspector => "Show Inspector",
@@ -263,6 +267,7 @@ impl Command {
             Command::Shortcuts => icons::KEYBOARD,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
+            Command::ToggleParticlePreview => icons::FIRE,
             Command::ShowScene => icons::CUBE,
             Command::ShowHierarchy => icons::TREE_STRUCTURE,
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
@@ -476,6 +481,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,
+        Command::ToggleParticlePreview => {
+            let on = !core.particle_preview_enabled();
+            core.set_particle_preview(on);
+            ui.status(if on {
+                "Particle preview on: emitters play in the scene view"
+            } else {
+                "Particle preview off"
+            });
+        }
         Command::ShowScene => ui.focus_tab(Tab::Scene),
         Command::ShowHierarchy => ui.focus_tab(Tab::Hierarchy),
         Command::ShowInspector => ui.focus_tab(Tab::Inspector),
@@ -1570,6 +1584,20 @@ mod tests {
         let evs = vec![egui::Event::Copy, egui::Event::Copy, egui::Event::Cut];
         assert_eq!(clipboard_commands(&evs), vec![Command::Copy, Command::Cut]);
         assert!(clipboard_commands(&[egui::Event::Text("c".into())]).is_empty());
+    }
+
+    #[test]
+    fn particle_preview_toggles_through_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        assert!(core.particle_preview_enabled());
+        assert!(Command::ALL.contains(&Command::ToggleParticlePreview));
+        run(Command::ToggleParticlePreview, &ctx, &mut core, &mut ui);
+        assert!(!core.particle_preview_enabled());
+        run(Command::ToggleParticlePreview, &ctx, &mut core, &mut ui);
+        assert!(core.particle_preview_enabled());
     }
 
     #[test]

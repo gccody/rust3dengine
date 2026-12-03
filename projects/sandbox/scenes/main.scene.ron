@@ -5,8 +5,9 @@
 // material asset, hierarchy, rigid bodies (dynamic, fixed, kinematic),
 // sensors, prefabs, spatial audio with a mixer demo (mixer_demo.spk), a
 // navigation lab around x = -50 (navmesh baked at play start, a patrolling
-// agent, a ladder link, a carving crate and a mud area), and the full Spark
-// scripting API (api_test.spk).
+// agent, a ladder link, a carving crate and a mud area), particle effects (a
+// campfire with flipbook smoke and a scripted spark burst), a level-of-detail
+// rock (lod_rock.glb), and the full Spark scripting API (api_test.spk).
 (
   version: 1,
   name: "Sandbox",
@@ -355,6 +356,91 @@
       mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.3, 0.9, 0.5, 1.0), roughness: 0.4)),
       nav_agent: (base_offset: 0.6, radius: 0.3),
       script: (path: "scripts/nav_probe.spk"),
+    ),
+    (
+      id: 309,
+      name: "Campfire",
+      transform: (translation: (4.0, 0.05, 6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      particle_emitter: (
+        rate: 70.0,
+        max_particles: 400,
+        lifetime: (min: 0.6, max: 1.1),
+        speed: (min: 0.5, max: 1.2),
+        shape: Cone(angle: 12.0, radius: 0.25),
+        size: (min: 0.25, max: 0.45),
+        angular_velocity: (min: -90.0, max: 90.0),
+        rotation: (min: 0.0, max: 360.0),
+        color: (1.0, 0.55, 0.15, 1.0),
+        color_alt: (1.0, 0.25, 0.05, 1.0),
+        intensity: 3.0,
+        gravity: (0.0, 1.5, 0.0),
+        drag: 0.5,
+        size_over_lifetime: (keys: [(t: 0.0, value: 0.6), (t: 0.3, value: 1.0), (t: 1.0, value: 0.15)]),
+        blend: Additive,
+        seed: 42,
+      ),
+    ),
+    (
+      id: 310,
+      name: "Campfire Smoke",
+      parent: 309,
+      transform: (translation: (0.0, 0.8, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      particle_emitter: (
+        rate: 8.0,
+        prewarm: true,
+        max_particles: 64,
+        lifetime: (min: 2.5, max: 3.5),
+        speed: (min: 0.3, max: 0.6),
+        shape: Cone(angle: 15.0, radius: 0.2),
+        size: (min: 0.6, max: 0.9),
+        rotation: (min: 0.0, max: 360.0),
+        angular_velocity: (min: -20.0, max: 20.0),
+        color: (0.22, 0.2, 0.19, 0.85),
+        gravity: (0.0, 0.3, 0.0),
+        drag: 0.3,
+        size_over_lifetime: (keys: [(t: 0.0, value: 0.5), (t: 1.0, value: 1.8)]),
+        texture: "assets/textures/smoke_flipbook.png",
+        flipbook: (columns: 4, rows: 4),
+        blend: Alpha,
+        seed: 43,
+      ),
+    ),
+    (
+      id: 311,
+      name: "Spark Burst",
+      transform: (translation: (5.5, 1.0, 6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      particle_emitter: (
+        play_on_start: false,
+        rate: 0.0,
+        lifetime: (min: 0.4, max: 0.8),
+        speed: (min: 2.0, max: 4.0),
+        shape: Sphere(radius: 0.1, surface: true),
+        size: (min: 0.06, max: 0.1),
+        color: (1.0, 0.85, 0.4, 1.0),
+        intensity: 4.0,
+        gravity: (0.0, -9.81, 0.0),
+        drag: 1.0,
+        seed: 7,
+      ),
+    ),
+    (
+      id: 312,
+      name: "LOD Rock",
+      transform: (translation: (8.0, 0.0, 5.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+    ),
+    (
+      id: 313,
+      name: "Rock_LOD0",
+      parent: 312,
+      transform: (translation: (0.0, 0.5, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/lod_rock.glb", node: 0)),
+      lod: (
+        levels: [
+          (mesh: Gltf(path: "assets/models/lod_rock.glb", node: 1), screen_size: 0.5),
+          (mesh: Gltf(path: "assets/models/lod_rock.glb", node: 2), screen_size: 0.25),
+        ],
+        cull_distance: 120.0,
+      ),
     ),
   ],
 )

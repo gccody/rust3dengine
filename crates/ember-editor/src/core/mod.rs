@@ -107,6 +107,8 @@ pub struct EditorCore {
     animation_preview: animation::PreviewState,
     /// The cached navmesh of the edited scene.
     navigation: navigation::NavEditorState,
+    /// Live particle preview of the edited scene.
+    particle_preview: vfx::ParticlePreview,
     /// Fonts, images and text measurement for UI layout queries and previews.
     ui_resources: std::cell::RefCell<ember_runtime::ui::layout::UiResources>,
     /// Display scale factor of the game view (physical pixels per logical pixel), used
@@ -175,6 +177,7 @@ impl EditorCore {
             scene_mtime: None,
             animation_preview: animation::PreviewState::default(),
             navigation: navigation::NavEditorState::default(),
+            particle_preview: vfx::ParticlePreview::default(),
             ui_resources: Default::default(),
             ui_dpi_scale: 1.0,
             manifest,
@@ -1218,7 +1221,8 @@ impl EditorCore {
         Ok(())
     }
 
-    /// Advances play mode by real time (no-op when paused or not playing).
+    /// Advances play mode by real time (no-op when paused or not playing) and, in edit
+    /// mode, the live particle preview.
     pub fn tick(&mut self, real_dt: f64) {
         if let Some(play) = &mut self.play {
             if play.paused {
@@ -1228,6 +1232,7 @@ impl EditorCore {
                 play.sim.frame(real_dt);
             }
         }
+        self.tick_particle_preview(real_dt);
         self.pump_play_log();
     }
 
@@ -1308,6 +1313,8 @@ mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path};
 mod materials;
 pub use materials::ExtractedMaterials;
+mod vfx;
+pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]
 mod prefab_regression_tests;
 #[cfg(test)]
@@ -1315,6 +1322,8 @@ mod prefab_tests;
 #[cfg(test)]
 mod tests;
 mod ui;
+#[cfg(test)]
+mod vfx_tests;
 
 pub use ui::UiPreset;
 

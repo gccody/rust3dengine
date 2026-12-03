@@ -9,9 +9,9 @@ dependencies. Lower layers never know about higher ones.
                 └──────┬───────┘
                        │
                 ┌──────▼────────┐
-                │ ember-runtime │  game loop, Spark bindings, animation and
-                └┬───┬───┬───┬─┬┘  navigation systems, scene renderer bridge,
-                 │   │   │   │ │   player binary, export
+                │ ember-runtime │  game loop, Spark bindings, animation,
+                └┬───┬───┬───┬─┬┘  navigation and particle systems, scene
+                 │   │   │   │ │   renderer bridge (LOD), player, export
                  │   │   │   │ └───────────────────────┬────────────────────┐
    ┌─────────────┘   │   │   └──────────────┐          │                    │
    │          ┌──────┘   └──────┐           │          │                    │
@@ -31,10 +31,10 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, debug views, GPU skinning and morph targets; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, debug views, GPU skinning and morph targets, instanced particle billboards; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
-| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), `SceneRenderer`, gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
+| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
 ## Data flow of one frame (`Simulation::frame`)
@@ -77,7 +77,10 @@ dependencies. Lower layers never know about higher ones.
    into the bound entities' `Transform`s and `MorphWeights`; then
    `on_late_update(dt)` runs for every script and a lifecycle pass settles
    entities spawned or destroyed by those hooks.
-6. Global transforms recomputed; audio listener and entity voices follow
+6. Global transforms recomputed; particle emitters advance
+   (`particles::ParticleSystem::update`, entity-id order, active entities
+   only; game time, or real time for `unscaled_time` emitters) so particles
+   spawn where their emitters end the frame; audio listener and entity voices follow
    their entities, pausable buses pause when the time scale is 0 (or the
    host pauses), and the audio system advances by real time.
 6b. UI output (`ui::end_frame`): the layout is recomputed from the final
@@ -213,6 +216,29 @@ counting-allocator test enforces it). Known limits:
   the next play session (`Animations::reload_assets` drops the cache), while
   the editor's preview cache reloads when the file changes. A model is parsed
   separately by the renderer, the clip library and model instantiation.
+
+## Particles and level of detail
+
+Particles are simulated on the CPU in `ember-runtime/src/particles.rs` and
+only drawn by the renderer, which receives plain `ParticleInstance` slices
+(no ECS knowledge). The `particle_emitter` component is authored data; each
+emitter's live particles, random generator and cycle clock live in a
+runtime-only `ParticleState` ECS component that the scene format does not
+know, so saves never capture particles, play mode starts clean from the
+scene snapshot, and the `SceneRenderer` finds them during extraction without
+any extra plumbing. Randomness is a seeded xorshift per emitter (the seed
+defaults to the entity id), and emitters advance in entity-id order, so runs
+are reproducible. Each emitter reserves `max_particles` slots when it starts
+and reuses them, so the steady-state update and extraction do not allocate
+(a counting-allocator test enforces it). The editor owns a second,
+preview `ParticleSystem` that plays every emitter in the edited world.
+
+Level of detail is selected in `SceneRenderer::extract` from the view's
+camera (`ember-runtime/src/lod.rs` measures screen size; `ember_core::Lod::select`
+decides with hysteresis), so the renderer only ever sees the chosen mesh.
+glTF models with `<name>_LOD<n>` siblings become one entity with a `lod`
+component at import. Status of the parity checklist items "particles/VFX" and
+"LOD": done (see `renderer.md` for the component fields and limitations).
 
 ## Navigation
 

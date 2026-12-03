@@ -40,13 +40,16 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `FrameDesc::delta_time` | Seconds since the last frame of the view (eye adaptation; 0 adapts instantly) |
 | `CameraDesc::{ortho_half_height, exposure_compensation, grading}` | Orthographic projection and per-camera post overrides; `CameraDesc::orthographic(..)` |
 | `MaterialParams::{uv_transform, sampler}` | Material-wide UV tiling/offset/rotation and `SamplerOptions { filter, wrap_u, wrap_v }` |
+| `FrameDesc::{particle_batches, particles}` | Camera-facing particle billboards (see *Particles*): `ParticleInstance` slices grouped by `ParticleBatch` (texture, flipbook grid, `ParticleBlendMode`) |
+| `drawn_particle_count()` | Particles drawn by the last frame after culling |
 
 The CPU building blocks are public and usable without a GPU: `mesh` (generators, tangent and
 normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf` /
 `parse_gltf_with_options` (skip texture decoding for CPU-only consumers), `image_data`
 (PNG/JPEG/HDR decoding, `ProceduralSky`), `shadow` (cascade math), `math::Frustum`,
 `glb::GlbBuilder` (a small glTF writer with skins, morph targets and animations), `samples`
-(procedural sample assets, including the rigged arm and the morph cube), `color`
+(procedural sample assets, including the rigged arm, the morph cube, the `_LOD<n>` rock and a
+smoke flipbook), `particles` (instance and batch types, flipbook rects, sorting), `color`
 (black-body temperature, white balance, photometric conversions) and `lut` (`.cube` and PNG
 strip parsing).
 
@@ -240,6 +243,36 @@ ghosts still glow. Consecutive back-to-front draws with the same mesh, texture s
 pipeline still merge into one instanced call (instance order is draw order). Double-sided and
 mirrored variants exist for every mode.
 
+### Particles
+
+The renderer draws particles; it does not simulate them (the runtime does, see *Scene
+integration*). A frame carries `FrameDesc::particles`, a flat `&[ParticleInstance]`
+(`position`, `size` in metres, linear `color` with alpha, `rotation` in radians, flipbook
+`frame`), and `FrameDesc::particle_batches`, ranges of it that share a texture (or none: a
+procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
+
+- **Culling and upload.** Particles with non-finite positions or colours or non-positive
+  sizes are skipped and batch ranges are clipped to the slice; each batch is then culled
+  against the view frustum by the bounds of its particles. Survivors become 64-byte instances
+  (position + size, colour, flipbook UV rect, rotation and a textured flag) in one growable
+  vertex buffer; at most 2²⁰ particles are drawn per frame (the rest are dropped with one
+  warning).
+- **Billboards.** `vs_particle` expands each instance into a quad facing the camera (built
+  from the view matrix's right and up rows, rotated in the screen plane), so no geometry is
+  uploaded per particle. Flipbook frames are read left to right, top to bottom.
+- **Blending and order.** Particles render in the forward HDR pass after opaque geometry,
+  the sky and blended meshes, depth-tested against the scene without writing depth.
+  Additive batches use `One, One` (order independent, never darken; fog fades them out
+  instead of tinting them). Alpha batches are premultiplied (`One, OneMinusSrcAlpha`) with fog
+  applied like on surfaces, and their particles are sorted back to front by view depth every
+  frame. Batches themselves are drawn back to front by the view depth of their bounds' centre,
+  so separate effects layer correctly in the common case.
+- **Textures.** A batch texture is any `TextureHandle` (sRGB colour); a destroyed handle falls
+  back to the soft dot. Bind groups are cached per texture and dropped when the texture is.
+  Pipelines are created on first use per blend mode and MSAA sample count. Particles are not
+  lit, cast no shadows and are skipped by the data debug views (normals, roughness, ...); the
+  overdraw view ignores them.
+
 ### Skinning and morph targets
 
 A `DrawItem` with `deform: Some(Deform { joint_offset, joint_count, weight_offset,
@@ -325,6 +358,45 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   the color LUT, or forced with `reload_changed_materials`);
   broken files are reported once through `take_errors` and the inline material is used.
 - The color LUT asset is re-uploaded only when `environment.color_lut` or the file changes.
+- Particles: the runtime simulates every `particle_emitter` on the CPU
+  (`ember_runtime::particles`: `ParticleSystem` in the game loop, a preview system in the
+  editor), keeping each emitter's live particles in a runtime-only ECS component
+  (`ParticleState`) that never reaches scene files. `SceneRenderer` turns them into
+  `ParticleInstance`s each frame (size and colour curves applied, local-space particles moved
+  by the drawn transform, textures loaded like material textures) in ascending entity order,
+  one batch per emitter; inactive entities are skipped. Component fields
+  (`particle_emitter`): `play_on_start`, `looping`, `duration` (s, one cycle), `prewarm`,
+  `start_delay`, `rate` (per second), `bursts` (`time`, `count`, `cycles`: 0 = every cycle,
+  `interval`), `max_particles` (hard cap, memory reserved up front; at most 100 000),
+  `lifetime`, `speed`, `size`, `rotation` (degrees) and `angular_velocity` (degrees/s) as
+  `{min, max}` ranges, `shape` (`Point`, `Sphere {radius, surface}`, `Cone {angle, radius}`
+  around local +Y, `Box {half_extents}`), `direction_randomness` (0–1), `color` and optional
+  `color_alt` (random between the two), `intensity` (HDR multiplier), `gravity` (world-space
+  m/s²), `drag` (1/s), `size_over_lifetime` (curve keys `{t, value}`, empty = 1),
+  `color_over_lifetime` (gradient keys `{t, color}`, empty = white), `texture`, `flipbook`
+  (`columns`, `rows`, `fps`: 0 = once over the life, `random_start`), `blend` (`Additive` or
+  `Alpha`), `space` (`World`: particles stay where emitted; `Local`: they move with the
+  entity), `seed` (0 derives one from the entity id) and `unscaled_time`. Every value is
+  clamped or replaced when non-finite, so a broken scene cannot make the simulation
+  unbounded. The update does not allocate once each emitter's pool exists
+  (`tests/particles_alloc.rs` enforces it).
+- Level of detail: a `lod` component lists coarser meshes for an entity's mesh renderer
+  (`levels: [{mesh, screen_size}]`, at most 8; the mesh renderer's own mesh is LOD 0 and its
+  material applies to every level), plus `cull_screen_size`, `cull_distance`, `hysteresis`
+  and `force_level`. During extraction `SceneRenderer` measures the bounding sphere of the
+  LOD 0 bounds under the drawn transform against the view's camera: its screen size is the
+  fraction of the view height the sphere's diameter covers (`r / (d · tan(fov/2))`, or
+  `r / half_height` for orthographic cameras). Level `i` is used while the size is below
+  `levels[i-1].screen_size` (thresholds are made non-increasing), nothing is drawn below
+  `cull_screen_size` or beyond `cull_distance`. To stop popping at a boundary the previous
+  frame's choice is kept per entity and per renderer: a finer level only returns once the
+  size exceeds its threshold by `hysteresis` (default 10 %), and a distance-culled object only
+  reappears inside `cull_distance / (1 + hysteresis)`. Shadows use the chosen mesh too. A
+  coarser glTF level is skinned only when it uses the same skin as LOD 0. Model import groups
+  sibling nodes named `<name>_LOD0`, `<name>_LOD1`, ... (case-insensitive; a plain `<name>`
+  sibling counts as LOD 0) into one entity with a `lod` component (thresholds 0.5, 0.25, ...);
+  the coarser nodes get no entities unless they have children, are skin joints or the model
+  is animated. `SceneRenderer::lod_choice(id)` reports what the last frame drew.
 - `SceneRenderer::set_debug_view` selects the debug view of the following frames (the editor
   RPC `render.screenshot {view}` uses it). `render` passes the real time between frames as
   `delta_time`; `render_to_rgba` adapts instantly.
@@ -413,16 +485,24 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   testing, HDRI IBL, glTF rendering, double-sided materials, point lights, non-sRGB targets,
   invalid input and NaN/garbage frame values. They share one device per test binary and skip
   when no adapter exists.
+- Particle GPU tests (`tests/particles.rs`) check the additive soft dot, alpha blending and
+  back-to-front sorting, depth testing against geometry, textures and flipbook frames (and a
+  destroyed texture's fallback), MSAA and the data debug views, and garbage input (NaN
+  sizes and positions, out-of-range batches, huge counts). The runtime's
+  `tests/lod_particles.rs` renders LOD switching (with hysteresis, distance culling and forced
+  levels) and particles through `SceneRenderer`.
 - `cargo run -p ember-renderer --example showcase --release -- out.png` renders the feature
   showcase. `--example generate_sample_assets` regenerates
-  `projects/sandbox/assets/models/textured_crate.glb`, `rigged_arm.glb` and `morph_cube.glb`.
+  `projects/sandbox/assets/models/textured_crate.glb`, `rigged_arm.glb`, `morph_cube.glb` and
+  `lod_rock.glb`, and `assets/textures/smoke_flipbook.png`.
 
 ## Assets
 
 - `projects/sandbox/assets/hdri/kloofendal_48d_partly_cloudy_puresky_1k.hdr`: CC0, from Poly
   Haven (see `LICENSE.txt` next to it).
-- `projects/sandbox/assets/models/textured_crate.glb`, `rigged_arm.glb` and `morph_cube.glb`:
-  generated by the engine (see `LICENSE.txt` next to them).
+- `projects/sandbox/assets/models/textured_crate.glb`, `rigged_arm.glb`, `morph_cube.glb` and
+  `lod_rock.glb`, and `projects/sandbox/assets/textures/smoke_flipbook.png`: generated by the
+  engine (see `LICENSE.txt` next to them).
 
 ## Known limitations
 
@@ -438,6 +518,11 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   but culling bounds are computed per primitive.
 - One sampler per material (shared by its five textures); glTF sampler settings are not
   imported.
+- Particles are unlit billboards simulated on the CPU (no GPU simulation, collisions, soft
+  depth fade, trails/ribbons, mesh particles or sub-emitters). Alpha particles are sorted
+  within a batch; separate alpha emitters that overlap in depth are ordered per batch.
+- LOD switches instantly (with hysteresis) rather than cross-fading, and selection is per
+  view: the shadow cascades use the camera's choice.
 - When more than 64 point (or spot) lights are visible, the 64 nearest are kept. Local shadow
   tiles all have the same size (no per-light resolution by distance), and shadow budget changes
   between frames can pop a light's shadow on or off when importances cross.

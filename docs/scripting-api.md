@@ -1051,6 +1051,54 @@ fn on_update(dt: float) {
 }
 ```
 
+## Particles
+
+A `particle_emitter` component emits camera-facing particles (fire, smoke,
+sparks, dust, magic): a rate per second plus bursts per cycle, from a point,
+sphere, cone or box, with lifetime, speed, size, rotation and colour ranges,
+gravity and drag, size and colour curves over each particle's life, an
+optional texture or flipbook, additive or alpha blending and world or local
+simulation space. Author emitters in the editor (the inspector previews them
+live in edit mode) or with `set_component`; see [renderer.md](renderer.md#particles)
+for every field. Emitters with `play_on_start` (the default) start with the
+game; the others wait for `play_particles()`. Particles simulate on game time
+(time scale 0 freezes them unless the emitter has `unscaled_time`), and
+inactive entities neither simulate nor draw. A `seed` makes runs reproducible.
+
+These methods require a live entity with a `particle_emitter`:
+
+| Method / property | Returns | Description |
+|-------------------|---------|-------------|
+| `play_particles()` | | Start (or restart) emitting from the beginning of the cycle; live particles stay. Prewarmed looping emitters start fully developed. |
+| `stop_particles()` | | Stop emitting; live particles finish their lives. |
+| `clear_particles()` | | Remove every live particle (emission continues if playing). |
+| `burst_particles(count: int)` | `int` | Emit `count` (0–10000) particles at once, even while stopped; returns how many fit under `max_particles`. |
+| `particles_playing()` | `bool` | The emitter is emitting (a non-looping emitter stops after one cycle). |
+| `particle_count()` | `int` | Live particles. |
+| `particle_rate` | `float` | Particles per second (0–100000; writes `particle_emitter.rate`). |
+
+```spark
+fn on_collision(other: entity) {
+    // A spark shower where something hits, scaled by the impact.
+    let n = self.burst_particles(30)
+    if n < 30 {
+        print("emitter full")
+    }
+}
+
+fn on_update(dt: float) {
+    // Thrusters: emission follows the throttle.
+    if input.key_down("Space") {
+        self.particle_rate = 200.0
+        if not self.particles_playing() {
+            self.play_particles()
+        }
+    } else {
+        self.stop_particles()
+    }
+}
+```
+
 ## `tween`
 
 Easing curves for script-driven motion (UI, doors, cameras). `t` is clamped

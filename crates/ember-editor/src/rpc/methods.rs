@@ -1873,12 +1873,14 @@ pub fn dispatch(
                 "total_triangles": geo.triangles.len(),
             }))
         }
-        _ => super::gameplay::dispatch(core, method, p).unwrap_or_else(|| {
-            Err(RpcError::new(
-                codes::METHOD_NOT_FOUND,
-                format!("unknown method `{method}` (see rpc.methods)"),
-            ))
-        }),
+        _ => super::gameplay::dispatch(core, method, p)
+            .or_else(|| super::vfx::dispatch(core, method, p))
+            .unwrap_or_else(|| {
+                Err(RpcError::new(
+                    codes::METHOD_NOT_FOUND,
+                    format!("unknown method `{method}` (see rpc.methods)"),
+                ))
+            }),
     }
 }
 
@@ -1912,10 +1914,13 @@ fn ui_view(core: &EditorCore, params: &Value) -> Result<(glam::Vec2, f32), RpcEr
     Ok((glam::Vec2::new(w, h), dpi))
 }
 
-/// Every method of every table ([`METHODS`] and the subsystem tables such
-/// as [`super::gameplay::METHODS`]), in documentation order.
+/// Every method of every table ([`METHODS`] and the subsystem tables
+/// [`super::gameplay::METHODS`] and [`super::vfx::METHODS`]), in documentation order.
 pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
-    METHODS.iter().chain(super::gameplay::METHODS)
+    METHODS
+        .iter()
+        .chain(super::gameplay::METHODS)
+        .chain(super::vfx::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

@@ -8,6 +8,7 @@
 //! This file owns the GPU resources (meshes, textures, environment, color LUT, targets and
 //! bind groups); the per-frame CPU preparation and pass encoding live in [`passes`].
 
+mod particles;
 mod passes;
 mod wire;
 
@@ -379,6 +380,8 @@ pub struct Renderer {
     tonemap_group: Option<wgpu::BindGroup>,
     readback: Option<Readback>,
     scratch: Scratch,
+    /// Particle pipelines, instance buffer and per-frame draws.
+    particles: particles::ParticleRenderer,
 }
 
 /// The loaded color LUT.
@@ -549,6 +552,7 @@ impl Renderer {
             tonemap_group: None,
             readback: None,
             scratch: Scratch::default(),
+            particles: particles::ParticleRenderer::new(device),
             pipelines: {
                 // Pre-create the pipelines for the primary output and readback formats.
                 pipelines.output(device, output_format);
@@ -824,6 +828,7 @@ impl Renderer {
         if removed {
             self.material_groups
                 .retain(|key, _| !key.textures.contains(&Some(texture)));
+            self.particles.forget_texture(texture);
         }
         removed
     }

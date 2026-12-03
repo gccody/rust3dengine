@@ -33,6 +33,9 @@
 //! * [`navigation`] — navmesh surface, agent, obstacle, link and area components.
 //! * [`ui`] — retained game UI components (canvases, rects, images, text,
 //!   widgets, layout); laid out, drawn and made interactive by the runtime.
+//! * [`particles`] — the particle emitter component (simulated by the runtime,
+//!   drawn as billboards by the renderer).
+//! * [`lod`] — the level-of-detail component and its selection rule.
 
 pub mod actions;
 pub mod activation;
@@ -45,9 +48,11 @@ pub mod fsutil;
 pub mod hierarchy;
 pub mod id;
 pub mod input;
+pub mod lod;
 pub mod lookdev;
 pub mod navigation;
 pub mod pak;
+pub mod particles;
 pub mod persistent;
 pub mod physics;
 pub mod prefab;
@@ -65,9 +70,14 @@ pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, Aud
 pub use components::*;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
+pub use lod::{Lod, LodChoice, LodLevel};
 pub use lookdev::SpotLight;
 pub use navigation::{
     NavAgent, NavArea, NavGeometrySource, NavLink, NavMeshSurface, NavObstacle, NavObstacleShape,
+};
+pub use particles::{
+    EmitterShape, Flipbook, FloatRange, ParticleBlend, ParticleBurst, ParticleCurve,
+    ParticleEmitter, ParticleGradient, SimulationSpace,
 };
 pub use persistent::Persistent;
 pub use physics::{

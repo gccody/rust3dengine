@@ -94,6 +94,12 @@ tap, chords), display settings helper.
   imported.
 * Scenes: renaming the open scene file and undoing does not restore the
   editor's scene path.
-* Particles/VFX and LOD are not implemented (parity checklist).
+* Particles: CPU simulation only (no collisions, trails, sub-emitters, soft
+  depth fade or lighting). LOD: instant switches with hysteresis, no
+  cross-fade.
 * Intermittent hang seen once in `crates/ember-editor/tests/rpc_workflow.rs`
   under heavy load; not reproduced.
+* Intermittent hang seen once in `crates/ember-runtime/tests/ui_render.rs`
+  (`custom_fonts_render` spinning on the CPU while `clip_rects_cut_children`
+  waited on a driver mutex) during a full workspace run under heavy load;
+  passes alone and in repeated parallel runs.

@@ -11,6 +11,7 @@ pub mod dialogs;
 pub mod hierarchy;
 pub mod icons;
 pub mod inspector;
+pub mod inspector_vfx;
 pub mod launcher;
 pub mod layout;
 pub mod prefab_ui;
@@ -924,6 +925,13 @@ impl App {
             );
             for e in gpu.scene.take_errors() {
                 self.core.log.error("assets", e);
+            }
+            // The inspector's LOD section shows what the viewport drew.
+            if let Some(sel) = self.core.selection.primary() {
+                let drawn = gpu.scene.lod_choice(sel);
+                self.egui_ctx.data_mut(|d| {
+                    d.insert_temp(inspector_vfx::lod_drawn_key(), (sel, drawn));
+                });
             }
         }
 

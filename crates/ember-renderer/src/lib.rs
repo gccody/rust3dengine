@@ -3,7 +3,8 @@
 //! The wgpu renderer of the Ember engine: physically based forward shading with image based
 //! lighting, directional, point and spot lights (cascaded sun shadows and a budgeted shadow
 //! atlas for local lights), fog, SSAO, MSAA/FXAA, bloom, eye adaptation, ACES/AgX
-//! tonemapping with color grading and LUTs, debug views and debug lines.
+//! tonemapping with color grading and LUTs, instanced particle billboards, debug views and
+//! debug lines.
 //!
 //! The renderer is decoupled from the ECS. Every frame the runtime describes the scene with a
 //! [`FrameDesc`] (camera, lights, draw items with inline materials, debug lines, joint
@@ -29,6 +30,7 @@ mod lights;
 pub mod lut;
 pub mod math;
 pub mod mesh;
+pub mod particles;
 mod pipelines;
 mod pool;
 mod renderer;
@@ -56,6 +58,7 @@ pub use frame::{
     TextureHandle, TextureWrap, UvTransform,
 };
 pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
+pub use particles::{ParticleBatch, ParticleBlendMode, ParticleInstance};
 pub use settings::{
     AutoExposureSettings, BloomSettings, ColorGradingSettings, FogMode, FogSettings,
     RenderSettings, ShadowSettings, SsaoSettings, Tonemapper,

@@ -12,10 +12,10 @@ contributor. Read it before changing code.
 | `crates/spark` (package `spark-lang`, lib `spark`) | Spark lexer → parser → module loader (`import`) → type checker → register bytecode → VM. Engine-agnostic (imports are resolved by the host through `ImportResolver`) |
 | `crates/ember-physics` | rapier3d integration (sync, step, write-back, events, queries) |
 | `crates/ember-audio` | kira playback + spatial voices, silent fallback |
-| `crates/ember-renderer` | wgpu PBR renderer (IBL, CSM+PCF, SSAO, bloom, ACES/AgX, GPU skinning and morph targets), glTF import. No ECS knowledge |
+| `crates/ember-renderer` | wgpu PBR renderer (IBL, CSM+PCF, SSAO, bloom, ACES/AgX, GPU skinning and morph targets, instanced particle billboards), glTF import. No ECS knowledge |
 | `crates/ember-animation` | Engine-agnostic animation: clips, sampling, layered players, crossfades, blending, events, root motion, joint palettes, easing. Depends only on glam |
 | `crates/ember-navigation` | Engine-agnostic navigation: tiled navmesh baking, path queries, area costs, off-mesh links, carving obstacles, ORCA crowds, `.navmesh` format. Depends only on glam (+ thiserror). See `docs/navigation.md` |
-| `crates/ember-runtime` | `Simulation` game loop, Spark bindings (`bindings.rs`, `bindings_animation.rs`, `bindings_ui.rs`, `bindings_nav.rs`), animation system (`animation.rs`), navigation system (`navigation.rs`), retained game UI (`ui/`: layout, text, images, interaction, navigation, drawing) and the HUD renderer (`hud.rs`), `SceneRenderer` bridge, `ember-player`, export |
+| `crates/ember-runtime` | `Simulation` game loop, Spark bindings (`bindings.rs`, `bindings_animation.rs`, `bindings_ui.rs`, `bindings_nav.rs`, `bindings_particles.rs`), animation system (`animation.rs`), navigation system (`navigation.rs`), particle simulation (`particles.rs`), LOD measurement and glTF `_LOD<n>` grouping (`lod.rs`), retained game UI (`ui/`: layout, text, images, interaction, navigation, drawing) and the HUD renderer (`hud.rs`), `SceneRenderer` bridge, `ember-player`, export |
 | `crates/ember-editor` | `EditorCore`, selection, undo history, gizmos, JSON-RPC server, headless mode, `ember-ctl`; the egui GUI in `src/gui/` (dock layout, theme, hierarchy, inspector + JSON reflection, viewport, assets, console, script editor, dialogs, command registry) |
 | `projects/sandbox` | The test scene exercising every feature (`scripts/api_test.spk` checks the whole API); `scenes/ui_demo.scene.ron` is the retained-UI demo (menus + HUD, played by `crates/ember-runtime/tests/ui_menu.rs`; regenerate with `tools/make_ui_demo_scene.py`) |
 | `projects/tetris` | Complete example game written in Spark (played headless by `crates/ember-runtime/tests/tetris.rs`) |
@@ -62,8 +62,9 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   use: `ember_runtime::display::apply_env` (process-start environment setup
   so the editor/player find the desktop session without user-set variables),
   called once as the first statement of each binary's `main`. Test-only: the
-  counting global allocator of `crates/ember-runtime/tests/animation_alloc.rs`
-  (enforces the allocation-free animation update).
+  counting global allocators of `crates/ember-runtime/tests/animation_alloc.rs`
+  and `crates/ember-runtime/tests/particles_alloc.rs` (enforce the
+  allocation-free animation and particle updates).
 * Libraries return typed errors (`thiserror`); `anyhow` only in binaries.
   Never `unwrap`/`expect`/`panic!` on data that comes from users, files,
   scripts or the network. Tests may unwrap.
