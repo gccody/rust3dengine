@@ -35,6 +35,8 @@ pub struct Harness {
     /// markers point up with it).
     triangles: Vec<Pos2>,
     pointer: Pos2,
+    /// Size of the window the editor is drawn in.
+    screen: Vec2,
     /// The system clipboard as the editor last set it (egui-winit pastes
     /// its text on Ctrl+V).
     pub clipboard: String,
@@ -53,6 +55,11 @@ impl Harness {
     /// A fresh project with the default dock layout, rendered twice so
     /// every panel has a rect.
     pub fn new() -> Self {
+        Self::with_screen(SCREEN)
+    }
+
+    /// Like [`Self::new`] in a window of `screen` points (e.g. a 1366×768 laptop).
+    pub fn with_screen(screen: Vec2) -> Self {
         let dir = tempfile::tempdir().unwrap();
         ember_runtime::core::project::create_project(dir.path(), "Harness").unwrap();
         let mut core = EditorCore::open(dir.path(), false).unwrap();
@@ -69,6 +76,7 @@ impl Harness {
             circles: Vec::new(),
             triangles: Vec::new(),
             pointer: Pos2::new(1.0, 1.0),
+            screen,
             clipboard: String::new(),
             _dir: dir,
         };
@@ -80,7 +88,7 @@ impl Harness {
     /// Runs one frame with `events`.
     pub fn frame(&mut self, events: Vec<Event>) {
         let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
             events,
             focused: true,
             ..Default::default()

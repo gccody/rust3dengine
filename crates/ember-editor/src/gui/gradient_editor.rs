@@ -16,6 +16,7 @@ use ember_runtime::core::ParticleGradient;
 use ember_runtime::core::glam::Vec4;
 use ember_runtime::core::particles::{GradientKey, MAX_CURVE_KEYS};
 
+use super::curve_graph::KeyAxis;
 use super::icons;
 use super::theme::PALETTE;
 use super::widgets;
@@ -247,6 +248,8 @@ struct State {
     selected: usize,
     /// Where the context menu was opened (the pointer is over the menu afterwards).
     menu_at: Option<Pos2>,
+    /// The bar owns the keyboard (see [`super::curve_graph::track_active`]).
+    active: bool,
 }
 
 /// The bar and its markers. Returns true when the gradient changed.
@@ -258,6 +261,7 @@ fn bar(u: &mut Ui, st: &mut State, g: &mut ParticleGradient) -> bool {
         Sense::click_and_drag(),
     );
     let bar = bar_rect(rect);
+    super::curve_graph::track_active(u, rect, &mut st.active);
     let under = |pos: Option<Pos2>, g: &ParticleGradient| {
         pos.and_then(|p| marker_at(bar, &g.keys, p, MARKER_GRAB))
     };
@@ -289,7 +293,6 @@ fn bar(u: &mut Ui, st: &mut State, g: &mut ParticleGradient) -> bool {
         if resp.secondary_clicked() {
             st.menu_at = resp.interact_pointer_pos();
         }
-        resp.request_focus();
     }
     if resp.double_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
@@ -328,12 +331,7 @@ fn bar(u: &mut Ui, st: &mut State, g: &mut ParticleGradient) -> bool {
             m.close();
         }
     });
-    if resp.has_focus()
-        && u.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-                || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
-        })
-    {
+    if super::curve_graph::take_delete(u, st.active) {
         remove = Some(st.selected);
     }
     if let Some(i) = remove {
@@ -356,7 +354,7 @@ fn bar(u: &mut Ui, st: &mut State, g: &mut ParticleGradient) -> bool {
     } else if hovered.is_some() {
         u.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    if resp.has_focus() {
+    if st.active {
         p.rect_stroke(
             bar,
             0.0,
@@ -403,7 +401,7 @@ fn bar(u: &mut Ui, st: &mut State, g: &mut ParticleGradient) -> bool {
 }
 
 /// The selected key's row: its time and colour.
-fn key_row(u: &mut Ui, st: &mut State, g: &mut ParticleGradient) -> bool {
+fn key_row(u: &mut Ui, st: &mut State, g: &mut ParticleGradient, axis: KeyAxis) -> bool {
     let i = st.selected;
     let n = g.keys.len();
     let Some(mut key) = g.keys.get(i).copied() else {
@@ -412,8 +410,7 @@ fn key_row(u: &mut Ui, st: &mut State, g: &mut ParticleGradient) -> bool {
     let mut changed = false;
     let mut commit = false;
     widgets::row(u, &format!("Key {}/{n}", i + 1), |u| {
-        let r = widgets::drag_f32(u, &mut key.t, 0.01, 0.0..=1.0)
-            .on_hover_text("Particle age (0 = born, 1 = dies)");
+        let r = widgets::drag_f32(u, &mut key.t, 0.01, 0.0..=1.0).on_hover_text(axis.time_tip());
         changed |= r.changed();
         commit = r.drag_stopped() || r.lost_focus();
         let mut rgba =
@@ -449,9 +446,20 @@ fn key_row(u: &mut Ui, st: &mut State, g: &mut ParticleGradient) -> bool {
     changed
 }
 
-/// The gradient bar with draggable key markers, the toolbar (presets, add key) and the
-/// selected key's row. Returns true when the gradient changed.
+/// The gradient bar of a gradient over particle age with draggable key markers, the
+/// toolbar (presets, add key) and the selected key's row. Returns true when the gradient
+/// changed.
 pub fn gradient_editor(u: &mut Ui, salt: (&str, u64), g: &mut ParticleGradient) -> bool {
+    gradient_editor_along(u, salt, g, KeyAxis::Age)
+}
+
+/// [`gradient_editor`] for a gradient whose times mean `axis`.
+pub fn gradient_editor_along(
+    u: &mut Ui,
+    salt: (&str, u64),
+    g: &mut ParticleGradient,
+    axis: KeyAxis,
+) -> bool {
     let id = u.make_persistent_id(("gradient_editor", salt));
     let mut st: State = u.data(|d| d.get_temp(id)).unwrap_or_default();
     let mut changed = false;
@@ -495,7 +503,7 @@ pub fn gradient_editor(u: &mut Ui, salt: (&str, u64), g: &mut ParticleGradient) 
                 );
             }
         });
-        changed |= key_row(u, &mut st, g);
+        changed |= key_row(u, &mut st, g, axis);
         widgets::hint(
             u,
             "Drag markers · click to edit · double-click adds or removes · right-click for more",

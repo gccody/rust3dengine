@@ -90,6 +90,79 @@ pub fn to_screen(plot: Rect, top: f32, t: f32, value: f32) -> Pos2 {
     )
 }
 
+/// The `(t, value)` a key dragged to `pos` takes: like [`from_screen`] inside the plot,
+/// but above it the value keeps growing, doubling with every plot height (up to
+/// [`MAX_KEY_VALUE`]), so one drag upwards reaches any value; the graph's scale then grows
+/// to show it.
+pub fn drag_target(plot: Rect, top: f32, pos: Pos2) -> (f32, f32) {
+    let (t, _) = from_screen(plot, top, pos);
+    let height = plot.height().max(1.0);
+    let v = if pos.y < plot.top() {
+        top.max(f32::EPSILON) * ((plot.top() - pos.y) / height).min(16.0).exp2()
+    } else {
+        (plot.bottom() - pos.y) / height * top
+    };
+    let v = if v.is_finite() {
+        v.clamp(0.0, MAX_KEY_VALUE)
+    } else {
+        0.0
+    };
+    (t, v)
+}
+
+/// What the times of a key editor mean, for its tooltips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAxis {
+    /// Particle age (size, speed and colour over lifetime).
+    Age,
+    /// Position along a trail (width and colour over the trail).
+    Trail,
+}
+
+impl KeyAxis {
+    /// Tooltip of the key time field.
+    pub fn time_tip(self) -> &'static str {
+        match self {
+            Self::Age => "Particle age (0 = born, 1 = dies)",
+            Self::Trail => "Position along the trail (0 = head, 1 = tail)",
+        }
+    }
+
+    /// Tooltip of a curve key's value field.
+    pub fn value_tip(self) -> &'static str {
+        match self {
+            Self::Age => "Multiplier at that age",
+            Self::Trail => "Multiplier at that point of the trail",
+        }
+    }
+}
+
+/// Keeps track of whether a key editor owns the keyboard (Delete removes its selected
+/// key) without taking egui focus: egui focus would block the editor's shortcuts (Ctrl+Z)
+/// and keep the inspector's undo step open (see `inspector::end_if_idle`). A press on the
+/// widget activates it, a press anywhere else deactivates it.
+pub(super) fn track_active(u: &Ui, rect: Rect, active: &mut bool) {
+    if let Some(origin) = u.input(|i| {
+        i.pointer
+            .any_pressed()
+            .then(|| i.pointer.press_origin())
+            .flatten()
+    }) {
+        *active = rect.contains(origin);
+    }
+}
+
+/// Whether an active key editor takes Delete / Backspace this frame (consuming it): never
+/// while a text field has the keyboard.
+pub(super) fn take_delete(u: &Ui, active: bool) -> bool {
+    active
+        && u.memory(|m| m.focused().is_none())
+        && u.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+        })
+}
+
 /// The `(t, value)` under screen position `pos`: `t` clamped to `0..=1`, the value to
 /// `0..=top`. Non-finite input gives `(0, 0)`.
 pub fn from_screen(plot: Rect, top: f32, pos: Pos2) -> (f32, f32) {
@@ -252,7 +325,8 @@ impl CurvePreset {
     }
 }
 
-/// What a drag in progress holds on to: the key's index and the frozen scale.
+/// What a drag in progress holds on to: the key's index and the scale pointer positions
+/// map with (frozen, so the key does not run away while the shown scale grows).
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     index: usize,
@@ -266,6 +340,15 @@ struct State {
     selected: usize,
     /// Where the context menu was opened (the pointer is over the menu afterwards).
     menu_at: Option<Pos2>,
+    /// The graph owns the keyboard (see [`track_active`]).
+    active: bool,
+}
+
+/// The scale the graph shows: the curve's own, never smaller than the one a drag in
+/// progress maps the pointer with (it grows while a key is dragged above it).
+fn shown_top(st: &State, curve: &ParticleCurve) -> f32 {
+    st.drag
+        .map_or_else(|| plot_top(curve), |d| d.top.max(plot_top(curve)))
 }
 
 /// The graph. Returns true when the curve changed.
@@ -273,7 +356,8 @@ fn graph(u: &mut Ui, st: &mut State, curve: &mut ParticleCurve) -> bool {
     let width = (u.available_width() - scroll_bar_gutter(u)).max(80.0);
     let (rect, resp) = u.allocate_exact_size(egui::vec2(width, HEIGHT), Sense::click_and_drag());
     let plot = plot_rect(rect);
-    let top = st.drag.map_or_else(|| plot_top(curve), |d| d.top);
+    track_active(u, rect, &mut st.active);
+    let top = shown_top(st, curve);
     let mut changed = false;
 
     if resp.drag_started() {
@@ -295,7 +379,7 @@ fn graph(u: &mut Ui, st: &mut State, curve: &mut ParticleCurve) -> bool {
     if resp.dragged()
         && let (Some(d), Some(pos)) = (st.drag.as_mut(), resp.interact_pointer_pos())
     {
-        let (t, v) = from_screen(plot, d.top, pos);
+        let (t, v) = drag_target(plot, d.top, pos);
         match move_key(curve, d.index, t, v) {
             Some(i) => {
                 d.index = i;
@@ -318,7 +402,6 @@ fn graph(u: &mut Ui, st: &mut State, curve: &mut ParticleCurve) -> bool {
         if resp.secondary_clicked() {
             st.menu_at = resp.interact_pointer_pos();
         }
-        resp.request_focus();
     }
     if resp.double_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
@@ -358,12 +441,7 @@ fn graph(u: &mut Ui, st: &mut State, curve: &mut ParticleCurve) -> bool {
             m.close();
         }
     });
-    if resp.has_focus()
-        && u.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-                || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
-        })
-    {
+    if take_delete(u, st.active) {
         remove = Some(st.selected);
     }
     if let Some(i) = remove {
@@ -391,11 +469,11 @@ fn graph(u: &mut Ui, st: &mut State, curve: &mut ParticleCurve) -> bool {
         u,
         rect,
         plot,
-        top,
+        shown_top(st, curve),
         curve,
         hovered_key,
         st.selected,
-        resp.has_focus(),
+        st.active,
     );
     if changed {
         u.ctx().request_repaint();
@@ -500,7 +578,7 @@ pub(super) fn key_nav(u: &mut Ui, selected: &mut usize, n: usize) -> bool {
 }
 
 /// The selected key's row: its age and value.
-fn key_row(u: &mut Ui, st: &mut State, curve: &mut ParticleCurve) -> bool {
+fn key_row(u: &mut Ui, st: &mut State, curve: &mut ParticleCurve, axis: KeyAxis) -> bool {
     let mut changed = false;
     let n = curve.keys.len();
     let Some(mut key) = curve.keys.get(st.selected).copied() else {
@@ -509,13 +587,12 @@ fn key_row(u: &mut Ui, st: &mut State, curve: &mut ParticleCurve) -> bool {
     let i = st.selected;
     let mut commit = false;
     widgets::row(u, &format!("Key {}/{n}", i + 1), |u| {
-        let r = widgets::drag_f32(u, &mut key.t, 0.01, 0.0..=1.0)
-            .on_hover_text("Particle age (0 = born, 1 = dies)");
+        let r = widgets::drag_f32(u, &mut key.t, 0.01, 0.0..=1.0).on_hover_text(axis.time_tip());
         changed |= r.changed();
         // Re-sorted when the edit ends, so the row does not jump while dragging the number.
         commit |= r.drag_stopped() || r.lost_focus();
         changed |= widgets::drag_f32(u, &mut key.value, 0.01, 0.0..=MAX_KEY_VALUE)
-            .on_hover_text("Multiplier at that age")
+            .on_hover_text(axis.value_tip())
             .changed();
     });
     if changed && let Some(k) = curve.keys.get_mut(i) {
@@ -537,9 +614,19 @@ fn key_row(u: &mut Ui, st: &mut State, curve: &mut ParticleCurve) -> bool {
     changed
 }
 
-/// The whole curve editor: graph, toolbar (interpolation, presets, add) and the selected
-/// key's row. Returns true when the curve changed.
+/// The whole curve editor of a curve over particle age: graph, toolbar (interpolation,
+/// presets, add) and the selected key's row. Returns true when the curve changed.
 pub fn curve_editor(u: &mut Ui, salt: (&str, u64), curve: &mut ParticleCurve) -> bool {
+    curve_editor_along(u, salt, curve, KeyAxis::Age)
+}
+
+/// [`curve_editor`] for a curve whose times mean `axis`.
+pub fn curve_editor_along(
+    u: &mut Ui,
+    salt: (&str, u64),
+    curve: &mut ParticleCurve,
+    axis: KeyAxis,
+) -> bool {
     let id = u.make_persistent_id(("curve_editor", salt));
     let mut st: State = u.data(|d| d.get_temp(id)).unwrap_or_default();
     let mut changed = false;
@@ -599,7 +686,7 @@ pub fn curve_editor(u: &mut Ui, salt: (&str, u64), curve: &mut ParticleCurve) ->
                 changed |= insert_key(curve, 0.0, 1.0).is_some();
             }
         } else {
-            changed |= key_row(u, &mut st, curve);
+            changed |= key_row(u, &mut st, curve, axis);
         }
         widgets::hint(
             u,
@@ -616,6 +703,35 @@ mod tests {
 
     fn plot() -> Rect {
         Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 64.0))
+    }
+
+    #[test]
+    fn drags_above_the_plot_keep_growing_the_value() {
+        let p = plot();
+        // Inside the plot: the pointer's value.
+        let (t, v) = drag_target(p, 2.0, egui::pos2(p.center().x, p.center().y));
+        assert!((t - 0.5).abs() < 1e-5 && (v - 1.0).abs() < 1e-5, "{t} {v}");
+        // At the top edge: the scale; one plot height above: twice that, then four times.
+        let at = |y: f32| drag_target(p, 2.0, egui::pos2(p.center().x, y)).1;
+        assert!((at(p.top()) - 2.0).abs() < 1e-4);
+        assert!((at(p.top() - p.height()) - 4.0).abs() < 1e-3);
+        assert!((at(p.top() - 2.0 * p.height()) - 8.0).abs() < 1e-3);
+        // Bounded, and never negative or non-finite.
+        assert_eq!(at(-1.0e9), MAX_KEY_VALUE);
+        assert_eq!(at(p.bottom() + 50.0), 0.0);
+        assert_eq!(
+            drag_target(p, 2.0, egui::pos2(f32::NAN, f32::NAN)),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn key_tooltips_name_what_the_time_means() {
+        // Regression: Width over trail said "Particle age".
+        assert!(KeyAxis::Age.time_tip().contains("age"));
+        assert!(KeyAxis::Trail.time_tip().contains("trail"));
+        assert!(!KeyAxis::Trail.time_tip().contains("age"));
+        assert!(!KeyAxis::Trail.value_tip().contains("age"));
     }
 
     #[test]

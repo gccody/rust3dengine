@@ -8,6 +8,10 @@
 //! particle of an emitter batches into a few instanced calls. This module only computes
 //! where each particle's mesh goes and its tint, so it is tested without a GPU.
 //!
+//! Every mesh particle is still a draw the CPU prepares (about 1 ms per thousand), so at
+//! most [`MAX_MESH_PARTICLES`] per emitter are drawn each frame, and the inspector warns
+//! above [`ember_core::particles::RECOMMENDED_MESH_PARTICLES`].
+//!
 //! A particle's size scales the mesh uniformly (a size of 1 draws the mesh at its own
 //! size). Orientation follows [`MeshParticleAlign`]: a random axis per particle turned by
 //! the particle's rotation and spin, or the mesh's forward (-Z) along the velocity rolled
@@ -15,7 +19,9 @@
 //! position and rotation (not its scale, like billboards).
 
 use ember_core::glam::{Mat4, Quat, Vec3, Vec4};
-use ember_core::particles::{MeshParticleAlign, ParticleEmitter, SimulationSpace};
+use ember_core::particles::{
+    MAX_MESH_PARTICLES, MeshParticleAlign, ParticleEmitter, SimulationSpace,
+};
 use ember_core::{EntityId, World, world::Uid};
 
 use crate::particles::{Particle, ParticleState};
@@ -135,9 +141,10 @@ pub fn extract(world: &World, out: &mut MeshExtraction, transform_of: &dyn Fn(En
         }
         let local = (e.space == SimulationSpace::Local).then(|| transform_of(id));
         let first = out.instances.len();
+        let particles = state.particles();
+        let skip = particles.len().saturating_sub(MAX_MESH_PARTICLES as usize);
         out.instances.extend(
-            state
-                .particles()
+            particles[skip..]
                 .iter()
                 .map(|p| instance(&e, p, mesh.align, local))
                 .filter(|i| i.transform.is_finite() && i.color.is_finite()),
@@ -180,6 +187,47 @@ mod tests {
             intensity: 2.0,
             ..ParticleEmitter::default()
         }
+    }
+
+    #[test]
+    fn mesh_particles_drawn_per_emitter_are_capped() {
+        // Regression: up to 100 000 mesh particles were drawn, 1 ms of CPU per thousand.
+        use ember_core::particles::{FloatRange, ParticleBurst};
+        let mut world = World::new();
+        let id = world.spawn_named("Debris");
+        world
+            .insert(
+                id,
+                ParticleEmitter {
+                    rate: 0.0,
+                    max_particles: 30_000,
+                    lifetime: FloatRange { min: 5.0, max: 5.0 },
+                    // Three bursts at the start (one is at most 10 000).
+                    bursts: vec![
+                        ParticleBurst {
+                            time: 0.0,
+                            count: 10_000,
+                            cycles: 1,
+                            interval: 1.0,
+                        };
+                        3
+                    ],
+                    ..emitter()
+                },
+            )
+            .unwrap();
+        world.update_global_transforms();
+        let mut system = crate::particles::ParticleSystem::new();
+        system.update(&mut world, 1.0 / 60.0, 1.0 / 60.0);
+        let live = world
+            .get::<ParticleState>(id)
+            .map(|s| s.particles().len())
+            .unwrap_or_default();
+        assert!(live > MAX_MESH_PARTICLES as usize, "{live} simulated");
+        let mut out = MeshExtraction::default();
+        extract(&world, &mut out, &|_| Mat4::IDENTITY);
+        assert_eq!(out.instances.len(), MAX_MESH_PARTICLES as usize);
+        assert_eq!(out.emitters[0].count, MAX_MESH_PARTICLES as usize);
     }
 
     #[test]

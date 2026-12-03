@@ -951,8 +951,10 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   but culling bounds are computed per primitive.
 - One sampler per material (shared by its five textures); glTF sampler settings are not
   imported.
-- Particles are billboards simulated on the CPU (no GPU simulation, collisions,
-  trails/ribbons, mesh particles or sub-emitters). Alpha particles are sorted within a
+- Particles are simulated on the CPU (no GPU simulation, collisions or sub-emitters).
+  Trails are CPU-built strips; mesh particles are ordinary mesh draws the runtime
+  prepares per particle (about 1 ms per thousand; at most 10 000 drawn per emitter, keep
+  an emitter at 2 000 or fewer). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
   particles take no local light shadows.
 - No screen-space reflections: glossy reflections come from the sky or reflection probes, so

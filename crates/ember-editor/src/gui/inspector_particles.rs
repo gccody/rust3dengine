@@ -43,6 +43,9 @@ fn mesh_ui(u: &mut Ui, id: EntityId, e: &mut ParticleEmitter, ctx: &mut FieldCtx
         e.mesh = on.then(ParticleMesh::default);
         c = true;
     }
+    if let Some(warning) = e.mesh_particle_warning() {
+        u.label(RichText::new(format!("{}  {warning}", icons::WARNING)).color(PALETTE.warning));
+    }
     let Some(m) = &mut e.mesh else {
         return c;
     };
@@ -147,8 +150,12 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
     egui::CollapsingHeader::new(RichText::new("Width over trail").color(PALETTE.text_dim))
         .id_salt(("pt_width_curve", id.0))
         .show(u, |u| {
-            c |=
-                super::curve_graph::curve_editor(u, ("trail_width", id.0), &mut t.width_over_trail);
+            c |= super::curve_graph::curve_editor_along(
+                u,
+                ("trail_width", id.0),
+                &mut t.width_over_trail,
+                super::curve_graph::KeyAxis::Trail,
+            );
         });
     c |= row_with_tip(
         u,
@@ -161,10 +168,11 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
     egui::CollapsingHeader::new(RichText::new("Colour over trail").color(PALETTE.text_dim))
         .id_salt(("pt_color_grad", id.0))
         .show(u, |u| {
-            c |= super::gradient_editor::gradient_editor(
+            c |= super::gradient_editor::gradient_editor_along(
                 u,
                 ("trail_color", id.0),
                 &mut t.color_over_trail,
+                super::curve_graph::KeyAxis::Trail,
             );
         });
     c |= row_with_tip(

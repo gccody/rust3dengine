@@ -21,7 +21,8 @@ fn emitter_harness(curve: ParticleCurve) -> (Harness, EntityId) {
 }
 
 fn emitter_harness_with(emitter: ParticleEmitter) -> (Harness, EntityId) {
-    let mut h = Harness::new();
+    // A 1366×768 laptop: the smallest screen the editor is tested on.
+    let mut h = Harness::with_screen(egui::vec2(1366.0, 768.0));
     let id = h.core.create_entity("Smoke", None, None).unwrap();
     h.core.active_world_mut().insert(id, emitter).unwrap();
     h.core.selection.set(Some(id));
@@ -262,4 +263,152 @@ fn gradient_markers_drag_sideways() {
     assert_eq!(h.find("Color over lifetime"), Some(header));
     let g = emitter(&h, id).color_over_lifetime;
     assert!(g.keys[2].t < 0.99, "{:?}", g.keys);
+}
+
+// ------------------------------------------------------------------ undo, focus, typing
+
+/// Ctrl (Cmd on macOS): the harness reports both, like egui-winit.
+fn ctrl() -> Modifiers {
+    Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    }
+}
+
+#[test]
+fn ctrl_z_undoes_a_drag_after_the_key_was_clicked() {
+    // Regression: clicking a key gave the graph egui focus. With a widget focused the
+    // inspector never closed its undo step and Ctrl+Z was treated as text editing, so the
+    // drag after the click could not be undone.
+    let start = ParticleCurve::from_keys(&[(0.0, 0.4), (0.5, 0.4)]);
+    let (mut h, id) = emitter_harness(start.clone());
+    let header = open_section(&mut h, "Size over lifetime");
+    let keys = graph_keys(&h, header);
+    let before = h.core.history.undo_len();
+    h.click(keys[1]);
+    settle(&mut h);
+    assert!(h.find("Key 2/2").is_some(), "the clicked key is selected");
+    assert_eq!(h.ctx.memory(|m| m.focused()), None, "no egui focus taken");
+    h.drag(keys[1], keys[1] + egui::vec2(40.0, -20.0), 12);
+    settle(&mut h);
+    assert_ne!(emitter(&h, id).size_over_lifetime, start);
+    assert!(!h.core.is_editing(), "the drag's undo step is closed");
+    assert_eq!(h.core.history.undo_len(), before + 1, "one step per drag");
+    h.key(Key::Z, ctrl());
+    settle(&mut h);
+    assert_eq!(emitter(&h, id).size_over_lifetime, start, "Ctrl+Z restores");
+    // Delete still removes the selected key: the graph owns the keyboard after a press.
+    let keys = graph_keys(&h, header);
+    h.click(keys[1]);
+    h.idle();
+    h.key(Key::Delete, Modifiers::NONE);
+    h.idle();
+    assert_eq!(emitter(&h, id).size_over_lifetime.keys.len(), 1);
+    assert!(h.core.selection.primary().is_some(), "not the entity");
+}
+
+#[test]
+fn separate_gestures_are_separate_undo_steps() {
+    let start = ParticleCurve::from_keys(&[(0.0, 0.2), (1.0, 0.2)]);
+    let (mut h, id) = emitter_harness(start.clone());
+    let header = open_section(&mut h, "Size over lifetime");
+    let keys = graph_keys(&h, header);
+    let before = h.core.history.undo_len();
+    // Double-click empty space adds a key...
+    let spot = egui::pos2(keys[0].x + (keys[1].x - keys[0].x) * 0.25, keys[0].y - 30.0);
+    double_click(&mut h, spot);
+    assert_eq!(emitter(&h, id).size_over_lifetime.keys.len(), 3);
+    // ...then dragging another key is a second step.
+    let keys = graph_keys(&h, header);
+    h.drag(keys[2], keys[2] + egui::vec2(-20.0, -20.0), 8);
+    settle(&mut h);
+    assert_eq!(
+        h.core.history.undo_len(),
+        before + 2,
+        "add + drag = two steps"
+    );
+    h.key(Key::Z, ctrl());
+    settle(&mut h);
+    assert_eq!(
+        emitter(&h, id).size_over_lifetime.keys.len(),
+        3,
+        "drag undone"
+    );
+    h.key(Key::Z, ctrl());
+    settle(&mut h);
+    assert_eq!(emitter(&h, id).size_over_lifetime, start, "add undone");
+}
+
+#[test]
+fn gradient_clicks_take_no_focus_and_undo_works() {
+    let gradient = ParticleGradient::from_keys(&[(0.0, Vec4::ONE), (1.0, Vec4::ZERO)]);
+    let (mut h, id) = emitter_harness_with(ParticleEmitter {
+        color_over_lifetime: gradient.clone(),
+        ..ParticleEmitter::default()
+    });
+    let header = open_section(&mut h, "Color over lifetime");
+    let mut markers = h.triangles_in(under(&h, header, 50.0));
+    markers.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let grab = markers[1] + egui::vec2(0.0, 6.0);
+    h.click(grab);
+    settle(&mut h);
+    assert_eq!(h.ctx.memory(|m| m.focused()), None);
+    h.drag(grab, grab + egui::vec2(-60.0, 0.0), 6);
+    settle(&mut h);
+    assert_ne!(emitter(&h, id).color_over_lifetime, gradient);
+    h.key(Key::Z, ctrl());
+    settle(&mut h);
+    assert_eq!(emitter(&h, id).color_over_lifetime, gradient);
+}
+
+#[test]
+fn typed_key_values_must_be_finite() {
+    let (mut h, id) = emitter_harness(ParticleCurve::from_keys(&[(0.0, 0.4), (1.0, 0.4)]));
+    let header = open_section(&mut h, "Size over lifetime");
+    let keys = graph_keys(&h, header);
+    h.click(keys[1]);
+    settle(&mut h);
+    let row = h.find("Key 2/2").expect("key row");
+    let value = h
+        .texts_containing("0.4")
+        .into_iter()
+        .filter_map(|t| h.find(&t))
+        .filter(|r| (r.center().y - row.center().y).abs() < 4.0 && r.left() > row.right())
+        .max_by(|a, b| a.left().total_cmp(&b.left()))
+        .expect("value field");
+    for garbage in ["NaN", "inf", "-inf"] {
+        h.click(value.center());
+        settle(&mut h);
+        h.key(Key::A, ctrl());
+        h.type_text(garbage);
+        h.key(Key::Enter, Modifiers::NONE);
+        settle(&mut h);
+        let c = emitter(&h, id).size_over_lifetime;
+        assert_eq!(c.keys[1].value, 0.4, "{garbage} refused: {:?}", c.keys);
+    }
+    h.click(value.center());
+    settle(&mut h);
+    h.key(Key::A, ctrl());
+    h.type_text("2.5");
+    h.key(Key::Enter, Modifiers::NONE);
+    settle(&mut h);
+    assert_eq!(emitter(&h, id).size_over_lifetime.keys[1].value, 2.5);
+}
+
+#[test]
+fn one_drag_upwards_reaches_values_far_above_the_scale() {
+    // Regression: the scale froze during a drag, so going from 1 to 10 took nine drags.
+    let (mut h, id) = emitter_harness(ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 1.0)]));
+    let header = open_section(&mut h, "Size over lifetime");
+    let keys = graph_keys(&h, header);
+    let k = keys[1];
+    h.drag(k, k + egui::vec2(0.0, -400.0), 12);
+    settle(&mut h);
+    let value = emitter(&h, id).size_over_lifetime.keys[1].value;
+    assert!(value >= 10.0, "one long drag reaches 10, got {value}");
+    // The scale grew to show it: the key is drawn inside the graph, below its top.
+    let keys = graph_keys(&h, header);
+    assert_eq!(keys.len(), 2);
+    assert!(keys[1].y > header.bottom() + 8.0, "{keys:?}");
 }

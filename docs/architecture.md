@@ -279,7 +279,10 @@ inside `ParticleState` (`particle_trails.rs`), recorded after the particles
 move and handed to the renderer as plain point strips; mesh particles
 (`particle_meshes.rs`) become ordinary mesh draws in `SceneRenderer`, so
 they get lighting, shadows and batching without a particle-specific mesh
-path in the renderer.
+path in the renderer. That costs about 1 ms of CPU per thousand mesh
+particles (20 000 measured 21 ms a frame, billboards 5.5 ms), so at most
+`MAX_MESH_PARTICLES` (10 000) per emitter are drawn and the inspector warns
+above `RECOMMENDED_MESH_PARTICLES` (2 000).
 
 Level of detail is selected in `SceneRenderer::extract` from the view's
 camera (`ember-runtime/src/lod.rs` measures screen size; `ember_core::Lod::select`

@@ -17,6 +17,14 @@ use crate::components::MeshSource;
 
 /// Hard cap of live particles per emitter, whatever `max_particles` says.
 pub const MAX_PARTICLES: u32 = 100_000;
+/// Most particles of one emitter drawn as meshes per frame (any beyond it are simulated
+/// but not drawn). Every mesh particle is a draw the CPU prepares (culling,
+/// per-draw data), about 1 ms per thousand on a desktop CPU, against a fraction of that
+/// for billboards: 20 000 cost 21 ms a frame in review measurements.
+pub const MAX_MESH_PARTICLES: u32 = 10_000;
+/// Mesh particles per emitter up to which the cost stays a small part of a 60 Hz frame
+/// (about 2 ms); the inspector warns above it.
+pub const RECOMMENDED_MESH_PARTICLES: u32 = 2_000;
 /// Keys of a curve or gradient beyond this many are ignored.
 pub const MAX_CURVE_KEYS: usize = 16;
 /// Bursts beyond this many are ignored.
@@ -805,6 +813,26 @@ impl ParticleEmitter {
         self.max_particles.min(MAX_PARTICLES)
     }
 
+    /// Why this emitter's mesh particles may cost too much CPU time, if they may: drawn as
+    /// meshes with room for more than [`RECOMMENDED_MESH_PARTICLES`] particles.
+    #[must_use]
+    pub fn mesh_particle_warning(&self) -> Option<String> {
+        let max = self.max_particles_clamped();
+        if self.mesh.is_none() || max <= RECOMMENDED_MESH_PARTICLES {
+            return None;
+        }
+        let drawn = max.min(MAX_MESH_PARTICLES);
+        let capped = if max > MAX_MESH_PARTICLES {
+            format!(" Only {MAX_MESH_PARTICLES} are drawn per frame.")
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "Up to {drawn} mesh particles cost about {} ms of CPU per frame; keep Max particles at or below {RECOMMENDED_MESH_PARTICLES} (billboards are far cheaper).{capped}",
+            drawn.div_ceil(1000)
+        ))
+    }
+
     /// Cycle length in `0.01..=MAX_LIFETIME` seconds.
     #[must_use]
     pub fn duration_clamped(&self) -> f32 {
@@ -1120,6 +1148,7 @@ mod tests {
         assert_eq!(e.soft_distance_clamped(), 0.0);
         assert_eq!(e.lit_clamped(), 0.0);
         assert_eq!(e.max_particles_clamped(), MAX_PARTICLES);
+        assert!(e.mesh_particle_warning().is_none(), "billboards are cheap");
         assert_eq!(e.duration_clamped(), 5.0);
         assert_eq!(e.rate_clamped(), 0.0);
         assert_eq!(e.drag_clamped(), 0.0);
@@ -1128,6 +1157,24 @@ mod tests {
         assert_eq!(e.lifetime_at(0.0), 0.01);
         assert_eq!(e.max_lifetime(), MAX_LIFETIME);
         assert_eq!(e.active_bursts().len(), MAX_BURSTS);
+    }
+
+    #[test]
+    fn many_mesh_particles_are_flagged() {
+        let mut e = ParticleEmitter {
+            mesh: Some(ParticleMesh::default()),
+            max_particles: RECOMMENDED_MESH_PARTICLES,
+            ..ParticleEmitter::default()
+        };
+        assert_eq!(e.mesh_particle_warning(), None);
+        e.max_particles = 5_000;
+        let w = e.mesh_particle_warning().unwrap();
+        assert!(w.contains("5 ms") && !w.contains("Only"), "{w}");
+        e.max_particles = 100_000;
+        let w = e.mesh_particle_warning().unwrap();
+        assert!(w.contains(&format!("Only {MAX_MESH_PARTICLES}")), "{w}");
+        e.mesh = None;
+        assert_eq!(e.mesh_particle_warning(), None);
     }
 
     #[test]
