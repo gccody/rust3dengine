@@ -153,6 +153,21 @@ Escape), `input.text` types into the focused text field, and `ui.state`
 reports focus, hover, pointer capture and this frame's UI events. Edit-mode
 screenshots from the game camera include the UI.
 
+## Level design
+
+`level.raycast` and `level.nearest_vertex` answer the questions the scene
+view's snapping asks (what surface is under the cursor, which vertex is
+closest) on the CPU copy of the meshes, so they work headless.
+`level.snap_vertex` moves objects so one of their vertices lands exactly on a
+scene vertex (in the viewport: hold **V** and drag the selection from the
+vertex it highlights), and `level.place_on_surface` rests objects on the surface under a ray,
+optionally turning them to its normal. `level.blockout_create` builds
+parametric stairs and ramps (a root with the `blockout` component plus
+generated parts); `level.blockout_set`, or `component.set`/`component.patch`
+on `blockout`, changes the parameters and rebuilds the parts.
+`entity.duplicate_array` makes `count` copies, each `offset` further along,
+as one undo step.
+
 ## Methods
 
 | Method | Params | Description |
@@ -269,3 +284,10 @@ screenshots from the game camera include the UI.
 | `nav.clear` | — | Delete the baked asset; returns `{path, deleted}`. |
 | `nav.path` | `from: [x,y,z], to: [x,y,z], agent?: int` | Debug path query without play mode (in play mode on the running game's navmesh); `agent` uses that entity's `nav_agent.area_mask`. Returns `{found, partial, length, points, kinds, polygons}`. |
 | `nav.debug` | `max_lines?: int (50000), max_triangles?: int (50000)` | Debug geometry for overlays: `{lines: [[ax,ay,az, bx,by,bz, r,g,b,a]], triangles: [[ax,ay,az, bx,by,bz, cx,cy,cz, r,g,b,a]], total_lines, total_triangles}` (polygon edges, links, obstacles; detail triangles colored by area). |
+| `level.raycast` | `origin: [x,y,z], direction: [x,y,z], exclude?: [int], ground?: bool (true)` | Cast a ray against the triangles of the visible meshes (skipping `exclude` and their descendants) and, unless `ground: false`, the ground plane y = 0. Returns {hit: null \| {entity (null for the ground), point, normal, distance}}. |
+| `level.nearest_vertex` | `point: [x,y,z], exclude?: [int], max_distance?: float (1)` | The mesh vertex nearest to `point` within `max_distance` (vertices of `exclude` and their descendants ignored). Returns {vertex: [x,y,z] \| null}. |
+| `level.snap_vertex` | `ids: [int], target: [x,y,z], source?: [x,y,z], max_distance?: float (1)` | Vertex snapping: move the objects so their vertex nearest to `source` (default: nearest to `target`) lands exactly on the scene vertex nearest to `target` (within `max_distance`). One undo step. Returns {source, target, offset}. |
+| `level.place_on_surface` | `ids: [int], origin: [x,y,z], direction: [x,y,z], align?: bool (false)` | Surface snapping: cast the ray (ignoring the objects themselves) and rest the objects' lowest point on the surface it hits (meshes, else the ground plane); `align` turns their up axis to the surface normal. The objects move rigidly around the first one's origin. One undo step. Returns the hit. |
+| `level.blockout_create` | `blockout?: object ({shape: {Stairs: {steps, rise, run, width}}} or {shape: {Ramp: {angle_degrees, length, width, thickness}}}; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int` | Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. One undo step. Returns {id, parts}. |
+| `level.blockout_set` | `id: int, blockout: object` | Change a blockout piece's parameters and regenerate its parts (existing parts are reused; their material and collider settings carry over; untagged children are kept). One undo step. component.set/patch on `blockout` regenerate too. Returns {id, parts}. |
+| `entity.duplicate_array` | `ids: [int], count: int (1..=1000), offset: [x,y,z]` | Duplicate the objects `count` times, each copy shifted by `offset` (world space) from the previous one: duplicate with offset (count 1) or an array. One undo step. Returns {ids} grouped by copy. |

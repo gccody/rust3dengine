@@ -71,6 +71,10 @@ pub struct Step {
     pub label: String,
     /// Files the caller must write (in order) to complete the step.
     pub files: FileWrites,
+    /// A file move the step performs, as `(old path, new path)`: documents
+    /// the editor has open at (or under) the old path now live at the new
+    /// one. Set when undoing or redoing an asset rename.
+    pub moved: Option<(String, String)>,
 }
 
 /// An undoable edit.
@@ -81,6 +85,8 @@ pub struct Change {
     entities: Vec<EntityChange>,
     settings: Option<(SceneSettings, SceneSettings)>,
     files: Vec<FileChange>,
+    /// `(from, to)` of an asset rename this change made.
+    renamed: Option<(String, String)>,
 }
 
 impl Change {
@@ -116,6 +122,7 @@ impl Change {
             entities,
             settings,
             files: Vec::new(),
+            renamed: None,
         })
     }
 
@@ -139,9 +146,29 @@ impl Change {
                 entities: Vec::new(),
                 settings: None,
                 files,
+                renamed: None,
             }),
             None => None,
         }
+    }
+
+    /// Marks this change as renaming `from` (a file or folder) to `to`, so
+    /// undo and redo report the move ([`Step::moved`]) and the editor can
+    /// follow its open documents.
+    pub fn with_rename(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
+        self.renamed = Some((from.into(), to.into()));
+        self
+    }
+
+    /// The file move a step applying this change performs.
+    fn moved(&self, forward: bool) -> Option<(String, String)> {
+        self.renamed.as_ref().map(|(from, to)| {
+            if forward {
+                (from.clone(), to.clone())
+            } else {
+                (to.clone(), from.clone())
+            }
+        })
     }
 
     /// Restores the `before` state of this change (used to roll back an
@@ -227,8 +254,13 @@ impl History {
         let change = self.undo.pop()?;
         let files = change.apply(world, settings, false);
         let label = change.label.clone();
+        let moved = change.moved(false);
         self.redo.push(change);
-        Some(Step { label, files })
+        Some(Step {
+            label,
+            files,
+            moved,
+        })
     }
 
     /// Redoes the last undone change. The caller must perform the returned
@@ -237,8 +269,13 @@ impl History {
         let change = self.redo.pop()?;
         let files = change.apply(world, settings, true);
         let label = change.label.clone();
+        let moved = change.moved(true);
         self.undo.push(change);
-        Some(Step { label, files })
+        Some(Step {
+            label,
+            files,
+            moved,
+        })
     }
 
     /// Label of the next undo step.
@@ -437,6 +474,38 @@ mod tests {
         );
         assert!(only.is_some());
         assert!(Change::diff_with_files("Nothing", &snap, &snap, Vec::new()).is_none());
+    }
+
+    #[test]
+    fn renames_report_the_move_in_each_direction() {
+        let mut w = World::new();
+        let mut s = SceneSettings::default();
+        let mut h = History::new(10);
+        let snap = Snapshot::capture(&w, &s);
+        let file = FileChange {
+            path: "scenes/b.scene.ron".into(),
+            before: None,
+            after: Some(b"x".to_vec()),
+        };
+        let change = Change::diff_with_files("Rename", &snap, &snap, vec![file])
+            .unwrap()
+            .with_rename("scenes/a.scene.ron", "scenes/b.scene.ron");
+        h.push(change);
+        let undo = h.undo(&mut w, &mut s).unwrap();
+        assert_eq!(
+            undo.moved,
+            Some(("scenes/b.scene.ron".into(), "scenes/a.scene.ron".into()))
+        );
+        let redo = h.redo(&mut w, &mut s).unwrap();
+        assert_eq!(
+            redo.moved,
+            Some(("scenes/a.scene.ron".into(), "scenes/b.scene.ron".into()))
+        );
+        // Ordinary edits move nothing.
+        edit(&mut w, &mut s, &mut h, "Spawn", |w, _| {
+            w.spawn();
+        });
+        assert_eq!(h.undo(&mut w, &mut s).unwrap().moved, None);
     }
 
     #[test]

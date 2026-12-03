@@ -1,6 +1,7 @@
 //! The AI/automation control interface: JSON-RPC 2.0 over localhost TCP.
 
 pub mod gameplay;
+pub mod level;
 pub mod methods;
 pub mod server;
 

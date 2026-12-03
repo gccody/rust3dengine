@@ -304,6 +304,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::Paste,
                 Command::PasteAsChild,
                 Command::Duplicate,
+                Command::DuplicateArray,
                 Command::Delete,
             ] {
                 commands::menu_item(m, c, core, ui);

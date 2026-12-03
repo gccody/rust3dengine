@@ -4,6 +4,7 @@
 //! preferences.
 
 pub mod assets;
+pub mod blockout_ui;
 pub mod commands;
 pub mod completion;
 pub mod console;
@@ -14,6 +15,7 @@ pub mod icons;
 pub mod inspector;
 pub mod launcher;
 pub mod layout;
+pub mod level_tools;
 pub mod nav_tools;
 pub mod prefab_ui;
 pub mod reflect;

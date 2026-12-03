@@ -524,6 +524,47 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = Some(Dialog::RenameAsset { from, to });
             }
         }
+        Dialog::DuplicateArray {
+            mut count,
+            mut offset,
+        } => {
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "duplicate_array",
+                "Duplicate Array",
+                icons::DOTS_THREE,
+                380.0,
+                |u| {
+                    widgets::row(u, "Copies", |u| {
+                        u.add(
+                            egui::DragValue::new(&mut count)
+                                .range(1..=crate::core::MAX_ARRAY_COPIES),
+                        )
+                    });
+                    widgets::row(u, "Offset", |u| {
+                        let mut v = Vec3::from_array(offset);
+                        let changed = widgets::vec3_fields(u, &mut v, 0.05);
+                        if v.is_finite() {
+                            offset = v.to_array();
+                        }
+                        changed
+                    });
+                    widgets::hint(
+                        u,
+                        "Each copy is shifted by the offset (world metres) from the previous one; 1 copy duplicates with an offset. One undo step.",
+                    );
+                    buttons(u, "Duplicate", count >= 1)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                super::level_tools::run_array_duplicate(core, ui, count, offset);
+            } else {
+                ui.dialog = Some(Dialog::DuplicateArray { count, offset });
+            }
+        }
         Dialog::DeleteAsset(path) => {
             let ((ok, cancel), esc) = modal(ctx, "delete", "Delete", icons::TRASH, 400.0, |u| {
                 u.label(format!("Delete {path}?"));

@@ -167,6 +167,12 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Physics",
             "Collision from a model's triangles, its convex hull, or a heightfield.",
         ),
+        "blockout" => (
+            "Blockout",
+            icons::STACK,
+            "Level",
+            "Parametric stairs or ramp: change a parameter and the parts are rebuilt.",
+        ),
         other => super::ui_tools::component_info(other)
             .or_else(|| super::nav_tools::component_info(other))
             .unwrap_or(("", icons::PUZZLE_PIECE, "Other", "")),
@@ -588,6 +594,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 _ => {}
             }
         }
+        // Blockout parameters (edited, reset or pasted) rebuild their parts
+        // right away; a piece that cannot be rebuilt keeps its parameters.
+        let blockout_touched = reset
+            .iter()
+            .chain(paste.iter().map(|(k, _)| k))
+            .any(|k| k.name() == "blockout");
+        if blockout_touched
+            || actions
+                .iter()
+                .any(|a| matches!(a, InspectorAction::RegenerateBlockout))
+        {
+            let ids: Vec<EntityId> = std::iter::once(id).chain(others.iter().copied()).collect();
+            for err in core.regenerate_blockouts(&ids) {
+                ui.error(err);
+            }
+        }
+        let world = core.active_world_mut();
         world.update_global_transforms();
         if core.play.is_none() {
             core.dirty = true;
@@ -712,6 +735,7 @@ fn rec_kind_known(k: ComponentKind) -> bool {
             | "audio_listener"
             | "joint"
             | "animator"
+            | "blockout"
     )
 }
 
@@ -725,6 +749,8 @@ enum InspectorAction {
     LookThrough,
     /// A helper button of a component (bake, native size) that runs an editor command.
     Command(commands::Command),
+    /// Rebuild the parts of the selected blockout pieces.
+    RegenerateBlockout,
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -1217,6 +1243,15 @@ fn component_body(
         "animator" => {
             if let Some(a) = &mut rec.animator {
                 c |= animator_ui(u, core, id, a, ctx, actions);
+            }
+        }
+        "blockout" => {
+            if let Some(b) = &mut rec.blockout {
+                let e = super::blockout_ui::edit(u, id, b);
+                c |= e.changed;
+                if e.changed || e.rebuild {
+                    actions.push(InspectorAction::RegenerateBlockout);
+                }
             }
         }
         _ => {

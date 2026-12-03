@@ -18,10 +18,16 @@ use crate::camera::EditorCamera;
 use crate::history::{Change, FileChange, History, Snapshot};
 use crate::selection::Selection;
 
+pub mod blockout;
 mod gameplay;
+mod level;
 mod prefabs;
 
 pub use gameplay::{MAX_TYPED_TEXT, PlaySaveMode, PlaySaves};
+pub use level::{
+    MAX_ARRAY_COPIES, MAX_ARRAY_ENTITIES, MAX_ARRAY_OFFSET, SurfaceHit, VertexSnap, orientation,
+    top_level,
+};
 
 /// Errors from editor operations (reported to users and RPC clients).
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +126,8 @@ pub struct EditorCore {
     prefab_mode: Option<prefabs::PrefabMode>,
     /// The open scene file's leading comments (kept when saving).
     scene_header: String,
+    /// Mesh geometry for vertex snapping and surface placement.
+    level: level::LevelGeometry,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -178,6 +186,7 @@ impl EditorCore {
             ui_resources: Default::default(),
             ui_dpi_scale: 1.0,
             manifest,
+            level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
             prefab_mode: None,
             scene_header: String::new(),
@@ -358,8 +367,19 @@ impl EditorCore {
             None => (&mut self.world, &mut self.settings),
         };
         let before = Snapshot::capture(world, settings);
-        let result = f(world, settings);
+        let mut result = f(world, settings);
         let mut after = Snapshot::capture(world, settings);
+        if result.is_ok() {
+            // Changed blockout parameters rebuild their parts in the same
+            // step; a piece that cannot be rebuilt fails the edit.
+            let (rebuilt, failed) = blockout::sync_pieces(world, &before, &after);
+            if rebuilt > 0 {
+                after = Snapshot::capture(world, settings);
+            }
+            if let Some((_, e)) = failed.into_iter().next() {
+                result = Err(invalid(e));
+            }
+        }
         if recording && result.is_ok() {
             // Linked prefab instances the edit touched record their new
             // overrides in the same undo step.
@@ -398,6 +418,14 @@ impl EditorCore {
     pub fn end_edit(&mut self) {
         if let Some((label, before)) = self.pending.take() {
             let mut after = Snapshot::capture(&self.world, &self.settings);
+            let (rebuilt, failed) = blockout::sync_pieces(&mut self.world, &before, &after);
+            for (id, e) in &failed {
+                blockout::restore_piece(&mut self.world, *id, &before);
+                self.log.warn("editor", e.clone());
+            }
+            if rebuilt > 0 || !failed.is_empty() {
+                after = Snapshot::capture(&self.world, &self.settings);
+            }
             prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
             if let Some(change) = Change::diff(label, &before, &after) {
                 self.history.push(change);
@@ -440,9 +468,33 @@ impl EditorCore {
             }
             self.prefabs.invalidate(path);
         }
+        if let Some((from, to)) = &step.moved {
+            self.follow_move(from, to);
+        }
+        // Instances restored as built from an older version of their prefab
+        // (undoing a reload of a file changed on disk, or a step made before
+        // it) show that version on top of the current one.
+        self.rebase_stale_instances();
+        // The step rewrote the open scene's file: that is not an outside change.
+        if step.files.iter().any(|(p, _)| *p == self.scene_path) {
+            self.scene_mtime = self.assets.modified(&self.scene_path);
+        }
         self.dirty = true;
         self.prune_selection();
         Some(step.label)
+    }
+
+    /// A file or folder moved from `from` to `to` (a rename, or undoing
+    /// one): the open scene, the prefab open for editing and the scene
+    /// waiting behind it follow it, keeping their unsaved state.
+    fn follow_move(&mut self, from: &str, to: &str) {
+        if let Some(n) = remap_path(&self.scene_path, from, to) {
+            self.scene_path = n;
+            self.scene_mtime = self.assets.modified(&self.scene_path);
+        }
+        if let Some(mode) = &mut self.prefab_mode {
+            mode.follow_move(from, to);
+        }
     }
 
     /// Redoes the last undone edit.
@@ -799,22 +851,8 @@ impl EditorCore {
         }
         std::fs::rename(&from_full, &to_full)
             .map_err(|e| EditorError::Io(format!("{}: {e}", from_full.display())))?;
-        let remap = |s: &str| -> Option<String> {
-            if s == from_n {
-                Some(to_n.clone())
-            } else {
-                s.strip_prefix(&format!("{from_n}/"))
-                    .map(|rest| format!("{to_n}/{rest}"))
-            }
-        };
-        if let Some(n) = remap(&self.scene_path) {
-            self.scene_path = n;
-        }
-        if let Some(mode) = &mut self.prefab_mode
-            && let Some(n) = remap(&mode.path)
-        {
-            mode.path = n;
-        }
+        let remap = |s: &str| remap_path(s, &from_n, &to_n);
+        self.follow_move(&from_n, &to_n);
         self.prefabs.invalidate(&from_n);
         if recording {
             let w = &mut self.world;
@@ -839,6 +877,8 @@ impl EditorCore {
         if recording {
             let after = Snapshot::capture(&self.world, &self.settings);
             let mut files = Vec::new();
+            // Undo moves the files back only when their contents were kept.
+            let tracked = moved.is_some();
             match moved {
                 Some(list) => {
                     for (old, new, bytes) in list {
@@ -864,9 +904,12 @@ impl EditorCore {
                 }
             }
             files.extend(rewrites);
-            if let Some(change) =
+            if let Some(mut change) =
                 Change::diff_with_files(format!("Rename {from_n}"), &before, &after, files)
             {
+                if tracked {
+                    change = change.with_rename(from_n.clone(), to_n.clone());
+                }
                 if change.entity_count() > 0 || before.settings != after.settings {
                     self.dirty = true;
                 }
@@ -1309,6 +1352,8 @@ pub use navigation::{NavBakeReport, default_navmesh_path};
 mod materials;
 pub use materials::ExtractedMaterials;
 #[cfg(test)]
+mod level_tests;
+#[cfg(test)]
 mod prefab_regression_tests;
 #[cfg(test)]
 mod prefab_tests;
@@ -1442,6 +1487,18 @@ pub fn unique_copy_name(world: &World, name: &str) -> String {
         .map(|n| format!("{base} ({n})"))
         .find(|candidate| !taken.contains(candidate))
         .unwrap_or_else(|| base.to_string())
+}
+
+/// `path` after moving `from` (a file, or a folder and everything in it)
+/// to `to`; `None` when the move does not affect it.
+pub(crate) fn remap_path(path: &str, from: &str, to: &str) -> Option<String> {
+    if path == from {
+        Some(to.to_string())
+    } else {
+        path.strip_prefix(from)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(|rest| format!("{to}/{rest}"))
+    }
 }
 
 /// Rewrites every string in `v` for which `f` returns a replacement.

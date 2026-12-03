@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::EntityId;
 use crate::activation::Inactive;
 use crate::animation::{Animator, MorphWeights, Skin};
+use crate::blockout::Blockout;
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::hierarchy::SiblingOrder;
@@ -353,6 +354,7 @@ define_components! {
     UiContentFit => ui_content_fit: UiContentFit,
     UiGroup => ui_group: UiGroup,
     UiNavigation => ui_navigation: UiNavigation,
+    Blockout => blockout: Blockout,
 }
 
 /// What [`World::instantiate_records`] does with entity references (parent

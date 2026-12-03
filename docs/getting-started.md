@@ -82,7 +82,9 @@ and the problem is listed below the code. Click it to jump there.
    It spins the coin and removes it when something tagged `player` touches it.
 5. Select the coin and press **Ctrl+D** a few times; move each copy with the
    move gizmo (drag the arrows, or the squares to move on a plane; hold
-   **Ctrl** to snap).
+   **Ctrl** to snap to the step shown in the viewport toolbar, which `[`
+   and `]` halve and double). **Edit → Duplicate Array…** (Ctrl+Shift+D)
+   makes several evenly spaced copies in one go.
 6. Press **Play** and collect them all. Each pickup prints a message in the
    **Console**.
 

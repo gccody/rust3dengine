@@ -27,16 +27,12 @@ file.
   call stack (Priya).
 * **Script editor:** find & replace, find in files, type-aware completion
   (members of the value's type, e.g. `len` on arrays) (Priya, Maya).
-* **Level design:** vertex/surface snapping while dragging, a typed snap
-  control in the toolbar with `[`/`]` hotkeys, parametric blockout pieces
-  (step count, rise, run; ramp angle), duplicate with offset/array (Kenji).
 * **Hierarchy:** dropping a multi-selection onto an entity should parent it
   (reported by Priya, not reproduced yet); Ctrl+G should keep the group at
   the selection's place; instances dropped from Assets get unique names.
 * **Assets:** "find usages" and a warning before deleting an asset in use;
   sound preview; the command palette should also find assets and components.
 * **Console:** collapse identical errors from different entities.
-* **Undo:** external prefab changes clear the undo history; merge instead.
 * **Sample project:** the sandbox's API-test HUD ("failures: 2" on a real
   desktop) and debug lines alarm newcomers; ship a clean starter level.
 * **Tutorial:** continue `getting-started.md` with a HUD, win/lose and
@@ -86,8 +82,12 @@ tap, chords), display settings helper.
   depth test.
 * Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not
   imported.
-* Scenes: renaming the open scene file and undoing does not restore the
-  editor's scene path.
 * Particles/VFX and LOD are not implemented (parity checklist).
-* Intermittent hang seen once in `crates/ember-editor/tests/rpc_workflow.rs`
-  under heavy load; not reproduced.
+* GPU: creating/destroying several Vulkan devices at once in one process
+  can deadlock inside the NVIDIA driver (threads parked in
+  `rt_mutex_schedule`). This was the intermittent `rpc_workflow` hang
+  (reproduced with 4-10 copies of the test binary in parallel; fixed there
+  by giving only the screenshot test a GPU). Other test binaries that open
+  several `GpuContext::new_headless()` in parallel may still hit it; a
+  process-wide lock around GPU context creation and teardown in
+  `ember-renderer` would close it for good.
