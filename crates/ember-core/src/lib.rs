@@ -45,6 +45,7 @@ pub mod fsutil;
 pub mod hierarchy;
 pub mod id;
 pub mod input;
+pub mod input_labels;
 pub mod lookdev;
 pub mod navigation;
 pub mod pak;

@@ -13,11 +13,17 @@
 //! ```ron
 //! (
 //!     version: 1,
+//!     contexts: {
+//!         "menu": (priority: 10, enabled: false),
+//!     },
 //!     actions: {
 //!         "jump": (bindings: [Key(Space), Button(South)]),
+//!         "charge": (bindings: [Key(E)], interaction: Hold(time: 0.6)),
+//!         "save": (bindings: [Chord(modifier: Control, key: S)]),
 //!         "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive)], threshold: 0.4),
 //!         "steer": (kind: Axis, bindings: [KeyAxis(negative: A, positive: D), Axis(axis: LeftX)]),
 //!         "move": (kind: Vector, bindings: [Keys(up: W, down: S, left: A, right: D), Stick(stick: Left)]),
+//!         "back": (context: "menu", bindings: [Key(Escape), Button(East)]),
 //!     },
 //! )
 //! ```
@@ -35,11 +41,44 @@
 //!   that state between two evaluations, so an analog trigger bound to a
 //!   button action produces exactly one press when it crosses the threshold.
 //!   A digital binding that was pressed and released between two
-//!   evaluations (a quick tap) still reports pressed *and* released.
+//!   evaluations (a quick tap) still reports pressed *and* released, and so
+//!   does a held key that was released and pressed again between two
+//!   evaluations (a fast re-press on a slow frame): every physical press
+//!   that made the action go up and down again is a press of the action.
+//!   Pressing a second binding while another one already holds the action
+//!   down is *not* a new press (one press for the union of bindings).
 //! * Like raw input edges, action edges are tracked separately for rendered
 //!   frames and fixed steps (see [`crate::input`]): [`ActionSet::update`] is
 //!   called once per frame in the frame context and once per fixed step in
 //!   the fixed context, and reads the matching layer.
+//! * When an action's bindings change, or contexts are enabled, disabled or
+//!   re-prioritized, the next evaluation of every affected action is
+//!   *re-baselined*: an input that is already held makes the action down
+//!   but does not fire a press (binding the key the player is holding on a
+//!   "press a key" screen, or closing a menu with the key that also opens
+//!   it, never fires the action by accident). Releases are still reported.
+//!
+//! ## Interactions
+//!
+//! An action's `interaction` decides when it *triggers*
+//! ([`ActionSample::triggered`]): `Press` (the default) on every press,
+//! `Hold(time)` once it has been held for `time` seconds, `Tap(max_time)`
+//! when it is released within `max_time` seconds of being pressed, and
+//! `DoubleTap(max_gap)` on a press that follows the previous press within
+//! `max_gap` seconds. `down`/`pressed`/`released` keep their plain meaning
+//! whatever the interaction, and [`ActionSample::hold_time`] reports how
+//! long the action has been down.
+//!
+//! ## Contexts
+//!
+//! Actions can belong to a named *context* (Unity's action maps, Unreal's
+//! mapping contexts): `"menu"`, `"vehicle"`, `"gameplay"`. A disabled
+//! context's actions read as up (an action that was down reports its
+//! release). Enabled contexts have a priority; a context that `consume`s
+//! (the default) hides every input its actions are bound to from contexts
+//! of lower priority, so a menu bound to Escape and Enter takes those keys
+//! away from gameplay while it is open. Actions without a context belong to
+//! the always-enabled default context (priority 0).
 //!
 //! ## Deadzones
 //!
@@ -50,10 +89,11 @@
 //! smooth; an **axial** one treats X and Y independently, which snaps small
 //! diagonal deflections to the axes (useful for menus and grid movement).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use glam::Vec2;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::input::{GamepadAxis, GamepadButton, InputState, Key, MouseButton};
@@ -67,7 +107,9 @@ pub const ACTIONS_FORMAT_VERSION: u32 = 1;
 pub const MAX_ACTIONS: usize = 256;
 /// Most bindings per action.
 pub const MAX_BINDINGS: usize = 32;
-/// Longest action name.
+/// Most contexts per map.
+pub const MAX_CONTEXTS: usize = 32;
+/// Longest action or context name.
 pub const MAX_ACTION_NAME: usize = 64;
 /// Largest accepted deadzone (a larger one would leave no usable range).
 pub const MAX_DEADZONE: f32 = 0.95;
@@ -75,8 +117,12 @@ pub const MAX_DEADZONE: f32 = 0.95;
 pub const DEFAULT_DEADZONE: f32 = 0.15;
 /// Threshold used when an action does not specify one.
 pub const DEFAULT_THRESHOLD: f32 = 0.5;
-/// Longest accepted action-map file.
+/// Longest accepted action-map file (and binding-override document).
 pub const MAX_ACTIONS_FILE: usize = 1 << 20;
+/// Longest time accepted by an interaction, in seconds.
+pub const MAX_INTERACTION_TIME: f32 = 10.0;
+/// Largest context priority magnitude.
+pub const MAX_CONTEXT_PRIORITY: i32 = 1000;
 
 /// Errors from loading, querying or editing input actions.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -107,9 +153,20 @@ pub enum ActionsError {
         /// What is wrong.
         message: String,
     },
+    /// A context definition is invalid.
+    #[error("context `{context}`: {message}")]
+    InvalidContext {
+        /// Context name.
+        context: String,
+        /// What is wrong.
+        message: String,
+    },
     /// No action has this name.
     #[error("unknown input action `{0}`")]
     UnknownAction(String),
+    /// No context has this name.
+    #[error("unknown input context `{0}`")]
+    UnknownContext(String),
     /// A binding string could not be parsed.
     #[error("invalid binding `{text}`: {message}")]
     BadBinding {
@@ -133,7 +190,7 @@ pub enum ActionKind {
 }
 
 /// Which part of an axis' range a binding reads.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AxisHalf {
     /// The whole signed range.
     #[default]
@@ -224,12 +281,96 @@ pub enum Binding {
         #[serde(default)]
         mode: DeadzoneMode,
     },
+    /// A key that counts only while a modifier key is held (`Ctrl+S`; 1D,
+    /// 0 or 1). It presses when `key` goes down while `modifier` is held.
+    Chord {
+        /// The key that must already be held (e.g. `Control`).
+        modifier: Key,
+        /// The key that triggers.
+        key: Key,
+    },
 }
+
+/// One physical input a binding reads (see [`Binding::inputs`]), used for
+/// conflict detection and context consumption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PhysicalInput {
+    /// A keyboard key.
+    Key(Key),
+    /// A mouse button.
+    Mouse(MouseButton),
+    /// A gamepad button (on any pad).
+    Button(GamepadButton),
+    /// A gamepad axis (on any pad), or one direction of it.
+    Axis(GamepadAxis, AxisHalf),
+}
+
+impl PhysicalInput {
+    /// Do two inputs share a physical control? Axis halves overlap the full
+    /// axis but not the opposite half.
+    pub fn overlaps(&self, other: &PhysicalInput) -> bool {
+        match (self, other) {
+            (PhysicalInput::Axis(a, ha), PhysicalInput::Axis(b, hb)) => {
+                a == b && (ha == hb || *ha == AxisHalf::Full || *hb == AxisHalf::Full)
+            }
+            _ => self == other,
+        }
+    }
+}
+
+const DPAD: [GamepadButton; 4] = [
+    GamepadButton::DPadUp,
+    GamepadButton::DPadDown,
+    GamepadButton::DPadLeft,
+    GamepadButton::DPadRight,
+];
 
 impl Binding {
     /// Does the binding produce a 2D vector (`Keys`, `Stick`)?
     pub fn is_2d(&self) -> bool {
         matches!(self, Binding::Keys { .. } | Binding::Stick { .. })
+    }
+
+    /// Every physical input the binding reads: the keys inside composites
+    /// (`keys:W,S,A,D` reads W, S, A and D), both axes of a stick, the four
+    /// d-pad buttons of `stick:DPad`, both keys of a chord.
+    pub fn inputs(&self) -> Vec<PhysicalInput> {
+        use PhysicalInput as P;
+        match *self {
+            Binding::Key(k) => vec![P::Key(k)],
+            Binding::Mouse(m) => vec![P::Mouse(m)],
+            Binding::Button(b) => vec![P::Button(b)],
+            Binding::Axis { axis, half, .. } => vec![P::Axis(axis, half)],
+            Binding::KeyAxis { negative, positive } => vec![P::Key(negative), P::Key(positive)],
+            Binding::Keys {
+                up,
+                down,
+                left,
+                right,
+            } => vec![P::Key(up), P::Key(down), P::Key(left), P::Key(right)],
+            Binding::Stick { stick, .. } => match stick {
+                Stick::Left => vec![
+                    P::Axis(GamepadAxis::LeftX, AxisHalf::Full),
+                    P::Axis(GamepadAxis::LeftY, AxisHalf::Full),
+                ],
+                Stick::Right => vec![
+                    P::Axis(GamepadAxis::RightX, AxisHalf::Full),
+                    P::Axis(GamepadAxis::RightY, AxisHalf::Full),
+                ],
+                Stick::DPad => DPAD.iter().map(|b| P::Button(*b)).collect(),
+            },
+            Binding::Chord { modifier, key } => vec![P::Key(modifier), P::Key(key)],
+        }
+    }
+
+    /// Do the two bindings read any physical input in common (see
+    /// [`Binding::inputs`])? `key:W` conflicts with `keys:W,S,A,D`,
+    /// `axis:LeftX+` with `stick:Left` but not with `axis:LeftX-`.
+    pub fn conflicts_with(&self, other: &Binding) -> bool {
+        let theirs = other.inputs();
+        self.inputs()
+            .iter()
+            .any(|a| theirs.iter().any(|b| a.overlaps(b)))
     }
 
     fn check(&self) -> Result<(), String> {
@@ -240,6 +381,9 @@ impl Binding {
                 Err(format!(
                     "deadzone must be between 0 and {MAX_DEADZONE}, got {deadzone}"
                 ))
+            }
+            Binding::Chord { modifier, key } if modifier == key => {
+                Err(format!("a chord needs two different keys, got {key}+{key}"))
             }
             _ => Ok(()),
         }
@@ -256,6 +400,7 @@ impl Binding {
     /// | `keyaxis:A,D` | [`Binding::KeyAxis`] (negative, positive) |
     /// | `keys:W,S,A,D` | [`Binding::Keys`] (up, down, left, right) |
     /// | `stick:Left`, `stick:Right@0.2`, `stick:Left@0.1:axial`, `stick:DPad` | [`Binding::Stick`] |
+    /// | `chord:Control+S` | [`Binding::Chord`] (modifier, key) |
     pub fn parse(text: &str) -> Result<Binding, ActionsError> {
         let bad = |message: String| ActionsError::BadBinding {
             text: text.to_string(),
@@ -370,9 +515,18 @@ impl Binding {
                     mode,
                 }
             }
+            "chord" => {
+                let (modifier, k) = rest
+                    .split_once('+')
+                    .ok_or_else(|| bad("expected `chord:modifier+key`, e.g. `chord:Control+S`".into()))?;
+                Binding::Chord {
+                    modifier: key(modifier)?,
+                    key: key(k)?,
+                }
+            }
             other => {
                 return Err(bad(format!(
-                    "unknown binding kind `{other}` (key, mouse, button, axis, keyaxis, keys, stick)"
+                    "unknown binding kind `{other}` (key, mouse, button, axis, keyaxis, keys, stick, chord)"
                 )));
             }
         };
@@ -417,6 +571,54 @@ impl fmt::Display for Binding {
                 };
                 write!(f, "stick:{stick:?}@{deadzone}:{mode}")
             }
+            Binding::Chord { modifier, key } => write!(f, "chord:{modifier}+{key}"),
+        }
+    }
+}
+
+/// When an action *triggers* (see the module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Interaction {
+    /// Triggers on every press.
+    #[default]
+    Press,
+    /// Triggers once the action has been held for `time` seconds.
+    Hold {
+        /// Seconds (0 < time <= 10).
+        time: f32,
+    },
+    /// Triggers on release if the action was held at most `max_time`
+    /// seconds.
+    Tap {
+        /// Seconds (0 < max_time <= 10).
+        max_time: f32,
+    },
+    /// Triggers on a press at most `max_gap` seconds after the previous
+    /// press (a third quick press starts a new pair).
+    DoubleTap {
+        /// Seconds (0 < max_gap <= 10).
+        max_gap: f32,
+    },
+}
+
+impl Interaction {
+    fn is_press(&self) -> bool {
+        *self == Interaction::Press
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let (name, t) = match *self {
+            Interaction::Press => return Ok(()),
+            Interaction::Hold { time } => ("Hold time", time),
+            Interaction::Tap { max_time } => ("Tap max_time", max_time),
+            Interaction::DoubleTap { max_gap } => ("DoubleTap max_gap", max_gap),
+        };
+        if t.is_finite() && t > 0.0 && t <= MAX_INTERACTION_TIME {
+            Ok(())
+        } else {
+            Err(format!(
+                "{name} must be in (0, {MAX_INTERACTION_TIME}] seconds, got {t}"
+            ))
         }
     }
 }
@@ -434,6 +636,13 @@ pub struct ActionDef {
     /// Magnitude at which the action counts as down (0 < t <= 1).
     #[serde(default = "default_threshold")]
     pub threshold: f32,
+    /// The context the action belongs to (`""`: the always-enabled default
+    /// context).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context: String,
+    /// When the action triggers.
+    #[serde(default, skip_serializing_if = "Interaction::is_press")]
+    pub interaction: Interaction,
 }
 
 impl Default for ActionDef {
@@ -442,6 +651,38 @@ impl Default for ActionDef {
             kind: ActionKind::Button,
             bindings: Vec::new(),
             threshold: DEFAULT_THRESHOLD,
+            context: String::new(),
+            interaction: Interaction::Press,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// One context's definition (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextDef {
+    /// Higher priorities take precedence (-1000..=1000; the default context
+    /// has 0).
+    #[serde(default)]
+    pub priority: i32,
+    /// Is the context enabled when the game starts?
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Does the context hide its inputs from lower-priority contexts?
+    #[serde(default = "yes")]
+    pub consume: bool,
+}
+
+impl Default for ContextDef {
+    fn default() -> Self {
+        Self {
+            priority: 0,
+            enabled: true,
+            consume: true,
         }
     }
 }
@@ -472,13 +713,49 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A map deserializer that rejects a key appearing twice (serde's maps keep
+/// the last one silently, which hides copy-paste mistakes in `input.ron`).
+fn unique_map<'de, D, V>(d: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct Unique<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> Visitor<'de> for Unique<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of names to definitions")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some(name) = map.next_key::<String>()? {
+                if out.contains_key(&name) {
+                    return Err(de::Error::custom(format!("`{name}` is defined twice")));
+                }
+                let value = map.next_value()?;
+                out.insert(name, value);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Unique(std::marker::PhantomData))
+}
+
 /// The on-disk document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActionsFile {
     #[serde(default = "current_version")]
     version: u32,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    contexts: BTreeMap<String, ContextDef>,
+    #[serde(default, deserialize_with = "unique_map")]
     actions: BTreeMap<String, ActionDef>,
 }
 
@@ -486,10 +763,11 @@ fn current_version() -> u32 {
     ACTIONS_FORMAT_VERSION
 }
 
-/// A validated set of action definitions.
+/// A validated set of action and context definitions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ActionMap {
     actions: BTreeMap<String, ActionDef>,
+    contexts: BTreeMap<String, ContextDef>,
 }
 
 impl ActionMap {
@@ -499,7 +777,8 @@ impl ActionMap {
     }
 
     /// Parses and validates an action-map document. Syntax and schema errors
-    /// carry the line and column; semantic errors name the action.
+    /// (including an action or context defined twice) carry the line and
+    /// column; semantic errors name the action or context.
     pub fn from_ron(text: &str) -> Result<Self, ActionsError> {
         if text.len() > MAX_ACTIONS_FILE {
             return Err(ActionsError::TooLarge);
@@ -513,6 +792,9 @@ impl ActionMap {
             return Err(ActionsError::Version(file.version));
         }
         let mut map = ActionMap::new();
+        for (name, def) in file.contexts {
+            map.insert_context(&name, def)?;
+        }
         for (name, def) in file.actions {
             map.insert(&name, def)?;
         }
@@ -523,6 +805,7 @@ impl ActionMap {
     pub fn to_ron(&self) -> Result<String, ActionsError> {
         let file = ActionsFile {
             version: ACTIONS_FORMAT_VERSION,
+            contexts: self.contexts.clone(),
             actions: self.actions.clone(),
         };
         ron::ser::to_string_pretty(&file, ron::ser::PrettyConfig::default()).map_err(|e| {
@@ -533,7 +816,28 @@ impl ActionMap {
         })
     }
 
-    /// Adds or replaces an action after validating it.
+    /// Adds or replaces a context after validating it.
+    pub fn insert_context(&mut self, name: &str, def: ContextDef) -> Result<(), ActionsError> {
+        let invalid = |message: String| ActionsError::InvalidContext {
+            context: name.to_string(),
+            message,
+        };
+        check_name(name).map_err(invalid)?;
+        if !self.contexts.contains_key(name) && self.contexts.len() >= MAX_CONTEXTS {
+            return Err(invalid(format!("at most {MAX_CONTEXTS} contexts")));
+        }
+        if def.priority.abs() > MAX_CONTEXT_PRIORITY {
+            return Err(invalid(format!(
+                "priority must be between -{MAX_CONTEXT_PRIORITY} and {MAX_CONTEXT_PRIORITY}, got {}",
+                def.priority
+            )));
+        }
+        self.contexts.insert(name.to_string(), def);
+        Ok(())
+    }
+
+    /// Adds or replaces an action after validating it. Its context must
+    /// already exist.
     pub fn insert(&mut self, name: &str, def: ActionDef) -> Result<(), ActionsError> {
         let invalid = |message: String| ActionsError::Invalid {
             action: name.to_string(),
@@ -555,6 +859,13 @@ impl ActionMap {
         for (i, b) in def.bindings.iter().enumerate() {
             check_binding_for(def.kind, b).map_err(|m| invalid(format!("binding {i}: {m}")))?;
         }
+        if !def.context.is_empty() && !self.contexts.contains_key(&def.context) {
+            return Err(invalid(format!(
+                "context `{}` is not declared in `contexts`",
+                def.context
+            )));
+        }
+        def.interaction.check().map_err(invalid)?;
         self.actions.insert(name.to_string(), def);
         Ok(())
     }
@@ -564,9 +875,19 @@ impl ActionMap {
         self.actions.get(name)
     }
 
+    /// The definition of a context.
+    pub fn context(&self, name: &str) -> Option<&ContextDef> {
+        self.contexts.get(name)
+    }
+
     /// Action names, sorted.
     pub fn names(&self) -> Vec<String> {
         self.actions.keys().cloned().collect()
+    }
+
+    /// Context names, sorted (the default context `""` is not listed).
+    pub fn context_names(&self) -> Vec<String> {
+        self.contexts.keys().cloned().collect()
     }
 
     /// Number of actions.
@@ -632,6 +953,130 @@ fn clamp_length(v: Vec2) -> Vec2 {
 
 // ------------------------------------------------------------ evaluation
 
+/// One digital control of one device, as tracked between evaluations to
+/// detect a held key that was released and pressed again in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Component {
+    Key(Key),
+    Mouse(MouseButton),
+    Pad(u32, GamepadButton),
+}
+
+/// Inputs an evaluation treats as released: those consumed by
+/// higher-priority contexts (or everything, for a disabled context).
+#[derive(Clone, Debug, Default)]
+struct Mask {
+    all: bool,
+    keys: BTreeSet<Key>,
+    mouse: BTreeSet<MouseButton>,
+    buttons: BTreeSet<GamepadButton>,
+    axes: BTreeSet<GamepadAxis>,
+}
+
+impl Mask {
+    fn everything() -> Mask {
+        Mask {
+            all: true,
+            ..Mask::default()
+        }
+    }
+
+    fn add(&mut self, binding: &Binding) {
+        for input in binding.inputs() {
+            match input {
+                PhysicalInput::Key(k) => {
+                    self.keys.insert(k);
+                }
+                PhysicalInput::Mouse(m) => {
+                    self.mouse.insert(m);
+                }
+                PhysicalInput::Button(b) => {
+                    self.buttons.insert(b);
+                }
+                // A context bound to one half of an axis takes the whole
+                // axis (a stick cannot be split between two owners).
+                PhysicalInput::Axis(a, _) => {
+                    self.axes.insert(a);
+                }
+            }
+        }
+    }
+}
+
+/// The input as one action sees it: masked by contexts, and optionally with
+/// some held controls treated as released (`lifted`).
+struct View<'a> {
+    input: &'a InputState,
+    mask: &'a Mask,
+    lifted: &'a [Component],
+}
+
+impl View<'_> {
+    fn key_down(&self, k: Key) -> bool {
+        !self.mask.all
+            && !self.mask.keys.contains(&k)
+            && self.input.key_down(k)
+            && !self.lifted.contains(&Component::Key(k))
+    }
+
+    fn key_pressed(&self, k: Key) -> bool {
+        !self.mask.all && !self.mask.keys.contains(&k) && self.input.key_pressed(k)
+    }
+
+    fn mouse_down(&self, m: MouseButton) -> bool {
+        !self.mask.all
+            && !self.mask.mouse.contains(&m)
+            && self.input.mouse_down(m)
+            && !self.lifted.contains(&Component::Mouse(m))
+    }
+
+    fn mouse_pressed(&self, m: MouseButton) -> bool {
+        !self.mask.all && !self.mask.mouse.contains(&m) && self.input.mouse_pressed(m)
+    }
+
+    fn button_masked(&self, b: GamepadButton) -> bool {
+        self.mask.all || self.mask.buttons.contains(&b)
+    }
+
+    fn pad_down(&self, pad: u32, b: GamepadButton) -> bool {
+        !self.button_masked(b)
+            && self.input.gamepad_button_down(pad, b)
+            && !self.lifted.contains(&Component::Pad(pad, b))
+    }
+
+    fn pad_pressed(&self, pad: u32, b: GamepadButton) -> bool {
+        !self.button_masked(b) && self.input.gamepad_button_pressed(pad, b)
+    }
+
+    fn any_pad_down(&self, b: GamepadButton) -> bool {
+        self.input.gamepad_ids().any(|p| self.pad_down(p, b))
+    }
+
+    fn any_pad_pressed(&self, b: GamepadButton) -> bool {
+        self.input.gamepad_ids().any(|p| self.pad_pressed(p, b))
+    }
+
+    fn axis(&self, pad: u32, a: GamepadAxis) -> f32 {
+        if self.mask.all || self.mask.axes.contains(&a) {
+            0.0
+        } else {
+            self.input.gamepad_axis(pad, a)
+        }
+    }
+
+    fn key_axis(&self, negative: Key, positive: Key) -> f32 {
+        digital(self.key_down(positive)) - digital(self.key_down(negative))
+    }
+
+    fn component_pressed(&self, c: Component) -> bool {
+        match c {
+            Component::Key(k) => self.key_pressed(k),
+            Component::Mouse(m) => self.mouse_pressed(m),
+            Component::Pad(p, b) => self.pad_pressed(p, b),
+        }
+    }
+}
+
 enum BindingValue {
     Scalar(f32),
     Vector(Vec2),
@@ -641,12 +1086,13 @@ fn digital(down: bool) -> f32 {
     if down { 1.0 } else { 0.0 }
 }
 
-fn evaluate_binding(b: &Binding, input: &InputState) -> BindingValue {
+fn evaluate_binding(b: &Binding, view: &View<'_>) -> BindingValue {
     match *b {
-        Binding::Key(k) => BindingValue::Scalar(digital(input.key_down(k))),
-        Binding::Mouse(m) => BindingValue::Scalar(digital(input.mouse_down(m))),
-        Binding::Button(button) => {
-            BindingValue::Scalar(digital(input.any_gamepad_button_down(button)))
+        Binding::Key(k) => BindingValue::Scalar(digital(view.key_down(k))),
+        Binding::Mouse(m) => BindingValue::Scalar(digital(view.mouse_down(m))),
+        Binding::Button(button) => BindingValue::Scalar(digital(view.any_pad_down(button))),
+        Binding::Chord { modifier, key } => {
+            BindingValue::Scalar(digital(view.key_down(modifier) && view.key_down(key)))
         }
         Binding::Axis {
             axis,
@@ -654,8 +1100,8 @@ fn evaluate_binding(b: &Binding, input: &InputState) -> BindingValue {
             deadzone,
         } => {
             let mut best = 0.0f32;
-            for pad in input.gamepads() {
-                let raw = input.gamepad_axis(pad, axis);
+            for pad in view.input.gamepad_ids() {
+                let raw = view.axis(pad, axis);
                 let v = match half {
                     AxisHalf::Full => raw,
                     AxisHalf::Positive => raw.max(0.0),
@@ -669,7 +1115,7 @@ fn evaluate_binding(b: &Binding, input: &InputState) -> BindingValue {
             BindingValue::Scalar(best)
         }
         Binding::KeyAxis { negative, positive } => {
-            BindingValue::Scalar(input.axis(negative, positive))
+            BindingValue::Scalar(view.key_axis(negative, positive))
         }
         Binding::Keys {
             up,
@@ -677,8 +1123,8 @@ fn evaluate_binding(b: &Binding, input: &InputState) -> BindingValue {
             left,
             right,
         } => BindingValue::Vector(clamp_length(Vec2::new(
-            input.axis(left, right),
-            input.axis(down, up),
+            view.key_axis(left, right),
+            view.key_axis(down, up),
         ))),
         Binding::Stick {
             stick,
@@ -686,18 +1132,18 @@ fn evaluate_binding(b: &Binding, input: &InputState) -> BindingValue {
             mode,
         } => {
             let mut best = Vec2::ZERO;
-            for pad in input.gamepads() {
+            for pad in view.input.gamepad_ids() {
                 let raw = match stick {
                     Stick::Left => Vec2::new(
-                        input.gamepad_axis(pad, GamepadAxis::LeftX),
-                        input.gamepad_axis(pad, GamepadAxis::LeftY),
+                        view.axis(pad, GamepadAxis::LeftX),
+                        view.axis(pad, GamepadAxis::LeftY),
                     ),
                     Stick::Right => Vec2::new(
-                        input.gamepad_axis(pad, GamepadAxis::RightX),
-                        input.gamepad_axis(pad, GamepadAxis::RightY),
+                        view.axis(pad, GamepadAxis::RightX),
+                        view.axis(pad, GamepadAxis::RightY),
                     ),
                     Stick::DPad => {
-                        let b = |button| digital(input.gamepad_button_down(pad, button));
+                        let b = |button| digital(view.pad_down(pad, button));
                         clamp_length(Vec2::new(
                             b(GamepadButton::DPadRight) - b(GamepadButton::DPadLeft),
                             b(GamepadButton::DPadUp) - b(GamepadButton::DPadDown),
@@ -720,13 +1166,14 @@ fn evaluate_binding(b: &Binding, input: &InputState) -> BindingValue {
 
 /// Was any digital part of the binding pressed in the input's current edge
 /// layer (detects taps shorter than one evaluation)?
-fn binding_tapped(b: &Binding, input: &InputState) -> bool {
+fn binding_tapped(b: &Binding, view: &View<'_>) -> bool {
     match *b {
-        Binding::Key(k) => input.key_pressed(k),
-        Binding::Mouse(m) => input.mouse_pressed(m),
-        Binding::Button(button) => input.any_gamepad_button_pressed(button),
+        Binding::Key(k) => view.key_pressed(k),
+        Binding::Mouse(m) => view.mouse_pressed(m),
+        Binding::Button(button) => view.any_pad_pressed(button),
+        Binding::Chord { modifier, key } => view.key_pressed(key) && view.key_down(modifier),
         Binding::KeyAxis { negative, positive } => {
-            input.key_pressed(negative) || input.key_pressed(positive)
+            view.key_pressed(negative) || view.key_pressed(positive)
         }
         Binding::Keys {
             up,
@@ -735,45 +1182,84 @@ fn binding_tapped(b: &Binding, input: &InputState) -> bool {
             right,
         } => [up, down, left, right]
             .into_iter()
-            .any(|k| input.key_pressed(k)),
+            .any(|k| view.key_pressed(k)),
         Binding::Stick {
             stick: Stick::DPad, ..
-        } => [
-            GamepadButton::DPadUp,
-            GamepadButton::DPadDown,
-            GamepadButton::DPadLeft,
-            GamepadButton::DPadRight,
-        ]
-        .into_iter()
-        .any(|b| input.any_gamepad_button_pressed(b)),
+        } => DPAD.into_iter().any(|b| view.any_pad_pressed(b)),
         Binding::Axis { .. } | Binding::Stick { .. } => false,
     }
 }
 
-/// The state of one action at its last evaluation.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ActionSample {
-    /// Value magnitude is at or above the threshold.
-    pub down: bool,
-    /// Became down since the previous evaluation (or was tapped).
-    pub pressed: bool,
-    /// Stopped being down since the previous evaluation (or was tapped).
-    pub released: bool,
-    /// Button: 0..1; Axis: -1..1; Vector: length 0..1.
-    pub value: f32,
-    /// Vector actions: the vector; other kinds: `(value, 0)`.
-    pub vector: Vec2,
+/// Appends the digital controls of the binding that are held (per device).
+fn held_components(b: &Binding, view: &View<'_>, out: &mut Vec<Component>) {
+    let key = |k: Key, out: &mut Vec<Component>| {
+        if view.key_down(k) {
+            out.push(Component::Key(k));
+        }
+    };
+    match *b {
+        Binding::Key(k) => key(k, out),
+        Binding::Mouse(m) => {
+            if view.mouse_down(m) {
+                out.push(Component::Mouse(m));
+            }
+        }
+        Binding::Button(button) => {
+            for pad in view.input.gamepad_ids() {
+                if view.pad_down(pad, button) {
+                    out.push(Component::Pad(pad, button));
+                }
+            }
+        }
+        Binding::Chord { modifier, key: k } => {
+            if view.key_down(modifier) && view.key_down(k) {
+                out.push(Component::Key(k));
+            }
+        }
+        Binding::KeyAxis { negative, positive } => {
+            key(negative, out);
+            key(positive, out);
+        }
+        Binding::Keys {
+            up,
+            down,
+            left,
+            right,
+        } => {
+            for k in [up, down, left, right] {
+                key(k, out);
+            }
+        }
+        Binding::Stick {
+            stick: Stick::DPad, ..
+        } => {
+            for pad in view.input.gamepad_ids() {
+                for button in DPAD {
+                    if view.pad_down(pad, button) {
+                        out.push(Component::Pad(pad, button));
+                    }
+                }
+            }
+        }
+        Binding::Axis { .. } | Binding::Stick { .. } => {}
+    }
 }
 
-/// Evaluates one action against the input (its current edge layer) given
-/// whether it was down at the previous evaluation.
-pub fn evaluate(def: &ActionDef, input: &InputState, was_down: bool) -> ActionSample {
+/// The combined value of an action's bindings, and whether any digital
+/// binding was pressed in the current layer.
+struct Raw {
+    value: f32,
+    vector: Vec2,
+    tapped: bool,
+}
+
+fn evaluate_raw(def: &ActionDef, view: &View<'_>) -> Raw {
     let mut scalar = 0.0f32;
     let mut vector = Vec2::ZERO;
     let mut tapped = false;
     for b in &def.bindings {
-        tapped |= binding_tapped(b, input);
-        match evaluate_binding(b, input) {
+        tapped |= binding_tapped(b, view);
+        match evaluate_binding(b, view) {
             BindingValue::Scalar(v) => {
                 let v = if def.kind == ActionKind::Button {
                     v.abs()
@@ -794,15 +1280,56 @@ pub fn evaluate(def: &ActionDef, input: &InputState, was_down: bool) -> ActionSa
         }
         ActionKind::Button | ActionKind::Axis => (scalar, Vec2::new(scalar, 0.0)),
     };
-    let down = value.abs() >= def.threshold;
-    let pressed = !was_down && (down || tapped);
-    let released = (was_down && !down) || (!was_down && tapped && !down);
+    Raw {
+        value,
+        vector,
+        tapped,
+    }
+}
+
+/// The state of one action at its last evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ActionSample {
+    /// Value magnitude is at or above the threshold.
+    pub down: bool,
+    /// Became down since the previous evaluation (or was tapped, or a held
+    /// binding was released and pressed again in between).
+    pub pressed: bool,
+    /// Stopped being down since the previous evaluation (or was tapped).
+    pub released: bool,
+    /// The action's interaction fired in this evaluation (see
+    /// [`Interaction`]); for `Press` the same as `pressed`.
+    pub triggered: bool,
+    /// Seconds the action has been down (0 while up).
+    pub hold_time: f32,
+    /// Button: 0..1; Axis: -1..1; Vector: length 0..1.
+    pub value: f32,
+    /// Vector actions: the vector; other kinds: `(value, 0)`.
+    pub vector: Vec2,
+}
+
+/// Evaluates one action against the input (its current edge layer) given
+/// whether it was down at the previous evaluation. Stateless: re-presses of
+/// a held binding, contexts and interactions need an [`ActionSet`].
+pub fn evaluate(def: &ActionDef, input: &InputState, was_down: bool) -> ActionSample {
+    let mask = Mask::default();
+    let view = View {
+        input,
+        mask: &mask,
+        lifted: &[],
+    };
+    let raw = evaluate_raw(def, &view);
+    let down = raw.value.abs() >= def.threshold;
+    let pressed = !was_down && (down || raw.tapped);
+    let released = (was_down && !down) || (!was_down && raw.tapped && !down);
     ActionSample {
         down,
         pressed,
         released,
-        value,
-        vector,
+        triggered: pressed,
+        hold_time: 0.0,
+        value: raw.value,
+        vector: raw.vector,
     }
 }
 
@@ -810,37 +1337,109 @@ pub fn evaluate(def: &ActionDef, input: &InputState, was_down: bool) -> ActionSa
 /// binding (keys first, then mouse buttons, then gamepad buttons) — for
 /// "press a key" rebinding screens.
 pub fn pressed_binding(input: &InputState) -> Option<Binding> {
-    if let Some(k) = input.keys_pressed().first() {
-        return Some(Binding::Key(*k));
-    }
-    if let Some(m) = MouseButton::ALL.iter().find(|m| input.mouse_pressed(**m)) {
-        return Some(Binding::Mouse(*m));
-    }
-    input
-        .gamepad_buttons_pressed()
-        .first()
-        .map(|(_, b)| Binding::Button(*b))
+    pressed_binding_excluding(input, &[])
 }
 
-/// Runtime action state: the map (with runtime rebinding) and the last
-/// sample of every action in the frame and fixed-step layers.
+/// Like [`pressed_binding`], but inputs that conflict with any of `exclude`
+/// (see [`Binding::conflicts_with`]) are skipped — the cancel key of a
+/// rebinding screen, keys reserved by the game.
+pub fn pressed_binding_excluding(input: &InputState, exclude: &[Binding]) -> Option<Binding> {
+    let allowed = |b: &Binding| !exclude.iter().any(|x| x.conflicts_with(b));
+    let keys = input.keys_pressed().into_iter().map(Binding::Key);
+    let mouse = MouseButton::ALL
+        .iter()
+        .filter(|m| input.mouse_pressed(**m))
+        .map(|m| Binding::Mouse(*m));
+    let pads = input
+        .gamepad_buttons_pressed()
+        .into_iter()
+        .map(|(_, b)| Binding::Button(b));
+    keys.chain(mouse).chain(pads).find(|b| allowed(b))
+}
+
+// ------------------------------------------------------------ runtime state
+
+/// Per-action state of one edge layer.
+#[derive(Clone, Debug, Default)]
+struct ActionState {
+    sample: ActionSample,
+    /// Digital controls held at the last evaluation.
+    held: Vec<Component>,
+    /// The next evaluation must not report a press (bindings or contexts
+    /// changed).
+    rebaseline: bool,
+    /// A `Hold` interaction already fired for the current hold.
+    hold_fired: bool,
+    /// Layer clock of the last press not yet paired by a `DoubleTap`.
+    last_press: Option<f64>,
+}
+
+/// One edge layer (frame or fixed step).
+#[derive(Clone, Debug, Default)]
+struct Layer {
+    states: BTreeMap<String, ActionState>,
+    /// Seconds accumulated by the layer's updates.
+    clock: f64,
+}
+
+/// Runtime state of a context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContextState {
+    priority: i32,
+    enabled: bool,
+    consume: bool,
+}
+
+impl From<ContextDef> for ContextState {
+    fn from(d: ContextDef) -> Self {
+        Self {
+            priority: d.priority,
+            enabled: d.enabled,
+            consume: d.consume,
+        }
+    }
+}
+
+/// How an evaluation reports edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Normal evaluation.
+    Live,
+    /// Track the state but report no edge and no trigger (time stopped).
+    Silent,
+}
+
+/// Runtime action state: the map (with runtime rebinding), the contexts'
+/// runtime state and the last sample of every action in the frame and
+/// fixed-step layers.
 #[derive(Clone, Debug, Default)]
 pub struct ActionSet {
     defaults: ActionMap,
     map: ActionMap,
-    frame: BTreeMap<String, ActionSample>,
-    fixed: BTreeMap<String, ActionSample>,
+    contexts: BTreeMap<String, ContextState>,
+    frame: Layer,
+    fixed: Layer,
+    /// Consumption masks per context (`""` included), rebuilt when bindings
+    /// or contexts change.
+    masks: Option<BTreeMap<String, Mask>>,
 }
 
 impl ActionSet {
     /// A set for `map` (also kept as the defaults for
     /// [`ActionSet::reset_bindings`]).
     pub fn new(map: ActionMap) -> Self {
+        let contexts = map
+            .contexts
+            .iter()
+            .map(|(n, d)| (n.clone(), ContextState::from(*d)))
+            .collect();
         Self {
             defaults: map.clone(),
             map,
-            frame: BTreeMap::new(),
-            fixed: BTreeMap::new(),
+            contexts,
+            frame: Layer::default(),
+            fixed: Layer::default(),
+            masks: None,
         }
     }
 
@@ -849,25 +1448,84 @@ impl ActionSet {
         &self.map
     }
 
+    /// The map as loaded (without runtime rebinding).
+    pub fn defaults(&self) -> &ActionMap {
+        &self.defaults
+    }
+
     /// Re-evaluates every action against `input`, in the input's current
     /// context: the frame layer normally, the fixed layer while
-    /// [`InputState::in_fixed_context`].
-    pub fn update(&mut self, input: &InputState) {
+    /// [`InputState::in_fixed_context`]. `dt` is the time since the layer's
+    /// previous update in seconds (drives hold times and interactions;
+    /// non-finite or negative values count as 0).
+    pub fn update(&mut self, input: &InputState, dt: f64) {
+        self.evaluate_layer(input, dt, Mode::Live);
+    }
+
+    /// Re-evaluates the current layer without reporting edges or triggers:
+    /// held actions stay down, but nothing is pressed or released and hold
+    /// times do not advance. The game loop calls this for the fixed layer
+    /// while gameplay time is stopped, so a key pressed in a pause menu and
+    /// held through the resume is not a gameplay press.
+    pub fn settle(&mut self, input: &InputState) {
+        self.evaluate_layer(input, 0.0, Mode::Silent);
+    }
+
+    fn evaluate_layer(&mut self, input: &InputState, dt: f64, mode: Mode) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        if self.masks.is_none() {
+            self.masks = Some(self.build_masks());
+        }
+        let empty = Mask::default();
+        let masks = self.masks.as_ref();
         let layer = if input.in_fixed_context() {
             &mut self.fixed
         } else {
             &mut self.frame
         };
+        layer.clock += dt;
+        let clock = layer.clock;
         for (name, def) in &self.map.actions {
-            let was_down = layer.get(name).is_some_and(|s| s.down);
-            let sample = evaluate(def, input, was_down);
-            match layer.get_mut(name) {
-                Some(s) => *s = sample,
-                None => {
-                    layer.insert(name.clone(), sample);
-                }
+            let mask = masks.and_then(|m| m.get(&def.context)).unwrap_or(&empty);
+            if !layer.states.contains_key(name) {
+                layer.states.insert(name.clone(), ActionState::default());
+            }
+            if let Some(state) = layer.states.get_mut(name) {
+                step_action(def, input, mask, state, dt as f32, clock, mode);
             }
         }
+    }
+
+    fn build_masks(&self) -> BTreeMap<String, Mask> {
+        let mut contexts: Vec<(&str, ContextState)> = vec![(
+            "",
+            ContextState {
+                priority: 0,
+                enabled: true,
+                consume: true,
+            },
+        )];
+        contexts.extend(self.contexts.iter().map(|(n, c)| (n.as_str(), *c)));
+        let mut out = BTreeMap::new();
+        for (name, ctx) in &contexts {
+            let mask = if !ctx.enabled {
+                Mask::everything()
+            } else {
+                let mut mask = Mask::default();
+                for (other, octx) in &contexts {
+                    if octx.enabled && octx.consume && octx.priority > ctx.priority {
+                        for def in self.map.actions.values().filter(|d| d.context == *other) {
+                            for b in &def.bindings {
+                                mask.add(b);
+                            }
+                        }
+                    }
+                }
+                mask
+            };
+            out.insert(name.to_string(), mask);
+        }
+        out
     }
 
     /// The last sample of an action in the frame (`fixed = false`) or fixed
@@ -877,7 +1535,28 @@ impl ActionSet {
             return Err(ActionsError::UnknownAction(name.to_string()));
         }
         let layer = if fixed { &self.fixed } else { &self.frame };
-        Ok(layer.get(name).copied().unwrap_or_default())
+        Ok(layer
+            .states
+            .get(name)
+            .map(|s| s.sample)
+            .unwrap_or_default())
+    }
+
+    /// Marks actions for re-baselining in both layers (see the module docs)
+    /// and invalidates the consumption masks.
+    fn touch(&mut self, name: Option<&str>) {
+        self.masks = None;
+        let names: Vec<&String> = match name {
+            Some(n) => self.map.actions.keys().filter(|k| k.as_str() == n).collect(),
+            None => self.map.actions.keys().collect(),
+        };
+        for layer in [&mut self.frame, &mut self.fixed] {
+            // States are created here if needed: a layer that never
+            // evaluated the action yet must not see a held key as a press.
+            for n in &names {
+                layer.states.entry((*n).clone()).or_default().rebaseline = true;
+            }
+        }
     }
 
     fn def_mut(&mut self, name: &str) -> Result<&mut ActionDef, ActionsError> {
@@ -896,6 +1575,8 @@ impl ActionSet {
     }
 
     /// Adds a binding to an action (validated against the action's kind).
+    /// An input already held when it is bound makes the action down without
+    /// a press.
     pub fn add_binding(&mut self, name: &str, binding: Binding) -> Result<(), ActionsError> {
         let def = self.def_mut(name)?;
         let invalid = |message: String| ActionsError::Invalid {
@@ -909,6 +1590,7 @@ impl ActionSet {
         if !def.bindings.contains(&binding) {
             def.bindings.push(binding);
         }
+        self.touch(Some(name));
         Ok(())
     }
 
@@ -924,419 +1606,322 @@ impl ActionSet {
                 ),
             });
         }
-        Ok(def.bindings.remove(index))
+        let removed = def.bindings.remove(index);
+        self.touch(Some(name));
+        Ok(removed)
     }
 
     /// Removes every binding of an action.
     pub fn clear_bindings(&mut self, name: &str) -> Result<(), ActionsError> {
         self.def_mut(name)?.bindings.clear();
+        self.touch(Some(name));
         Ok(())
     }
 
     /// Restores every action's bindings from the loaded asset.
     pub fn reset_bindings(&mut self) {
         self.map = self.defaults.clone();
+        self.touch(None);
+    }
+
+    /// Every `(action, binding)` pair whose binding shares a physical input
+    /// with `binding` ([`Binding::conflicts_with`]: keys inside composites
+    /// and chords count), in action order.
+    pub fn conflicts(&self, binding: &Binding) -> Vec<(String, Binding)> {
+        let mut out = Vec::new();
+        for (name, def) in &self.map.actions {
+            for b in &def.bindings {
+                if b.conflicts_with(binding) {
+                    out.push((name.clone(), *b));
+                }
+            }
+        }
+        out
+    }
+
+    /// The player's rebinding as a compact document: for every action whose
+    /// bindings differ from the loaded asset, its bindings in text form
+    /// (`{"jump":["key:J","button:South"]}`). Store it in the preferences
+    /// and pass it to [`ActionSet::import_overrides`] on the next run.
+    pub fn export_overrides(&self) -> String {
+        let overrides: BTreeMap<&str, Vec<String>> = self
+            .map
+            .actions
+            .iter()
+            .filter(|(name, def)| {
+                self.defaults
+                    .get(name)
+                    .is_none_or(|d| d.bindings != def.bindings)
+            })
+            .map(|(name, def)| {
+                (
+                    name.as_str(),
+                    def.bindings.iter().map(ToString::to_string).collect(),
+                )
+            })
+            .collect();
+        // Serializing a map of strings cannot fail.
+        ron::to_string(&overrides).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Replaces the runtime rebinding with an exported document: every
+    /// action starts from the loaded asset, then the document's bindings
+    /// replace those of the actions it names. Overrides that no longer fit
+    /// the game (an action that was removed or changed kind in an update, a
+    /// binding this engine cannot parse) are skipped and described in the
+    /// returned warnings instead of failing, so old preferences never break
+    /// a new version. A document that is not an override map at all is an
+    /// error and changes nothing.
+    pub fn import_overrides(&mut self, text: &str) -> Result<Vec<String>, ActionsError> {
+        if text.len() > MAX_ACTIONS_FILE {
+            return Err(ActionsError::TooLarge);
+        }
+        let doc: BTreeMap<String, Vec<String>> =
+            ron::from_str(text).map_err(|e| ActionsError::Parse {
+                line: e.span.start.line,
+                col: e.span.start.col,
+                message: e.code.to_string(),
+            })?;
+        let mut map = self.defaults.clone();
+        let mut warnings = Vec::new();
+        for (name, texts) in doc {
+            let Some(def) = map.actions.get_mut(&name) else {
+                warnings.push(format!("unknown action `{name}` ignored"));
+                continue;
+            };
+            let parsed: Result<Vec<Binding>, String> = texts
+                .iter()
+                .map(|t| {
+                    let b = Binding::parse(t).map_err(|e| e.to_string())?;
+                    check_binding_for(def.kind, &b)?;
+                    Ok(b)
+                })
+                .collect();
+            match parsed {
+                Ok(mut bindings) if bindings.len() <= MAX_BINDINGS => {
+                    let mut seen = Vec::with_capacity(bindings.len());
+                    bindings.retain(|b| {
+                        let fresh = !seen.contains(b);
+                        seen.push(*b);
+                        fresh
+                    });
+                    def.bindings = bindings;
+                }
+                Ok(_) => warnings.push(format!(
+                    "action `{name}`: more than {MAX_BINDINGS} bindings; kept the defaults"
+                )),
+                Err(e) => warnings.push(format!("action `{name}`: {e}; kept the defaults")),
+            }
+        }
+        self.map = map;
+        self.touch(None);
+        Ok(warnings)
+    }
+
+    /// Replaces the loaded asset (hot reload of `input.ron`): the new map
+    /// becomes the defaults, the player's rebinding is re-applied on top of
+    /// it (see [`ActionSet::import_overrides`] for what is skipped), new
+    /// contexts start in their declared state and existing ones keep their
+    /// runtime state. Returns the warnings of re-applying the rebinding.
+    pub fn replace_defaults(&mut self, map: ActionMap) -> Vec<String> {
+        let overrides = self.export_overrides();
+        let contexts = map
+            .contexts
+            .iter()
+            .map(|(n, d)| {
+                let state = self
+                    .contexts
+                    .get(n)
+                    .copied()
+                    .unwrap_or_else(|| ContextState::from(*d));
+                (n.clone(), state)
+            })
+            .collect();
+        self.contexts = contexts;
+        self.defaults = map.clone();
+        self.map = map;
+        for layer in [&mut self.frame, &mut self.fixed] {
+            layer
+                .states
+                .retain(|name, _| self.defaults.actions.contains_key(name));
+        }
+        // The document was produced by `export_overrides`, so it parses.
+        self.import_overrides(&overrides).unwrap_or_default()
+    }
+
+    fn context_mut(&mut self, name: &str) -> Result<&mut ContextState, ActionsError> {
+        self.contexts
+            .get_mut(name)
+            .ok_or_else(|| ActionsError::UnknownContext(name.to_string()))
+    }
+
+    /// Enables or disables a context. Actions of a disabled context read as
+    /// up; every action is re-baselined, so inputs that are held across the
+    /// switch do not fire presses.
+    pub fn set_context_enabled(&mut self, name: &str, enabled: bool) -> Result<(), ActionsError> {
+        let ctx = self.context_mut(name)?;
+        if ctx.enabled != enabled {
+            ctx.enabled = enabled;
+            self.touch(None);
+        }
+        Ok(())
+    }
+
+    /// Is the context enabled? The default context `""` always is.
+    pub fn context_enabled(&self, name: &str) -> Result<bool, ActionsError> {
+        if name.is_empty() {
+            return Ok(true);
+        }
+        self.contexts
+            .get(name)
+            .map(|c| c.enabled)
+            .ok_or_else(|| ActionsError::UnknownContext(name.to_string()))
+    }
+
+    /// Changes a context's priority (-1000..=1000).
+    pub fn set_context_priority(&mut self, name: &str, priority: i32) -> Result<(), ActionsError> {
+        if priority.abs() > MAX_CONTEXT_PRIORITY {
+            return Err(ActionsError::InvalidContext {
+                context: name.to_string(),
+                message: format!(
+                    "priority must be between -{MAX_CONTEXT_PRIORITY} and {MAX_CONTEXT_PRIORITY}, got {priority}"
+                ),
+            });
+        }
+        let ctx = self.context_mut(name)?;
+        if ctx.priority != priority {
+            ctx.priority = priority;
+            self.touch(None);
+        }
+        Ok(())
+    }
+
+    /// A context's current priority (0 for the default context `""`).
+    pub fn context_priority(&self, name: &str) -> Result<i32, ActionsError> {
+        if name.is_empty() {
+            return Ok(0);
+        }
+        self.contexts
+            .get(name)
+            .map(|c| c.priority)
+            .ok_or_else(|| ActionsError::UnknownContext(name.to_string()))
     }
 }
+
+/// One evaluation of one action (see the module docs for the rules).
+fn step_action(
+    def: &ActionDef,
+    input: &InputState,
+    mask: &Mask,
+    state: &mut ActionState,
+    dt: f32,
+    clock: f64,
+    mode: Mode,
+) {
+    let view = View {
+        input,
+        mask,
+        lifted: &[],
+    };
+    let raw = evaluate_raw(def, &view);
+    let down = raw.value.abs() >= def.threshold;
+    let was_down = state.sample.down;
+    let (mut pressed, mut released) = if was_down {
+        // A control held at the previous evaluation and pressed again in
+        // this layer was released in between: if the action would have gone
+        // up without it, that is a release and a new press.
+        let retapped: Vec<Component> = state
+            .held
+            .iter()
+            .copied()
+            .filter(|c| view.component_pressed(*c))
+            .collect();
+        let bounced = !retapped.is_empty() && {
+            let lifted = View {
+                input,
+                mask,
+                lifted: &retapped,
+            };
+            evaluate_raw(def, &lifted).value.abs() < def.threshold
+        };
+        (bounced, !down || bounced)
+    } else {
+        (down || raw.tapped, !down && raw.tapped)
+    };
+    state.held.clear();
+    for b in &def.bindings {
+        held_components(b, &view, &mut state.held);
+    }
+    state.held.sort_unstable();
+    state.held.dedup();
+
+    let silent = mode == Mode::Silent;
+    if silent {
+        pressed = false;
+        released = false;
+    } else if state.rebaseline {
+        pressed = false;
+    }
+    if silent || state.rebaseline {
+        state.rebaseline = false;
+        // A hold that started before the re-baseline is not a new hold.
+        state.hold_fired = down;
+        state.last_press = None;
+    }
+
+    let mut triggered = false;
+    match def.interaction {
+        Interaction::Press => triggered = pressed,
+        Interaction::Tap { max_time } => {
+            if released {
+                let held_for = if was_down { state.sample.hold_time } else { 0.0 };
+                triggered = held_for <= max_time;
+            }
+        }
+        Interaction::DoubleTap { max_gap } => {
+            if pressed {
+                match state.last_press {
+                    Some(t) if clock - t <= f64::from(max_gap) => {
+                        triggered = true;
+                        state.last_press = None;
+                    }
+                    _ => state.last_press = Some(clock),
+                }
+            }
+        }
+        Interaction::Hold { .. } => {}
+    }
+    let mut hold_time = state.sample.hold_time;
+    if pressed {
+        hold_time = 0.0;
+        state.hold_fired = false;
+    } else if down && was_down && !silent {
+        hold_time += dt;
+    }
+    if !down {
+        hold_time = 0.0;
+        state.hold_fired = false;
+    }
+    if let Interaction::Hold { time } = def.interaction
+        && down
+        && !state.hold_fired
+        && hold_time >= time
+        && !silent
+    {
+        triggered = true;
+        state.hold_fired = true;
+    }
+    state.sample = ActionSample {
+        down,
+        pressed,
+        released,
+        triggered,
+        hold_time,
+        value: raw.value,
+        vector: raw.vector,
+    };
+}
+
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn set(text: &str) -> ActionSet {
-        ActionSet::new(ActionMap::from_ron(text).unwrap())
-    }
-
-    const SAMPLE: &str = r#"(
-        version: 1,
-        actions: {
-            "jump": (bindings: [Key(Space), Button(South)]),
-            "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive, deadzone: 0.1)], threshold: 0.5),
-            "steer": (kind: Axis, bindings: [KeyAxis(negative: A, positive: D), Axis(axis: LeftX, deadzone: 0.2)]),
-            "move": (kind: Vector, bindings: [Keys(up: W, down: S, left: A, right: D), Stick(stick: Left)]),
-            "menu": (kind: Vector, bindings: [Stick(stick: Left, deadzone: 0.3, mode: Axial), Stick(stick: DPad)]),
-        },
-    )"#;
-
-    #[test]
-    fn deadzone_math_axial() {
-        assert_eq!(axial_deadzone(0.1, 0.2), 0.0);
-        assert_eq!(axial_deadzone(-0.2, 0.2), 0.0);
-        assert!((axial_deadzone(0.6, 0.2) - 0.5).abs() < 1e-6);
-        assert!((axial_deadzone(-0.6, 0.2) + 0.5).abs() < 1e-6);
-        assert_eq!(axial_deadzone(1.0, 0.2), 1.0);
-        assert_eq!(axial_deadzone(1.5, 0.2), 1.0, "clamped");
-        assert_eq!(axial_deadzone(f32::NAN, 0.2), 0.0);
-        assert_eq!(axial_deadzone(0.5, 0.0), 0.5, "no deadzone is identity");
-    }
-
-    #[test]
-    fn deadzone_math_radial_vs_axial() {
-        // A diagonal deflection where each component alone is inside the
-        // deadzone but the vector is outside it.
-        let v = Vec2::new(0.25, 0.25);
-        let radial = radial_deadzone(v, 0.3);
-        assert!(radial.length() > 0.0, "radial keeps the diagonal");
-        assert!(
-            (radial.normalize() - v.normalize()).length() < 1e-5,
-            "direction kept"
-        );
-        assert!((radial.length() - (v.length() - 0.3) / 0.7).abs() < 1e-5);
-        assert_eq!(
-            stick_deadzone(v, 0.3, DeadzoneMode::Axial),
-            Vec2::ZERO,
-            "axial drops it"
-        );
-        // Mostly horizontal: axial snaps to the axis, radial keeps a slope.
-        let v = Vec2::new(0.9, 0.2);
-        let axial = stick_deadzone(v, 0.3, DeadzoneMode::Axial);
-        assert_eq!(axial.y, 0.0);
-        assert!(axial.x > 0.8);
-        assert!(stick_deadzone(v, 0.3, DeadzoneMode::Radial).y > 0.0);
-        // Never longer than 1.
-        assert!(stick_deadzone(Vec2::ONE, 0.1, DeadzoneMode::Axial).length() <= 1.0 + 1e-6);
-        assert!(radial_deadzone(Vec2::splat(5.0), 0.1).length() <= 1.0 + 1e-6);
-        assert_eq!(radial_deadzone(Vec2::new(f32::NAN, 0.0), 0.1), Vec2::ZERO);
-        assert_eq!(radial_deadzone(Vec2::new(0.1, 0.0), 0.15), Vec2::ZERO);
-    }
-
-    #[test]
-    fn keyboard_and_gamepad_union() {
-        let mut a = set(SAMPLE);
-        let mut input = InputState::new();
-        let pad = input.connect_gamepad("pad").unwrap();
-        a.update(&input);
-        assert!(!a.sample("jump", false).unwrap().down);
-
-        input.press_key(Key::Space);
-        a.update(&input);
-        let s = a.sample("jump", false).unwrap();
-        assert!(s.down && s.pressed && s.value == 1.0);
-        input.end_frame();
-
-        // The pad joins while the key is held: still down, no second press.
-        input
-            .press_gamepad_button(pad, GamepadButton::South)
-            .unwrap();
-        a.update(&input);
-        let s = a.sample("jump", false).unwrap();
-        assert!(s.down && !s.pressed);
-        input.end_frame();
-
-        // Releasing one of two keeps the action down.
-        input.release_key(Key::Space);
-        a.update(&input);
-        let s = a.sample("jump", false).unwrap();
-        assert!(s.down && !s.released);
-        input.end_frame();
-
-        input
-            .release_gamepad_button(pad, GamepadButton::South)
-            .unwrap();
-        a.update(&input);
-        let s = a.sample("jump", false).unwrap();
-        assert!(!s.down && s.released);
-
-        // Axis actions: the strongest binding wins, sign kept.
-        input
-            .set_gamepad_axis(pad, GamepadAxis::LeftX, -0.6)
-            .unwrap();
-        input.press_key(Key::D);
-        a.update(&input);
-        assert_eq!(a.sample("steer", false).unwrap().value, 1.0);
-        input.release_key(Key::D);
-        a.update(&input);
-        let v = a.sample("steer", false).unwrap().value;
-        assert!((v - -0.5).abs() < 1e-5, "{v}");
-
-        // Vector actions sum and clamp.
-        input
-            .set_gamepad_axis(pad, GamepadAxis::LeftX, 0.0)
-            .unwrap();
-        input
-            .set_gamepad_axis(pad, GamepadAxis::LeftY, 1.0)
-            .unwrap();
-        input.press_key(Key::D);
-        a.update(&input);
-        let s = a.sample("move", false).unwrap();
-        assert!((s.vector.length() - 1.0).abs() < 1e-5);
-        assert!(s.vector.x > 0.5 && s.vector.y > 0.5);
-        assert!(s.down);
-    }
-
-    #[test]
-    fn keys_composite_normalizes_diagonals() {
-        let mut a = set(SAMPLE);
-        let mut input = InputState::new();
-        input.press_key(Key::W);
-        input.press_key(Key::A);
-        a.update(&input);
-        let v = a.sample("move", false).unwrap().vector;
-        assert!((v.length() - 1.0).abs() < 1e-5);
-        assert!(v.x < 0.0 && v.y > 0.0, "+Y is up: {v}");
-    }
-
-    #[test]
-    fn axis_threshold_crossing_edges() {
-        let mut a = set(SAMPLE);
-        let mut input = InputState::new();
-        let pad = input.connect_gamepad("pad").unwrap();
-        let mut step = |input: &mut InputState, v: f32| {
-            input
-                .set_gamepad_axis(pad, GamepadAxis::RightTrigger, v)
-                .unwrap();
-            a.update(input);
-            input.end_frame();
-            a.sample("fire", false).unwrap()
-        };
-        let s = step(&mut input, 0.3);
-        assert!(!s.down && !s.pressed, "below threshold");
-        let s = step(&mut input, 0.8);
-        assert!(s.down && s.pressed, "crossing up presses once");
-        let s = step(&mut input, 0.9);
-        assert!(s.down && !s.pressed, "staying above does not re-press");
-        let s = step(&mut input, 0.6);
-        assert!(s.down && !s.released);
-        let s = step(&mut input, 0.2);
-        assert!(!s.down && s.released, "crossing down releases once");
-        let s = step(&mut input, 0.1);
-        assert!(!s.released);
-        // The deadzone makes rest noise read as exactly zero.
-        let s = step(&mut input, 0.05);
-        assert_eq!(s.value, 0.0);
-    }
-
-    #[test]
-    fn fixed_layer_edges_once_per_step() {
-        let mut a = set(SAMPLE);
-        let mut input = InputState::new();
-        input.press_key(Key::Space);
-        // Frame N: on_update sees the press; no fixed step runs.
-        a.update(&input);
-        assert!(a.sample("jump", false).unwrap().pressed);
-        input.end_frame();
-        // Frame N+1 runs two fixed steps: only the first sees the press.
-        a.update(&input);
-        assert!(!a.sample("jump", false).unwrap().pressed);
-        let mut fixed_presses = 0;
-        for _ in 0..2 {
-            input.set_fixed_context(true);
-            a.update(&input);
-            if a.sample("jump", true).unwrap().pressed {
-                fixed_presses += 1;
-            }
-            assert!(a.sample("jump", true).unwrap().down);
-            input.end_fixed_step();
-            input.set_fixed_context(false);
-        }
-        assert_eq!(fixed_presses, 1);
-        input.end_frame();
-
-        // A tap that starts and ends between two fixed steps is still seen.
-        input.release_key(Key::Space);
-        input.set_fixed_context(true);
-        a.update(&input);
-        input.end_fixed_step();
-        input.press_key(Key::Space);
-        input.release_key(Key::Space);
-        a.update(&input);
-        let s = a.sample("jump", true).unwrap();
-        assert!(s.pressed && s.released && !s.down, "{s:?}");
-    }
-
-    #[test]
-    fn dpad_and_axial_menu_vector() {
-        let mut a = set(SAMPLE);
-        let mut input = InputState::new();
-        let pad = input.connect_gamepad("pad").unwrap();
-        input
-            .press_gamepad_button(pad, GamepadButton::DPadLeft)
-            .unwrap();
-        a.update(&input);
-        let s = a.sample("menu", false).unwrap();
-        assert_eq!(s.vector, Vec2::new(-1.0, 0.0));
-        assert!(s.pressed);
-    }
-
-    #[test]
-    fn unknown_actions_are_errors() {
-        let a = set(SAMPLE);
-        assert_eq!(
-            a.sample("nope", false),
-            Err(ActionsError::UnknownAction("nope".into()))
-        );
-        assert!(a.bindings("nope").is_err());
-    }
-
-    #[test]
-    fn malformed_files_report_locations() {
-        let err = ActionMap::from_ron(
-            "(\n  actions: {\n    \"jump\": (bindings: [Key(Spase)]),\n  },\n)",
-        )
-        .unwrap_err();
-        match &err {
-            ActionsError::Parse { line, message, .. } => {
-                assert_eq!(*line, 3);
-                assert!(message.contains("Spase"), "{message}");
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(err.to_string().starts_with("3:"), "{err}");
-
-        // Unknown fields are typos, not silently ignored.
-        let err = ActionMap::from_ron("(actions: {\"a\": (bindigns: [])})").unwrap_err();
-        assert!(matches!(err, ActionsError::Parse { line: 1, .. }), "{err}");
-        // Truncated file.
-        assert!(matches!(
-            ActionMap::from_ron("(actions: {\"a\": (bindings: [Key(A)"),
-            Err(ActionsError::Parse { .. })
-        ));
-        // Semantic errors name the action.
-        let err = ActionMap::from_ron("(actions: {\"move\": (kind: Vector, bindings: [Key(W)])})")
-            .unwrap_err();
-        assert!(
-            matches!(&err, ActionsError::Invalid { action, .. } if action == "move"),
-            "{err}"
-        );
-        assert!(ActionMap::from_ron("(actions: {\"a\": (bindings: [Stick()])})").is_err());
-        assert!(
-            ActionMap::from_ron(
-                "(actions: {\"a\": (bindings: [Axis(axis: LeftX, deadzone: 2.0)])})"
-            )
-            .is_err()
-        );
-        assert!(ActionMap::from_ron("(actions: {\"a\": (threshold: 0.0)})").is_err());
-        assert!(ActionMap::from_ron("(actions: {\"a\": (threshold: NaN)})").is_err());
-        assert!(ActionMap::from_ron("(actions: {\"bad name\": ()})").is_err());
-        assert!(ActionMap::from_ron("(actions: {\"\": ()})").is_err());
-        assert_eq!(
-            ActionMap::from_ron("(version: 99)"),
-            Err(ActionsError::Version(99))
-        );
-        assert_eq!(
-            ActionMap::from_ron("(version: 0)"),
-            Err(ActionsError::Version(0))
-        );
-        let huge = format!("({})", " ".repeat(MAX_ACTIONS_FILE));
-        assert_eq!(ActionMap::from_ron(&huge), Err(ActionsError::TooLarge));
-        // Empty document is a valid, empty map.
-        assert!(ActionMap::from_ron("()").unwrap().is_empty());
-    }
-
-    #[test]
-    fn ron_round_trip() {
-        let map = ActionMap::from_ron(SAMPLE).unwrap();
-        let again = ActionMap::from_ron(&map.to_ron().unwrap()).unwrap();
-        assert_eq!(map, again);
-        assert_eq!(map.names(), vec!["fire", "jump", "menu", "move", "steer"]);
-        assert_eq!(map.len(), 5);
-    }
-
-    #[test]
-    fn binding_text_round_trip() {
-        for text in [
-            "key:Space",
-            "mouse:Left",
-            "mouse:2",
-            "button:A",
-            "axis:LeftX",
-            "axis:RightTrigger+",
-            "axis:LeftY-@0.25",
-            "keyaxis:Left,Right",
-            "keys:W,S,A,D",
-            "stick:Left",
-            "stick:Right@0.2",
-            "stick:Left@0.1:axial",
-            "stick:DPad",
-        ] {
-            let b = Binding::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
-            let again = Binding::parse(&b.to_string()).unwrap();
-            assert_eq!(b, again, "{text} -> {b}");
-        }
-        assert_eq!(
-            Binding::parse("mouse:2").unwrap(),
-            Binding::Mouse(MouseButton::Middle)
-        );
-        for bad in [
-            "",
-            "Space",
-            "key:Nope",
-            "mouse:9",
-            "button:Z",
-            "axis:Up",
-            "axis:LeftX@x",
-            "axis:LeftX@1.5",
-            "keyaxis:A",
-            "keys:W,S,A",
-            "stick:Middle",
-            "stick:Left@0.1:round",
-            "stick:Left@0.1@0.2",
-            "wheel:up",
-        ] {
-            assert!(Binding::parse(bad).is_err(), "{bad} should fail");
-        }
-    }
-
-    #[test]
-    fn runtime_rebinding() {
-        let mut a = set(SAMPLE);
-        let mut input = InputState::new();
-        a.clear_bindings("jump").unwrap();
-        a.add_binding("jump", Binding::parse("key:J").unwrap())
-            .unwrap();
-        a.add_binding("jump", Binding::parse("key:J").unwrap())
-            .unwrap();
-        assert_eq!(a.bindings("jump").unwrap().len(), 1, "duplicates ignored");
-        assert!(
-            a.add_binding("jump", Binding::parse("stick:Left").unwrap())
-                .is_err()
-        );
-        assert!(
-            a.add_binding("move", Binding::parse("key:Q").unwrap())
-                .is_err()
-        );
-        assert!(
-            a.add_binding("nope", Binding::parse("key:Q").unwrap())
-                .is_err()
-        );
-        input.press_key(Key::Space);
-        a.update(&input);
-        assert!(!a.sample("jump", false).unwrap().down, "old key unbound");
-        input.press_key(Key::J);
-        a.update(&input);
-        assert!(a.sample("jump", false).unwrap().down);
-        assert_eq!(a.remove_binding("jump", 0).unwrap(), Binding::Key(Key::J));
-        assert!(a.remove_binding("jump", 0).is_err());
-        a.reset_bindings();
-        assert_eq!(a.bindings("jump").unwrap().len(), 2);
-        for _ in 0..MAX_BINDINGS - 2 {
-            // Distinct bindings until the cap.
-            let n = a.bindings("jump").unwrap().len();
-            let k = Key::ALL[n];
-            a.add_binding("jump", Binding::Key(k)).unwrap();
-        }
-        assert!(a.add_binding("jump", Binding::Key(Key::Grave)).is_err());
-    }
-
-    #[test]
-    fn pressed_binding_for_rebind_screens() {
-        let mut input = InputState::new();
-        assert_eq!(pressed_binding(&input), None);
-        let pad = input.connect_gamepad("p").unwrap();
-        input
-            .press_gamepad_button(pad, GamepadButton::North)
-            .unwrap();
-        assert_eq!(
-            pressed_binding(&input),
-            Some(Binding::Button(GamepadButton::North))
-        );
-        input.press_mouse(MouseButton::Right);
-        assert_eq!(
-            pressed_binding(&input),
-            Some(Binding::Mouse(MouseButton::Right))
-        );
-        input.press_key(Key::Z);
-        input.press_key(Key::B);
-        assert_eq!(pressed_binding(&input), Some(Binding::Key(Key::B)));
-    }
-}
+mod tests;
