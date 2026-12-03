@@ -680,6 +680,14 @@ impl<C> Instance<C> {
     pub fn paused_locals(&self, vm: &Vm, frame: usize) -> Option<Vec<Variable>>; // {name, ty, value}
     pub fn debug_globals(&self) -> Vec<Variable>;                 // `self` first, then the script's globals
     pub fn eval_watch(&self, vm: &Vm, frame: Option<usize>, expr: &str) -> Result<Value, String>;
+    pub fn eval_watch_with(&self, vm: &Vm, frame: Option<usize>, expr: &str,
+        property: &mut dyn FnMut(&Value, &str) -> Option<Result<Value, String>>)
+        -> Result<Value, String>;                                 // host properties too
+}
+
+impl<C> HostRegistry<C> {
+    pub fn read_property(&self, ctx: &mut C, receiver: &Value, name: &str)
+        -> Option<Result<Value, String>>;                         // calls the getter
 }
 ```
 
@@ -720,15 +728,27 @@ impl<C> Instance<C> {
   later in the list). `Variable::tree()` / `VarNode::build` turn a value
   into a bounded tree for display (`MAX_VAR_DEPTH`, `MAX_VAR_CHILDREN`,
   values summarised to `MAX_VALUE_TEXT` characters).
-* **Watch expressions** (`eval_watch`, at most `MAX_WATCH_LEN` characters) are
-  side-effect free paths: a local or global name, then any number of
-  `.field`, `.x/.y/.z/.w`, `.len` (characters for strings, like the
-  script's `len()`), `.0`/`.1` (enum payloads) and `[index]`
-  accessors, where an index is an integer, a string or bool literal, or
-  another path (`items[i]`, `scores["ann"]`). Calls, operators and host
-  properties are not evaluated (`self.position` is not readable: host
-  properties may have side effects). With `frame: None` only globals are
-  visible.
+* **Watch expressions** (`eval_watch`, at most `MAX_WATCH_LEN` characters)
+  are Spark expressions evaluated without running script code
+  (`spark::watch`), read by the language's lexer so literals match a
+  script exactly (`0xFF`, `.5`, escapes, `f"{x:.2}"`): literals, locals,
+  globals and `self`, the script's constants (the module keeps them for
+  watches although uses are inlined) and enum variants (`State.Idle`,
+  `State.Hit(2.0)`), fields, `.x/.y/.z/.w`, `.0`/`.1` (enum payloads),
+  `[index]`, `.len` (with or without `()`; characters for strings), every
+  operator with the language's precedence and semantics (`and`/`or`
+  short-circuit), the pure builtin methods (`length()`, `dot()`,
+  `contains()`, `get()`, `has()`, `join()`, `to_upper()`, ...), the pure
+  `math`/`vec2`/`vec3`/`quat` functions and constants, and
+  `int()`/`float()`/`str()`/`vec2()`/`vec3()`/`quat()`. Not supported:
+  array, map and struct literals, and names from imported modules. Script
+  functions, host functions and methods, and the builtins
+  `Builtin::is_pure` rejects (`push`, `pop`, `clear`, `math.random`, ...)
+  are refused with a message saying what watches support. Host **properties** (`other.name`,
+  `self.position`) are read by `eval_watch_with(vm, frame, expr, reader)`;
+  `HostRegistry::read_property(ctx, receiver, name)` is the reader a host
+  passes when its property getters only read (Ember's do). With
+  `frame: None` only globals are visible.
 * **Zero cost when detached.** The interpreter is compiled twice; the copy
   with line checks (breakpoints, steps) runs a debuggable call only when a
   step or pause request is pending or one of the files its module was

@@ -266,14 +266,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             && let Some(i) = rows.iter().position(|r| r.id == rid)
             && !range.contains(&i)
         {
-            // Scroll so the revealed row is visible next frame.
-            let y = i as f32 * (ROW_H + u.spacing().item_spacing.y);
-            u.scroll_to_rect(
+            // Scroll so the revealed row is visible next frame. The rows
+            // ui starts at the first visible row, not at the content top.
+            let pitch = ROW_H + u.spacing().item_spacing.y;
+            let top = u.min_rect().top() - range.start as f32 * pitch;
+            let y = i as f32 * pitch;
+            // At once: the row is drawn (and can be clicked) where it will
+            // stay, rather than sliding through the list.
+            u.scroll_to_rect_animation(
                 Rect::from_min_size(
-                    Pos2::new(u.min_rect().left(), u.min_rect().top() + y),
+                    Pos2::new(u.min_rect().left(), top + y),
                     egui::vec2(1.0, ROW_H),
                 ),
                 Some(egui::Align::Center),
+                egui::style::ScrollAnimation::none(),
             );
         }
         for i in range {

@@ -29,6 +29,7 @@ mod harness;
 pub mod hierarchy;
 pub mod icons;
 pub mod import_dialog;
+pub mod input_guard;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;
@@ -53,6 +54,7 @@ pub mod prop_rows;
 pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
+pub mod replace_files;
 pub mod scene_settings;
 pub mod script_diagnostics;
 pub mod script_editor;
@@ -69,6 +71,8 @@ pub mod ui_tools;
 pub mod view_tools;
 pub mod viewport;
 pub mod widgets;
+#[cfg(test)]
+mod workflow_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -186,6 +190,56 @@ struct App {
     gamepads: Option<ember_runtime::gamepad::GamepadBackend>,
     /// Files dropped onto the window since the last frame (see `import_dialog`).
     dropped: Vec<PathBuf>,
+}
+
+/// What a click in the scene view on the object `id` selects. By default
+/// the group root first, then the part (the rule box selection uses too,
+/// see [`crate::core::viewport::pick_target`]); with the "click selects
+/// objects directly" preference (`direct`, as in Godot) the object itself.
+pub fn click_target(
+    world: &ember_runtime::core::World,
+    id: EntityId,
+    selected: &[EntityId],
+    direct: bool,
+) -> EntityId {
+    if direct {
+        id
+    } else {
+        crate::core::viewport::pick_target(world, id, selected)
+    }
+}
+
+/// Selects what a viewport click hit and reveals it in the hierarchy: the
+/// part of [`Action::Pick`] after the GPU ray test (`hit`, the nearest
+/// object under the cursor). The group root is preferred over one of its
+/// parts unless the root is already selected ([`click_target`]); with no
+/// object hit, `fallback` (a game-UI element) is selected; `add` toggles.
+pub(crate) fn apply_pick(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    hit: Option<EntityId>,
+    add: bool,
+    fallback: Option<EntityId>,
+) {
+    let hit = hit
+        .map(|id| {
+            click_target(
+                core.active_world(),
+                id,
+                core.selection.ids(),
+                ui.prefs.direct_pick,
+            )
+        })
+        .or(fallback);
+    match (hit, add) {
+        (Some(id), true) => core.selection.toggle(id),
+        (Some(id), false) => core.selection.set(Some(id)),
+        (None, false) => core.selection.clear(),
+        (None, true) => {}
+    }
+    if let Some(id) = hit {
+        hierarchy::reveal(core.active_world(), ui, id);
+    }
 }
 
 // ---------------------------------------------------------------- persistence
@@ -710,19 +764,7 @@ impl App {
                     let cam = self.core.editor_camera.desc();
                     let (o, d) = screen_ray(&cam, pos, size);
                     let hit = pick_hit(gpu, &self.core, o, d).map(|(id, _)| id);
-                    // Prefer selecting the model root over one of its parts
-                    // unless the root is already selected (click again to
-                    // drill down), like Unity.
-                    let hit = hit.map(|id| self.prefab_root_for_pick(id)).or(fallback);
-                    match (hit, add) {
-                        (Some(id), true) => self.core.selection.toggle(id),
-                        (Some(id), false) => self.core.selection.set(Some(id)),
-                        (None, false) => self.core.selection.clear(),
-                        (None, true) => {}
-                    }
-                    if let Some(id) = hit {
-                        hierarchy::reveal(self.core.active_world(), &mut self.ui, id);
-                    }
+                    apply_pick(&mut self.core, &mut self.ui, hit, add, fallback);
                 }
                 Action::PickForMenu { pos } => {
                     let Some(gpu) = &mut self.gpu else { continue };
@@ -846,11 +888,14 @@ impl App {
         }
     }
 
-    /// What a click on `id` selects (the group root first, then the part;
-    /// the same rule box selection uses, see
-    /// [`crate::core::viewport::pick_target`]).
+    /// What a click on `id` selects (see [`click_target`]).
     fn prefab_root_for_pick(&self, id: EntityId) -> EntityId {
-        crate::core::viewport::pick_target(self.core.active_world(), id, self.core.selection.ids())
+        click_target(
+            self.core.active_world(),
+            id,
+            self.core.selection.ids(),
+            self.ui.prefs.direct_pick,
+        )
     }
 
     fn check_disk(&mut self) {

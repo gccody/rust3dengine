@@ -281,6 +281,10 @@ pub struct Prefs {
     /// Orbiting turns around the selection (when it is in view) instead
     /// of the point the camera looks at.
     pub orbit_selection: bool,
+    /// A click in the scene view selects the object under the cursor
+    /// itself (Godot) instead of its group first (Unity; click again to
+    /// drill down).
+    pub direct_pick: bool,
     /// What a middle-button drag does in the scene view.
     pub middle_drag: super::view_tools::MiddleDrag,
     /// Recently opened projects (most recent first).
@@ -315,6 +319,7 @@ impl Default for Prefs {
             surface_align: false,
             clear_console_on_play: false,
             orbit_selection: true,
+            direct_pick: false,
             middle_drag: super::view_tools::MiddleDrag::Pan,
             recent_projects: Vec::new(),
             export_target: None,
@@ -488,6 +493,8 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
+    /// Keeps keys held for the game out of the editor after it loses them.
+    pub input_guard: super::input_guard::InputGuard,
     /// Active gizmo drag: (drag, entity) for each moved root.
     pub drag: Option<Vec<(GizmoDrag, EntityId)>>,
     /// Gizmo axis under the cursor.
@@ -599,8 +606,12 @@ pub struct ConsoleState {
     /// one line with a count.
     pub collapse: bool,
     /// Collapsed groups whose entity list is expanded: (level, source,
-    /// message).
+    /// grouping key).
     pub expanded: std::collections::BTreeSet<(LogLevel, String, String)>,
+    /// The line shown in the details pane (same key as `expanded`).
+    pub selected: Option<(LogLevel, String, String)>,
+    /// Show every message in full (wrapped) instead of its first line.
+    pub wrap: bool,
     /// Keep scrolled to the newest entry.
     pub follow: bool,
     /// Log sequence number the user has seen (the tab badge counts newer
@@ -617,6 +628,8 @@ impl Default for ConsoleState {
             filter: String::new(),
             collapse: true,
             expanded: Default::default(),
+            selected: None,
+            wrap: false,
             follow: true,
             seen_seq: 0,
         }
@@ -684,6 +697,7 @@ impl Default for UiState {
             viewport_pixels: (640, 480),
             game_scale: 1.0,
             game_input: false,
+            input_guard: Default::default(),
             drag: None,
             hovered_axis: None,
             press_axis: None,

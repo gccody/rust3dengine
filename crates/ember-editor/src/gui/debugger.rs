@@ -189,7 +189,10 @@ pub fn frame_update(core: &mut EditorCore, ui: &mut UiState) {
     let paused = core.is_debug_paused();
     if paused {
         if ui.game_input {
-            ui.game_input = false;
+            // The game's held keys are released, as when the user takes
+            // the keyboard back: a key let go while paused must not stay
+            // down in the game after Continue.
+            super::viewport::release_game_input(core, ui);
             ui.debug.return_game_input = true;
         }
     } else if std::mem::take(&mut ui.debug.return_game_input) && core.is_playing() {
@@ -208,6 +211,9 @@ pub fn frame_update(core: &mut EditorCore, ui: &mut UiState) {
         return;
     };
     ui.focus_tab(Tab::Debug);
+    // The script takes the keyboard: whatever is held (a game key, a
+    // letter mid-typing elsewhere) must not type into it.
+    ui.input_guard.swallow_held_keys();
     if let Some(f) = pause.frames.first() {
         script_editor::open_at(core, ui, &f.path, Some((f.line as usize, f.col as usize)));
     }
@@ -485,7 +491,7 @@ fn watches(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         u.horizontal(|u| {
             let r = u.add(
                 egui::TextEdit::singleline(&mut ui.debug.new_watch)
-                    .hint_text("Add watch: score, items[i], player.hp …")
+                    .hint_text("Add watch: score, items[i].hp, other.name …")
                     .desired_width(u.available_width() - 34.0)
                     .char_limit(spark::debug::MAX_WATCH_LEN),
             );

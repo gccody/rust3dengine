@@ -34,7 +34,9 @@ pub use prefab_health::PrefabProblem;
 mod prefabs;
 mod preview;
 pub mod recovery;
+mod replace;
 mod search;
+pub mod trash;
 mod usages;
 pub mod viewport;
 
@@ -48,6 +50,7 @@ pub use level::{
 pub use log_groups::{LogGroup, entity_prefix, group_entries};
 pub use organize::{selection_center, unique_instance_name};
 pub use preview::{AUDIO_EXTENSIONS, MAX_PREVIEW_BYTES, PreviewState, is_audio_path};
+pub use replace::{MAX_REPLACE_FILES, ReplaceFile, ReplaceReport, ReplacedFile};
 pub use search::{
     MAX_FIND_RESULTS, MAX_QUERY_LEN, ScriptMatch, SearchOptions, find_matches, line_col,
     replace_all,
@@ -130,6 +133,10 @@ pub struct EditorCore {
     /// Content hash of the open document's file when it was last opened or
     /// saved by the editor (external-change detection).
     scene_hash: Option<u64>,
+    /// The document whose "Reload from disk" was undone: saving it
+    /// overwrites the version the reload had taken (see
+    /// [`EditorCore::save_overwrites_reload`]).
+    reload_undone: Option<String>,
     /// The last hash taken of the open document's file, with the time and
     /// size it was taken at (see `disk_sync`), so polling hashes a file
     /// again only when it changed.
@@ -239,6 +246,7 @@ impl EditorCore {
             audio_enabled: true,
             play_saves: PlaySaves::default(),
             scene_hash: None,
+            reload_undone: None,
             disk_probe: Default::default(),
             file_moves: Vec::new(),
             recovery: recovery::RecoveryState::default(),
@@ -264,6 +272,7 @@ impl EditorCore {
         };
         core.load_debug_settings();
         core.load_viewport_state();
+        core.purge_trash();
         let startup = core.manifest.startup_scene.clone();
         if core.assets.exists(&startup) {
             core.open_scene(&startup)?;
@@ -585,7 +594,9 @@ impl EditorCore {
         let moved = self.history.undo_move();
         self.move_for_step(moved, "undo")?;
         let step = self.history.undo(&mut self.world, &mut self.settings);
-        Ok(self.finish_step(step))
+        let label = self.finish_step(step);
+        self.note_reload_step(label.as_deref(), true);
+        Ok(label)
     }
 
     /// Moves the file or folder of an undo/redo of a rename *before* the
@@ -598,8 +609,8 @@ impl EditorCore {
         let Some((from, to)) = moved else {
             return Ok(());
         };
-        let (_, from_full) = self.checked_asset_path(&from)?;
-        let (_, to_full) = self.checked_asset_path(&to)?;
+        let (_, from_full) = self.step_full_path(&from)?;
+        let (_, to_full) = self.step_full_path(&to)?;
         if std::fs::symlink_metadata(&from_full).is_err() {
             self.log.warn(
                 "editor",
@@ -613,7 +624,7 @@ impl EditorCore {
             .and_then(|()| std::fs::rename(&from_full, &to_full))
             .map_err(|e| {
                 EditorError::Io(format!(
-                    "cannot {what} the rename: moving `{from}` to `{to}` failed ({e}); nothing was changed"
+                    "cannot {what}: moving `{from}` to `{to}` failed ({e}); nothing was changed"
                 ))
             })?;
         // A model's import settings go with it, as they are now.
@@ -627,13 +638,18 @@ impl EditorCore {
         let Some((from, to)) = moved else {
             return Ok(());
         };
-        let (_, from_full) = self.checked_asset_path(&from)?;
-        let (_, to_full) = self.checked_asset_path(&to)?;
+        let (_, from_full) = self.step_full_path(&from)?;
+        let (_, to_full) = self.step_full_path(&to)?;
         if std::fs::symlink_metadata(&from_full).is_ok()
             && std::fs::symlink_metadata(&to_full).is_ok()
         {
+            if trash::is_trash_path(&from) {
+                return Err(EditorError::State(format!(
+                    "cannot {what}: the deleted `{to}` cannot come back because something new is at `{to}` now; rename or move it first, or copy what you need from `{from}` by hand"
+                )));
+            }
             return Err(EditorError::State(format!(
-                "cannot {what} the rename: `{from}` would move to `{to}`, but something else is there now; rename or move `{to}` first"
+                "cannot {what}: `{from}` would move to `{to}`, but something else is there now; rename or move `{to}` first"
             )));
         }
         Ok(())
@@ -654,7 +670,8 @@ impl EditorCore {
                 continue;
             }
             let result = match &f.contents {
-                Some(bytes) => write_project_file(&self.assets, &f.path, bytes),
+                Some(bytes) => write_project_file(&self.assets, &f.path, bytes)
+                    .map(|()| self.script_restored(&f.path, current.as_deref(), bytes)),
                 None => remove_project_file(&self.assets, &f.path),
             };
             if let Err(e) = result {
@@ -676,7 +693,11 @@ impl EditorCore {
             );
         }
         if let Some((from, to)) = &step.moved {
-            self.after_move(from, to);
+            if step.trash {
+                self.after_trash_move(from, to);
+            } else {
+                self.after_move(from, to);
+            }
         }
         if let Some(doc) = step.doc.clone() {
             self.set_doc_state(doc);
@@ -753,7 +774,9 @@ impl EditorCore {
         let moved = self.history.redo_move();
         self.move_for_step(moved, "redo")?;
         let step = self.history.redo(&mut self.world, &mut self.settings);
-        Ok(self.finish_step(step))
+        let label = self.finish_step(step);
+        self.note_reload_step(label.as_deref(), false);
+        Ok(label)
     }
 
     /// Creates an entity with a name, optional parent and transform.
@@ -1227,25 +1250,6 @@ impl EditorCore {
             changed.push(file);
         }
         changed
-    }
-
-    /// Deletes an asset file (or a folder and everything in it).
-    pub fn delete_asset(&mut self, path: &str) -> EditorResult<()> {
-        let (normalized, full) = self.checked_asset_path(path)?;
-        let meta = std::fs::symlink_metadata(&full)
-            .map_err(|_| invalid(format!("`{normalized}` does not exist")))?;
-        if meta.is_dir() {
-            std::fs::remove_dir_all(&full)
-        } else {
-            std::fs::remove_file(&full)
-        }
-        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))?;
-        if meta.is_file() && is_model_path(&normalized) {
-            // The model's import settings mean nothing without it.
-            remove_project_file(&self.assets, &import::settings_path(&normalized))?;
-        }
-        self.log.info("editor", format!("deleted {normalized}"));
-        Ok(())
     }
 
     /// Writes a text asset inside the project (creating directories).

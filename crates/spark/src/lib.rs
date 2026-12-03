@@ -71,6 +71,7 @@ mod tir;
 pub mod types;
 pub mod value;
 mod vm;
+pub mod watch;
 
 pub use builtins::{MAX_ARRAY_LEN, MAX_MAP_LEN, MAX_STRING_LEN};
 pub use bytecode::{ExportInfo, GlobalInfo, Module};

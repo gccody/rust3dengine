@@ -587,6 +587,14 @@ impl EditorCore {
         Ok(&play.sim)
     }
 
+    fn require_paused_mut(&mut self) -> EditorResult<&mut ember_runtime::Simulation> {
+        self.require_paused()?;
+        self.play
+            .as_mut()
+            .map(|p| &mut p.sim)
+            .ok_or_else(|| EditorError::State("not in play mode".into()))
+    }
+
     /// Continues or steps the paused script; the rest of the frame runs
     /// unless it pauses again. Returns the new state.
     ///
@@ -639,24 +647,25 @@ impl EditorCore {
             .map_err(EditorError::Invalid)
     }
 
-    /// Evaluates a watch expression in a frame of the paused script.
+    /// Evaluates a watch expression in a frame of the paused script (entity
+    /// properties such as `other.name` are read through their getters).
     ///
     /// # Errors
     /// Nothing is paused, or the expression cannot be evaluated.
-    pub fn debug_evaluate(&self, frame: usize, expr: &str) -> EditorResult<DebugVar> {
-        self.require_paused()?
+    pub fn debug_evaluate(&mut self, frame: usize, expr: &str) -> EditorResult<DebugVar> {
+        self.require_paused_mut()?
             .debug_watch(frame, expr)
             .map_err(EditorError::Invalid)
     }
 
     /// Every watch expression evaluated in `frame` (errors per entry; all
     /// unevaluated when nothing is paused).
-    pub fn evaluate_watches(&self, frame: usize) -> Vec<WatchResult> {
-        let sim = self.require_paused().ok();
-        self.debug
-            .watches
+    pub fn evaluate_watches(&mut self, frame: usize) -> Vec<WatchResult> {
+        let watches = self.debug.watches.clone();
+        let mut sim = self.require_paused_mut().ok();
+        watches
             .iter()
-            .map(|w| match sim.map(|s| s.debug_watch(frame, w)) {
+            .map(|w| match sim.as_mut().map(|s| s.debug_watch(frame, w)) {
                 Some(Ok(v)) => WatchResult {
                     expr: w.clone(),
                     value: Some(v),

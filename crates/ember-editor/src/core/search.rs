@@ -111,6 +111,12 @@ impl Folded {
     }
 }
 
+/// Is the normalized `path` a project script (a `.spk` file that is not in
+/// a hidden folder such as `.ember`)?
+pub fn is_project_script(path: &str) -> bool {
+    path.ends_with(".spk") && !path.split('/').any(|s| s.starts_with('.'))
+}
+
 /// Byte ranges of the non-overlapping matches of `query` in `text`, in
 /// order. An empty query matches nothing.
 ///
@@ -249,6 +255,15 @@ pub struct ScriptMatch {
     pub text: String,
     /// Character offset of the match within `text`.
     pub text_col: usize,
+    /// [`script_hash`] of the text searched (for
+    /// [`EditorCore::replace_in_scripts`] to refuse a file changed since).
+    pub hash: String,
+}
+
+/// The content hash of a script's text as searches and replacements
+/// compare it (16 hex digits).
+pub fn script_hash(text: &str) -> String {
+    format!("{:016x}", super::content_hash(text.as_bytes()))
 }
 
 /// The excerpt of the line holding `start..end` and the match's character
@@ -293,12 +308,7 @@ impl EditorCore {
             )));
         }
         let limit = limit.clamp(1, MAX_FIND_RESULTS);
-        let mut paths: Vec<String> = self
-            .assets
-            .list()
-            .into_iter()
-            .filter(|p| p.ends_with(".spk") && !p.split('/').any(|s| s.starts_with('.')))
-            .collect();
+        let mut paths = self.script_paths();
         for p in overrides.keys() {
             if p.ends_with(".spk") && !paths.contains(p) {
                 paths.push(p.clone());
@@ -322,6 +332,7 @@ impl EditorCore {
                 continue;
             }
             let mut lines = LineTracker::new(text);
+            let hash = script_hash(text);
             for (s, e) in find_matches(text, query, opts) {
                 if out.len() == limit {
                     return Ok((out, true));
@@ -335,10 +346,21 @@ impl EditorCore {
                     len: text[s..e].chars().count(),
                     text: excerpt,
                     text_col,
+                    hash: hash.clone(),
                 });
             }
         }
         Ok((out, false))
+    }
+
+    /// Every script of the project (`.spk` files outside hidden folders),
+    /// in no particular order.
+    pub fn script_paths(&self) -> Vec<String> {
+        self.assets
+            .list()
+            .into_iter()
+            .filter(|p| is_project_script(p))
+            .collect()
     }
 
     /// The text of the script at `path` (project-relative) on disk,

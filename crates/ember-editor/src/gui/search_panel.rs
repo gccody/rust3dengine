@@ -1,5 +1,6 @@
-//! The Search panel: "find in files" over every project script (Ctrl+Shift+F)
-//! and the results of "find usages" of an asset.
+//! The Search panel: "find in files" over every project script (Ctrl+Shift+F),
+//! "replace in files" (Ctrl+Shift+H, see [`super::replace_files`]) and the
+//! results of "find usages" of an asset.
 //!
 //! Both are lists of places to jump to, so they share one dockable panel.
 //! Searches run on demand (Enter, option toggles, re-run button) rather than
@@ -15,6 +16,7 @@ use egui::{RichText, Ui};
 use super::assets;
 use super::find::FindRequest;
 use super::icons;
+use super::replace_files::{self, ReplaceState};
 use super::state::{Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
@@ -54,6 +56,8 @@ pub struct SearchPanelState {
     pub focus: bool,
     /// The asset whose usages are listed, and the usages.
     pub usages: Option<(String, Vec<AssetUsage>)>,
+    /// Replace in files.
+    pub replace: ReplaceState,
 }
 
 /// Unsaved text of open script documents (searches see what users see).
@@ -227,6 +231,7 @@ fn file_name(path: &str) -> &str {
 fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut run = false;
     u.horizontal(|u| {
+        replace_files::toggle_button(u, ui);
         let st = &mut ui.search;
         let r = u.add(
             egui::TextEdit::singleline(&mut st.query)
@@ -272,6 +277,10 @@ fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if run {
         run_search(core, ui);
     }
+    let replacing = replace_files::previewing(ui);
+    if replacing && replace_files::replace_row(u, ui) {
+        replace_files::apply(core, ui);
+    }
     let st = &ui.search;
     if let Some(e) = &st.error {
         u.label(RichText::new(e).color(PALETTE.error));
@@ -299,42 +308,70 @@ fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     };
     u.label(RichText::new(summary).small().color(PALETTE.text_faint));
     let mut open: Option<ScriptMatch> = None;
+    let mut toggled: Option<String> = None;
+    let replacement = replacing.then_some(st.replace.text.as_str());
     egui::ScrollArea::vertical()
         .id_salt("search_results")
         .auto_shrink([false, false])
         .show(u, |u| {
             for (file, matches) in &files {
-                egui::CollapsingHeader::new(
-                    RichText::new(format!("{}  {file}  ({})", icons::FILE_CODE, matches.len()))
-                        .color(PALETTE.text),
-                )
-                .id_salt(("search_file", *file))
-                .default_open(true)
-                .show(u, |u| {
-                    for m in matches {
-                        if result_row(
-                            u,
-                            &format!("{}:{}", m.line, m.col),
-                            &m.text,
-                            m.text_col,
-                            m.len,
-                        )
-                        .clicked()
-                        {
-                            open = Some((*m).clone());
+                let id = u.make_persistent_id(("search_file", *file));
+                let kept = !replacing || replace_files::included(ui, file);
+                egui::collapsing_header::CollapsingState::load_with_default_open(u.ctx(), id, true)
+                    .show_header(u, |u| {
+                        if replacing && replace_files::file_checkbox(u, ui, file) {
+                            toggled = Some(file.to_string());
                         }
-                    }
-                });
+                        u.label(
+                            RichText::new(format!(
+                                "{}  {file}  ({})",
+                                icons::FILE_CODE,
+                                matches.len()
+                            ))
+                            .color(if kept {
+                                PALETTE.text
+                            } else {
+                                PALETTE.text_faint
+                            }),
+                        );
+                    })
+                    .body(|u| {
+                        for m in matches {
+                            if result_row(
+                                u,
+                                &format!("{}:{}", m.line, m.col),
+                                &m.text,
+                                m.text_col,
+                                m.len,
+                                replacement.filter(|_| kept),
+                            )
+                            .clicked()
+                            {
+                                open = Some((*m).clone());
+                            }
+                        }
+                    });
             }
         });
+    if let Some(f) = toggled {
+        replace_files::toggle_file(ui, &f);
+    }
     if let Some(m) = open {
         open_match(core, ui, &m);
     }
 }
 
 /// A clickable result row: location, then the line with the match
-/// highlighted. Returns the row's response.
-fn result_row(u: &mut Ui, location: &str, text: &str, col: usize, len: usize) -> egui::Response {
+/// highlighted; with a `replacement` (replace preview) the match is struck
+/// out and the replacement follows it. Returns the row's response.
+fn result_row(
+    u: &mut Ui,
+    location: &str,
+    text: &str,
+    col: usize,
+    len: usize,
+    replacement: Option<&str>,
+) -> egui::Response {
     use egui::text::{LayoutJob, TextFormat};
     let font = egui::FontId::monospace(12.0);
     let mut job = LayoutJob::default();
@@ -353,7 +390,16 @@ fn result_row(u: &mut Ui, location: &str, text: &str, col: usize, len: usize) ->
     );
     let mut hl = TextFormat::simple(font.clone(), PALETTE.text);
     hl.background = PALETTE.accent_bg;
-    job.append(&hit, 0.0, hl);
+    if let Some(new) = replacement {
+        hl.strikethrough = egui::Stroke::new(1.0, PALETTE.error);
+        hl.background = PALETTE.error.gamma_multiply(0.18);
+        job.append(&hit, 0.0, hl);
+        let mut added = TextFormat::simple(font.clone(), PALETTE.text);
+        added.background = PALETTE.success.gamma_multiply(0.22);
+        job.append(new, 0.0, added);
+    } else {
+        job.append(&hit, 0.0, hl);
+    }
     job.append(&after, 0.0, TextFormat::simple(font, PALETTE.text_dim));
     u.add(egui::Label::new(job).truncate().sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -416,6 +462,7 @@ fn usages_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                             &x.text,
                             col,
                             x.target.chars().count(),
+                            None,
                         )
                         .clicked()
                         {

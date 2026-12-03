@@ -645,3 +645,34 @@ fn breakable_lines_are_the_lines_with_code() {
     assert_eq!(lines, vec![4, 8, 10]);
     assert!(s.module.breakable_lines("other.spk").is_empty());
 }
+
+#[test]
+fn watches_read_the_scripts_constants_and_enums() {
+    // Constants are inlined by the compiler; watches still know them, and
+    // the script's enum variants compare with the paused values.
+    let s = build(
+        "const MAX_HP: int = 100\nconst NAME: str = \"hero\"\nenum State { Idle, Hit(float) }\nvar hp: int = 40\nvar state: State = State.Idle\nfn on_update(dt: float) {\n    let names = [\"a\", \"b\"]\n    game.log(str(names.len()))\n}\n",
+    );
+    let mut ctx = Ctx::default();
+    let mut vm = Vm::new();
+    let mut inst = instance(&s, &mut vm, &mut ctx);
+    vm.set_debugger(Some(debugger("main.spk", &[8])));
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &[Value::Float(0.1)], &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    let w = |e: &str| inst.eval_watch(&vm, Some(0), e);
+    assert_eq!(w("hp < MAX_HP"), Ok(Value::Bool(true)));
+    assert_eq!(w("MAX_HP - hp"), Ok(Value::Int(60)));
+    assert_eq!(
+        w("f\"{NAME}: {hp}/{MAX_HP}\""),
+        Ok(Value::str("hero: 40/100"))
+    );
+    assert_eq!(w("state == State.Idle"), Ok(Value::Bool(true)));
+    assert_eq!(w("state == State.Hit(1)"), Ok(Value::Bool(false)));
+    assert_eq!(w("names.join(\",\")"), Ok(Value::str("a,b")));
+    assert!(w("State.Run").unwrap_err().contains("no variant"));
+    inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap();
+    assert_eq!(ctx.log, vec!["2"]);
+}

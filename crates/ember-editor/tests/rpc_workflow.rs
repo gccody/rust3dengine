@@ -607,6 +607,21 @@ fn agent_organises_the_hierarchy_and_assets() {
                 .unwrap()
                 .contains(&json!("scripts/ai"))
         );
+        // The delete went to the project trash: undo brings the folder back.
+        call(&mut c, "history.undo", json!({}));
+        assert!(
+            call(&mut c, "asset.dirs", json!({}))["dirs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scripts/ai"))
+        );
+        call(&mut c, "history.redo", json!({}));
+        assert!(
+            !call(&mut c, "asset.dirs", json!({}))["dirs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scripts/ai"))
+        );
     });
 }
 
@@ -1543,6 +1558,65 @@ fn agent_searches_finds_usages_and_groups() {
                 .unwrap()
                 .is_err()
         );
+
+        // Replace in files: only the kept files, one undo step.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/other.spk", "source": src}),
+        );
+        let replaced = call(
+            &mut c,
+            "script.replace",
+            json!({"query": "hp", "replacement": "health", "whole_word": true,
+                   "paths": ["scripts/hero.spk"]}),
+        );
+        assert_eq!(replaced["replaced"], json!(2));
+        assert_eq!(replaced["files"][0]["path"], json!("scripts/hero.spk"));
+        assert_eq!(replaced["files"][0]["errors"], json!(false));
+        let read = |c: &mut RpcClient, path: &str| {
+            call(c, "asset.read", json!({"path": path}))["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(read(&mut c, "scripts/hero.spk").contains("let health = [1, 2]"));
+        assert_eq!(read(&mut c, "scripts/other.spk"), src, "left out");
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(read(&mut c, "scripts/hero.spk"), src);
+        // With the hash from script.find: refused once the file changed.
+        let found = call(
+            &mut c,
+            "script.find",
+            json!({"query": "hp", "whole_word": true}),
+        );
+        let hash = found["matches"][0]["hash"].clone();
+        assert!(hash.is_string(), "{found}");
+        let stale = json!({"query": "hp", "replacement": "life", "whole_word": true,
+                           "paths": [{"path": found["matches"][0]["path"], "hash": hash}]});
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": found["matches"][0]["path"], "source": format!("{src}// hp\n")}),
+        );
+        assert!(c.call("script.replace", stale).unwrap().is_err());
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": found["matches"][0]["path"], "source": src}),
+        );
+        for bad in [
+            json!({"query": "", "replacement": "x"}),
+            json!({"query": "hp"}),
+            json!({"query": "hp", "replacement": "x", "paths": "scripts/hero.spk"}),
+            json!({"query": "hp", "replacement": "x", "paths": ["../hero.spk"]}),
+            json!({"query": "hp", "replacement": "x", "paths": [1]}),
+        ] {
+            assert!(
+                c.call("script.replace", bad.clone()).unwrap().is_err(),
+                "{bad}"
+            );
+        }
 
         // Usages of a prefab, and unique instance names.
         let crate_id = id(&call(&mut c, "entity.create", json!({"name": "Crate"})));

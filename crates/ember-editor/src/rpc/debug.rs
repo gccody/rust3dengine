@@ -74,7 +74,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.evaluate",
         params: "expr: string, frame?: int (0)",
-        doc: "Evaluate a watch expression (a variable with .field/.x/.len/[index] accessors; no calls) in a paused frame. Returns a var tree.",
+        doc: "Evaluate a watch expression (variables, constants, enum variants, fields, entity properties, indexing, operators, `f\"...\"`, pure builtins; no script/engine calls, no array/map/struct literals) in a paused frame. Returns a var tree.",
     },
     MethodDoc {
         name: "debug.set_watches",

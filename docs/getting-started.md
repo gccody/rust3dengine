@@ -34,12 +34,12 @@ game, as in the launcher.)
 | Panel | What it is for |
 |-------|----------------|
 | **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another. |
-| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. A click on part of an imported model or a level folder selects the whole group first; click again to select the part (**File → Preferences → Click selects: Object** selects the part at once, as in Godot). The hierarchy scrolls to what you pick. |
 | **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
-| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. |
-| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line. **Collapse** shows an error reported by many entities once, with a count; expand it to see (and select) the entities. |
-| **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. |
+| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. **Delete** moves a file into the project's trash (`.ember/trash`, emptied after a week): **Undo** puts it back. |
+| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line and see the whole message in the details pane below the list (hovering shows it too; **Wrap** shows every line in full). **Collapse** shows an error reported by many entities, or the same error at one script line with other values (`index 178`, `index 179`), once with a count; expand it to see (and select) the entities. A script that keeps failing the same way reports it at most every two seconds. |
+| **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. **Ctrl+Shift+H** (or the ⇄ button) replaces: the results preview every change, untick a file to leave it out, and the whole replacement is one **Undo**. |
 
 In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the
 tab; typing `.` after a value lists what that value has (`len` on arrays,
@@ -139,8 +139,11 @@ editor (or press **F9** on a line): a red dot marks a breakpoint. Press
 **Play**; when the game reaches that line it stops, the line is highlighted
 and the **Debug** panel shows the call stack, the local variables and the
 script's variables. Step with **F10** (over), **F11** (into) and
-**Shift+F11** (out), continue with **F5**. Add expressions such as `score`
-or `items[i]` to the watch list, click a frame of the call stack to look at
+**Shift+F11** (out), continue with **F5**. Add expressions such as `score`,
+`items[i].hp`, `hp < MAX_HP` or `other.name` to the watch list (expressions
+as you write them in the script: variables, constants, enum variants,
+operators and builtins that only read; calls that could change the game and
+array or struct literals are not evaluated), click a frame of the call stack to look at
 its caller, and use **Copy stack** to paste the stack into a bug report.
 Tick **Pause on errors** to stop at a script's runtime error instead of
 only logging it; errors in the console link to their line.
@@ -449,7 +452,8 @@ next.
   name means unsaved changes; undoing back to the saved state clears it.
 * If the scene changes on disk while you have unsaved changes (another
   program, a teammate, a version-control update), a banner offers
-  **Reload from disk** (Undo brings your version back), **Keep mine** or
+  **Reload from disk** (Undo brings your version back, and a banner then
+  reminds you that saving replaces the version on disk), **Keep mine** or
   **Compare…**. Saving over a newer file always asks first, and so does
   **Save Scene As…** onto a file that exists. A script tab works the same
   way: saving a script changed elsewhere since you opened it shows **Reload

@@ -157,7 +157,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.delete",
         params: "path: string, force?: bool (false)",
-        doc: "Delete an asset file or folder (recursively). Refused while scenes, prefabs or scripts reference it unless `force`. Returns {deleted, usages} (the references now broken).",
+        doc: "Delete an asset file or folder (recursively) into the project trash (`history.undo` restores it). Refused while scenes, prefabs or scripts reference it unless `force`. Returns {deleted, usages} (the references now broken).",
     },
     MethodDoc {
         name: "asset.mkdir",

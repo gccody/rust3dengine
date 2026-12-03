@@ -1,6 +1,11 @@
 //! What the command palette (Ctrl+K) offers: commands, every project asset,
 //! the entities of the active world and "Add Component" for the selection.
 //!
+//! A query whose words start words of a command's label ("snap", "tog
+//! grid") is taken as asking for that command: such commands rank above
+//! assets and entities that only match letter by letter (a script called
+//! `nav_probe.spk` also contains s-n-a-p).
+//!
 //! Building the list is separate from drawing it so the ranking and the
 //! actions are unit tested; [`super::dialogs::palette`] only draws rows and
 //! handles the keyboard.
@@ -15,6 +20,30 @@ use crate::core::EditorCore;
 
 /// Most rows the palette shows.
 pub const MAX_ENTRIES: usize = 40;
+
+/// Score added to a command whose label the query names word by word
+/// (more than any letter-by-letter match of a short query scores).
+const COMMAND_WORD_BONUS: i32 = 200;
+
+/// Does every word of `query` start a word of `label` (case-insensitive)?
+/// "snap" names "Toggle Snapping", "tog snap" too; "sn" names nothing that
+/// "snap" would not. An empty query names nothing.
+pub fn names_words_of(query: &str, label: &str) -> bool {
+    let label = label.to_lowercase();
+    let words: Vec<&str> = label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let query = query.to_lowercase();
+    let mut any = false;
+    for q in query.split_whitespace() {
+        any = true;
+        if !words.iter().any(|w| w.starts_with(q)) {
+            return false;
+        }
+    }
+    any
+}
 
 /// What choosing a palette row does.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,8 +85,13 @@ pub fn entries(
     let mut out: Vec<PaletteEntry> = Vec::new();
     for &c in Command::ALL {
         if let Some(s) = fuzzy_score(query, c.label()) {
+            let bonus = if names_words_of(query, c.label()) {
+                COMMAND_WORD_BONUS
+            } else {
+                0
+            };
             out.push(PaletteEntry {
-                score: s + 5,
+                score: s + 5 + bonus,
                 label: format!("{}  {}", c.icon(), c.label()),
                 hint: c.shortcut_text(ctx),
                 action: PaletteAction::Command(c),
@@ -198,6 +232,40 @@ mod tests {
                 .iter()
                 .all(|e| matches!(e.action, PaletteAction::Command(_)))
         );
+    }
+
+    #[test]
+    fn command_like_queries_list_commands_first() {
+        let (_d, core, mut ui) = setup();
+        // Paths that contain s-n-a-p letter by letter at word starts.
+        ui.assets.files = vec![
+            "scripts/nav_probe.spk".into(),
+            "scripts/nav_patrol.spk".into(),
+            "scripts/snapshot.spk".into(),
+        ];
+        let ctx = egui::Context::default();
+        let e = entries(&ctx, &core, &ui, "snap");
+        let first_asset = e
+            .iter()
+            .position(|e| !matches!(e.action, PaletteAction::Command(_)))
+            .unwrap();
+        let snaps: Vec<usize> = e
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.label.contains("Snap"))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(snaps.len() >= 3, "{e:?}");
+        assert!(snaps.iter().all(|&i| i < first_asset), "{e:?}");
+        // Assets still come first when the query names no command.
+        let e = entries(&ctx, &core, &ui, "navpro");
+        assert_eq!(
+            e.first().map(|e| &e.action),
+            Some(&PaletteAction::OpenAsset("scripts/nav_probe.spk".into()))
+        );
+        assert!(names_words_of("tog snap", "Toggle Snapping"));
+        assert!(!names_words_of("napping", "Toggle Snapping"));
+        assert!(!names_words_of("  ", "Toggle Snapping"));
     }
 
     #[test]
