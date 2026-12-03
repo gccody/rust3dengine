@@ -203,6 +203,9 @@ pub struct MaterialParams {
     pub sampler: SamplerOptions,
     /// Toon bands, rim light and outline (plain PBR by default).
     pub stylized: StylizedShading,
+    /// A custom material shader and its parameters (`None`: the built-in shading). A
+    /// destroyed or failed shader falls back to the built-in shading.
+    pub custom: Option<crate::custom_shader::CustomShading>,
 }
 
 impl Default for MaterialParams {
@@ -227,6 +230,7 @@ impl Default for MaterialParams {
             uv_transform: UvTransform::IDENTITY,
             sampler: SamplerOptions::default(),
             stylized: StylizedShading::default(),
+            custom: None,
         }
     }
 }
@@ -708,15 +712,70 @@ pub struct FrameDesc<'a> {
     pub particle_batches: &'a [crate::particles::ParticleBatch],
     /// The particles the batches refer to.
     pub particles: &'a [crate::particles::ParticleInstance],
+    /// Particle trails and ribbons drawn as camera-facing strips (see [`crate::trails`]).
+    pub trail_batches: &'a [crate::trails::TrailBatch],
+    /// The strips the trail batches refer to.
+    pub trail_strips: &'a [crate::trails::TrailStrip],
+    /// The points the strips refer to.
+    pub trail_points: &'a [crate::trails::TrailPoint],
     /// Reflection probe volumes (the most relevant [`crate::effects::MAX_FRAME_PROBES`]
     /// are shaded; outside every volume the sky lights the scene).
     pub reflection_probes: &'a [ReflectionProbeDesc],
+    /// Seconds since the game (or preview) started, read by custom material shaders
+    /// (`VertexInput::time`): wind, pulses, scrolling. Non-finite values read as 0.
+    pub time: f32,
+    /// Projected box decals (at most [`crate::MAX_DECALS`] are drawn).
+    pub decals: &'a [DecalDesc],
     /// Baked irradiance volumes (the most relevant [`crate::lighting::MAX_FRAME_VOLUMES`]
     /// are shaded; outside every volume the sky and reflection probes light the scene).
     pub irradiance_volumes: &'a [crate::lighting::IrradianceVolumeDesc],
     /// Rectangle and disc area lights (the most relevant
     /// [`crate::lighting::MAX_AREA_LIGHTS`] are shaded).
     pub area_lights: &'a [crate::lighting::AreaLightDesc],
+}
+
+/// A projected box decal: the unit box `[-0.5, 0.5]³` placed by `transform` (its scale is
+/// the decal's size) projects along its local -Z onto every opaque surface inside it.
+/// Texture `u` runs along local +X and `v` down local +Y.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecalDesc {
+    /// Box to world. Degenerate or non-finite transforms are skipped; a mirrored one is
+    /// drawn unmirrored along X.
+    pub transform: Mat4,
+    /// Linear colour (multiplied with the texture) and opacity.
+    pub color: Vec4,
+    /// Colour and alpha (sRGB) texture; `None`: a solid `color`.
+    pub texture: Option<TextureHandle>,
+    /// Tangent-space normal map (linear, OpenGL convention); `None`: the decal keeps the
+    /// surface's normals.
+    pub normal_texture: Option<TextureHandle>,
+    /// Strength of the normal map (0–8).
+    pub normal_strength: f32,
+    /// Cosine of the angle between the surface and the projection below which the decal
+    /// fades out (over the next 0.25): 0.1 fades on surfaces steeper than about 84°.
+    pub angle_fade: f32,
+    /// Fraction of the box depth over which the decal fades out at both ends (0–1).
+    pub depth_fade: f32,
+    /// Whether the decal changes the surface colour (`false`: normals only, e.g. dents).
+    pub affect_color: bool,
+    /// Draw order: higher values are layered on top; equal values keep submission order.
+    pub sort: i32,
+}
+
+impl Default for DecalDesc {
+    fn default() -> Self {
+        Self {
+            transform: Mat4::IDENTITY,
+            color: Vec4::ONE,
+            texture: None,
+            normal_texture: None,
+            normal_strength: 1.0,
+            angle_fade: 0.1,
+            depth_fade: 0.1,
+            affect_color: true,
+            sort: 0,
+        }
+    }
 }
 
 impl<'a> FrameDesc<'a> {
@@ -738,7 +797,12 @@ impl<'a> FrameDesc<'a> {
             delta_time: 0.0,
             particle_batches: &[],
             particles: &[],
+            trail_batches: &[],
+            trail_strips: &[],
+            trail_points: &[],
             reflection_probes: &[],
+            time: 0.0,
+            decals: &[],
             irradiance_volumes: &[],
             area_lights: &[],
         }

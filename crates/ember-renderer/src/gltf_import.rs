@@ -22,6 +22,7 @@ use crate::error::RenderError;
 use crate::frame::{AlphaMode, UvTransform};
 use crate::image_data::{Rgba8Image, decode_base64, decode_rgba8_limited};
 use crate::mesh::{MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
+use crate::mesh_process::{MeshProcessing, process_scene};
 
 /// Upper bound (1 GiB) on the memory a single import may allocate: external/data-URI buffers, decoded
 /// textures and mesh data together. Imports that would exceed it fail with
@@ -121,6 +122,11 @@ pub struct GltfTexture {
     pub image: Rgba8Image,
     /// `true` for color data (base color, emissive), `false` for linear data.
     pub srgb: bool,
+    /// The external image file this texture was decoded from, as passed to the loader (the
+    /// document's URI, percent-decoded, relative to the model), so the host can apply that
+    /// image's own import settings; `None` for images embedded in a buffer or a `data:`
+    /// URI.
+    pub uri: Option<String>,
 }
 
 /// One triangle-list primitive.
@@ -235,18 +241,23 @@ pub struct GltfScene {
     pub warnings: Vec<String>,
 }
 
-/// What [`parse_gltf_with_options`] decodes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What [`parse_gltf_with_options`] decodes and how it processes the geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParseOptions {
     /// Decode texture images. CPU-only consumers (node structure, animation clips) skip
     /// this, the most expensive part of an import; materials then reference no textures.
     pub decode_textures: bool,
+    /// Normals, tangents, optimisation and generated levels of detail (see
+    /// [`crate::mesh_process`]). Generated LOD nodes are appended after the document's
+    /// nodes, so node indices of the file stay valid.
+    pub processing: MeshProcessing,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
             decode_textures: true,
+            processing: MeshProcessing::default(),
         }
     }
 }
@@ -316,9 +327,16 @@ pub(crate) fn parse_gltf_with_budget(
             return Ok(Some(slot));
         }
         let decoded = load_image(&image, &buffers, loader, &mut budget)?;
+        let uri = match image.source() {
+            gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:") => {
+                Some(percent_decode(uri))
+            }
+            _ => None,
+        };
         textures.push(GltfTexture {
             image: decoded,
             srgb,
+            uri,
         });
         texture_slots.insert(key, textures.len() - 1);
         Ok(Some(textures.len() - 1))
@@ -411,7 +429,7 @@ pub(crate) fn parse_gltf_with_budget(
     let mut nodes = read_nodes(document)?;
     let mut warnings = Vec::new();
     resolve_skins_and_weights(document, &mut nodes, &meshes, &skins, &mut warnings);
-    Ok(GltfScene {
+    let mut scene = GltfScene {
         nodes,
         meshes,
         materials,
@@ -419,7 +437,9 @@ pub(crate) fn parse_gltf_with_budget(
         skins,
         animations,
         warnings,
-    })
+    };
+    process_scene(&mut scene, &options.processing);
+    Ok(scene)
 }
 
 /// Builds a [`UvTransform`] from `KHR_texture_transform` values, replacing non-finite
@@ -1560,6 +1580,7 @@ mod tests {
         let json = sample_scene().to_gltf_data_uri().unwrap();
         let scene = parse_gltf(&json, &no_loader).unwrap();
         assert_eq!(scene.textures.len(), 3);
+        assert!(scene.textures.iter().all(|t| t.uri.is_none()), "embedded");
     }
 
     #[test]
@@ -2164,6 +2185,7 @@ mod tests {
             &no_loader,
             ParseOptions {
                 decode_textures: false,
+                ..ParseOptions::default()
             },
         )
         .unwrap();

@@ -1,0 +1,207 @@
+//! References from materials to custom material shaders, and their parameter values.
+//!
+//! A [`crate::Material`] may name a shader in [`crate::Material::shader`]: either one of the
+//! engine's built-in presets (`builtin:dissolve`) or a `.wgsl` file of the project. The
+//! shader itself is compiled and validated by the renderer (it is untrusted code); this
+//! module only validates what scenes, material assets, the editor and scripts store, so a
+//! hostile scene cannot name a file outside the project or grow the parameter table without
+//! bound.
+
+use std::collections::BTreeMap;
+
+use glam::Vec4;
+
+use crate::assets::normalize_path;
+
+/// Prefix of references to the engine's built-in shaders (`builtin:<id>`).
+pub const BUILTIN_PREFIX: &str = "builtin:";
+/// File extension of custom shader files.
+pub const SHADER_EXTENSION: &str = ".wgsl";
+/// Most parameter values a material stores (a shader has at most 16 numbers, so 16
+/// parameters cover every shader).
+pub const MAX_SHADER_PARAMS: usize = 16;
+/// Longest parameter name stored.
+pub const MAX_PARAM_NAME: usize = 32;
+/// Parameter values are clamped to `±PARAM_LIMIT` (the renderer's limit).
+pub const PARAM_LIMIT: f32 = 1.0e6;
+
+/// What a material's `shader` field names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ShaderRef {
+    /// A built-in preset by id (`builtin:wind` → `"wind"`).
+    Builtin(String),
+    /// A normalized project path of a `.wgsl` file.
+    Asset(String),
+}
+
+impl ShaderRef {
+    /// The reference as materials store it.
+    pub fn to_reference(&self) -> String {
+        match self {
+            Self::Builtin(id) => format!("{BUILTIN_PREFIX}{id}"),
+            Self::Asset(path) => path.clone(),
+        }
+    }
+}
+
+/// Why a shader reference or parameter is rejected.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ShaderRefError {
+    /// Not `builtin:<id>` with a lowercase id, nor a project path ending in `.wgsl`.
+    #[error(
+        "`{0}` is not a shader reference (expected `builtin:<name>` or a project path ending in .wgsl)"
+    )]
+    BadReference(String),
+    /// A parameter name that no shader can declare.
+    #[error("`{0}` is not a shader parameter name (letters, digits and `_`, at most 32)")]
+    BadParamName(String),
+    /// The material already has [`MAX_SHADER_PARAMS`] parameters.
+    #[error("a material stores at most {MAX_SHADER_PARAMS} shader parameters")]
+    TooManyParams,
+}
+
+/// Parses and validates a material's shader reference.
+///
+/// # Errors
+///
+/// [`ShaderRefError::BadReference`] for anything else than `builtin:<id>` (lowercase
+/// letters, digits, `_`) or a valid project path ending in `.wgsl`.
+pub fn parse_shader_ref(reference: &str) -> Result<ShaderRef, ShaderRefError> {
+    let bad = || ShaderRefError::BadReference(reference.to_string());
+    if let Some(id) = reference.strip_prefix(BUILTIN_PREFIX) {
+        let valid = !id.is_empty()
+            && id.len() <= MAX_PARAM_NAME
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        return if valid {
+            Ok(ShaderRef::Builtin(id.to_string()))
+        } else {
+            Err(bad())
+        };
+    }
+    let path = normalize_path(reference).map_err(|_| bad())?;
+    let file = path.rsplit('/').next().unwrap_or("");
+    if !file.to_ascii_lowercase().ends_with(SHADER_EXTENSION)
+        || file.len() <= SHADER_EXTENSION.len()
+    {
+        return Err(bad());
+    }
+    Ok(ShaderRef::Asset(path))
+}
+
+/// Whether `name` can be a shader parameter (an identifier of at most
+/// [`MAX_PARAM_NAME`] bytes).
+pub fn valid_param_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.len() <= MAX_PARAM_NAME
+}
+
+/// A parameter value as stored: non-finite components become 0, the rest is clamped to
+/// `±PARAM_LIMIT`.
+pub fn sanitize_value(v: Vec4) -> Vec4 {
+    Vec4::from_array(v.to_array().map(|x| {
+        if x.is_finite() {
+            x.clamp(-PARAM_LIMIT, PARAM_LIMIT)
+        } else {
+            0.0
+        }
+    }))
+}
+
+/// Sets one parameter of a material's table, validating the name and the table size.
+///
+/// # Errors
+///
+/// [`ShaderRefError::BadParamName`] or [`ShaderRefError::TooManyParams`].
+pub fn set_param(
+    params: &mut BTreeMap<String, Vec4>,
+    name: &str,
+    value: Vec4,
+) -> Result<(), ShaderRefError> {
+    if !valid_param_name(name) {
+        return Err(ShaderRefError::BadParamName(name.to_string()));
+    }
+    if !params.contains_key(name) && params.len() >= MAX_SHADER_PARAMS {
+        return Err(ShaderRefError::TooManyParams);
+    }
+    params.insert(name.to_string(), sanitize_value(value));
+    Ok(())
+}
+
+/// Cleans a parameter table read from a file: invalid names and entries beyond
+/// [`MAX_SHADER_PARAMS`] are dropped, values sanitized.
+pub fn sanitize_params(params: &mut BTreeMap<String, Vec4>) {
+    params.retain(|name, _| valid_param_name(name));
+    while params.len() > MAX_SHADER_PARAMS {
+        params.pop_last();
+    }
+    for v in params.values_mut() {
+        *v = sanitize_value(*v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_parse_and_reject_escapes() {
+        assert_eq!(
+            parse_shader_ref("builtin:wind"),
+            Ok(ShaderRef::Builtin("wind".into()))
+        );
+        assert_eq!(
+            parse_shader_ref("shaders/./water.wgsl"),
+            Ok(ShaderRef::Asset("shaders/water.wgsl".into()))
+        );
+        for bad in [
+            "",
+            "builtin:",
+            "builtin:Wind",
+            "builtin:../x",
+            "../outside.wgsl",
+            "/etc/passwd.wgsl",
+            "shaders/water.txt",
+            ".wgsl",
+            "shaders/.wgsl",
+        ] {
+            assert!(parse_shader_ref(bad).is_err(), "{bad} must be rejected");
+        }
+        assert_eq!(
+            ShaderRef::Builtin("ramp".into()).to_reference(),
+            "builtin:ramp"
+        );
+    }
+
+    #[test]
+    fn params_are_validated_and_bounded() {
+        let mut params = BTreeMap::new();
+        set_param(&mut params, "amount", Vec4::new(f32::NAN, 2e9, -1.0, 0.5)).unwrap();
+        assert_eq!(params["amount"], Vec4::new(0.0, PARAM_LIMIT, -1.0, 0.5));
+        assert!(set_param(&mut params, "1bad", Vec4::ZERO).is_err());
+        assert!(set_param(&mut params, "with space", Vec4::ZERO).is_err());
+        assert!(set_param(&mut params, &"x".repeat(33), Vec4::ZERO).is_err());
+        for i in 0..MAX_SHADER_PARAMS - 1 {
+            set_param(&mut params, &format!("p{i}"), Vec4::ONE).unwrap();
+        }
+        assert_eq!(
+            set_param(&mut params, "one_more", Vec4::ONE),
+            Err(ShaderRefError::TooManyParams)
+        );
+        // Updating an existing entry still works when the table is full.
+        set_param(&mut params, "amount", Vec4::ONE).unwrap();
+
+        let mut loaded: BTreeMap<String, Vec4> = (0..40)
+            .map(|i| (format!("p{i:02}"), Vec4::splat(f32::INFINITY)))
+            .collect();
+        loaded.insert("bad name".into(), Vec4::ONE);
+        sanitize_params(&mut loaded);
+        assert_eq!(loaded.len(), MAX_SHADER_PARAMS);
+        assert!(loaded.values().all(|v| *v == Vec4::ZERO));
+    }
+}

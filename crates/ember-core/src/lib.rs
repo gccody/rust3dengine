@@ -38,8 +38,14 @@
 //! * [`particles`] — the particle emitter component (simulated by the runtime,
 //!   drawn as billboards by the renderer).
 //! * [`lod`] — the level-of-detail component and its selection rule.
+//! * [`import_settings`] — per-asset `.import.ron` settings of textures (colour
+//!   space, size, mipmaps) and models (placement, normals, tangents, optimisation,
+//!   generated levels of detail and colliders).
 //! * [`render_features`] — stylised shading, depth of field, reflection probes,
 //!   post-process volumes and color grading presets/profiles.
+//! * [`decal`] — projected box decals.
+//! * [`material_shader`] — references to custom material shaders and their
+//!   parameter values.
 //! * [`lighting`] — baked irradiance volumes, area lights, volumetric fog and
 //!   screen-space reflection settings.
 
@@ -51,15 +57,18 @@ pub mod audio;
 pub mod blockout;
 pub mod compact;
 pub mod components;
+pub mod decal;
 pub mod finite;
 pub mod fsutil;
 pub mod hierarchy;
 pub mod id;
+pub mod import_settings;
 pub mod input;
 pub mod input_labels;
 pub mod lighting;
 pub mod lod;
 pub mod lookdev;
+pub mod material_shader;
 pub mod navigation;
 pub mod pak;
 pub mod particle_presets;
@@ -81,6 +90,7 @@ pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
 pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, AudioRolloff};
 pub use blockout::{BLOCKOUT_PART_TAG, Blockout, BlockoutShape};
 pub use components::*;
+pub use decal::Decal;
 pub use hierarchy::SiblingOrder;
 pub use id::EntityId;
 pub use lod::{Lod, LodChoice, LodLevel};
@@ -90,8 +100,9 @@ pub use navigation::{
 };
 pub use particle_presets::EffectPreset;
 pub use particles::{
-    EmitterShape, Flipbook, FloatRange, ParticleBlend, ParticleBurst, ParticleCurve,
-    ParticleEmitter, ParticleGradient, SimulationSpace,
+    CurveInterpolation, EmitterShape, Flipbook, FloatRange, MeshParticleAlign, ParticleBlend,
+    ParticleBurst, ParticleCurve, ParticleEmitter, ParticleGradient, ParticleMesh, ParticleTrails,
+    SimulationSpace, TrailMode, TrailTextureMode,
 };
 pub use persistent::Persistent;
 pub use physics::{

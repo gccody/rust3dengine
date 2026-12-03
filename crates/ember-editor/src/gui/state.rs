@@ -612,6 +612,8 @@ pub struct UiState {
     pub previews: super::previews::Previews,
     /// The material asset the inspector shows instead of the entity selection.
     pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
+    /// The image, HDRI or LUT the inspector shows instead of the entity selection.
+    pub texture_asset: Option<super::texture_ui::TextureAssetView>,
 }
 
 /// Console filters.
@@ -769,11 +771,21 @@ impl Default for UiState {
             export_zip: None,
             previews: Default::default(),
             material_asset: None,
+            texture_asset: None,
         }
     }
 }
 
 impl UiState {
+    /// An entity was clicked in the hierarchy or the viewport. An image opened from the
+    /// Assets panel gives way to the entity inspector, also when the clicked entity was
+    /// already selected and the selection did not change.
+    pub fn entity_clicked(&mut self) {
+        if let Some(view) = &mut self.texture_asset {
+            view.dismiss();
+        }
+    }
+
     /// Shows a status bar message.
     pub fn status(&mut self, msg: impl Into<String>) {
         self.status = Some((msg.into(), false, Instant::now()));

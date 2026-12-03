@@ -4,11 +4,13 @@
 //!
 //! Particles get their own pass after the forward pass, after the opaque scene, the sky
 //! and alpha-blended meshes, depth tested without writing depth. Soft particles (the fade
-//! near intersecting geometry) sample the single-sample scene depth in the same pass: with
-//! MSAA the pass draws into the multisampled color and depth (so silhouettes in front of
-//! particles and hard intersections stay anti-aliased) and the fade reads each pixel's
-//! farthest sample of the multisampled depth; the depth attachment is bound read-only,
-//! which lets the pass sample it too.
+//! near intersecting geometry) sample a copy of the scene depth: with MSAA the pass draws
+//! into the multisampled color and depth (so silhouettes in front of particles and hard
+//! intersections stay anti-aliased) and the fade reads each pixel's farthest sample, which a
+//! small fullscreen pass copies into an `R32Float` image right before the particle pass
+//! ([`crate::targets::ParticleDepth`]). The pass never samples the depth attachment it
+//! tests against: wgpu stores read-only depth attachments, which Vulkan's synchronisation
+//! validation reports as a hazard against the sampled reads.
 //! Bright additive particles feed bloom and eye adaptation like emissive surfaces. The
 //! shader module is
 //! `common.wgsl + mesh.wgsl + particles.wgsl`, which lets particles reuse the view uniforms
@@ -19,11 +21,16 @@
 //! draws particles, so
 //! scenes without particles never pay for them. All per-frame storage is reused, so a
 //! steady particle count does not allocate.
+//!
+//! Trails and ribbons (`super::trails`) are part of the same pass and module: their draws
+//! are interleaved with the billboard draws back to front by their batch centres, so a
+//! trail behind a smoke puff is covered by it and one in front is not.
 
 use std::collections::HashMap;
 
 use glam::Vec3;
 
+use super::trails::{GpuTrailVertex, TRAIL_ATTRIBUTES, TrailInput, TrailRenderer, ViewInfo};
 use super::{GrowBuffer, Renderer};
 use crate::context::GpuContext;
 use crate::frame::{FrameDesc, TextureHandle};
@@ -34,6 +41,7 @@ use crate::particles::{
     MAX_PARTICLE_INSTANCES, ParticleBatch, ParticleBlendMode, ParticleInstance, flipbook_rect,
     is_drawable, sort_back_to_front,
 };
+use crate::targets::ParticleDepth;
 
 /// Cached texture bind groups before the cache starts over.
 const MAX_TEXTURE_GROUPS: usize = 256;
@@ -74,38 +82,70 @@ pub(super) struct ParticleDraw {
     depth: f32,
 }
 
-/// Scene depth access of the single-sample particle pipelines.
-const SCENE_DEPTH_SINGLE: &str = "
-@group(3) @binding(1) var t_scene_depth: texture_depth_2d;
+/// Scene depth access of the particle pipelines: the `R32Float` copy of
+/// [`crate::targets::ParticleDepth`].
+const SCENE_DEPTH: &str = "
+@group(3) @binding(1) var t_scene_depth: texture_2d<f32>;
 fn scene_depth(px: vec2<i32>) -> f32 {
-    return textureLoad(t_scene_depth, px, 0);
+    return textureLoad(t_scene_depth, px, 0).r;
 }
 ";
 
-/// Scene depth access of the MSAA particle pipelines: the farthest sample of the pixel
-/// (reversed Z: the smallest value). The hardware depth test already hides the particle
-/// per sample behind a silhouette, so the soft fade must not also fade it out over the
-/// whole edge pixel because the nearest sample is the occluder.
-const SCENE_DEPTH_MSAA: &str = "
-@group(3) @binding(1) var t_scene_depth: texture_depth_multisampled_2d;
-fn scene_depth(px: vec2<i32>) -> f32 {
-    var d = textureLoad(t_scene_depth, px, 0);
-    for (var s = 1; s < i32(textureNumSamples(t_scene_depth)); s++) {
-        d = min(d, textureLoad(t_scene_depth, px, s));
+/// Fragment shader of the depth copy (after `fullscreen.wgsl` and a source prelude).
+const DEPTH_COPY: &str = "
+@fragment
+fn fs_particle_depth(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(source_depth(vec2<i32>(position.xy)), 0.0, 0.0, 1.0);
+}
+";
+
+/// Depth copy source without MSAA.
+const DEPTH_SOURCE_SINGLE: &str = "
+@group(0) @binding(1) var t_source_depth: texture_depth_2d;
+fn source_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(t_source_depth, px, 0);
+}
+";
+
+/// Depth copy source with MSAA: the farthest sample of the pixel (reversed Z: the smallest
+/// value). The hardware depth test already hides the particle per sample behind a
+/// silhouette, so the soft fade must not also fade it out over the whole edge pixel because
+/// the nearest sample is the occluder.
+const DEPTH_SOURCE_MSAA: &str = "
+@group(0) @binding(1) var t_source_depth: texture_depth_multisampled_2d;
+fn source_depth(px: vec2<i32>) -> f32 {
+    var d = textureLoad(t_source_depth, px, 0);
+    for (var s = 1; s < i32(textureNumSamples(t_source_depth)); s++) {
+        d = min(d, textureLoad(t_source_depth, px, s));
     }
     return d;
 }
 ";
+
+/// What a particle-pass pipeline draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DrawKind {
+    /// Instanced camera-facing billboards.
+    Billboard,
+    /// Indexed trail strips.
+    Trail,
+}
 
 /// GPU state and reusable storage of the particle pass.
 #[derive(Debug)]
 pub(super) struct ParticleRenderer {
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Shader modules and pipeline layouts, single-sample (`false`) and MSAA (`true`).
-    modules: HashMap<bool, wgpu::ShaderModule>,
-    layouts: HashMap<bool, wgpu::PipelineLayout>,
-    pipelines: HashMap<(ParticleBlendMode, u32), wgpu::RenderPipeline>,
+    /// Group 3 of the particle pipelines: the scene depth copy.
+    scene_layout: wgpu::BindGroupLayout,
+    /// The particle shader module and pipeline layout.
+    module: Option<wgpu::ShaderModule>,
+    layout: Option<wgpu::PipelineLayout>,
+    /// Depth copy pipelines, single-sample source (`false`) and MSAA source (`true`).
+    depth_copies: HashMap<bool, wgpu::RenderPipeline>,
+    pipelines: HashMap<(DrawKind, ParticleBlendMode, u32), wgpu::RenderPipeline>,
+    /// Trails and ribbons of this frame.
+    trails: TrailRenderer,
     groups: HashMap<Option<TextureHandle>, wgpu::BindGroup>,
     buffer: GrowBuffer,
     gpu: Vec<GpuParticle>,
@@ -138,8 +178,13 @@ impl ParticleRenderer {
         Self {
             texture_layout,
             sampler,
-            modules: HashMap::new(),
-            layouts: HashMap::new(),
+            scene_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle scene depth layout"),
+                entries: &[float_texture(1, fs, false)],
+            }),
+            module: None,
+            layout: None,
+            depth_copies: HashMap::new(),
             pipelines: HashMap::new(),
             samples: 1,
             groups: HashMap::new(),
@@ -153,12 +198,14 @@ impl ParticleRenderer {
             order: Vec::new(),
             draws: Vec::new(),
             warned_budget: false,
+            trails: TrailRenderer::new(device),
         }
     }
 
-    /// Forgets the bind group of a destroyed texture.
+    /// Forgets the bind groups of a destroyed texture.
     pub(super) fn forget_texture(&mut self, texture: TextureHandle) {
         self.groups.remove(&Some(texture));
+        self.trails.forget_texture(texture);
     }
 
     /// Fills this frame's instances and draws (see [`build_into`]).
@@ -185,44 +232,101 @@ impl ParticleRenderer {
         );
     }
 
-    /// Creates the shader module, layout and the pipeline of `blend` at `samples`. `groups`
-    /// are the view, lighting and scene depth layouts (the multisampled depth layout with
-    /// MSAA).
+    /// Creates the depth copy pipeline reading the scene depth through `source_layout`
+    /// (multisampled when `msaa`).
+    fn ensure_depth_copy(
+        &mut self,
+        device: &wgpu::Device,
+        source_layout: &wgpu::BindGroupLayout,
+        msaa: bool,
+    ) {
+        self.depth_copies.entry(msaa).or_insert_with(|| {
+            let module = gpu_util::shader(
+                device,
+                "particle depth copy",
+                &[
+                    src::FULLSCREEN,
+                    if msaa {
+                        DEPTH_SOURCE_MSAA
+                    } else {
+                        DEPTH_SOURCE_SINGLE
+                    },
+                    DEPTH_COPY,
+                ],
+            );
+            gpu_util::fullscreen_pipeline(
+                device,
+                &gpu_util::FullscreenPipeline {
+                    label: "particle depth copy pipeline",
+                    layout: &gpu_util::layout(device, "particle depth copy pl", &[source_layout]),
+                    module: &module,
+                    fragment: "fs_particle_depth",
+                    format: ParticleDepth::FORMAT,
+                    blend: None,
+                    depth: None,
+                    samples: 1,
+                    constants: &[],
+                },
+            )
+        });
+    }
+
+    /// The depth copy pipeline for a single-sample (`false`) or MSAA (`true`) scene depth.
+    pub(super) fn depth_copy(&self, msaa: bool) -> Option<&wgpu::RenderPipeline> {
+        self.depth_copies.get(&msaa)
+    }
+
+    /// Creates the shader module, layout and the pipeline of `kind` and `blend` at
+    /// `samples`. `groups` are the view and lighting layouts.
     fn ensure_pipeline(
         &mut self,
         device: &wgpu::Device,
-        groups: [&wgpu::BindGroupLayout; 3],
+        groups: [&wgpu::BindGroupLayout; 2],
+        kind: DrawKind,
         blend: ParticleBlendMode,
         samples: u32,
     ) {
-        if self.pipelines.contains_key(&(blend, samples)) {
+        if self.pipelines.contains_key(&(kind, blend, samples)) {
             return;
         }
-        let msaa = samples > 1;
-        let module = self.modules.entry(msaa).or_insert_with(|| {
-            let mut parts = src::LIT.to_vec();
-            parts.push(if msaa {
-                SCENE_DEPTH_MSAA
-            } else {
-                SCENE_DEPTH_SINGLE
-            });
-            parts.push(src::PARTICLES);
-            gpu_util::shader(device, "particle shader", &parts)
+        let module = self.module.get_or_insert_with(|| {
+            gpu_util::shader(
+                device,
+                "particle shader",
+                &[
+                    // The mesh module brings the lighting functions of lit particles.
+                    &crate::custom_shader::builtin_mesh_source(),
+                    SCENE_DEPTH,
+                    src::PARTICLES,
+                    src::TRAILS,
+                ],
+            )
         });
-        let layout = self.layouts.entry(msaa).or_insert_with(|| {
+        let layout = self.layout.get_or_insert_with(|| {
             gpu_util::layout(
                 device,
                 "particle pl",
-                &[groups[0], &self.texture_layout, groups[1], groups[2]],
+                &[
+                    groups[0],
+                    &self.texture_layout,
+                    groups[1],
+                    &self.scene_layout,
+                ],
             )
         });
         let (entry, blend_state) = match blend {
             ParticleBlendMode::Alpha => (
-                "fs_particle_alpha",
+                match kind {
+                    DrawKind::Billboard => "fs_particle_alpha",
+                    DrawKind::Trail => "fs_trail_alpha",
+                },
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             ),
             ParticleBlendMode::Additive => (
-                "fs_particle_add",
+                match kind {
+                    DrawKind::Billboard => "fs_particle_add",
+                    DrawKind::Trail => "fs_trail_add",
+                },
                 wgpu::BlendState {
                     color: wgpu::BlendComponent {
                         src_factor: wgpu::BlendFactor::One,
@@ -237,17 +341,33 @@ impl ParticleRenderer {
                 },
             ),
         };
-        let buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: size_of::<GpuParticle>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &PARTICLE_ATTRIBUTES,
-        })];
+        let (vertex_entry, buffers) = match kind {
+            DrawKind::Billboard => (
+                "vs_particle",
+                [Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<GpuParticle>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &PARTICLE_ATTRIBUTES,
+                })],
+            ),
+            DrawKind::Trail => (
+                "vs_trail",
+                [Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<GpuTrailVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &TRAIL_ATTRIBUTES,
+                })],
+            ),
+        };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("particle pipeline"),
+            label: Some(match kind {
+                DrawKind::Billboard => "particle pipeline",
+                DrawKind::Trail => "trail pipeline",
+            }),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module,
-                entry_point: Some("vs_particle"),
+                entry_point: Some(vertex_entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &buffers,
             },
@@ -280,7 +400,7 @@ impl ParticleRenderer {
             multiview_mask: None,
             cache: None,
         });
-        self.pipelines.insert((blend, samples), pipeline);
+        self.pipelines.insert((kind, blend, samples), pipeline);
     }
 }
 
@@ -410,41 +530,115 @@ impl Renderer {
         samples: u32,
         enabled: bool,
     ) {
-        if !enabled || frame.particle_batches.is_empty() {
-            self.particles.gpu.clear();
-            self.particles.draws.clear();
+        self.particles.gpu.clear();
+        self.particles.draws.clear();
+        self.particles.trails.clear();
+        if !enabled {
             return;
         }
         let textures = &self.textures;
-        self.particles.build(
-            frame.particles,
-            frame.particle_batches,
-            camera,
-            frustum,
-            &|t| textures.get(t.index, t.generation).is_some(),
-        );
-        if self.particles.draws.is_empty() {
+        let valid = |t: TextureHandle| textures.get(t.index, t.generation).is_some();
+        if !frame.particle_batches.is_empty() {
+            self.particles.build(
+                frame.particles,
+                frame.particle_batches,
+                camera,
+                frustum,
+                &valid,
+            );
+        }
+        if !frame.trail_batches.is_empty() {
+            self.particles.trails.build(
+                TrailInput {
+                    batches: frame.trail_batches,
+                    strips: frame.trail_strips,
+                    points: frame.trail_points,
+                },
+                &ViewInfo {
+                    eye: camera.0,
+                    forward: camera.1,
+                    perspective: frame.camera.ortho_half_height.is_none(),
+                    frustum,
+                },
+                &valid,
+            );
+        }
+        if self.particles.draws.is_empty() && self.particles.trails.draws.is_empty() {
             return;
         }
         self.particles.samples = samples;
         let device = &ctx.device;
-        let layouts = [
-            &self.pipelines.view_layout,
-            &self.pipelines.lighting_layout,
-            if samples > 1 {
+        let layouts = [&self.pipelines.view_layout, &self.pipelines.lighting_layout];
+        let msaa = samples > 1;
+        self.particles.ensure_depth_copy(
+            device,
+            if msaa {
                 &self.pipelines.particle_depth_ms_layout
             } else {
                 &self.pipelines.particle_depth_layout
             },
-        ];
+            msaa,
+        );
+        if let Some(targets) = self.targets.as_mut()
+            && targets.particle_depth.is_none()
+        {
+            targets.particle_depth = Some(ParticleDepth::new(
+                device,
+                &self.particles.scene_layout,
+                (targets.width, targets.height),
+            ));
+        }
         for blend in [ParticleBlendMode::Additive, ParticleBlendMode::Alpha] {
             if self.particles.draws.iter().any(|d| d.blend == blend) {
+                self.particles.ensure_pipeline(
+                    device,
+                    layouts,
+                    DrawKind::Billboard,
+                    blend,
+                    samples,
+                );
+            }
+            if self.particles.trails.draws.iter().any(|d| d.blend == blend) {
                 self.particles
-                    .ensure_pipeline(device, layouts, blend, samples);
+                    .ensure_pipeline(device, layouts, DrawKind::Trail, blend, samples);
             }
         }
         if self.particles.groups.len() > MAX_TEXTURE_GROUPS {
             self.particles.groups.clear();
+        }
+        if self.particles.trails.groups.len() > MAX_TEXTURE_GROUPS {
+            self.particles.trails.groups.clear();
+        }
+        for i in 0..self.particles.trails.draws.len() {
+            let key = self.particles.trails.draws[i].texture;
+            if self.particles.trails.groups.contains_key(&key) {
+                continue;
+            }
+            let view = self.texture_view(key, &self.white);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("trail texture group"),
+                layout: &self.particles.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Sampler(&self.particles.trails.sampler),
+                    },
+                ],
+            });
+            self.particles.trails.groups.insert(key, group);
+        }
+        let trails = &mut self.particles.trails;
+        if !trails.draws.is_empty() {
+            let vertices: &[u8] = bytemuck::cast_slice(&trails.gpu);
+            trails.vertices.ensure(device, vertices.len() as u64);
+            ctx.queue.write_buffer(&trails.vertices.buffer, 0, vertices);
+            let indices: &[u8] = bytemuck::cast_slice(&trails.index_data);
+            trails.indices.ensure(device, indices.len() as u64);
+            ctx.queue.write_buffer(&trails.indices.buffer, 0, indices);
         }
         for i in 0..self.particles.draws.len() {
             let key = self.particles.draws[i].texture;
@@ -468,35 +662,76 @@ impl Renderer {
             });
             self.particles.groups.insert(key, group);
         }
-        let bytes: &[u8] = bytemuck::cast_slice(&self.particles.gpu);
-        self.particles.buffer.ensure(device, bytes.len() as u64);
-        ctx.queue
-            .write_buffer(&self.particles.buffer.buffer, 0, bytes);
+        if !self.particles.gpu.is_empty() {
+            let bytes: &[u8] = bytemuck::cast_slice(&self.particles.gpu);
+            self.particles.buffer.ensure(device, bytes.len() as u64);
+            ctx.queue
+                .write_buffer(&self.particles.buffer.buffer, 0, bytes);
+        }
     }
 
-    /// Whether the last prepared frame has particles to draw.
+    /// Whether the last prepared frame has particles or trails to draw.
     pub(super) fn has_particle_draws(&self) -> bool {
-        !self.particles.draws.is_empty()
+        !self.particles.draws.is_empty() || !self.particles.trails.draws.is_empty()
     }
 
-    /// Records the particle draws (groups 0, 2 and 3 must be bound).
+    /// Records the particle and trail draws, back to front by batch (groups 0, 2 and 3
+    /// must be bound).
     pub(super) fn draw_particles(&self, pass: &mut wgpu::RenderPass<'_>) {
         let p = &self.particles;
-        if p.draws.is_empty() {
-            return;
-        }
-        pass.set_vertex_buffer(0, p.buffer.buffer.slice(..));
-        for d in &p.draws {
-            let (Some(pipeline), Some(group)) = (
-                p.pipelines.get(&(d.blend, p.samples)),
-                p.groups.get(&d.texture),
-            ) else {
-                continue;
+        let t = &p.trails;
+        let (mut i, mut j) = (0, 0);
+        // Which buffers are bound: none yet, billboards or trails.
+        let mut bound: Option<DrawKind> = None;
+        while i < p.draws.len() || j < t.draws.len() {
+            // Both lists are sorted back to front; take the farther head (billboards first
+            // on ties).
+            let billboard = match (p.draws.get(i), t.draws.get(j)) {
+                (Some(b), Some(tr)) => b.depth >= tr.depth,
+                (Some(_), None) => true,
+                _ => false,
             };
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(1, group, &[]);
-            pass.draw(0..6, d.first..d.first + d.count);
+            if billboard {
+                let d = p.draws[i];
+                i += 1;
+                let (Some(pipeline), Some(group)) = (
+                    p.pipelines.get(&(DrawKind::Billboard, d.blend, p.samples)),
+                    p.groups.get(&d.texture),
+                ) else {
+                    continue;
+                };
+                if bound != Some(DrawKind::Billboard) {
+                    pass.set_vertex_buffer(0, p.buffer.buffer.slice(..));
+                    bound = Some(DrawKind::Billboard);
+                }
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, group, &[]);
+                pass.draw(0..6, d.first..d.first + d.count);
+            } else {
+                let d = t.draws[j];
+                j += 1;
+                let (Some(pipeline), Some(group)) = (
+                    p.pipelines.get(&(DrawKind::Trail, d.blend, p.samples)),
+                    t.groups.get(&d.texture),
+                ) else {
+                    continue;
+                };
+                if bound != Some(DrawKind::Trail) {
+                    pass.set_vertex_buffer(0, t.vertices.buffer.slice(..));
+                    pass.set_index_buffer(t.indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    bound = Some(DrawKind::Trail);
+                }
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, group, &[]);
+                pass.draw_indexed(d.first_index..d.first_index + d.index_count, 0, 0..1);
+            }
         }
+    }
+
+    /// Trail strip vertices drawn by the last frame (two per trail point).
+    #[must_use]
+    pub fn drawn_trail_vertex_count(&self) -> usize {
+        self.particles.trails.gpu.len()
     }
 
     /// Particles drawn by the last frame (after culling and the instance budget).
@@ -519,23 +754,24 @@ mod tests {
     /// added to the lighting group counts here too.
     #[test]
     fn particle_shaders_fit_the_sampled_texture_limit() {
-        let lit = src::LIT.join("\n");
+        let lit = crate::custom_shader::builtin_mesh_source();
         let forward_material = gpu_util::sampled_textures(&lit, &[1]);
         let shared = gpu_util::sampled_textures(&lit, &[0, 2]);
         assert_eq!(
             shared + forward_material,
             gpu_util::FORWARD_SAMPLED_TEXTURES
         );
-        for depth in [SCENE_DEPTH_SINGLE, SCENE_DEPTH_MSAA] {
-            let own = gpu_util::sampled_textures(&format!("{depth}\n{}", src::PARTICLES), &[1, 3]);
-            assert_eq!(own, 2, "the particle texture and the scene depth");
-            let total = shared + own;
-            assert_eq!(
-                total,
-                gpu_util::FORWARD_SAMPLED_TEXTURES - forward_material + 2
-            );
-            assert!(total <= gpu_util::MAX_SAMPLED_TEXTURES, "{total}");
-        }
+        let own = gpu_util::sampled_textures(
+            &format!("{SCENE_DEPTH}\n{}\n{}", src::PARTICLES, src::TRAILS),
+            &[1, 3],
+        );
+        assert_eq!(own, 2, "the particle texture and the scene depth copy");
+        let total = shared + own;
+        assert_eq!(
+            total,
+            gpu_util::FORWARD_SAMPLED_TEXTURES - forward_material + 2
+        );
+        assert!(total <= gpu_util::MAX_SAMPLED_TEXTURES, "{total}");
     }
 
     fn frustum() -> Frustum {

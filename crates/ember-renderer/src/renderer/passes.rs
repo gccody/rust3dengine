@@ -138,8 +138,13 @@ impl Renderer {
         );
         let collect_casters = sun_shadows || !local.views.is_empty();
 
+        let block = self.wait_for_shaders || self.capturing;
+        self.prepare_custom_shaders(device, frame, samples, block);
+        if self.prepare_decals(device, &ctx.queue, frame.decals, size) {
+            self.lighting_group = None;
+        }
         let (main_batches, transparent_batches, outline_batches) =
-            self.collect_draws(device, frame, &view, collect_casters, scratch);
+            self.collect_draws(device, frame, &view, collect_casters, samples, scratch);
         self.pipelines.ensure_mesh(device, false, samples);
         if scratch.any_deformed {
             self.pipelines.ensure_mesh(device, true, samples);
@@ -230,7 +235,7 @@ impl Renderer {
         self.ensure_shadow_atlas(device, atlas_size);
 
         self.upload_draws(ctx, scratch);
-        self.upload_views(ctx, &view, &cascades, &local);
+        self.upload_views(ctx, &view, &cascades, &local, frame.time);
         self.upload_lights(
             ctx,
             frame,
@@ -402,6 +407,7 @@ impl Renderer {
         frame: &FrameDesc<'_>,
         view: &FrameCamera,
         collect_casters: bool,
+        samples: u32,
         scratch: &mut Scratch,
     ) -> (Vec<Batch>, Vec<Batch>, Vec<Batch>) {
         scratch.draws.clear();
@@ -456,7 +462,16 @@ impl Renderer {
                 _ => (aabb, false),
             };
             scratch.any_deformed |= deformed;
-            let world = local.transformed(&item.transform);
+            let (shader, padding) =
+                self.custom_shader_key(item.material.custom.as_ref(), deformed, samples);
+            let mut world = local.transformed(&item.transform);
+            if padding > 0.0 {
+                // A vertex hook moves vertices up to `padding` world units.
+                world = Aabb {
+                    min: world.min - Vec3::splat(padding),
+                    max: world.max + Vec3::splat(padding),
+                };
+            }
             let draw_index = scratch.draws.len() as u32;
             scratch.draws.push(gpu_draw);
             let key = item.material.material_key();
@@ -482,6 +497,7 @@ impl Renderer {
                 mirrored: model_mirrored != (joint_signs.1 && !joint_signs.0),
                 masked,
                 deformed,
+                shader,
                 material,
                 mesh: item.mesh.index as usize,
                 draw: draw_index,
@@ -514,11 +530,12 @@ impl Renderer {
             }
             // Blended surfaces cast no shadow; masked ones cast cut-out shadows.
             if collect_casters && item.cast_shadows && !blend {
-                // Shadow batches ignore culling mode; only masked casters need the material.
+                // Shadow batches ignore culling mode; only masked and custom-shaded casters
+                // need the material.
                 let caster = SortItem {
                     double_sided: false,
                     mirrored: false,
-                    material: if masked { material } else { 0 },
+                    material: if masked || shader != 0 { material } else { 0 },
                     ..sort
                 };
                 scratch.casters.push((caster, world));
@@ -726,6 +743,7 @@ impl Renderer {
         view: &FrameCamera,
         cascades: &[Cascade],
         local: &LocalLightPlan,
+        time: f32,
     ) {
         let main_view = ViewUniform::new(
             view.view,
@@ -734,7 +752,8 @@ impl Renderer {
             view.ortho_half_height.is_some(),
             view.width,
             view.height,
-        );
+        )
+        .with_time(time);
         ctx.queue
             .write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&main_view));
         let slots = cascades
@@ -752,7 +771,7 @@ impl Renderer {
             ctx.queue.write_buffer(
                 &self.view_buffer,
                 self.view_stride * slot,
-                bytemuck::bytes_of(&ViewUniform::from_view_proj(view_proj)),
+                bytemuck::bytes_of(&ViewUniform::from_view_proj(view_proj).with_time(time)),
             );
         }
     }
@@ -1067,6 +1086,7 @@ impl Renderer {
         self.encode_shadows(encoder, plan, scratch);
         mark(encoder, 0);
         self.encode_prepass(encoder, plan, scratch, targets);
+        self.encode_decals(encoder);
         mark(encoder, 1);
         self.encode_ssao(encoder, plan, targets);
         mark(encoder, 2);
@@ -1128,17 +1148,33 @@ impl Renderer {
         mark(encoder, 6);
     }
 
-    /// Particle billboards over the resolved HDR image, depth tested against (and fading
-    /// near) the resolved scene depth, which is bound read-only.
+    /// Particle billboards over the resolved HDR image, depth tested against the scene
+    /// depth and fading near a copy of it (see [`crate::targets::ParticleDepth`]).
     fn encode_particles(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets) {
         let lighting_group = self
             .lighting_group
             .as_ref()
             .expect("lighting group created");
+        let (Some(depth_copy), Some(copy)) = (
+            targets.particle_depth.as_ref(),
+            self.particles.depth_copy(targets.msaa.is_some()),
+        ) else {
+            return;
+        };
+        // The soft fade reads a copy of the depth (each pixel's farthest sample with MSAA),
+        // written here, so the particle pass never samples its own depth attachment.
+        fullscreen_pass(
+            encoder,
+            "particle depth copy",
+            &depth_copy.view,
+            Some((copy, &targets.particle_depth_group)),
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
         // With MSAA: into the multisampled color, depth tested per sample against the
         // multisampled depth (so silhouettes in front of particles stay anti-aliased),
-        // resolving the color at the end. The soft fade samples that depth too (each
-        // pixel's farthest sample); the attachment is read-only, which allows it.
+        // resolving the color at the end. The pipelines never write depth; the attachment
+        // is load/store rather than read-only because wgpu stores read-only attachments
+        // anyway, without the write access in its barriers.
         let (color_view, resolve_target, depth_view, store) = match &targets.msaa {
             Some(ms) => (
                 &ms.hdr_view,
@@ -1166,7 +1202,10 @@ impl Renderer {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth_view,
-                depth_ops: None,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
@@ -1175,7 +1214,7 @@ impl Renderer {
         });
         pass.set_bind_group(0, &self.view_group, &[0]);
         pass.set_bind_group(2, lighting_group, &[]);
-        pass.set_bind_group(3, &targets.particle_depth_group, &[]);
+        pass.set_bind_group(3, &depth_copy.group, &[]);
         self.draw_particles(&mut pass);
     }
 
@@ -1186,12 +1225,12 @@ impl Renderer {
         batches: &[Batch],
         scratch: &Scratch,
     ) {
-        let mut current: Option<(bool, bool)> = None;
+        let mut current: Option<(bool, bool, u32)> = None;
         for batch in batches {
-            let Some(set) = self.pipelines.shadow(batch.deformed) else {
+            let Some(set) = self.pipelines.shadow_for(batch.shader, batch.deformed) else {
                 continue;
             };
-            let state = (batch.masked, batch.deformed);
+            let state = (batch.masked, batch.deformed, batch.shader);
             if current != Some(state) {
                 pass.set_pipeline(if batch.masked {
                     &set.shadow_mask
@@ -1200,7 +1239,8 @@ impl Renderer {
                 });
                 current = Some(state);
             }
-            if batch.masked {
+            // Custom shaders read the material in every pass.
+            if batch.masked || batch.shader != 0 {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
             }
             self.draw_batch(pass, batch);
@@ -1285,12 +1325,15 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.view_group, &[0]);
-            let mut current: Option<(bool, bool, usize)> = None;
+            let mut current: Option<(bool, bool, usize, u32)> = None;
             for batch in &plan.main_batches {
-                let Some(set) = self.pipelines.forward(batch.deformed, plan.samples) else {
+                let Some(set) =
+                    self.pipelines
+                        .forward_for(batch.shader, batch.deformed, plan.samples)
+                else {
                     continue;
                 };
-                let state = (batch.masked, batch.deformed, batch.variant());
+                let state = (batch.masked, batch.deformed, batch.variant(), batch.shader);
                 if current != Some(state) {
                     pass.set_pipeline(if batch.masked {
                         &set.prepass_mask[batch.variant()]
@@ -1299,7 +1342,7 @@ impl Renderer {
                     });
                     current = Some(state);
                 }
-                if batch.masked {
+                if batch.masked || batch.shader != 0 {
                     pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 }
                 self.draw_batch(&mut pass, batch);
@@ -1471,15 +1514,19 @@ impl Renderer {
             }
             return;
         }
-        let mut current_pipeline: Option<(bool, usize)> = None;
+        let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
         for batch in &plan.main_batches {
-            let Some(set) = self.pipelines.forward(batch.deformed, plan.samples) else {
+            let Some(set) = self
+                .pipelines
+                .forward_for(batch.shader, batch.deformed, plan.samples)
+            else {
                 continue;
             };
-            if current_pipeline != Some((batch.deformed, batch.variant())) {
+            let state = (batch.shader, batch.deformed, batch.variant());
+            if current_pipeline != Some(state) {
                 pass.set_pipeline(&set.main[batch.variant()]);
-                current_pipeline = Some((batch.deformed, batch.variant()));
+                current_pipeline = Some(state);
             }
             if current_material != Some(batch.material) {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
@@ -1489,15 +1536,19 @@ impl Renderer {
         }
         // Inverted hulls of outlined materials: back faces only, so the surface itself
         // covers the hull everywhere but at the silhouette.
-        let mut current_pipeline: Option<(bool, bool)> = None;
+        let mut current_pipeline: Option<(u32, bool, bool)> = None;
         let mut current_material: Option<usize> = None;
         for batch in &plan.outline_batches {
-            let Some(set) = self.pipelines.forward(batch.deformed, plan.samples) else {
+            let Some(set) = self
+                .pipelines
+                .forward_for(batch.shader, batch.deformed, plan.samples)
+            else {
                 continue;
             };
-            if current_pipeline != Some((batch.deformed, batch.mirrored)) {
+            let state = (batch.shader, batch.deformed, batch.mirrored);
+            if current_pipeline != Some(state) {
                 pass.set_pipeline(&set.outline[usize::from(batch.mirrored)]);
-                current_pipeline = Some((batch.deformed, batch.mirrored));
+                current_pipeline = Some(state);
             }
             // The outline shader reads only the draw data; the layout still needs group 1.
             if current_material != Some(batch.material) {
@@ -1519,15 +1570,19 @@ impl Renderer {
             pass.set_bind_group(0, &self.view_group, &[0]);
         }
         // Alpha-blended surfaces last, back to front over the opaque scene and the sky.
-        let mut current_pipeline: Option<(bool, usize)> = None;
+        let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
         for batch in &plan.transparent_batches {
-            let Some(set) = self.pipelines.forward(batch.deformed, plan.samples) else {
+            let Some(set) = self
+                .pipelines
+                .forward_for(batch.shader, batch.deformed, plan.samples)
+            else {
                 continue;
             };
-            if current_pipeline != Some((batch.deformed, batch.variant())) {
+            let state = (batch.shader, batch.deformed, batch.variant());
+            if current_pipeline != Some(state) {
                 pass.set_pipeline(&set.blend[batch.variant()]);
-                current_pipeline = Some((batch.deformed, batch.variant()));
+                current_pipeline = Some(state);
             }
             if current_material != Some(batch.material) {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);

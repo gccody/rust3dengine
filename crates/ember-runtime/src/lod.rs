@@ -66,13 +66,20 @@ pub struct LodGroup {
     pub levels: Vec<usize>,
 }
 
-/// Finds the LOD groups of a model: sibling mesh nodes named `<base>_LOD<n>` (a sibling
-/// named exactly `<base>` counts as level 0 when there is no `_LOD0`). Groups need at least
-/// two meshes; duplicates of a level keep the first node.
+/// Finds the LOD groups of a model: sibling mesh nodes named `<base>_LOD<n>` (siblings
+/// named exactly `<base>` count as level 0 when there is no `_LOD0`). Groups need at least
+/// two meshes.
+///
+/// Siblings may share a name (instanced props are often exported as several `Crate`
+/// nodes, each with its own `Crate_LOD1`): the k-th node of every level forms group k, in
+/// document order, which is also the order [`ember_renderer::mesh_process`] generates
+/// levels in. Every mesh node is therefore either drawn on its own, the primary of one
+/// group or a level of one group, never drawn twice.
 #[must_use]
 pub fn lod_groups(nodes: &[ModelNode]) -> Vec<LodGroup> {
-    // (parent, base) → level → node.
-    let mut groups: BTreeMap<(Option<usize>, &str), BTreeMap<u32, usize>> = BTreeMap::new();
+    // (parent, base) → level → nodes of that level in document order.
+    type Levels = BTreeMap<u32, Vec<usize>>;
+    let mut groups: BTreeMap<(Option<usize>, &str), Levels> = BTreeMap::new();
     for (i, node) in nodes.iter().enumerate() {
         if !node.has_mesh {
             continue;
@@ -82,29 +89,41 @@ pub fn lod_groups(nodes: &[ModelNode]) -> Vec<LodGroup> {
                 .entry((node.parent, base))
                 .or_default()
                 .entry(level)
-                .or_insert(i);
+                .or_default()
+                .push(i);
         }
     }
-    // A plain `<base>` sibling is level 0 when no `_LOD0` exists.
+    // Plain `<base>` siblings are level 0 when no `_LOD0` exists.
+    let mut plain: BTreeMap<(Option<usize>, &str), Vec<usize>> = BTreeMap::new();
     for (i, node) in nodes.iter().enumerate() {
-        if node.has_mesh
-            && let Some(levels) = groups.get_mut(&(node.parent, node.name.as_str()))
-        {
-            levels.entry(0).or_insert(i);
+        let key = (node.parent, node.name.as_str());
+        if node.has_mesh && groups.contains_key(&key) {
+            plain.entry(key).or_default().push(i);
         }
     }
-    groups
-        .into_values()
-        .filter(|levels| levels.len() >= 2)
-        .map(|levels| {
-            let mut nodes = levels.into_values();
-            let primary = nodes.next().unwrap_or_default();
-            LodGroup {
-                primary,
-                levels: nodes.collect(),
+    for (key, list) in plain {
+        if let Some(levels) = groups.get_mut(&key) {
+            levels.entry(0).or_insert(list);
+        }
+    }
+    let mut out = Vec::new();
+    for levels in groups.into_values() {
+        let copies = levels.values().map(Vec::len).max().unwrap_or(0);
+        for k in 0..copies {
+            let mut members = levels.values().filter_map(|list| list.get(k).copied());
+            let Some(primary) = members.next() else {
+                continue;
+            };
+            let rest: Vec<usize> = members.collect();
+            if !rest.is_empty() {
+                out.push(LodGroup {
+                    primary,
+                    levels: rest,
+                });
             }
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 /// The [`Lod`] component of a group in the model at `path`: each level gets the default
@@ -151,6 +170,7 @@ mod tests {
             transform: Transform::default(),
             has_mesh,
             skin: None,
+            bounds: None,
         }
     }
 
@@ -274,5 +294,39 @@ mod tests {
         assert_eq!(lod.levels[1].screen_size, 0.25);
         assert_eq!(lod_level_nodes(&groups), BTreeSet::from([2, 3, 5, 10]));
         assert!(lod_groups(&[]).is_empty());
+    }
+
+    /// Same-named siblings pair up in document order: each copy is drawn once, through
+    /// its own group (the generated layout of two `Crate` nodes with two levels).
+    #[test]
+    fn same_named_siblings_form_one_group_each() {
+        let nodes = vec![
+            node("Crate", None, true),
+            node("Crate", None, true),
+            node("Crate_LOD1", None, true),
+            node("Crate_LOD1", None, true),
+            node("Crate_LOD2", None, true),
+            node("Crate_LOD2", None, true),
+            // A third copy without levels stays a plain mesh.
+            node("Crate", None, true),
+        ];
+        let groups = lod_groups(&nodes);
+        assert_eq!(
+            groups,
+            vec![
+                LodGroup {
+                    primary: 0,
+                    levels: vec![2, 4]
+                },
+                LodGroup {
+                    primary: 1,
+                    levels: vec![3, 5]
+                },
+            ]
+        );
+        let levels = lod_level_nodes(&groups);
+        let primaries: BTreeSet<usize> = groups.iter().map(|g| g.primary).collect();
+        assert!(levels.is_disjoint(&primaries));
+        assert!(!levels.contains(&6));
     }
 }

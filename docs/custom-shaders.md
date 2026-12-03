@@ -1,0 +1,139 @@
+# Custom material shaders
+
+Stylised looks need code: a toon ramp, textures projected without UVs, moss painted
+with vertex colours, grass in the wind, an object burning away. A material can name a
+**custom shader**: a short WGSL file with up to three functions that the engine splices
+into its own PBR mesh shader. Your code changes the surface; the engine keeps doing
+everything else (every light, shadows, fog, SSAO, MSAA, skinning, morph targets, the
+depth prepass and the shadow pass), so a displaced vertex also casts a displaced shadow.
+
+## Using a shader
+
+In the inspector, a mesh renderer's material (or a `.material.ron` asset) has a
+**Shader** row. Pick one of the five built-in presets or a `.wgsl` file of the project;
+the parameters the shader declares appear below it as sliders and colour pickers.
+**Edit a copy** writes the preset into `shaders/<name>.wgsl` and switches the material
+to it.
+
+| Preset | Reference | What it does |
+|--------|-----------|--------------|
+| Ramp | `builtin:ramp` | Toon shading: three colour bands per light, shadows in the dark band, optional rim. |
+| Triplanar | `builtin:triplanar` | Projects base colour and normal textures along the world axes: no UVs, no stretching. |
+| Vertex blend | `builtin:vertex_blend` | Paints a second layer (moss, dirt, snow) where the vertex colour's red channel is high, with a noisy edge and optional top coverage. |
+| Wind | `builtin:wind` | Sways vertices with travelling gusts, weighted by height or vertex colour. |
+| Dissolve | `builtin:dissolve` | Burns the surface away along noise with a glowing edge (animate `amount`). |
+
+In scene and material files the material gets two fields:
+
+```ron
+shader: Some("builtin:dissolve"),
+shader_params: { "amount": (0.4, 0.4, 0.4, 0.4), "edge_color": (0.3, 0.8, 1.0, 1.0) },
+```
+
+Scripts switch shaders and animate parameters with `self.shader`,
+`set_shader_param`, `set_shader_vector`, `shader_param` and `shader_vector`
+([scripting-api.md](scripting-api.md#custom-material-shaders)). Over RPC,
+`shader.presets`, `shader.check` and `shader.create` list, compile and copy shaders
+([rpc.md](rpc.md)).
+
+## Writing a shader
+
+A shader file is plain WGSL plus a header of `// @` lines:
+
+```wgsl
+// @description Stripes that scroll along the object's height.
+// @param color: color = 1.0, 0.2, 0.1 Stripe colour
+// @param width: float = 0.25 [0.01, 1] Stripe width
+// @param speed: float = 1.0 [0, 10] Speed
+
+fn surface(input: SurfaceInput, s: Surface) -> Surface {
+    var out = s;
+    let p = input.params;
+    let h = input.position.y - input.origin.y + input.time * p.speed;
+    let stripe = step(fract(h / max(p.width, 0.01) * 0.5), 0.5);
+    out.base_color = mix(s.base_color, p.color, stripe);
+    return out;
+}
+```
+
+### Functions
+
+Define any of these (at least one); other helper functions of your own are allowed.
+
+| Function | Runs | Returns |
+|----------|------|---------|
+| `fn vertex(input: VertexInput) -> vec3<f32>` | per vertex, in every pass | the vertex's new world position |
+| `fn surface(input: SurfaceInput, s: Surface) -> Surface` | per pixel | the material at the pixel (`s` arrives filled from the material's values and textures) |
+| `fn light(input: LightInput, s: Surface) -> vec3<f32>` | per pixel and light | the light reflected towards the camera, replacing the PBR response (`pbr_light(input, s)` is the built-in one) |
+
+The input structs (`VertexInput`, `SurfaceInput`, `Surface`, `LightInput`) are
+documented field by field in `crates/ember-renderer/src/shaders/custom_types.wgsl`. In
+short: world and object positions, normals, tangent, view direction, UVs, vertex colour,
+the entity's origin, the pixel coordinate, `time` (seconds, wraps every 4096 s) and your
+`params`.
+
+Helpers you may call:
+
+| Helper | Use |
+|--------|-----|
+| `sample_material(slot, uv)`, `sample_material_grad(slot, uv, dx, dy)`, `sample_material_level(slot, uv, level)` | Sample the material's own textures. `slot` is `SLOT_BASE_COLOR`, `SLOT_METALLIC_ROUGHNESS`, `SLOT_NORMAL`, `SLOT_OCCLUSION` or `SLOT_EMISSIVE`. In `vertex`, only `sample_material_level` works. |
+| `sample_triplanar(slot, position, normal, scale, sharpness)` | Triplanar projection of a material texture. |
+| `tangent_to_world(input, n)` | A tangent-space normal (e.g. from a normal map) in world space. |
+| `pbr_light(input, s)` | The engine's PBR light response (inside `light`). |
+| `hash13`, `noise3`, `fbm3` | Stable pseudo-random values, value noise and four-octave noise. |
+| `luminance`, `remap`, `ramp3`, `triplanar_weights` | Small colour and math helpers. |
+
+### Header
+
+| Line | Meaning |
+|------|---------|
+| `// @param name: kind = default [min, max] Label` | A parameter, read as `input.params.name`. Kinds: `float`, `vec2`, `vec3`, `vec4`, `color` (RGB picker, a `vec3`), `color4`. The range (floats only) sets the slider; the label is what the inspector shows. Up to 16 numbers in total. |
+| `// @bounds 2.5` | How far (metres) `vertex` may move a vertex. Culling grows the object's bounds by this much, so swaying geometry is not culled at the screen edge. |
+| `// @alpha_clip` | `surface`'s alpha cuts holes even into opaque materials (dissolve, cut-outs), in the shadow pass too. |
+| `// @description text` | Shown in the shader picker. |
+
+## Safety rules
+
+Shader files come from projects and downloads, so the engine treats them as untrusted.
+A bad shader never crashes the editor or the game and never loses the GPU device:
+
+* Compiling runs on a worker thread with a 64 MiB stack, never on the editor's or the
+  game's main thread.
+* A token pre-scan runs before the WGSL parser: at most **256 operators per statement**
+  (split long formulas with `let` steps), brackets and blocks nested at most **32 deep**,
+  at most **64 `else if` branches** per function. These keep the parser's and the
+  validator's recursion shallow, so a hostile 60 KB `a + a + a + ...` chain is an error,
+  not a stack overflow.
+* The file is compiled **in isolation** next, against only the API above. Engine
+  internals (lights, draw data, bind groups) are unknown identifiers. Module-scope
+  variables, bindings, overrides and entry points are rejected.
+* **No loops** (`for`, `while`, `loop`): an endless loop would hang the GPU. Unroll small
+  loops by hand.
+* Size limits: 64 KiB of source, 64 functions, 16 384 expressions, 65 536 expressions for
+  one function with every function it calls inlined (a chain of functions that each call
+  the previous one twice doubles per level), 4 KiB per type (local arrays), 16 parameter
+  numbers, 32-character parameter names.
+* Names you declare must not clash with the engine's shader, and must not be WGSL
+  built-in function names (`sqrt`, `all`, `textureDimensions`...), predeclared types or
+  their aliases (`vec3f`, `mat4x4f`...), address spaces and access modes, or reserved
+  words. Struct members may use such names (`r.min`).
+* After composing, naga validates the full module again; the renderer creates the GPU
+  module from that validated module, so no WGSL is parsed on the render thread.
+* The GPU module and every pipeline are created inside wgpu error scopes, so a
+  driver-side failure is reported, not fatal. Pipelines are built on worker threads: the
+  first frames after a shader is created or changed may draw the material with the
+  built-in shading until they are ready (screenshots, previews and reflection probe
+  captures wait for them).
+* Non-finite results (NaN or infinity from a division by zero) are replaced on the GPU by
+  the material's own values. Parameter values are clamped to ±1 000 000.
+
+A material whose shader fails renders in **magenta**, and the error with the line number
+in your file appears in the editor console and in the material inspector. Fix the file
+and save: the editor and running games reload shaders whose files change.
+
+## Limitations
+
+* Transparent (blended) materials run `surface` and `light` but do not receive decals.
+* The overdraw and wireframe debug views ignore `vertex`.
+* Each custom shader is its own set of pipelines; dozens of different shaders in one
+  view cost extra pipeline switches (materials sharing a shader batch together).

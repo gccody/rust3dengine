@@ -21,9 +21,11 @@
 
 pub mod color;
 mod context;
+pub mod custom_shader;
 pub mod effects;
 pub mod error;
 pub mod frame;
+pub mod geometry_cache;
 pub mod glb;
 pub mod gltf_import;
 mod gpu_util;
@@ -35,6 +37,7 @@ mod lights;
 pub mod lut;
 pub mod math;
 pub mod mesh;
+pub mod mesh_process;
 pub mod particles;
 mod pipelines;
 mod pool;
@@ -43,6 +46,8 @@ pub mod samples;
 pub mod settings;
 pub mod shadow;
 mod targets;
+pub mod texture_options;
+pub mod trails;
 mod uniforms;
 
 pub use context::{GpuContext, SurfaceFrame, WindowSurface};
@@ -53,18 +58,23 @@ pub use image_data::ProceduralSky;
 pub use lut::ColorLut;
 pub use renderer::{
     FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming, ImportedModel, ImportedNode,
-    PassTiming, Renderer, srgb_to_linear,
+    MAX_DECALS, PassTiming, Renderer, srgb_to_linear,
 };
+pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
 /// Re-export of the wgpu version the renderer is built against.
 pub use wgpu;
 
+pub use custom_shader::{
+    CompiledShader, CustomShaderError, CustomShaderHandle, CustomShaderInfo, CustomShading,
+    ParamKind, ShaderDiagnostic, ShaderParam,
+};
 pub use effects::{ProbeHandle, ReflectionProbeDesc, StylizedShading};
 pub use error::RenderError;
 pub use frame::{
-    AlphaMode, CameraDesc, DebugLine, DebugView, Deform, DirectionalLightDesc, DrawItem, FrameDesc,
-    MaterialParams, MeshHandle, PointLightDesc, SamplerOptions, SpotLightDesc, TextureFilter,
-    TextureHandle, TextureWrap, UvTransform,
+    AlphaMode, CameraDesc, DebugLine, DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawItem,
+    FrameDesc, MaterialParams, MeshHandle, PointLightDesc, SamplerOptions, SpotLightDesc,
+    TextureFilter, TextureHandle, TextureWrap, UvTransform,
 };
 pub use lighting::{
     AreaLightDesc, AreaLightShape, BakeProgress, BakeStatus, IrradianceBakeSettings,
@@ -77,3 +87,4 @@ pub use settings::{
     AutoExposureSettings, BloomSettings, ColorGradingSettings, DepthOfFieldSettings, DofQuality,
     FogMode, FogSettings, RenderSettings, ShadowSettings, SsaoSettings, Tonemapper,
 };
+pub use trails::{TrailBatch, TrailPoint, TrailStrip};

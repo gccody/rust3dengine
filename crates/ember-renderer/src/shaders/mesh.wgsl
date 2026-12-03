@@ -22,11 +22,31 @@ struct VertexOut {
     @location(6) mirror: f32,
 };
 
+// World position of a vertex: the draw's transform, then the material's custom `vertex`
+// function (custom shaders only; see `custom_shader.rs`). A displacement that is not finite
+// keeps the undisplaced position.
+fn displaced_world(draw_index: u32, position: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+    let d = draws[draw_index];
+    let world = d.model * vec4<f32>(position, 1.0);
+    if !CUSTOM_VERTEX {
+        return world;
+    }
+    let nm = mat3x3<f32>(d.normal_matrix[0].xyz, d.normal_matrix[1].xyz, d.normal_matrix[2].xyz);
+    let wn = nm * normal;
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), wn / max(length(wn), 1e-12), dot(wn, wn) > 1e-24);
+    let input = VertexInput(world.xyz, n, position, uv, color, d.model[3].xyz, view.time.x, material_params(draw_index));
+    let p = custom_vertex(input);
+    if !finite3(p) || any(abs(p) > vec3<f32>(1e30)) {
+        return world;
+    }
+    return vec4<f32>(p, 1.0);
+}
+
 // Shared tail of the vertex shaders: object space to world and clip space. `skin_mirror` is
 // -1 when the skinning matrix mirrors the vertex.
 fn finish_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, tangent: vec4<f32>, color: vec4<f32>, skin_mirror: f32) -> VertexOut {
     let d = draws[draw_index];
-    let world = d.model * vec4<f32>(position, 1.0);
+    let world = displaced_world(draw_index, position, normal, uv, color);
     let nm = mat3x3<f32>(d.normal_matrix[0].xyz, d.normal_matrix[1].xyz, d.normal_matrix[2].xyz);
     let mm = mat3x3<f32>(d.model[0].xyz, d.model[1].xyz, d.model[2].xyz);
     var out: VertexOut;
@@ -70,8 +90,7 @@ fn vs_wire(in: VertexIn) -> VertexOut {
 // Shadow casters: position only, depth-only pipeline.
 @vertex
 fn vs_shadow(in: VertexIn) -> @builtin(position) vec4<f32> {
-    let d = draws[instance_indices[in.instance]];
-    return view.view_proj * (d.model * vec4<f32>(in.position, 1.0));
+    return view.view_proj * displaced_world(instance_indices[in.instance], in.position, in.normal, in.uv, in.color);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -161,9 +180,9 @@ fn vs_wire_deformed(in: DeformedIn) -> VertexOut {
 
 @vertex
 fn vs_shadow_deformed(in: DeformedIn) -> @builtin(position) vec4<f32> {
-    let d = draws[instance_indices[in.instance]];
-    let v = deform_vertex(in, d);
-    return view.view_proj * (d.model * vec4<f32>(v.position, 1.0));
+    let draw_index = instance_indices[in.instance];
+    let v = deform_vertex(in, draws[draw_index]);
+    return view.view_proj * displaced_world(draw_index, v.position, v.normal, in.uv, in.color);
 }
 
 // Inverted-hull outlines: back faces pushed out along the screen-space normal by the
@@ -174,9 +193,9 @@ struct OutlineOut {
     @location(1) @interpolate(flat) draw: u32,
 };
 
-fn outline_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>) -> OutlineOut {
+fn outline_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>, color: vec4<f32>) -> OutlineOut {
     let d = draws[draw_index];
-    let world = d.model * vec4<f32>(position, 1.0);
+    let world = displaced_world(draw_index, position, normal, uv, color);
     let nm = mat3x3<f32>(d.normal_matrix[0].xyz, d.normal_matrix[1].xyz, d.normal_matrix[2].xyz);
     var clip = view.view_proj * world;
     let clip_n = (view.view_proj * vec4<f32>(nm * normal, 0.0)).xy;
@@ -193,14 +212,14 @@ fn outline_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>) -> Ou
 
 @vertex
 fn vs_outline(in: VertexIn) -> OutlineOut {
-    return outline_vertex(instance_indices[in.instance], in.position, in.normal);
+    return outline_vertex(instance_indices[in.instance], in.position, in.normal, in.uv, in.color);
 }
 
 @vertex
 fn vs_outline_deformed(in: DeformedIn) -> OutlineOut {
     let draw_index = instance_indices[in.instance];
     let v = deform_vertex(in, draws[draw_index]);
-    return outline_vertex(draw_index, v.position, v.normal);
+    return outline_vertex(draw_index, v.position, v.normal, in.uv, in.color);
 }
 
 // Depth + view-space normal prepass (feeds SSAO).
@@ -611,6 +630,15 @@ fn local_shadow_taps(light: LocalLight, world_pos: vec3<f32>, geo_n: vec3<f32>, 
     return sum / f32(n);
 }
 
+// A custom light result made safe: non-finite light adds nothing, negative light is
+// clamped away.
+fn safe_light(c: vec3<f32>) -> vec3<f32> {
+    if !finite3(c) {
+        return vec3<f32>(0.0);
+    }
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(MAX_HDR));
+}
+
 // Banded light ramp of toon materials: `bands` lit steps above the dark tone with edges
 // softened by `smoothness`.
 fn toon_ramp(x: f32, bands: f32, smoothness: f32) -> f32 {
@@ -723,16 +751,129 @@ fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
 // ---------------------------------------------------------------------------------------------
 // Fragment entry points.
 
-// Alpha of a masked (alpha-tested) material at this fragment.
-fn coverage(in: VertexOut) -> f32 {
+// Alpha of a masked (alpha-tested) material at this fragment (`front`: the side being
+// drawn, which a custom surface hook may cut differently).
+fn coverage(in: VertexOut, front: bool) -> f32 {
+    if CUSTOM_SURFACE {
+        return surface_at(in, front).alpha;
+    }
     let d = draws[in.draw];
     return d.base_color.a * in.color.a * textureSample(t_base_color, s_material, material_uv(0u, in.uv)).a;
+}
+
+// Geometric normal and tangent of the side being shaded.
+struct Frame {
+    normal: vec3<f32>,
+    // Unit tangent orthogonal to the normal (zero without a usable tangent).
+    tangent: vec3<f32>,
+};
+
+fn geometric_frame(in: VertexOut, front: bool) -> Frame {
+    var geo_n = normalize(in.normal);
+    var t = in.tangent.xyz;
+    if !front {
+        geo_n = -geo_n;
+        t = -t;
+    }
+    t = t - geo_n * dot(geo_n, t);
+    let t_len = length(t);
+    var unit_t = vec3<f32>(0.0);
+    if t_len > 1e-6 {
+        unit_t = t / t_len;
+    }
+    return Frame(geo_n, unit_t);
+}
+
+// Finiteness tests on the bit pattern (exponent all ones: infinity or NaN). Float
+// comparisons are not enough: GPU compilers may assume floats are never NaN and fold
+// `abs(x) < c` to true.
+fn finite1(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn finite3(v: vec3<f32>) -> bool {
+    return all((bitcast<vec3<u32>>(v) & vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u));
+}
+
+// A custom `surface` result made safe for shading: non-finite values fall back to the
+// material's own, everything is clamped to its range.
+fn sanitize_surface(s: Surface, fallback: Surface) -> Surface {
+    var r = fallback;
+    if finite3(s.base_color) {
+        r.base_color = clamp(s.base_color, vec3<f32>(0.0), vec3<f32>(MAX_HDR));
+    }
+    if finite1(s.alpha) {
+        r.alpha = clamp(s.alpha, 0.0, 1.0);
+    }
+    if finite1(s.metallic) {
+        r.metallic = clamp(s.metallic, 0.0, 1.0);
+    }
+    if finite1(s.roughness) {
+        r.roughness = clamp(s.roughness, 0.045, 1.0);
+    }
+    if finite3(s.normal) && dot(s.normal, s.normal) > 1e-12 {
+        r.normal = normalize(s.normal);
+    }
+    if finite3(s.emissive) {
+        r.emissive = clamp(s.emissive, vec3<f32>(0.0), vec3<f32>(MAX_HDR));
+    }
+    if finite1(s.occlusion) {
+        r.occlusion = clamp(s.occlusion, 0.0, 1.0);
+    }
+    return r;
+}
+
+// The material at a fragment: factors times textures, normal mapping, then the material's
+// custom `surface` function (custom shaders only).
+fn surface_at(in: VertexOut, front: bool) -> Surface {
+    let d = draws[in.draw];
+    let base_tex = textureSample(t_base_color, s_material, material_uv(0u, in.uv));
+    let mr_tex = textureSample(t_metallic_roughness, s_material, material_uv(1u, in.uv));
+    let normal_tex = textureSample(t_normal, s_material, material_uv(2u, in.uv)).xyz;
+    let occlusion_tex = textureSample(t_occlusion, s_material, material_uv(3u, in.uv)).r;
+    let emissive_tex = textureSample(t_emissive, s_material, material_uv(4u, in.uv)).rgb;
+    let frame = geometric_frame(in, front);
+    var n = frame.normal;
+    if any(frame.tangent != vec3<f32>(0.0)) {
+        let b = cross(frame.normal, frame.tangent) * in.tangent.w;
+        var tn = normal_tex * 2.0 - vec3<f32>(1.0);
+        tn = vec3<f32>(tn.xy * d.params.z, tn.z);
+        n = normalize(frame.tangent * tn.x + b * tn.y + frame.normal * max(tn.z, 1e-3));
+    }
+    var s = Surface(
+        d.base_color.rgb * in.color.rgb * base_tex.rgb,
+        clamp(d.base_color.a * in.color.a * base_tex.a, 0.0, 1.0),
+        clamp(d.params.x * mr_tex.b, 0.0, 1.0),
+        clamp(d.params.y * mr_tex.g, 0.045, 1.0),
+        n,
+        d.emissive.rgb * emissive_tex,
+        1.0 + d.params.w * (occlusion_tex - 1.0),
+    );
+    if CUSTOM_SURFACE {
+        let input = SurfaceInput(
+            in.world_pos,
+            frame.normal,
+            vec4<f32>(frame.tangent, in.tangent.w),
+            view_dir_to_camera(in.world_pos),
+            in.uv,
+            in.color,
+            d.base_color,
+            base_tex,
+            d.model[3].xyz,
+            in.clip.xy,
+            view.time.x,
+            front,
+            material_params(in.draw),
+        );
+        s = sanitize_surface(custom_surface(input, s), s);
+    }
+    return s;
 }
 
 // Prepass for alpha-masked materials: discards fragments below the cutoff.
 @fragment
 fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    if coverage(in) < draws[in.draw].alpha.x {
+    if coverage(in, front) < draws[in.draw].alpha.x {
         discard;
     }
     return prepass_normal(in, facing(in, front));
@@ -740,8 +881,8 @@ fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @locati
 
 // Shadow casters with alpha-masked materials (depth only, cut-out texels cast no shadow).
 @fragment
-fn fs_shadow_mask(in: VertexOut) {
-    if coverage(in) < draws[in.draw].alpha.x {
+fn fs_shadow_mask(in: VertexOut, @builtin(front_facing) front: bool) {
+    if coverage(in, front) < draws[in.draw].alpha.x {
         discard;
     }
 }
@@ -782,9 +923,9 @@ fn fs_outline(in: OutlineOut) -> @location(0) vec4<f32> {
 // Overdraw debug view: every fragment adds one (additive blending, no depth test). Masked
 // materials still discard their cut-out texels.
 @fragment
-fn fs_overdraw(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_overdraw(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let d = draws[in.draw];
-    if d.alpha.y > 0.5 && d.alpha.y < 1.5 && coverage(in) < d.alpha.x {
+    if d.alpha.y > 0.5 && d.alpha.y < 1.5 && coverage(in, front) < d.alpha.x {
         discard;
     }
     return vec4<f32>(1.0, 1.0, 1.0, 1.0);
@@ -820,16 +961,15 @@ fn heat(count: f32) -> vec3<f32> {
 fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let debug_view = u32(lights.env_rotation.z);
     let d = draws[in.draw];
-    let base_tex = textureSample(t_base_color, s_material, material_uv(0u, in.uv));
-    let mr_tex = textureSample(t_metallic_roughness, s_material, material_uv(1u, in.uv));
-    let normal_tex = textureSample(t_normal, s_material, material_uv(2u, in.uv)).xyz;
-    let occlusion_tex = textureSample(t_occlusion, s_material, material_uv(3u, in.uv)).r;
-    let emissive_tex = textureSample(t_emissive, s_material, material_uv(4u, in.uv)).rgb;
-    let alpha = clamp(d.base_color.a * in.color.a * base_tex.a, 0.0, 1.0);
-
-    var base_color = d.base_color.rgb * in.color.rgb * base_tex.rgb;
-    var metallic = clamp(d.params.x * mr_tex.b, 0.0, 1.0);
-    let perceptual_roughness = clamp(d.params.y * mr_tex.g, 0.045, 1.0);
+    var s = surface_at(in, front);
+    // Decals lie on the opaque surface of the prepass (`decal_apply.wgsl`).
+    if use_ssao {
+        s = apply_decals(in.clip.xy, s);
+    }
+    let alpha = s.alpha;
+    var base_color = s.base_color;
+    var metallic = s.metallic;
+    let perceptual_roughness = s.roughness;
     let a = perceptual_roughness * perceptual_roughness;
     if debug_view == VIEW_UNLIT {
         return vec4<f32>(base_color, alpha);
@@ -844,29 +984,13 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
         base_color = vec3<f32>(0.6);
         metallic = 0.0;
     }
-
-    // Normal mapping.
-    var geo_n = normalize(in.normal);
-    var t = in.tangent.xyz;
-    if !front {
-        geo_n = -geo_n;
-        t = -t;
-    }
-    t = t - geo_n * dot(geo_n, t);
-    let t_len = length(t);
-    var n = geo_n;
-    if t_len > 1e-6 {
-        t = t / t_len;
-        let b = cross(geo_n, t) * in.tangent.w;
-        var tn = normal_tex * 2.0 - vec3<f32>(1.0);
-        tn = vec3<f32>(tn.xy * d.params.z, tn.z);
-        n = normalize(t * tn.x + b * tn.y + geo_n * max(tn.z, 1e-3));
-    }
+    let geo_n = geometric_frame(in, front).normal;
+    let n = s.normal;
     if debug_view == VIEW_NORMALS {
         return vec4<f32>(srgb_decode(n * 0.5 + vec3<f32>(0.5)), alpha);
     }
 
-    var ao = 1.0 + d.params.w * (occlusion_tex - 1.0);
+    var ao = s.occlusion;
     var ssao = 1.0;
     if use_ssao && lights.env_params.z > 0.5 {
         ssao = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0).r;
@@ -887,12 +1011,25 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
 
     var direct = vec3<f32>(0.0);
 
+    // The light hook of custom shaders sees every light, lit side or not (ramps shade the
+    // dark side too).
+    let params = material_params(in.draw);
+    var hook_surface = s;
+    hook_surface.base_color = base_color;
+    hook_surface.metallic = metallic;
+
     // Primary sun (cascaded shadows).
     if lights.sun_direction.w > 0.5 {
         let l = lights.sun_direction.xyz;
         let n_dot_l = dot(n, l);
         let geo_n_dot_l = dot(geo_n, l);
-        if n_dot_l > 0.0 && geo_n_dot_l > -0.2 {
+        if CUSTOM_LIGHT {
+            var shadow = 0.0;
+            if geo_n_dot_l > -0.2 {
+                shadow = sun_shadow(in.world_pos, geo_n, clamp(geo_n_dot_l, 0.0, 1.0), view_depth);
+            }
+            direct += safe_light(custom_light(LightInput(l, lights.sun_color.rgb, shadow, n, v, params), hook_surface));
+        } else if n_dot_l > 0.0 && geo_n_dot_l > -0.2 {
             let shadow = sun_shadow(in.world_pos, geo_n, clamp(geo_n_dot_l, 0.0, 1.0), view_depth);
             if is_toon {
                 direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * lights.sun_color.rgb;
@@ -906,7 +1043,9 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let dir_count = min(lights.counts.y, MAX_DIR_LIGHTS);
     for (var i = 0u; i < dir_count; i++) {
         let dl = lights.dir_lights[i];
-        if dot(n, dl.direction.xyz) > 0.0 {
+        if CUSTOM_LIGHT {
+            direct += safe_light(custom_light(LightInput(dl.direction.xyz, dl.color.rgb, 1.0, n, v, params), hook_surface));
+        } else if dot(n, dl.direction.xyz) > 0.0 {
             if is_toon {
                 direct += toon_light(n, v, dl.direction.xyz, diffuse_color, highlight, a, 1.0, toon) * dl.color.rgb;
             } else {
@@ -927,7 +1066,11 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             let cone = cone_attenuation(ll, l);
             if cone > 0.0 {
                 reaching += 1.0;
-                if dot(n, l) > 0.0 {
+                if CUSTOM_LIGHT {
+                    let shadow = local_shadow(ll, in.world_pos, geo_n, l);
+                    let falloff = range_attenuation(dist, ll.position_range.w) * cone;
+                    direct += safe_light(custom_light(LightInput(l, ll.color_shadow.rgb * falloff, shadow, n, v, params), hook_surface));
+                } else if dot(n, l) > 0.0 {
                     let shadow = local_shadow(ll, in.world_pos, geo_n, l);
                     let falloff = range_attenuation(dist, ll.position_range.w) * cone;
                     if is_toon {
@@ -973,7 +1116,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     var color = direct + (fss_ess * radiance) * specular_ao + (fms_ems + k_d) * irradiance * ao;
 
     if debug_view != VIEW_LIGHTING_ONLY {
-        color += d.emissive.rgb * emissive_tex;
+        color += s.emissive;
     }
     // Rim (fresnel) light of stylised materials.
     if any(d.rim.rgb > vec3<f32>(0.0)) {

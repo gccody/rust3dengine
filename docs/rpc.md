@@ -135,10 +135,23 @@ remembers them for later placements. A mesh renderer's `material_overrides`
 material applies, keeping its textures; `material.effective` reports the values
 an entity really renders with.
 
+Custom material shaders: a material's `shader` names a built-in preset
+(`builtin:ramp`, `builtin:triplanar`, `builtin:vertex_blend`, `builtin:wind`,
+`builtin:dissolve`; listed by `shader.presets`) or a project `.wgsl` file, and its
+`shader_params` map holds the values of the parameters the shader declares.
+`shader.check` compiles a shader as the runtime will and returns its parameters or
+its error with the line; `shader.create` writes an editable copy of a preset (or a
+starter template). See [custom-shaders.md](custom-shaders.md).
+
 `asset.import` copies outside files into the project. Models keep import
-settings (`<model>.import.ron`: `scale`, `up_axis`, extracted `materials`) that
-every later placement applies; read and change them with
-`model.import_settings` / `model.set_import_settings`.
+settings (`<model>.import.ron`: `scale`, `up_axis`, extracted `materials` and
+generated colliders, applied by every later placement; normals, tangents, mesh
+optimisation and generated levels of detail, applied every time the model
+loads); read and change them with `model.import_settings` /
+`model.set_import_settings`. Textures have import settings too
+(`<image>.import.ron`: colour space, largest size, mipmaps), read and changed
+with `texture.import_settings` / `texture.set_import_settings`; see
+`docs/renderer.md` ("Import settings").
 
 `render.screenshot` accepts `view` to capture a debug view (`unlit`, `normals`,
 `roughness`, `metallic`, `ambient_occlusion`, `lighting_only`, `wireframe`,
@@ -150,7 +163,7 @@ Fog, color grading, eye adaptation and MSAA are scene settings
 
 Stylised materials (`material.stylized`: toon bands, rim light, outlines), camera
 depth of field (`camera.depth_of_field`), reflection probes (`reflection_probe`)
-and post-process volumes (`post_process_volume`) are component data, authored with
+and post-process volumes (`post_process_volume`) and decals (`decal`) are component data, authored with
 `entity.create` / `component.patch`. Probes capture themselves when they appear or
 move; `render.bake_probes` recaptures them all after the surroundings changed.
 Color gradings start from built-in presets (`render.grading_presets`), are applied
@@ -461,13 +474,18 @@ ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "o
 | `material.create` | `path: string, material?: object, overwrite?: bool` | Create a .material.ron asset (fields of a mesh renderer's material; missing ones use defaults). Returns {path}. |
 | `material.read` | `path: string` | Read a material asset. Returns {path, material}. |
 | `material.write` | `path: string, material: object` | Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}. |
+| `shader.presets` | — | The built-in custom material shaders (toon ramp, triplanar, vertex colour blend, wind, dissolve). Returns {presets: [{id, name, reference, shader: {description, params, hooks, alpha_clip}}]}; a material uses one with `shader: reference`. |
+| `shader.check` | `shader: string` | Compile a custom shader (`builtin:<id>` or a project .wgsl path) exactly as the runtime will. Returns {reference, shader?: {description, params, hooks, alpha_clip}, error?: string, line?: int}; with an error, materials using it render magenta. |
+| `shader.create` | `path?: string, preset?: string, overwrite?: bool` | Write a new .wgsl shader: an editable copy of a preset, or a starter template. Without `path`, a free shaders/<preset>.wgsl is chosen. Returns {path}. |
 | `material.assign` | `id: int, path: string` | Make a material asset the material of an entity's mesh renderer (one undo step): per-primitive slots are cleared, and the inline tint (base colour, emissive, fading alpha mode) and the per-parameter `material_overrides` are reset so the object looks like the asset. A missing or unparsable material file is refused before anything changes. Returns {path, replaced_slots}. |
 | `material.extract_gltf` | `path: string, out_dir?: string, overwrite?: bool, assign?: bool \| int[]` | Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` (true: every instance in the scene, or a list of entity ids) the model remembers them for later placements and they become the instances' per-primitive material slots (one undo step; existing files are reused unless `overwrite`). Returns {materials, textures, assigned}. |
 | `asset.preview` | `path: string, size?: int, out?: string` | Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}. |
 | `material.effective` | `id: int` | The material each primitive of an entity's mesh renderer renders with: [{source: slot\|asset\|inline\|model, label, material, base, warning}] (`material`: values after overrides and tint; `base`: the source material before them). |
 | `asset.import` | `files: string[], dir?: string, scale?: number, up_axis?: "Y"\|"Z", extract_materials?: bool` | Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings}. |
-| `model.import_settings` | `path: string` | A model's import settings: {scale, up_axis, materials} (applied when it is placed in a scene). |
-| `model.set_import_settings` | `path: string, settings: {scale?, up_axis?, materials?}` | Change a model's import settings (missing fields keep their values). Affects placements made afterwards. Returns the stored settings. |
+| `model.import_settings` | `path: string` | A model's import settings: `{scale, up_axis, materials, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction}`. Scale, up axis, materials and `collision` (`"None"`\|`"Box"`\|`"ConvexHull"`\|`"Mesh"`) apply when it is placed in a scene; `normals` (`"Import"`\|`"Smooth"`\|`"Flat"`), `tangents` (`"Import"`\|`"Generate"`), `optimize` and generated levels of detail (`<node>_LOD<n>` nodes) apply every time it loads. |
+| `model.set_import_settings` | `path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?}` | Change a model's import settings (missing fields keep their values; values are clamped: `smoothing_angle` 0-180, `lod_count` 0-4, `lod_reduction` 0.1-0.9). Placement settings affect placements made afterwards, geometry settings reload the model everywhere and rewrite the `lod` of its instances in the open scene (one undo step). A broken settings file is replaced (defaults plus the given fields, with a console warning). Returns the stored settings. |
+| `texture.import_settings` | `path: string` | A PNG/JPEG texture's import settings and what they give: `{settings: {color_space: "Auto"\|"Srgb"\|"Linear", max_size: int\|null, mipmaps}, info: {width, height, loaded_width, loaded_height, format, data_map, srgb_as_color, srgb_as_data, gpu_bytes}}`. |
+| `texture.set_import_settings` | `path: string, settings: {color_space?, max_size?, mipmaps?}` | Change a texture's import settings (missing fields keep their values; `max_size` null for the file's size, else rounded down to a power of two 32-8192). Every use of the texture reloads with them. A broken settings file is replaced (defaults plus the given fields, with a console warning). Returns `{settings, info}` like `texture.import_settings`. |
 | `export.game` | `out_dir: string, target?: string, player?: string, zip?: bool` | Export a standalone game for `target` (`linux`, `windows` or `macos`; default: this system): player executable + .pak bundle, or a `.app` for macOS. With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (a folder named after the game holding the executable and the .pak, or the `.app` with its links kept as links; Unix permissions recorded, so the executable starts after unzipping), next to `out_dir` when that folder is named after the target (`my-game-build/linux`) and inside it otherwise; the result gets `zip: {path, bytes, files}`, or `zip_error: string` when zipping failed (the export itself is still done and reported). `player` is an ember-player built for the target (default: the editor package's `players/<target>/`, then cargo's release folders, next to the editor, cargo's debug folders); a player for another system or CPU is refused. On a Mac the `.app` is signed ad hoc. Returns `{target, package, executable, bundle, asset_count, bundle_bytes, executable_bytes, signed, notes, identifier_assigned, escape}`; `notes` lists what to do before sharing (a debug, wrong-version or stale player, signing, Gatekeeper, lost executable permissions); `escape` says what Escape does in the game (the built-in pause menu, or left to the game because of a named script line or input action). |
 | `export.targets` | `players?: {target: path}` | Readiness of every export target: `[{target, label, host, player, problem, guidance, details}]`; `guidance` (`{summary, steps, build_command, ready_to_build}`) says how to get a missing player on this machine; `details` (`{build, size_bytes, warnings}`) describes the player that would ship: `build` is its build marker (`{version, profile, target, opt_level, debuginfo, debug_assertions}`, `null` for players without one) and `warnings` explains a debug build before it ships. `players` checks chosen paths instead of searching. The toolchain probe is cached for 30 s. |
 | `nav.bake` | `settings?: object` | Bake the scene's navmesh from its `nav_mesh_surface` (the lowest-id one) into `baked_path` (default `navmesh/<scene>.navmesh`, recorded in the component as an undoable edit). `settings` overrides surface fields for this bake only, e.g. `{"cell_size": 0.1}`; unknown fields are rejected. Returns `{surface, path, bytes, polys, tiles, grid_tiles, verts, detail_tris, input_triangles, entities, links, collect_ms, bake_ms, save_ms, total_ms, warnings}`. |

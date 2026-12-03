@@ -10,8 +10,8 @@
 //! applies them after the edit. The small decisions (where a new key goes, what a new LOD
 //! level starts with, status texts, level choices) are plain functions with unit tests.
 
-use egui::{Color32, RichText, Sense, Ui};
-use ember_runtime::core::glam::{Vec3, Vec4};
+use egui::{RichText, Ui};
+use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::lod::{MAX_LOD_LEVELS, default_screen_size};
 use ember_runtime::core::particles::{
     CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURST_CYCLES, MAX_BURSTS, MAX_CURVE_KEYS,
@@ -217,144 +217,10 @@ fn range_row(
 }
 
 /// A section heading inside a card.
-fn heading(u: &mut Ui, icon: &str, text: &str) {
+/// A section heading inside a component card.
+pub(super) fn heading(u: &mut Ui, icon: &str, text: &str) {
     u.add_space(4.0);
     u.label(RichText::new(format!("{icon}  {text}")).color(PALETTE.text_dim));
-}
-
-fn color32(c: Vec4) -> Color32 {
-    let c = c.clamp(Vec4::ZERO, Vec4::ONE);
-    egui::Rgba::from_rgba_unmultiplied(c.x, c.y, c.z, c.w).into()
-}
-
-/// The gradient as a bar over a checkerboard (so alpha shows).
-fn gradient_bar(u: &mut Ui, gradient: &ParticleGradient) {
-    let width = u.available_width().max(60.0);
-    let (rect, _) = u.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
-    let p = u.painter_at(rect);
-    let cells = 24;
-    let cw = rect.width() / cells as f32;
-    for i in 0..cells {
-        for j in 0..2 {
-            let shade = if (i + j) % 2 == 0 { 90 } else { 140 };
-            let r = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + i as f32 * cw, rect.top() + j as f32 * 9.0),
-                egui::vec2(cw, 9.0),
-            );
-            p.rect_filled(r, 0.0, Color32::from_gray(shade));
-        }
-    }
-    let steps = 48;
-    let sw = rect.width() / steps as f32;
-    for i in 0..steps {
-        let t = (i as f32 + 0.5) / steps as f32;
-        let r = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + i as f32 * sw, rect.top()),
-            egui::vec2(sw + 0.5, rect.height()),
-        );
-        p.rect_filled(r, 0.0, color32(gradient.evaluate(t)));
-    }
-}
-
-/// The draggable curve graph, then key rows (time, value, remove) and an add button.
-fn curve_editor(u: &mut Ui, salt: (&str, u64), curve: &mut ParticleCurve) -> bool {
-    let mut c = false;
-    // Keys are re-sorted when a time edit ends, not while dragging: a key dragged past its
-    // neighbour would otherwise swap rows under the pointer.
-    let mut resort = false;
-    c |= super::curve_graph::curve_graph(u, salt, curve);
-    let mut remove = None;
-    for (i, k) in curve.keys.iter_mut().enumerate() {
-        u.push_id((salt, i), |u| {
-            row(u, &format!("Key {}", i + 1), |u| {
-                let r = widgets::drag_f32(u, &mut k.t, 0.01, 0.0..=1.0)
-                    .on_hover_text("Particle age (0 = born, 1 = dies)");
-                c |= r.changed();
-                resort |= r.drag_stopped() || r.lost_focus();
-                c |= widgets::drag_f32(u, &mut k.value, 0.01, 0.0..=100.0)
-                    .on_hover_text("Multiplier at that age")
-                    .changed();
-                if widgets::icon_button(u, icons::X, "Remove key").clicked() {
-                    remove = Some(i);
-                }
-            });
-        });
-    }
-    if let Some(i) = remove {
-        curve.keys.remove(i);
-        c = true;
-        resort = true;
-    }
-    let full = curve.keys.len() >= MAX_CURVE_KEYS;
-    if u.add_enabled(
-        !full,
-        egui::Button::new(format!("{}  Key", icons::PLUS)).small(),
-    )
-    .clicked()
-    {
-        c |= add_curve_key(curve);
-    }
-    if resort && !curve.keys.is_sorted_by(|a, b| a.t <= b.t) {
-        sort_curve(curve);
-        c = true;
-    }
-    c
-}
-
-/// Key rows of a gradient: time, colour, remove; plus an add button.
-fn gradient_editor(u: &mut Ui, salt: (&str, u64), gradient: &mut ParticleGradient) -> bool {
-    let mut c = false;
-    let mut resort = false;
-    gradient_bar(u, gradient);
-    let mut remove = None;
-    for (i, k) in gradient.keys.iter_mut().enumerate() {
-        u.push_id((salt, i), |u| {
-            row(u, &format!("Key {}", i + 1), |u| {
-                let r = widgets::drag_f32(u, &mut k.t, 0.01, 0.0..=1.0)
-                    .on_hover_text("Particle age (0 = born, 1 = dies)");
-                c |= r.changed();
-                resort |= r.drag_stopped() || r.lost_focus();
-                let mut rgba =
-                    egui::Rgba::from_rgba_unmultiplied(k.color.x, k.color.y, k.color.z, k.color.w);
-                if egui::color_picker::color_edit_button_rgba(
-                    u,
-                    &mut rgba,
-                    egui::color_picker::Alpha::OnlyBlend,
-                )
-                .changed()
-                {
-                    let [r, g, b, a] = rgba.to_rgba_unmultiplied();
-                    let next = Vec4::new(r, g, b, a);
-                    if next.is_finite() {
-                        k.color = next;
-                        c = true;
-                    }
-                }
-                if widgets::icon_button(u, icons::X, "Remove key").clicked() {
-                    remove = Some(i);
-                }
-            });
-        });
-    }
-    if let Some(i) = remove {
-        gradient.keys.remove(i);
-        c = true;
-        resort = true;
-    }
-    let full = gradient.keys.len() >= MAX_CURVE_KEYS;
-    if u.add_enabled(
-        !full,
-        egui::Button::new(format!("{}  Key", icons::PLUS)).small(),
-    )
-    .clicked()
-    {
-        c |= add_gradient_key(gradient);
-    }
-    if resort && !gradient.keys.is_sorted_by(|a, b| a.t <= b.t) {
-        sort_gradient(gradient);
-        c = true;
-    }
-    c
 }
 
 /// The preview strip: status and play/stop/restart/burst/clear buttons. Returns the
@@ -551,7 +417,7 @@ pub(super) fn particle_emitter_ui(
     egui::CollapsingHeader::new(RichText::new("Size over lifetime").color(PALETTE.text_dim))
         .id_salt(("pe_size_curve", id.0))
         .show(u, |u| {
-            c |= curve_editor(u, ("size_key", id.0), &mut e.size_over_lifetime);
+            c |= super::curve_graph::curve_editor(u, ("size_key", id.0), &mut e.size_over_lifetime);
         });
 
     heading(u, icons::PALETTE, "Colour");
@@ -578,7 +444,11 @@ pub(super) fn particle_emitter_ui(
     egui::CollapsingHeader::new(RichText::new("Color over lifetime").color(PALETTE.text_dim))
         .id_salt(("pe_color_grad", id.0))
         .show(u, |u| {
-            c |= gradient_editor(u, ("color_key", id.0), &mut e.color_over_lifetime);
+            c |= super::gradient_editor::gradient_editor(
+                u,
+                ("color_key", id.0),
+                &mut e.color_over_lifetime,
+            );
         });
 
     heading(u, icons::WIND, "Forces");
@@ -691,6 +561,8 @@ pub(super) fn particle_emitter_ui(
         },
     );
 
+    c |= super::inspector_particles::mesh_and_trails_ui(u, id, &mut e, ctx);
+
     heading(u, icons::GEAR, "Advanced");
     c |= row_with_tip(
         u,
@@ -762,8 +634,8 @@ fn bursts_editor(u: &mut Ui, id: EntityId, bursts: &mut Vec<ParticleBurst>) -> b
     c
 }
 
-/// Mesh source picker of one LOD level: a primitive or a model node.
-fn mesh_source_ui(
+/// Mesh source picker (of a LOD level or mesh particles): a primitive or a model node.
+pub(super) fn mesh_source_ui(
     u: &mut Ui,
     salt: (u64, usize),
     mesh: &mut MeshSource,
@@ -973,6 +845,8 @@ pub(super) fn lod_ui(
 
 #[cfg(test)]
 mod tests {
+    use ember_runtime::core::glam::Vec4;
+
     use super::*;
 
     #[test]

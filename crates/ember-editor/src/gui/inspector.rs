@@ -205,6 +205,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
         ),
         other => super::ui_tools::component_info(other)
             .or_else(|| super::nav_tools::component_info(other))
+            .or_else(|| super::inspector_decal::component_info(other))
             .or_else(|| super::lighting_ui::component_info(other))
             .unwrap_or(("", icons::PUZZLE_PIECE, "Other", "")),
     };
@@ -265,6 +266,19 @@ pub(super) fn primitive_name(p: Primitive) -> &'static str {
 /// Draws the inspector for the selection.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     super::light_units::sync_pref(u.ctx(), &mut ui.prefs.physical_light_units);
+    // An image, HDRI or LUT opened from the Assets panel shows until the entity selection
+    // changes or it is closed.
+    if ui
+        .texture_asset
+        .as_ref()
+        .is_some_and(|v| v.still_current(core.selection.ids()))
+    {
+        if super::texture_ui::show(u, core, ui) {
+            return;
+        }
+    } else {
+        ui.texture_asset = None;
+    }
     // A material asset opened from the Assets panel shows until the entity selection
     // changes.
     if ui
@@ -761,6 +775,22 @@ pub fn run_material_request(
             super::material_ui::extract_materials(core, ui, &model, Some(&ids));
         }
         MaterialRequest::EditAsset(path) => super::material_ui::open_asset(core, ui, &path),
+        MaterialRequest::CopyShader { id, preset } => {
+            let result = super::shader_ui::apply_copy(core, &preset).and_then(|path| {
+                core.edit("Use shader copy", |w, _| {
+                    if let Some(mut mr) = w.get_mut::<ember_runtime::core::MeshRenderer>(id) {
+                        mr.material.shader = Some(path.clone());
+                    }
+                    Ok(())
+                })
+                .map(|()| path)
+                .map_err(|e| e.to_string())
+            });
+            match result {
+                Ok(path) => ui.status(format!("Created {path}")),
+                Err(e) => ui.error(e),
+            }
+        }
     }
 }
 
@@ -1380,6 +1410,11 @@ fn component_body(
                 let (changed, cmd) = super::inspector_render::reflection_probe_ui(u, id, j, ctx);
                 c |= changed;
                 actions.extend(cmd.map(InspectorAction::Command));
+            }
+        }
+        "decal" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::inspector_decal::decal_ui(u, id.0, j, ctx);
             }
         }
         "irradiance_volume" => {

@@ -592,6 +592,7 @@ fn draw_row(
 
     // Selection.
     if resp.clicked() && !caret_clicked && !eye_clicked && !renaming_this {
+        ui.entity_clicked();
         let (ctrl, shift) = u.input(|i| (i.modifiers.command, i.modifiers.shift));
         if shift {
             let anchor = ui

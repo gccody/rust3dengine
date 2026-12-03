@@ -1,5 +1,5 @@
-//! GPU tests for particle billboards: blending, sorting, depth testing, textures and
-//! flipbooks, debug views and garbage input. Skip without an adapter.
+//! GPU tests for particle billboards and trails: blending, sorting, depth testing, textures
+//! and flipbooks, debug views and garbage input. Skip without an adapter.
 
 mod common;
 
@@ -7,7 +7,7 @@ use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
     CameraDesc, DebugView, FrameDesc, MaterialParams, MeshData, ParticleBatch, ParticleBlendMode,
-    ParticleInstance, RenderSettings, Tonemapper,
+    ParticleInstance, RenderSettings, Tonemapper, TrailBatch, TrailPoint, TrailStrip,
 };
 
 /// No IBL, no sky, no post effects, linear clamp tonemapping: output = linear color.
@@ -320,4 +320,85 @@ fn garbage_particles_and_batches_are_ignored() {
     // Only the last (huge, clamped) particle survives, once per batch that contains it.
     assert_eq!(renderer.drawn_particle_count(), 2);
     assert!(img.total_luma().is_finite());
+}
+
+fn trail_point(x: f32, width: f32, color: Vec4) -> TrailPoint {
+    TrailPoint {
+        position: Vec3::new(x, 0.0, 0.0),
+        width,
+        color,
+        u: 0.0,
+    }
+}
+
+#[test]
+fn trails_draw_camera_facing_strips_and_skip_garbage() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let settings = flat_settings(Vec3::ZERO);
+    // A horizontal strip from x = -1 to 1, 0.4 wide, fading out towards x = 1.
+    let points = [
+        trail_point(-1.0, 0.4, Vec4::new(1.0, 0.5, 0.0, 1.0)),
+        trail_point(0.0, 0.4, Vec4::new(1.0, 0.5, 0.0, 1.0)),
+        trail_point(1.0, 0.4, Vec4::new(1.0, 0.5, 0.0, 0.0)),
+    ];
+    let strips = [TrailStrip { first: 0, count: 3 }];
+    let batches = [TrailBatch {
+        first: 0,
+        count: 1,
+        ..TrailBatch::default()
+    }];
+    let frame = FrameDesc {
+        trail_batches: &batches,
+        trail_strips: &strips,
+        trail_points: &points,
+        ..FrameDesc::new(camera(), &settings)
+    };
+    let img = render(&mut renderer, &ctx, &frame, 64, 64);
+    img.save("trail_additive");
+    let (lx, ly) = project(&camera(), 64, 64, Vec3::new(-0.6, 0.0, 0.0));
+    let (rx, ry) = project(&camera(), 64, 64, Vec3::new(0.8, 0.0, 0.0));
+    let (ax, ay) = project(&camera(), 64, 64, Vec3::new(-0.6, 0.5, 0.0));
+    assert!(
+        img.pixel(lx, ly)[0] > 150,
+        "on the strip: {:?}",
+        img.pixel(lx, ly)
+    );
+    assert!(img.pixel(lx, ly)[2] < 10, "orange, not white");
+    assert!(
+        img.luma(rx, ry) < img.luma(lx, ly) - 40.0,
+        "fades along the trail"
+    );
+    assert!(img.pixel(ax, ay)[0] < 3, "nothing above the strip");
+    assert!(renderer.drawn_trail_vertex_count() >= 6);
+
+    // Garbage points and ranges draw nothing and do not break the frame.
+    let bad = [
+        trail_point(f32::NAN, 0.4, Vec4::ONE),
+        trail_point(0.0, f32::INFINITY, Vec4::ONE),
+        trail_point(0.5, -1.0, Vec4::ONE),
+        trail_point(1.0, 0.4, Vec4::splat(f32::NAN)),
+    ];
+    let strips = [
+        TrailStrip { first: 0, count: 4 },
+        TrailStrip {
+            first: u32::MAX,
+            count: u32::MAX,
+        },
+    ];
+    let batches = [TrailBatch {
+        first: 0,
+        count: u32::MAX,
+        ..TrailBatch::default()
+    }];
+    let frame = FrameDesc {
+        trail_batches: &batches,
+        trail_strips: &strips,
+        trail_points: &bad,
+        ..FrameDesc::new(camera(), &settings)
+    };
+    let img = render(&mut renderer, &ctx, &frame, 32, 32);
+    assert_eq!(renderer.drawn_trail_vertex_count(), 0);
+    assert!(img.total_luma() < 1.0);
 }

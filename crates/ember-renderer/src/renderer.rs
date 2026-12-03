@@ -8,12 +8,17 @@
 //! This file owns the GPU resources (meshes, textures, environment, color LUT, targets and
 //! bind groups); the per-frame CPU preparation and pass encoding live in [`passes`].
 
+mod custom;
+mod decals;
+pub(crate) use decals::DECAL_BINDING;
+pub use decals::MAX_DECALS;
 mod gi;
 mod particles;
 mod passes;
 mod probes;
 mod screen_fx;
 mod stats;
+mod trails;
 mod wire;
 
 pub use stats::{FrameStats, GPU_PASS_GROUPS, GpuTiming, PassTiming};
@@ -33,13 +38,16 @@ use crate::frame::{FrameDesc, MaterialKey, MaterialParams, MeshHandle, TextureHa
 use crate::gltf_import::{GltfAnimation, GltfMaterial, GltfSkin, parse_gltf};
 use crate::gpu_util::{self, GpuTexture, MipGenerator};
 use crate::ibl::{Environment, EnvironmentOptions, IblGenerator};
-use crate::image_data::{ProceduralSky, RgbaF32Image, decode_hdr, decode_rgba8};
+use crate::image_data::{ProceduralSky, Rgba8Image, RgbaF32Image, decode_hdr, decode_rgba8};
 use crate::lut::ColorLut;
 use crate::mesh::{Aabb, MeshData, SkinVertex};
 use crate::pipelines::{Pipelines, Samplers};
 use crate::pool::Pool;
 use crate::shadow::MAX_CASCADES;
-use crate::targets::{Readback, ShadowAtlas, ShadowMap, TargetBuffers, Targets, bind_group};
+use crate::targets::{
+    Readback, ShadowAtlas, ShadowMap, TargetBuffers, Targets, bind_group, bind_group_with,
+};
+use crate::texture_options::TextureOptions;
 
 use crate::uniforms::{
     BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex,
@@ -357,6 +365,16 @@ pub struct Renderer {
 
     meshes: Pool<GpuMesh>,
     textures: Pool<GpuTexture>,
+    /// Custom material shaders (their modules and pipelines live in `pipelines`).
+    custom_shaders: Pool<custom::CustomShaderEntry>,
+    /// Custom shader pipeline builds running on worker threads.
+    custom_jobs: Vec<custom::BuildJob>,
+    /// Sample count of the last frame (what a new custom shader's pipelines are prewarmed
+    /// for).
+    custom_samples: u32,
+    /// Set while a frame that is read back is encoded: it waits for the custom shader
+    /// pipelines it needs instead of drawing those materials built-in.
+    wait_for_shaders: bool,
     white: GpuTexture,
     flat_normal: GpuTexture,
     black_view: wgpu::TextureView,
@@ -411,6 +429,8 @@ pub struct Renderer {
     probe_atlas: probes::ProbeAtlas,
     /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
     capturing: bool,
+    /// Projected decals: pipeline, screen buffer and this frame's draws.
+    decals: decals::DecalPass,
     /// Irradiance volumes and the irradiance bake.
     gi: gi::GiState,
     /// Screen-space reflections, volumetric fog and area lights.
@@ -557,6 +577,10 @@ impl Renderer {
             ibl,
             environment,
             meshes: Pool::default(),
+            custom_shaders: Pool::default(),
+            custom_jobs: Vec::new(),
+            custom_samples: 1,
+            wait_for_shaders: false,
             textures: Pool::default(),
             white,
             flat_normal,
@@ -611,6 +635,7 @@ impl Renderer {
             probe_envs: Pool::default(),
             probe_atlas: probes::ProbeAtlas::placeholder(device),
             capturing: false,
+            decals: decals::DecalPass::new(device, &pipelines.view_layout),
             gi: gi::GiState::new(device),
             fx: screen_fx::ScreenFxState::new(device),
             draw_counter: stats::DrawCounter::default(),
@@ -859,8 +884,38 @@ impl Renderer {
         bytes: &[u8],
         srgb: bool,
     ) -> Result<TextureHandle, RenderError> {
+        self.create_texture_from_bytes_with(ctx, bytes, &TextureOptions::new(srgb))
+    }
+
+    /// Decodes a PNG/JPEG and uploads it with `options` (colour space, largest edge,
+    /// mipmaps; see [`TextureOptions`]).
+    pub fn create_texture_from_bytes_with(
+        &mut self,
+        ctx: &GpuContext,
+        bytes: &[u8],
+        options: &TextureOptions,
+    ) -> Result<TextureHandle, RenderError> {
         let image = decode_rgba8(bytes)?;
-        self.create_texture_rgba8(ctx, image.width, image.height, &image.pixels, srgb)
+        self.create_texture_image_with(ctx, image, options)
+    }
+
+    /// Uploads a decoded image with `options`, downscaling it first when it is larger than
+    /// [`TextureOptions::max_size`] (see [`crate::texture_options::fit_image`]).
+    pub fn create_texture_image_with(
+        &mut self,
+        ctx: &GpuContext,
+        image: Rgba8Image,
+        options: &TextureOptions,
+    ) -> Result<TextureHandle, RenderError> {
+        let image = crate::texture_options::fit_image(image, options);
+        self.upload_texture(
+            ctx,
+            image.width,
+            image.height,
+            &image.pixels,
+            options.srgb,
+            options.mipmaps,
+        )
     }
 
     /// Uploads tightly packed RGBA8 pixels with a full mip chain.
@@ -872,6 +927,18 @@ impl Renderer {
         pixels: &[u8],
         srgb: bool,
     ) -> Result<TextureHandle, RenderError> {
+        self.upload_texture(ctx, width, height, pixels, srgb, true)
+    }
+
+    fn upload_texture(
+        &mut self,
+        ctx: &GpuContext,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        srgb: bool,
+        mipmaps: bool,
+    ) -> Result<TextureHandle, RenderError> {
         let texture = gpu_util::upload_rgba8(
             &ctx.device,
             &ctx.queue,
@@ -880,6 +947,7 @@ impl Renderer {
             height,
             pixels,
             srgb,
+            mipmaps,
             "user texture",
         )?;
         let (index, generation) = self.textures.insert(texture);
@@ -990,6 +1058,7 @@ impl Renderer {
             uv_transform: crate::frame::UvTransform::IDENTITY,
             sampler: crate::frame::SamplerOptions::default(),
             stylized: crate::effects::StylizedShading::default(),
+            custom: None,
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);
         let materials: Vec<MaterialParams> = scene
@@ -1283,6 +1352,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ember readback frame"),
             });
+        self.wait_for_shaders = true;
         self.encode_frame(
             ctx,
             &mut encoder,
@@ -1292,6 +1362,7 @@ impl Renderer {
             width,
             height,
         );
+        self.wait_for_shaders = false;
         overlay(ctx, &mut encoder, &readback.view, Readback::FORMAT);
         encoder.copy_texture_to_buffer(
             readback.texture.as_image_copy(),
@@ -1500,7 +1571,7 @@ impl Renderer {
                 .as_ref()
                 .expect("targets exist before lighting");
 
-            self.lighting_group = Some(bind_group(
+            self.lighting_group = Some(bind_group_with(
                 device,
                 "lighting bind group",
                 &self.pipelines.lighting_layout,
@@ -1536,6 +1607,10 @@ impl Renderer {
                     ),
                     self.fx.area.as_entire_binding(),
                 ],
+                &[(
+                    DECAL_BINDING,
+                    wgpu::BindingResource::TextureView(self.decals.view()),
+                )],
             ));
         }
         if self.sky_group.is_none() {

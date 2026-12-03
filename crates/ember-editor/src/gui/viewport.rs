@@ -836,6 +836,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         ) < 1.0;
         match ui_preview::click_target(hovered_icon, ui_hit, faded) {
             ui_preview::ClickTarget::Select(id) => {
+                ui.entity_clicked();
                 if modifiers.command || modifiers.shift {
                     core.selection.toggle(id);
                 } else {

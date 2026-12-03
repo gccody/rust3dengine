@@ -12,6 +12,8 @@ struct View {
     camera_pos: vec4<f32>,
     // width, height, 1 / width, 1 / height.
     viewport: vec4<f32>,
+    // x: seconds (`FrameDesc::time`, read by custom material shaders).
+    time: vec4<f32>,
 };
 
 struct DrawData {
@@ -36,6 +38,8 @@ struct DrawData {
     rim: vec4<f32>,
     // Outline: rgb color, w width in pixels (0 = none).
     outline: vec4<f32>,
+    // Parameters of the material's custom shader (packed by `CustomShaderInfo::pack`).
+    custom: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;

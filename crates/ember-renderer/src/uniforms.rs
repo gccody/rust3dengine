@@ -43,9 +43,22 @@ pub(crate) struct ViewUniform {
     pub inv_view_proj: [[f32; 4]; 4],
     pub camera_pos: [f32; 4],
     pub viewport: [f32; 4],
+    /// x: seconds ([`crate::FrameDesc::time`], read by custom material shaders).
+    pub time: [f32; 4],
 }
 
 impl ViewUniform {
+    /// The same view at time `seconds` (non-finite values become 0).
+    pub(crate) fn with_time(mut self, seconds: f32) -> Self {
+        self.time = [
+            if seconds.is_finite() { seconds } else { 0.0 },
+            0.0,
+            0.0,
+            0.0,
+        ];
+        self
+    }
+
     /// The camera view. `camera_pos.w` is 1 for perspective and 0 for orthographic
     /// projections (parallel view rays).
     pub(crate) fn new(
@@ -68,6 +81,7 @@ impl ViewUniform {
                 .extend(if orthographic { 0.0 } else { 1.0 })
                 .to_array(),
             viewport: [w, h, 1.0 / w, 1.0 / h],
+            time: [0.0; 4],
         }
     }
 
@@ -82,6 +96,7 @@ impl ViewUniform {
             inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0; 4],
             viewport: [1.0; 4],
+            time: [0.0; 4],
         }
     }
 }
@@ -107,6 +122,8 @@ pub(crate) struct GpuDraw {
     pub rim: [f32; 4],
     /// Outline: rgb color, w width in pixels (0 = none).
     pub outline: [f32; 4],
+    /// Parameters of the material's custom shader (see [`crate::CustomShading`]).
+    pub custom: [[f32; 4]; 4],
 }
 
 impl GpuDraw {
@@ -160,6 +177,10 @@ impl GpuDraw {
             toon: stylized[0],
             rim: stylized[1],
             outline: stylized[2],
+            custom: m
+                .custom
+                .as_ref()
+                .map_or([[0.0; 4]; 4], crate::CustomShading::packed_params),
         }
     }
 }
@@ -386,6 +407,9 @@ pub(crate) struct Batch {
     pub masked: bool,
     /// Skinned / morphed draws (deformed pipelines, second vertex stream, group 3).
     pub deformed: bool,
+    /// Custom shader pipelines of the draws (0: built-in shading, else the shader's pool
+    /// index + 1).
+    pub shader: u32,
     pub first: u32,
     pub count: u32,
 }
@@ -404,6 +428,8 @@ pub(crate) struct SortItem {
     pub mirrored: bool,
     pub masked: bool,
     pub deformed: bool,
+    /// See [`Batch::shader`].
+    pub shader: u32,
     pub material: usize,
     pub mesh: usize,
     pub draw: u32,
@@ -418,6 +444,7 @@ pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) ->
             i.mirrored,
             i.masked,
             i.deformed,
+            i.shader,
             i.material,
             i.mesh,
             i.draw,
@@ -441,7 +468,8 @@ pub(crate) fn merge_batches(items: &[SortItem], instances: &mut Vec<u32>) -> Vec
                     && b.double_sided == item.double_sided
                     && b.mirrored == item.mirrored
                     && b.masked == item.masked
-                    && b.deformed == item.deformed =>
+                    && b.deformed == item.deformed
+                    && b.shader == item.shader =>
             {
                 b.count += 1;
             }
@@ -452,6 +480,7 @@ pub(crate) fn merge_batches(items: &[SortItem], instances: &mut Vec<u32>) -> Vec
                 mirrored: item.mirrored,
                 masked: item.masked,
                 deformed: item.deformed,
+                shader: item.shader,
                 first: index,
                 count: 1,
             }),
@@ -485,8 +514,8 @@ mod tests {
 
     #[test]
     fn layouts_match_wgsl() {
-        assert_eq!(size_of::<ViewUniform>(), 352);
-        assert_eq!(size_of::<GpuDraw>(), 256);
+        assert_eq!(size_of::<ViewUniform>(), 368);
+        assert_eq!(size_of::<GpuDraw>(), 320);
         assert_eq!(size_of::<UvTransformUniform>(), 160);
         assert_eq!(size_of::<GpuLocalLight>(), 64);
         assert_eq!(size_of::<GpuDirLight>(), 32);
@@ -608,6 +637,7 @@ mod tests {
                 mirrored: false,
                 masked: false,
                 deformed: false,
+                shader: 0,
                 material: 1,
                 mesh: 5,
                 draw: 0,
@@ -617,6 +647,7 @@ mod tests {
                 mirrored: false,
                 masked: false,
                 deformed: false,
+                shader: 0,
                 material: 0,
                 mesh: 5,
                 draw: 1,
@@ -626,6 +657,7 @@ mod tests {
                 mirrored: false,
                 masked: false,
                 deformed: false,
+                shader: 0,
                 material: 1,
                 mesh: 5,
                 draw: 2,
@@ -635,6 +667,7 @@ mod tests {
                 mirrored: false,
                 masked: false,
                 deformed: false,
+                shader: 0,
                 material: 1,
                 mesh: 5,
                 draw: 3,
@@ -644,6 +677,7 @@ mod tests {
                 mirrored: false,
                 masked: false,
                 deformed: false,
+                shader: 0,
                 material: 1,
                 mesh: 2,
                 draw: 4,
@@ -717,10 +751,23 @@ mod tests {
             mirrored: false,
             masked: false,
             deformed: false,
+            shader: 0,
             material: 0,
             mesh,
             draw,
         };
+        // Draws with different custom shaders never share a call.
+        let mut instances = Vec::new();
+        let custom = SortItem {
+            shader: 3,
+            ..s(1, 7)
+        };
+        let batches = merge_batches(&[s(1, 6), custom, s(1, 8)], &mut instances);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[1].shader, 3);
+        let mut items = [s(1, 6), custom, s(1, 8)];
+        let batches = build_batches(&mut items, &mut instances);
+        assert_eq!(batches.len(), 2);
         let mut instances = Vec::new();
         let batches = merge_batches(&[s(1, 5), s(1, 2), s(2, 0), s(1, 9)], &mut instances);
         assert_eq!(instances, vec![5, 2, 0, 9]);

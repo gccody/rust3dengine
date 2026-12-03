@@ -360,6 +360,13 @@ pub struct Material {
     pub wrap_v: TextureWrap,
     /// Toon bands, rim light and outlines (plain PBR by default).
     pub stylized: StylizedShading,
+    /// Custom material shader: `builtin:<id>` (a preset such as `builtin:dissolve`) or a
+    /// project `.wgsl` file (see [`crate::material_shader`] and `docs/custom-shaders.md`).
+    /// `None`: the built-in shading.
+    pub shader: Option<String>,
+    /// Values of the shader's `@param`s by name (each uses as many components as the
+    /// parameter has; missing ones take the shader's defaults).
+    pub shader_params: BTreeMap<String, Vec4>,
 }
 
 impl Default for Material {
@@ -386,6 +393,8 @@ impl Default for Material {
             wrap_u: TextureWrap::Repeat,
             wrap_v: TextureWrap::Repeat,
             stylized: StylizedShading::default(),
+            shader: None,
+            shader_params: BTreeMap::new(),
         }
     }
 }

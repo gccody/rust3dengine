@@ -13,6 +13,7 @@
 //! [`crash`] (crash reports).
 
 pub mod animation;
+pub mod asset_import;
 pub mod bindings;
 pub mod bindings_animation;
 pub mod bindings_audio;
@@ -27,9 +28,11 @@ mod bindings_platform;
 mod bindings_rebind;
 mod bindings_save;
 mod bindings_scene;
+mod bindings_shaders;
 pub mod bindings_ui;
 pub mod build_info;
 pub mod crash;
+pub mod decals;
 pub mod display;
 pub mod export;
 pub mod export_targets;
@@ -41,8 +44,11 @@ pub mod input_map;
 pub mod lod;
 pub mod log;
 pub mod logfile;
+pub mod material_shaders;
 pub mod messages;
 pub mod navigation;
+pub mod particle_meshes;
+pub mod particle_trails;
 pub mod particles;
 pub mod pause_menu;
 pub mod physics_meshes;

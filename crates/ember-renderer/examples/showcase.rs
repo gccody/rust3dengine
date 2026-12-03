@@ -345,6 +345,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         particle_batches: &[],
         reflection_probes: &[],
         particles: &[],
+        time: 0.0,
+        decals: &[],
+        trail_batches: &[],
+        trail_strips: &[],
+        trail_points: &[],
         irradiance_volumes: &[],
         area_lights: &[],
     };

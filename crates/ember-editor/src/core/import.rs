@@ -15,6 +15,11 @@
 //! the scale and axis fix to the instance's root and assigns the extracted materials to its
 //! primitives, so the settings are chosen once, at import time, not every time it is
 //! placed. The asset browser hides these files and moves or deletes them with their model.
+//!
+//! Geometry settings apply on every load, but placed instances store their generated levels
+//! of detail in a [`Lod`] component, by node index. Saving a model's settings therefore
+//! rewrites the `Lod` of its instances in the open scene (one undo step) to the new layout:
+//! levels added, dropped or removed with the setting.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -22,95 +27,27 @@ use std::path::{Path, PathBuf};
 
 use ember_runtime::core::assets::{AssetSource, normalize_path, resolve_relative};
 use ember_runtime::core::fsutil::atomic_create_with;
-use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::lookdev;
-use serde::{Deserialize, Serialize};
+use ember_runtime::core::{EntityId, Lod, MeshRenderer, MeshSource};
+use serde::Serialize;
 
 use super::{EditorCore, EditorError, EditorResult, invalid};
 
-/// Suffix of a model's import settings file (`models/crate.glb.import.ron`).
-pub const IMPORT_SUFFIX: &str = ".import.ron";
+pub use ember_runtime::core::import_settings::{
+    CollisionImport, ColorSpace, IMPORT_SUFFIX, ModelImportSettings, NormalsImport, TEXTURE_SIZES,
+    TangentsImport, TextureImportSettings, UpAxis, has_import_settings, is_import_settings,
+    is_model_path, is_texture_path, settings_path,
+};
+
 /// Largest file accepted by an import.
 pub const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Most files one import accepts (dependencies of `.gltf` files not counted).
 pub const MAX_IMPORT_FILES: usize = 256;
 /// Most external files a `.gltf` may pull in.
 const MAX_DEPENDENCIES: usize = 512;
-/// Largest import settings file read.
-const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 /// Largest `.gltf` JSON parsed for its dependencies.
 const MAX_GLTF_JSON_BYTES: u64 = 256 * 1024 * 1024;
-
-/// The axis that points up in a model file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UpAxis {
-    /// Y up (glTF's convention, nothing to fix).
-    #[default]
-    Y,
-    /// Z up: instances are turned −90° about X so the model stands upright.
-    Z,
-}
-
-/// What a model's `.import.ron` stores (see the module docs).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ModelImportSettings {
-    /// Uniform scale applied to every placed instance (0.01 for centimetre files).
-    pub scale: f32,
-    /// The model's up axis.
-    pub up_axis: UpAxis,
-    /// Material asset per glTF material index (written by material extraction); placed
-    /// instances get them as per-primitive material slots.
-    pub materials: Vec<Option<String>>,
-}
-
-impl Default for ModelImportSettings {
-    fn default() -> Self {
-        Self {
-            scale: 1.0,
-            up_axis: UpAxis::Y,
-            materials: Vec::new(),
-        }
-    }
-}
-
-impl ModelImportSettings {
-    /// Smallest and largest accepted scale.
-    pub const SCALE_RANGE: (f32, f32) = (1e-4, 1e4);
-
-    /// Clamps the scale into [`Self::SCALE_RANGE`] (1 when not finite) and drops material
-    /// paths that are not valid material asset paths.
-    pub fn sanitized(mut self) -> Self {
-        let (lo, hi) = Self::SCALE_RANGE;
-        self.scale = if self.scale.is_finite() {
-            self.scale.clamp(lo, hi)
-        } else {
-            1.0
-        };
-        for m in &mut self.materials {
-            *m = m.take().and_then(|p| lookdev::material_path(&p).ok());
-        }
-        self
-    }
-
-    /// Whether these are the defaults (no file needs to be kept).
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// The rotation fixing the up axis.
-    pub fn rotation(&self) -> Quat {
-        match self.up_axis {
-            UpAxis::Y => Quat::IDENTITY,
-            UpAxis::Z => Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
-        }
-    }
-
-    /// Whether placing the model changes its root transform.
-    pub fn changes_transform(&self) -> bool {
-        self.scale != 1.0 || self.up_axis != UpAxis::Y
-    }
-}
 
 /// Options of one import.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +73,36 @@ impl Default for ImportOptions {
     }
 }
 
+/// What the editor shows about a texture next to its import settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TextureInfo {
+    /// Width of the image file in pixels.
+    pub width: u32,
+    /// Height of the image file in pixels.
+    pub height: u32,
+    /// Width the texture is loaded at (after the settings' size limit).
+    pub loaded_width: u32,
+    /// Height the texture is loaded at.
+    pub loaded_height: u32,
+    /// Image format of the file (`"PNG"`, `"JPEG"`).
+    pub format: String,
+    /// What the file name says the image contains when it is a data map (normal map,
+    /// roughness, ...): such images are linear with the automatic colour space.
+    pub data_map: Option<String>,
+    /// Sampled as sRGB where colour is expected (base colour, emissive).
+    pub srgb_as_color: bool,
+    /// Sampled as sRGB where data is expected (normal, roughness, occlusion).
+    pub srgb_as_data: bool,
+    /// GPU memory of the loaded texture in bytes (RGBA8, with its mipmaps).
+    pub gpu_bytes: u64,
+}
+
+/// Largest image file whose header is read for [`TextureInfo`].
+const MAX_TEXTURE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Bytes read for a texture's header: enough for PNG and for JPEG files whose metadata
+/// (EXIF, ICC profiles) comes before the frame header; others are read whole.
+const TEXTURE_HEADER_BYTES: usize = 256 * 1024;
+
 /// What an import did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ImportReport {
@@ -149,22 +116,6 @@ pub struct ImportReport {
     pub textures: Vec<String>,
     /// Problems that did not stop the import (skipped URIs, failed extraction).
     pub warnings: Vec<String>,
-}
-
-/// The import settings path of a model.
-pub fn settings_path(model: &str) -> String {
-    format!("{model}{IMPORT_SUFFIX}")
-}
-
-/// Whether a project path is a model's import settings file.
-pub fn is_import_settings(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(IMPORT_SUFFIX)
-}
-
-/// Whether a path names a glTF model.
-pub fn is_model_path(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
-    p.ends_with(".glb") || p.ends_with(".gltf")
 }
 
 /// The folder a file of this name goes to when the import names none.
@@ -387,35 +338,41 @@ fn source_file_name(src: &Path) -> EditorResult<String> {
     Ok(name.to_string())
 }
 
+/// The format (PNG or JPEG) of an image file from its first bytes, and its dimensions read
+/// from the header alone (no pixels are decoded).
+fn image_header(bytes: &[u8]) -> (Option<&'static str>, Result<(u32, u32), String>) {
+    let reader = match image::ImageReader::new(io::Cursor::new(bytes)).with_guessed_format() {
+        Ok(r) => r,
+        Err(e) => return (None, Err(e.to_string())),
+    };
+    let format = match reader.format() {
+        Some(image::ImageFormat::Png) => Some("PNG"),
+        Some(image::ImageFormat::Jpeg) => Some("JPEG"),
+        _ => None,
+    };
+    (format, reader.into_dimensions().map_err(|e| e.to_string()))
+}
+
 impl EditorCore {
-    /// The import settings of a model (defaults when it has none or they do not parse).
+    /// The import settings of a model (defaults when it has none).
+    ///
+    /// # Errors
+    /// Not a model path, or a settings file that cannot be read or parsed.
     pub fn model_import_settings(&self, model: &str) -> EditorResult<ModelImportSettings> {
         let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
         if !is_model_path(&model) {
             return Err(invalid(format!("`{model}` is not a .glb or .gltf model")));
         }
-        let path = settings_path(&model);
-        if !self.assets.exists(&path) {
-            return Ok(ModelImportSettings::default());
-        }
-        let bytes = self
-            .assets
-            .read(&path)
-            .map_err(|e| invalid(e.to_string()))?;
-        if bytes.len() > MAX_SETTINGS_BYTES {
-            return Err(invalid(format!("{path} is too large")));
-        }
-        let text = String::from_utf8(bytes).map_err(|_| invalid(format!("{path} is not UTF-8")))?;
-        let settings: ModelImportSettings = ron::Options::default()
-            .with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
-            .from_str(&text)
-            .map_err(|e| invalid(format!("{path}: {e}")))?;
-        Ok(settings.sanitized())
+        ember_runtime::core::import_settings::model_settings(self.assets.as_ref(), &model)
+            .map_err(|e| invalid(e.to_string()))
     }
 
     /// Stores a model's import settings (deleting the file when they are the defaults).
-    /// Instances already in scenes keep their transforms; the settings apply to placements
-    /// made afterwards.
+    /// Placement settings (scale, up axis, materials, colliders) apply to placements made
+    /// afterwards; geometry settings (normals, tangents, optimisation, levels of detail)
+    /// apply to every load, so instances already in scenes reload with them. The [`Lod`]
+    /// components of the model's instances in the open scene are rewritten to the new
+    /// levels of detail ([`EditorCore::sync_model_lods`]).
     pub fn set_model_import_settings(
         &mut self,
         model: &str,
@@ -429,21 +386,257 @@ impl EditorCore {
             return Err(invalid(format!("`{model}` does not exist")));
         }
         let settings = settings.sanitized();
-        let path = settings_path(&model);
-        if settings.is_default() {
-            super::remove_project_file(&self.assets, &path)?;
-        } else {
-            let config = ron::ser::PrettyConfig::default()
-                .struct_names(false)
-                .indentor("  ".to_string());
-            let body = ron::ser::to_string_pretty(&settings, config)
-                .map_err(|e| EditorError::Io(e.to_string()))?;
-            let text = format!(
-                "// Import settings of {model}, applied when it is placed in a scene.\n{body}\n"
-            );
-            self.write_asset_text(&path, &text)?;
+        let header = format!("Import settings of {model}, applied when it is loaded or placed.");
+        self.write_import_settings(&model, settings.is_default(), &header, &settings)?;
+        match self.sync_model_lods(&model) {
+            Ok(0) => {}
+            Ok(n) => {
+                self.log.info(
+                    "editor",
+                    format!("updated the levels of detail of {n} placed instance(s) of {model}"),
+                );
+            }
+            Err(e) => {
+                self.log.warn(
+                    "editor",
+                    format!("could not update the levels of detail of {model}: {e}"),
+                );
+            }
         }
         Ok(settings)
+    }
+
+    /// Rewrites the [`Lod`] components of `model`'s instances in the open scene to the
+    /// model's current node layout (what placing it again would give them): an instance
+    /// whose mesh now has generated or hand-made levels gets them, one whose levels are
+    /// gone loses its `Lod`, and existing tuning (screen sizes of the levels that remain,
+    /// culling, hysteresis, a forced level) is kept. A `Lod` that also lists meshes from
+    /// elsewhere was set up by hand and is left alone. Returns how many entities changed;
+    /// all changes are one undo step.
+    ///
+    /// # Errors
+    /// The model cannot be parsed, or the edit fails.
+    pub fn sync_model_lods(&mut self, model: &str) -> EditorResult<usize> {
+        let layout = ember_runtime::render::load_model_nodes(self.assets.as_ref(), model)
+            .map_err(invalid)?;
+        let groups = ember_runtime::lod::lod_groups(&layout.nodes);
+        let world = self.active_world();
+        let mut plan: Vec<(EntityId, Option<Lod>)> = Vec::new();
+        for id in world.entities() {
+            let Some(node) = world.get::<MeshRenderer>(id).and_then(|mr| match &mr.mesh {
+                MeshSource::Gltf { path, node } if path == model => Some(*node),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let current = world.get::<Lod>(id).as_deref().cloned();
+            let from_model =
+                |m: &MeshSource| matches!(m, MeshSource::Gltf { path, .. } if path == model);
+            if current
+                .as_ref()
+                .is_some_and(|l| !l.levels.iter().all(|level| from_model(&level.mesh)))
+            {
+                continue;
+            }
+            let wanted = groups.iter().find(|g| g.primary == node).map(|g| {
+                let mut lod = ember_runtime::lod::group_component(g, model);
+                if let Some(old) = &current {
+                    for (new, previous) in lod.levels.iter_mut().zip(&old.levels) {
+                        new.screen_size = previous.screen_size;
+                    }
+                    lod.cull_screen_size = old.cull_screen_size;
+                    lod.cull_distance = old.cull_distance;
+                    lod.hysteresis = old.hysteresis;
+                    lod.force_level = old.force_level;
+                }
+                lod
+            });
+            if wanted != current {
+                plan.push((id, wanted));
+            }
+        }
+        if plan.is_empty() {
+            return Ok(0);
+        }
+        let count = plan.len();
+        self.edit(&format!("Update levels of detail of {model}"), |w, _| {
+            for (id, lod) in plan {
+                match lod {
+                    Some(lod) => w.insert(id, lod).map_err(|e| invalid(e.to_string()))?,
+                    None => {
+                        w.remove::<Lod>(id);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(count)
+    }
+
+    /// The settings a change to a model's import settings starts from: the stored ones, or
+    /// the defaults when the settings file is broken (reported as a console warning), so
+    /// saving over a broken file repairs it instead of failing.
+    ///
+    /// # Errors
+    /// Not a model path.
+    pub fn model_import_settings_for_edit(
+        &mut self,
+        model: &str,
+    ) -> EditorResult<ModelImportSettings> {
+        let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
+        if !is_model_path(&model) {
+            return Err(invalid(format!("`{model}` is not a .glb or .gltf model")));
+        }
+        match ember_runtime::core::import_settings::model_settings(self.assets.as_ref(), &model) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                self.log.warn(
+                    "editor",
+                    format!("{e}; the change starts from the default settings"),
+                );
+                Ok(ModelImportSettings::default())
+            }
+        }
+    }
+
+    /// The settings a change to a texture's import settings starts from (see
+    /// [`EditorCore::model_import_settings_for_edit`]).
+    ///
+    /// # Errors
+    /// Not a PNG or JPEG path.
+    pub fn texture_import_settings_for_edit(
+        &mut self,
+        texture: &str,
+    ) -> EditorResult<TextureImportSettings> {
+        let texture = normalize_path(texture).map_err(|e| invalid(e.to_string()))?;
+        if !is_texture_path(&texture) {
+            return Err(invalid(format!("`{texture}` is not a PNG or JPEG texture")));
+        }
+        match ember_runtime::core::import_settings::texture_settings(self.assets.as_ref(), &texture)
+        {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                self.log.warn(
+                    "editor",
+                    format!("{e}; the change starts from the default settings"),
+                );
+                Ok(TextureImportSettings::default())
+            }
+        }
+    }
+
+    /// The import settings of a texture image (defaults when it has none).
+    ///
+    /// # Errors
+    /// Not a PNG or JPEG path, or a settings file that cannot be read or parsed.
+    pub fn texture_import_settings(&self, texture: &str) -> EditorResult<TextureImportSettings> {
+        let texture = normalize_path(texture).map_err(|e| invalid(e.to_string()))?;
+        if !is_texture_path(&texture) {
+            return Err(invalid(format!("`{texture}` is not a PNG or JPEG texture")));
+        }
+        ember_runtime::core::import_settings::texture_settings(self.assets.as_ref(), &texture)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Stores a texture's import settings (deleting the file when they are the defaults).
+    /// Renderers watch the settings file, so every use of the texture reloads with them.
+    pub fn set_texture_import_settings(
+        &mut self,
+        texture: &str,
+        settings: TextureImportSettings,
+    ) -> EditorResult<TextureImportSettings> {
+        let texture = normalize_path(texture).map_err(|e| invalid(e.to_string()))?;
+        if !is_texture_path(&texture) {
+            return Err(invalid(format!("`{texture}` is not a PNG or JPEG texture")));
+        }
+        if !self.assets.exists(&texture) {
+            return Err(invalid(format!("`{texture}` does not exist")));
+        }
+        let settings = settings.sanitized();
+        let header = format!("Import settings of {texture}, applied when it is loaded.");
+        self.write_import_settings(&texture, settings.is_default(), &header, &settings)?;
+        self.log
+            .info("editor", format!("saved the import settings of {texture}"));
+        Ok(settings)
+    }
+
+    /// The size, format and effective colour space of a texture with its current settings
+    /// (decodes only the image header).
+    ///
+    /// # Errors
+    /// Not a texture, missing or unreadable, or broken settings.
+    pub fn texture_info(&self, texture: &str) -> EditorResult<TextureInfo> {
+        let texture = normalize_path(texture).map_err(|e| invalid(e.to_string()))?;
+        let settings = self.texture_import_settings(&texture)?;
+        if self
+            .assets
+            .size(&texture)
+            .is_some_and(|s| s > MAX_TEXTURE_FILE_BYTES)
+        {
+            return Err(invalid(format!("`{texture}` is too large")));
+        }
+        let header = self
+            .assets
+            .read_prefix(&texture, TEXTURE_HEADER_BYTES)
+            .map_err(|e| invalid(format!("{texture}: {e}")))?;
+        let (format, dimensions) = image_header(&header);
+        let format =
+            format.ok_or_else(|| invalid(format!("{texture}: not a PNG or JPEG image")))?;
+        let (width, height) = match dimensions {
+            Ok(size) => size,
+            // A header past the prefix (huge JPEG metadata): read the whole file.
+            Err(_) if header.len() == TEXTURE_HEADER_BYTES => {
+                let bytes = self
+                    .assets
+                    .read(&texture)
+                    .map_err(|e| invalid(format!("{texture}: {e}")))?;
+                image_header(&bytes)
+                    .1
+                    .map_err(|e| invalid(format!("{texture}: {e}")))?
+            }
+            Err(e) => return Err(invalid(format!("{texture}: {e}"))),
+        };
+        let (loaded_width, loaded_height) = settings.loaded_size(width, height);
+        let mut gpu_bytes = 0u64;
+        let (mut w, mut h) = (u64::from(loaded_width), u64::from(loaded_height));
+        loop {
+            gpu_bytes += w * h * 4;
+            if !settings.mipmaps || (w <= 1 && h <= 1) {
+                break;
+            }
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        Ok(TextureInfo {
+            width,
+            height,
+            loaded_width,
+            loaded_height,
+            format: format.to_string(),
+            data_map: ember_runtime::core::import_settings::data_map_kind(&texture)
+                .map(str::to_string),
+            srgb_as_color: settings.srgb(&texture, true),
+            srgb_as_data: settings.srgb(&texture, false),
+            gpu_bytes,
+        })
+    }
+
+    /// Writes (or, for defaults, removes) the settings file of `asset`.
+    fn write_import_settings<T: Serialize>(
+        &mut self,
+        asset: &str,
+        is_default: bool,
+        header: &str,
+        settings: &T,
+    ) -> EditorResult<()> {
+        let path = settings_path(asset);
+        if is_default {
+            super::remove_project_file(&self.assets, &path)
+        } else {
+            let text = ember_runtime::core::import_settings::settings_text(header, settings)
+                .map_err(EditorError::Io)?;
+            self.write_asset_text(&path, &text)
+        }
     }
 
     /// Imports files from outside the project (see the module docs). Each file is imported
@@ -569,7 +762,7 @@ impl EditorCore {
             let mut settings = ModelImportSettings {
                 scale: options.scale,
                 up_axis: options.up_axis,
-                materials: Vec::new(),
+                ..ModelImportSettings::default()
             };
             if options.extract_materials {
                 match self.extract_gltf_materials(&model_path, None, false) {
@@ -602,12 +795,12 @@ impl EditorCore {
         }
     }
 
-    /// Moves a model's import settings along when the model file moves (`from` and `to`
+    /// Moves an asset's import settings along when the model or texture file moves (`from` and `to`
     /// are normalized project paths). Renames call it, and so do their undo and redo
     /// (which move the model back and forth), so the settings always sit beside the
     /// model with whatever they contain by then. Settings already at `to` are kept.
     pub(crate) fn move_import_settings(&mut self, from: &str, to: &str) {
-        if !is_model_path(from) {
+        if !has_import_settings(from) {
             return;
         }
         let (old, new) = (settings_path(from), settings_path(to));
@@ -641,6 +834,50 @@ mod tests {
     fn crate_glb() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../projects/sandbox/assets/models/textured_crate.glb")
+    }
+
+    /// Texture info reads the header only: a PNG whose pixel data is cut off still
+    /// reports its size, and a JPEG whose metadata pushes the frame header past the read
+    /// prefix falls back to the whole file.
+    #[test]
+    fn texture_info_reads_headers_only() {
+        let (_d, mut core) = core();
+        let png =
+            ember_runtime::renderer::glb::encode_png(300, 200, &vec![77; 300 * 200 * 4]).unwrap();
+        // Pixel data cut off: decoding fails, the header is complete.
+        let cut = &png[..png.len() - 24];
+        assert!(image::load_from_memory(cut).is_err());
+        core.write_asset_bytes("art/cut.png", cut).unwrap();
+        let info = core.texture_info("art/cut.png").unwrap();
+        assert_eq!(
+            (info.width, info.height, info.format.as_str()),
+            (300, 200, "PNG")
+        );
+
+        let img = image::RgbImage::from_pixel(40, 30, image::Rgb([10, 20, 30]));
+        let mut jpeg = io::Cursor::new(Vec::new());
+        img.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = jpeg.into_inner();
+        let mut padded = jpeg[..2].to_vec();
+        for _ in 0..6 {
+            // APP15 segments of 65533 bytes of metadata each.
+            padded.extend([0xFF, 0xEF, 0xFF, 0xFF]);
+            padded.extend(std::iter::repeat_n(0u8, 0xFFFF - 2));
+        }
+        padded.extend(&jpeg[2..]);
+        assert!(padded.len() > TEXTURE_HEADER_BYTES);
+        core.write_asset_bytes("art/tagged.jpg", &padded).unwrap();
+        let info = core.texture_info("art/tagged.jpg").unwrap();
+        assert_eq!(
+            (info.width, info.height, info.format.as_str()),
+            (40, 30, "JPEG")
+        );
+
+        core.write_asset_bytes("art/fake.png", b"GIF89a....")
+            .unwrap();
+        assert!(core.texture_info("art/fake.png").is_err());
+        core.write_asset_bytes("art/short.png", &png[..20]).unwrap();
+        assert!(core.texture_info("art/short.png").is_err());
     }
 
     #[test]
@@ -923,6 +1160,7 @@ mod tests {
                     scale: f32::NAN,
                     up_axis: UpAxis::Z,
                     materials: vec![Some("../x.material.ron".into()), None],
+                    ..ModelImportSettings::default()
                 },
             )
             .unwrap();
@@ -1035,7 +1273,7 @@ mod tests {
         let s = ModelImportSettings {
             scale: 0.5,
             up_axis: UpAxis::Z,
-            materials: Vec::new(),
+            ..ModelImportSettings::default()
         };
         assert!(s.changes_transform());
         let base = ember_runtime::core::Transform::from_translation(Vec3::new(1.0, 2.0, 3.0));

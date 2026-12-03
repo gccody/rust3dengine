@@ -39,6 +39,31 @@ fn target(
     })
 }
 
+/// [`bind_group`] with further entries at explicit bindings.
+pub(crate) fn bind_group_with(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    resources: &[wgpu::BindingResource<'_>],
+    extra: &[(u32, wgpu::BindingResource<'_>)],
+) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry<'_>> = resources
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (i as u32, r))
+        .chain(extra.iter().map(|(i, r)| (*i, r)))
+        .map(|(binding, r)| wgpu::BindGroupEntry {
+            binding,
+            resource: r.clone(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
+}
+
 pub(crate) fn bind_group(
     device: &wgpu::Device,
     label: &str,
@@ -106,12 +131,49 @@ pub(crate) struct Targets {
     pub fxaa_group: wgpu::BindGroup,
     /// Depth-of-field targets, created the first time a frame uses the effect.
     pub dof: Option<DofTargets>,
-    /// The scene depth for soft particles (group 3 of the particle pipelines): the
-    /// multisampled depth with MSAA, so the fade can use each pixel's farthest sample.
+    /// Reads the scene depth (the multisampled depth with MSAA) for the particle depth
+    /// copy (see [`ParticleDepth`]).
     pub particle_depth_group: wgpu::BindGroup,
+    /// The soft-particle depth copy, created the first time a frame draws particles.
+    pub particle_depth: Option<ParticleDepth>,
     /// Screen-effect targets (reflections, volumetric fog), created the first time a
     /// frame uses one of them.
     pub fx: Option<FxTargets>,
+}
+
+/// The scene depth as the particle pass samples it for the soft fade: an `R32Float` copy
+/// (each pixel's farthest sample with MSAA) written by a fullscreen pass right before the
+/// particle pass.
+///
+/// The particle pass cannot sample the depth texture it tests against: wgpu records a
+/// read-only depth attachment with a *store* operation, which Vulkan's synchronisation
+/// validation reports as a write racing the sampled reads (SYNC-HAZARD-WRITE-AFTER-WRITE).
+/// With the copy, the depth attachment is an ordinary load/store attachment that no
+/// shader reads.
+#[derive(Debug)]
+pub(crate) struct ParticleDepth {
+    pub view: wgpu::TextureView,
+    /// Group 3 of the particle pipelines.
+    pub group: wgpu::BindGroup,
+}
+
+impl ParticleDepth {
+    /// Format of the copy.
+    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+
+    pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: (u32, u32)) -> Self {
+        let view = target(device, "particle scene depth", size, Self::FORMAT, 1, 1)
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle scene depth group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        Self { view, group }
+    }
 }
 
 /// Size-dependent targets of the screen effects (see `renderer/screen_fx.rs`).
@@ -386,6 +448,7 @@ impl Targets {
             dof: None,
             fx: None,
             particle_depth_group,
+            particle_depth: None,
             depth_view: depth,
             normal_view: normal,
             hdr_view: hdr,

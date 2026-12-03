@@ -32,6 +32,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `Renderer::new(ctx, output_format)` | Builds the pipelines, the BRDF LUT and the procedural sky environment |
 | `create_mesh` / `try_create_mesh` / `destroy_mesh` / `mesh_bounds` | `MeshData` → `MeshHandle` (generational, `Copy + Eq + Hash`) |
 | `create_texture_from_bytes` / `create_texture_rgba8` / `destroy_texture` / `texture_size` | PNG/JPEG or raw RGBA8 → `TextureHandle` with a full mip chain generated on the GPU. `srgb` selects color or data sampling |
+| `create_texture_from_bytes_with` / `create_texture_image_with` | The same with `TextureOptions { srgb, max_size, mipmaps }`: larger images are downscaled on the CPU first (`texture_options::fit_image`, in linear light with premultiplied alpha for color), mipmaps can be turned off (see *Import settings*) |
 | `import_gltf(ctx, bytes, loader)` | glTF/GLB → `ImportedModel { nodes, meshes, textures, skins, animations }`. External URIs go through `loader` |
 | `set_environment_hdr(ctx, Option<&[u8]>)` | Radiance `.hdr` panorama → IBL. `None` restores the procedural sky. `_with_options` adds sun clamping (`EnvironmentOptions::max_radiance`) |
 | `render(ctx, frame, view, w, h)` | Renders into any `w`×`h` view of `output_format` |
@@ -48,12 +49,17 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `MaterialParams::{uv_transform, sampler}` | Material-wide UV tiling/offset/rotation and `SamplerOptions { filter, wrap_u, wrap_v }` |
 | `FrameDesc::{particle_batches, particles}` | Camera-facing particle billboards (see *Particles*): `ParticleInstance` slices grouped by `ParticleBatch` (texture, flipbook grid, `ParticleBlendMode`) |
 | `drawn_particle_count()` | Particles drawn by the last frame after culling |
+| `FrameDesc::{trail_batches, trail_strips, trail_points}` | Particle trails and ribbons as camera-facing strips (see *Particles*): `TrailPoint { position, width, color, u }` slices, `TrailStrip { first, count }` ranges of them (head first) and `TrailBatch` ranges of strips sharing a texture, blend mode, soft distance and lit amount |
+| `drawn_trail_vertex_count()` | Trail strip vertices drawn by the last frame after culling |
+| `trails::{expand_strip, strip_indices, Facing}` | The CPU strip expansion the trail pass uses (testable without a GPU) |
 | `ParticleBatch::{soft_distance, lit}` | Soft-particle depth fade distance and scene-lighting amount of a batch (see *Particles*) |
 | `MaterialParams::stylized` | `StylizedShading`: toon bands, hard highlight, rim light, outline (see *Stylised materials*) |
 | `CameraDesc::depth_of_field`, `RenderSettings::depth_of_field` | `DepthOfFieldSettings { enabled, focus_distance, f_stop, max_blur, quality }` (see *Depth of field*) |
 | `capture_reflection_probe(ctx, frame, position, resolution)` / `destroy_reflection_probe` / `reflection_probe_count` / `is_reflection_probe` / `reflection_probe_memory` | Render the scene of `frame` around `position` into a prefiltered cubemap → `ProbeHandle`; GPU bytes held by probes and their atlas (see *Reflection probes*) |
 | `depth_of_field_allocated()` | Whether the depth-of-field targets exist (they are created on first use) |
 | `FrameDesc::reflection_probes` | `ReflectionProbeDesc` volumes of this frame (box transform, capture position, box projection, blend distance, intensity, priority) |
+| `custom_shader::compile(source)` → `CompiledShader`; `create_custom_shader(ctx, &compiled)` / `destroy_custom_shader` / `custom_shader_error` / `custom_shader_info` / `custom_shader_ready` / `custom_shader_builds_pending` / `wait_for_custom_shaders`; `MaterialParams::custom` | Validated user WGSL hooks (`vertex`, `surface`, `light`) with declared parameters; `custom_shader::PRESETS` are the five built-in looks (see *Custom material shaders*) |
+| `FrameDesc::{decals, time}`, `DecalDesc`, `MAX_DECALS`, `drawn_decal_count()` | Projected box decals of this frame (see *Decals*); `time` is the clock custom shaders read |
 | `create_irradiance_volume(ctx, &IrradianceVolumeData)` / `destroy_irradiance_volume` / `is_irradiance_volume` / `irradiance_volume_counts` / `irradiance_volume_count` / `irradiance_volume_memory` | Upload a baked probe grid → `IrradianceVolumeHandle` (see *Indirect, area and volumetric lighting*) |
 | `start_irradiance_bake(..)` / `step_irradiance_bake(ctx, frame, max_probes)` / `step_irradiance_bake_faces(ctx, frame, max_faces)` / `irradiance_bake_progress` / `irradiance_bake_faces_done` / `is_baking_irradiance` / `cancel_irradiance_bake` | Bake a volume over many calls without waiting on the GPU; `BakeStatus::Finished` carries the `IrradianceVolumeData` (`to_bytes` / `from_bytes`: the `.irradiance` file format) |
 | `FrameDesc::{irradiance_volumes, area_lights}` | `IrradianceVolumeDesc` volumes (box transform, handle, blend distance, intensity, priority, normal bias) and `AreaLightDesc` rectangles and discs of this frame |
@@ -61,7 +67,10 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 
 The CPU building blocks are public and usable without a GPU: `mesh` (generators, tangent and
 normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf` /
-`parse_gltf_with_options` (skip texture decoding for CPU-only consumers), `image_data`
+`parse_gltf_with_options` (skip texture decoding for CPU-only consumers; `ParseOptions::processing`
+applies `mesh_process`), `mesh_process` (crease-angle normals, mesh optimisation, simplification
+and generated levels of detail), `geometry_cache` (keyed binary entries of processed geometry,
+no I/O), `texture_options` (texture size fitting), `image_data`
 (PNG/JPEG/HDR decoding, `ProceduralSky`), `shadow` (cascade math), `math::Frustum`,
 `glb::GlbBuilder` (a small glTF writer with skins, morph targets and animations), `samples`
 (procedural sample assets, including the rigged arm, the morph cube, the `_LOD<n>` rock and a
@@ -130,7 +139,7 @@ strip parsing).
 | 3 | SSAO | `R8Unorm` raw | 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
 | 3b | SSAO blur | `R8Unorm` ×2 | Separable 7-tap bilateral Gaussian (horizontal then vertical) weighted by linear-depth and normal similarity, so noise disappears without bleeding across silhouettes or creases. With SSAO disabled the target is cleared to 1 |
 | 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*) |
-| 4a | Particles | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth bound read-only (attachment and sampled) | With MSAA the particles draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased; the soft fade reads each pixel's farthest depth sample. Without MSAA the depth attachment is read-only, which lets the pass sample it too (see *Particles*). Skipped when there are no particle draws and in the overdraw view |
+| 4a | Particles and trails | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth as a load/store attachment (never written: the pipelines have depth writes off) | A fullscreen pass first copies the scene depth into an `R32Float` image (each pixel's farthest sample with MSAA) for the soft fade, so the particle pass never samples its own depth attachment. Billboards and trail strips then draw in one pass, interleaved back to front. With MSAA they draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased (see *Particles*). Skipped when there are no particle or trail draws and in the overdraw view |
 | 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
 | 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
 | 5b | Depth of field | `R16Float` near-blur tiles (1/16 size) ×2, full-resolution `Rgba16Float`; all allocated on first use | Only when the view's depth of field is enabled, the camera is perspective and the view is not a data debug view (see *Depth of field*). Three passes: near-field tile maximum, tile dilation, gather. Tonemapping then reads this image instead of the forward result; bloom is built from the sharp image |
@@ -374,7 +383,70 @@ default is plain PBR and costs nothing.
   Hard edges with split normals (a cube) show small gaps at the corners, as inverted hulls
   always do.
 
-### Depth of field
+### Custom material shaders
+
+`MaterialParams::custom` (`CustomShading { shader, params }`) runs user WGSL on a material
+(the writing guide is [custom-shaders.md](custom-shaders.md)). `custom_shader::compile` runs on
+a worker thread with a 64 MiB stack; it parses the `// @` header, runs a token pre-scan
+(`custom_shader_scan.rs`: at most 256 operators per statement, nesting 32 deep, 64 `else if`
+branches per function, no declarations named after WGSL built-ins, types, aliases or
+reserved words; naga lowers expression trees recursively, so these bounds are what keeps a
+hostile operator chain from overflowing the stack), validates the snippet with naga *in
+isolation* (against
+`custom_types.wgsl` and placeholder bodies of the binding helpers, so engine internals are
+unknown identifiers), rejects module-scope variables, bindings, overrides, entry points,
+loops and oversized code (including call trees above 65 536 expressions once inlined), then
+composes it into the mesh module (`compose_engine`: common + custom types + binding helpers +
+generated `Params` and hook wrappers + user code + mesh shader) and validates that again.
+`create_custom_shader` creates the GPU module from that validated naga module
+(`ShaderSource::Naga`, wgpu's `naga-ir` feature; no WGSL is parsed again) inside
+wgpu error scopes (validation, out-of-memory, internal), so driver errors come back as
+`CustomShaderError` with the user's line numbers instead of a panic.
+
+Draws are batched by shader (`0` = built-in): each custom shader has its own forward,
+prepass, shadow and outline pipelines (rigid always, deformed when a skinned or morphed mesh
+uses it). They are built on worker threads, each inside its own error scopes (scopes are
+per thread): `create_custom_shader` prewarms the rigid set at the last frame's sample count,
+and a frame that needs a missing set starts its build and draws those materials with the
+built-in pipelines until it is ready. `render_to_rgba` and reflection probe captures wait for
+the sets they need (`wait_for_custom_shaders` waits for all;
+`custom_shader_builds_pending` and `custom_shader_ready` report progress). No wgpu pipeline
+cache is used (Vulkan-only and optional); driver shader caches make rebuilds cheap. A shader
+that fails there is marked failed, its pipelines dropped and its draws use the built-in
+pipelines. The hooks run
+in every pass, so `vertex` displacement reaches the prepass and shadows (`// @bounds` pads
+culling bounds), and `// @alpha_clip` shaders bind their material in the prepass and shadow
+pass. The hook wrappers replace non-finite results with the material's own values (checked
+on bit patterns, since GPU compilers fold `x != x`), and parameters are clamped to ±1e6
+before upload. The material textures are visible to the vertex stage so `vertex` can call
+`sample_material_level`.
+
+### Decals
+
+`FrameDesc::decals` (`DecalDesc`, at most `MAX_DECALS` = 1024 per frame) are projected box
+decals: the unit box `[-0.5, 0.5]³` placed by `transform` projects along its local -Z onto
+the opaque surfaces inside it. They are screen-space decals in two steps:
+
+1. **Decal pass** (after the depth/normal prepass, before SSAO): each decal draws its box's
+   back faces (front-face culled, no depth test, so the camera may be inside the box) into a
+   two-layer `Rgba16Float` array target at the render size. The fragment shader rebuilds the
+   world position from the resolved prepass depth, moves it into box space, discards outside
+   the box, fades over `depth_fade` near the front and back and by the angle between the
+   prepass normal and the projection (`angle_fade` is the cosine where the fade ends; it
+   reaches full strength 0.25 later), samples the colour texture (sRGB) and normal map
+   (tangent space in box axes) and blends: layer 0 accumulates colour × alpha (premultiplied
+   "over"), layer 1 the world normal × weight. Decals are drawn in ascending `sort`, equal
+   values in submission order, so overlaps layer deterministically.
+2. **Apply** (`decal_apply.wgsl`, in the opaque forward pass): the surface's base colour
+   becomes `decal.rgb + base × (1 − decal.a)` and its shading normal
+   `normalize(decal_normal + normal × (1 − weight))`, before any lighting, so decals are lit,
+   shadowed, fogged and reflect like the surface they lie on.
+
+Invalid decals (non-finite or degenerate transforms) are skipped; mirrored transforms are
+drawn unmirrored along X; colours, strengths and fades are clamped. Without decals a 1×1
+placeholder is bound and the pass does nothing. The decal buffer binds at slot 24 of the
+lighting group.
+
 
 `DepthOfFieldSettings` (in `RenderSettings`, overridden per view by
 `CameraDesc::depth_of_field`) is a thin lens: the focal length follows from the vertical
@@ -516,11 +588,13 @@ The module docs of `lighting.rs` explain the choices; in short:
   moving noise would make thin reflected objects flicker in a still image.
 - **Binding budget.** The forward shader's fragment stage may sample 16 textures (the
   WebGPU limit). These features add two (the fog volume and the reflection history, in the
-  lighting group at bindings 13–19) for 15 in all; the irradiance probes and the linear
-  depth (written by a small compute pass after the prepass) are storage buffers instead.
+  lighting group at bindings 13–19) and the decal buffer one more (binding 24), for 16 in
+  all: the forward shader is at the limit. The irradiance probes and the linear depth
+  (written by a small compute pass after the prepass) are storage buffers instead.
   `gpu_util::FORWARD_SAMPLED_TEXTURES` pins the count (a test compares it with the
   shader's declarations, and another checks the particle pipelines, which share the
-  lighting group); a feature that adds a forward texture bumps it.
+  lighting group); a new forward texture must replace one, or become a storage buffer or
+  an array layer.
 - **Allocation.** The froxel textures, the linear depth buffer and the reflection history
   exist only while a view enables an effect; their pipelines compile on first use. Captures
   (reflection probes, bakes) and the data debug views skip both effects.
@@ -562,10 +636,12 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
   skipped by the data debug views (normals, roughness, ...); the overdraw view ignores them.
 - **Soft particles.** With `ParticleBatch::soft_distance > 0` (clamped to
   `MAX_SOFT_DISTANCE`), each fragment fades with `smoothstep(0, 1, (scene depth − particle
-  depth) / soft_distance)` in view depth, read from the depth that is bound to the same
-  pass read-only (with MSAA, the farthest sample of the pixel: the per-sample depth test
-  already hides the particle behind a silhouette, so the fade must not also fade the whole
-  edge pixel). Billboards that cut into the floor or a wall lose their hard
+  depth) / soft_distance)` in view depth, read from an `R32Float` copy of the scene depth
+  made right before the pass (with MSAA, the farthest sample of the pixel: the per-sample
+  depth test already hides the particle behind a silhouette, so the fade must not also fade
+  the whole edge pixel). The pass does not sample its depth attachment, even read-only:
+  wgpu records read-only depth attachments with a store operation, which Vulkan's
+  synchronisation validation reports as SYNC-HAZARD-WRITE-AFTER-WRITE. Billboards that cut into the floor or a wall lose their hard
   intersection line. Both depths are linearized with the inverse projection, so
   perspective and orthographic views fade alike.
 - **Lit particles.** `ParticleBatch::lit` (0–1) blends the particle colour from emissive
@@ -573,6 +649,24 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
   cascaded shadow, the extra directional lights and the local lights (with their range
   window and spot cones, without local shadows) shade a camera-facing normal with wrapped
   diffuse (wrap 0.5), so a billboard is lit from behind as well, like a thin volume.
+- **Trails.** `FrameDesc::trail_points` holds the centre lines of trails and ribbons (world
+  position, width, linear colour with alpha, texture coordinate `u` along the trail),
+  `trail_strips` ranges of them (head first) and `trail_batches` ranges of strips that share
+  a texture, a `ParticleBlendMode`, a soft distance and a lit amount. Each strip is expanded
+  on the CPU (`trails::expand_strip`) into a camera-facing ribbon: at every point the side
+  vector is perpendicular to the trail's tangent and to the direction to the eye (to the view
+  direction for orthographic cameras), and it never flips sign between neighbours, so a
+  strip seen edge-on twists smoothly instead of collapsing into a bow tie. Points that are
+  not finite or have a negative width are skipped (strips with fewer than two drawable points
+  draw nothing), coincident points are merged, ranges are clipped to their slices and at
+  most 2¹⁹ points are expanded per frame (the rest are dropped with one warning). Each batch
+  is culled against the frustum by its points' bounds. The strips use the particle pipeline
+  layout and shading (`trails.wgsl` with `vs_trail`, `fs_trail_alpha`, `fs_trail_add`): the
+  same blend modes, fog, soft fade and lighting as billboards; textures are sampled with a
+  repeating sampler (U along the trail, V across), and untextured strips fade softly at their
+  edges. Alpha strips are sorted back to front by their centre's view depth and the draws of
+  billboards and trails are interleaved by depth, so a trail behind a smoke puff stays
+  behind it.
 
 ### Skinning and morph targets
 
@@ -622,6 +716,66 @@ caster selection and transparent sorting.
 fragment shader (`MaterialParams::uv_transforms`, order: base color, metallic-roughness,
 normal, occlusion, emissive). A `texCoord` override other than 0 is reported and ignored.
 
+### Import settings
+
+Textures and models can have *import settings* next to them in `<asset>.import.ron`
+(`ember_core::import_settings`). They belong to the project, not the editor: every load reads
+them through the `AssetSource` (`ember_runtime::asset_import`), so the editor viewport, asset
+previews, the player and exported games (the files are packed with their assets) load the
+same thing. A missing file means the defaults (the editor deletes the file when settings return
+to them); an unreadable one is reported and the defaults are used. Changing a settings file
+hot-reloads the asset like changing the asset itself.
+
+**Textures** (PNG/JPEG; the inspector shows them when an image is clicked in the Assets panel,
+over RPC `texture.import_settings` / `texture.set_import_settings`):
+
+| Setting | Values | Effect |
+|---|---|---|
+| `color_space` | `Auto` (default), `Srgb`, `Linear` | `Auto` follows the use: base colour and emissive slots sample sRGB, normal/metallic-roughness/occlusion slots linear, and an image whose name ends in a data-map word (`rock_normal.png`, `metal_rough.png`, `_nrm`, `_ao`, `_orm`, `_mask`, ...) is linear even in a colour slot. Only the last word counts, after resolution tokens (`_2k`), numbers, `gl`/`dx` and `map`: `rough_plaster_diff_2k.jpg` and `health_mask_color.png` stay sRGB, `rock_nor_gl_4k.png` is a normal map. `Srgb`/`Linear` force it |
+| `max_size` | `None` (default) or 32–8192 (powers of two) | Images with a longer edge are downscaled on load, keeping the aspect ratio (colour in linear light with premultiplied alpha, data on its stored values). Big reductions first average whole blocks of texels down to twice the target, so an 8K image loaded at 1K needs a 64 MiB working copy, not 1 GiB |
+| `mipmaps` | `true` (default) | Off: one level (pixel art, UI images shown at their size) |
+
+Not implemented: GPU block compression (BC7/ASTC would need an encoder and per-platform
+format selection; textures stay RGBA8, which `max_size` keeps in check), and per-texture
+filter and wrap modes (the sampler is chosen per material, `MaterialParams::sampler`).
+Textures embedded in a glTF model (GLB buffers, `data:` URIs) follow the model's material
+slots. Image files referenced by an external `.gltf` are assets of their own: when one has an
+`.import.ron`, its `color_space` and `max_size` apply inside the model too (model textures always
+get mipmaps), and editing it reloads the model.
+
+**Models** (`.glb`/`.gltf`; the *Import settings…* dialog of the asset's context menu, over RPC
+`model.import_settings` / `model.set_import_settings`). Placement settings are applied when the
+model is placed in a scene (`scale`, `up_axis`, extracted `materials`, and `collision`: a box
+fitted to each mesh's bounds, its convex hull or its exact triangles, on every mesh entity
+except skinned ones). Geometry settings are applied by the glTF importer on every load
+(`ParseOptions::processing`, `mesh_process`):
+
+| Setting | Effect |
+|---|---|
+| `normals: Import \| Smooth \| Flat`, `smoothing_angle` | Smooth: angle-weighted vertex normals where faces meeting at more than the angle (default 60°) keep a hard edge; texture seams keep their own vertices. Flat: faceted. Both regenerate tangents |
+| `tangents: Import \| Generate` | Regenerate tangents from normals and UVs (files with wrong tangents) |
+| `optimize` | Merge exactly identical vertices (skin and morph data included), drop degenerate triangles, reorder triangles for a 32-entry vertex cache (Forsyth) and number vertices in first-use order |
+| `lod_count` (0–4), `lod_reduction` (0.1–0.9) | Generated levels of detail: each level keeps `lod_reduction` of the previous level's triangles (quadric-error edge collapse onto existing vertices, so every attribute, skin weight and morph delta is kept; borders and UV/normal seams only collapse along themselves; collapses that flip a triangle or pinch the surface are refused). They become sibling nodes `<node>_LOD1`... appended after the file's nodes (node indices stay valid), level by level (every node's `_LOD1`, then every `_LOD2`, ...), so a level's node index does not depend on the level count; `instantiate_model` groups them into a `Lod` like hand-made levels (same-named siblings pair up in document order). Nodes that already have `_LOD<n>` siblings keep theirs; the levels of meshes above 1,000,000 triangles reuse the full mesh (warning), so the node layout never depends on triangle counts |
+
+Consumers that only need a model's structure (layouts for placement, clip libraries, physics
+mesh colliders) parse with `ModelDetail::Layout`: the same nodes, generated levels pointing at
+the original meshes, no processing work.
+
+Processing is cached: the first load after an import or a settings change processes the
+geometry (about 1 s for 125,000 triangles and 11 s for a million with optimisation and four
+levels) and stores the result in `<project>/.ember/cache/geometry/` (one entry per model,
+written atomically; `ember_renderer::geometry_cache`). Later loads (scene opens, play, previews,
+the player run from a project folder) read it back while the model's geometry, node structure
+and settings are unchanged; the key is a hash of exactly that input, so stale entries are never
+used, and a damaged entry is processed again. Packed bundles (exported games) have no cache
+directory and process on every load.
+
+Placed instances store their levels in a `Lod` component by node index. Saving a model's
+settings in the editor rewrites the `Lod` of its instances in the open scene (one undo step),
+keeping their tuned screen sizes and culling; a `Lod` that also lists other meshes is left
+alone. In scenes that were not open, a level whose node no longer exists draws the next finer
+level until the instance is placed again or the settings are saved with the scene open.
+
 ### Image-based lighting (computed on the GPU at load)
 
 `IblGenerator` runs compute shaders:
@@ -643,6 +797,18 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 
 ## Scene integration (runtime `SceneRenderer`)
 
+- Decals: the `decal` component (`ember_core::decal::Decal`: `size`, `color`, `texture`,
+  `normal_texture`, `normal_strength`, `max_angle` in degrees, `depth_fade`, `affect_color`,
+  `sort`) of active entities becomes a `DecalDesc` (`crate::decals` in the runtime), box =
+  entity transform × `size`, in ascending entity order. A decal whose colour texture fails to
+  load is skipped (the error is reported) instead of drawing a solid box; a failed normal map
+  only drops the normals. Created from the editor's Create menu (*Decal*, facing the surface
+  it was placed on).
+- Custom shaders: a material's `shader` (`builtin:<preset>` or a project `.wgsl`) and
+  `shader_params` are compiled by the runtime's `ShaderCache` (`material_shaders.rs`): one GPU
+  shader per reference, reloaded when the file changes, a magenta error material plus a
+  console error with the line when it does not compile. Material assets' shaders and
+  parameters merge like their other fields (inline parameter values win).
 - Components: `directional_light`, `point_light` and `spot_light` (angles in degrees) all have
   `use_temperature` + `temperature` (Kelvin) and `cast_shadows`; the `camera` component has
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
@@ -700,7 +866,42 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   step are not walked and at most `max_particles` spawns are attempted per emitter and step.
   Looping emitters wrap their cycle clock, so they keep their rate however long they run.
   The update does not allocate once each emitter's pool has grown
-  (`tests/particles_alloc.rs` enforces it).
+  (`tests/particles_alloc.rs` enforces it). Curves (`size_over_lifetime` and the trail
+  curves) have an `interpolation`: `Linear` (the default, and what older scenes load as)
+  or `Smooth`, a monotone cubic (Fritsch–Butland tangents, flat at the ends) that eases
+  between keys without overshooting them.
+- Mesh particles: `particle_emitter.mesh` (`None` by default) draws each particle as a mesh
+  instead of a billboard: `mesh` (a `MeshSource`: a primitive or a glTF node), `material`
+  (optional `.material.ron`; without it primitives are white and glTF nodes keep their own
+  materials), `align` (`Random`: each particle turns about its own random axis by its
+  rotation and spin; `Velocity`: the mesh's -Z points along the motion, rolled by the
+  rotation) and `cast_shadows`. The size (with `size_over_lifetime`) scales the mesh
+  uniformly; the particle colour (start colour × `color_over_lifetime`, clamped to 0–1)
+  tints the material's base colour, alpha included (use a `Blend` material to fade meshes
+  out), and `intensity` scales the material's emission. They are ordinary `DrawItem`s, so
+  they are lit, shadowed, fogged and batched like any mesh (`ember_runtime::particle_meshes`
+  computes the transforms; local-space emitters carry them with their drawn position and
+  rotation, not their scale).
+- Trails: `particle_emitter.trails` (off by default): `enabled`, `mode` (`PerParticle`:
+  each particle records its path; `Ribbon`: one strip through the live particles, newest to
+  oldest), `max_points` (2–64 per trail), `min_distance` (metres moved before a point is
+  recorded), `lifetime` (seconds a point lasts), `width`, `inherit_size` (× the particle's
+  size), `width_over_trail` (curve, 0 = head, 1 = tail), `inherit_color` (× the particle's
+  colour), `color_over_trail` (gradient), `texture`, `texture_mode` (`Stretch` once over the
+  trail or `Tile` every `tile_length` metres) and `show_particles` (off: only the trails
+  draw). Per-particle trails live in a ring pool per emitter (`ember_runtime::particle_trails`)
+  that reserves room for `max_particles` trails when they are switched on and is capped at
+  2²⁰ points, so recording and extraction do not allocate in a steady state either; a
+  trail ends with its particle. The emitter's blend mode, soft fade and lit amount apply to
+  its trails.
+- Editing particles: the inspector's Particle Emitter card edits curves in a graph (drag a
+  key, or drag the line to add a key there and move it; click selects a key, whose exact
+  age and value are in the row below, and ‹ › in the toolbar step through the keys; double-click adds or
+  removes; right-click and Delete remove; the toolbar sets Linear/Smooth and applies presets:
+  Constant, Grow, Shrink, Fade in, Fade out, Pulse, Ease in, Ease out) and gradients on a bar
+  with draggable key markers (same selection, add and remove gestures, presets such as
+  Fire, Smoke, Sparks, Magic and Rainbow). *Mesh particles* and *Trails* each start with one
+  checkbox and show their settings once switched on.
 - Level of detail: a `lod` component lists coarser meshes for an entity's mesh renderer
   (`levels: [{mesh, screen_size}]`, at most 8; the mesh renderer's own mesh is LOD 0 and its
   material applies to every level), plus `cull_screen_size`, `cull_distance`, `hysteresis`
@@ -852,6 +1053,15 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 
 ## Testing
 
+- Synchronisation check: run GPU tests on Vulkan with the Khronos validation layer's
+  synchronisation validation, e.g. `WGPU_BACKEND=vulkan WGPU_VALIDATION=1
+  VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true
+  VK_KHRONOS_VALIDATION_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG
+  VK_KHRONOS_VALIDATION_LOG_FILENAME=/path/vk.log cargo test -p ember-renderer --tests`, then
+  look for `SYNC-HAZARD` in the log (none as of round 6). The layer also reports
+  `VUID-StandaloneSpirv-None-10684` for naga's SPIR-V of the shared fullscreen vertex
+  shader (an explicit-layout decoration on a function-local struct): a naga code
+  generation issue unrelated to any one pass, which drivers accept.
 - Look-dev GPU tests (`tests/lookdev.rs`) check the spot cone falloff against the analytic
   value, spot and point shadows on vs off, the shadow budget, extra directional lights, fog at a
   known distance (all modes, height fog, opacity cap) and on the sky, identity and inverting
@@ -936,8 +1146,10 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   but culling bounds are computed per primitive.
 - One sampler per material (shared by its five textures); glTF sampler settings are not
   imported.
-- Particles are billboards simulated on the CPU (no GPU simulation, collisions,
-  trails/ribbons, mesh particles or sub-emitters). Alpha particles are sorted within a
+- Particles are simulated on the CPU (no GPU simulation, collisions or sub-emitters).
+  Trails are CPU-built strips; mesh particles are ordinary mesh draws the runtime
+  prepares per particle (about 1 ms per thousand; at most 10 000 drawn per emitter, keep
+  an emitter at 2 000 or fewer). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
   particles take no local light shadows.
 - Screen-space reflections only show what is on screen: off-screen and hidden objects fall
@@ -976,3 +1188,8 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 - MSAA: depth and normals for SSAO/lines are resolved from the nearest sample; alpha-tested
   edges are not anti-aliased (no alpha-to-coverage).
 - LUT values are clamped to 0–1 (display LUTs); HDR `.cube` LUTs are not supported.
+- Decals affect opaque and masked surfaces only (blended surfaces have no prepass depth),
+  and change base colour and normals only (not roughness, metallic or emission). They are
+  projected onto everything in the box, including moving objects; keep boxes tight.
+- Custom shaders cannot loop, declare bindings or read engine data beyond the documented
+  inputs; the overdraw and wireframe debug views ignore `vertex` displacement.

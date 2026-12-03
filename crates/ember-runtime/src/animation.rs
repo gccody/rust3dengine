@@ -29,15 +29,12 @@ use ember_animation::{
     Pose, PoseBuffer, Property, RestPose, crossed_ordered, evaluate, evaluate_into, marker_order,
     root_motion_delta, root_motion_yaw_delta, wrap_time,
 };
-use ember_core::assets::{AssetSource, resolve_relative};
+use ember_core::assets::AssetSource;
 use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
     AnimationEvent, Animator, EntityId, MorphWeights, Skin, Transform, World, world::Uid,
 };
-use ember_renderer::gltf_import::{
-    GltfAnimation, GltfAnimationPath, GltfInterpolation, GltfScene, ParseOptions,
-    parse_gltf_with_options,
-};
+use ember_renderer::gltf_import::{GltfAnimation, GltfAnimationPath, GltfInterpolation, GltfScene};
 use serde::Serialize;
 
 use crate::log::EngineLog;
@@ -259,20 +256,11 @@ pub fn clip_from_gltf(animation: &GltfAnimation, node_count: usize) -> Result<Cl
 
 /// Loads the clip library of a glTF/GLB asset (CPU only).
 pub fn load_library(assets: &dyn AssetSource, path: &str) -> Result<ClipLibrary, String> {
-    let bytes = assets.read(path).map_err(|e| format!("{path}: {e}"))?;
-    let loader = |uri: &str| -> Option<Vec<u8>> {
-        let p = resolve_relative(path, uri).ok()?;
-        assets.read(&p).ok()
-    };
-    let scene = parse_gltf_with_options(
-        &bytes,
-        &loader,
-        ParseOptions {
-            decode_textures: false,
-        },
-    )
-    .map_err(|e| format!("{path}: {e}"))?;
-    Ok(ClipLibrary::from_scene(&scene))
+    // Parsed with the model's import settings: generated level-of-detail nodes are part of
+    // the node list, so clip node indices match the instantiated model's.
+    let parsed =
+        crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
+    Ok(ClipLibrary::from_scene(&parsed.scene))
 }
 
 /// The pose of one clip at `time` (clamped to the clip), for previews. Only animated

@@ -595,6 +595,21 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}.",
     },
     MethodDoc {
+        name: "shader.presets",
+        params: "",
+        doc: "The built-in custom material shaders (toon ramp, triplanar, vertex colour blend, wind, dissolve). Returns {presets: [{id, name, reference, shader: {description, params, hooks, alpha_clip}}]}; a material uses one with `shader: reference`.",
+    },
+    MethodDoc {
+        name: "shader.check",
+        params: "shader: string",
+        doc: "Compile a custom shader (`builtin:<id>` or a project .wgsl path) exactly as the runtime will. Returns {reference, shader?: {description, params, hooks, alpha_clip}, error?: string, line?: int}; with an error, materials using it render magenta.",
+    },
+    MethodDoc {
+        name: "shader.create",
+        params: "path?: string, preset?: string, overwrite?: bool",
+        doc: "Write a new .wgsl shader: an editable copy of a preset, or a starter template. Without `path`, a free shaders/<preset>.wgsl is chosen. Returns {path}.",
+    },
+    MethodDoc {
         name: "material.assign",
         params: "id: int, path: string",
         doc: "Make a material asset the material of an entity's mesh renderer (one undo step): per-primitive slots are cleared and the inline tint (base colour, emissive, fading alpha mode) is reset so the object looks like the asset. Returns {path, replaced_slots}.",
@@ -622,12 +637,22 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "model.import_settings",
         params: "path: string",
-        doc: "A model's import settings: {scale, up_axis, materials} (applied when it is placed in a scene).",
+        doc: "A model's import settings: {scale, up_axis, materials, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction}. Scale, up axis, materials and collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") apply when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize and generated levels of detail (`<node>_LOD<n>` nodes) apply every time it loads.",
     },
     MethodDoc {
         name: "model.set_import_settings",
-        params: "path: string, settings: {scale?, up_axis?, materials?}",
-        doc: "Change a model's import settings (missing fields keep their values). Affects placements made afterwards. Returns the stored settings.",
+        params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?}",
+        doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Placement settings affect placements made afterwards, geometry settings reload the model everywhere. Returns the stored settings.",
+    },
+    MethodDoc {
+        name: "texture.import_settings",
+        params: "path: string",
+        doc: "A PNG/JPEG texture's import settings and what they give: {settings: {color_space: \"Auto\"|\"Srgb\"|\"Linear\", max_size: int|null, mipmaps}, info: {width, height, loaded_width, loaded_height, format, data_map, srgb_as_color, srgb_as_data, gpu_bytes}}.",
+    },
+    MethodDoc {
+        name: "texture.set_import_settings",
+        params: "path: string, settings: {color_space?, max_size?, mipmaps?}",
+        doc: "Change a texture's import settings (missing fields keep their values; `max_size` null for the file's size, else rounded down to a power of two 32-8192). Every use of the texture reloads with them. Returns {settings, info} like texture.import_settings.",
     },
     MethodDoc {
         name: "export.game",
@@ -2014,6 +2039,27 @@ pub fn dispatch(
             let material = core.write_material(path, patch).map_err(from_editor)?;
             Ok(json!({"path": path, "material": material}))
         }
+        "shader.presets" => Ok(json!({"presets": core.shader_presets()})),
+        "shader.check" => {
+            let check = core
+                .check_shader(req_str(p, "shader")?)
+                .map_err(from_editor)?;
+            Ok(json!(check))
+        }
+        "shader.create" => {
+            let preset = param(p, "preset").and_then(Value::as_str);
+            let overwrite = param(p, "overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let path = match param(p, "path").and_then(Value::as_str) {
+                Some(path) => path.to_string(),
+                None => core.unused_shader_path(preset.unwrap_or("shader")),
+            };
+            let path = core
+                .create_shader(&path, preset, overwrite)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
         "material.extract_gltf" => {
             let overwrite = param(p, "overwrite")
                 .and_then(Value::as_bool)
@@ -2112,7 +2158,10 @@ pub fn dispatch(
                 .filter(|v| v.is_object())
                 .cloned()
                 .ok_or_else(|| RpcError::invalid_params("`settings` must be an object"))?;
-            let current = core.model_import_settings(path).map_err(from_editor)?;
+            // A broken settings file is replaced (with a console warning), not an error.
+            let current = core
+                .model_import_settings_for_edit(path)
+                .map_err(from_editor)?;
             let mut value =
                 serde_json::to_value(&current).map_err(|e| RpcError::app(e.to_string()))?;
             merge(&mut value, patch);
@@ -2122,6 +2171,32 @@ pub fn dispatch(
                 .set_model_import_settings(path, settings)
                 .map_err(from_editor)?;
             serde_json::to_value(&stored).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "texture.import_settings" => {
+            let path = req_str(p, "path")?;
+            let settings = core.texture_import_settings(path).map_err(from_editor)?;
+            let info = core.texture_info(path).map_err(from_editor)?;
+            Ok(json!({"settings": settings, "info": info}))
+        }
+        "texture.set_import_settings" => {
+            let path = req_str(p, "path")?;
+            let patch = param(p, "settings")
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| RpcError::invalid_params("`settings` must be an object"))?;
+            let current = core
+                .texture_import_settings_for_edit(path)
+                .map_err(from_editor)?;
+            let mut value =
+                serde_json::to_value(current).map_err(|e| RpcError::app(e.to_string()))?;
+            merge(&mut value, patch);
+            let settings: crate::core::TextureImportSettings = serde_json::from_value(value)
+                .map_err(|e| RpcError::invalid_params(format!("invalid settings: {e}")))?;
+            let stored = core
+                .set_texture_import_settings(path, settings)
+                .map_err(from_editor)?;
+            let info = core.texture_info(path).map_err(from_editor)?;
+            Ok(json!({"settings": stored, "info": info}))
         }
         "export.game" => {
             let out = PathBuf::from(req_str(p, "out_dir")?);
@@ -2423,6 +2498,272 @@ mod tests {
         assert_eq!(core.settings.environment.exposure_ev, 1.0);
         let r = set(&mut core, json!({"bloom": {"enabled": false}}));
         assert_eq!(r["environment"]["exposure_ev"], json!(1.0), "kept");
+    }
+
+    #[test]
+    fn texture_and_model_import_settings_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let png = encode_png(640, 320, &vec![128; 640 * 320 * 4]).unwrap();
+        core.write_asset_bytes("art/wall_normal.png", &png).unwrap();
+        let r = rpc(
+            &mut core,
+            "texture.import_settings",
+            json!({"path": "art/wall_normal.png"}),
+        )
+        .unwrap();
+        assert_eq!(
+            r["settings"],
+            json!({"color_space": "Auto", "max_size": null, "mipmaps": true})
+        );
+        assert_eq!(r["info"]["width"], json!(640));
+        assert_eq!(r["info"]["format"], json!("PNG"));
+        assert_eq!(r["info"]["data_map"], json!("normal map"));
+        assert_eq!(
+            r["info"]["srgb_as_color"],
+            json!(false),
+            "auto: a normal map"
+        );
+        let r = rpc(
+            &mut core,
+            "texture.set_import_settings",
+            json!({"path": "art/wall_normal.png", "settings": {"max_size": 300, "color_space": "Srgb"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            r["settings"]["max_size"],
+            json!(256),
+            "snapped to a power of two"
+        );
+        assert_eq!(r["info"]["loaded_width"], json!(256));
+        assert_eq!(r["info"]["loaded_height"], json!(128));
+        assert_eq!(r["info"]["srgb_as_data"], json!(true));
+        assert!(
+            core.assets
+                .full_path("art/wall_normal.png.import.ron")
+                .unwrap()
+                .is_file()
+        );
+        // Back to the defaults: the file goes away.
+        rpc(
+            &mut core,
+            "texture.set_import_settings",
+            json!({"path": "art/wall_normal.png", "settings": {"max_size": null, "color_space": "Auto"}}),
+        )
+        .unwrap();
+        assert!(
+            !core
+                .assets
+                .full_path("art/wall_normal.png.import.ron")
+                .unwrap()
+                .exists()
+        );
+        for bad in [
+            json!({"path": "art/wall_normal.png", "settings": {"color_space": "CMYK"}}),
+            json!({"path": "art/wall_normal.png", "settings": 3}),
+            json!({"path": "art/missing.png", "settings": {}}),
+            json!({"path": "scripts/x.spk", "settings": {}}),
+            json!({"path": "../outside.png", "settings": {}}),
+        ] {
+            assert!(rpc(&mut core, "texture.set_import_settings", bad).is_err());
+        }
+
+        // Model geometry and placement options.
+        let glb = ember_runtime::renderer::samples::lod_rock_glb().unwrap();
+        core.write_asset_bytes("art/rock.glb", &glb).unwrap();
+        let crate_glb = ember_runtime::renderer::samples::crate_glb().unwrap();
+        core.write_asset_bytes("art/crate.glb", &crate_glb).unwrap();
+        let s = rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "art/crate.glb", "settings": {
+                "collision": "Box", "normals": "Smooth", "smoothing_angle": 500.0,
+                "tangents": "Generate", "optimize": true, "lod_count": 9, "lod_reduction": 0.0
+            }}),
+        )
+        .unwrap();
+        assert_eq!(s["smoothing_angle"], json!(180.0));
+        assert_eq!(s["lod_count"], json!(4));
+        assert!((s["lod_reduction"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+        assert!(
+            rpc(
+                &mut core,
+                "model.set_import_settings",
+                json!({"path": "art/crate.glb", "settings": {"normals": "Wavy"}}),
+            )
+            .is_err()
+        );
+        rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "art/crate.glb", "settings": {"lod_count": 2, "lod_reduction": 0.5}}),
+        )
+        .unwrap();
+        let root = rpc(&mut core, "model.import", json!({"path": "art/crate.glb"})).unwrap();
+        let root = EntityId(root["id"].as_u64().unwrap());
+        let mut ids = vec![root];
+        ids.extend(core.world.descendants(root));
+        let with_box: Vec<_> = ids
+            .iter()
+            .filter(|id| core.world.has::<ember_runtime::core::Collider>(**id))
+            .collect();
+        assert!(!with_box.is_empty(), "box colliders were generated");
+        // Generated levels became a Lod on the mesh entity.
+        assert!(
+            ids.iter()
+                .any(|id| core.world.has::<ember_runtime::core::Lod>(*id)),
+            "generated levels of detail are grouped"
+        );
+        rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "art/rock.glb", "settings": {"collision": "ConvexHull"}}),
+        )
+        .unwrap();
+        let rock = rpc(&mut core, "model.import", json!({"path": "art/rock.glb"})).unwrap();
+        let rock = EntityId(rock["id"].as_u64().unwrap());
+        let mut ids = vec![rock];
+        ids.extend(core.world.descendants(rock));
+        let hulls = ids
+            .iter()
+            .filter(|id| {
+                core.world
+                    .has::<ember_runtime::core::physics::MeshCollider>(**id)
+            })
+            .count();
+        // One hull for the rock's LOD group, not one per level.
+        assert_eq!(hulls, 1);
+    }
+
+    /// Changing a model's level count rewrites the `Lod` of its placed instances (keeping
+    /// their tuning, as one undo step), and broken settings files are replaced instead of
+    /// blocking the change.
+    #[test]
+    fn model_settings_rewrite_placed_lods_and_repair_broken_files() {
+        use ember_runtime::core::{Lod, LodLevel, MeshRenderer, MeshSource};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let crate_glb = ember_runtime::renderer::samples::crate_glb().unwrap();
+        core.write_asset_bytes("art/crate.glb", &crate_glb).unwrap();
+        let lods = |n: u32| json!({"path": "art/crate.glb", "settings": {"lod_count": n}});
+        rpc(&mut core, "model.set_import_settings", lods(3)).unwrap();
+        let root = rpc(&mut core, "model.import", json!({"path": "art/crate.glb"})).unwrap();
+        let root = EntityId(root["id"].as_u64().unwrap());
+        let mesh_entity = core
+            .world
+            .descendants(root)
+            .into_iter()
+            .find(|id| core.world.has::<Lod>(*id))
+            .expect("a Lod");
+        let lod = |core: &EditorCore| core.world.get::<Lod>(mesh_entity).as_deref().cloned();
+        let placed = lod(&core).unwrap();
+        assert_eq!(placed.levels.len(), 3);
+        // Tune the instance.
+        let mut tuned = placed.clone();
+        tuned.levels[0].screen_size = 0.42;
+        tuned.cull_distance = 80.0;
+        core.world.insert(mesh_entity, tuned).unwrap();
+
+        rpc(&mut core, "model.set_import_settings", lods(1)).unwrap();
+        let fewer = lod(&core).unwrap();
+        assert_eq!(fewer.levels.len(), 1);
+        assert_eq!(
+            fewer.levels[0].mesh, placed.levels[0].mesh,
+            "LOD1 kept its node"
+        );
+        assert_eq!(fewer.levels[0].screen_size, 0.42, "tuning kept");
+        assert_eq!(fewer.cull_distance, 80.0);
+        core.undo().unwrap();
+        assert_eq!(lod(&core).unwrap().levels.len(), 3, "one undo step");
+        core.redo().unwrap();
+
+        rpc(&mut core, "model.set_import_settings", lods(2)).unwrap();
+        let more = lod(&core).unwrap();
+        assert_eq!(more.levels.len(), 2);
+        assert_eq!(
+            more.levels[1].mesh, placed.levels[1].mesh,
+            "same nodes as placed"
+        );
+        rpc(&mut core, "model.set_import_settings", lods(0)).unwrap();
+        assert!(lod(&core).is_none(), "levels gone");
+
+        // A hand-made Lod that lists other meshes is left alone.
+        let manual = Lod {
+            levels: vec![LodLevel {
+                mesh: MeshSource::default(),
+                screen_size: 0.3,
+            }],
+            ..Lod::default()
+        };
+        core.world.insert(mesh_entity, manual.clone()).unwrap();
+        rpc(&mut core, "model.set_import_settings", lods(2)).unwrap();
+        assert_eq!(lod(&core), Some(manual));
+        assert!(core.world.has::<MeshRenderer>(mesh_entity));
+
+        // Broken settings files are replaced with the defaults plus the change.
+        std::fs::write(dir.path().join("art/crate.glb.import.ron"), "((((").unwrap();
+        assert!(
+            rpc(
+                &mut core,
+                "model.import_settings",
+                json!({"path": "art/crate.glb"})
+            )
+            .is_err()
+        );
+        let repaired = rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "art/crate.glb", "settings": {"optimize": true}}),
+        )
+        .unwrap();
+        assert_eq!(repaired["optimize"], json!(true));
+        assert_eq!(
+            repaired["lod_count"],
+            json!(0),
+            "defaults, not the broken file"
+        );
+        let warned = |core: &EditorCore, needle: &str| {
+            core.log
+                .entries()
+                .any(|e| e.message.contains(needle) && e.message.contains("default settings"))
+        };
+        assert!(warned(&core, "crate.glb.import.ron"));
+        rpc(
+            &mut core,
+            "model.import_settings",
+            json!({"path": "art/crate.glb"}),
+        )
+        .unwrap();
+
+        let png = encode_png(64, 64, &vec![128; 64 * 64 * 4]).unwrap();
+        core.write_asset_bytes("art/wall.png", &png).unwrap();
+        std::fs::write(dir.path().join("art/wall.png.import.ron"), "not ron").unwrap();
+        let r = rpc(
+            &mut core,
+            "texture.set_import_settings",
+            json!({"path": "art/wall.png", "settings": {"max_size": 32}}),
+        )
+        .unwrap();
+        assert_eq!(r["settings"]["max_size"], json!(32));
+        assert_eq!(r["info"]["loaded_width"], json!(32));
+        assert!(warned(&core, "wall.png.import.ron"));
+        // Invalid paths are still errors.
+        assert!(
+            rpc(
+                &mut core,
+                "texture.set_import_settings",
+                json!({"path": "scripts/x.spk", "settings": {}}),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2790,6 +3131,119 @@ mod tests {
         ) -> Result<Vec<u8>, String> {
             Ok(vec![128; (width * height * 4) as usize])
         }
+    }
+
+    #[test]
+    fn decals_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let list = rpc(&mut core, "component.list", json!({})).unwrap();
+        assert!(list.to_string().contains("\"decal\""), "listed");
+        let id = rpc(
+            &mut core,
+            "entity.create",
+            json!({"name": "Scorch", "components": {
+                "decal": {"size": [2.0, 2.0, 0.5], "texture": "decals/scorch.png", "sort": 2},
+            }}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let d = rpc(
+            &mut core,
+            "component.get",
+            json!({"id": id, "component": "decal"}),
+        )
+        .unwrap();
+        assert_eq!(d["sort"], 2);
+        assert_eq!(d["max_angle"], 80.0, "defaults fill in");
+        rpc(
+            &mut core,
+            "component.patch",
+            json!({"id": id, "component": "decal", "value": {"affect_color": false}}),
+        )
+        .unwrap();
+        let d = rpc(
+            &mut core,
+            "component.get",
+            json!({"id": id, "component": "decal"}),
+        )
+        .unwrap();
+        assert_eq!(d["affect_color"], false);
+        assert_eq!(d["texture"], "decals/scorch.png");
+    }
+
+    #[test]
+    fn custom_shaders_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let presets = rpc(&mut core, "shader.presets", json!({})).unwrap();
+        let ids: Vec<&str> = presets["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["ramp", "triplanar", "vertex_blend", "wind", "dissolve"]
+        );
+        let created = rpc(&mut core, "shader.create", json!({"preset": "dissolve"})).unwrap();
+        assert_eq!(created["path"], "shaders/dissolve.wgsl");
+        let check = rpc(
+            &mut core,
+            "shader.check",
+            json!({"shader": "shaders/dissolve.wgsl"}),
+        )
+        .unwrap();
+        assert!(check["error"].is_null(), "{check}");
+        assert_eq!(check["shader"]["alpha_clip"], json!(true));
+        core.write_asset_text(
+            "shaders/dissolve.wgsl",
+            "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    loop { }\n    return s;\n}\n",
+        )
+        .unwrap();
+        let check = rpc(
+            &mut core,
+            "shader.check",
+            json!({"shader": "shaders/dissolve.wgsl"}),
+        )
+        .unwrap();
+        assert_eq!(check["line"], json!(2), "{check}");
+        assert!(rpc(&mut core, "shader.check", json!({"shader": "../x.wgsl"})).is_err());
+        assert!(rpc(&mut core, "shader.create", json!({"preset": "nope"})).is_err());
+
+        // Materials carry the shader and its parameter values.
+        let made = rpc(
+            &mut core,
+            "material.create",
+            json!({"path": "m/burn.material.ron", "material": {
+                "shader": "builtin:dissolve",
+                "shader_params": {"amount": [0.5, 0.0, 0.0, 0.0]}
+            }}),
+        )
+        .unwrap();
+        let read = rpc(&mut core, "material.read", json!({"path": made["path"]})).unwrap();
+        assert_eq!(read["material"]["shader"], "builtin:dissolve");
+        assert_eq!(read["material"]["shader_params"]["amount"][0], json!(0.5));
+        assert!(
+            rpc(
+                &mut core,
+                "material.write",
+                json!({"path": "m/burn.material.ron", "material": {"shader": "../escape.wgsl"}}),
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -1779,8 +1779,10 @@ mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path};
 mod import;
 pub use import::{
-    IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelImportSettings, UpAxis,
-    default_import_dir, gltf_dependencies, is_import_settings, is_model_path,
+    CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,
+    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureImportSettings,
+    TextureInfo, UpAxis, default_import_dir, gltf_dependencies, has_import_settings,
+    is_import_settings, is_model_path, is_texture_path, settings_path as import_settings_path,
 };
 mod materials;
 pub use materials::{
@@ -1788,6 +1790,10 @@ pub use materials::{
 };
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};
+mod shaders;
+pub use shaders::{
+    PresetSummary, SHADER_TEMPLATE, ShaderCheck, ShaderParamInfo, ShaderSummary, is_color,
+};
 pub mod lighting;
 pub use lighting::{BakeState, BakeStep};
 mod vfx;

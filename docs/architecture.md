@@ -31,7 +31,7 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, instanced soft and lit particle billboards; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, custom material shaders (validated WGSL hooks), projected box decals, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
@@ -274,6 +274,16 @@ skipped, at most `max_particles` spawns are attempted per step). The editor
 owns a second, preview `ParticleSystem` that plays every emitter in the
 edited world.
 
+Trails and mesh particles reuse the same state. Trail history is a ring pool
+inside `ParticleState` (`particle_trails.rs`), recorded after the particles
+move and handed to the renderer as plain point strips; mesh particles
+(`particle_meshes.rs`) become ordinary mesh draws in `SceneRenderer`, so
+they get lighting, shadows and batching without a particle-specific mesh
+path in the renderer. That costs about 1 ms of CPU per thousand mesh
+particles (20 000 measured 21 ms a frame, billboards 5.5 ms), so at most
+`MAX_MESH_PARTICLES` (10 000) per emitter are drawn and the inspector warns
+above `RECOMMENDED_MESH_PARTICLES` (2 000).
+
 Level of detail is selected in `SceneRenderer::extract` from the view's
 camera (`ember-runtime/src/lod.rs` measures screen size; `ember_core::Lod::select`
 decides with hysteresis remembered per entity and view), so the renderer only
@@ -300,6 +310,25 @@ before a frame, the volumes around the camera are blended over the scene
 grading on the CPU (each only in the fields it overrides) and handed to the
 renderer as the camera's grading. Stylised shading and depth of field are
 plain fields of `Material` and `Camera` that map onto renderer types.
+
+## Custom shaders and decals
+
+Custom material shaders are user code running on the GPU, so the trust boundary
+is the renderer: `ember_renderer::custom_shader` pre-scans the tokens (bounded
+operator chains and nesting, no built-in names), validates a snippet in
+isolation (naga on a 64 MiB worker thread, no bindings, no loops, size limits)
+before composing it into the mesh shader, and GPU objects are created inside
+wgpu error scopes (pipelines on worker threads, so a slow driver compile never
+stalls a frame). The core
+only stores the reference and parameter values (`ember_core::material_shader`,
+fields of `Material`); the runtime owns compilation, caching and hot reload per
+`SceneRenderer` (`material_shaders.rs`) and the Spark bindings
+(`bindings_shaders.rs`); the editor adds the inspector section
+(`gui/shader_ui.rs`) and the `shader.*` RPC methods (`core/shaders.rs`).
+Decals follow the same split: `ember_core::decal` (component and sanitising),
+`ember-runtime/src/decals.rs` (extraction), `ember-renderer/src/renderer/decals.rs`
+(screen-space decal pass) and `gui/inspector_decal.rs`. See
+[custom-shaders.md](custom-shaders.md) and `renderer.md`.
 
 ## Baked and volumetric lighting
 
@@ -574,9 +603,17 @@ On small screens the first frame picks the compact dock layout
 dropped on the window, `asset.import`) copies outside files into the
 project; a `.gltf` brings the buffers and images it references (unsafe URIs
 are skipped). Models keep *import settings* next to them
-(`<model>.import.ron`: scale, up axis, extracted materials), which every
-later placement applies to the instance root and its primitives; they move
-and are deleted with the model and are hidden in the asset browser.
+(`<model>.import.ron`: scale, up axis, extracted materials and generated
+colliders, which every later placement applies to the instance; normals,
+tangents, optimisation and generated levels of detail, which every load
+applies), and textures keep theirs too (`<image>.import.ron`: colour space,
+largest size, mipmaps). The settings types live in
+`ember_core::import_settings` and `ember_runtime::asset_import` applies them
+wherever assets load (renderer cache, asynchronous loader, layouts, clip
+libraries, physics meshes, previews), so all of them agree; the files move
+and are deleted with their asset and are hidden in the asset browser. The
+inspector shows an image's settings, sizes and previews (HDRI panoramas, LUT
+before/after) when it is clicked (`gui::texture_ui`).
 Extraction writes a model's materials as `.material.ron` assets (embedded
 textures as PNG files) and assigns them as per-primitive `material_slots`.
 `EditorCore::effective_materials` resolves what each primitive renders with

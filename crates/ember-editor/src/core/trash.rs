@@ -30,7 +30,6 @@ use std::time::{Duration, SystemTime};
 
 use ember_runtime::core::assets::normalize_path;
 
-use super::import::is_model_path;
 use super::{EditorCore, EditorError, EditorResult, invalid};
 use crate::history::{Change, Snapshot};
 
@@ -69,7 +68,8 @@ impl EditorCore {
         }
         std::fs::rename(&full, &to_full)
             .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))?;
-        if meta.is_file() && is_model_path(&normalized) {
+        if meta.is_file() {
+            // Model and texture import settings go with their asset.
             self.move_import_settings(&normalized, &to);
         }
         self.prefabs.invalidate(&normalized);

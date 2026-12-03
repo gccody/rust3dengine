@@ -23,6 +23,7 @@ pub mod external_editor;
 pub mod field_hints;
 pub mod find;
 pub mod focus;
+pub mod gradient_editor;
 pub mod grading_ui;
 #[cfg(test)]
 mod harness;
@@ -33,7 +34,9 @@ pub mod input_guard;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;
+pub mod inspector_decal;
 pub mod inspector_lights;
+pub mod inspector_particles;
 pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod keymap;
@@ -53,6 +56,8 @@ pub mod mini_inspector;
 pub mod modal_transform;
 pub mod nav_tools;
 pub mod palette;
+#[cfg(test)]
+mod particle_input_tests;
 pub mod place_palette;
 pub mod play_follow;
 pub mod prefab_ui;
@@ -68,9 +73,11 @@ pub mod script_editor;
 #[cfg(test)]
 mod script_typing_tests;
 pub mod search_panel;
+pub mod shader_ui;
 pub mod sound_status;
 pub mod stable_ids;
 pub mod state;
+pub mod texture_ui;
 pub mod theme;
 pub mod trigger_note;
 #[cfg(test)]
@@ -241,6 +248,9 @@ pub(crate) fn apply_pick(
             )
         })
         .or(fallback);
+    if hit.is_some() {
+        ui.entity_clicked();
+    }
     match (hit, add) {
         (Some(id), true) => core.selection.toggle(id),
         (Some(id), false) => core.selection.set(Some(id)),

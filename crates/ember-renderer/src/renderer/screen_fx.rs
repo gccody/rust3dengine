@@ -321,9 +321,12 @@ impl VfogPipelines {
             layout: &empty_layout,
             entries: &[],
         });
-        let mut parts = src::LIT.to_vec();
-        parts.extend([src::VFOG_COMMON, src::VFOG_INJECT]);
-        let inject_module = gpu_util::shader(device, "fog injection", &parts);
+        let mesh = crate::custom_shader::builtin_mesh_source();
+        let inject_module = gpu_util::shader(
+            device,
+            "fog injection",
+            &[&mesh, src::VFOG_COMMON, src::VFOG_INJECT],
+        );
         let inject = gpu_util::compute_pipeline(
             device,
             "fog injection pipeline",

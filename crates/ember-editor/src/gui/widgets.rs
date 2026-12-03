@@ -175,8 +175,21 @@ pub fn drag_f32(
             .range(range)
             .clamp_existing_to_range(false)
             .fixed_decimals(d)
-            .update_while_editing(false),
+            .update_while_editing(false)
+            .custom_parser(parse_finite),
     )
+}
+
+/// Parses a typed number like egui does (whitespace ignored, `−` read as `-`), refusing
+/// `NaN` and infinities: egui would clamp those to an end of the range, so typing `nan`
+/// set a value to its maximum. A refused entry leaves the value unchanged.
+pub fn parse_finite(text: &str) -> Option<f64> {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| if c == '\u{2212}' { '-' } else { c })
+        .collect();
+    text.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// A slider that clamps what the user enters but leaves an existing out-of-range value
@@ -633,6 +646,17 @@ pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_numbers_must_be_finite() {
+        assert_eq!(parse_finite(" 2.5 "), Some(2.5));
+        assert_eq!(parse_finite("1 000"), Some(1000.0));
+        assert_eq!(parse_finite("\u{2212}3"), Some(-3.0));
+        assert_eq!(parse_finite("1e3"), Some(1000.0));
+        for garbage in ["NaN", "nan", "inf", "-inf", "infinity", "1e999", "", "abc"] {
+            assert_eq!(parse_finite(garbage), None, "{garbage}");
+        }
+    }
 
     fn hex_of(c: Vec3) -> String {
         hex_in(c, ColorSpace::Linear)

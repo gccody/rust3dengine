@@ -33,13 +33,13 @@
 //! assets the new world does not reference are freed, so GPU memory does
 //! not grow across scene changes.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use ember_core::assets::{AssetSource, resolve_relative};
+use ember_core::assets::AssetSource;
 use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
+use ember_core::import_settings::settings_path;
 use ember_core::lookdev::{self, TextureFilter, TextureWrap};
 use ember_core::physics::render_transform;
 use ember_core::scene::{EnvironmentSettings, FogMode, SceneSettings, Tonemapping};
@@ -56,6 +56,8 @@ use ember_renderer::{
     RenderSettings, Renderer, SamplerOptions, SpotLightDesc, TextureHandle, Tonemapper,
     UvTransform,
 };
+
+mod particle_draws;
 
 use crate::hud::{HudRenderer, UiCommand};
 use crate::scene_manager::{AssetUploadQueue, DecodedAsset, scene_assets};
@@ -361,8 +363,14 @@ pub struct SceneRenderer {
     lines: Vec<RDebugLine>,
     joint_matrices: Vec<Mat4>,
     morph_weights: Vec<f32>,
+    /// This frame's projected decals (see [`crate::decals`]).
+    decals: Vec<ember_renderer::DecalDesc>,
     /// This frame's particle billboards.
     particles: crate::particles::ParticleExtraction,
+    /// This frame's mesh particles (drawn through [`Self::draws`]).
+    mesh_particles: crate::particle_meshes::MeshExtraction,
+    /// This frame's particle trails.
+    trails: crate::particle_trails::TrailExtraction,
     /// Level-of-detail hysteresis memory per view: the live view ([`Self::render`]) and
     /// offscreen captures ([`Self::render_to_rgba`]) remember separately, so a screenshot
     /// from another camera does not leave the viewport on a wrong level.
@@ -378,12 +386,21 @@ pub struct SceneRenderer {
     hud: HudRenderer,
     /// Reflection probe captures (see [`crate::render_effects::ProbeCache`]).
     probes: crate::render_effects::ProbeCache,
+    /// Custom material shaders (see [`crate::material_shaders`]).
+    shaders: crate::material_shaders::ShaderCache,
+    /// Seconds of rendering, the clock of animated custom shaders (`input.time`); wraps at
+    /// [`SHADER_TIME_WRAP`] to keep its precision.
+    time: f32,
     /// Baked irradiance volumes and area lights (see
     /// [`crate::render_lighting::LightingCache`]).
     lighting: crate::render_lighting::LightingCache,
     /// The irradiance bake in progress (see [`Self::step_irradiance_bake`]).
     baker: crate::render_lighting::IrradianceBaker,
 }
+
+/// Period of the custom-shader clock (seconds): long enough that a wrap is rare, short
+/// enough that `f32` keeps sub-millisecond precision.
+pub const SHADER_TIME_WRAP: f32 = 4096.0;
 
 /// Level of detail drawn per entity by a view's last frame (hysteresis), and this frame's.
 #[derive(Debug, Default)]
@@ -448,13 +465,18 @@ impl SceneRenderer {
             lines: Vec::new(),
             joint_matrices: Vec::new(),
             morph_weights: Vec::new(),
+            decals: Vec::new(),
             particles: crate::particles::ParticleExtraction::default(),
+            mesh_particles: crate::particle_meshes::MeshExtraction::default(),
+            trails: crate::particle_trails::TrailExtraction::default(),
             lod_views: Default::default(),
             lod_view: LodView::Live,
             lod_overrides: BTreeMap::new(),
             particle_textures: HashMap::new(),
             hud: HudRenderer::new(),
             probes: crate::render_effects::ProbeCache::default(),
+            shaders: crate::material_shaders::ShaderCache::default(),
+            time: 0.0,
             lighting: crate::render_lighting::LightingCache::default(),
             baker: crate::render_lighting::IrradianceBaker::default(),
         })
@@ -484,6 +506,7 @@ impl SceneRenderer {
         self.environment = None;
         self.material_assets.clear();
         self.lut = None;
+        self.shaders.clear(&mut self.renderer);
         self.lighting.clear(&mut self.renderer);
     }
 
@@ -671,6 +694,7 @@ impl SceneRenderer {
             changed.extend(self.environment_files.iter().map(|(p, _)| p.clone()));
         }
         changed.extend(self.stale_materials(assets));
+        changed.extend(self.shaders.reload_changed(&mut self.renderer, assets));
         if self.lut.is_some() && files_changed(assets, &self.lut_files) {
             self.lut = None;
             changed.extend(self.lut_files.iter().map(|(p, _)| p.clone()));
@@ -736,31 +760,34 @@ impl SceneRenderer {
             spent += asset.size_bytes();
             count += 1;
             match asset {
-                DecodedAsset::Texture { path, srgb, image } => {
+                DecodedAsset::Texture {
+                    path,
+                    srgb,
+                    options,
+                    image,
+                } => {
                     let key = (path.clone(), srgb);
                     if self.textures.contains_key(&key) {
                         continue;
                     }
-                    let texture = match self.renderer.create_texture_rgba8(
-                        ctx,
-                        image.width,
-                        image.height,
-                        &image.pixels,
-                        srgb,
-                    ) {
+                    let texture = match self
+                        .renderer
+                        .create_texture_image_with(ctx, image, &options)
+                    {
                         Ok(t) => Some(t),
                         Err(e) => {
                             self.errors.push(format!("{path}: {e}"));
                             None
                         }
                     };
-                    let files = file_times(assets, [path]);
+                    let settings = settings_path(&path);
+                    let files = file_times(assets, [path, settings]);
                     self.textures.insert(key, CachedTexture { texture, files });
                 }
                 DecodedAsset::Environment { path, image } => {
                     self.predecoded_environment = Some((path, image));
                 }
-                DecodedAsset::Model { path, scene } => {
+                DecodedAsset::Model { path, scene, files } => {
                     if self.models.contains_key(&path) {
                         continue;
                     }
@@ -771,7 +798,7 @@ impl SceneRenderer {
                             None
                         }
                     };
-                    let files = file_times(assets, [path.clone()]);
+                    let files = file_times(assets, files);
                     self.models.insert(path, CachedModel { model, files });
                 }
             }
@@ -827,33 +854,28 @@ impl SceneRenderer {
         if let Some(m) = self.models.get(path) {
             return m.model.clone();
         }
-        // External buffers and images are watched for changes as well.
-        let read: RefCell<Vec<String>> = RefCell::new(vec![path.to_string()]);
-        let result = assets
-            .read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                let loader = |uri: &str| -> Option<Vec<u8>> {
-                    let p = resolve_relative(path, uri).ok()?;
-                    read.borrow_mut().push(p.clone());
-                    assets.read(&p).ok()
-                };
-                self.renderer
-                    .import_gltf(ctx, &bytes, &loader)
-                    .map_err(|e| e.to_string())
-            });
-        let entry = match result {
-            Ok(m) => {
-                self.errors
-                    .extend(m.warnings.iter().map(|w| format!("{path}: {w}")));
-                Some(Arc::new(m))
+        // External buffers, images and the import settings are watched for changes as well.
+        let (entry, files) = match crate::asset_import::parse_model(
+            assets,
+            path,
+            crate::asset_import::ModelDetail::Full,
+        ) {
+            Ok(parsed) => {
+                self.errors.extend(parsed.warnings);
+                match self.renderer.import_parsed_gltf(ctx, &parsed.scene) {
+                    Ok(m) => (Some(Arc::new(m)), parsed.files),
+                    Err(e) => {
+                        self.errors.push(format!("{path}: {e}"));
+                        (None, parsed.files)
+                    }
+                }
             }
             Err(e) => {
-                self.errors.push(format!("{path}: {e}"));
-                None
+                self.errors.push(e);
+                (None, vec![path.to_string(), settings_path(path)])
             }
         };
-        let files = file_times(assets, read.into_inner());
+        let files = file_times(assets, files);
         self.models.insert(
             path.to_string(),
             CachedModel {
@@ -875,10 +897,12 @@ impl SceneRenderer {
         if let Some(t) = self.textures.get(&key) {
             return t.texture;
         }
-        let files = file_times(assets, [path.to_string()]);
+        let files = file_times(assets, [path.to_string(), settings_path(path)]);
+        let (options, problem) = crate::asset_import::texture_options(assets, path, srgb);
+        self.errors.extend(problem);
         let result = assets.read(path).map_err(|e| e.to_string()).and_then(|b| {
             self.renderer
-                .create_texture_from_bytes(ctx, &b, srgb)
+                .create_texture_from_bytes_with(ctx, &b, &options)
                 .map_err(|e| e.to_string())
         });
         let entry = match result {
@@ -949,7 +973,7 @@ impl SceneRenderer {
         let mut tex = |p: &Option<String>, srgb: bool| {
             p.as_ref().and_then(|p| self.texture(ctx, assets, p, srgb))
         };
-        MaterialParams {
+        let mut params = MaterialParams {
             base_color: m.base_color,
             metallic: m.metallic.clamp(0.0, 1.0),
             roughness: m.roughness.clamp(0.0, 1.0),
@@ -968,7 +992,27 @@ impl SceneRenderer {
             uv_transform: uv_transform(&m.uv_transform),
             sampler: sampler_options(m),
             stylized: crate::render_effects::stylized(&m.stylized),
-        }
+            custom: None,
+        };
+        self.shaders.apply(
+            ctx,
+            &mut self.renderer,
+            assets,
+            m,
+            &mut params,
+            &mut self.errors,
+        );
+        params
+    }
+
+    /// The state of a custom shader this renderer used: its declarations, or the error
+    /// that made its materials render with the error material. `None` when no drawn
+    /// material used `reference` yet.
+    pub fn shader_status(
+        &self,
+        reference: &str,
+    ) -> Option<Result<&ember_renderer::CustomShaderInfo, &str>> {
+        self.shaders.status(reference)
     }
 
     /// The material an entity renders with: its material asset (with the overrides and the
@@ -1031,6 +1075,7 @@ impl SceneRenderer {
         self.lines.clear();
         self.joint_matrices.clear();
         self.morph_weights.clear();
+        self.decals.clear();
 
         let mut renderables = scene.meshes;
         let interpolated = has_interpolation(world);
@@ -1046,7 +1091,13 @@ impl SceneRenderer {
             let mesh = match &lod {
                 Some(lod) => {
                     match self.select_lod(ctx, assets, camera, id, lod, &mr.mesh, &transform) {
-                        LodChoice::Level(i) => lod.mesh(i, &mr.mesh),
+                        // A level whose model node is gone (its model now generates fewer
+                        // levels than the component was made for) draws the next finer
+                        // level that exists instead of nothing.
+                        LodChoice::Level(i) => (0..=i)
+                            .rev()
+                            .filter_map(|level| lod.mesh(level, &mr.mesh))
+                            .find(|mesh| self.mesh_node_exists(ctx, assets, mesh)),
                         LodChoice::Culled => None,
                     }
                 }
@@ -1126,6 +1177,19 @@ impl SceneRenderer {
             &mut |path| self.particle_texture(ctx, assets, path),
         );
         self.particles = particles;
+        for (id, decal) in crate::decals::gather(world) {
+            let mut load = |path: &Option<String>, srgb: bool| match path {
+                Some(p) => self.texture(ctx, assets, p, srgb).map(Some).ok_or(()),
+                None => Ok(None),
+            };
+            let texture = load(&decal.texture, true);
+            let normal = load(&decal.normal_texture, false);
+            if let Some(desc) = crate::decals::describe(&decal, drawn(id).matrix(), texture, normal)
+            {
+                self.decals.push(desc);
+            }
+        }
+        self.extract_particle_draws(ctx, world, assets, &|id| drawn(id).matrix());
         sun
     }
 
@@ -1189,7 +1253,20 @@ impl SceneRenderer {
                     let material = match (slot, &override_material) {
                         (Some(m), _) => self.material(ctx, assets, &m),
                         (None, Some(m)) => *m,
-                        (None, None) => layer_params(*asset_material, mr),
+                        (None, None) => {
+                            // The entity's shader applies to the model's own materials
+                            // too (wind on an imported tree).
+                            let mut params = layer_params(*asset_material, mr);
+                            self.shaders.apply(
+                                ctx,
+                                &mut self.renderer,
+                                assets,
+                                &mr.material,
+                                &mut params,
+                                &mut self.errors,
+                            );
+                            params
+                        }
                     };
                     self.draws.push(DrawItem {
                         mesh: *mesh,
@@ -1200,6 +1277,22 @@ impl SceneRenderer {
                     });
                 }
             }
+        }
+    }
+
+    /// Whether `mesh` names something drawable: a node of a loaded model that exists (a
+    /// model that fails to load counts as missing); other sources always exist.
+    fn mesh_node_exists(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        mesh: &MeshSource,
+    ) -> bool {
+        match mesh {
+            MeshSource::Gltf { path, node } => self
+                .model(ctx, assets, path)
+                .is_some_and(|m| *node < m.nodes.len()),
+            _ => true,
         }
     }
 
@@ -1247,6 +1340,11 @@ impl SceneRenderer {
     /// Particles drawn by the last frame (after culling).
     pub fn drawn_particle_count(&self) -> usize {
         self.renderer.drawn_particle_count()
+    }
+
+    /// Trail strip vertices drawn by the last frame (after culling).
+    pub fn drawn_trail_vertex_count(&self) -> usize {
+        self.renderer.drawn_trail_vertex_count()
     }
 
     /// Draw calls, triangles and GPU pass timings of the last frame (see
@@ -1348,6 +1446,7 @@ impl SceneRenderer {
             .last_render
             .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.25));
         self.last_render = Some(now);
+        self.time = (self.time + delta_time) % SHADER_TIME_WRAP;
         let frame = FrameDesc {
             camera,
             sun,
@@ -1363,7 +1462,12 @@ impl SceneRenderer {
             delta_time,
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
+            trail_batches: &self.trails.batches,
+            trail_strips: &self.trails.strips,
+            trail_points: &self.trails.points,
             reflection_probes: self.probes.descs(),
+            time: self.time,
+            decals: &self.decals,
             irradiance_volumes: self.lighting.volume_descs(),
             area_lights: self.lighting.area_lights(),
         };
@@ -1417,7 +1521,12 @@ impl SceneRenderer {
             delta_time: 0.0,
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
+            trail_batches: &self.trails.batches,
+            trail_strips: &self.trails.strips,
+            trail_points: &self.trails.points,
             reflection_probes: self.probes.descs(),
+            time: self.time,
+            decals: &self.decals,
             irradiance_volumes: self.lighting.volume_descs(),
             area_lights: self.lighting.area_lights(),
         };
@@ -1451,6 +1560,8 @@ impl SceneRenderer {
             draws: &self.draws,
             joint_matrices: &self.joint_matrices,
             morph_weights: &self.morph_weights,
+            time: self.time,
+            decals: &self.decals,
             area_lights: self.lighting.area_lights(),
             // A probe inside a baked room sees its walls lit by the bake, not the sky.
             irradiance_volumes: self.lighting.volume_descs(),
@@ -1809,6 +1920,10 @@ pub struct ModelNode {
     pub has_mesh: bool,
     /// Joint node indices of the node's (valid) skin, in skin order.
     pub skin: Option<Vec<usize>>,
+    /// Local-space bounds (min, max) of the node's mesh in its rest pose, when known (CPU
+    /// parses know them, layouts of GPU-imported models do not). Used to fit generated
+    /// colliders.
+    pub bounds: Option<(Vec3, Vec3)>,
 }
 
 /// The node structure of a glTF model plus the names of its animation clips.
@@ -1848,6 +1963,7 @@ pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
                     .skin
                     .and_then(|s| model.skins.get(s))
                     .map(|s| s.joints.clone()),
+                bounds: None,
             })
             .collect(),
         animations: model.animations.iter().map(|a| a.name.clone()).collect(),
@@ -1857,20 +1973,9 @@ pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
 /// Parses a glTF/GLB asset on the CPU (no GPU needed, textures are not
 /// decoded) and returns its node structure and animation names.
 pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLayout, String> {
-    let bytes = assets.read(path).map_err(|e| e.to_string())?;
-    let loader = |uri: &str| -> Option<Vec<u8>> {
-        let p = resolve_relative(path, uri).ok()?;
-        assets.read(&p).ok()
-    };
-    let scene = ember_renderer::gltf_import::parse_gltf_with_options(
-        &bytes,
-        &loader,
-        ember_renderer::gltf_import::ParseOptions {
-            decode_textures: false,
-        },
-    )
-    .map_err(|e| format!("{path}: {e}"))?;
-    Ok(scene_layout(&scene))
+    let parsed =
+        crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
+    Ok(scene_layout(&parsed.scene))
 }
 
 /// Node structure and animation names of a parsed glTF document (CPU only; what
@@ -1896,6 +2001,16 @@ pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayo
                     .skin
                     .and_then(|s| scene.skins.get(s))
                     .map(|s| s.joints.clone()),
+                bounds: n
+                    .mesh
+                    .and_then(|m| scene.meshes.get(m))
+                    .and_then(|prims| {
+                        prims
+                            .iter()
+                            .filter_map(|p| p.mesh.aabb())
+                            .reduce(|a, b| a.union(&b))
+                    })
+                    .map(|b| (b.min, b.max)),
             })
             .collect(),
         animations: scene.animations.iter().map(|a| a.name.clone()).collect(),
@@ -2478,6 +2593,7 @@ mod tests {
             },
             has_mesh,
             skin: None,
+            bounds: None,
         };
         let nodes = ModelLayout {
             nodes: vec![node("root", None, false), node("child", Some(0), true)],

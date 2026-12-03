@@ -72,6 +72,21 @@ file.
 * An HDRI preview is still filtered for image-based lighting on the UI
   thread (a GPU pass, after the worker decoded the file); previewing many
   different HDRIs in a row filters each one once.
+* Import settings (r6): processed geometry (normals, optimisation,
+  generated levels of detail) is cached in `.ember/cache/geometry`, but the
+  first load after an import or a settings change still processes it on the
+  calling thread, which is the UI thread for synchronous loads (editor
+  viewport, previews): about 1 s for 125k triangles, 5.6 s for 500k and
+  11 s for 1M with optimisation and four levels, during which the editor
+  freezes. Exported games (packed bundles) have no cache and process on
+  every load; baking the processed geometry into the bundle at export would
+  fix that. Saving model settings rewrites the `Lod` of instances in the
+  open scene only; other scenes and prefab files keep their components
+  (missing levels draw the next finer one, new levels stay unused) until
+  saved with the scene open or placed again. No GPU texture compression and
+  no per-texture filter/wrap (samplers are per material); textures embedded
+  in a GLB follow the model's slots, and external `.gltf` images ignore the
+  `mipmaps` setting inside the model.
 * Asset previews render with the procedural sky and a fixed key light; a
   file changed outside the editor gets a new thumbnail on the next repaint
   (within about a second of activity), not while the editor is idle.
@@ -171,8 +186,20 @@ Remaining after the r4-gameplay fixes:
   use representative-point specular, not LTC. Lit particles take
   no local-light shadows. Outlines need closed, opaque meshes. Depth of field
   assumes metres.
-* Particles: CPU simulation only (no collisions, trails, sub-emitters). LOD:
-  instant switches with hysteresis, no cross-fade.
+* Custom shaders (r6): WGSL hooks only (no node graph); no loops, no extra
+  bindings or textures beyond the material's five; the overdraw and wireframe
+  debug views ignore `vertex` displacement. Decals: opaque and masked surfaces
+  only, colour and normals only (no roughness/metallic/emission), a colour
+  texture plus a normal map rather than a full material asset; they project
+  onto everything in the box, moving objects included.
+* Particles: CPU simulation only; no collisions or sub-emitters. Trails are
+  CPU-expanded strips (at most 2¹⁹ points per frame); mesh particles are one
+  draw per particle (batched by the renderer, not GPU-instanced from the
+  simulation): about 1 ms of CPU per thousand, so at most 10 000 are drawn
+  per emitter and the inspector warns above 2 000; GPU instancing straight
+  from the particle buffer would lift this. Custom shader pipelines build on
+  worker threads, so a material can show the built-in shading for its first
+  frames. LOD: instant switches with hysteresis, no cross-fade.
 * GPU: creating/destroying several Vulkan devices at once in one process
   can deadlock inside the NVIDIA driver (threads parked in
   `rt_mutex_schedule`). This was the intermittent `rpc_workflow` hang

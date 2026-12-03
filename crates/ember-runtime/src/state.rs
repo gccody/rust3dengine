@@ -137,6 +137,8 @@ pub struct GameState {
     pub(crate) message_warned: BTreeSet<(String, String)>,
     /// The queue overflowed since the last delivery (warned once).
     pub(crate) message_queue_overflowed: bool,
+    /// Parameter declarations of the custom shaders scripts set parameters of.
+    pub(crate) shader_infos: crate::material_shaders::InfoCache,
 }
 
 impl std::fmt::Debug for GameState {
@@ -208,6 +210,7 @@ impl GameState {
             message_stats: MessageStats::default(),
             message_warned: BTreeSet::new(),
             message_queue_overflowed: false,
+            shader_infos: crate::material_shaders::InfoCache::default(),
         }
     }
 

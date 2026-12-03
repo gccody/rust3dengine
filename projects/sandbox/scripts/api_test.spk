@@ -416,6 +416,7 @@ fn on_start() {
     motor_lab_setup()
     animation_checks_start()
     lookdev_checks()
+    material_shader_checks()
     lighting_checks()
     audio_mixer_start()
     gameplay_services_checks()
@@ -1163,6 +1164,31 @@ fn particle_checks_update() {
         check(sparks.particle_count() == 0, "a stopped emitter's particles finish")
         sparks.particle_rate = 0.0
     }
+}
+
+// ======================================================================
+// ---- custom material shaders (materials, VFX & import): the "Material
+// Ball" switches to the built-in dissolve preset, its parameters are
+// animated from here (declared defaults, floats, colours), then the
+// shader is removed again so the rest of the run renders the authored
+// look.
+// ======================================================================
+
+fn material_shader_checks() {
+    let ball = world.find("Material Ball")
+    check(ball.shader == "", "shader (none in the scene)")
+    ball.shader = "builtin:dissolve"
+    check(ball.shader == "builtin:dissolve", "set shader")
+    check(near(ball.shader_param("amount"), 0.0), "shader_param default")
+    check(near(ball.shader_param("scale"), 3.0), "shader_param declared default")
+    ball.set_shader_param("amount", 0.4)
+    check(near(ball.shader_param("amount"), 0.4), "set_shader_param")
+    check(near3(ball.shader_vector("edge_color"), vec3(1.0, 0.45, 0.1)), "shader_vector default")
+    ball.set_shader_vector("edge_color", vec3(0.2, 0.5, 1.0))
+    check(near3(ball.shader_vector("edge_color"), vec3(0.2, 0.5, 1.0)), "set_shader_vector")
+    ball.set_shader_param("amount", 0.0)
+    ball.shader = ""
+    check(ball.shader == "", "clear shader")
 }
 
 // ======================================================================

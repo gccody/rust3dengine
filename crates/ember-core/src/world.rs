@@ -13,6 +13,7 @@ use crate::animation::{Animator, MorphWeights, Skin};
 use crate::blockout::Blockout;
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
+use crate::decal::Decal;
 use crate::hierarchy::SiblingOrder;
 use crate::lighting::{AreaLight, IrradianceVolume};
 use crate::lod::Lod;
@@ -363,6 +364,7 @@ define_components! {
     Lod => lod: Lod,
     ReflectionProbe => reflection_probe: ReflectionProbe,
     PostProcessVolume => post_process_volume: PostProcessVolume,
+    Decal => decal: Decal,
     IrradianceVolume => irradiance_volume: IrradianceVolume,
     AreaLight => area_light: AreaLight,
 }

@@ -33,7 +33,7 @@ use std::sync::{Arc, mpsc};
 use std::time::SystemTime;
 
 use ember_audio::DecodedClip;
-use ember_core::assets::{AssetSource, normalize_path, resolve_relative};
+use ember_core::assets::{AssetSource, normalize_path};
 use ember_core::lookdev;
 use ember_core::prefab::PrefabCache;
 use ember_core::scene::{SceneFile, SceneSettings};
@@ -41,6 +41,7 @@ use ember_core::{
     AudioSource, EntityId, GlobalTransform, Lod, Material, MeshRenderer, MeshSource, OutsideRefs,
     ParticleEmitter, Persistent, Transform, World, world::Uid,
 };
+use ember_renderer::TextureOptions;
 use ember_renderer::gltf_import::GltfScene;
 use ember_renderer::image_data::{Rgba8Image, RgbaF32Image};
 
@@ -59,17 +60,22 @@ pub enum DecodedAsset {
     Texture {
         /// Asset path.
         path: String,
-        /// Sampled as sRGB color (`false`: linear data).
+        /// Used as sRGB color (`false`: linear data); the cache key of the texture.
         srgb: bool,
-        /// Pixels.
+        /// Upload options from the texture's import settings (the color space the texture
+        /// is actually sampled in may differ from `srgb`).
+        options: TextureOptions,
+        /// Pixels, already fitted to the import settings' size.
         image: Rgba8Image,
     },
     /// A parsed glTF model.
     Model {
         /// Asset path.
         path: String,
-        /// The parsed document (meshes and decoded textures).
+        /// The parsed document (processed meshes and decoded textures).
         scene: Box<GltfScene>,
+        /// Files the model was built from (watched for hot reload).
+        files: Vec<String>,
     },
     /// The scene's environment HDRI, decoded (the renderer still filters it
     /// for image-based lighting when the scene becomes visible, but the
@@ -398,6 +404,14 @@ pub fn scene_assets(world: &World) -> SceneAssets {
             out.textures.insert((t.clone(), true));
         }
     }
+    for (_, d) in world.ecs().query::<(&Uid, &ember_core::Decal)>().iter() {
+        let d = d.sanitized();
+        for (t, srgb) in [(d.texture, true), (d.normal_texture, false)] {
+            if let Some(t) = t {
+                out.textures.insert((t, srgb));
+            }
+        }
+    }
     out
 }
 
@@ -442,12 +456,15 @@ fn decode_assets(
         return (decoded, clips, errors);
     }
     for (path, srgb) in used.textures {
-        match assets
-            .read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|b| ember_renderer::image_data::decode_rgba8(&b).map_err(|e| e.to_string()))
-        {
-            Ok(image) => decoded.push(DecodedAsset::Texture { path, srgb, image }),
+        let (options, problem) = crate::asset_import::texture_options(assets, &path, srgb);
+        errors.extend(problem);
+        match crate::asset_import::decode_texture(assets, &path, &options) {
+            Ok(image) => decoded.push(DecodedAsset::Texture {
+                path,
+                srgb,
+                options,
+                image,
+            }),
             Err(e) => errors.push(format!("{path}: {e}")),
         }
         if tick() {
@@ -455,18 +472,20 @@ fn decode_assets(
         }
     }
     for path in used.models {
-        let loader = |uri: &str| -> Option<Vec<u8>> {
-            let p = resolve_relative(&path, uri).ok()?;
-            assets.read(&p).ok()
-        };
-        match assets.read(&path).map_err(|e| e.to_string()).and_then(|b| {
-            ember_renderer::gltf_import::parse_gltf(&b, &loader).map_err(|e| e.to_string())
-        }) {
-            Ok(scene) => decoded.push(DecodedAsset::Model {
-                path,
-                scene: Box::new(scene),
-            }),
-            Err(e) => errors.push(format!("{path}: {e}")),
+        match crate::asset_import::parse_model(
+            assets,
+            &path,
+            crate::asset_import::ModelDetail::Full,
+        ) {
+            Ok(parsed) => {
+                errors.extend(parsed.warnings);
+                decoded.push(DecodedAsset::Model {
+                    path,
+                    scene: Box::new(parsed.scene),
+                    files: parsed.files,
+                });
+            }
+            Err(e) => errors.push(e),
         }
         if tick() {
             return (decoded, clips, errors);

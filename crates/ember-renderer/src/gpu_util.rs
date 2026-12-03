@@ -20,9 +20,15 @@ pub(crate) mod src {
     pub const FULLSCREEN: &str = include_str!("shaders/fullscreen.wgsl");
     pub const COMMON: &str = include_str!("shaders/common.wgsl");
     pub const MESH: &str = include_str!("shaders/mesh.wgsl");
+    pub const CUSTOM_TYPES: &str = include_str!("shaders/custom_types.wgsl");
+    pub const CUSTOM_BIND: &str = include_str!("shaders/custom_bind.wgsl");
+    pub const CUSTOM_BIND_STUB: &str = include_str!("shaders/custom_bind_stub.wgsl");
+    pub const DECAL: &str = include_str!("shaders/decal.wgsl");
+    pub const DECAL_APPLY: &str = include_str!("shaders/decal_apply.wgsl");
     pub const SKY: &str = include_str!("shaders/sky.wgsl");
     pub const LINES: &str = include_str!("shaders/lines.wgsl");
     pub const PARTICLES: &str = include_str!("shaders/particles.wgsl");
+    pub const TRAILS: &str = include_str!("shaders/trails.wgsl");
     pub const SSAO: &str = include_str!("shaders/ssao.wgsl");
     pub const SSAO_BLUR: &str = include_str!("shaders/ssao_blur.wgsl");
     pub const BLOOM: &str = include_str!("shaders/bloom.wgsl");
@@ -49,10 +55,12 @@ pub(crate) mod src {
     pub const VFOG_INTEGRATE: &str = include_str!("shaders/vfog_integrate.wgsl");
     pub const SH_PROJECT: &str = include_str!("shaders/sh_project.wgsl");
 
-    /// The forward shading sources (mesh pipelines, particles and the fog injection
-    /// append to these): view bindings, irradiance volumes, screen effects, area lights
-    /// and the PBR shader itself.
-    pub const LIT: [&str; 6] = [COMMON, GI, FX_COMMON, SCREEN_FX, AREA, MESH];
+    /// The sources the forward shader is built on: view bindings, irradiance volumes,
+    /// screen effects and area lights. The PBR shader itself is composed after them with
+    /// the custom-shader hooks and decals by `custom_shader::builtin_mesh_source` (which
+    /// the mesh pipelines, particles and the fog injection all use): `MESH` alone does
+    /// not compile.
+    pub const LIT_PRELUDE: [&str; 5] = [COMMON, GI, FX_COMMON, SCREEN_FX, AREA];
 }
 
 /// Creates a shader module from concatenated WGSL sources (WGSL has no includes).
@@ -427,7 +435,9 @@ impl MipGenerator {
     }
 }
 
-/// Uploads RGBA8 pixels into a new mipmapped texture (mips generated on the GPU).
+/// Uploads RGBA8 pixels into a new texture, with a mip chain generated on the GPU when
+/// `mipmaps` is set (otherwise a single level).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn upload_rgba8(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -436,6 +446,7 @@ pub(crate) fn upload_rgba8(
     height: u32,
     pixels: &[u8],
     srgb: bool,
+    mipmaps: bool,
     label: &str,
 ) -> Result<GpuTexture, RenderError> {
     if width == 0 || height == 0 {
@@ -461,7 +472,7 @@ pub(crate) fn upload_rgba8(
     } else {
         wgpu::TextureFormat::Rgba8Unorm
     };
-    let mips = mip_count(width, height);
+    let mips = if mipmaps { mip_count(width, height) } else { 1 };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -509,10 +520,11 @@ pub(crate) const MAX_SAMPLED_TEXTURES: usize = 16;
 
 /// Sampled textures the forward (mesh) pipelines' layouts give the fragment stage:
 /// material group 1 and lighting group 2 (view group 0 and morph group 3 have none).
-/// Pinned, so a feature that adds one says so here: bump it when merging a branch that
-/// adds a forward texture (the decal array of r6-materials-vfx makes it 16, the limit).
+/// Pinned, so a feature that adds one says so here. The decal array made it 16: the
+/// forward shader is at the limit, a new forward texture must replace one (or become a
+/// storage buffer or an array layer).
 #[cfg(test)]
-pub(crate) const FORWARD_SAMPLED_TEXTURES: usize = 15;
+pub(crate) const FORWARD_SAMPLED_TEXTURES: usize = 16;
 
 /// Sampled textures declared in `groups` by the WGSL `source` (bind group layouts are
 /// built from these declarations, so this is what a pipeline layout over those groups
@@ -541,7 +553,7 @@ mod tests {
     /// `renderer::particles::tests`.
     #[test]
     fn forward_shader_uses_the_expected_sampled_textures() {
-        let source = src::LIT.join("\n");
+        let source = crate::custom_shader::builtin_mesh_source();
         let sampled = sampled_textures(&source, &[0, 1, 2, 3]);
         assert_eq!(
             sampled, FORWARD_SAMPLED_TEXTURES,
