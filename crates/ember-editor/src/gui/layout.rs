@@ -747,6 +747,16 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
                     .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(root, |u| super::data_safety::disk_banner(u, core, ui));
+    } else if super::data_safety::reload_note_visible(core, ui) {
+        egui::Panel::top("reload_undone")
+            .frame(
+                egui::Frame::new()
+                    .fill(PALETTE.warning.gamma_multiply(0.25))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(root, |u| {
+                super::data_safety::reload_undone_banner(u, core, ui)
+            });
     }
 
     commands::intercept_text_shortcuts(&ctx, core, ui);

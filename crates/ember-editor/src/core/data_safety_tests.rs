@@ -468,8 +468,17 @@ fn reloading_from_disk_is_undoable() {
     assert!(core.world.find_by_name("Mine").is_some());
     assert!(core.world.find_by_name("Theirs").is_none());
     assert!(core.dirty);
-    // Saving it now is an ordinary save: the editor knows the file.
+    // Saving now replaces the file's version: the editor says so first.
+    assert!(core.save_overwrites_reload());
+    assert!(core.disk_diff().unwrap().overwrites_reloaded);
+    core.redo().unwrap();
+    assert!(!core.save_overwrites_reload(), "the reload is redone");
+    core.undo().unwrap();
+    core.create_entity("More", None, None).unwrap();
+    assert!(core.save_overwrites_reload(), "still true after more edits");
+    // Saving it is an ordinary save: the editor knows the file.
     core.save_scene(None).unwrap();
+    assert!(!core.save_overwrites_reload());
     let text = std::fs::read_to_string(dir.path().join(&core.scene_path)).unwrap();
     assert!(text.contains("Mine") && !text.contains("Theirs"));
 }

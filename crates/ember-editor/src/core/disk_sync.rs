@@ -9,8 +9,12 @@
 //!
 //! Taking the version on disk is an undoable step ("Reload from disk"), so
 //! even that choice never throws the editor's version away: one undo brings
-//! it back. The comparison is by entity, named the way the hierarchy names
-//! them, which is what people can act on.
+//! it back. After such an undo the file still holds the other version while
+//! the editor shows its own, so saving is an ordinary save that replaces
+//! it; the editor remembers this until the document is saved, reloaded or
+//! the reload redone ([`EditorCore::save_overwrites_reload`]) so the user is
+//! told before saving. The comparison is by entity, named the way the
+//! hierarchy names them, which is what people can act on.
 //!
 //! Detecting a change is by content hash, never by modification time
 //! alone: a file can change without its time moving (coarse timestamps,
@@ -41,6 +45,9 @@ pub(crate) struct DiskProbe {
     hash: u64,
 }
 
+/// The undo label of [`EditorCore::reload_from_disk`].
+pub const RELOAD_LABEL: &str = "Reload from disk";
+
 /// Most entity names listed per group of [`DiskDiff`].
 const MAX_LISTED: usize = 50;
 
@@ -68,6 +75,9 @@ pub struct DiskDiff {
     /// The saved text differs at all (also when only formatting or
     /// comments do).
     pub text_differs: bool,
+    /// "Reload from disk" was undone: saving replaces the file's version
+    /// with the editor's (see [`EditorCore::save_overwrites_reload`]).
+    pub overwrites_reloaded: bool,
 }
 
 impl DiskDiff {
@@ -166,6 +176,21 @@ impl EditorCore {
     /// reference for [`EditorCore::scene_changed_on_disk`].
     pub(crate) fn remember_scene_on_disk(&mut self) {
         self.scene_hash = self.disk_hash(true).ok().flatten();
+        self.reload_undone = None;
+    }
+
+    /// Has the user undone a "Reload from disk" of the open document (and
+    /// not saved, reloaded or redone it since)? The file still holds the
+    /// version the reload took, and saving replaces it with the editor's.
+    pub fn save_overwrites_reload(&self) -> bool {
+        self.reload_undone.as_deref() == Some(self.scene_path.as_str())
+    }
+
+    /// Notes an undo (`undone`) or redo of the step labelled `label`.
+    pub(crate) fn note_reload_step(&mut self, label: Option<&str>, undone: bool) {
+        if label == Some(RELOAD_LABEL) {
+            self.reload_undone = undone.then(|| self.scene_path.clone());
+        }
     }
 
     /// Has the open document's file (the scene, or the prefab open for
@@ -249,6 +274,7 @@ impl EditorCore {
             path: path.clone(),
             changed_on_disk: self.scene_changed_on_disk(),
             unsaved: self.dirty,
+            overwrites_reloaded: self.save_overwrites_reload(),
             ..DiskDiff::default()
         };
         let (_, mine_text, _) = self.document_text()?;
@@ -332,7 +358,7 @@ impl EditorCore {
         self.set_doc_state(doc_after.clone());
         self.world.update_global_transforms();
         if let Some(change) =
-            Change::diff_with_doc("Reload from disk", &before, &after, doc_before, doc_after)
+            Change::diff_with_doc(RELOAD_LABEL, &before, &after, doc_before, doc_after)
         {
             self.history.push(change);
         }

@@ -4,7 +4,8 @@
 //!   while it has unsaved changes, a banner offers to reload the file (an
 //!   undoable step), keep the editor's version, or compare the two. Saving
 //!   over a newer file always asks first (Reload / Overwrite / Cancel) and
-//!   never overwrites silently.
+//!   never overwrites silently. After undoing a reload, a banner says that
+//!   saving will replace the file's version with the editor's.
 //! * **Missing prefabs.** Instances whose prefab file was moved or deleted
 //!   outside the editor are flagged in the hierarchy, and the inspector
 //!   offers Relink… (a picker that lists files with the same name first)
@@ -53,6 +54,8 @@ pub struct SafetyUi {
     /// The user chose "Don't save" for a quit: the recovery copies go at
     /// exit, so the discarded work is not offered on the next start.
     pub discarded: bool,
+    /// The user dismissed the "undid Reload from disk" banner.
+    pub reload_note_hidden: bool,
 }
 
 /// The relink picker's state.
@@ -143,6 +146,53 @@ pub fn disk_banner(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             if u.button(format!("{}  Reload from disk", icons::ARROW_CLOCKWISE))
                 .on_hover_text("Load the file's version (Undo brings yours back)")
+                .clicked()
+            {
+                reload(core, ui);
+            }
+        });
+    });
+}
+
+/// Is the banner shown that says saving will overwrite the version a
+/// reload had taken (after "Reload from disk" was undone)?
+pub fn reload_note_visible(core: &EditorCore, ui: &mut UiState) -> bool {
+    if !core.save_overwrites_reload() {
+        // Shown again the next time a reload is undone.
+        ui.safety.reload_note_hidden = false;
+        return false;
+    }
+    !ui.safety.reload_note_hidden && !banner_visible(ui)
+}
+
+/// The banner shown after "Reload from disk" was undone: the editor shows
+/// its version again, but the file still holds the other one, and saving
+/// replaces it.
+pub fn reload_undone_banner(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    u.horizontal(|u| {
+        u.label(RichText::new(icons::WARNING).size(16.0).color(PALETTE.warning));
+        u.label(
+            RichText::new(format!(
+                "You undid \u{201C}Reload from disk\u{201D}: saving will overwrite the changes made to {} outside the editor.",
+                core.scene_path
+            ))
+            .strong(),
+        );
+        u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            if u.button("OK")
+                .on_hover_text("Hide this until the next undone reload")
+                .clicked()
+            {
+                ui.safety.reload_note_hidden = true;
+            }
+            if u.button("Compare…")
+                .on_hover_text("List what differs between your version and the file")
+                .clicked()
+            {
+                open_conflict(core, ui, None);
+            }
+            if u.button(format!("{}  Reload from disk", icons::ARROW_CLOCKWISE))
+                .on_hover_text("Take the file's version after all (Undo brings yours back)")
                 .clicked()
             {
                 reload(core, ui);
@@ -833,6 +883,23 @@ mod tests {
         change_on_disk(&dir, &core);
         check_disk(&mut core, &mut ui);
         assert!(banner_visible(&ui));
+    }
+
+    #[test]
+    fn undoing_a_reload_warns_that_saving_overwrites_the_file() {
+        let (dir, mut core, mut ui) = project();
+        core.create_entity("Mine", None, None).unwrap();
+        change_on_disk(&dir, &core);
+        check_disk(&mut core, &mut ui);
+        reload(&mut core, &mut ui);
+        assert!(!reload_note_visible(&core, &mut ui));
+        core.undo().unwrap();
+        assert!(reload_note_visible(&core, &mut ui));
+        ui.safety.reload_note_hidden = true;
+        assert!(!reload_note_visible(&core, &mut ui), "dismissed");
+        core.save_scene(None).unwrap();
+        assert!(!reload_note_visible(&core, &mut ui));
+        assert!(!ui.safety.reload_note_hidden, "reset for the next time");
     }
 
     #[test]

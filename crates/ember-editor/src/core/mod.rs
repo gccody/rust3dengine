@@ -132,6 +132,10 @@ pub struct EditorCore {
     /// Content hash of the open document's file when it was last opened or
     /// saved by the editor (external-change detection).
     scene_hash: Option<u64>,
+    /// The document whose "Reload from disk" was undone: saving it
+    /// overwrites the version the reload had taken (see
+    /// [`EditorCore::save_overwrites_reload`]).
+    reload_undone: Option<String>,
     /// The last hash taken of the open document's file, with the time and
     /// size it was taken at (see `disk_sync`), so polling hashes a file
     /// again only when it changed.
@@ -238,6 +242,7 @@ impl EditorCore {
             audio_enabled: true,
             play_saves: PlaySaves::default(),
             scene_hash: None,
+            reload_undone: None,
             disk_probe: Default::default(),
             file_moves: Vec::new(),
             recovery: recovery::RecoveryState::default(),
@@ -584,7 +589,9 @@ impl EditorCore {
         let moved = self.history.undo_move();
         self.move_for_step(moved, "undo")?;
         let step = self.history.undo(&mut self.world, &mut self.settings);
-        Ok(self.finish_step(step))
+        let label = self.finish_step(step);
+        self.note_reload_step(label.as_deref(), true);
+        Ok(label)
     }
 
     /// Moves the file or folder of an undo/redo of a rename *before* the
@@ -757,7 +764,9 @@ impl EditorCore {
         let moved = self.history.redo_move();
         self.move_for_step(moved, "redo")?;
         let step = self.history.redo(&mut self.world, &mut self.settings);
-        Ok(self.finish_step(step))
+        let label = self.finish_step(step);
+        self.note_reload_step(label.as_deref(), false);
+        Ok(label)
     }
 
     /// Creates an entity with a name, optional parent and transform.
