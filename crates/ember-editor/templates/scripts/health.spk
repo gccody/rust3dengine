@@ -1,0 +1,46 @@
+// Health for anything that can be hurt: enemies, crates, targets. Hazards
+// (and your own scripts: target.send(2.0)) send damage as a number; a
+// negative number heals. At 0 health the entity is destroyed (or only
+// reported, when `destroy_at_zero` is off). Others can read the health:
+// e.get_float("health").
+export var health: float = 3.0
+export var max_health: float = 3.0
+export var destroy_at_zero: bool = true
+
+var flash = 0.0
+var base_emissive = vec3(0, 0, 0)
+var has_mesh = false
+
+fn on_start() {
+    has_mesh = self.has_component("mesh_renderer")
+    if has_mesh {
+        base_emissive = self.emissive
+    }
+}
+
+fn on_message(damage: float) {
+    if health <= 0.0 {
+        return
+    }
+    health = math.clamp(health - damage, 0.0, max_health)
+    if damage > 0.0 and has_mesh {
+        // Glow red for a moment.
+        flash = 0.15
+        self.emissive = vec3(2.0, 0.2, 0.1)
+    }
+    if health <= 0.0 {
+        print(self.name + " was destroyed")
+        if destroy_at_zero {
+            world.destroy(self)
+        }
+    }
+}
+
+fn on_update(dt: float) {
+    if flash > 0.0 {
+        flash -= dt
+        if flash <= 0.0 {
+            self.emissive = base_emissive
+        }
+    }
+}

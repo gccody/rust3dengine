@@ -5,8 +5,9 @@
 use egui::{Key, KeyboardShortcut, Modifiers, Ui};
 use ember_runtime::core::glam::{Quat, Vec2, Vec3};
 use ember_runtime::core::{
-    AudioSource, BlockoutShape, BodyType, Camera, Collider, ColliderShape, DirectionalLight,
-    EntityId, Material, MeshRenderer, PointLight, Primitive, RigidBody, Script, Transform,
+    AudioSource, BlockoutShape, BodyType, Camera, CharacterController, Collider, ColliderShape,
+    DirectionalLight, EntityId, Material, MeshRenderer, PointLight, Primitive, RigidBody, Script,
+    Tags, Transform,
 };
 
 use ember_runtime::core::assets::AssetSource;
@@ -1174,6 +1175,7 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Physics Cube", icons::CUBE),
             ("Physics Sphere", icons::SPHERE),
+            ("Player Character", icons::PERSON_SIMPLE_RUN),
             ("Static Floor", icons::SQUARE),
             ("Trigger Zone", icons::SELECTION),
         ],
@@ -1251,7 +1253,7 @@ fn primitive_of(preset: &str) -> Option<Primitive> {
         "Sphere" | "Physics Sphere" => Primitive::Sphere,
         "Plane" => Primitive::Plane,
         "Cylinder" => Primitive::Cylinder,
-        "Capsule" => Primitive::Capsule,
+        "Capsule" | "Player Character" => Primitive::Capsule,
         "Cone" => Primitive::Cone,
         "Static Floor" => Primitive::Cube,
         _ => return None,
@@ -1295,6 +1297,8 @@ pub fn create_preset(
     // Rest primitives on the ground instead of half inside it.
     let lift = match prim {
         Some(Primitive::Plane) => 0.0,
+        // The capsule (0.5 radius + 0.5 half height) stands on its feet.
+        Some(_) if preset == "Player Character" => 1.0,
         Some(_) => 0.5,
         None => 0.0,
     };
@@ -1309,6 +1313,7 @@ pub fn create_preset(
         "Physics Cube" => "Crate",
         "Physics Sphere" => "Ball",
         "Static Floor" => "Floor",
+        "Player Character" => "Player",
         p => p,
     };
     let result = core.edit(&format!("Create {display}"), |w, _| {
@@ -1331,6 +1336,7 @@ pub fn create_preset(
         if let Some(p) = prim {
             let color = match preset {
                 "Static Floor" => Vec3::new(0.55, 0.57, 0.6),
+                "Player Character" => Vec3::new(0.22, 0.5, 0.95),
                 _ => Vec3::splat(0.8),
             };
             w.insert(id, MeshRenderer::primitive(p, Material::color(color)))
@@ -1358,6 +1364,26 @@ pub fn create_preset(
                     },
                 );
                 let _ = w.insert(id, Collider::default());
+            }
+            "Player Character" => {
+                // A kinematic capsule moved by the character controller
+                // (the Player controller script template drives it).
+                let _ = w.insert(
+                    id,
+                    RigidBody {
+                        body_type: BodyType::KinematicPosition,
+                        ..RigidBody::default()
+                    },
+                );
+                let _ = w.insert(
+                    id,
+                    Collider {
+                        shape: fitted_collider(Primitive::Capsule),
+                        ..Collider::default()
+                    },
+                );
+                let _ = w.insert(id, CharacterController::default());
+                let _ = w.insert(id, Tags(vec!["player".into()]));
             }
             "Trigger Zone" => {
                 let _ = w.insert(
@@ -2058,6 +2084,34 @@ mod tests {
         assert!(core.world.has::<RigidBody>(id));
         let shape = core.world.get::<Collider>(id).unwrap().shape;
         assert!(matches!(shape, ColliderShape::Sphere { .. }));
+        // The player character is a tagged kinematic capsule with a
+        // character controller, standing on the ground.
+        create_preset(&mut core, &mut ui, "Player Character", None);
+        let id = core.selection.primary().unwrap();
+        assert_eq!(core.world.name(id), "Player");
+        assert!(core.world.has::<CharacterController>(id));
+        assert_eq!(
+            core.world.get::<RigidBody>(id).unwrap().body_type,
+            BodyType::KinematicPosition
+        );
+        assert!(matches!(
+            core.world.get::<Collider>(id).unwrap().shape,
+            ColliderShape::Capsule { .. }
+        ));
+        assert!(
+            core.world
+                .get::<Tags>(id)
+                .unwrap()
+                .0
+                .contains(&"player".to_string())
+        );
+        let ball = core.world.find_by_name("Ball").unwrap();
+        let ground = core.world.get::<Transform>(ball).unwrap().translation.y - 0.5;
+        let feet = core.world.get::<Transform>(id).unwrap().translation.y - 1.0;
+        assert!(
+            (feet - ground).abs() < 1e-4,
+            "feet {feet} on the ground {ground}"
+        );
         // One undo step per creation.
         let n = core.world.len();
         core.undo().unwrap();
@@ -2164,9 +2218,7 @@ mod tests {
                 Some(Transform::from_translation(Vec3::new(50.0, 0.0, 50.0))),
             )
             .unwrap();
-        core.world
-            .insert(p, ember_runtime::core::Tags(vec!["player".into()]))
-            .unwrap();
+        core.world.insert(p, Tags(vec!["player".into()])).unwrap();
         play_from_here(&mut core, &mut ui);
         let pos = core.active_world().global_transform(p).translation();
         let spot = spawn_point(&core);

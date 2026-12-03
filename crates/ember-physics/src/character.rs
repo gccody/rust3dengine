@@ -53,6 +53,15 @@ pub struct CharacterMove {
     pub on_wall: bool,
     /// Touched a ceiling (a surface facing down) during the move.
     pub on_ceiling: bool,
+    /// Grounded after this move but not after the previous one.
+    pub landed: bool,
+}
+
+/// What [`Physics::move_character_with`] returns besides the move: the part
+/// of the translation that was the platform carrying the character.
+pub(crate) struct MoveDetails {
+    pub(crate) result: CharacterMove,
+    pub(crate) carried: Vec3,
 }
 
 /// Ground contact remembered between moves (for platform riding).
@@ -62,6 +71,8 @@ pub(crate) struct CharacterState {
     pub(crate) sliding: bool,
     pub(crate) on_wall: bool,
     pub(crate) on_ceiling: bool,
+    /// Grounded after the last move but not after the one before.
+    pub(crate) landed: bool,
     /// The non-fixed body under the character, if any.
     pub(crate) platform: Option<EntityId>,
     /// World point where the character touches the platform.
@@ -246,6 +257,20 @@ impl Physics {
         velocity: Vec3,
         dt: f32,
     ) -> Result<CharacterMove, PhysicsError> {
+        self.move_character_with(world, id, velocity, dt, true)
+            .map(|d| d.result)
+    }
+
+    /// [`Physics::move_character`] with ground snapping switchable (a jump
+    /// must not be snapped back to the ground it leaves).
+    pub(crate) fn move_character_with(
+        &mut self,
+        world: &mut World,
+        id: EntityId,
+        velocity: Vec3,
+        dt: f32,
+        snap: bool,
+    ) -> Result<MoveDetails, PhysicsError> {
         if !velocity.is_finite() {
             return Err(PhysicsError::NonFinite("character velocity"));
         }
@@ -276,7 +301,10 @@ impl Physics {
                 "a character needs a primitive collider, not a mesh collider".into(),
             ));
         }
-        let kcc = controller(&settings)?;
+        let mut kcc = controller(&settings)?;
+        if !snap {
+            kcc.snap_to_ground = None;
+        }
         let global = world.compute_global_transform(id).0;
         let (scale, rotation, translation) = global.to_scale_rotation_translation();
         if !(scale.is_finite() && translation.is_finite()) {
@@ -430,6 +458,7 @@ impl Physics {
             sliding: false,
             on_wall: false,
             on_ceiling: false,
+            landed: movement.grounded && !previous.grounded,
             platform: None,
             contact: end,
         };
@@ -480,12 +509,20 @@ impl Physics {
         }
 
         self.characters.insert(id, state);
-        Ok(CharacterMove {
-            translation: moved,
-            grounded: state.grounded,
-            sliding: state.sliding,
-            on_wall: state.on_wall,
-            on_ceiling: state.on_ceiling,
+        Ok(MoveDetails {
+            result: CharacterMove {
+                translation: moved,
+                grounded: state.grounded,
+                sliding: state.sliding,
+                on_wall: state.on_wall,
+                on_ceiling: state.on_ceiling,
+                landed: state.landed,
+            },
+            carried: if moved == Vec3::ZERO {
+                Vec3::ZERO
+            } else {
+                carried
+            },
         })
     }
 
@@ -493,7 +530,12 @@ impl Physics {
     /// linear and angular velocity — the exact rigid motion (rotation about
     /// the centre of mass), so a character riding a turntable stays at its
     /// radius instead of drifting outwards along the tangent.
-    fn platform_displacement(&self, platform: EntityId, point: Vec3, dt: f32) -> Option<Vec3> {
+    pub(crate) fn platform_displacement(
+        &self,
+        platform: EntityId,
+        point: Vec3,
+        dt: f32,
+    ) -> Option<Vec3> {
         let state = self.bodies.get(&platform)?;
         let body = self.world.bodies.get(state.handle)?;
         let v = from_rp(body.linvel());
@@ -508,6 +550,12 @@ impl Physics {
     /// Did the character touch a wall during its last move?
     pub fn character_on_wall(&self, id: EntityId) -> bool {
         self.characters.get(&id).is_some_and(|s| s.on_wall)
+    }
+
+    /// Did the character's last move land it (grounded after it, airborne
+    /// before)?
+    pub fn character_landed(&self, id: EntityId) -> bool {
+        self.characters.get(&id).is_some_and(|s| s.landed)
     }
 
     /// Did the character touch a ceiling during its last move?

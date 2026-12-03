@@ -293,6 +293,11 @@ impl Default for Joint {
 /// `move_and_slide` and the controller slides along walls, climbs steps and
 /// slopes, snaps to the ground and rides moving platforms.
 ///
+/// Scripts that call `walk` instead get a complete character motor on top:
+/// gravity, jumps (with coyote time and jump buffering), ground and air
+/// acceleration, a capped fall speed and the momentum of a moving platform
+/// the character jumps off. The motor fields below only affect `walk`.
+///
 /// The entity needs a [`Collider`](crate::Collider) (a capsule works best)
 /// and usually a `KinematicPosition` [`RigidBody`](crate::RigidBody) so that
 /// dynamic bodies are pushed by it.
@@ -324,6 +329,22 @@ pub struct CharacterController {
     pub mass: f32,
     /// Move along with the (kinematic or dynamic) body the character stands on.
     pub ride_platforms: bool,
+    /// Multiplier of the scene gravity pulling a walking character down.
+    pub gravity_scale: f32,
+    /// Height of a jump (m); the take-off speed follows from the gravity.
+    pub jump_height: f32,
+    /// A jump still starts this long (s) after walking off a ledge.
+    pub coyote_time: f32,
+    /// A jump pressed this long (s) before landing starts on landing.
+    pub jump_buffer: f32,
+    /// How fast a walking character reaches its target speed on the ground
+    /// (m/s²); `0` changes speed instantly.
+    pub acceleration: f32,
+    /// Acceleration while airborne (m/s²), i.e. air control; `0` changes
+    /// speed instantly.
+    pub air_acceleration: f32,
+    /// Fastest fall (m/s).
+    pub max_fall_speed: f32,
 }
 
 impl Default for CharacterController {
@@ -341,6 +362,13 @@ impl Default for CharacterController {
             push_dynamic: true,
             mass: 80.0,
             ride_platforms: true,
+            gravity_scale: 1.0,
+            jump_height: 1.2,
+            coyote_time: 0.12,
+            jump_buffer: 0.12,
+            acceleration: 60.0,
+            air_acceleration: 25.0,
+            max_fall_speed: 40.0,
         }
     }
 }

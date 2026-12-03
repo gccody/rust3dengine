@@ -11,60 +11,12 @@ use super::theme::PALETTE;
 use super::widgets;
 use crate::core::EditorCore;
 
-/// New-script templates: (name, description, source).
-pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
-    (
-        "Empty",
-        "Lifecycle hooks only.",
-        "// Runs on the entity this script is attached to.\nexport var speed: float = 1.0\n\nfn on_start() {\n}\n\nfn on_update(dt: float) {\n}\n",
-    ),
-    (
-        "Player controller",
-        "WASD / arrow keys move a physics body, Space jumps. Needs a Rigid Body (lock rotation) and a Collider.",
-        "// Player controller: WASD or arrow keys move, Space jumps.\n// Add a Rigid Body (Dynamic, Lock rotation on) and a Collider to this entity.\nexport var speed: float = 5.0\nexport var jump_speed: float = 5.0\n\nfn on_fixed_update(dt: float) {\n    let x = input.axis(\"A\", \"D\") + input.axis(\"Left\", \"Right\")\n    let z = input.axis(\"W\", \"S\") + input.axis(\"Up\", \"Down\")\n    var v = self.velocity\n    let dir = vec3(x, 0, z)\n    if dir.length() > 0.0 {\n        let d = dir.normalized() * speed\n        v.x = d.x\n        v.z = d.z\n    } else {\n        v.x = v.x * 0.8\n        v.z = v.z * 0.8\n    }\n    self.velocity = v\n}\n\nfn on_update(dt: float) {\n    let grounded = physics.raycast_from(self, self.world_position, vec3(0, -1, 0), 1.1)\n    if grounded and input.key_pressed(\"Space\") {\n        var v = self.velocity\n        v.y = jump_speed\n        self.velocity = v\n    }\n}\n",
-    ),
-    (
-        "Rotator",
-        "Spins the entity around its up axis.",
-        "// Spins the entity around the Y axis.\nexport var degrees_per_second: float = 90.0\n\nfn on_update(dt: float) {\n    // quat.from_euler takes radians.\n    self.rotate(quat.from_euler(0, math.radians(degrees_per_second) * dt, 0))\n}\n",
-    ),
-    (
-        "Follow camera",
-        "Smoothly follows a target entity from behind and above. Put it on the camera.",
-        "// Smoothly follows `target` (drag the player onto this field in the inspector).\nexport var target: entity\nexport var offset: vec3 = vec3(0, 4, 8)\nexport var smoothing: float = 5.0\n\nfn on_update(dt: float) {\n    if not target.valid() {\n        return\n    }\n    let goal = target.world_position + offset\n    let t = math.min(1.0, smoothing * dt)\n    self.position = self.position + (goal - self.position) * t\n    self.look_at(target.world_position)\n}\n",
-    ),
-    (
-        "Collectible",
-        "Destroys itself when something tagged \"player\" touches it. Make its collider a trigger.",
-        "// A pickup: disappears when the player touches it.\n// Make this entity's collider a trigger (Is trigger) and tag the player \"player\".\nexport var spin_degrees: float = 120.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, math.radians(spin_degrees) * dt, 0))\n}\n\nfn on_collision(other: entity) {\n    if other.has_tag(\"player\") {\n        print(\"picked up \" + self.name)\n        world.destroy(self)\n    }\n}\n",
-    ),
-];
+pub use crate::script_templates::SCRIPT_TEMPLATES;
 
 /// The index in [`SCRIPT_TEMPLATES`] of the template that fits the entity a
-/// new script is attached to: a trigger is a pickup (Collectible), a camera
-/// follows something, a dynamic body is a player; anything else starts
-/// empty. Newcomers keep the suggestion, so it must not be a player
-/// controller on a coin.
+/// new script is attached to (see [`crate::script_templates::suggested`]).
 pub fn suggested_template(world: &ember_runtime::core::World, id: EntityId) -> usize {
-    use ember_runtime::core::{BodyType, Camera, Collider, RigidBody};
-    let index = |name: &str| {
-        SCRIPT_TEMPLATES
-            .iter()
-            .position(|(n, _, _)| *n == name)
-            .unwrap_or(0)
-    };
-    if world.get::<Collider>(id).is_some_and(|c| c.is_sensor) {
-        index("Collectible")
-    } else if world.has::<Camera>(id) {
-        index("Follow camera")
-    } else if world
-        .get::<RigidBody>(id)
-        .is_some_and(|b| b.body_type == BodyType::Dynamic)
-    {
-        index("Player controller")
-    } else {
-        0
-    }
+    crate::script_templates::suggested(world, id)
 }
 
 /// Draws a modal window with a title row; returns the body result and
@@ -331,13 +283,27 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     });
                     u.add_space(4.0);
                     u.label(RichText::new("Template").color(PALETTE.text_dim));
-                    for (i, (t, desc, _)) in SCRIPT_TEMPLATES.iter().enumerate() {
-                        u.radio_value(&mut template, i, RichText::new(*t).strong())
-                            .on_hover_text(*desc);
-                        u.horizontal(|u| {
-                            u.add_space(24.0);
-                            u.label(RichText::new(*desc).small().color(PALETTE.text_faint));
+                    // A compact grid (fits small screens); the chosen
+                    // template's description is shown below it.
+                    egui::Grid::new("script_templates")
+                        .num_columns(3)
+                        .spacing(egui::vec2(12.0, 4.0))
+                        .show(u, |u| {
+                            for (i, t) in SCRIPT_TEMPLATES.iter().enumerate() {
+                                u.radio_value(&mut template, i, RichText::new(t.name).strong())
+                                    .on_hover_text(t.description);
+                                if i % 3 == 2 {
+                                    u.end_row();
+                                }
+                            }
                         });
+                    if let Some(t) = SCRIPT_TEMPLATES.get(template) {
+                        u.add_space(2.0);
+                        u.label(
+                            RichText::new(t.description)
+                                .small()
+                                .color(PALETTE.text_faint),
+                        );
                     }
                     if let Some(id) = attach_to {
                         u.add_space(4.0);
@@ -375,7 +341,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 } else {
                     let src = SCRIPT_TEMPLATES
                         .get(template)
-                        .map_or(SCRIPT_TEMPLATES[0].2, |t| t.2);
+                        .map_or(SCRIPT_TEMPLATES[0].source, |t| t.source);
                     let r = core.write_script(&path, src, true);
                     ui.report(r, |_| format!("Created {path}")).is_some()
                 };
@@ -980,68 +946,6 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn script_templates_compile() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = EditorCore::open(dir.path(), true).unwrap();
-        for (name, _, src) in SCRIPT_TEMPLATES {
-            let d = core.check_script_source("scripts/t.spk", src);
-            assert!(
-                d.is_empty(),
-                "template {name} has errors: {:?}",
-                d.iter().map(|d| d.to_string()).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    #[test]
-    fn new_scripts_suggest_a_template_for_the_entity() {
-        use ember_runtime::core::{BodyType, Camera, Collider, RigidBody, World};
-        let name = |w: &World, id| SCRIPT_TEMPLATES[suggested_template(w, id)].0;
-        let mut w = World::new();
-        let plain = w.spawn_named("Empty");
-        assert_eq!(name(&w, plain), "Empty");
-        let coin = w.spawn_named("Coin");
-        w.insert(
-            coin,
-            Collider {
-                is_sensor: true,
-                ..Collider::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(name(&w, coin), "Collectible");
-        let wall = w.spawn_named("Wall");
-        w.insert(wall, Collider::default()).unwrap();
-        assert_eq!(name(&w, wall), "Empty");
-        let cam = w.spawn_named("Camera");
-        w.insert(cam, Camera::default()).unwrap();
-        assert_eq!(name(&w, cam), "Follow camera");
-        let ball = w.spawn_named("Ball");
-        w.insert(ball, RigidBody::default()).unwrap();
-        assert_eq!(name(&w, ball), "Player controller");
-        let floor = w.spawn_named("Floor");
-        w.insert(
-            floor,
-            RigidBody {
-                body_type: BodyType::Fixed,
-                ..RigidBody::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(name(&w, floor), "Empty");
-    }
-
-    #[test]
-    fn rotating_templates_convert_degrees() {
-        // `quat.from_euler` takes radians; the templates expose degrees.
-        for (name, _, src) in SCRIPT_TEMPLATES {
-            if src.contains("from_euler") {
-                assert!(src.contains("math.radians("), "template {name}");
-            }
-        }
-    }
 
     #[test]
     fn renaming_moves_open_script_tabs() {

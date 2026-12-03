@@ -11,6 +11,7 @@ pub mod gui;
 pub mod history;
 pub mod host;
 pub mod rpc;
+pub mod script_templates;
 pub mod selection;
 pub mod snapping;
 pub mod templates;

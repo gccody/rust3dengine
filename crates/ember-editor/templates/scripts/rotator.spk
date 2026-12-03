@@ -1,0 +1,7 @@
+// Spins the entity around the Y axis.
+export var degrees_per_second: float = 90.0
+
+fn on_update(dt: float) {
+    // quat.from_euler takes radians.
+    self.rotate(quat.from_euler(0, math.radians(degrees_per_second) * dt, 0))
+}

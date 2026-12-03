@@ -1,0 +1,35 @@
+// Smoothly follows `target` (drag the player onto this field in the
+// inspector) from behind and above. When a wall or another solid object
+// comes between the target and the camera, the camera moves in front of it
+// so the view is never blocked. Put this script on the camera.
+export var target: entity
+export var offset: vec3 = vec3(0, 4, 8)
+export var smoothing: float = 5.0
+// The camera looks at this point above the target's feet.
+export var look_height: float = 1.0
+export var avoid_walls: bool = true
+// How close the camera may come to walls (m).
+export var wall_margin: float = 0.3
+
+fn on_update(dt: float) {
+    if not target.valid() {
+        return
+    }
+    // render_position is where the target is drawn this frame (smooth even
+    // when it moves in fixed physics steps).
+    let base = target.render_position
+    let pivot = base + vec3(0, look_height, 0)
+    let t = math.min(1.0, smoothing * dt)
+    var next = self.position + (base + offset - self.position) * t
+    if avoid_walls {
+        // Sweep a small sphere from the target to the camera and stop at the
+        // first solid thing (triggers and the target itself are ignored).
+        let ray = next - pivot
+        let dist = ray.length()
+        if dist > 0.01 and physics.sphere_cast_from(target, pivot, wall_margin, ray, dist) {
+            next = pivot + ray.normalized() * physics.hit_distance()
+        }
+    }
+    self.position = next
+    self.look_at(pivot)
+}

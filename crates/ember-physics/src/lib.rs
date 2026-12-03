@@ -55,6 +55,7 @@ use ember_core::{
 use rapier3d::prelude as rp;
 
 mod character;
+mod character_motor;
 mod convert;
 mod error;
 mod events;
@@ -63,6 +64,7 @@ mod queries;
 mod shapes;
 
 pub use character::{CharacterMove, MAX_CHARACTER_DT, MAX_CHARACTER_MOTION};
+pub use character_motor::MAX_JUMP_HEIGHT;
 pub use error::PhysicsError;
 pub use events::{ContactEvent, ContactImpact, JointBreak};
 pub use queries::{QueryOptions, QueryShape, RayHit};
@@ -72,6 +74,7 @@ pub use shapes::{
 };
 
 use character::CharacterState;
+use character_motor::MotorState;
 use convert::{from_rp, pose, quat_from_rp, rigid, to_rp};
 use events::EventCollector;
 use joints::JointState;
@@ -530,6 +533,7 @@ pub struct Physics {
     collider_entities: HashMap<rp::ColliderHandle, EntityId>,
     joints: BTreeMap<EntityId, JointState>,
     characters: BTreeMap<EntityId, CharacterState>,
+    motors: BTreeMap<EntityId, MotorState>,
     world_anchor: Option<rp::RigidBodyHandle>,
     pending: Vec<(EntityId, Command)>,
     collector: EventCollector,
@@ -576,6 +580,7 @@ impl Physics {
             collider_entities: HashMap::new(),
             joints: BTreeMap::new(),
             characters: BTreeMap::new(),
+            motors: BTreeMap::new(),
             world_anchor: None,
             pending: Vec::new(),
             collector: EventCollector::default(),
@@ -974,6 +979,7 @@ impl Physics {
         self.update_mass_properties(&mass_dirty);
         self.sync_joints(world, &inactive);
         self.characters.retain(|id, _| world.contains(*id));
+        self.motors.retain(|id, _| world.contains(*id));
         self.diagnostics
             .reported
             .retain(|(id, _), _| world.contains(*id));

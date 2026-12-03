@@ -217,7 +217,9 @@ nothing matches; check with `e.valid()`.
 | `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
 | `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
 | `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
-| `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `move_and_slide`. |
+| `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `walk` / `move_and_slide`. |
+| `just_landed` / `just_jumped` | `bool` | Read-only: the character's last move landed it (airborne before, grounded after) / its last `walk` started a jump. Use them for landing dust and jump sounds. |
+| `character_velocity` | `vec3` | The walking character's velocity after its last `walk` (its own horizontal speed, momentum kept from a platform it jumped off, and its vertical speed). Setting it replaces that velocity: `vec3(0, 0, 0)` stops it dead (after a respawn), an upward value launches it like a jump pad. At most 10000 m/s. Errors without a character controller. |
 | `touching_wall` / `touching_ceiling` | `bool` | Read-only: the last `move_and_slide` touched a wall (steeper than the climbable slope) / a ceiling. |
 | `persistent` | `bool` | The entity (with its children) survives scene changes: it keeps its id, components, script state and playing sounds, and neither `on_destroy` nor `on_start` runs for it. Stored as the `persistent` component, so it can also be set in the scene file. |
 | `render_position` / `render_rotation` | `vec3` / `quat` | Read-only pose the entity is *drawn* at this frame: physics bodies (and their children) are drawn interpolated between the last two physics steps. Follow cameras that track a body should aim at `render_position` to stay perfectly smooth. Equals the world transform for everything else. |
@@ -277,7 +279,10 @@ nothing matches; check with `e.valid()`.
 | `joint_position()` | `float` | Hinge angle (rad), slider offset (m) or anchor distance; errors until the joint is active (the next physics step). |
 | `has_joint()` | `bool` | The joint is active in the simulation (both bodies exist, not broken). |
 | `joint_force()` | `float` | Force (N) the joint transmitted during the last step — use it to choose a break force. |
-| `add_character_controller()` | | Make the entity a kinematic character (adds a `KinematicPosition` body if it has none). Give it a collider (a capsule works best). |
+| `add_character_controller()` | | Make the entity a kinematic character: adds a character controller, and a `KinematicPosition` body if it has none (a `Dynamic` body becomes `KinematicPosition`: a character is moved by its script, not by forces). Give it a collider (a capsule works best). |
+| `walk(velocity: vec3, dt: float)` | `vec3` | The character motor, for players and NPCs: call it every `on_fixed_update` with the horizontal velocity you want (the up component is ignored). It accelerates towards it (`acceleration` on the ground, `air_acceleration` in the air), applies gravity (`gravity_scale` × the scene gravity, capped at `max_fall_speed`), starts jumps requested with `jump()`, climbs steps (`step_height`, default 0.3 m) and slopes (`max_slope_degrees`, default 45°), snaps to the ground going down stairs and ramps, rides moving platforms and keeps their momentum when jumping off. Returns the motion made. Tune it in the inspector's **Character Controller**. Same errors as `move_and_slide`. |
+| `jump()` | | Ask a walking character to jump `jump_height` metres (default 1.2) at its next `walk`. It jumps if it is grounded or ran off a ledge less than `coyote_time` ago (0.12 s); pressed in the air, the request waits `jump_buffer` seconds (0.12 s) for the landing. No double jumps. |
+| `set_jump_height(h: float)` / `set_gravity_scale(s: float)` | | Motor tuning from scripts (power-ups, low gravity zones): 0..1000 m, -100..100. |
 | `move_and_slide(velocity: vec3, dt: float)` | `vec3` | Move the character by `velocity * dt`, sliding along walls, climbing steps and slopes, snapping to the ground and riding the platform it stands on (moving and turning platforms carry its position; its facing is left to the script), and pressing dynamic bodies it stands on with its weight. Returns the motion actually made; the transform is updated immediately. Add gravity to `velocity` yourself. NaN, a `dt` outside (0, 1], more than 1000 m in one call or a zero scale is an error. |
 | `set_step_height(h: float)` / `set_max_slope(degrees: float)` / `set_snap_to_ground(distance: float)` | | Character tuning (defaults 0.3 m, 45°, 0.2 m). |
 
@@ -566,6 +571,7 @@ simulated pose) to move in step with what is drawn.
 | `physics.raycast_masked(origin, dir, max_dist, mask: int)` | `bool` | Closest hit among colliders whose layers intersect `mask`. |
 | `physics.raycast_all(origin, dir, max_dist, mask: int)` | `int` | Every hit along the ray, sorted by distance; returns the count. Read them with `hit_*_at(i)`. |
 | `physics.sphere_cast(origin: vec3, radius: float, dir: vec3, max_dist: float, mask: int)` | `bool` | Sweep a sphere; `hit_distance()` is how far it travelled before touching (0 if it starts overlapping). |
+| `physics.sphere_cast_from(ignore: entity, origin: vec3, radius: float, dir: vec3, max_dist: float)` | `bool` | Same, ignoring one entity's body and colliders (all layers, sensors ignored) — e.g. a follow camera pulling in in front of walls without hitting the player it orbits. |
 | `physics.box_cast(origin: vec3, half_extents: vec3, rotation: quat, dir: vec3, max_dist: float, mask: int)` | `bool` | Sweep a box. |
 | `physics.capsule_cast(origin: vec3, half_height: float, radius: float, rotation: quat, dir: vec3, max_dist: float, mask: int)` | `bool` | Sweep a capsule (Y-aligned before `rotation`). |
 | `physics.hit_entity()` | `entity` | Body entity of the last hit. |
@@ -652,25 +658,33 @@ fn on_joint_break(other: entity) {
 
 ### Character controller
 
+A capsule with a **Character Controller** (Create → Physics → **Player
+Character** makes one) is the way to build a player: `walk` handles gravity,
+jumps, steps, slopes, ground snapping and moving platforms.
+
 ```spark
-var fall = 0.0
+export var speed: float = 6.0
 
 fn on_start() {
-    self.add_character_controller()
+    self.add_character_controller()     // no-op when the components exist
 }
 
 fn on_fixed_update(dt: float) {
     let input_dir = vec3(input.axis("A", "D"), 0, input.axis("W", "S"))
-    if self.is_grounded {
-        fall = 0.0
-        if input.key_down("Space") {
-            fall = 6.0
-        }
+    if input.key_pressed("Space") {
+        self.jump()
     }
-    fall -= 9.81 * dt
-    self.move_and_slide(input_dir * 5.0 + vec3(0, fall, 0), dt)
+    self.walk(input_dir.normalized() * speed, dt)
+    if self.just_landed {
+        audio.play_at("assets/audio/land.wav", self.world_position)
+    }
 }
 ```
+
+`move_and_slide` is the low-level move underneath: it resolves exactly the
+motion you give it (add gravity to `velocity` yourself) and is the tool for
+custom movement (wall running, swimming, ladders). Don't mix the two on one
+character in the same step.
 
 ### Contacts
 

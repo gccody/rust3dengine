@@ -399,6 +399,7 @@ fn on_start() {
     check(not input.cursor_locked(), "input.unlock_cursor")
 
     physics_lab_setup()
+    motor_lab_setup()
     animation_checks_start()
     lookdev_checks()
     audio_mixer_start()
@@ -552,6 +553,7 @@ fn on_fixed_update(dt: float) {
     fixed_steps += 1
     check(near(dt, time.fixed_delta()), "fixed dt")
     drive_hero(dt)
+    drive_walker(dt)
 }
 
 // ---- retained UI (prefabs/ui_probe.prefab.ron) and immediate UI helpers
@@ -667,6 +669,7 @@ fn on_update(dt: float) {
     if not lab_checked and fixed_steps >= 100 {
         lab_checked = true
         physics_lab_results()
+        motor_lab_results()
     }
     if frames == 2 {
         // Sent in `on_start`; the message to the destroyed entity was dropped.
@@ -893,6 +896,81 @@ fn physics_lab_results() {
     check(lab_probe.render_position.distance(lab_probe.world_position) < 0.5, "render_position")
     let drawn_fwd = lab_probe.render_rotation * vec3(0, 0, -1)
     check(drawn_fwd.dot(lab_probe.rotation * vec3(0, 0, -1)) > 0.9, "render_rotation")
+}
+
+// ======================================================================
+// ---- character motor: `walk`, `jump`, `just_jumped`, `just_landed`,
+// `character_velocity`, the motor setters and `physics.sphere_cast_from`.
+// A walker climbs three 0.2 m steps in the physics lab, jumps on the
+// landing and comes back down.
+// ======================================================================
+
+var lab_walker: entity
+var lab_converted: entity
+var walker_start = vec3(0, 0, 0)
+var walker_moved = vec3(0, 0, 0)
+var walker_walked_to = vec3(0, 0, 0)
+var walker_jumped = false
+var walker_peak = 0.0
+var walker_landings = 0
+let walker_top = 0.6
+
+fn motor_lab_setup() {
+    for i in 0..3 {
+        let h = 0.2 * float(i + 1)
+        lab_box(vec3(41.15 + 0.3 * float(i), h * 0.5, -12), vec3(0.3, h, 2), "fixed")
+    }
+    lab_box(vec3(44.5, walker_top * 0.5, -12), vec3(5, walker_top, 2), "fixed")
+    lab_walker = world.spawn("Lab Walker")
+    lab_walker.position = vec3(39.5, 0.82, -12)
+    lab_walker.add_capsule_collider(0.5, 0.3)
+    lab_walker.add_character_controller()
+    lab_walker.set_jump_height(0.5)
+    lab_walker.set_gravity_scale(1.0)
+    walker_start = lab_walker.position
+    // A dynamic body made a character becomes kinematic: it does not fall.
+    lab_converted = lab_box(vec3(37, 3, -12), vec3(0.5, 0.5, 0.5), "dynamic")
+    lab_converted.add_character_controller()
+}
+
+fn drive_walker(dt: float) {
+    if not lab_walker.valid() or fixed_steps < 2 or fixed_steps >= 100 {
+        return
+    }
+    if fixed_steps < 45 {
+        walker_moved += lab_walker.walk(vec3(4, 0, 0), dt)
+        return
+    }
+    if fixed_steps == 45 {
+        walker_walked_to = lab_walker.position
+        lab_walker.jump()
+    }
+    lab_walker.walk(vec3(0, 0, 0), dt)
+    if fixed_steps == 45 {
+        walker_jumped = lab_walker.just_jumped
+    }
+    if lab_walker.just_landed {
+        walker_landings += 1
+    }
+    walker_peak = math.max(walker_peak, lab_walker.position.y)
+}
+
+fn motor_lab_results() {
+    let stand = walker_top + 0.82
+    check(lab_walker.position.x > 41.8, "walk climbs 0.2 m steps")
+    check(math.abs(lab_walker.position.y - stand) < 0.06, "walk stands on the landing")
+    check(walker_moved.distance(walker_walked_to - walker_start) < 0.01 and walker_moved.x > 2.2, "walk returns the motion")
+    check(walker_jumped, "jump / just_jumped")
+    check(walker_peak > stand + 0.4 and walker_peak < stand + 0.6, "set_jump_height")
+    check(walker_landings == 1 and lab_walker.is_grounded, "just_landed")
+    check(lab_walker.character_velocity.length() < 0.5, "character_velocity")
+    lab_walker.character_velocity = vec3(0, 3, 0)
+    check(near(lab_walker.character_velocity.y, 3.0), "character_velocity set")
+    lab_walker.character_velocity = vec3(0, 0, 0)
+    check(near(lab_converted.world_position.y, 3.0), "add_character_controller makes a dynamic body kinematic")
+    let at = lab_walker.world_position
+    check(physics.sphere_cast_from(lab_walker, at, 0.2, vec3(0, -1, 0), 5.0), "physics.sphere_cast_from")
+    check(physics.hit_entity().valid() and physics.hit_entity() != lab_walker, "sphere_cast_from ignores the entity")
 }
 
 // ======================================================================

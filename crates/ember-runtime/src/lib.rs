@@ -16,6 +16,7 @@ pub mod animation;
 pub mod bindings;
 pub mod bindings_animation;
 pub mod bindings_audio;
+mod bindings_character;
 mod bindings_input;
 pub mod bindings_lookdev;
 mod bindings_nav;

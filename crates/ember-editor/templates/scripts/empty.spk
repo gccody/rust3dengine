@@ -1,0 +1,8 @@
+// Runs on the entity this script is attached to.
+export var speed: float = 1.0
+
+fn on_start() {
+}
+
+fn on_update(dt: float) {
+}

@@ -1,0 +1,58 @@
+// A hazard (lava, spikes, a laser): hurts what touches it and knocks it
+// back. Sends `damage` to entities tagged `target_tag`; the Player
+// controller and Health templates receive it in on_message. While the
+// target stays in contact it is hurt again every `repeat_every` seconds.
+// Works as a trigger (tick Is trigger on the collider: the player walks
+// into it) or as a solid object (the player bumps into it).
+export var damage: float = 1.0
+export var target_tag: str = "player"
+export var repeat_every: float = 1.0
+// Speed (m/s) a character is thrown away from (and up off) the hazard;
+// 0: none.
+export var knockback: float = 4.0
+
+var touching: [entity] = []
+var timers: [float] = []
+
+fn on_collision(other: entity) {
+    if not other.has_tag(target_tag) {
+        return
+    }
+    hurt(other)
+    touching.push(other)
+    timers.push(repeat_every)
+}
+
+fn on_collision_end(other: entity) {
+    var i = 0
+    while i < touching.len() {
+        if touching[i] == other {
+            touching.remove(i)
+            timers.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn on_update(dt: float) {
+    for i in 0..touching.len() {
+        timers[i] -= dt
+        if timers[i] <= 0.0 and touching[i].valid() {
+            timers[i] = repeat_every
+            hurt(touching[i])
+        }
+    }
+}
+
+fn hurt(other: entity) {
+    other.send(damage)
+    if knockback > 0.0 and other.has_component("character_controller") {
+        var away = other.world_position - self.world_position
+        away.y = 0.0
+        if away.length() < 0.01 {
+            away = vec3(0, 0, 1)
+        }
+        other.character_velocity = away.normalized() * knockback + vec3(0, knockback * 0.6, 0)
+    }
+}
