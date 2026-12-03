@@ -45,6 +45,9 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `MaterialParams::{uv_transform, sampler}` | Material-wide UV tiling/offset/rotation and `SamplerOptions { filter, wrap_u, wrap_v }` |
 | `FrameDesc::{particle_batches, particles}` | Camera-facing particle billboards (see *Particles*): `ParticleInstance` slices grouped by `ParticleBatch` (texture, flipbook grid, `ParticleBlendMode`) |
 | `drawn_particle_count()` | Particles drawn by the last frame after culling |
+| `FrameDesc::{trail_batches, trail_strips, trail_points}` | Particle trails and ribbons as camera-facing strips (see *Particles*): `TrailPoint { position, width, color, u }` slices, `TrailStrip { first, count }` ranges of them (head first) and `TrailBatch` ranges of strips sharing a texture, blend mode, soft distance and lit amount |
+| `drawn_trail_vertex_count()` | Trail strip vertices drawn by the last frame after culling |
+| `trails::{expand_strip, strip_indices, Facing}` | The CPU strip expansion the trail pass uses (testable without a GPU) |
 | `ParticleBatch::{soft_distance, lit}` | Soft-particle depth fade distance and scene-lighting amount of a batch (see *Particles*) |
 | `MaterialParams::stylized` | `StylizedShading`: toon bands, hard highlight, rim light, outline (see *Stylised materials*) |
 | `CameraDesc::depth_of_field`, `RenderSettings::depth_of_field` | `DepthOfFieldSettings { enabled, focus_distance, f_stop, max_blur, quality }` (see *Depth of field*) |
@@ -123,7 +126,7 @@ strip parsing).
 | 3 | SSAO | `R8Unorm` raw | 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
 | 3b | SSAO blur | `R8Unorm` ×2 | Separable 7-tap bilateral Gaussian (horizontal then vertical) weighted by linear-depth and normal similarity, so noise disappears without bleeding across silhouettes or creases. With SSAO disabled the target is cleared to 1 |
 | 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*) |
-| 4a | Particles | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth bound read-only (attachment and sampled) | With MSAA the particles draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased; the soft fade reads each pixel's farthest depth sample. Without MSAA the depth attachment is read-only, which lets the pass sample it too (see *Particles*). Skipped when there are no particle draws and in the overdraw view |
+| 4a | Particles and trails | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth bound read-only (attachment and sampled) | Billboards and trail strips in one pass, interleaved back to front. With MSAA they draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased; the soft fade reads each pixel's farthest depth sample. Without MSAA the depth attachment is read-only, which lets the pass sample it too (see *Particles*). Skipped when there are no particle or trail draws and in the overdraw view |
 | 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
 | 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
 | 5b | Depth of field | `R16Float` near-blur tiles (1/16 size) ×2, full-resolution `Rgba16Float`; all allocated on first use | Only when the view's depth of field is enabled, the camera is perspective and the view is not a data debug view (see *Depth of field*). Three passes: near-field tile maximum, tile dilation, gather. Tonemapping then reads this image instead of the forward result; bloom is built from the sharp image |
@@ -427,6 +430,24 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
   cascaded shadow, the extra directional lights and the local lights (with their range
   window and spot cones, without local shadows) shade a camera-facing normal with wrapped
   diffuse (wrap 0.5), so a billboard is lit from behind as well, like a thin volume.
+- **Trails.** `FrameDesc::trail_points` holds the centre lines of trails and ribbons (world
+  position, width, linear colour with alpha, texture coordinate `u` along the trail),
+  `trail_strips` ranges of them (head first) and `trail_batches` ranges of strips that share
+  a texture, a `ParticleBlendMode`, a soft distance and a lit amount. Each strip is expanded
+  on the CPU (`trails::expand_strip`) into a camera-facing ribbon: at every point the side
+  vector is perpendicular to the trail's tangent and to the direction to the eye (to the view
+  direction for orthographic cameras), and it never flips sign between neighbours, so a
+  strip seen edge-on twists smoothly instead of collapsing into a bow tie. Points that are
+  not finite or have a negative width are skipped (strips with fewer than two drawable points
+  draw nothing), coincident points are merged, ranges are clipped to their slices and at
+  most 2¹⁹ points are expanded per frame (the rest are dropped with one warning). Each batch
+  is culled against the frustum by its points' bounds. The strips use the particle pipeline
+  layout and shading (`trails.wgsl` with `vs_trail`, `fs_trail_alpha`, `fs_trail_add`): the
+  same blend modes, fog, soft fade and lighting as billboards; textures are sampled with a
+  repeating sampler (U along the trail, V across), and untextured strips fade softly at their
+  edges. Alpha strips are sorted back to front by their centre's view depth and the draws of
+  billboards and trails are interleaved by depth, so a trail behind a smoke puff stays
+  behind it.
 
 ### Skinning and morph targets
 
@@ -554,7 +575,42 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   step are not walked and at most `max_particles` spawns are attempted per emitter and step.
   Looping emitters wrap their cycle clock, so they keep their rate however long they run.
   The update does not allocate once each emitter's pool has grown
-  (`tests/particles_alloc.rs` enforces it).
+  (`tests/particles_alloc.rs` enforces it). Curves (`size_over_lifetime` and the trail
+  curves) have an `interpolation`: `Linear` (the default, and what older scenes load as)
+  or `Smooth`, a monotone cubic (Fritsch–Butland tangents, flat at the ends) that eases
+  between keys without overshooting them.
+- Mesh particles: `particle_emitter.mesh` (`None` by default) draws each particle as a mesh
+  instead of a billboard: `mesh` (a `MeshSource`: a primitive or a glTF node), `material`
+  (optional `.material.ron`; without it primitives are white and glTF nodes keep their own
+  materials), `align` (`Random`: each particle turns about its own random axis by its
+  rotation and spin; `Velocity`: the mesh's -Z points along the motion, rolled by the
+  rotation) and `cast_shadows`. The size (with `size_over_lifetime`) scales the mesh
+  uniformly; the particle colour (start colour × `color_over_lifetime`, clamped to 0–1)
+  tints the material's base colour, alpha included (use a `Blend` material to fade meshes
+  out), and `intensity` scales the material's emission. They are ordinary `DrawItem`s, so
+  they are lit, shadowed, fogged and batched like any mesh (`ember_runtime::particle_meshes`
+  computes the transforms; local-space emitters carry them with their drawn position and
+  rotation, not their scale).
+- Trails: `particle_emitter.trails` (off by default): `enabled`, `mode` (`PerParticle`:
+  each particle records its path; `Ribbon`: one strip through the live particles, newest to
+  oldest), `max_points` (2–64 per trail), `min_distance` (metres moved before a point is
+  recorded), `lifetime` (seconds a point lasts), `width`, `inherit_size` (× the particle's
+  size), `width_over_trail` (curve, 0 = head, 1 = tail), `inherit_color` (× the particle's
+  colour), `color_over_trail` (gradient), `texture`, `texture_mode` (`Stretch` once over the
+  trail or `Tile` every `tile_length` metres) and `show_particles` (off: only the trails
+  draw). Per-particle trails live in a ring pool per emitter (`ember_runtime::particle_trails`)
+  that reserves room for `max_particles` trails when they are switched on and is capped at
+  2²⁰ points, so recording and extraction do not allocate in a steady state either; a
+  trail ends with its particle. The emitter's blend mode, soft fade and lit amount apply to
+  its trails.
+- Editing particles: the inspector's Particle Emitter card edits curves in a graph (drag a
+  key, or drag the line to add a key there and move it; click selects a key, whose exact
+  age and value are in the row below, and ‹ › in the toolbar step through the keys; double-click adds or
+  removes; right-click and Delete remove; the toolbar sets Linear/Smooth and applies presets:
+  Constant, Grow, Shrink, Fade in, Fade out, Pulse, Ease in, Ease out) and gradients on a bar
+  with draggable key markers (same selection, add and remove gestures, presets such as
+  Fire, Smoke, Sparks, Magic and Rainbow). *Mesh particles* and *Trails* each start with one
+  checkbox and show their settings once switched on.
 - Level of detail: a `lod` component lists coarser meshes for an entity's mesh renderer
   (`levels: [{mesh, screen_size}]`, at most 8; the mesh renderer's own mesh is LOD 0 and its
   material applies to every level), plus `cull_screen_size`, `cull_distance`, `hysteresis`

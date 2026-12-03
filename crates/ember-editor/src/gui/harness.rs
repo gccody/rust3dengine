@@ -28,6 +28,12 @@ pub struct Harness {
     thumbs: Thumbnails,
     /// Text painted in the last frame with its screen rect.
     texts: Vec<(String, Rect)>,
+    /// Filled circles painted in the last frame (centre, radius): graph keys and
+    /// similar markers.
+    circles: Vec<(Pos2, f32)>,
+    /// First corner of each filled triangle painted in the last frame (gradient key
+    /// markers point up with it).
+    triangles: Vec<Pos2>,
     pointer: Pos2,
     /// The system clipboard as the editor last set it (egui-winit pastes
     /// its text on Ctrl+V).
@@ -60,6 +66,8 @@ impl Harness {
             ui: UiState::default(),
             thumbs: Thumbnails::default(),
             texts: Vec::new(),
+            circles: Vec::new(),
+            triangles: Vec::new(),
             pointer: Pos2::new(1.0, 1.0),
             clipboard: String::new(),
             _dir: dir,
@@ -88,8 +96,16 @@ impl Harness {
             }
         }
         self.texts.clear();
+        self.circles.clear();
+        self.triangles.clear();
         for clipped in &out.shapes {
             collect_texts(&clipped.shape, &mut self.texts);
+            collect_markers(
+                &clipped.shape,
+                clipped.clip_rect,
+                &mut self.circles,
+                &mut self.triangles,
+            );
         }
     }
 
@@ -152,6 +168,21 @@ impl Harness {
             pressed: false,
             modifiers: Modifiers::NONE,
         }]);
+    }
+
+    /// A primary-button drag like a hand makes it: hover `from`, press,
+    /// move towards `to` over `steps` frames (one pointer move each),
+    /// release at `to`.
+    pub fn drag(&mut self, from: Pos2, to: Pos2, steps: usize) {
+        self.hover(from);
+        self.press_at(from, PointerButton::Primary);
+        let steps = steps.max(1);
+        for i in 1..=steps {
+            let p = from + (to - from) * (i as f32 / steps as f32);
+            self.pointer = p;
+            self.frame(vec![Event::PointerMoved(p)]);
+        }
+        self.release_at(to, PointerButton::Primary);
     }
 
     /// Presses and releases `key` with `modifiers` (one frame each), as
@@ -237,6 +268,24 @@ impl Harness {
             .collect()
     }
 
+    /// Centres of the filled circles painted inside `area` in the last frame.
+    pub fn circles_in(&self, area: Rect) -> Vec<Pos2> {
+        self.circles
+            .iter()
+            .filter(|(c, _)| area.contains(*c))
+            .map(|(c, _)| *c)
+            .collect()
+    }
+
+    /// Tips of the filled triangles painted inside `area` in the last frame.
+    pub fn triangles_in(&self, area: Rect) -> Vec<Pos2> {
+        self.triangles
+            .iter()
+            .filter(|p| area.contains(**p))
+            .copied()
+            .collect()
+    }
+
     /// Moves `tab` out of the dock into its own floating window at `rect`
     /// (like dragging its tab out), and lays the frame out again.
     pub fn undock(&mut self, tab: &Tab, rect: Rect) {
@@ -263,6 +312,30 @@ impl Harness {
             .find(|(_, leaf)| leaf.tabs.contains(tab))
             .map(|(_, leaf)| leaf.rect)
             .unwrap_or_else(|| panic!("no panel shows {tab:?}"))
+    }
+}
+
+fn collect_markers(
+    shape: &Shape,
+    clip: Rect,
+    circles: &mut Vec<(Pos2, f32)>,
+    triangles: &mut Vec<Pos2>,
+) {
+    match shape {
+        Shape::Circle(c) if c.fill.a() > 0 && clip.contains(c.center) => {
+            circles.push((c.center, c.radius));
+        }
+        Shape::Path(p)
+            if p.closed && p.points.len() == 3 && p.fill.a() > 0 && clip.contains(p.points[0]) =>
+        {
+            triangles.push(p.points[0]);
+        }
+        Shape::Vec(v) => {
+            for s in v {
+                collect_markers(s, clip, circles, triangles);
+            }
+        }
+        _ => {}
     }
 }
 

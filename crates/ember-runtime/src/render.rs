@@ -56,6 +56,8 @@ use ember_renderer::{
     SpotLightDesc, TextureHandle, Tonemapper, UvTransform,
 };
 
+mod particle_draws;
+
 use crate::hud::{HudRenderer, UiCommand};
 use crate::scene_manager::{AssetUploadQueue, DecodedAsset, scene_assets};
 use crate::simulation::active_camera;
@@ -359,6 +361,10 @@ pub struct SceneRenderer {
     morph_weights: Vec<f32>,
     /// This frame's particle billboards.
     particles: crate::particles::ParticleExtraction,
+    /// This frame's mesh particles (drawn through [`Self::draws`]).
+    mesh_particles: crate::particle_meshes::MeshExtraction,
+    /// This frame's particle trails.
+    trails: crate::particle_trails::TrailExtraction,
     /// Level-of-detail hysteresis memory per view: the live view ([`Self::render`]) and
     /// offscreen captures ([`Self::render_to_rgba`]) remember separately, so a screenshot
     /// from another camera does not leave the viewport on a wrong level.
@@ -440,6 +446,8 @@ impl SceneRenderer {
             joint_matrices: Vec::new(),
             morph_weights: Vec::new(),
             particles: crate::particles::ParticleExtraction::default(),
+            mesh_particles: crate::particle_meshes::MeshExtraction::default(),
+            trails: crate::particle_trails::TrailExtraction::default(),
             lod_views: Default::default(),
             lod_view: LodView::Live,
             lod_overrides: BTreeMap::new(),
@@ -1108,6 +1116,7 @@ impl SceneRenderer {
             &mut |path| self.particle_texture(ctx, assets, path),
         );
         self.particles = particles;
+        self.extract_particle_draws(ctx, world, assets, &|id| drawn(id).matrix());
         sun
     }
 
@@ -1231,6 +1240,11 @@ impl SceneRenderer {
         self.renderer.drawn_particle_count()
     }
 
+    /// Trail strip vertices drawn by the last frame (after culling).
+    pub fn drawn_trail_vertex_count(&self) -> usize {
+        self.renderer.drawn_trail_vertex_count()
+    }
+
     /// The skinning palette and morph weights of a glTF mesh entity, appended to the frame
     /// buffers. `None` for rigid meshes.
     fn deformation(
@@ -1327,6 +1341,9 @@ impl SceneRenderer {
             delta_time,
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
+            trail_batches: &self.trails.batches,
+            trail_strips: &self.trails.strips,
+            trail_points: &self.trails.points,
             reflection_probes: self.probes.descs(),
         };
         self.renderer.render(ctx, &frame, target, width, height);
@@ -1379,6 +1396,9 @@ impl SceneRenderer {
             delta_time: 0.0,
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
+            trail_batches: &self.trails.batches,
+            trail_strips: &self.trails.strips,
+            trail_points: &self.trails.points,
             reflection_probes: self.probes.descs(),
         };
         let hud = &mut self.hud;

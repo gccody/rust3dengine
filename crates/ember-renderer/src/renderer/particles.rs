@@ -19,11 +19,16 @@
 //! draws particles, so
 //! scenes without particles never pay for them. All per-frame storage is reused, so a
 //! steady particle count does not allocate.
+//!
+//! Trails and ribbons (`super::trails`) are part of the same pass and module: their draws
+//! are interleaved with the billboard draws back to front by their batch centres, so a
+//! trail behind a smoke puff is covered by it and one in front is not.
 
 use std::collections::HashMap;
 
 use glam::Vec3;
 
+use super::trails::{GpuTrailVertex, TRAIL_ATTRIBUTES, TrailInput, TrailRenderer, ViewInfo};
 use super::{GrowBuffer, Renderer};
 use crate::context::GpuContext;
 use crate::frame::{FrameDesc, TextureHandle};
@@ -97,6 +102,15 @@ fn scene_depth(px: vec2<i32>) -> f32 {
 }
 ";
 
+/// What a particle-pass pipeline draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DrawKind {
+    /// Instanced camera-facing billboards.
+    Billboard,
+    /// Indexed trail strips.
+    Trail,
+}
+
 /// GPU state and reusable storage of the particle pass.
 #[derive(Debug)]
 pub(super) struct ParticleRenderer {
@@ -105,7 +119,9 @@ pub(super) struct ParticleRenderer {
     /// Shader modules and pipeline layouts, single-sample (`false`) and MSAA (`true`).
     modules: HashMap<bool, wgpu::ShaderModule>,
     layouts: HashMap<bool, wgpu::PipelineLayout>,
-    pipelines: HashMap<(ParticleBlendMode, u32), wgpu::RenderPipeline>,
+    pipelines: HashMap<(DrawKind, ParticleBlendMode, u32), wgpu::RenderPipeline>,
+    /// Trails and ribbons of this frame.
+    trails: TrailRenderer,
     groups: HashMap<Option<TextureHandle>, wgpu::BindGroup>,
     buffer: GrowBuffer,
     gpu: Vec<GpuParticle>,
@@ -153,12 +169,14 @@ impl ParticleRenderer {
             order: Vec::new(),
             draws: Vec::new(),
             warned_budget: false,
+            trails: TrailRenderer::new(device),
         }
     }
 
-    /// Forgets the bind group of a destroyed texture.
+    /// Forgets the bind groups of a destroyed texture.
     pub(super) fn forget_texture(&mut self, texture: TextureHandle) {
         self.groups.remove(&Some(texture));
+        self.trails.forget_texture(texture);
     }
 
     /// Fills this frame's instances and draws (see [`build_into`]).
@@ -185,17 +203,18 @@ impl ParticleRenderer {
         );
     }
 
-    /// Creates the shader module, layout and the pipeline of `blend` at `samples`. `groups`
-    /// are the view, lighting and scene depth layouts (the multisampled depth layout with
-    /// MSAA).
+    /// Creates the shader module, layout and the pipeline of `kind` and `blend` at
+    /// `samples`. `groups` are the view, lighting and scene depth layouts (the multisampled
+    /// depth layout with MSAA).
     fn ensure_pipeline(
         &mut self,
         device: &wgpu::Device,
         groups: [&wgpu::BindGroupLayout; 3],
+        kind: DrawKind,
         blend: ParticleBlendMode,
         samples: u32,
     ) {
-        if self.pipelines.contains_key(&(blend, samples)) {
+        if self.pipelines.contains_key(&(kind, blend, samples)) {
             return;
         }
         let msaa = samples > 1;
@@ -212,6 +231,7 @@ impl ParticleRenderer {
                         SCENE_DEPTH_SINGLE
                     },
                     src::PARTICLES,
+                    src::TRAILS,
                 ],
             )
         });
@@ -224,11 +244,17 @@ impl ParticleRenderer {
         });
         let (entry, blend_state) = match blend {
             ParticleBlendMode::Alpha => (
-                "fs_particle_alpha",
+                match kind {
+                    DrawKind::Billboard => "fs_particle_alpha",
+                    DrawKind::Trail => "fs_trail_alpha",
+                },
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             ),
             ParticleBlendMode::Additive => (
-                "fs_particle_add",
+                match kind {
+                    DrawKind::Billboard => "fs_particle_add",
+                    DrawKind::Trail => "fs_trail_add",
+                },
                 wgpu::BlendState {
                     color: wgpu::BlendComponent {
                         src_factor: wgpu::BlendFactor::One,
@@ -243,17 +269,33 @@ impl ParticleRenderer {
                 },
             ),
         };
-        let buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: size_of::<GpuParticle>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &PARTICLE_ATTRIBUTES,
-        })];
+        let (vertex_entry, buffers) = match kind {
+            DrawKind::Billboard => (
+                "vs_particle",
+                [Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<GpuParticle>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &PARTICLE_ATTRIBUTES,
+                })],
+            ),
+            DrawKind::Trail => (
+                "vs_trail",
+                [Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<GpuTrailVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &TRAIL_ATTRIBUTES,
+                })],
+            ),
+        };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("particle pipeline"),
+            label: Some(match kind {
+                DrawKind::Billboard => "particle pipeline",
+                DrawKind::Trail => "trail pipeline",
+            }),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module,
-                entry_point: Some("vs_particle"),
+                entry_point: Some(vertex_entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &buffers,
             },
@@ -286,7 +328,7 @@ impl ParticleRenderer {
             multiview_mask: None,
             cache: None,
         });
-        self.pipelines.insert((blend, samples), pipeline);
+        self.pipelines.insert((kind, blend, samples), pipeline);
     }
 }
 
@@ -416,20 +458,40 @@ impl Renderer {
         samples: u32,
         enabled: bool,
     ) {
-        if !enabled || frame.particle_batches.is_empty() {
-            self.particles.gpu.clear();
-            self.particles.draws.clear();
+        self.particles.gpu.clear();
+        self.particles.draws.clear();
+        self.particles.trails.clear();
+        if !enabled {
             return;
         }
         let textures = &self.textures;
-        self.particles.build(
-            frame.particles,
-            frame.particle_batches,
-            camera,
-            frustum,
-            &|t| textures.get(t.index, t.generation).is_some(),
-        );
-        if self.particles.draws.is_empty() {
+        let valid = |t: TextureHandle| textures.get(t.index, t.generation).is_some();
+        if !frame.particle_batches.is_empty() {
+            self.particles.build(
+                frame.particles,
+                frame.particle_batches,
+                camera,
+                frustum,
+                &valid,
+            );
+        }
+        if !frame.trail_batches.is_empty() {
+            self.particles.trails.build(
+                TrailInput {
+                    batches: frame.trail_batches,
+                    strips: frame.trail_strips,
+                    points: frame.trail_points,
+                },
+                &ViewInfo {
+                    eye: camera.0,
+                    forward: camera.1,
+                    perspective: frame.camera.ortho_half_height.is_none(),
+                    frustum,
+                },
+                &valid,
+            );
+        }
+        if self.particles.draws.is_empty() && self.particles.trails.draws.is_empty() {
             return;
         }
         self.particles.samples = samples;
@@ -445,12 +507,55 @@ impl Renderer {
         ];
         for blend in [ParticleBlendMode::Additive, ParticleBlendMode::Alpha] {
             if self.particles.draws.iter().any(|d| d.blend == blend) {
+                self.particles.ensure_pipeline(
+                    device,
+                    layouts,
+                    DrawKind::Billboard,
+                    blend,
+                    samples,
+                );
+            }
+            if self.particles.trails.draws.iter().any(|d| d.blend == blend) {
                 self.particles
-                    .ensure_pipeline(device, layouts, blend, samples);
+                    .ensure_pipeline(device, layouts, DrawKind::Trail, blend, samples);
             }
         }
         if self.particles.groups.len() > MAX_TEXTURE_GROUPS {
             self.particles.groups.clear();
+        }
+        if self.particles.trails.groups.len() > MAX_TEXTURE_GROUPS {
+            self.particles.trails.groups.clear();
+        }
+        for i in 0..self.particles.trails.draws.len() {
+            let key = self.particles.trails.draws[i].texture;
+            if self.particles.trails.groups.contains_key(&key) {
+                continue;
+            }
+            let view = self.texture_view(key, &self.white);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("trail texture group"),
+                layout: &self.particles.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::Sampler(&self.particles.trails.sampler),
+                    },
+                ],
+            });
+            self.particles.trails.groups.insert(key, group);
+        }
+        let trails = &mut self.particles.trails;
+        if !trails.draws.is_empty() {
+            let vertices: &[u8] = bytemuck::cast_slice(&trails.gpu);
+            trails.vertices.ensure(device, vertices.len() as u64);
+            ctx.queue.write_buffer(&trails.vertices.buffer, 0, vertices);
+            let indices: &[u8] = bytemuck::cast_slice(&trails.index_data);
+            trails.indices.ensure(device, indices.len() as u64);
+            ctx.queue.write_buffer(&trails.indices.buffer, 0, indices);
         }
         for i in 0..self.particles.draws.len() {
             let key = self.particles.draws[i].texture;
@@ -474,35 +579,76 @@ impl Renderer {
             });
             self.particles.groups.insert(key, group);
         }
-        let bytes: &[u8] = bytemuck::cast_slice(&self.particles.gpu);
-        self.particles.buffer.ensure(device, bytes.len() as u64);
-        ctx.queue
-            .write_buffer(&self.particles.buffer.buffer, 0, bytes);
+        if !self.particles.gpu.is_empty() {
+            let bytes: &[u8] = bytemuck::cast_slice(&self.particles.gpu);
+            self.particles.buffer.ensure(device, bytes.len() as u64);
+            ctx.queue
+                .write_buffer(&self.particles.buffer.buffer, 0, bytes);
+        }
     }
 
-    /// Whether the last prepared frame has particles to draw.
+    /// Whether the last prepared frame has particles or trails to draw.
     pub(super) fn has_particle_draws(&self) -> bool {
-        !self.particles.draws.is_empty()
+        !self.particles.draws.is_empty() || !self.particles.trails.draws.is_empty()
     }
 
-    /// Records the particle draws (groups 0, 2 and 3 must be bound).
+    /// Records the particle and trail draws, back to front by batch (groups 0, 2 and 3
+    /// must be bound).
     pub(super) fn draw_particles(&self, pass: &mut wgpu::RenderPass<'_>) {
         let p = &self.particles;
-        if p.draws.is_empty() {
-            return;
-        }
-        pass.set_vertex_buffer(0, p.buffer.buffer.slice(..));
-        for d in &p.draws {
-            let (Some(pipeline), Some(group)) = (
-                p.pipelines.get(&(d.blend, p.samples)),
-                p.groups.get(&d.texture),
-            ) else {
-                continue;
+        let t = &p.trails;
+        let (mut i, mut j) = (0, 0);
+        // Which buffers are bound: none yet, billboards or trails.
+        let mut bound: Option<DrawKind> = None;
+        while i < p.draws.len() || j < t.draws.len() {
+            // Both lists are sorted back to front; take the farther head (billboards first
+            // on ties).
+            let billboard = match (p.draws.get(i), t.draws.get(j)) {
+                (Some(b), Some(tr)) => b.depth >= tr.depth,
+                (Some(_), None) => true,
+                _ => false,
             };
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(1, group, &[]);
-            pass.draw(0..6, d.first..d.first + d.count);
+            if billboard {
+                let d = p.draws[i];
+                i += 1;
+                let (Some(pipeline), Some(group)) = (
+                    p.pipelines.get(&(DrawKind::Billboard, d.blend, p.samples)),
+                    p.groups.get(&d.texture),
+                ) else {
+                    continue;
+                };
+                if bound != Some(DrawKind::Billboard) {
+                    pass.set_vertex_buffer(0, p.buffer.buffer.slice(..));
+                    bound = Some(DrawKind::Billboard);
+                }
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, group, &[]);
+                pass.draw(0..6, d.first..d.first + d.count);
+            } else {
+                let d = t.draws[j];
+                j += 1;
+                let (Some(pipeline), Some(group)) = (
+                    p.pipelines.get(&(DrawKind::Trail, d.blend, p.samples)),
+                    t.groups.get(&d.texture),
+                ) else {
+                    continue;
+                };
+                if bound != Some(DrawKind::Trail) {
+                    pass.set_vertex_buffer(0, t.vertices.buffer.slice(..));
+                    pass.set_index_buffer(t.indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    bound = Some(DrawKind::Trail);
+                }
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, group, &[]);
+                pass.draw_indexed(d.first_index..d.first_index + d.index_count, 0, 0..1);
+            }
         }
+    }
+
+    /// Trail strip vertices drawn by the last frame (two per trail point).
+    #[must_use]
+    pub fn drawn_trail_vertex_count(&self) -> usize {
+        self.particles.trails.gpu.len()
     }
 
     /// Particles drawn by the last frame (after culling and the instance budget).

@@ -11,6 +11,7 @@
 mod particles;
 mod passes;
 mod probes;
+mod trails;
 mod wire;
 
 use std::collections::HashMap;

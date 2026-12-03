@@ -1,5 +1,6 @@
-//! Allocation-free steady state of the per-frame particle update and extraction, and of the
-//! per-view reflection probe and post-process volume gathering of scenes without either.
+//! Allocation-free steady state of the per-frame particle update and extraction (billboards,
+//! trails and ribbons, mesh particles), and of the per-view reflection probe and
+//! post-process volume gathering of scenes without either.
 //!
 //! This test binary installs a counting global allocator, so it lives in its own file: the
 //! counter sees every allocation of the process, and only this binary pays for it. The
@@ -11,9 +12,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ember_runtime::core::glam::{Mat4, Quat, Vec3};
 use ember_runtime::core::{
-    EmitterShape, EntityId, FloatRange, ParticleBurst, ParticleEmitter, SimulationSpace, Transform,
-    World,
+    EmitterShape, EntityId, FloatRange, ParticleBurst, ParticleEmitter, ParticleMesh,
+    ParticleTrails, SimulationSpace, TrailMode, Transform, World,
 };
+use ember_runtime::particle_meshes::{self, MeshExtraction};
+use ember_runtime::particle_trails::{self, TrailExtraction};
 use ember_runtime::particles::{self, ParticleExtraction, ParticleSystem};
 use ember_runtime::render_effects;
 
@@ -51,8 +54,9 @@ static GLOBAL: Counting = Counting;
 static MEASURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Allocations made by `frames` particle updates plus extractions of a world with `n` looping
-/// emitters (continuous rate, repeating bursts, every shape, both spaces) moving each frame,
-/// after a warm-up long enough for every buffer to reach its final size.
+/// emitters (continuous rate, repeating bursts, every shape, both spaces, per-particle trails,
+/// ribbons and mesh particles) moving each frame, after a warm-up long enough for every
+/// buffer to reach its final size.
 fn allocations(n: usize, frames: usize) -> usize {
     let mut world = World::new();
     let shapes = [
@@ -93,6 +97,17 @@ fn allocations(n: usize, frames: usize) -> usize {
                     },
                     duration: 1.0,
                     seed: i as u64 + 1,
+                    trails: ParticleTrails {
+                        enabled: i % 3 != 0,
+                        mode: if i % 6 == 2 {
+                            TrailMode::Ribbon
+                        } else {
+                            TrailMode::PerParticle
+                        },
+                        min_distance: 0.02,
+                        ..ParticleTrails::default()
+                    },
+                    mesh: (i % 4 == 3).then(ParticleMesh::default),
                     ..ParticleEmitter::default()
                 },
             )
@@ -102,6 +117,8 @@ fn allocations(n: usize, frames: usize) -> usize {
     world.update_global_transforms();
     let mut system = ParticleSystem::new();
     let mut extraction = ParticleExtraction::default();
+    let mut trails = TrailExtraction::default();
+    let mut meshes = MeshExtraction::default();
     let transform = |id: EntityId| Mat4::from_translation(Vec3::X * (id.0 % 7) as f32);
     let mut frame = |world: &mut World, t: usize| {
         for &id in &ids {
@@ -115,8 +132,11 @@ fn allocations(n: usize, frames: usize) -> usize {
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         system.update(world, 1.0 / 60.0, 1.0 / 60.0);
         particles::extract(world, &mut extraction, &transform, &mut |_| None);
+        particle_trails::extract(world, &mut trails, &transform, &mut |_| None);
+        particle_meshes::extract(world, &mut meshes, &transform);
         let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
-        (allocated, extraction.instances.len())
+        let drawn = extraction.instances.len() + meshes.instances.len();
+        (allocated, drawn, trails.points.len())
     };
     // Three seconds: every emitter has looped and its pool reached its peak.
     for t in 0..180 {
@@ -124,8 +144,12 @@ fn allocations(n: usize, frames: usize) -> usize {
     }
     let mut total = 0;
     for t in 180..180 + frames {
-        let (allocated, drawn) = frame(&mut world, t);
+        let (allocated, drawn, trail_points) = frame(&mut world, t);
         assert!(drawn > n * 50, "{drawn} particles from {n} emitters");
+        assert!(
+            trail_points > n * 50,
+            "{trail_points} trail points from {n} emitters"
+        );
         total += allocated;
     }
     total
