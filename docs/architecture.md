@@ -94,6 +94,20 @@ dependencies. Lower layers never know about higher ones.
 Entities that are not active in the hierarchy get none of these hooks and
 their animators pause (see Activation below).
 
+The frame is not a straight-line function but a queue of resumable steps
+(`simulation::flow`): every step does a piece of engine work or dispatches
+*one* script hook after queueing its continuation. That is what lets the
+script debugger stop the game in the middle of a hook: a hook that reaches
+a breakpoint returns paused (the Spark VM parks the call, see
+`docs/spark/abi.md` §10), the queue stops, `Simulation::frame` does nothing
+until the hook is resumed, and the remaining steps then run exactly as they
+would have. Work done on behalf of the editor while paused (destroying an
+entity, global initializers, hot-reload migration) runs to completion
+without pausing; script reloads wait for the paused frame to finish.
+Particles advance at the end of a frame, so they freeze while it is
+paused, and `Simulation::absorb_paused_input` leaves a paused frame's
+input alone (the rest of the frame still sees its keys and text).
+
 The window host (player) runs around `Simulation::frame`: before it, it
 polls gamepads and sets the logical `screen_size` and `scale_factor`; after
 it, it applies rumble and window requests (`state.rumble_requests`,
@@ -440,7 +454,9 @@ input, time, log, assets, script instance slots). It is the Spark host
 context: every host function receives `&mut GameState`. The Spark VM, the
 host registry and compiled modules live in `ScriptRuntime`, *outside*
 `GameState`, so a running hook can freely mutate the game. While a hook runs,
-its own instance is temporarily taken out of its slot.
+its own instance is temporarily taken out of its slot (while it is paused in
+the debugger it is parked in `GameState::parked`, where its exports stay
+readable).
 
 ## Determinism
 
@@ -459,6 +475,6 @@ its own instance is temporarily taken out of its slot.
 The editor runs a JSON-RPC 2.0 server on `127.0.0.1` (port and per-session
 token in `<project>/.ember/editor.json`). Every editor capability — scene
 inspection and editing, script authoring/compilation, play mode with
-deterministic stepping, simulated input, screenshots, export — is an RPC
-method. `ember-editor --headless` runs the same core without a window.
-See [rpc.md](rpc.md).
+deterministic stepping, simulated input, screenshots, export, the script
+debugger — is an RPC method. `ember-editor --headless` runs the same core
+without a window. See [rpc.md](rpc.md).

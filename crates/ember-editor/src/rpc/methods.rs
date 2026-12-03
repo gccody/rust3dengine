@@ -359,7 +359,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "play.state",
         params: "",
-        doc: "{playing, paused, frame, elapsed, entities}.",
+        doc: "{playing, paused, frame, elapsed, entities, debug_paused} (debug_paused: a script is stopped in the debugger, see debug.state).",
     },
     MethodDoc {
         name: "model.import",
@@ -1952,6 +1952,7 @@ pub fn dispatch(
             }))
         }
         _ => super::gameplay::dispatch(core, method, p)
+            .or_else(|| super::debug::dispatch(core, method, p))
             .or_else(|| super::level::dispatch(core, method, p))
             .or_else(|| super::workflow::dispatch(core, method, p))
             .or_else(|| super::vfx::dispatch(core, method, p))
@@ -2000,6 +2001,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
     METHODS
         .iter()
         .chain(super::gameplay::METHODS)
+        .chain(super::debug::METHODS)
         .chain(super::level::METHODS)
         .chain(super::workflow::METHODS)
         .chain(super::vfx::METHODS)
@@ -2014,6 +2016,7 @@ fn play_state(core: &EditorCore) -> Value {
             "elapsed": play.sim.state.time.elapsed,
             "entities": play.sim.state.world.len(),
             "quit_requested": play.sim.state.quit_requested,
+            "debug_paused": play.sim.is_debug_paused(),
         }),
         None => json!({"playing": false}),
     }

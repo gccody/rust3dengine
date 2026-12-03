@@ -1,9 +1,11 @@
 //! Spark VM benchmarks: recursion, float loops, vector math, host calls,
-//! structs, enums, maps and compilation speed.
+//! structs, enums, maps, compilation speed, and debuggable calls with a
+//! debugger attached (which must stay on the fast path unless the called
+//! script has breakpoints).
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use glam::Vec3;
-use spark::{HostRegistry, Instance, Type, Value, Vm, VmConfig, compile};
+use spark::{CallOutcome, Debugger, HostRegistry, Instance, Type, Value, Vm, VmConfig, compile};
 use std::hint::black_box;
 use std::rc::Rc;
 
@@ -257,6 +259,53 @@ fn benches(c: &mut Criterion) {
     c.bench_function("compile ~12k lines", |b| {
         b.iter(|| compile(black_box(&big), "big.spark", &reg).expect("compiles"));
     });
+    debugger_benches(c);
+}
+
+/// A hook running fib(22), called through the debuggable API under each
+/// debugger configuration.
+fn debugger_benches(c: &mut Criterion) {
+    let reg = registry();
+    let hook = reg.hook_id("on_update").expect("on_update hook");
+    let src = "fn fib(n: int) -> int {\n    if n < 2 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\nfn on_update(dt: float) {\n    let r = fib(22)\n}\n";
+    let module = Rc::new(compile(src, "hook.spark", &reg).expect("hook source compiles"));
+    let mut inst = Instance::new(module, 1);
+    let mut ctx = Ctx::default();
+    let configs: [(&str, Option<Debugger>); 4] = [
+        ("debuggable fib(22): no debugger", None),
+        ("debuggable fib(22): pause on error", {
+            let mut d = Debugger::new();
+            d.set_pause_on_error(true);
+            Some(d)
+        }),
+        ("debuggable fib(22): breakpoint in another file", {
+            let mut d = Debugger::new();
+            d.set_breakpoints("other.spark", [1])
+                .expect("valid breakpoint");
+            Some(d)
+        }),
+        ("debuggable fib(22): breakpoint in this file, not hit", {
+            let mut d = Debugger::new();
+            d.set_breakpoints("hook.spark", [99])
+                .expect("valid breakpoint");
+            Some(d)
+        }),
+    ];
+    for (name, debugger) in configs {
+        let mut vm = Vm::with_config(VmConfig {
+            instruction_budget: None,
+            ..VmConfig::default()
+        });
+        vm.set_debugger(debugger);
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                let out = inst
+                    .call_hook_debuggable(&mut vm, hook, &[Value::Float(black_box(0.1))], &mut ctx)
+                    .expect("hook runs");
+                assert_eq!(out, CallOutcome::Done(Value::Unit));
+            });
+        });
+    }
 }
 
 criterion_group!(vm_benches, benches);

@@ -9,6 +9,9 @@
 
 use crate::builtins::{self, MAX_STRING_LEN, TYPE_FAULT};
 use crate::bytecode::{Function, Instr, Module};
+use crate::debug::{
+    CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause,
+};
 use crate::diagnostic::render_snippet;
 use crate::meter::Meter;
 use crate::rng::{DEFAULT_SEED, Rng};
@@ -259,6 +262,51 @@ struct Frame {
     ret: u32,
 }
 
+/// Interpreter position: where a call (re)starts.
+#[derive(Clone, Copy, Debug)]
+struct Pos {
+    /// Current function.
+    cur: u32,
+    /// Next instruction.
+    pc: usize,
+    /// Register base of the current frame.
+    base: usize,
+    /// Inside a write-back sequence (see `critical` in the interpreter).
+    critical: bool,
+    /// Source line the debugger last saw in the current frame (0: none).
+    line: u32,
+}
+
+/// How the interpreter loop ended.
+pub(crate) enum Exit {
+    /// The top-level function returned.
+    Done(Value),
+    /// A debuggable call paused (its state is parked in the VM).
+    Pause(Box<PausePoint>),
+}
+
+/// Interpreter state at a pause (registers and frames stay in the VM).
+pub(crate) struct PausePoint {
+    pos: Pos,
+    deferred: Option<String>,
+    /// Instruction the innermost frame is at (for display).
+    at: usize,
+    reason: PauseReason,
+}
+
+/// A debuggable call that paused, with everything needed to continue it.
+struct Suspended {
+    /// [`Instance`](crate::Instance) the call belongs to.
+    instance: u64,
+    regs: Vec<Value>,
+    frames: Vec<Frame>,
+    pos: Pos,
+    deferred: Option<String>,
+    at: usize,
+    meter: Meter,
+    reason: PauseReason,
+}
+
 /// The Spark virtual machine: register stack, call frames, RNG, output sink
 /// and execution limits. One `Vm` can run any number of modules and
 /// instances (one call at a time).
@@ -272,6 +320,8 @@ pub struct Vm {
     last_instructions: u64,
     outbox: Vec<Message>,
     message_limit: u32,
+    debugger: Option<Box<Debugger>>,
+    suspended: Option<Box<Suspended>>,
 }
 
 impl fmt::Debug for Vm {
@@ -282,6 +332,8 @@ impl fmt::Debug for Vm {
             .field("has_print_handler", &self.print_handler.is_some())
             .field("buffered_output", &self.output.lines.len())
             .field("pending_messages", &self.outbox.len())
+            .field("debugger", &self.debugger)
+            .field("paused", &self.suspended.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -312,7 +364,55 @@ impl Vm {
             last_instructions: 0,
             outbox: Vec::new(),
             message_limit: DEFAULT_MESSAGE_LIMIT,
+            debugger: None,
+            suspended: None,
         }
+    }
+
+    /// Attaches (or with `None` detaches) a [`Debugger`]. Only calls made
+    /// with the debuggable `Instance` methods
+    /// ([`Instance::call_hook_debuggable`](crate::Instance::call_hook_debuggable),
+    /// [`Instance::deliver_message_debuggable`](crate::Instance::deliver_message_debuggable))
+    /// can pause. Detaching does not abandon a call that is already paused.
+    pub fn set_debugger(&mut self, debugger: Option<Debugger>) {
+        self.debugger = debugger.map(Box::new);
+    }
+
+    /// The attached debugger.
+    #[must_use]
+    pub fn debugger(&self) -> Option<&Debugger> {
+        self.debugger.as_deref()
+    }
+
+    /// Mutable access to the attached debugger (to change breakpoints).
+    pub fn debugger_mut(&mut self) -> Option<&mut Debugger> {
+        self.debugger.as_deref_mut()
+    }
+
+    /// Is a debuggable call paused?
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.suspended.is_some()
+    }
+
+    /// Why the paused call paused.
+    #[must_use]
+    pub fn pause_reason(&self) -> Option<&PauseReason> {
+        self.suspended.as_ref().map(|s| &s.reason)
+    }
+
+    /// Discards the paused call without running the rest of it (e.g. when
+    /// the host stops the game). The instance keeps the global values it
+    /// had at the pause. Returns `true` if a call was paused.
+    pub fn abandon_paused(&mut self) -> bool {
+        self.suspended.take().is_some()
+    }
+
+    /// Is `instance` the owner of the paused call?
+    pub(crate) fn is_paused_on(&self, instance: u64) -> bool {
+        self.suspended
+            .as_ref()
+            .is_some_and(|s| s.instance == instance)
     }
 
     /// Sets the maximum number of messages (`send`/`broadcast`) a single
@@ -404,12 +504,8 @@ impl Vm {
     }
 
     /// Like [`Vm::execute`], but charges instructions and allocations to
-    /// `meter`, so several calls can share one budget.
-    #[allow(
-        clippy::too_many_lines,
-        clippy::cast_possible_truncation,
-        clippy::too_many_arguments
-    )]
+    /// `meter`, so several calls can share one budget. Never pauses.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_metered<C>(
         &mut self,
         module: &Module<C>,
@@ -420,33 +516,213 @@ impl Vm {
         ctx: &mut C,
         meter: &mut Meter,
     ) -> Result<Value, RuntimeError> {
-        let Vm {
-            regs: regs_vec,
-            frames,
-            config,
-            rng,
-            print_handler,
-            output,
-            last_instructions,
-            outbox,
-            message_limit: _,
-        } = self;
-        frames.clear();
-        let max_depth = config.max_call_depth.max(1);
-        // Frame bookkeeping stores register indices as `u32`.
-        let max_regs = config.max_registers.min(u32::MAX as usize);
-        let mut budget = meter.fuel;
-        // Set while a container slot is emptied for an in-place update
-        // (`ClearGlobal`/`ClearIndex`/`ClearMapValue`) until the updated
-        // value is written back (`SetGlobal`/`SetIndex`/`SetMap`). Faults
-        // must not happen in that window — the slot would keep `unit` — so
-        // the instruction budget may overrun by the few instructions of the
-        // write-back sequence, and allocation faults are deferred to its
-        // end.
-        let mut critical = false;
-        let mut deferred: Option<String> = None;
+        let pos = self.enter(module, func, args)?;
+        match self.interpret::<C, false>(
+            module,
+            globals,
+            self_entity,
+            ctx,
+            meter,
+            pos,
+            None,
+            false,
+        )? {
+            Exit::Done(v) => Ok(v),
+            Exit::Pause(_) => Err(self.internal_pause_error(module)),
+        }
+    }
 
-        let Some(mut f) = module.functions.get(func as usize) else {
+    /// Runs function `func` as a call that may pause in the debugger on
+    /// behalf of instance `instance` (see [`crate::debug`]). A call made
+    /// while another call is paused never pauses.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_debuggable<C>(
+        &mut self,
+        module: &Module<C>,
+        globals: &mut [Value],
+        self_entity: u64,
+        func: u32,
+        args: &[Value],
+        ctx: &mut C,
+        instance: u64,
+    ) -> Result<CallOutcome<Value>, RuntimeError> {
+        let mut meter = self.new_meter();
+        if self.suspended.is_some() {
+            return self
+                .execute_metered(module, globals, self_entity, func, args, ctx, &mut meter)
+                .map(CallOutcome::Done);
+        }
+        let pos = self.enter(module, func, args)?;
+        self.run_debuggable(
+            module,
+            globals,
+            self_entity,
+            ctx,
+            meter,
+            pos,
+            None,
+            instance,
+        )
+    }
+
+    /// Continues the paused call of `instance` (see [`Resume`]).
+    pub(crate) fn resume_paused<C>(
+        &mut self,
+        module: &Module<C>,
+        globals: &mut [Value],
+        self_entity: u64,
+        ctx: &mut C,
+        instance: u64,
+        how: Resume,
+    ) -> Result<CallOutcome<Value>, RuntimeError> {
+        let Some(susp) = self.suspended.take_if(|s| s.instance == instance) else {
+            return Err(RuntimeError::new(
+                "this instance has no paused call to resume",
+                &module.path,
+            ));
+        };
+        let Suspended {
+            regs,
+            frames,
+            pos,
+            deferred,
+            meter,
+            reason,
+            ..
+        } = *susp;
+        // Steps count call depth from the paused frame.
+        let depth = frames.len();
+        let step = match how {
+            Resume::Continue => None,
+            Resume::StepInto => Some(Step::Any),
+            Resume::StepOver => Some(Step::Over(depth)),
+            Resume::StepOut => Some(Step::Out(depth)),
+        };
+        if let PauseReason::Error(e) = reason {
+            // A fault cannot be continued: the call fails now, and no step
+            // is left behind to stop some unrelated later call.
+            if let Some(d) = self.debugger.as_deref_mut() {
+                d.step = None;
+            }
+            self.regs.clear();
+            self.frames.clear();
+            self.last_instructions = meter.used();
+            return Err(e);
+        }
+        if step.is_some() || self.debugger.is_some() {
+            self.debugger.get_or_insert_with(Box::default).step = step;
+        }
+        self.regs = regs;
+        self.frames = frames;
+        self.run_debuggable(
+            module,
+            globals,
+            self_entity,
+            ctx,
+            meter,
+            pos,
+            deferred,
+            instance,
+        )
+    }
+
+    /// Runs the interpreter for a debuggable call and parks its state if it
+    /// pauses.
+    #[allow(clippy::too_many_arguments)]
+    fn run_debuggable<C>(
+        &mut self,
+        module: &Module<C>,
+        globals: &mut [Value],
+        self_entity: u64,
+        ctx: &mut C,
+        mut meter: Meter,
+        pos: Pos,
+        deferred: Option<String>,
+        instance: u64,
+    ) -> Result<CallOutcome<Value>, RuntimeError> {
+        let pause_on_error = self.debugger.as_ref().is_some_and(|d| d.pause_on_error());
+        // Only calls that can reach a breakpoint (or a pending step) pay
+        // for line checks; faults pause on the normal path too.
+        let armed = self
+            .debugger
+            .as_ref()
+            .is_some_and(|d| d.arms(&module.source_paths));
+        let exit = if armed {
+            self.interpret::<C, true>(
+                module,
+                globals,
+                self_entity,
+                ctx,
+                &mut meter,
+                pos,
+                deferred,
+                pause_on_error,
+            )
+        } else {
+            self.interpret::<C, false>(
+                module,
+                globals,
+                self_entity,
+                ctx,
+                &mut meter,
+                pos,
+                deferred,
+                pause_on_error,
+            )
+        };
+        match exit {
+            Ok(Exit::Pause(point)) => {
+                let PausePoint {
+                    pos,
+                    deferred,
+                    at,
+                    reason,
+                } = *point;
+                // Whatever stopped the call, a pending step is used up.
+                if let Some(d) = self.debugger.as_deref_mut() {
+                    d.step = None;
+                }
+                self.suspended = Some(Box::new(Suspended {
+                    instance,
+                    regs: std::mem::take(&mut self.regs),
+                    frames: std::mem::take(&mut self.frames),
+                    pos,
+                    deferred,
+                    at,
+                    meter,
+                    reason,
+                }));
+                Ok(CallOutcome::Paused)
+            }
+            other => {
+                if let Some(d) = self.debugger.as_deref_mut() {
+                    d.call_finished();
+                }
+                other.map(|e| match e {
+                    Exit::Done(v) => CallOutcome::Done(v),
+                    Exit::Pause(_) => CallOutcome::Paused,
+                })
+            }
+        }
+    }
+
+    #[cold]
+    fn internal_pause_error<C>(&mut self, module: &Module<C>) -> RuntimeError {
+        self.regs.clear();
+        self.frames.clear();
+        RuntimeError::new("internal error: a non-debuggable call paused", &module.path)
+    }
+
+    /// Prepares the stacks for a new top-level call of `func`.
+    fn enter<C>(
+        &mut self,
+        module: &Module<C>,
+        func: u32,
+        args: &[Value],
+    ) -> Result<Pos, RuntimeError> {
+        self.frames.clear();
+        let max_regs = self.config.max_registers.min(u32::MAX as usize);
+        let Some(f) = module.functions.get(func as usize) else {
             return Err(RuntimeError::new(
                 format!("internal error: function #{func} does not exist"),
                 &module.path,
@@ -458,20 +734,166 @@ impl Vm {
                 &module.path,
             ));
         }
-        if regs_vec.len() < f.num_regs as usize {
-            regs_vec.resize(f.num_regs as usize, Value::Unit);
+        if self.regs.len() < f.num_regs as usize {
+            self.regs.resize(f.num_regs as usize, Value::Unit);
         }
+        for (slot, a) in self.regs.iter_mut().zip(args) {
+            slot.clone_from(a);
+        }
+        Ok(Pos {
+            cur: func,
+            pc: 0,
+            base: 0,
+            critical: false,
+            line: 0,
+        })
+    }
+
+    /// The paused call's stack, innermost frame first (empty when nothing
+    /// is paused). `module` must be the paused instance's module.
+    pub(crate) fn paused_stack<C>(&self, module: &Module<C>) -> Vec<StackFrame> {
+        let Some(s) = &self.suspended else {
+            return Vec::new();
+        };
+        let frame = |func: u32, pc: usize| match module.functions.get(func as usize) {
+            Some(f) => {
+                let span = f.spans.get(pc).copied();
+                StackFrame {
+                    function: f.name.to_string(),
+                    path: f.path.to_string(),
+                    line: span.map_or(0, |s| s.line),
+                    col: span.map_or(0, |s| s.col),
+                }
+            }
+            None => StackFrame {
+                function: "<unknown>".to_string(),
+                path: module.path.to_string(),
+                line: 0,
+                col: 0,
+            },
+        };
+        let mut out = Vec::with_capacity(s.frames.len() + 1);
+        out.push(frame(s.pos.cur, s.at));
+        for fr in s.frames.iter().rev() {
+            // The saved pc points after the call instruction.
+            out.push(frame(fr.func, (fr.pc as usize).saturating_sub(1)));
+        }
+        out
+    }
+
+    /// Named locals in scope in frame `frame` (0 = innermost) of the paused
+    /// call, in declaration order. `None` if nothing is paused or the frame
+    /// does not exist.
+    pub(crate) fn paused_locals<C>(
+        &self,
+        module: &Module<C>,
+        frame: usize,
+    ) -> Option<Vec<Variable>> {
+        let s = self.suspended.as_ref()?;
+        let (func, pc, base) = if frame == 0 {
+            (s.pos.cur, s.at, s.pos.base)
+        } else {
+            let fr = s.frames.get(s.frames.len().checked_sub(frame)?)?;
+            (
+                fr.func,
+                (fr.pc as usize).saturating_sub(1),
+                fr.base as usize,
+            )
+        };
+        let f = module.functions.get(func as usize)?;
+        let pc = u32::try_from(pc).ok()?;
+        let mut out = Vec::new();
+        for l in &f.locals {
+            if l.start <= pc && pc < l.end {
+                let value = s
+                    .regs
+                    .get(base + usize::from(l.reg))
+                    .cloned()
+                    .unwrap_or_default();
+                let ty =
+                    l.ty.as_ref()
+                        .map_or_else(|| value.kind_name().to_string(), ToString::to_string);
+                out.push(Variable {
+                    name: l.name.to_string(),
+                    ty,
+                    value,
+                });
+            }
+        }
+        Some(out)
+    }
+
+    /// The interpreter loop, starting at `pos`. `DEBUG` selects the copy
+    /// that watches source lines for breakpoints and steps.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::too_many_arguments
+    )]
+    fn interpret<C, const DEBUG: bool>(
+        &mut self,
+        module: &Module<C>,
+        globals: &mut [Value],
+        self_entity: u64,
+        ctx: &mut C,
+        meter: &mut Meter,
+        pos: Pos,
+        deferred: Option<String>,
+        pause_on_error: bool,
+    ) -> Result<Exit, RuntimeError> {
+        let Vm {
+            regs: regs_vec,
+            frames,
+            config,
+            rng,
+            print_handler,
+            output,
+            last_instructions,
+            outbox,
+            message_limit: _,
+            debugger,
+            suspended: _,
+        } = self;
+        let max_depth = config.max_call_depth.max(1);
+        // Frame bookkeeping stores register indices as `u32`.
+        let max_regs = config.max_registers.min(u32::MAX as usize);
+        let mut budget = meter.fuel;
+        // Set while a container slot is emptied for an in-place update
+        // (`ClearGlobal`/`ClearIndex`/`ClearMapValue`) until the updated
+        // value is written back (`SetGlobal`/`SetIndex`/`SetMap`). Faults
+        // must not happen in that window — the slot would keep `unit` — so
+        // the instruction budget may overrun by the few instructions of the
+        // write-back sequence, and allocation faults are deferred to its
+        // end. A pause inside the window keeps both across the pause.
+        let mut critical = pos.critical;
+        let mut deferred: Option<String> = deferred;
+        // Line of the current frame the debugger last looked at.
+        let mut dbg_line = pos.line;
+        // The debugger is only read in the loop (a pause clears the step
+        // once the call is parked). The breakpoint lines of the current
+        // function's file are looked up when the function changes, so a
+        // new line costs an integer lookup.
+        let dbg: Option<&Debugger> = if DEBUG { debugger.as_deref() } else { None };
+        let step = dbg.and_then(|d| d.step);
+
+        let Some(mut f) = module.functions.get(pos.cur as usize) else {
+            return Err(RuntimeError::new(
+                format!("internal error: function #{} does not exist", pos.cur),
+                &module.path,
+            ));
+        };
         // Work on a slice so the optimizer can keep its pointer and length
         // in registers (stores into a `Vec`'s buffer could otherwise alias
         // the `Vec` header and force reloads after every write).
         let mut regs: &mut [Value] = regs_vec.as_mut_slice();
-        for (slot, a) in regs.iter_mut().zip(args) {
-            slot.clone_from(a);
-        }
-        let mut cur = func;
-        let mut base = 0usize;
-        let mut pc = 0usize;
+        let mut cur = pos.cur;
+        let mut base = pos.base;
+        let mut pc = pos.pc;
         let mut code: &[Instr] = &f.code;
+        let mut bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
+        // File of `bp_lines`: most calls stay in one file, so the lookup is
+        // repeated only when a call crosses into another (imported) file.
+        let mut bp_path: &Rc<str> = &f.path;
 
         // Raises a runtime error at the current instruction. The work is done
         // in a cold, out-of-line function to keep the dispatch loop small.
@@ -479,7 +901,16 @@ impl Vm {
             ($msg:expr) => {{
                 meter.fuel = budget;
                 *last_instructions = meter.used();
-                return Err(raise(module, regs_vec, frames, cur, pc, $msg));
+                return raise(
+                    module,
+                    regs_vec,
+                    frames,
+                    cur,
+                    pc,
+                    base,
+                    pause_on_error,
+                    $msg,
+                );
             }};
         }
         // Runs a fallible metered operation, keeping the local instruction
@@ -571,6 +1002,31 @@ impl Vm {
         }
 
         loop {
+            // The implicit return at the end of a function belongs to no
+            // statement: stepping past the last line leaves the function.
+            if DEBUG
+                && let Some(span) = f.spans.get(pc)
+                && span.line != dbg_line
+                && !(pc + 1 == code.len() && matches!(code.get(pc), Some(Instr::ReturnUnit)))
+            {
+                dbg_line = span.line;
+                let breakpoint = bp_lines.is_some_and(|l| l.contains(&dbg_line));
+                if let Some(reason) = line_pause(step, breakpoint, frames.len()) {
+                    meter.fuel = budget;
+                    return Ok(Exit::Pause(Box::new(PausePoint {
+                        pos: Pos {
+                            cur,
+                            pc,
+                            base,
+                            critical,
+                            line: dbg_line,
+                        },
+                        deferred: deferred.take(),
+                        at: pc,
+                        reason,
+                    })));
+                }
+            }
             let Some(&instr) = code.get(pc) else {
                 fault!("internal error: execution ran past the end of a function");
             };
@@ -999,6 +1455,13 @@ impl Vm {
                     code = &callee.code;
                     base = new_base;
                     pc = 0;
+                    if DEBUG {
+                        dbg_line = 0;
+                        if !Rc::ptr_eq(bp_path, &f.path) {
+                            bp_path = &f.path;
+                            bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
+                        }
+                    }
                 }
                 Instr::CallHost { import, args, dst } => {
                     let Some(imp) = module.imports.get(import as usize) else {
@@ -1396,10 +1859,18 @@ impl Vm {
                         code = &cf.code;
                         base = caller.base as usize;
                         pc = caller.pc as usize;
+                        if DEBUG {
+                            // The rest of the calling line does not stop again.
+                            dbg_line = cf.spans.get(pc.wrapping_sub(1)).map_or(0, |s| s.line);
+                            if !Rc::ptr_eq(bp_path, &f.path) {
+                                bp_path = &f.path;
+                                bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
+                            }
+                        }
                     } else {
                         meter.fuel = budget;
                         *last_instructions = meter.used();
-                        return Ok(v);
+                        return Ok(Exit::Done(v));
                     }
                 }
                 Instr::ReturnUnit => {
@@ -1413,10 +1884,18 @@ impl Vm {
                         code = &cf.code;
                         base = caller.base as usize;
                         pc = caller.pc as usize;
+                        if DEBUG {
+                            // The rest of the calling line does not stop again.
+                            dbg_line = cf.spans.get(pc.wrapping_sub(1)).map_or(0, |s| s.line);
+                            if !Rc::ptr_eq(bp_path, &f.path) {
+                                bp_path = &f.path;
+                                bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
+                            }
+                        }
                     } else {
                         meter.fuel = budget;
                         *last_instructions = meter.used();
-                        return Ok(Value::Unit);
+                        return Ok(Exit::Done(Value::Unit));
                     }
                 }
             }
@@ -1424,22 +1903,41 @@ impl Vm {
     }
 }
 
-/// Builds the error for a fault and resets the VM stacks. Kept out of line
-/// so that the interpreter loop stays compact.
+/// Builds the error for a fault and resets the VM stacks, or (debuggable
+/// call with pause-on-error) pauses at the fault with the stacks intact.
+/// Kept out of line so that the interpreter loop stays compact.
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn raise<C>(
     module: &Module<C>,
     regs: &mut Vec<Value>,
     frames: &mut Vec<Frame>,
     cur: u32,
     pc: usize,
+    base: usize,
+    pause_on_error: bool,
     message: impl Into<String>,
-) -> RuntimeError {
-    let err = build_error(module, frames, cur, pc.saturating_sub(1), message.into());
+) -> Result<Exit, RuntimeError> {
+    let at = pc.saturating_sub(1);
+    let err = build_error(module, frames, cur, at, message.into());
+    if pause_on_error {
+        return Ok(Exit::Pause(Box::new(PausePoint {
+            pos: Pos {
+                cur,
+                pc,
+                base,
+                critical: false,
+                line: 0,
+            },
+            deferred: None,
+            at,
+            reason: PauseReason::Error(err),
+        })));
+    }
     regs.clear();
     frames.clear();
-    err
+    Err(err)
 }
 
 /// Clears the returning frame if needed and pops the caller frame.

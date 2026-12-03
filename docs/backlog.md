@@ -23,8 +23,6 @@ file.
 
 ## Editor (from round-3 user tests)
 
-* **Debugger:** breakpoints, stepping, locals/watch, a clickable and copyable
-  call stack (Priya).
 * **Export:** the Windows player cross-built with MinGW starts under Wine
   (finds the `.pak`, creates the Vulkan device and the window) but
   Wine on the Xvfb test desktop shows a black window, so its picture has

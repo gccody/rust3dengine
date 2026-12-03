@@ -216,6 +216,9 @@ struct Checker<'r, C> {
     bindings: HashMap<String, Vec<Binding>>,
     scopes: Vec<Vec<String>>,
     next_local: u32,
+    /// Name and type of every local declared so far, indexed by
+    /// [`LocalId`] (debug information for the debugger's locals view).
+    local_info: Vec<(String, Option<Type>)>,
     loops: Vec<LoopInfo>,
     ret: Type,
     fn_name: String,
@@ -305,6 +308,7 @@ impl<'r, C> Checker<'r, C> {
             bindings: HashMap::new(),
             scopes: Vec::new(),
             next_local: 0,
+            local_info: Vec::new(),
             loops: Vec::new(),
             ret: Type::Unit,
             fn_name: String::new(),
@@ -815,6 +819,7 @@ impl<'r, C> Checker<'r, C> {
         self.scopes.clear();
         self.scopes.push(Vec::new());
         self.next_local = 0;
+        self.local_info.clear();
         self.loops.clear();
         self.ret = ret;
         self.fn_name = name.to_string();
@@ -879,6 +884,7 @@ impl<'r, C> Checker<'r, C> {
             body,
             span: f.span,
             keep_receiver: p.method.as_ref().is_some_and(|(_, m)| *m),
+            locals: std::mem::take(&mut self.local_info),
         }
     }
 
@@ -917,6 +923,7 @@ impl<'r, C> Checker<'r, C> {
                 name.span,
             ));
         }
+        self.local_info.push((name.name.clone(), ty.clone()));
         let stack = self.bindings.entry(name.name.clone()).or_default();
         stack.push(Binding {
             id,

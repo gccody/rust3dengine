@@ -16,8 +16,8 @@
 //! container in between.
 
 use crate::bytecode::{
-    ExportInfo, ExportSlot, Function, GlobalInfo, GlobalInit, HostImport, Instr, MessageHandler,
-    Module, Reg,
+    ExportInfo, ExportSlot, Function, GlobalInfo, GlobalInit, HostImport, Instr, LocalDebug,
+    MessageHandler, Module, Reg,
 };
 use crate::diagnostic::Diagnostic;
 use crate::host::HostRegistry;
@@ -157,7 +157,14 @@ pub(crate) fn generate<C>(
         .map(|(i, h)| (h.name.clone(), u32::try_from(i).unwrap_or(u32::MAX)))
         .collect();
 
+    let mut source_paths: Vec<Rc<str>> = Vec::new();
+    for f in &functions {
+        if !source_paths.contains(&f.path) {
+            source_paths.push(Rc::clone(&f.path));
+        }
+    }
     Ok(Module {
+        source_paths: source_paths.into_boxed_slice(),
         path: root_path,
         functions,
         root_functions: program.root_functions,
@@ -296,6 +303,12 @@ struct FnGen {
     errors: Vec<Diagnostic>,
     fn_span: Span,
     overflow_reported: bool,
+    /// Names and types of the function's locals (from the checker).
+    local_info: Vec<(String, Option<Type>)>,
+    /// Debug records of the locals emitted so far.
+    debug_locals: Vec<LocalDebug>,
+    /// Indices into `debug_locals` of the locals whose scope is still open.
+    open_locals: Vec<usize>,
 }
 
 fn narrow(v: usize) -> u16 {
@@ -321,19 +334,26 @@ impl FnGen {
             errors: Vec::new(),
             fn_span,
             overflow_reported: false,
+            local_info: Vec::new(),
+            debug_locals: Vec::new(),
+            open_locals: Vec::new(),
         }
     }
 
     fn function(f: &TFunction) -> (Function, Vec<Diagnostic>) {
         let mut g = FnGen::new(f.span);
         g.keep_receiver = f.keep_receiver;
+        g.local_info.clone_from(&f.locals);
         for (i, p) in f.params.iter().enumerate() {
             let r = g.alloc();
-            g.locals.insert(u32::try_from(i).unwrap_or(u32::MAX), r);
+            let id = u32::try_from(i).unwrap_or(u32::MAX);
+            g.locals.insert(id, r);
+            g.open_local(id, r);
             g.clear |= p.is_heap();
         }
         g.stmts(&f.body);
         g.emit(Instr::ReturnUnit, f.span);
+        g.close_locals(0);
         g.finish(&f.name, &f.path, f.params.clone(), f.ret.clone())
     }
 
@@ -346,12 +366,13 @@ impl FnGen {
     }
 
     fn finish(
-        self,
+        mut self,
         name: &str,
         path: &Rc<str>,
         params: Vec<Type>,
         ret: Type,
     ) -> (Function, Vec<Diagnostic>) {
+        self.close_locals(0);
         (
             Function {
                 name: Rc::from(name),
@@ -366,6 +387,7 @@ impl FnGen {
                 clear_on_return: self.clear,
                 keep_receiver: self.keep_receiver,
                 jump_tables: self.jump_tables,
+                locals: self.debug_locals,
             },
             self.errors,
         )
@@ -442,6 +464,33 @@ impl FnGen {
         i
     }
 
+    /// Starts the debug live range of local `id` (held in `reg`) at the
+    /// next instruction.
+    fn open_local(&mut self, id: LocalId, reg: Reg) {
+        let Some((name, ty)) = self.local_info.get(id as usize) else {
+            return;
+        };
+        self.open_locals.push(self.debug_locals.len());
+        self.debug_locals.push(LocalDebug {
+            name: Rc::from(name.as_str()),
+            ty: ty.clone(),
+            reg,
+            start: self.here(),
+            end: u32::MAX,
+        });
+    }
+
+    /// Ends the live ranges of the locals opened since `mark` (a length of
+    /// `open_locals`) at the next instruction.
+    fn close_locals(&mut self, mark: usize) {
+        let end = self.here();
+        for i in self.open_locals.drain(mark.min(self.open_locals.len())..) {
+            if let Some(l) = self.debug_locals.get_mut(i) {
+                l.end = end;
+            }
+        }
+    }
+
     fn local(&self, id: LocalId) -> Reg {
         self.locals.get(&id).copied().unwrap_or(0)
     }
@@ -459,20 +508,26 @@ impl FnGen {
 
     fn stmts(&mut self, stmts: &[TStmt]) {
         let mark = self.next_reg;
+        let open = self.open_locals.len();
         for s in stmts {
             self.stmt(s);
         }
+        self.close_locals(open);
         self.next_reg = mark;
     }
 
     #[allow(clippy::too_many_lines)]
     fn stmt(&mut self, s: &TStmt) {
         let mark = self.next_reg;
+        let open = self.open_locals.len();
         match s {
             TStmt::Let { local, init } => {
                 let r = self.alloc();
                 self.locals.insert(*local, r);
                 self.expr_to(init, r);
+                // Visible to the debugger once initialized, until the
+                // enclosing block ends.
+                self.open_local(*local, r);
                 // Keep the local's register allocated until the scope ends.
                 self.next_reg = u32::from(r) + 1;
                 return;
@@ -586,6 +641,7 @@ impl FnGen {
                     self.emit(Instr::ForPrep { counter, target: 0 }, start.span)
                 };
                 let body_start = self.here();
+                self.open_local(*var, counter);
                 self.new_loop();
                 self.stmts(body);
                 let cont = self.here();
@@ -641,6 +697,10 @@ impl FnGen {
                         *span,
                     );
                 }
+                self.open_local(*var, base.saturating_add(2));
+                if let (Some(i), Some(r)) = (index, index_reg) {
+                    self.open_local(*i, r);
+                }
                 self.new_loop();
                 self.stmts(body);
                 self.emit(Instr::Jump { target: top }, *span);
@@ -671,6 +731,10 @@ impl FnGen {
                 }
                 let top = self.here();
                 let step = self.emit(Instr::ForMap { base, target: 0 }, map.span);
+                self.open_local(*key, base.saturating_add(2));
+                if let Some(v) = value {
+                    self.open_local(*v, base.saturating_add(3));
+                }
                 self.new_loop();
                 self.stmts(body);
                 self.emit(Instr::Jump { target: top }, *span);
@@ -721,6 +785,7 @@ impl FnGen {
             }
             TStmt::Block(body) => self.stmts(body),
         }
+        self.close_locals(open);
         self.next_reg = mark;
     }
 
@@ -785,7 +850,15 @@ impl FnGen {
             for j in prologue_jumps {
                 self.patch(j, body);
             }
+            let open = self.open_locals.len();
+            if has_bindings {
+                for &local in &seen {
+                    let r = self.local(local);
+                    self.open_local(local, r);
+                }
+            }
             self.stmts(&arm.body);
+            self.close_locals(open);
             self.next_reg = arms_mark;
             end_jumps.push(self.emit(Instr::Jump { target: 0 }, span));
         }

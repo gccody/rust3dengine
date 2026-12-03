@@ -167,7 +167,7 @@ impl ScriptRuntime {
 
     /// Logs (once per receiving script and message type) a message that
     /// reached an entity without a matching handler.
-    fn warn_unhandled(
+    pub(crate) fn warn_unhandled(
         &mut self,
         state: &mut GameState,
         id: EntityId,

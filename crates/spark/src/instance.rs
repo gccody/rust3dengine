@@ -5,6 +5,7 @@
 //! only in their global variables and `self` entity.
 
 use crate::bytecode::{ExportSlot, GlobalInit, Module};
+use crate::debug::{self, CallOutcome, Resume, StackFrame, Variable};
 use crate::host::HookId;
 use crate::types::Type;
 use crate::value::{EnumValue, StructValue, Value};
@@ -13,6 +14,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Source of [`Instance`] identities (which instance a paused call belongs
+/// to).
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Errors from [`Instance::set_export`] / [`Instance::set_global`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +96,8 @@ pub struct Instance<C> {
     module: Rc<Module<C>>,
     globals: Vec<Value>,
     self_entity: u64,
+    /// Unique identity (pairs a paused call with its instance).
+    id: u64,
 }
 
 impl<C> fmt::Debug for Instance<C> {
@@ -295,6 +303,7 @@ impl<C> Instance<C> {
             module,
             globals,
             self_entity,
+            id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -320,6 +329,7 @@ impl<C> Instance<C> {
             module,
             globals,
             self_entity,
+            id: _,
         } = self;
         // All initializers of one batch share a single instruction and
         // allocation budget, so many slow initializers cannot multiply it.
@@ -451,21 +461,11 @@ impl<C> Instance<C> {
         message: &Message,
         ctx: &mut C,
     ) -> Result<Delivery, RuntimeError> {
-        let Some(handler) = &self.module.message_handler else {
-            return Ok(Delivery::NoHandler);
+        let (func, args) = match self.message_call(message) {
+            Ok(call) => call,
+            Err(d) => return Ok(d),
         };
-        let Some(value) = message.value.clone().coerce_to(&handler.ty) else {
-            return Ok(Delivery::TypeMismatch);
-        };
-        // Every receiver gets its own copy (a broadcast delivers the same
-        // message to many instances).
-        let value = value.deep_clone();
-        let func = handler.func;
-        if handler.with_sender {
-            self.call_index(vm, func, &[value, Value::Entity(message.sender)], ctx)?;
-        } else {
-            self.call_index(vm, func, &[value], ctx)?;
-        }
+        self.call_index(vm, func, &args, ctx)?;
         Ok(Delivery::Delivered)
     }
 
@@ -480,9 +480,189 @@ impl<C> Instance<C> {
             module,
             globals,
             self_entity,
+            id: _,
         } = self;
         let args = validate_args(module, func, args)?;
         vm.execute(module, globals, *self_entity, func, &args, ctx)
+    }
+
+    fn call_index_debuggable(
+        &mut self,
+        vm: &mut Vm,
+        func: u32,
+        args: &[Value],
+        ctx: &mut C,
+    ) -> Result<CallOutcome<Value>, RuntimeError> {
+        let Instance {
+            module,
+            globals,
+            self_entity,
+            id,
+        } = self;
+        let args = validate_args(module, func, args)?;
+        vm.execute_debuggable(module, globals, *self_entity, func, &args, ctx, *id)
+    }
+
+    /// Like [`Instance::call_hook_id`], but the call may pause in the
+    /// debugger attached to `vm` (see [`crate::debug`]): at a breakpoint,
+    /// after a step, on a pause request or (with pause-on-error) at a
+    /// runtime error. A paused call returns [`CallOutcome::Paused`]; keep
+    /// this instance and continue the call with [`Instance::resume`]. While
+    /// it is paused, other calls on `vm` run normally but cannot pause.
+    ///
+    /// # Errors
+    /// Fails if the arguments do not match the hook signature or if the
+    /// script faults (and does not pause on the fault).
+    pub fn call_hook_debuggable(
+        &mut self,
+        vm: &mut Vm,
+        hook: HookId,
+        args: &[Value],
+        ctx: &mut C,
+    ) -> Result<CallOutcome<Value>, RuntimeError> {
+        match self.module.hook_table.get(hook.index()).copied().flatten() {
+            Some(func) => self.call_index_debuggable(vm, func, args, ctx),
+            None => Ok(CallOutcome::Done(Value::Unit)),
+        }
+    }
+
+    /// Like [`Instance::deliver_message`], but the handler may pause in the
+    /// debugger (see [`Instance::call_hook_debuggable`]). `Delivery` tells
+    /// whether the handler runs; a paused handler returns
+    /// [`CallOutcome::Paused`] (its delivery counts as
+    /// [`Delivery::Delivered`]).
+    ///
+    /// # Errors
+    /// Returns the handler's runtime error.
+    pub fn deliver_message_debuggable(
+        &mut self,
+        vm: &mut Vm,
+        message: &Message,
+        ctx: &mut C,
+    ) -> Result<CallOutcome<Delivery>, RuntimeError> {
+        let (func, args) = match self.message_call(message) {
+            Ok(call) => call,
+            Err(d) => return Ok(CallOutcome::Done(d)),
+        };
+        Ok(match self.call_index_debuggable(vm, func, &args, ctx)? {
+            CallOutcome::Done(_) => CallOutcome::Done(Delivery::Delivered),
+            CallOutcome::Paused => CallOutcome::Paused,
+        })
+    }
+
+    /// The handler function and arguments for a message, or why it is not
+    /// delivered.
+    fn message_call(&self, message: &Message) -> Result<(u32, Vec<Value>), Delivery> {
+        let Some(handler) = &self.module.message_handler else {
+            return Err(Delivery::NoHandler);
+        };
+        let Some(value) = message.value.clone().coerce_to(&handler.ty) else {
+            return Err(Delivery::TypeMismatch);
+        };
+        // Every receiver gets its own copy (a broadcast delivers the same
+        // message to many instances).
+        let value = value.deep_clone();
+        Ok(if handler.with_sender {
+            (handler.func, vec![value, Value::Entity(message.sender)])
+        } else {
+            (handler.func, vec![value])
+        })
+    }
+
+    /// Continues this instance's paused call (see
+    /// [`Instance::call_hook_debuggable`]): to completion or the next
+    /// breakpoint ([`Resume::Continue`]), or by one step. A call that
+    /// paused on a runtime error fails with that error.
+    ///
+    /// # Errors
+    /// Fails if this instance has no paused call, or with the call's
+    /// runtime error.
+    pub fn resume(
+        &mut self,
+        vm: &mut Vm,
+        ctx: &mut C,
+        how: Resume,
+    ) -> Result<CallOutcome<Value>, RuntimeError> {
+        let Instance {
+            module,
+            globals,
+            self_entity,
+            id,
+        } = self;
+        vm.resume_paused(module, globals, *self_entity, ctx, *id, how)
+    }
+
+    /// Does `vm` hold a paused call of this instance?
+    #[must_use]
+    pub fn is_paused(&self, vm: &Vm) -> bool {
+        vm.is_paused_on(self.id)
+    }
+
+    /// The stack of this instance's paused call, innermost frame first
+    /// (empty if it has none).
+    #[must_use]
+    pub fn paused_stack(&self, vm: &Vm) -> Vec<StackFrame> {
+        if self.is_paused(vm) {
+            vm.paused_stack(&self.module)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The locals in scope in frame `frame` (0 = innermost) of this
+    /// instance's paused call: parameters (and `this` in methods) and the
+    /// `let`/`var`/loop/match variables declared so far, in declaration
+    /// order. `None` if there is no such paused frame.
+    #[must_use]
+    pub fn paused_locals(&self, vm: &Vm, frame: usize) -> Option<Vec<Variable>> {
+        if !self.is_paused(vm) {
+            return None;
+        }
+        vm.paused_locals(&self.module, frame)
+    }
+
+    /// The script's variables: `self` (the entity) followed by every
+    /// global variable in declaration order, with its declared type.
+    #[must_use]
+    pub fn debug_globals(&self) -> Vec<Variable> {
+        let mut out = Vec::with_capacity(self.globals.len() + 1);
+        out.push(Variable {
+            name: "self".to_string(),
+            ty: "entity".to_string(),
+            value: Value::Entity(self.self_entity),
+        });
+        for (info, value) in self.module.globals.iter().zip(&self.globals) {
+            out.push(Variable {
+                name: info.name.clone(),
+                ty: info.ty.to_string(),
+                value: value.clone(),
+            });
+        }
+        out
+    }
+
+    /// Evaluates a watch expression ([`debug::eval_watch`]) in frame
+    /// `frame` of this instance's paused call, or against the script's
+    /// variables only when `frame` is `None` or nothing is paused. Names
+    /// resolve to the innermost local, then a global, then `self`.
+    ///
+    /// # Errors
+    /// Returns a message when the expression is invalid or names something
+    /// that does not exist.
+    pub fn eval_watch(&self, vm: &Vm, frame: Option<usize>, expr: &str) -> Result<Value, String> {
+        let locals = frame
+            .and_then(|f| self.paused_locals(vm, f))
+            .unwrap_or_default();
+        let lookup = |name: &str| -> Option<Value> {
+            if let Some(v) = locals.iter().rev().find(|v| v.name == name) {
+                return Some(v.value.clone());
+            }
+            if let Some(v) = self.get_global(name) {
+                return Some(v.clone());
+            }
+            (name == "self").then_some(Value::Entity(self.self_entity))
+        };
+        debug::eval_watch(expr, &lookup)
     }
 
     /// Current value of an exported variable (for fields of exported

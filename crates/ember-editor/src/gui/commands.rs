@@ -138,6 +138,20 @@ pub enum Command {
     ShowAssets,
     /// Show the console.
     ShowConsole,
+    /// Debugger: continue the paused script.
+    DebugContinue,
+    /// Debugger: run to the next line of the paused function.
+    DebugStepOver,
+    /// Debugger: run to the next line, entering calls.
+    DebugStepInto,
+    /// Debugger: run until the paused function returns.
+    DebugStepOut,
+    /// Debugger: pause at the next script line.
+    DebugPause,
+    /// Debugger: toggle the breakpoint on the script editor's cursor line.
+    DebugToggleBreakpoint,
+    /// Show the Debug panel.
+    ShowDebug,
     /// Find in the active script.
     Find,
     /// Find and replace in the active script.
@@ -176,6 +190,12 @@ impl Command {
         Command::DistributeX,
         Command::DistributeZ,
         Command::DropToFloor,
+        Command::DebugContinue,
+        Command::DebugStepOver,
+        Command::DebugStepInto,
+        Command::DebugStepOut,
+        Command::DebugPause,
+        Command::DebugToggleBreakpoint,
         Command::PlayToggle,
         Command::PlayFromHere,
         Command::ToggleMaximize,
@@ -204,6 +224,7 @@ impl Command {
         Command::ShowWorld,
         Command::ShowAssets,
         Command::ShowConsole,
+        Command::ShowDebug,
         Command::Find,
         Command::Replace,
         Command::FindInFiles,
@@ -277,6 +298,13 @@ impl Command {
             Command::ShowWorld => "Show Scene Settings",
             Command::ShowAssets => "Show Assets",
             Command::ShowConsole => "Show Console",
+            Command::DebugContinue => "Continue",
+            Command::DebugStepOver => "Step Over",
+            Command::DebugStepInto => "Step Into",
+            Command::DebugStepOut => "Step Out",
+            Command::DebugPause => "Pause Scripts (Break)",
+            Command::DebugToggleBreakpoint => "Toggle Breakpoint",
+            Command::ShowDebug => "Show Debugger",
             Command::Find => "Find in Script…",
             Command::Replace => "Replace in Script…",
             Command::FindInFiles => "Find in Files…",
@@ -338,6 +366,13 @@ impl Command {
             Command::ShowWorld => icons::GLOBE_HEMISPHERE_WEST,
             Command::ShowAssets => icons::FOLDER_OPEN,
             Command::ShowConsole => icons::TERMINAL_WINDOW,
+            Command::DebugContinue => icons::PLAY,
+            Command::DebugStepOver => icons::ARROW_CLOCKWISE,
+            Command::DebugStepInto => icons::ARROW_SQUARE_IN,
+            Command::DebugStepOut => icons::ARROW_SQUARE_OUT,
+            Command::DebugPause => icons::PAUSE,
+            Command::DebugToggleBreakpoint => icons::RECORD,
+            Command::ShowDebug => icons::BUG,
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
             Command::Replace => icons::ARROWS_LEFT_RIGHT,
             Command::FindUsages => icons::LINK,
@@ -384,6 +419,12 @@ impl Command {
             Command::ToolResize => k(n, Key::T),
             Command::ToggleSpace => k(n, Key::X),
             Command::Palette => k(c, Key::K),
+            Command::DebugContinue => k(n, Key::F5),
+            Command::DebugStepOver => k(n, Key::F10),
+            Command::DebugStepInto => k(n, Key::F11),
+            Command::DebugStepOut => k(Modifiers::SHIFT, Key::F11),
+            Command::DebugPause => k(n, Key::F6),
+            Command::DebugToggleBreakpoint => k(n, Key::F9),
             Command::Find => k(c, Key::F),
             Command::Replace => k(c, Key::H),
             Command::FindInFiles => k(cs, Key::F),
@@ -425,6 +466,22 @@ impl Command {
         self.shortcut().is_some_and(|s| s.modifiers.is_none())
     }
 
+    /// Debugger commands: their function keys also work while a text field
+    /// (the script editor) has focus, and they leave their keys to other
+    /// commands while disabled (F5 plays and F10 steps a frame unless a
+    /// script is paused).
+    pub fn is_debug(self) -> bool {
+        matches!(
+            self,
+            Command::DebugContinue
+                | Command::DebugStepOver
+                | Command::DebugStepInto
+                | Command::DebugStepOut
+                | Command::DebugPause
+                | Command::DebugToggleBreakpoint
+        )
+    }
+
     /// Can the command run now?
     pub fn enabled(self, core: &EditorCore) -> bool {
         let has_sel = !core.selection.is_empty();
@@ -448,6 +505,11 @@ impl Command {
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
             Command::NewScene => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
+            Command::DebugContinue
+            | Command::DebugStepOver
+            | Command::DebugStepInto
+            | Command::DebugStepOut => core.is_debug_paused(),
+            Command::DebugPause => playing && !core.is_debug_paused(),
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
             Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
             Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
@@ -591,6 +653,13 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ShowWorld => ui.focus_tab(Tab::World),
         Command::ShowAssets => ui.focus_tab(Tab::Assets),
         Command::ShowConsole => ui.focus_tab(Tab::Console),
+        Command::DebugContinue
+        | Command::DebugStepOver
+        | Command::DebugStepInto
+        | Command::DebugStepOut
+        | Command::DebugPause
+        | Command::DebugToggleBreakpoint
+        | Command::ShowDebug => super::debugger::run(cmd, ctx, core, ui),
         Command::Find => super::search_panel::request_find(ui, super::find::FindRequest::Find),
         Command::Replace => {
             super::search_panel::request_find(ui, super::find::FindRequest::Replace)
@@ -624,14 +693,21 @@ pub fn handle_shortcuts(
     ui: &mut UiState,
     flying: bool,
 ) {
-    if ui.game_input || ui.dialog.is_some() || ui.palette.is_some() {
+    if ui.dialog.is_some() || ui.palette.is_some() {
         return;
     }
+    // While the game has the keyboard only the debugger's keys (Break, ...)
+    // reach the editor.
+    let game = ui.game_input;
     let text_focus = ctx.memory(|m| m.focused().is_some());
     let mut fire = Vec::new();
     ctx.input_mut(|i| {
         for (cmd, shortcut, alternate) in shortcut_order() {
-            let blocked_by_text = text_focus
+            if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
+                continue;
+            }
+            let blocked_by_text = !cmd.is_debug()
+                && text_focus
                 && (cmd.is_plain_key()
                     || matches!(
                         cmd,
@@ -659,7 +735,7 @@ pub fn handle_shortcuts(
         // The windowing layer turns Ctrl+C / Ctrl+X into clipboard events
         // instead of key presses; outside text fields they are the editor's
         // Copy / Cut.
-        if !text_focus {
+        if !text_focus && !game {
             for cmd in clipboard_commands(&i.events) {
                 if !fire.contains(&cmd) {
                     fire.push(cmd);
@@ -1687,8 +1763,9 @@ mod tests {
     #[test]
     fn shift_shortcuts_win_over_their_unshifted_twins() {
         // The command a key press triggers: the first in `shortcut_order`
-        // whose shortcut consumes it.
-        let fire = |key: Key, modifiers: Modifiers| {
+        // whose shortcut consumes it. Without a paused script the debugger's
+        // commands are disabled and `handle_shortcuts` skips them.
+        let fire_with = |key: Key, modifiers: Modifiers, paused: bool| {
             let mut input = egui::InputState::default();
             input.events.push(egui::Event::Key {
                 key,
@@ -1699,9 +1776,11 @@ mod tests {
             });
             shortcut_order()
                 .into_iter()
+                .filter(|(c, _, _)| paused || !c.is_debug())
                 .find(|(_, s, _)| input.consume_shortcut(s))
                 .map(|(c, _, _)| c)
         };
+        let fire = |key: Key, modifiers: Modifiers| fire_with(key, modifiers, false);
         let cs = Modifiers::COMMAND | Modifiers::SHIFT;
         assert_eq!(fire(Key::D, cs), Some(Command::DuplicateArray));
         assert_eq!(fire(Key::D, Modifiers::COMMAND), Some(Command::Duplicate));
@@ -1712,6 +1791,22 @@ mod tests {
         assert_eq!(fire(Key::Z, cs), Some(Command::Redo));
         assert_eq!(fire(Key::Z, Modifiers::COMMAND), Some(Command::Undo));
         assert_eq!(fire(Key::F5, Modifiers::NONE), Some(Command::PlayToggle));
+        assert_eq!(fire(Key::F10, Modifiers::NONE), Some(Command::Step));
+        assert_eq!(fire(Key::F5, cs), Some(Command::PlayFromHere));
+        // While a script is paused the debugger keys win over the commands
+        // sharing them, and Shift+F11 is Step Out, not Step Into.
+        let paused = |key: Key, modifiers: Modifiers| fire_with(key, modifiers, true);
+        let none = Modifiers::NONE;
+        assert_eq!(paused(Key::F5, none), Some(Command::DebugContinue));
+        assert_eq!(paused(Key::F10, none), Some(Command::DebugStepOver));
+        assert_eq!(paused(Key::F11, none), Some(Command::DebugStepInto));
+        assert_eq!(
+            paused(Key::F11, Modifiers::SHIFT),
+            Some(Command::DebugStepOut)
+        );
+        assert_eq!(paused(Key::F6, none), Some(Command::DebugPause));
+        assert_eq!(paused(Key::F9, none), Some(Command::DebugToggleBreakpoint));
+        assert_eq!(paused(Key::F5, cs), Some(Command::PlayFromHere));
     }
 
     #[test]

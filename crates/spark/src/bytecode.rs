@@ -14,7 +14,7 @@ use crate::modules::Dependency;
 use crate::span::Span;
 use crate::types::{EnumType, StructType, Type};
 use crate::value::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::rc::Rc;
 
@@ -615,6 +615,23 @@ pub(crate) struct Function {
     pub(crate) keep_receiver: bool,
     /// Jump tables of `Switch` instructions (absolute pcs, indexed by tag).
     pub(crate) jump_tables: Vec<Box<[u32]>>,
+    /// Debug information: where each named local lives and when it is in
+    /// scope (parameters and `this` included), for the debugger.
+    pub(crate) locals: Vec<LocalDebug>,
+}
+
+/// Debug record of a named local variable of a [`Function`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LocalDebug {
+    pub(crate) name: Rc<str>,
+    /// Declared or inferred type (`None` if the checker could not tell).
+    pub(crate) ty: Option<Type>,
+    /// Frame-relative register holding the value.
+    pub(crate) reg: Reg,
+    /// First pc at which the local holds its value.
+    pub(crate) start: u32,
+    /// First pc after its scope ended.
+    pub(crate) end: u32,
 }
 
 /// Where an exported value lives: a global, and for fields of exported
@@ -704,6 +721,10 @@ pub struct Module<C> {
     /// Name → id of every hook declared by the registry.
     pub(crate) hook_names: HashMap<String, u32>,
     pub(crate) warnings: Vec<Diagnostic>,
+    /// The distinct files the functions were compiled from (the script and
+    /// its imports): a debuggable call needs line checks only when one of
+    /// them has breakpoints.
+    pub(crate) source_paths: Box<[Rc<str>]>,
 }
 
 impl<C> fmt::Debug for Module<C> {
@@ -766,6 +787,40 @@ impl<C> Module<C> {
     #[must_use]
     pub fn message_type(&self) -> Option<&Type> {
         self.message_handler.as_ref().map(|h| &h.ty)
+    }
+
+    /// The lines of file `path` (the script or one of its imports) where a
+    /// breakpoint can stop: lines with code in a function body. Lines
+    /// without code (comments, blank lines, declarations, a function's
+    /// closing brace) and global initializers never stop.
+    #[must_use]
+    pub fn breakable_lines(&self, path: &str) -> BTreeSet<u32> {
+        let inits: BTreeSet<usize> = self
+            .global_inits
+            .iter()
+            .filter_map(|g| match g {
+                GlobalInit::Func(f) => Some(*f as usize),
+                _ => None,
+            })
+            .collect();
+        let mut lines = BTreeSet::new();
+        for (i, f) in self.functions.iter().enumerate() {
+            if &*f.path != path || inits.contains(&i) {
+                continue;
+            }
+            let n = f.code.len();
+            for (pc, (instr, span)) in f.code.iter().zip(&f.spans).enumerate() {
+                // The implicit return at the end belongs to no statement
+                // (the interpreter does not stop there either).
+                if pc + 1 == n && matches!(instr, Instr::ReturnUnit) {
+                    continue;
+                }
+                if span.line > 0 {
+                    lines.insert(span.line);
+                }
+            }
+        }
+        lines
     }
 
     /// Returns `true` if the script defines a function with this name.

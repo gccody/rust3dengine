@@ -35,6 +35,8 @@ pub enum Tab {
     Search,
     /// A Spark script open in the code editor.
     Script(String),
+    /// The script debugger: call stack, variables, watches, breakpoints.
+    Debug,
 }
 
 impl Tab {
@@ -207,6 +209,16 @@ pub struct ScriptDoc {
     /// The user moved through the completion list with the arrow keys, so
     /// Enter accepts the highlighted item (otherwise Enter is a newline).
     pub completion_nav: bool,
+    /// Breakpoints as shown for `last_checked` (the buffer, unsaved edits
+    /// included). The saved breakpoints stay relative to the file on disk;
+    /// these follow the buffer's edits and become the saved ones on save.
+    pub breakpoints: std::collections::BTreeSet<u32>,
+    /// The editor's breakpoint generation `breakpoints` was last synced
+    /// with (`None`: not yet, take the saved ones).
+    pub bp_generation: Option<u64>,
+    /// Lines of `last_checked` a breakpoint can stop at (`None` while it
+    /// does not compile); breakpoints elsewhere are drawn as unverified.
+    pub code_lines: Option<std::collections::BTreeSet<u32>>,
 }
 
 impl ScriptDoc {
@@ -459,6 +471,8 @@ pub struct UiState {
     pub tab_close_requests: Vec<Tab>,
     /// The full layout while the scene view is maximized.
     pub maximized: Option<DockState<Tab>>,
+    /// Script debugger panel state.
+    pub debug: super::debugger::DebugUi,
     /// Game UI handles in the scene view.
     pub ui_tools: super::ui_tools::UiToolsState,
     /// Navmesh overlay cache.
@@ -600,6 +614,7 @@ impl Default for UiState {
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
             maximized: None,
+            debug: Default::default(),
             ui_tools: Default::default(),
             nav_tools: Default::default(),
             level: Default::default(),
@@ -716,7 +731,7 @@ impl UiState {
         }
         let near = match &tab {
             Tab::Script(_) | Tab::Scene => Some(Tab::Scene),
-            Tab::Inspector | Tab::World => Some(Tab::Inspector),
+            Tab::Inspector | Tab::World | Tab::Debug => Some(Tab::Inspector),
             Tab::Assets | Tab::Console | Tab::Search => Some(Tab::Console),
             Tab::Hierarchy => None,
         };
@@ -749,7 +764,9 @@ impl UiState {
                         let tabs = vec![tab.clone()];
                         let _ = match &tab {
                             Tab::Hierarchy => tree.split_left(np.node, 0.2, tabs),
-                            Tab::Inspector | Tab::World => tree.split_right(np.node, 0.75, tabs),
+                            Tab::Inspector | Tab::World | Tab::Debug => {
+                                tree.split_right(np.node, 0.75, tabs)
+                            }
                             _ => tree.split_below(np.node, 0.7, tabs),
                         };
                         self.focus_tab_now(tab);

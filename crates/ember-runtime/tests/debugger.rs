@@ -1,0 +1,644 @@
+//! The script debugger in a running simulation: a breakpoint stops the
+//! frame in the middle of a hook, the frame does nothing while paused,
+//! continuing finishes the frame exactly as an undebugged run would, and
+//! stepping, error pauses, hot reload and nested editor actions behave.
+
+use std::sync::Arc;
+
+use ember_runtime::audio::Audio;
+use ember_runtime::core::assets::AssetSource;
+use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::input::Key;
+use ember_runtime::core::pak::{PakAssetSource, PakWriter};
+use ember_runtime::core::project::SimulationSettings;
+use ember_runtime::core::scene::{SceneFile, SceneSettings};
+use ember_runtime::core::{EntityId, FloatRange, ParticleEmitter, Script, Transform, World};
+use ember_runtime::spark::{Resume, Value};
+use ember_runtime::{LogLevel, Simulation, particles};
+
+const DT: f64 = 1.0 / 60.0;
+
+fn assets(files: &[(&str, &str)]) -> Arc<dyn AssetSource> {
+    let mut w = PakWriter::new();
+    for (p, text) in files {
+        w.add(p, text.as_bytes().to_vec()).unwrap();
+    }
+    Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap())
+}
+
+/// A scene of `count` entities named `E0..`, each running `path`.
+fn scene(count: usize, path: &str) -> (SceneFile, Vec<EntityId>) {
+    let mut w = World::new();
+    let ids = (0..count)
+        .map(|i| {
+            let id = w.spawn_named(format!("E{i}"));
+            w.insert(id, Script::new(path)).unwrap();
+            id
+        })
+        .collect();
+    (
+        SceneFile::from_world(&w, "Test", SceneSettings::default()),
+        ids,
+    )
+}
+
+fn sim(scene: &SceneFile, files: &[(&str, &str)]) -> Simulation {
+    Simulation::new(
+        scene,
+        assets(files),
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap()
+}
+
+fn int(sim: &Simulation, id: EntityId, name: &str) -> i64 {
+    sim.state
+        .script_export(id, name)
+        .and_then(|v: Value| v.as_int())
+        .unwrap_or_else(|| panic!("no int export {name}"))
+}
+
+fn errors(sim: &Simulation) -> Vec<String> {
+    sim.state
+        .log
+        .entries()
+        .filter(|e| e.level == LogLevel::Error)
+        .map(|e| e.message.clone())
+        .collect()
+}
+
+const COUNTER: &str = "export var n: int = 0
+export var after: int = 0
+fn on_update(dt: float) {
+    n += 1
+    let doubled = n * 2
+    after = doubled
+}
+";
+
+#[test]
+fn breakpoint_stops_the_frame_and_continue_finishes_it() {
+    let (sc, ids) = scene(2, "c.spk");
+    let mut s = sim(&sc, &[("c.spk", COUNTER)]);
+    s.set_breakpoints("c.spk", &[6]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    let pause = s.debug_pause().unwrap();
+    assert_eq!(pause.reason, "breakpoint");
+    assert_eq!(pause.entity, ids[0].0);
+    assert_eq!(pause.entity_name, "E0");
+    assert_eq!(pause.frames[0].line, 6);
+    assert_eq!(pause.frames[0].path, "c.spk");
+    assert!(pause.stack_text().contains("at on_update (c.spk:6:"));
+
+    // Mid-hook: `n` was incremented, `after` not yet written; E1 untouched.
+    assert_eq!(int(&s, ids[0], "n"), 1);
+    assert_eq!(int(&s, ids[0], "after"), 0);
+    assert_eq!(int(&s, ids[1], "n"), 0);
+    let scopes = s.debug_scopes(0).unwrap();
+    let doubled = scopes.locals.iter().find(|v| v.name == "doubled").unwrap();
+    assert_eq!(doubled.value, "2");
+    assert_eq!(scopes.globals[0].name, "self");
+    assert_eq!(s.debug_watch(0, "n").unwrap().value, "1");
+    assert!(s.debug_scopes(5).is_err());
+
+    // The frame does nothing while paused.
+    let frame = s.state.time.frame;
+    s.frame(DT);
+    s.frame(DT);
+    assert_eq!(s.state.time.frame, frame);
+    assert_eq!(int(&s, ids[1], "n"), 0);
+
+    // Continue: E1 hits the same breakpoint, then the frame completes.
+    assert!(s.debug_resume(Resume::Continue));
+    assert_eq!(s.debug_pause().unwrap().entity, ids[1].0);
+    assert_eq!(int(&s, ids[0], "after"), 2);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert!(!s.is_debug_paused());
+    assert_eq!(int(&s, ids[1], "after"), 2);
+    assert!(s.debug_pause().is_none());
+    assert!(!s.debug_resume(Resume::Continue));
+
+    // Without breakpoints the game runs freely again.
+    s.set_breakpoints("c.spk", &[]).unwrap();
+    s.step_frames(3, DT);
+    assert_eq!(int(&s, ids[0], "n"), 4);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+/// A game with physics, messages, spawning and destruction, so that every
+/// kind of hook runs.
+const BUSY: &str = r#"struct Ping { v: int }
+export var log: str = ""
+export var t: int = 0
+fn on_start() {
+    log += " 1"
+}
+fn on_fixed_update(dt: float) {
+    t += 1
+}
+fn on_update(dt: float) {
+    log += " 2"
+    if self.name == "E0" {
+        world.find("E1").send(Ping { v: t })
+    }
+    if t == 3 and self.name == "E1" {
+        let e = world.spawn("Child")
+        e.add_script("busy.spk")
+    }
+    if t == 5 and self.name == "Child" {
+        world.destroy(self)
+    }
+}
+fn on_message(msg: Ping) {
+    log += f" m{msg.v}"
+}
+fn on_destroy() {
+    log += " 9"
+}
+"#;
+
+fn logs(s: &Simulation) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ids = s.state.world.entities();
+    ids.sort();
+    for id in ids {
+        if let Some(v) = s.state.script_export(id, "log") {
+            out.push(format!("{}: {v:?}", s.state.world.name(id)));
+        }
+    }
+    out
+}
+
+#[test]
+fn stepping_through_every_hook_matches_an_undebugged_run() {
+    let (sc, _) = scene(2, "busy.spk");
+    let files = [("busy.spk", BUSY)];
+
+    let mut plain = sim(&sc, &files);
+    plain.step_frames(8, DT);
+    assert!(errors(&plain).is_empty(), "{:?}", errors(&plain));
+    let plain_logs = logs(&plain);
+    assert!(
+        plain_logs.iter().any(|l| l.contains(" m")),
+        "{plain_logs:?}"
+    );
+
+    let mut debugged = sim(&sc, &files);
+    let lines: Vec<u32> = (1..=30).collect();
+    debugged.set_breakpoints("busy.spk", &lines).unwrap();
+    let mut pauses = 0;
+    for _ in 0..8 {
+        debugged.frame(DT);
+        while debugged.is_debug_paused() {
+            pauses += 1;
+            assert!(pauses < 10_000, "runaway");
+            let how = match pauses % 4 {
+                0 => Resume::Continue,
+                1 => Resume::StepOver,
+                2 => Resume::StepInto,
+                _ => Resume::StepOut,
+            };
+            debugged.debug_resume(how);
+        }
+    }
+    assert!(pauses > 50, "only {pauses} pauses");
+    assert_eq!(plain_logs, logs(&debugged));
+    assert_eq!(plain.state.time.frame, debugged.state.time.frame);
+    assert!(errors(&debugged).is_empty(), "{:?}", errors(&debugged));
+}
+
+#[test]
+fn step_over_moves_line_by_line_and_into_the_next_hook() {
+    let (sc, ids) = scene(1, "c.spk");
+    let mut s = sim(&sc, &[("c.spk", COUNTER)]);
+    s.set_breakpoints("c.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert_eq!(s.debug_pause().unwrap().frames[0].line, 4);
+    s.set_breakpoints("c.spk", &[]).unwrap();
+    let mut lines = Vec::new();
+    for _ in 0..2 {
+        assert!(s.debug_resume(Resume::StepOver));
+        let p = s.debug_pause().unwrap();
+        assert_eq!(p.reason, "step");
+        lines.push(p.frames[0].line);
+    }
+    assert_eq!(lines, [5, 6]);
+    // Stepping past the end of the hook completes the frame; the step
+    // stops at the next script line that runs, in the next frame.
+    assert!(!s.debug_resume(Resume::StepOver));
+    assert_eq!(int(&s, ids[0], "after"), 2);
+    assert_eq!(s.state.time.frame, 1);
+    s.frame(DT);
+    let p = s.debug_pause().unwrap();
+    assert_eq!((p.reason.as_str(), p.frames[0].line), ("step", 4));
+    assert_eq!(s.state.time.frame, 2);
+    assert!(!s.debug_resume(Resume::Continue));
+}
+
+#[test]
+fn pause_on_error_shows_the_failing_line_and_continue_reports_it() {
+    let src = "export var reached: int = 0
+fn on_update(dt: float) {
+    let xs: [int] = []
+    let i = 3
+    reached = xs[i]
+}
+";
+    let (sc, ids) = scene(1, "e.spk");
+    let mut s = sim(&sc, &[("e.spk", src)]);
+    s.set_pause_on_error(true);
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    let p = s.debug_pause().unwrap();
+    assert_eq!(p.reason, "error");
+    assert!(p.error.as_deref().unwrap().contains("index"), "{p:?}");
+    assert_eq!(p.frames[0].line, 5);
+    let scopes = s.debug_scopes(0).unwrap();
+    assert!(
+        scopes
+            .locals
+            .iter()
+            .any(|v| v.name == "i" && v.value == "3")
+    );
+    assert!(errors(&s).is_empty());
+    assert!(!s.debug_resume(Resume::StepOver));
+    assert_eq!(errors(&s).len(), 1, "{:?}", errors(&s));
+    assert_eq!(int(&s, ids[0], "reached"), 0);
+}
+
+#[test]
+fn hot_reload_waits_for_the_paused_frame() {
+    let (sc, ids) = scene(1, "c.spk");
+    let mut s = sim(&sc, &[("c.spk", COUNTER)]);
+    s.set_breakpoints("c.spk", &[6]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    // Errors are still reported immediately.
+    assert!(
+        s.hot_reload("c.spk", "fn on_update(dt: float) { nope }")
+            .is_err()
+    );
+    let changed = COUNTER.replace("n * 2", "n * 10");
+    assert_eq!(s.hot_reload("c.spk", &changed).unwrap(), 0);
+    s.set_breakpoints("c.spk", &[]).unwrap();
+    // The paused call finishes with the old code...
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[0], "after"), 2);
+    // ...and the next frame runs the new one.
+    s.frame(DT);
+    assert_eq!(int(&s, ids[0], "after"), 20);
+}
+
+#[test]
+fn editor_actions_while_paused_run_to_completion() {
+    let src = "export var n: int = 0
+fn on_update(dt: float) {
+    n += 1
+}
+fn on_destroy() {
+    n += 1000
+}
+";
+    let (sc, ids) = scene(2, "d.spk");
+    let mut s = sim(&sc, &[("d.spk", src)]);
+    s.set_breakpoints("d.spk", &[3, 6]).unwrap();
+    s.frame(DT);
+    assert_eq!(s.debug_pause().unwrap().entity, ids[0].0);
+    // Destroying the other entity runs its on_destroy without pausing on
+    // the breakpoint inside it.
+    let removed = s.destroy_now(ids[1]);
+    assert_eq!(removed, [ids[1]]);
+    assert!(s.is_debug_paused());
+    assert_eq!(s.debug_pause().unwrap().entity, ids[0].0);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[0], "n"), 1);
+    assert!(!s.state.world.contains(ids[1]));
+}
+
+#[test]
+fn pause_request_stops_at_the_next_line() {
+    let (sc, ids) = scene(1, "c.spk");
+    let mut s = sim(&sc, &[("c.spk", COUNTER)]);
+    s.frame(DT);
+    s.request_debug_pause();
+    s.frame(DT);
+    let p = s.debug_pause().unwrap();
+    assert_eq!(p.reason, "pause");
+    assert_eq!(p.frames[0].line, 4);
+    assert_eq!(int(&s, ids[0], "n"), 1);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[0], "n"), 2);
+}
+
+#[test]
+fn breakpoints_in_initializers_are_not_hit() {
+    let src = "fn seed() -> int {
+    return 7
+}
+var seeded: int = seed()
+export var n: int = 0
+fn on_start() {
+    n = seeded + 1
+}
+";
+    let (sc, ids) = scene(1, "i.spk");
+    let mut s = sim(&sc, &[("i.spk", src)]);
+    s.set_breakpoints("i.spk", &[2, 7]).unwrap();
+    s.start();
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    // The initializer ran to completion; `on_start` stopped.
+    assert!(s.is_debug_paused());
+    assert_eq!(s.debug_pause().unwrap().frames[0].line, 7);
+    assert_eq!(s.debug_watch(0, "seeded").unwrap().value, "7");
+    assert_eq!(int(&s, ids[0], "n"), 0);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[0], "n"), 8);
+}
+
+fn messages(s: &Simulation) -> Vec<String> {
+    s.state.log.entries().map(|e| e.message.clone()).collect()
+}
+
+fn translation(s: &Simulation, id: EntityId) -> Vec3 {
+    let snap = s.snapshot();
+    let rec = snap.entities.iter().find(|r| r.id == id).unwrap();
+    rec.transform.unwrap().translation
+}
+
+#[test]
+fn loading_a_scene_while_paused_abandons_the_paused_call() {
+    let a = "export var kind: str = \"a\"
+export var hits: int = 0
+fn on_update(dt: float) {
+    hits += 1
+    self.position = vec3(9, 9, 9)
+}
+";
+    let b = "export var kind: str = \"b\"
+export var hits: int = 0
+fn on_update(dt: float) {
+    hits += 1
+}
+";
+    let (scene_a, _) = scene(2, "a.spk");
+    let (scene_b, ids) = scene(2, "b.spk");
+    let mut s = sim(&scene_a, &[("a.spk", a), ("b.spk", b)]);
+    s.set_breakpoints("a.spk", &[5]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    s.load_scene(&scene_b).unwrap();
+    assert!(!s.is_debug_paused(), "the paused call belonged to scene A");
+    assert!(s.debug_pause().is_none());
+    assert!(
+        messages(&s).iter().any(|m| m.contains("abandoned")),
+        "{:?}",
+        messages(&s)
+    );
+    assert!(!s.debug_resume(Resume::Continue));
+    s.frame(DT);
+    for &id in &ids {
+        // Scene B's own instances run, once per frame, and nothing of the
+        // abandoned call leaked into them.
+        assert_eq!(
+            s.state.script_export(id, "kind"),
+            Some(Value::str("b")),
+            "entity {id}"
+        );
+        assert_eq!(int(&s, id, "hits"), 1, "entity {id}");
+        assert_ne!(translation(&s, id), Vec3::splat(9.0), "entity {id}");
+    }
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn destroying_the_paused_entity_runs_its_on_destroy_and_drops_the_call() {
+    let src = "export var n: int = 0
+export var after: int = 0
+export var got: int = 0
+fn on_update(dt: float) {
+    n += 1
+    after = n
+}
+fn on_destroy() {
+    world.find(\"E1\").send(n + 100)
+}
+fn on_message(v: int) {
+    got = v
+}
+";
+    let (sc, ids) = scene(2, "c.spk");
+    let mut s = sim(&sc, &[("c.spk", src)]);
+    s.set_breakpoints("c.spk", &[6]).unwrap();
+    s.frame(DT);
+    assert_eq!(s.debug_pause().unwrap().entity, ids[0].0);
+    s.destroy_now(ids[0]);
+    assert!(!s.is_debug_paused());
+    assert!(messages(&s).iter().any(|m| m.contains("abandoned")));
+    s.set_breakpoints("c.spk", &[]).unwrap();
+    // The rest of the paused frame runs with the next one.
+    s.frame(DT);
+    assert!(!s.state.world.contains(ids[0]));
+    // on_destroy ran on the instance as the call left it (n == 1).
+    assert_eq!(int(&s, ids[1], "got"), 101);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn exports_of_the_paused_instance_can_be_edited() {
+    let (sc, ids) = scene(1, "c.spk");
+    let mut s = sim(&sc, &[("c.spk", COUNTER)]);
+    s.set_breakpoints("c.spk", &[5]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert_eq!(int(&s, ids[0], "n"), 1);
+    s.state
+        .set_script_export(ids[0], "n", Value::Int(100))
+        .unwrap();
+    assert_eq!(int(&s, ids[0], "n"), 100);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[0], "after"), 200);
+}
+
+#[test]
+fn the_last_frame_stays_drawn_while_paused() {
+    let src = "export var n: int = 0
+fn on_update(dt: float) {
+    n += 1
+    ui.text(f\"n {n}\", vec2(10, 10), 16.0, vec3(1, 1, 1))
+    debug.line(vec3(0, 0, 0), vec3(1, 0, 0), vec3(1, 0, 0))
+}
+";
+    let (sc, _) = scene(1, "h.spk");
+    let mut s = sim(&sc, &[("h.spk", src)]);
+    s.frame(DT);
+    let hud = s.hud_commands().to_vec();
+    assert!(!hud.is_empty());
+    assert_eq!(s.debug_lines().len(), 1);
+    s.set_breakpoints("h.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    // The paused frame cleared its own lists; the previous frame's show.
+    assert!(s.state.ui.is_empty());
+    assert_eq!(s.hud_commands(), hud.as_slice());
+    assert_eq!(s.debug_lines().len(), 1);
+    s.set_breakpoints("h.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    assert!(!s.hud_commands().is_empty());
+    assert_ne!(s.hud_commands(), hud.as_slice(), "the new frame's text");
+}
+
+#[test]
+fn loaded_scene_is_logged_after_the_new_scene_started() {
+    let starter = "fn on_start() {
+    print(\"started b\")
+}
+";
+    let (scene_a, _) = scene(1, "c.spk");
+    let (scene_b, _) = scene(1, "s.spk");
+    let ron = scene_b.to_ron().unwrap();
+    let mut s = sim(
+        &scene_a,
+        &[
+            ("c.spk", COUNTER),
+            ("s.spk", starter),
+            ("b.scene.ron", &ron),
+        ],
+    );
+    s.frame(DT);
+    s.state.requested_scene = Some("b.scene.ron".into());
+    s.frame(DT);
+    let log = messages(&s);
+    let started = log.iter().position(|m| m.contains("started b"));
+    let loaded = log
+        .iter()
+        .position(|m| m.contains("loaded scene b.scene.ron"));
+    assert!(
+        started.is_some() && loaded.is_some() && started < loaded,
+        "{log:?}"
+    );
+}
+
+/// Particles advance when a frame finishes: while a script is paused in
+/// the middle of one they stay frozen, and continuing advances them by
+/// exactly that frame.
+#[test]
+fn particles_freeze_while_a_script_is_paused() {
+    let mut w = World::new();
+    let id = w.spawn_named("Emitter");
+    w.insert(id, Transform::default()).unwrap();
+    w.insert(
+        id,
+        ParticleEmitter {
+            rate: 200.0,
+            lifetime: FloatRange { min: 1.0, max: 1.0 },
+            seed: 7,
+            ..ParticleEmitter::default()
+        },
+    )
+    .unwrap();
+    w.insert(id, Script::new("c.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(&sc, &[("c.spk", COUNTER)]);
+    let id = s
+        .state
+        .world
+        .entities()
+        .into_iter()
+        .find(|&e| s.state.world.has::<ParticleEmitter>(e))
+        .unwrap();
+    let count = |s: &Simulation| particles::status(&s.state.world, id).1;
+    s.step_frames(10, DT);
+    let before = count(&s);
+    assert!(before > 0);
+
+    s.set_breakpoints("c.spk", &[6]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    for _ in 0..60 {
+        s.absorb_paused_input();
+        s.frame(DT);
+    }
+    assert_eq!(count(&s), before);
+
+    s.set_breakpoints("c.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    // 200 per second: three or four in one 1/60 s frame.
+    let after = count(&s);
+    assert!(
+        (before + 3..=before + 4).contains(&after),
+        "{before} -> {after}"
+    );
+}
+
+/// Hosts call `absorb_paused_input` every frame while the game does not
+/// run; a frame stopped in the debugger is only suspended, so the rest of
+/// it still sees the keys and text it was given.
+#[test]
+fn input_of_the_paused_frame_survives_absorbing() {
+    let src = "export var presses: int = 0
+export var typed: int = 0
+fn on_update(dt: float) {
+    let first = presses
+    if input.key_pressed(\"Space\") { presses += 1 }
+    if input.text() == \"a\" { typed += 1 }
+}
+";
+    let (sc, ids) = scene(1, "k.spk");
+    let mut s = sim(&sc, &[("k.spk", src)]);
+    s.frame(DT);
+    s.set_breakpoints("k.spk", &[4]).unwrap();
+    s.state.input.press_key(Key::Space);
+    s.state.input.push_text("a");
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    for _ in 0..3 {
+        s.absorb_paused_input();
+        s.frame(DT);
+    }
+    s.set_breakpoints("k.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[0], "presses"), 1);
+    assert_eq!(int(&s, ids[0], "typed"), 1);
+    // The edges were consumed by that frame.
+    s.frame(DT);
+    assert_eq!(int(&s, ids[0], "presses"), 1);
+    assert_eq!(int(&s, ids[0], "typed"), 1);
+}
+
+/// Messages to inactive entities are dropped by the resumable frame too,
+/// and an entity deactivated by an earlier `on_start` of the same pass
+/// starts only once it is active.
+#[test]
+fn the_debuggable_frame_skips_inactive_entities() {
+    let manager = "fn on_start() {
+    let t = world.find(\"E1\")
+    t.active = false
+    t.send(1)
+}
+";
+    let panel = "export var started: int = 0
+export var hits: int = 0
+fn on_start() {
+    started += 1
+}
+fn on_message(n: int) {
+    hits += n
+}
+";
+    let mut w = World::new();
+    let m = w.spawn_named("E0");
+    w.insert(m, Script::new("m.spk")).unwrap();
+    let p = w.spawn_named("E1");
+    w.insert(p, Script::new("p.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(&sc, &[("m.spk", manager), ("p.spk", panel)]);
+    s.set_debugging(true);
+    s.frame(DT);
+    s.frame(DT);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_eq!(int(&s, p, "started"), 0);
+    assert_eq!(int(&s, p, "hits"), 0);
+    assert_eq!(s.state.message_stats().dropped_inactive, 1);
+}

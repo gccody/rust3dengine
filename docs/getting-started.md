@@ -85,6 +85,17 @@ without restarting the game.
 If you make a mistake in a script, the line turns red with a wavy underline
 and the problem is listed below the code. Click it to jump there.
 
+To see what a script does while it runs, click a line number in the script
+editor (or press **F9** on a line): a red dot marks a breakpoint. Press
+**Play**; when the game reaches that line it stops, the line is highlighted
+and the **Debug** panel shows the call stack, the local variables and the
+script's variables. Step with **F10** (over), **F11** (into) and
+**Shift+F11** (out), continue with **F5**. Add expressions such as `score`
+or `items[i]` to the watch list, click a frame of the call stack to look at
+its caller, and use **Copy stack** to paste the stack into a bug report.
+Tick **Pause on errors** to stop at a script's runtime error instead of
+only logging it; errors in the console link to their line.
+
 ## 5. Add coins to collect
 
 1. **Create → Cylinder.** Rename it `Coin`. In **Transform**, set

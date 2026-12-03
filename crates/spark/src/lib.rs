@@ -55,6 +55,7 @@ mod builtins;
 mod bytecode;
 mod check;
 mod codegen;
+pub mod debug;
 pub mod diagnostic;
 mod host;
 mod instance;
@@ -73,6 +74,9 @@ mod vm;
 
 pub use builtins::{MAX_ARRAY_LEN, MAX_MAP_LEN, MAX_STRING_LEN};
 pub use bytecode::{ExportInfo, GlobalInfo, Module};
+pub use debug::{
+    BreakpointError, CallOutcome, Debugger, PauseReason, Resume, StackFrame, VarNode, Variable,
+};
 pub use diagnostic::{Diagnostic, Severity, render_all};
 pub use host::{HookDecl, HookId, HostFn, HostFnId, HostRegistry, RegistryError, StandardHooks};
 pub use instance::{Delivery, ExportError, Instance, MigrationReport};
