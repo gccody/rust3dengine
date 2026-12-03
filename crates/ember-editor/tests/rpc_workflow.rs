@@ -602,6 +602,21 @@ fn agent_organises_the_hierarchy_and_assets() {
                 .unwrap()
                 .contains(&json!("scripts/ai"))
         );
+        // The delete went to the project trash: undo brings the folder back.
+        call(&mut c, "history.undo", json!({}));
+        assert!(
+            call(&mut c, "asset.dirs", json!({}))["dirs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scripts/ai"))
+        );
+        call(&mut c, "history.redo", json!({}));
+        assert!(
+            !call(&mut c, "asset.dirs", json!({}))["dirs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scripts/ai"))
+        );
     });
 }
 

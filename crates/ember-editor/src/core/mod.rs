@@ -34,6 +34,7 @@ mod prefabs;
 mod preview;
 pub mod recovery;
 mod search;
+pub mod trash;
 mod usages;
 pub mod viewport;
 
@@ -259,6 +260,7 @@ impl EditorCore {
         };
         core.load_debug_settings();
         core.load_viewport_state();
+        core.purge_trash();
         let startup = core.manifest.startup_scene.clone();
         if core.assets.exists(&startup) {
             core.open_scene(&startup)?;
@@ -593,8 +595,8 @@ impl EditorCore {
         let Some((from, to)) = moved else {
             return Ok(());
         };
-        let (_, from_full) = self.checked_asset_path(&from)?;
-        let (_, to_full) = self.checked_asset_path(&to)?;
+        let (_, from_full) = self.step_full_path(&from)?;
+        let (_, to_full) = self.step_full_path(&to)?;
         if std::fs::symlink_metadata(&from_full).is_err() {
             self.log.warn(
                 "editor",
@@ -608,7 +610,7 @@ impl EditorCore {
             .and_then(|()| std::fs::rename(&from_full, &to_full))
             .map_err(|e| {
                 EditorError::Io(format!(
-                    "cannot {what} the rename: moving `{from}` to `{to}` failed ({e}); nothing was changed"
+                    "cannot {what}: moving `{from}` to `{to}` failed ({e}); nothing was changed"
                 ))
             })?;
         // A model's import settings go with it, as they are now.
@@ -622,13 +624,13 @@ impl EditorCore {
         let Some((from, to)) = moved else {
             return Ok(());
         };
-        let (_, from_full) = self.checked_asset_path(&from)?;
-        let (_, to_full) = self.checked_asset_path(&to)?;
+        let (_, from_full) = self.step_full_path(&from)?;
+        let (_, to_full) = self.step_full_path(&to)?;
         if std::fs::symlink_metadata(&from_full).is_ok()
             && std::fs::symlink_metadata(&to_full).is_ok()
         {
             return Err(EditorError::State(format!(
-                "cannot {what} the rename: `{from}` would move to `{to}`, but something else is there now; rename or move `{to}` first"
+                "cannot {what}: `{from}` would move to `{to}`, but something else is there now; rename or move `{to}` first"
             )));
         }
         Ok(())
@@ -671,7 +673,11 @@ impl EditorCore {
             );
         }
         if let Some((from, to)) = &step.moved {
-            self.after_move(from, to);
+            if step.trash {
+                self.after_trash_move(from, to);
+            } else {
+                self.after_move(from, to);
+            }
         }
         if let Some(doc) = step.doc.clone() {
             self.set_doc_state(doc);
@@ -1222,25 +1228,6 @@ impl EditorCore {
             changed.push(file);
         }
         changed
-    }
-
-    /// Deletes an asset file (or a folder and everything in it).
-    pub fn delete_asset(&mut self, path: &str) -> EditorResult<()> {
-        let (normalized, full) = self.checked_asset_path(path)?;
-        let meta = std::fs::symlink_metadata(&full)
-            .map_err(|_| invalid(format!("`{normalized}` does not exist")))?;
-        if meta.is_dir() {
-            std::fs::remove_dir_all(&full)
-        } else {
-            std::fs::remove_file(&full)
-        }
-        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))?;
-        if meta.is_file() && is_model_path(&normalized) {
-            // The model's import settings mean nothing without it.
-            remove_project_file(&self.assets, &import::settings_path(&normalized))?;
-        }
-        self.log.info("editor", format!("deleted {normalized}"));
-        Ok(())
     }
 
     /// Writes a text asset inside the project (creating directories).
