@@ -540,6 +540,9 @@ pub struct ViewInput<'a> {
     pub primary_down: bool,
     /// Snapping on (toolbar toggle or Ctrl).
     pub snap: bool,
+    /// The current press belongs to the view (false: it began on, or
+    /// closed, a popup above it, so it must not start a handle drag).
+    pub press_ok: bool,
 }
 
 /// Draws the selection's UI outlines, anchors and handles and runs handle drags. Returns
@@ -644,6 +647,7 @@ pub fn viewport_tools(
 
     // Start a drag.
     if ui.ui_tools.drag.is_none()
+        && input.press_ok
         && input.response.drag_started_by(egui::PointerButton::Primary)
         && !input.modifiers.alt
         && let (Some(r), Some(origin)) = (rect, input.press_origin.or(input.pointer))

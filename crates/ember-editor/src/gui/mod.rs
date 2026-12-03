@@ -11,19 +11,29 @@ pub mod completion;
 pub mod console;
 pub mod debugger;
 pub mod dialogs;
+pub mod doc_viewer;
 pub mod export_dialog;
+pub mod external_editor;
 pub mod field_hints;
 pub mod find;
+pub mod focus;
+#[cfg(test)]
+mod harness;
 pub mod hierarchy;
 pub mod icons;
+#[cfg(test)]
+mod input_tests;
 pub mod inspector;
 pub mod inspector_vfx;
+pub mod keymap;
+pub mod keymap_ui;
 pub mod launcher;
 pub mod layout;
 pub mod level_tools;
 pub mod nav_tools;
 pub mod palette;
 pub mod prefab_ui;
+pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
 pub mod script_editor;
@@ -148,7 +158,8 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
-fn prefs_path() -> Option<PathBuf> {
+/// The editor preferences file (`None` without a config directory).
+pub fn prefs_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("editor_prefs.json"))
 }
 
@@ -176,11 +187,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 fn save_prefs(prefs: &Prefs) {
     if let Some(p) = prefs_path()
-        && let Ok(text) = serde_json::to_string_pretty(prefs)
-        && let Err(e) = write_atomic(&p, text.as_bytes())
+        && let Err(e) = store_prefs(&p, prefs)
     {
         log::warn!("cannot save editor preferences to {}: {e}", p.display());
     }
+}
+
+/// Writes preferences to `path` atomically.
+pub fn store_prefs(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(prefs).map_err(std::io::Error::other)?;
+    write_atomic(path, text.as_bytes())
 }
 
 fn session_path(project: &Path) -> PathBuf {
@@ -808,6 +824,13 @@ impl App {
                 self.ui.prefs_dirty = false;
                 save_prefs(&self.ui.prefs);
             }
+        }
+        // Choices made on purpose (shortcuts, the external editor) are
+        // written right away rather than with the periodic save.
+        if self.ui.prefs_save_now {
+            self.ui.prefs_save_now = false;
+            self.ui.prefs_dirty = false;
+            save_prefs(&self.ui.prefs);
         }
         self.egui_ctx.set_zoom_factor(self.ui.prefs.ui_scale);
 

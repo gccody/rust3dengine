@@ -1,0 +1,946 @@
+//! The in-editor documentation viewer (Help menu).
+//!
+//! Help used to hand the Markdown file to the desktop's "open" command;
+//! when no application was registered for `.md` files (or the browser
+//! opened on another workspace) the user saw a status message and nothing
+//! else. The viewer shows the documentation inside the editor instead: a
+//! window rendering the Markdown (headings, paragraphs, lists, code,
+//! tables, links), with a section outline, back navigation between pages
+//! and an "Open in browser" button. Pages come from the `docs/` folder
+//! next to the editor when it exists (so edited docs show up), else from
+//! the copy built into the editor, so Help always works.
+
+use std::path::PathBuf;
+
+use egui::{RichText, Ui};
+
+use super::icons;
+use super::state::UiState;
+use super::theme::PALETTE;
+
+/// Documentation built into the editor: (path under `docs/`, text).
+const EMBEDDED: &[(&str, &str)] = &[
+    (
+        "getting-started.md",
+        include_str!("../../../../docs/getting-started.md"),
+    ),
+    (
+        "scripting-api.md",
+        include_str!("../../../../docs/scripting-api.md"),
+    ),
+    (
+        "spark/spec.md",
+        include_str!("../../../../docs/spark/spec.md"),
+    ),
+    (
+        "spark/coming-from-lua.md",
+        include_str!("../../../../docs/spark/coming-from-lua.md"),
+    ),
+    ("rpc.md", include_str!("../../../../docs/rpc.md")),
+    ("ui.md", include_str!("../../../../docs/ui.md")),
+    (
+        "navigation.md",
+        include_str!("../../../../docs/navigation.md"),
+    ),
+];
+
+/// Where the online copy of the documentation lives.
+const ONLINE: &str = "https://github.com/gccody/rust3dengine/blob/main/docs/";
+
+/// Largest documentation file read from disk.
+const MAX_DOC_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Help menu entries: (label, page).
+pub const HELP_PAGES: &[(&str, &str)] = &[
+    ("Getting Started tutorial", "getting-started.md"),
+    ("Scripting API reference", "scripting-api.md"),
+    ("Spark language reference", "spark/spec.md"),
+    ("Game UI guide", "ui.md"),
+    ("Editor automation (JSON-RPC)", "rpc.md"),
+];
+
+/// An inline piece of text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Span {
+    /// Plain text.
+    Text(String),
+    /// `**strong**`.
+    Bold(String),
+    /// `*emphasis*`.
+    Italic(String),
+    /// `` `code` ``.
+    Code(String),
+    /// `[text](target)`.
+    Link {
+        /// Shown text.
+        text: String,
+        /// Link target (page, `#anchor` or URL).
+        target: String,
+    },
+}
+
+/// A block of a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    /// `#` heading: level (1–6) and text.
+    Heading(u8, String),
+    /// A paragraph.
+    Paragraph(Vec<Span>),
+    /// A list item: nesting depth, number (ordered lists), text.
+    Item(usize, Option<String>, Vec<Span>),
+    /// A fenced code block.
+    Code(String),
+    /// A `>` quote.
+    Quote(Vec<Span>),
+    /// A table: rows of cells (the first row is the header).
+    Table(Vec<Vec<String>>),
+    /// `---`.
+    Rule,
+}
+
+/// Where a page was loaded from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocSource {
+    /// A file in a `docs/` folder.
+    File(PathBuf),
+    /// The copy built into the editor.
+    Embedded,
+}
+
+/// What a link points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// Another documentation page (path under `docs/`) and an optional
+    /// section anchor.
+    Page(String, Option<String>),
+    /// A section of the current page.
+    Anchor(String),
+    /// A web address or anything else the desktop opens.
+    External(String),
+}
+
+/// The open documentation window.
+#[derive(Clone, Debug)]
+pub struct DocViewer {
+    /// Page path under `docs/`.
+    pub page: String,
+    /// Where the page came from.
+    pub source: DocSource,
+    /// Parsed page.
+    pub blocks: Vec<Block>,
+    /// Pages to go back to.
+    pub history: Vec<String>,
+    /// Heading (block index) to scroll to on the next frame.
+    pub scroll_to: Option<usize>,
+    /// The page was just opened: scroll to the top.
+    pub reset_scroll: bool,
+}
+
+fn docs_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::current_exe()
+        .ok()
+        .map(|exe| {
+            exe.ancestors()
+                .skip(1)
+                .take(5)
+                .map(|d| d.join("docs"))
+                .filter(|d| d.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.dedup();
+    dirs
+}
+
+/// Normalises a page path (`docs/`-relative, no `..`, Markdown only).
+pub fn page_path(page: &str) -> Result<String, String> {
+    let p = ember_runtime::core::assets::normalize_path(page.trim_start_matches("./"))
+        .map_err(|e| format!("{page}: {e}"))?;
+    if !p.to_ascii_lowercase().ends_with(".md") {
+        return Err(format!("{page} is not a documentation page"));
+    }
+    Ok(p)
+}
+
+/// Loads a page: from a `docs/` folder next to the editor, else the
+/// built-in copy.
+pub fn load(page: &str) -> Result<(String, DocSource), String> {
+    let page = page_path(page)?;
+    for dir in docs_dirs() {
+        let file = dir.join(&page);
+        if let Ok(meta) = std::fs::metadata(&file)
+            && meta.is_file()
+            && meta.len() <= MAX_DOC_BYTES
+            && let Ok(text) = std::fs::read_to_string(&file)
+        {
+            return Ok((text, DocSource::File(file)));
+        }
+    }
+    EMBEDDED
+        .iter()
+        .find(|(p, _)| *p == page)
+        .map(|(_, t)| (t.to_string(), DocSource::Embedded))
+        .ok_or_else(|| {
+            format!(
+                "The documentation page docs/{page} was not found next to the editor; it is online at {ONLINE}{page}"
+            )
+        })
+}
+
+impl DocViewer {
+    /// Opens a page (`docs/`-relative path).
+    pub fn open(page: &str) -> Result<Self, String> {
+        let (text, source) = load(page)?;
+        Ok(Self {
+            page: page_path(page)?,
+            source,
+            blocks: parse(&text),
+            history: Vec::new(),
+            scroll_to: None,
+            reset_scroll: true,
+        })
+    }
+
+    /// The page's title (its first heading, else the file name).
+    pub fn title(&self) -> String {
+        self.blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Heading(_, t) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.page.clone())
+    }
+
+    /// Index of the heading with this anchor (`#section-name`).
+    pub fn find_anchor(&self, anchor: &str) -> Option<usize> {
+        let want = slug(anchor.trim_start_matches('#'));
+        self.blocks
+            .iter()
+            .position(|b| matches!(b, Block::Heading(_, t) if slug(t) == want))
+    }
+
+    /// Follows a link; returns an error message for pages that cannot be
+    /// shown (external targets are returned for the desktop to open).
+    pub fn follow(&mut self, target: &str) -> Result<Option<String>, String> {
+        match resolve_link(&self.page, target) {
+            LinkTarget::Anchor(a) => {
+                self.scroll_to = self.find_anchor(&a);
+                Ok(None)
+            }
+            LinkTarget::Page(page, anchor) => {
+                let mut next = DocViewer::open(&page)?;
+                next.history = std::mem::take(&mut self.history);
+                next.history.push(self.page.clone());
+                if let Some(a) = anchor {
+                    next.scroll_to = next.find_anchor(&a);
+                }
+                *self = next;
+                Ok(None)
+            }
+            LinkTarget::External(url) => Ok(Some(url)),
+        }
+    }
+
+    /// Goes back to the previous page.
+    pub fn back(&mut self) -> Result<(), String> {
+        let Some(prev) = self.history.pop() else {
+            return Ok(());
+        };
+        let mut next = DocViewer::open(&prev)?;
+        next.history = std::mem::take(&mut self.history);
+        *self = next;
+        Ok(())
+    }
+
+    /// Where "Open in browser" goes: the file, or the online page.
+    pub fn external_target(&self) -> String {
+        match &self.source {
+            DocSource::File(p) => p.display().to_string(),
+            DocSource::Embedded => format!("{ONLINE}{}", self.page),
+        }
+    }
+}
+
+/// Opens a page in the viewer (reporting in the status bar).
+pub fn open(ui: &mut UiState, page: &str) {
+    match DocViewer::open(page) {
+        Ok(v) => {
+            ui.status(format!("Opened {} in the documentation window", v.title()));
+            ui.doc_viewer = Some(v);
+            ui.focus.scope = None;
+        }
+        Err(e) => ui.error(e),
+    }
+}
+
+/// GitHub-style heading anchor: lower case, spaces to dashes, other
+/// punctuation dropped.
+pub fn slug(text: &str) -> String {
+    text.trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                Some(c)
+            } else if c == ' ' {
+                Some('-')
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Resolves a link found on page `current`.
+pub fn resolve_link(current: &str, target: &str) -> LinkTarget {
+    let target = target.trim();
+    if let Some(anchor) = target.strip_prefix('#') {
+        return LinkTarget::Anchor(anchor.to_string());
+    }
+    if target.contains("://") || target.starts_with("mailto:") {
+        return LinkTarget::External(target.to_string());
+    }
+    let (path, anchor) = match target.split_once('#') {
+        Some((p, a)) => (p, Some(a.to_string())),
+        None => (target, None),
+    };
+    // Relative to the current page's folder.
+    let base = current.rsplit_once('/').map_or("", |(d, _)| d);
+    let joined = if base.is_empty() {
+        path.to_string()
+    } else {
+        format!("{base}/{path}")
+    };
+    // Collapse `..` within docs/ (a link may climb out of a subfolder).
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return LinkTarget::External(format!("{ONLINE}{path}"));
+                }
+            }
+            p => parts.push(p),
+        }
+    }
+    let resolved = parts.join("/");
+    if resolved.to_ascii_lowercase().ends_with(".md") {
+        LinkTarget::Page(resolved, anchor)
+    } else {
+        // Source files and folders: the repository online.
+        LinkTarget::External(format!("{ONLINE}{resolved}"))
+    }
+}
+
+/// Parses the inline formatting of a line of text.
+pub fn parse_inline(text: &str) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    let mut plain = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let flush = |plain: &mut String, out: &mut Vec<Span>| {
+        if !plain.is_empty() {
+            out.push(Span::Text(std::mem::take(plain)));
+        }
+    };
+    let find = |from: usize, pat: &[char]| -> Option<usize> {
+        (from..chars.len().saturating_sub(pat.len() - 1)).find(|&j| chars[j..].starts_with(pat))
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() && "\\`*_[]()#!".contains(chars[i + 1]) {
+            plain.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '`'
+            && let Some(end) = find(i + 1, &['`'])
+        {
+            flush(&mut plain, &mut out);
+            out.push(Span::Code(chars[i + 1..end].iter().collect()));
+            i = end + 1;
+            continue;
+        }
+        if c == '*'
+            && chars.get(i + 1) == Some(&'*')
+            && let Some(end) = find(i + 2, &['*', '*'])
+            && end > i + 2
+        {
+            flush(&mut plain, &mut out);
+            out.push(Span::Bold(chars[i + 2..end].iter().collect()));
+            i = end + 2;
+            continue;
+        }
+        if c == '*'
+            && chars.get(i + 1).is_some_and(|n| !n.is_whitespace())
+            && let Some(end) = find(i + 1, &['*'])
+            && end > i + 1
+        {
+            flush(&mut plain, &mut out);
+            out.push(Span::Italic(chars[i + 1..end].iter().collect()));
+            i = end + 1;
+            continue;
+        }
+        if c == '['
+            && let Some(close) = find(i + 1, &[']', '('])
+            && let Some(end) = find(close + 2, &[')'])
+        {
+            flush(&mut plain, &mut out);
+            out.push(Span::Link {
+                text: chars[i + 1..close].iter().collect(),
+                target: chars[close + 2..end].iter().collect(),
+            });
+            i = end + 1;
+            continue;
+        }
+        plain.push(c);
+        i += 1;
+    }
+    flush(&mut plain, &mut out);
+    out
+}
+
+fn list_marker(line: &str) -> Option<(usize, Option<String>, &str)> {
+    let indent = line.len() - line.trim_start().len();
+    let t = line.trim_start();
+    for m in ["* ", "- ", "+ "] {
+        if let Some(rest) = t.strip_prefix(m) {
+            return Some((indent / 2, None, rest));
+        }
+    }
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty()
+        && digits.len() <= 4
+        && let Some(rest) = t[digits.len()..].strip_prefix(". ")
+    {
+        return Some((indent / 2, Some(digits), rest));
+    }
+    None
+}
+
+fn table_cells(line: &str) -> Vec<String> {
+    let t = line.trim().trim_start_matches('|').trim_end_matches('|');
+    t.split('|').map(|c| c.trim().replace('`', "")).collect()
+}
+
+/// Parses a Markdown page into blocks (the subset the documentation uses).
+pub fn parse(md: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut para: Vec<String> = Vec::new();
+    // Current list item: (depth, number, text).
+    let mut item: Option<(usize, Option<String>, String)> = None;
+    let mut quote: Vec<String> = Vec::new();
+    let mut table: Vec<Vec<String>> = Vec::new();
+    let mut code: Option<String> = None;
+    fn flush(
+        out: &mut Vec<Block>,
+        para: &mut Vec<String>,
+        item: &mut Option<(usize, Option<String>, String)>,
+        quote: &mut Vec<String>,
+        table: &mut Vec<Vec<String>>,
+    ) {
+        if !para.is_empty() {
+            out.push(Block::Paragraph(parse_inline(&para.join(" "))));
+            para.clear();
+        }
+        if let Some((d, n, t)) = item.take() {
+            out.push(Block::Item(d, n, parse_inline(&t)));
+        }
+        if !quote.is_empty() {
+            out.push(Block::Quote(parse_inline(&quote.join(" "))));
+            quote.clear();
+        }
+        if !table.is_empty() {
+            out.push(Block::Table(std::mem::take(table)));
+        }
+    }
+    for line in md.lines() {
+        if let Some(buf) = &mut code {
+            if line.trim_start().starts_with("```") {
+                out.push(Block::Code(std::mem::take(buf).trim_end().to_string()));
+                code = None;
+            } else {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+            continue;
+        }
+        let t = line.trim();
+        if t.starts_with("```") {
+            flush(&mut out, &mut para, &mut item, &mut quote, &mut table);
+            code = Some(String::new());
+            continue;
+        }
+        if t.is_empty() {
+            flush(&mut out, &mut para, &mut item, &mut quote, &mut table);
+            continue;
+        }
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+            flush(&mut out, &mut para, &mut item, &mut quote, &mut table);
+            out.push(Block::Heading(hashes as u8, t[hashes..].trim().to_string()));
+            continue;
+        }
+        if t.len() >= 3 && (t.chars().all(|c| c == '-') || t.chars().all(|c| c == '*')) {
+            flush(&mut out, &mut para, &mut item, &mut quote, &mut table);
+            out.push(Block::Rule);
+            continue;
+        }
+        if t.starts_with('|') {
+            if table.is_empty() {
+                flush(&mut out, &mut para, &mut item, &mut quote, &mut table);
+            }
+            let cells = table_cells(t);
+            let separator = cells
+                .iter()
+                .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'));
+            if !separator {
+                table.push(cells);
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix('>') {
+            if quote.is_empty() {
+                flush(&mut out, &mut para, &mut item, &mut quote, &mut table);
+            }
+            quote.push(rest.trim().to_string());
+            continue;
+        }
+        if let Some((depth, num, rest)) = list_marker(line) {
+            flush(&mut out, &mut para, &mut item, &mut quote, &mut table);
+            item = Some((depth, num, rest.trim().to_string()));
+            continue;
+        }
+        if let Some((_, _, text)) = &mut item {
+            // A continuation line of the item.
+            text.push(' ');
+            text.push_str(t);
+            continue;
+        }
+        para.push(t.to_string());
+    }
+    if let Some(buf) = code {
+        out.push(Block::Code(buf.trim_end().to_string()));
+    }
+    flush(&mut out, &mut para, &mut item, &mut quote, &mut table);
+    out
+}
+
+fn plain_text(spans: &[Span]) -> String {
+    spans
+        .iter()
+        .map(|s| match s {
+            Span::Text(t) | Span::Bold(t) | Span::Italic(t) | Span::Code(t) => t.as_str(),
+            Span::Link { text, .. } => text.as_str(),
+        })
+        .collect()
+}
+
+/// Draws inline spans; returns the target of a clicked link.
+fn spans_ui(u: &mut Ui, spans: &[Span]) -> Option<String> {
+    let mut clicked = None;
+    u.horizontal_wrapped(|u| {
+        u.spacing_mut().item_spacing.x = 0.0;
+        for s in spans {
+            match s {
+                Span::Text(t) => {
+                    u.label(t);
+                }
+                Span::Bold(t) => {
+                    u.label(RichText::new(t).strong());
+                }
+                Span::Italic(t) => {
+                    u.label(RichText::new(t).italics());
+                }
+                Span::Code(t) => {
+                    u.label(
+                        RichText::new(t)
+                            .monospace()
+                            .color(PALETTE.accent)
+                            .background_color(PALETTE.bg_deep),
+                    );
+                }
+                Span::Link { text, target } => {
+                    if u.link(text).on_hover_text(target).clicked() {
+                        clicked = Some(target.clone());
+                    }
+                }
+            }
+        }
+    });
+    clicked
+}
+
+/// Draws the documentation window (when open).
+pub fn show(ctx: &egui::Context, ui: &mut UiState) {
+    let Some(mut viewer) = ui.doc_viewer.take() else {
+        return;
+    };
+    let mut open = true;
+    let mut follow: Option<String> = None;
+    let mut back = false;
+    let mut browser_error: Option<String> = None;
+    let screen = ctx.content_rect();
+    egui::Window::new(format!("{}  Documentation", icons::BOOK_OPEN))
+        .id(egui::Id::unique("doc_viewer"))
+        .open(&mut open)
+        .default_size(egui::vec2(
+            (screen.width() * 0.6).clamp(360.0, 860.0),
+            (screen.height() * 0.75).clamp(300.0, 900.0),
+        ))
+        .default_pos(screen.center() - egui::vec2(screen.width() * 0.3, screen.height() * 0.37))
+        .collapsible(false)
+        .resizable(true)
+        .show(ctx, |u| {
+            u.horizontal_wrapped(|u| {
+                if u.add_enabled(
+                    !viewer.history.is_empty(),
+                    egui::Button::new(icons::ARROW_LEFT),
+                )
+                .on_hover_text("Back")
+                .clicked()
+                {
+                    back = true;
+                }
+                u.label(RichText::new(viewer.title()).strong());
+                u.label(
+                    RichText::new(&viewer.page)
+                        .small()
+                        .color(PALETTE.text_faint),
+                );
+            });
+            u.horizontal_wrapped(|u| {
+                let headings: Vec<(usize, u8, String)> = viewer
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| match b {
+                        Block::Heading(l, t) if *l <= 3 => Some((i, *l, t.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                egui::ComboBox::from_id_salt("doc_outline")
+                    .selected_text(format!("{}  Sections", icons::LIST))
+                    .height(400.0)
+                    .show_ui(u, |u| {
+                        for (i, level, text) in &headings {
+                            let indent = "    ".repeat(usize::from(level.saturating_sub(1)));
+                            if u.selectable_label(false, format!("{indent}{text}"))
+                                .clicked()
+                            {
+                                viewer.scroll_to = Some(*i);
+                            }
+                        }
+                    });
+                let target = viewer.external_target();
+                if u.button(format!("{}  Open in browser", icons::ARROW_SQUARE_OUT))
+                    .on_hover_text(&target)
+                    .clicked()
+                    && let Err(e) = super::commands::open_external(&target)
+                {
+                    // No browser: the path goes to the clipboard and the
+                    // message says where the page is.
+                    u.ctx().copy_text(target.clone());
+                    browser_error = Some(format!("{e}. The address was copied: {target}"));
+                }
+                if u.button(format!("{}  Copy path", icons::COPY))
+                    .on_hover_text(&target)
+                    .clicked()
+                {
+                    u.ctx().copy_text(target.clone());
+                }
+                let from = match &viewer.source {
+                    DocSource::File(p) => p.display().to_string(),
+                    DocSource::Embedded => "built into the editor".to_string(),
+                };
+                u.label(RichText::new(from).small().color(PALETTE.text_faint));
+            });
+            u.separator();
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(("doc_scroll", viewer.page.as_str()))
+                .auto_shrink([false, false]);
+            if viewer.reset_scroll {
+                scroll = scroll.vertical_scroll_offset(0.0);
+                viewer.reset_scroll = false;
+            }
+            let scroll_to = viewer.scroll_to.take();
+            scroll.show(u, |u| {
+                u.set_max_width(u.available_width().min(820.0));
+                for (i, block) in viewer.blocks.iter().enumerate() {
+                    if let Some(t) = block_ui(u, block, scroll_to == Some(i)) {
+                        follow = Some(t);
+                    }
+                }
+            });
+        });
+    if let Some(e) = browser_error {
+        ui.error(e);
+    }
+    if back && let Err(e) = viewer.back() {
+        ui.error(e);
+    }
+    if let Some(target) = follow {
+        match viewer.follow(&target) {
+            Ok(Some(url)) => {
+                if let Err(e) = super::commands::open_external(&url) {
+                    ui.error(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => ui.error(e),
+        }
+    }
+    if open {
+        ui.doc_viewer = Some(viewer);
+    }
+}
+
+fn block_ui(u: &mut Ui, block: &Block, scroll_here: bool) -> Option<String> {
+    match block {
+        Block::Heading(level, text) => {
+            u.add_space(if *level <= 2 { 10.0 } else { 6.0 });
+            let size = match level {
+                1 => 24.0,
+                2 => 19.0,
+                3 => 16.0,
+                _ => 14.0,
+            };
+            let r = u.label(RichText::new(text).size(size).strong().color(PALETTE.text));
+            if scroll_here {
+                r.scroll_to_me(Some(egui::Align::TOP));
+            }
+            if *level <= 2 {
+                u.separator();
+            }
+            None
+        }
+        Block::Paragraph(spans) => {
+            let r = spans_ui(u, spans);
+            u.add_space(6.0);
+            r
+        }
+        Block::Item(depth, number, spans) => {
+            let mut r = None;
+            u.horizontal(|u| {
+                u.add_space(12.0 + 16.0 * *depth as f32);
+                let bullet = number.as_ref().map_or("•".to_string(), |n| format!("{n}."));
+                u.label(RichText::new(bullet).color(PALETTE.text_dim));
+                u.vertical(|u| r = spans_ui(u, spans));
+            });
+            r
+        }
+        Block::Code(code) => {
+            egui::Frame::new()
+                .fill(PALETTE.bg_deep)
+                .corner_radius(4)
+                .inner_margin(egui::Margin::same(8))
+                .show(u, |u| {
+                    u.set_width(u.available_width());
+                    u.add(egui::Label::new(RichText::new(code).monospace().size(12.5)).wrap());
+                });
+            u.add_space(6.0);
+            None
+        }
+        Block::Quote(spans) => {
+            let mut r = None;
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0, PALETTE.border))
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(u, |u| r = spans_ui(u, spans));
+            u.add_space(6.0);
+            r
+        }
+        Block::Table(rows) => {
+            let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+            let width = u.available_width();
+            egui::Grid::new(u.next_auto_id())
+                .striped(true)
+                .num_columns(cols)
+                .spacing([14.0, 4.0])
+                .max_col_width((width / cols.max(1) as f32).max(80.0))
+                .show(u, |u| {
+                    for (r, row) in rows.iter().enumerate() {
+                        for cell in row {
+                            let text = plain_text(&parse_inline(cell));
+                            let t = if r == 0 {
+                                RichText::new(text).strong()
+                            } else {
+                                RichText::new(text)
+                            };
+                            u.add(egui::Label::new(t).wrap());
+                        }
+                        u.end_row();
+                    }
+                });
+            u.add_space(6.0);
+            None
+        }
+        Block::Rule => {
+            u.separator();
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_formatting() {
+        assert_eq!(
+            parse_inline("Press **Play** (or `Ctrl+P`), see [the API](scripting-api.md) *now*"),
+            vec![
+                Span::Text("Press ".into()),
+                Span::Bold("Play".into()),
+                Span::Text(" (or ".into()),
+                Span::Code("Ctrl+P".into()),
+                Span::Text("), see ".into()),
+                Span::Link {
+                    text: "the API".into(),
+                    target: "scripting-api.md".into()
+                },
+                Span::Text(" ".into()),
+                Span::Italic("now".into()),
+            ]
+        );
+        // Unclosed markers and lone stars stay text.
+        assert_eq!(
+            parse_inline("a * b `c"),
+            vec![Span::Text("a * b `c".into())]
+        );
+        assert_eq!(parse_inline(r"\*not\*"), vec![Span::Text("*not*".into())]);
+        assert_eq!(parse_inline(""), Vec::<Span>::new());
+        assert_eq!(parse_inline("[x]"), vec![Span::Text("[x]".into())]);
+    }
+
+    #[test]
+    fn blocks() {
+        let md = "# Title\n\nSome *text*\ncontinues.\n\n* one\n  more\n  * nested\n1. first\n\n```sh\nls -la\n\n# not a heading\n```\n> quoted\n\n| A | B |\n|---|:-:|\n| `x` | y |\n\n---\n";
+        let b = parse(md);
+        assert_eq!(b[0], Block::Heading(1, "Title".into()));
+        assert_eq!(
+            b[1],
+            Block::Paragraph(vec![
+                Span::Text("Some ".into()),
+                Span::Italic("text".into()),
+                Span::Text(" continues.".into())
+            ])
+        );
+        assert_eq!(
+            b[2],
+            Block::Item(0, None, vec![Span::Text("one more".into())])
+        );
+        assert_eq!(
+            b[3],
+            Block::Item(1, None, vec![Span::Text("nested".into())])
+        );
+        assert_eq!(
+            b[4],
+            Block::Item(0, Some("1".into()), vec![Span::Text("first".into())])
+        );
+        assert_eq!(b[5], Block::Code("ls -la\n\n# not a heading".into()));
+        assert_eq!(b[6], Block::Quote(vec![Span::Text("quoted".into())]));
+        assert_eq!(
+            b[7],
+            Block::Table(vec![
+                vec!["A".to_string(), "B".to_string()],
+                vec!["x".to_string(), "y".to_string()]
+            ])
+        );
+        assert_eq!(b[8], Block::Rule);
+        assert_eq!(b.len(), 9);
+        // An unterminated fence keeps its code.
+        assert_eq!(parse("```\ncode"), vec![Block::Code("code".into())]);
+    }
+
+    #[test]
+    fn links_resolve_between_pages() {
+        assert_eq!(
+            resolve_link("getting-started.md", "spark/coming-from-lua.md"),
+            LinkTarget::Page("spark/coming-from-lua.md".into(), None)
+        );
+        assert_eq!(
+            resolve_link("spark/spec.md", "../ui.md#text"),
+            LinkTarget::Page("ui.md".into(), Some("text".into()))
+        );
+        assert_eq!(
+            resolve_link("ui.md", "#layout"),
+            LinkTarget::Anchor("layout".into())
+        );
+        assert_eq!(
+            resolve_link("ui.md", "https://example.com/x"),
+            LinkTarget::External("https://example.com/x".into())
+        );
+        assert!(matches!(
+            resolve_link("ui.md", "../crates/x.rs"),
+            LinkTarget::External(_)
+        ));
+        assert!(matches!(
+            resolve_link("ui.md", "../../etc/passwd.md"),
+            LinkTarget::External(_)
+        ));
+        assert_eq!(slug("2. Find your way around"), "2-find-your-way-around");
+    }
+
+    #[test]
+    fn every_help_page_opens_and_links_work() {
+        for (_, page) in HELP_PAGES {
+            let v = DocViewer::open(page).unwrap();
+            assert!(!v.blocks.is_empty(), "{page}");
+            assert!(!v.title().is_empty());
+        }
+        let mut v = DocViewer::open("getting-started.md").unwrap();
+        assert!(v.title().starts_with("Getting started"));
+        assert!(v.find_anchor("#9-save-and-share").is_some());
+        assert_eq!(v.follow("spark/coming-from-lua.md"), Ok(None));
+        assert_eq!(v.page, "spark/coming-from-lua.md");
+        assert_eq!(v.history, vec!["getting-started.md".to_string()]);
+        v.back().unwrap();
+        assert_eq!(v.page, "getting-started.md");
+        assert!(v.history.is_empty());
+        assert_eq!(
+            v.follow("https://example.com"),
+            Ok(Some("https://example.com".into()))
+        );
+        assert!(v.follow("missing-page.md").is_err());
+        assert_eq!(v.page, "getting-started.md", "a failed link keeps the page");
+        assert!(DocViewer::open("../secrets.md").is_err());
+        assert!(DocViewer::open("getting-started.txt").is_err());
+    }
+
+    #[test]
+    fn help_opens_a_visible_window() {
+        let mut ui = UiState::default();
+        open(&mut ui, "getting-started.md");
+        assert!(ui.doc_viewer.is_some());
+        let (msg, err, _) = ui.status.clone().unwrap();
+        assert!(!err && msg.contains("Getting started"), "{msg}");
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1366.0, 768.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |root| show(root.ctx(), &mut ui));
+            out.textures_delta.clear();
+        }
+        assert!(ui.doc_viewer.is_some(), "stays open");
+        let shown = ctx.memory(|m| {
+            m.areas().visible_last_frame(&egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("doc_viewer"),
+            ))
+        });
+        assert!(shown, "the window is on screen");
+        let mut ui2 = UiState::default();
+        open(&mut ui2, "no-such-page.md");
+        assert!(ui2.doc_viewer.is_none());
+        assert!(ui2.status.unwrap().1, "an error explains it");
+    }
+}

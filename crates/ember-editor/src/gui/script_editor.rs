@@ -354,6 +354,17 @@ pub fn dirty_scripts(ui: &UiState) -> Vec<String> {
         .collect()
 }
 
+/// Closes a script tab like its close button does (Ctrl+W): a document
+/// with unsaved edits asks first, a clean one closes now.
+pub fn request_close(ui: &mut UiState, path: &str) {
+    if ui.scripts.get(path).is_some_and(|d| d.dirty()) {
+        ui.dialog = Some(super::state::Dialog::CloseScript(path.to_string()));
+        return;
+    }
+    // The document is dropped with the tab (`UiState::apply_tab_requests`).
+    ui.tab_close_requests.push(Tab::Script(path.to_string()));
+}
+
 /// Toggles `// ` line comments on the lines touched by the char range
 /// `a..b`: comments them all unless they already all are. Returns the new
 /// text and the adjusted range.
@@ -484,12 +495,32 @@ pub fn post_edit(before: &str, text: &mut String, cursor: usize) -> usize {
     cursor
 }
 
-/// Does a key accept the highlighted completion? Tab always does; Enter
-/// only reaches here after the user navigated the list (see
-/// `ScriptDoc::completion_nav`), so typing a word and pressing Enter never
-/// replaces it with a suggestion.
-pub fn completion_accepts(enter_after_navigation: bool, tab: bool) -> bool {
-    enter_after_navigation || tab
+/// Does Enter accept the highlighted completion (`label`) rather than
+/// insert a newline? Two groups of users want opposite things: people from
+/// VS Code or Rider type a few letters and press Enter to take the
+/// suggestion, while others finish a word and press Enter for a new line.
+/// The rule serves both:
+///
+/// * after picking an item with the arrow keys, Enter accepts it;
+/// * Enter accepts when the typed `partial` is a strict prefix of the
+///   item's name (case-insensitive), so there is something left to
+///   complete;
+/// * Enter is a newline when the word is already complete (equal to the
+///   item), when nothing was typed (a list that popped up after `.` or
+///   Ctrl+Space), or when the item only matched loosely (not a prefix).
+///
+/// Tab always accepts.
+pub fn enter_accepts(partial: &str, label: &str, navigated: bool) -> bool {
+    if navigated {
+        return true;
+    }
+    let name: String = label
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    !partial.is_empty()
+        && partial.chars().count() < name.chars().count()
+        && name.to_lowercase().starts_with(&partial.to_lowercase())
 }
 
 /// Draws one script tab.
@@ -519,7 +550,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             }
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                 if widgets::icon_text_button(u, icons::FLOPPY_DISK, "Save")
-                    .on_hover_text("Save and compile (Ctrl+S)")
+                    .on_hover_text(super::commands::Command::Save.tip(u.ctx(), "Save and compile"))
                     .clicked()
                 {
                     do_save = true;
@@ -527,7 +558,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 if widgets::icon_button(
                     u,
                     icons::MAGNIFYING_GLASS,
-                    "Find (Ctrl+F) · Replace (Ctrl+H)",
+                    &format!(
+                        "{} · {}",
+                        super::commands::Command::Find.tip(u.ctx(), "Find"),
+                        super::commands::Command::Replace.tip(u.ctx(), "Replace")
+                    ),
                 )
                 .clicked()
                 {
@@ -690,14 +725,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         }
         if let Some((items, index)) = &mut doc.completion {
             let n = items.len();
-            let navigated = doc.completion_nav;
+            let partial = cursor_state
+                .map(|c| super::completion::word_at(&doc.text, c.2).2)
+                .unwrap_or_default();
+            let enter_ok = items
+                .get(*index)
+                .is_some_and(|it| enter_accepts(&partial, &it.label, doc.completion_nav));
             let (down, up, enter, tab, esc) = u.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    // Enter only belongs to the list once the user picked an
-                    // item with the arrows; otherwise it stays a newline.
-                    navigated && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    // Enter belongs to the list only when it completes
+                    // something (see `enter_accepts`); otherwise it stays a
+                    // newline.
+                    enter_ok && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 )
@@ -712,7 +753,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             if up && n > 0 {
                 *index = (*index + n - 1) % n;
             }
-            if completion_accepts(enter, tab) && n > 0 {
+            if (enter || tab) && n > 0 {
                 accept = items.get(*index).cloned();
             }
             if esc || enter || tab || typed_enter {
@@ -1312,9 +1353,9 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) ->
                         close = true;
                     }
                     let tip = if st.show_replace {
-                        "Hide replace"
+                        "Hide replace".to_owned()
                     } else {
-                        "Replace (Ctrl+H)"
+                        super::commands::Command::Replace.tip(u.ctx(), "Replace")
                     };
                     if u.add(
                         egui::Button::new(RichText::new(icons::PENCIL_SIMPLE))
@@ -1484,13 +1525,21 @@ mod tests {
     }
 
     #[test]
-    fn enter_is_a_newline_unless_the_list_was_navigated() {
-        assert!(completion_accepts(false, true), "Tab accepts");
-        assert!(
-            completion_accepts(true, false),
-            "Enter after arrows accepts"
-        );
-        assert!(!completion_accepts(false, false));
+    fn enter_accepts_only_when_it_completes_something() {
+        // A typed partial that is a strict prefix: accept (VS Code habit).
+        assert!(enter_accepts("pri", "print", false));
+        assert!(enter_accepts("Vec", "vec3", false), "case-insensitive");
+        assert!(enter_accepts("set_p", "set_position(x, y, z)", false));
+        // The word is complete: newline.
+        assert!(!enter_accepts("print", "print", false));
+        assert!(!enter_accepts("speed", "speed", false));
+        // The list appeared without typing (after `.` or Ctrl+Space).
+        assert!(!enter_accepts("", "position", false));
+        // A loose match is not completed by Enter.
+        assert!(!enter_accepts("pos", "set_position", false));
+        // Picking with the arrows always accepts.
+        assert!(enter_accepts("", "position", true));
+        assert!(enter_accepts("print", "print", true));
         // A fresh list starts un-navigated.
         assert!(!ScriptDoc::default().completion_nav);
     }

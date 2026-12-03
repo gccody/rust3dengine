@@ -260,6 +260,10 @@ pub struct Prefs {
     pub export_target: Option<String>,
     /// Player executables chosen in the export dialog, by target name.
     pub export_players: BTreeMap<String, PathBuf>,
+    /// Keyboard shortcuts: preset and the user's remapped commands.
+    pub keymap: super::keymap::KeymapPrefs,
+    /// Opening scripts in an external code editor.
+    pub external_editor: super::external_editor::ExternalEditorPrefs,
 }
 
 impl Default for Prefs {
@@ -278,6 +282,8 @@ impl Default for Prefs {
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),
+            keymap: Default::default(),
+            external_editor: Default::default(),
         }
     }
 }
@@ -300,6 +306,8 @@ impl Prefs {
         }
         self.export_players
             .retain(|name, path| known(name) && !path.as_os_str().is_empty());
+        self.keymap.sanitize();
+        self.external_editor.sanitize();
     }
 
     /// Records a project as most recently used.
@@ -444,6 +452,8 @@ pub struct UiState {
     pub prefs: Prefs,
     /// Preferences changed since the last save.
     pub prefs_dirty: bool,
+    /// Preferences changed in a way that should be saved at once.
+    pub prefs_save_now: bool,
     /// Command palette (Ctrl+P) state.
     pub palette: Option<PaletteState>,
     /// Smoothed frame time in milliseconds (viewport statistics).
@@ -481,6 +491,14 @@ pub struct UiState {
     pub level: super::level_tools::LevelToolState,
     /// Search panel (find in files, usages).
     pub search: super::search_panel::SearchPanelState,
+    /// Which panel owns the keyboard.
+    pub focus: super::focus::FocusState,
+    /// The effective keymap of the preferences.
+    pub keymap: super::keymap::KeymapCache,
+    /// The shortcut editor's state (key capture, pending conflict).
+    pub keymap_edit: super::keymap_ui::KeymapEditState,
+    /// The documentation viewer window, when open.
+    pub doc_viewer: Option<super::doc_viewer::DocViewer>,
 }
 
 /// Console filters.
@@ -554,8 +572,6 @@ pub struct HierarchyState {
     pub reveal: bool,
     /// Collapsed entities (everything else is expanded).
     pub collapsed: std::collections::HashSet<EntityId>,
-    /// The hierarchy has keyboard focus (last clicked panel).
-    pub focused: bool,
     /// Entities being dragged.
     pub dragging: Option<Vec<EntityId>>,
 }
@@ -601,6 +617,7 @@ impl Default for UiState {
             marquee: None,
             prefs: Prefs::default(),
             prefs_dirty: false,
+            prefs_save_now: false,
             palette: None,
             frame_ms: 0.0,
             dragging_asset: None,
@@ -619,6 +636,10 @@ impl Default for UiState {
             nav_tools: Default::default(),
             level: Default::default(),
             search: Default::default(),
+            focus: Default::default(),
+            keymap: Default::default(),
+            keymap_edit: Default::default(),
+            doc_viewer: None,
         }
     }
 }
@@ -694,6 +715,13 @@ impl UiState {
     /// Applies deferred tab requests.
     pub fn apply_tab_requests(&mut self) {
         for t in std::mem::take(&mut self.tab_close_requests) {
+            // A closed script forgets its document, and a tab drawn once
+            // more before the close (which reloads a missing document and
+            // asks to open itself again) stays closed.
+            if let Tab::Script(p) = &t {
+                self.scripts.remove(p);
+            }
+            self.tab_requests.retain(|r| *r != t);
             let path = self
                 .dock
                 .iter_all_tabs()
@@ -709,6 +737,8 @@ impl UiState {
     }
 
     fn focus_tab_now(&mut self, tab: Tab) {
+        // A panel brought forward on purpose also gets the keyboard.
+        self.focus.scope = Some(tab.clone());
         let found = self
             .dock
             .iter_all_tabs()

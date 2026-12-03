@@ -1,0 +1,345 @@
+//! End-to-end input routing tests: the whole editor layout runs with real
+//! egui events (see [`super::harness`]), so these catch bugs that only show
+//! up between panels — a near-miss click in the inspector handing scene
+//! keys to Select All, a popup click falling through to the viewport, a
+//! remapped key the menus do not show.
+
+use egui::{Key, Modifiers, PointerButton, Pos2};
+use ember_runtime::core::input::MouseButton;
+
+use super::commands::Command;
+use super::harness::Harness;
+use super::keymap::parse_binding;
+use super::state::Tab;
+
+/// A point in the empty lower part of a panel (no widget there).
+fn empty_spot(h: &Harness, tab: &Tab) -> Pos2 {
+    let r = h.panel(tab);
+    Pos2::new(r.center().x, r.max.y - 12.0)
+}
+
+fn status(h: &Harness) -> String {
+    h.ui.status
+        .as_ref()
+        .map(|s| s.0.clone())
+        .unwrap_or_default()
+}
+
+fn entity_count(h: &Harness) -> usize {
+    h.core.active_world().entities().len()
+}
+
+fn harness_with_entities() -> Harness {
+    let mut h = Harness::new();
+    for name in ["Alpha", "Beta", "Gamma"] {
+        h.core.create_entity(name, None, None).unwrap();
+    }
+    let first = h.core.active_world().entities()[0];
+    h.core.selection.set(Some(first));
+    h.idle();
+    h.idle();
+    h
+}
+
+#[test]
+fn near_miss_in_the_inspector_keeps_scene_keys_away() {
+    let mut h = harness_with_entities();
+    let before = entity_count(&h);
+    let mode = h.ui.gizmo_mode;
+    // A click on the inspector's empty space: no widget takes it.
+    let spot = empty_spot(&h, &Tab::Inspector);
+    h.click(spot);
+    assert_eq!(h.ui.focus.scope, Some(Tab::Inspector));
+    assert!(h.ctx.memory(|m| m.focused()).is_none(), "no widget focused");
+    h.key(Key::A, Modifiers::COMMAND);
+    assert_eq!(h.core.selection.len(), 1, "Ctrl+A did not select all");
+    // The refusal explains where the shortcut works.
+    assert!(
+        status(&h).contains("Scene view or the Hierarchy"),
+        "{}",
+        status(&h)
+    );
+    // Typing on: no viewport tool switches, nothing is deleted.
+    h.key(Key::R, Modifiers::NONE);
+    h.key(Key::Delete, Modifiers::NONE);
+    h.key(Key::D, Modifiers::COMMAND);
+    assert_eq!(h.ui.gizmo_mode, mode);
+    assert_eq!(entity_count(&h), before);
+
+    // The hierarchy (even its empty space) owns the keyboard after a click.
+    let spot = empty_spot(&h, &Tab::Hierarchy);
+    h.click(spot);
+    assert_eq!(h.ui.focus.scope, Some(Tab::Hierarchy));
+    h.key(Key::A, Modifiers::COMMAND);
+    assert_eq!(
+        h.core.selection.len(),
+        before,
+        "Select All from the hierarchy"
+    );
+    // The select-all multi-edit is signalled in the inspector.
+    h.idle();
+    assert!(
+        h.find_containing("are selected (Select All)").is_some(),
+        "banner missing: {:?}",
+        h.texts_containing("selected")
+    );
+}
+
+#[test]
+fn hovering_the_scene_lends_it_the_keyboard() {
+    let mut h = harness_with_entities();
+    let spot = empty_spot(&h, &Tab::Inspector);
+    h.click(spot);
+    // Pointer over the viewport: its keys work although the inspector was
+    // clicked last (like Blender's hover-to-focus).
+    let centre = h.panel(&Tab::Scene).center();
+    h.hover(centre);
+    h.key(Key::A, Modifiers::COMMAND);
+    assert_eq!(h.core.selection.len(), entity_count(&h));
+}
+
+#[test]
+fn f5_plays_and_shift_f5_stops_from_a_focused_script() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/m.spk", "fn on_update(dt: float) {\n}\n", false)
+        .unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/m.spk");
+    h.idle();
+    h.idle();
+    let line = h.find_containing("on_update").expect("script text drawn");
+    h.click(line.center());
+    let focused = h.ctx.memory(|m| m.focused()).expect("editor has focus");
+    assert!(super::script_editor::owns_focus("scripts/m.spk", focused));
+    h.key(Key::F5, Modifiers::NONE);
+    assert!(h.core.is_playing(), "F5 played from the script editor");
+    // The menus show both meanings of F5.
+    h.click(h.find("Play").expect("Play menu").center());
+    h.idle();
+    assert!(
+        h.texts_containing("F5").len() >= 2,
+        "{:?}",
+        h.texts_containing("F5")
+    );
+    h.key(Key::Escape, Modifiers::NONE);
+    // Play brings the Scene view forward; go back to the script.
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/m.spk");
+    h.idle();
+    h.idle();
+    h.click(line.center());
+    assert!(!h.ui.game_input);
+    h.key(Key::F5, Modifiers::SHIFT);
+    assert!(!h.core.is_playing(), "Shift+F5 stopped play");
+    // Shift+F5 never starts play.
+    h.key(Key::F5, Modifiers::SHIFT);
+    assert!(!h.core.is_playing());
+    // The text was not touched by the function keys.
+    assert_eq!(
+        h.ui.scripts["scripts/m.spk"].text,
+        "fn on_update(dt: float) {\n}\n"
+    );
+}
+
+#[test]
+fn ctrl_w_closes_the_active_script_tab() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/w.spk", "var n: int = 0\n", false)
+        .unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/w.spk");
+    h.idle();
+    h.idle();
+    let tab = Tab::Script("scripts/w.spk".into());
+    assert!(h.ui.dock.find_tab(&tab).is_some());
+    let line = h.find_containing("var n").expect("script text drawn");
+    h.click(line.center());
+    h.key(Key::W, Modifiers::COMMAND);
+    h.idle();
+    assert!(h.ui.dock.find_tab(&tab).is_none(), "tab closed");
+    assert!(!h.ui.scripts.contains_key("scripts/w.spk"));
+}
+
+#[test]
+fn ctrl_w_asks_before_closing_an_unsaved_script() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/d.spk", "var n: int = 0\n", false)
+        .unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/d.spk");
+    h.idle();
+    h.idle();
+    let line = h.find_containing("var n").expect("script text drawn");
+    h.click(line.center());
+    h.type_text("x");
+    assert_ne!(h.ui.scripts["scripts/d.spk"].text, "var n: int = 0\n");
+    h.key(Key::W, Modifiers::COMMAND);
+    assert!(matches!(
+        h.ui.dialog,
+        Some(super::state::Dialog::CloseScript(_))
+    ));
+    assert!(h.ui.scripts.contains_key("scripts/d.spk"));
+}
+
+#[test]
+fn a_remapped_shortcut_runs_and_every_menu_shows_it() {
+    let mut h = Harness::new();
+    let key = parse_binding("Ctrl+Alt+J").unwrap();
+    h.ui.prefs.keymap.set(Command::PlayToggle, &[key]);
+    h.idle();
+    // The old binding is gone, the new one plays.
+    h.key(Key::P, Modifiers::COMMAND);
+    assert!(!h.core.is_playing());
+    h.key(Key::J, Modifiers::COMMAND | Modifiers::ALT);
+    assert!(h.core.is_playing());
+    h.key(Key::J, Modifiers::COMMAND | Modifiers::ALT);
+    assert!(!h.core.is_playing());
+    // The Play menu shows the effective binding.
+    h.click(h.find("Play").expect("Play menu").center());
+    h.idle();
+    assert!(
+        h.find_containing("Ctrl+Alt+J").is_some(),
+        "{:?}",
+        h.texts_containing("Ctrl")
+    );
+    assert!(h.texts_containing("Ctrl+P").is_empty());
+}
+
+fn view_label() -> String {
+    format!("{}  View", super::icons::EYE)
+}
+
+/// Opens the scene view's View menu (unless a popup is already open).
+fn open_view_menu(h: &mut Harness) {
+    if !egui::Popup::is_any_open(&h.ctx) {
+        let view = h.find(&view_label()).expect("View menu button");
+        h.click(view.center());
+        h.idle();
+    }
+    assert!(egui::Popup::is_any_open(&h.ctx), "View menu open");
+}
+
+fn picks(h: &Harness) -> usize {
+    h.ui.actions
+        .iter()
+        .filter(|a| matches!(a, super::state::Action::Pick { .. }))
+        .count()
+}
+
+#[test]
+fn a_click_in_the_view_menu_does_not_reach_the_scene() {
+    let mut h = harness_with_entities();
+    // A click on the scene asks the renderer to pick (the app loop runs the
+    // pick); check that first, so the assertions below mean something.
+    let empty = h.panel(&Tab::Scene).center();
+    h.click(empty);
+    assert_eq!(picks(&h), 1, "a scene click picks");
+    h.ui.actions.clear();
+
+    open_view_menu(&mut h);
+    let normals = h
+        .find("Normals")
+        .unwrap_or_else(|| panic!("render modes listed: {:?}", h.texts_containing("i")));
+    h.click(normals.center());
+    h.idle();
+    let normals_index = ember_runtime::renderer::DebugView::ALL
+        .iter()
+        .position(|v| *v == ember_runtime::renderer::DebugView::Normals)
+        .unwrap();
+    assert_eq!(usize::from(h.ui.view.debug_view), normals_index);
+    assert_eq!(picks(&h), 0, "the menu click did not reach the scene");
+
+    // A checkbox in the menu does not either.
+    open_view_menu(&mut h);
+    let grid = h.find("Grid").expect("grid toggle");
+    let was = h.ui.view.grid;
+    h.click(grid.center());
+    assert_ne!(h.ui.view.grid, was);
+    assert_eq!(picks(&h), 0, "the checkbox click did not reach the scene");
+    // A fast click (press and release in one frame) on an item neither.
+    open_view_menu(&mut h);
+    let wire = h.find("Wireframe").expect("render modes listed");
+    h.quick_click(wire.center());
+    h.idle();
+    assert_eq!(picks(&h), 0, "the fast click did not reach the scene");
+    open_view_menu(&mut h);
+    // Nor does the click that closes the menu outside it.
+    h.click(empty);
+    h.idle();
+    assert_eq!(picks(&h), 0, "closing click picks nothing");
+}
+
+#[test]
+fn the_first_click_on_the_game_view_reaches_the_game() {
+    let mut h = Harness::new();
+    h.core.start_play().unwrap();
+    h.idle();
+    assert!(!h.ui.game_input);
+    let centre = h.panel(&Tab::Scene).center();
+    h.hover(centre);
+    h.press_at(centre, PointerButton::Primary);
+    assert!(h.ui.game_input, "the press captured input");
+    let input = &h.core.play.as_ref().unwrap().sim.state.input;
+    assert!(
+        input.mouse_pressed(MouseButton::Left),
+        "the game saw the press"
+    );
+    h.release_at(centre, PointerButton::Primary);
+    let input = &h.core.play.as_ref().unwrap().sim.state.input;
+    assert!(!input.mouse_down(MouseButton::Left), "and the release");
+}
+
+/// Opens `scripts/e.spk` with `text`, focuses the editor and starts a new
+/// line after the first one.
+fn script_at_end(text: &str) -> Harness {
+    let mut h = Harness::new();
+    h.core.write_script("scripts/e.spk", text, false).unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/e.spk");
+    h.idle();
+    h.idle();
+    let line = h.find_containing("var n").expect("script text drawn");
+    h.click(line.center());
+    h.key(Key::End, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    h
+}
+
+fn type_chars(h: &mut Harness, text: &str) {
+    for c in text.chars() {
+        h.type_text(&c.to_string());
+    }
+}
+
+fn script_text(h: &Harness) -> String {
+    h.ui.scripts["scripts/e.spk"].text.clone()
+}
+
+#[test]
+fn enter_completes_a_typed_prefix() {
+    let mut h = script_at_end("var n: int = 0\n");
+    type_chars(&mut h, "ret");
+    assert!(
+        h.ui.scripts["scripts/e.spk"].completion.is_some(),
+        "list shown"
+    );
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(script_text(&h), "var n: int = 0\nreturn\n");
+}
+
+#[test]
+fn enter_after_a_complete_word_is_a_newline() {
+    let mut h = script_at_end("var n: int = 0\n");
+    type_chars(&mut h, "return");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(script_text(&h), "var n: int = 0\nreturn\n\n");
+}
+
+#[test]
+fn the_shortcut_editor_lists_bindings_on_one_line() {
+    let mut h = Harness::new();
+    h.ui.dialog = Some(super::state::Dialog::Shortcuts);
+    h.idle();
+    h.idle();
+    let save = h.find("Ctrl+S").expect("Save binding shown");
+    assert!(save.height() < 24.0, "binding wrapped: {save:?}");
+    assert!(save.width() > save.height(), "binding wrapped: {save:?}");
+}

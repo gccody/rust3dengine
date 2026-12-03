@@ -1,0 +1,274 @@
+//! Which panel owns the keyboard.
+//!
+//! egui only tracks keyboard focus for widgets that take text. A click on
+//! the inspector's empty space (a near miss of a field) leaves no widget
+//! focused, so before this module every key went to the scene: Ctrl+A
+//! selected the whole scene, the next letters ran viewport tools, and the
+//! following edit landed on every entity. Users expect the panel they last
+//! clicked to own the keyboard, like in every other editor.
+//!
+//! So the editor tracks a *keyboard scope*: the dock panel that received
+//! the last mouse press (anywhere in it, widget or not, the tab bar
+//! included). Commands that act on the scene selection or the viewport
+//! ([`super::commands::CommandScope::Scene`]: Select All, Delete,
+//! Duplicate, tools, Frame, …) only run from the keyboard while the Scene
+//! view or the Hierarchy owns the keyboard, or while the pointer is over
+//! one of them. Elsewhere their keys do nothing, so a stray key press in
+//! the inspector can never change the scene. Global commands (Save, Undo,
+//! Play, the palette) work from every panel.
+
+use egui::{Order, Pos2, RichText, Ui};
+use egui_dock::{DockState, SurfaceIndex};
+use ember_runtime::core::EntityId;
+
+use super::icons;
+use super::state::{Tab, UiState};
+use super::theme::PALETTE;
+use crate::core::EditorCore;
+
+/// Keyboard routing state.
+#[derive(Debug)]
+pub struct FocusState {
+    /// The panel that owns the keyboard: the last one pressed in (`None`:
+    /// a floating window, such as the documentation viewer).
+    pub scope: Option<Tab>,
+    /// The entities the last Select All selected (to say so while that
+    /// selection lasts: an edit then changes every entity).
+    pub select_all: Option<Vec<EntityId>>,
+}
+
+impl Default for FocusState {
+    fn default() -> Self {
+        Self {
+            // The scene view is the centre of a fresh editor.
+            scope: Some(Tab::Scene),
+            select_all: None,
+        }
+    }
+}
+
+/// The dock panel shown at `pos` (main dock area only).
+pub fn panel_at(dock: &DockState<Tab>, pos: Pos2) -> Option<Tab> {
+    dock.iter_leaves()
+        .filter(|(path, _)| path.surface == SurfaceIndex::main())
+        .find(|(_, leaf)| leaf.rect.contains(pos))
+        .and_then(|(_, leaf)| leaf.tabs.get(leaf.active.0).cloned())
+}
+
+/// What a press at `pos` hands the keyboard to: `Some(Some(tab))` a dock
+/// panel, `Some(None)` a floating window, `None` nothing new (menus,
+/// popups, dialogs and the menu or status bar leave the scope alone).
+fn target_at(ctx: &egui::Context, dock: &DockState<Tab>, pos: Pos2) -> Option<Option<Tab>> {
+    let layer = ctx.layer_id_at(pos)?;
+    match layer.order {
+        Order::Background => panel_at(dock, pos).map(Some),
+        // Floating areas: the scene view's own overlays (tool bar, view
+        // menu button, orientation widget) belong to it; any other window
+        // takes the keyboard away from the panels.
+        Order::Middle => match panel_at(dock, pos) {
+            Some(Tab::Scene) => Some(Some(Tab::Scene)),
+            _ => Some(None),
+        },
+        _ => None,
+    }
+}
+
+/// Updates the keyboard scope from this frame's mouse presses. Runs before
+/// the panels are drawn (it uses the previous frame's layout), so a panel
+/// can ask [`has_keyboard`] in the very frame it is clicked.
+pub fn begin_frame(ctx: &egui::Context, ui: &mut UiState) {
+    let press = ctx.input(|i| {
+        i.pointer
+            .any_pressed()
+            .then(|| i.pointer.press_origin().or(i.pointer.interact_pos()))
+            .flatten()
+    });
+    if let Some(pos) = press
+        && let Some(target) = target_at(ctx, &ui.dock, pos)
+    {
+        ui.focus.scope = target;
+    }
+}
+
+/// Does `tab` own the keyboard?
+pub fn has_keyboard(ui: &UiState, tab: &Tab) -> bool {
+    ui.focus.scope.as_ref() == Some(tab)
+}
+
+/// The panel under the pointer (not counting popups and windows above it).
+pub fn hovered_panel(ctx: &egui::Context, ui: &UiState) -> Option<Tab> {
+    let pos = ctx.pointer_hover_pos()?;
+    target_at(ctx, &ui.dock, pos).flatten()
+}
+
+/// May keyboard shortcuts act on the scene now? Yes while the Scene view or
+/// the Hierarchy owns the keyboard or is under the pointer.
+pub fn scene_keys_active(ctx: &egui::Context, ui: &UiState) -> bool {
+    let scene_panel = |t: &Option<Tab>| matches!(t, Some(Tab::Scene | Tab::Hierarchy));
+    scene_panel(&ui.focus.scope) || scene_panel(&hovered_panel(ctx, ui))
+}
+
+/// A short name of the panel owning the keyboard, for hints.
+pub fn scope_name(ui: &UiState) -> &'static str {
+    match &ui.focus.scope {
+        Some(Tab::Scene) => "Scene view",
+        Some(Tab::Hierarchy) => "Hierarchy",
+        Some(Tab::Inspector) => "Inspector",
+        Some(Tab::World) => "Scene Settings",
+        Some(Tab::Assets) => "Assets panel",
+        Some(Tab::Console) => "Console",
+        Some(Tab::Debug) => "Debug panel",
+        Some(Tab::Search) => "Search panel",
+        Some(Tab::Script(_)) => "script editor",
+        None => "window",
+    }
+}
+
+/// Selects every entity of the edited world and remembers that the
+/// selection came from Select All.
+pub fn select_all(core: &mut EditorCore, ui: &mut UiState) {
+    let ids = core.active_world().entities();
+    let n = ids.len();
+    core.selection.set_many(ids);
+    ui.focus.select_all = Some(core.selection.ids().to_vec());
+    if n > 1 {
+        ui.status(format!(
+            "Selected all {n} entities: edits now apply to every one of them (Esc deselects)"
+        ));
+    }
+}
+
+/// Is the current selection the one the last Select All made?
+pub fn selection_is_select_all(core: &EditorCore, ui: &UiState) -> bool {
+    core.selection.len() > 1
+        && ui
+            .focus
+            .select_all
+            .as_deref()
+            .is_some_and(|ids| ids == core.selection.ids())
+}
+
+/// What the multi-selection banner asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BannerAction {
+    /// Keep only the primary entity selected.
+    KeepPrimary,
+    /// Clear the selection.
+    Deselect,
+}
+
+/// The inspector's multi-selection notice: a plain line for a hand-made
+/// multi-selection, a warning with ways out when Select All made it (an
+/// edit then changes every entity of the scene).
+pub fn multi_edit_banner(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let n = core.selection.len();
+    if n < 2 {
+        return;
+    }
+    if !selection_is_select_all(core, ui) {
+        u.label(
+            RichText::new(format!(
+                "{}  {n} entities selected — edits apply to all of them that have the component.",
+                icons::STACK,
+            ))
+            .color(PALETTE.accent)
+            .small(),
+        );
+        return;
+    }
+    let primary = core
+        .selection
+        .primary()
+        .map(|id| core.active_world().name(id))
+        .unwrap_or_default();
+    let mut action = None;
+    egui::Frame::new()
+        .fill(PALETTE.warning.gamma_multiply(0.18))
+        .stroke(egui::Stroke::new(1.0, PALETTE.warning))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(u, |u| {
+            u.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{}  All {n} entities are selected (Select All). Every change made here is applied to all of them.",
+                        icons::WARNING
+                    ))
+                    .color(PALETTE.warning),
+                )
+                .wrap(),
+            );
+            u.horizontal_wrapped(|u| {
+                let keep = if primary.is_empty() {
+                    "Keep only the active entity".to_string()
+                } else {
+                    format!("Keep only {primary}")
+                };
+                if u.button(keep).clicked() {
+                    action = Some(BannerAction::KeepPrimary);
+                }
+                if u.button("Deselect all").clicked() {
+                    action = Some(BannerAction::Deselect);
+                }
+            });
+        });
+    if let Some(a) = action {
+        apply_banner_action(core, ui, a);
+    }
+}
+
+/// Applies a banner choice.
+pub fn apply_banner_action(core: &mut EditorCore, ui: &mut UiState, action: BannerAction) {
+    match action {
+        BannerAction::KeepPrimary => {
+            let p = core.selection.primary();
+            core.selection.set(p);
+        }
+        BannerAction::Deselect => core.selection.clear(),
+    }
+    ui.focus.select_all = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panels_are_found_by_position() {
+        let mut ui = UiState::default();
+        // Give the leaves rectangles like a drawn dock would.
+        let mut x = 0.0;
+        for (_, leaf) in ui.dock.iter_leaves_mut() {
+            leaf.rect = egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(100.0, 100.0));
+            x += 100.0;
+        }
+        let tabs: Vec<Option<Tab>> = (0..4)
+            .map(|i| panel_at(&ui.dock, egui::pos2(i as f32 * 100.0 + 50.0, 50.0)))
+            .collect();
+        assert!(tabs.iter().all(Option::is_some));
+        assert!(panel_at(&ui.dock, egui::pos2(-10.0, 50.0)).is_none());
+        ui.focus.scope = tabs[0].clone();
+        assert!(has_keyboard(&ui, tabs[0].as_ref().unwrap()));
+    }
+
+    #[test]
+    fn select_all_is_remembered_until_the_selection_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        core.create_entity("A", None, None).unwrap();
+        select_all(&mut core, &mut ui);
+        assert!(core.selection.len() > 1);
+        assert!(selection_is_select_all(&core, &ui));
+        let first = core.selection.ids()[0];
+        core.selection.toggle(first);
+        assert!(!selection_is_select_all(&core, &ui));
+        select_all(&mut core, &mut ui);
+        apply_banner_action(&mut core, &mut ui, BannerAction::KeepPrimary);
+        assert_eq!(core.selection.len(), 1);
+        assert!(ui.focus.select_all.is_none());
+        select_all(&mut core, &mut ui);
+        apply_banner_action(&mut core, &mut ui, BannerAction::Deselect);
+        assert!(core.selection.is_empty());
+    }
+}

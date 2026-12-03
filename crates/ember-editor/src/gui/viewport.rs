@@ -147,6 +147,32 @@ fn forward_game_input(
     }
 }
 
+/// Whether a primary press this frame lands on the game view itself. Hover
+/// already excludes popups and windows drawn on top, so a click on the View
+/// menu above the viewport never captures input.
+fn captures_on_press(ctx: &egui::Context, response: &egui::Response) -> bool {
+    response.hovered() && ctx.input(|i| i.pointer.primary_pressed())
+}
+
+/// Whether the current primary press must be ignored by the scene view: it
+/// began over something drawn above the view (a popup menu, a window), or
+/// it was the click that dismissed an open popup. Without this a click on
+/// the View menu's items, or the click closing it, also picked or
+/// box-selected whatever was under the cursor. The verdict is taken when
+/// the button goes down and holds until the next press (the click itself
+/// is reported on release, when the popup has already closed).
+fn press_swallowed(ctx: &egui::Context, response: &egui::Response) -> bool {
+    let id = response.id.with("press_swallowed");
+    let (pressed, origin) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin()));
+    if pressed {
+        let covered = origin.is_some_and(|p| ctx.layer_id_at(p) != Some(response.layer_id));
+        let swallowed = covered || egui::Popup::is_any_open(ctx);
+        ctx.data_mut(|d| d.insert_temp(id, swallowed));
+        return swallowed;
+    }
+    ctx.data(|d| d.get_temp(id)).unwrap_or(false)
+}
+
 /// Menu label of a render mode.
 pub fn debug_view_label(v: ember_runtime::renderer::DebugView) -> &'static str {
     use ember_runtime::renderer::DebugView as D;
@@ -204,6 +230,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let playing = core.is_playing();
     let painter = u.painter_at(rect);
     ui.viewport_hover = response.hover_pos();
+    // A press that began on a popup or closed one is not the scene's.
+    let press_ok = !press_swallowed(&ctx, &response);
 
     // Play-mode frame and input capture.
     if playing {
@@ -236,8 +264,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         overlays(u, core, ui, rect);
         return;
     }
-    if playing && ui.view.game_camera && response.clicked_by(egui::PointerButton::Primary) {
+    if playing && ui.view.game_camera && press_ok && captures_on_press(&ctx, &response) {
+        // The press that hands input over is also the game's first click:
+        // forwarding this frame's events lets it press a menu button at
+        // once instead of needing a second click.
         capture_game_input(core, ui);
+        forward_game_input(&ctx, core, ui, rect);
+        overlays(u, core, ui, rect);
         return;
     }
 
@@ -386,6 +419,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 modifiers,
                 primary_down: primary,
                 snap: ui.snap || modifiers.command,
+                press_ok,
             };
             ui_tools::viewport_tools(&painter, core, ui, &v.layout, &ui_map, &input)
         }
@@ -394,7 +428,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if ui_busy {
         ui.hovered_axis = None;
     }
-    if pressed_now && response.hovered() {
+    if pressed_now && press_ok && response.hovered() {
         ui.press_axis = ui.hovered_axis;
         // Clicking the scene takes keyboard focus away from text fields and
         // the code editor, so shortcuts and fly keys reach the viewport.
@@ -419,7 +453,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     } else {
         ui.press_axis.or(ui.hovered_axis)
     };
-    if response.drag_started_by(egui::PointerButton::Primary)
+    if press_ok
+        && response.drag_started_by(egui::PointerButton::Primary)
         && !modifiers.alt
         && let (Some((pid, g)), Some(axis), Some(p)) = (gizmo, grab_axis, press_origin.or(pointer))
     {
@@ -597,7 +632,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             .find(|(_, r)| r.contains(p))
             .map(|(id, _)| *id)
     });
-    if response.clicked_by(egui::PointerButton::Primary)
+    if press_ok
+        && response.clicked_by(egui::PointerButton::Primary)
         && ui.hovered_axis.is_none()
         && !modifiers.alt
         && let Some(p) = pointer
@@ -631,9 +667,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 add: modifiers.command || modifiers.shift,
             });
         }
-        ui.hierarchy.focused = false;
     }
-    if response.drag_started_by(egui::PointerButton::Primary)
+    if press_ok
+        && response.drag_started_by(egui::PointerButton::Primary)
         && ui.drag.is_none()
         && ui.press_axis.is_none()
         && !ui_busy
@@ -968,11 +1004,17 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                         }
                     }
                     a.separator();
-                    let (icon, tip) = match ui.gizmo_space {
-                        GizmoSpace::World => (icons::GLOBE, "World space (X to toggle)"),
-                        GizmoSpace::Local => (icons::CUBE, "Local space (X to toggle)"),
+                    let (icon, space) = match ui.gizmo_space {
+                        GizmoSpace::World => (icons::GLOBE, "World space"),
+                        GizmoSpace::Local => (icons::CUBE, "Local space"),
                     };
-                    if widgets::icon_toggle(a, ui.gizmo_space == GizmoSpace::Local, icon, tip)
+                    let keys = Command::ToggleSpace.shortcut_text(&ctx);
+                    let tip = if keys.is_empty() {
+                        space.to_owned()
+                    } else {
+                        format!("{space} ({keys} to toggle)")
+                    };
+                    if widgets::icon_toggle(a, ui.gizmo_space == GizmoSpace::Local, icon, &tip)
                         .clicked()
                     {
                         commands::run(Command::ToggleSpace, &ctx, core, ui);
@@ -1196,10 +1238,9 @@ pub(super) fn overlay_frame() -> egui::Frame {
 fn orientation_widget(u: &mut Ui, core: &mut EditorCore, center: Pos2) {
     let radius = 30.0;
     let rot = core.editor_camera.rotation().inverse();
-    let painter = u.ctx().layer_painter(egui::LayerId::new(
-        egui::Order::Middle,
-        egui::Id::unique("orient"),
-    ));
+    // Painted in the view's own layer (like its hit areas), so floating
+    // windows such as the documentation viewer cover it.
+    let painter = u.painter().clone();
     painter.circle_filled(center, radius + 8.0, Color32::from_black_alpha(70));
     let mut axes: Vec<(Vec3, &str, Color32, f32, f32)> = vec![
         (

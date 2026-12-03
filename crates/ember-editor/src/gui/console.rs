@@ -411,7 +411,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     if let Some(l) = open {
-        super::script_editor::open_at(core, ui, &l.path, Some((l.line, l.col)));
+        super::external_editor::open_script(core, ui, &l.path, Some((l.line, l.col)));
     }
 }
 

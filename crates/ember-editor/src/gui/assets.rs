@@ -175,7 +175,7 @@ pub fn reveal(ui: &mut UiState, path: &str) {
 /// Opens an asset the way double-clicking it does.
 pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     match kind_of(path) {
-        AssetKind::Script => super::script_editor::open(core, ui, path),
+        AssetKind::Script => super::external_editor::open_script(core, ui, path, None),
         AssetKind::Scene => commands::request(core, ui, PendingAction::OpenScene(path.to_string())),
         AssetKind::Prefab => super::prefab_ui::open(core, ui, path),
         AssetKind::Model | AssetKind::Hdri | AssetKind::Audio => {
@@ -561,6 +561,19 @@ fn asset_context_menu(
                 .clicked()
         {
             open_asset(core, ui, path);
+            m.close();
+        }
+        // With an external code editor set, the built-in one stays a click
+        // away (the debugger's breakpoints live there).
+        if k == AssetKind::Script
+            && ui.prefs.external_editor.enabled
+            && m.button(format!(
+                "{}  Edit in Ember's script editor",
+                icons::FILE_CODE
+            ))
+            .clicked()
+        {
+            super::script_editor::open(core, ui, path);
             m.close();
         }
         if k == AssetKind::Prefab {

@@ -33,6 +33,18 @@ file.
   the navmesh fill overlay is drawn without depth and tints walls in front
   of it (the outline lines are depth-tested).
 
+## Editor input (round-5 follow-ups)
+
+* Editor preferences (keymap, external script editor, recent projects) are
+  GUI-only: RPC cannot read or change them (they are per-user settings, not
+  project state, like the other preferences).
+* The documentation window renders a Markdown subset: headings, paragraphs,
+  lists, code blocks, quotes, tables and links; images are not drawn (they
+  appear as a link to the image file).
+* The external script editor is a command template with presets; installed
+  editors are not detected, and the editor does not learn when the external
+  program saves (the file watcher reloads clean script tabs).
+
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:
