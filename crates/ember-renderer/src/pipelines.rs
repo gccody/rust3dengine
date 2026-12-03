@@ -517,9 +517,9 @@ impl Pipelines {
                 uniform_entry(13, LIT, false),
                 storage_entry(14, LIT),
                 // Screen effects: parameters, the integrated volumetric fog, the linear
-                // depth (a storage buffer) and the previous frame (reflections). The two
-                // textures bring the mesh pipelines to 15 of the 16 sampled textures the
-                // fragment stage may use, leaving one slot for other features.
+                // depth (a storage buffer) and the previous frame (reflections). With
+                // the decal buffer below, the mesh pipelines use all 16 sampled textures
+                // the fragment stage may (`gpu_util::FORWARD_SAMPLED_TEXTURES`).
                 uniform_entry(15, LIT, false),
                 lit_texture(16, filterable, wgpu::TextureViewDimension::D3),
                 storage_entry(17, LIT),

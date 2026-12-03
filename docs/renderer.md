@@ -588,11 +588,13 @@ The module docs of `lighting.rs` explain the choices; in short:
   moving noise would make thin reflected objects flicker in a still image.
 - **Binding budget.** The forward shader's fragment stage may sample 16 textures (the
   WebGPU limit). These features add two (the fog volume and the reflection history, in the
-  lighting group at bindings 13–19) for 15 in all; the irradiance probes and the linear
-  depth (written by a small compute pass after the prepass) are storage buffers instead.
+  lighting group at bindings 13–19) and the decal buffer one more (binding 24), for 16 in
+  all: the forward shader is at the limit. The irradiance probes and the linear depth
+  (written by a small compute pass after the prepass) are storage buffers instead.
   `gpu_util::FORWARD_SAMPLED_TEXTURES` pins the count (a test compares it with the
   shader's declarations, and another checks the particle pipelines, which share the
-  lighting group); a feature that adds a forward texture bumps it.
+  lighting group); a new forward texture must replace one, or become a storage buffer or
+  an array layer.
 - **Allocation.** The froxel textures, the linear depth buffer and the reflection history
   exist only while a view enables an effect; their pipelines compile on first use. Captures
   (reflection probes, bakes) and the data debug views skip both effects.
