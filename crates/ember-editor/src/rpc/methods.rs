@@ -2176,6 +2176,7 @@ pub fn dispatch(
             .or_else(|| super::workflow::dispatch(core, method, p))
             .or_else(|| super::vfx::dispatch(core, method, p))
             .or_else(|| super::data_safety::dispatch(core, method, p))
+            .or_else(|| super::viewport::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -2226,6 +2227,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::workflow::METHODS)
         .chain(super::vfx::METHODS)
         .chain(super::data_safety::METHODS)
+        .chain(super::viewport::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

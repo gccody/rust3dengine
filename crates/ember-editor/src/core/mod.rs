@@ -35,6 +35,7 @@ mod preview;
 pub mod recovery;
 mod search;
 mod usages;
+pub mod viewport;
 
 pub use debugger::{DebugAction, DebugSettings, DebugState, WatchResult, shift_breakpoints};
 
@@ -175,6 +176,8 @@ pub struct EditorCore {
     level: level::LevelGeometry,
     /// The asset browser's sound preview player.
     sound_preview: preview::SoundPreview,
+    /// Saved camera views and the grid height (see [`viewport`]).
+    viewport: viewport::ViewportState,
     /// Parsed glTF materials for the inspector (see [`EditorCore::model_materials`]).
     model_materials: std::cell::RefCell<materials::ModelMaterialCache>,
 }
@@ -248,9 +251,11 @@ impl EditorCore {
             debug_pauses: 0,
             breakpoint_generation: 0,
             sound_preview: preview::SoundPreview::default(),
+            viewport: viewport::ViewportState::default(),
             model_materials: Default::default(),
         };
         core.load_debug_settings();
+        core.load_viewport_state();
         let startup = core.manifest.startup_scene.clone();
         if core.assets.exists(&startup) {
             core.open_scene(&startup)?;

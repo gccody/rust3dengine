@@ -7,13 +7,16 @@ use ember_runtime::core::glam::{Quat, Vec2, Vec3};
 use ember_runtime::core::{
     AudioSource, BlockoutShape, BodyType, Camera, CharacterController, Collider, ColliderShape,
     DirectionalLight, EntityId, Material, MeshRenderer, PointLight, Primitive, RigidBody, Script,
-    Tags, Transform,
+    SpotLight, Tags, Transform,
 };
 
 use ember_runtime::core::assets::AssetSource;
 
 use super::icons;
+use super::place_palette::Placement;
 use super::state::{Action, Dialog, PendingAction, Tab, UiState};
+use super::view_tools::ViewCmd;
+use crate::camera::AxisView;
 use crate::core::{EditorCore, EditorError};
 use crate::gizmo::{GizmoMode, GizmoSpace};
 
@@ -177,6 +180,9 @@ pub enum Command {
     FindInFiles,
     /// List where the selected asset is used.
     FindUsages,
+    /// A scene-view command (axis views, saved views, ruler, placement
+    /// palette, grid height): see [`super::view_tools::ViewCmd`].
+    View(ViewCmd),
 }
 
 impl Command {
@@ -234,6 +240,39 @@ impl Command {
         Command::SnapStepDouble,
         Command::ToggleSurfaceSnap,
         Command::ToggleGrid,
+        Command::View(ViewCmd::Axis(AxisView::Top)),
+        Command::View(ViewCmd::Axis(AxisView::Front)),
+        Command::View(ViewCmd::Axis(AxisView::Right)),
+        Command::View(ViewCmd::Axis(AxisView::Bottom)),
+        Command::View(ViewCmd::Axis(AxisView::Back)),
+        Command::View(ViewCmd::Axis(AxisView::Left)),
+        Command::View(ViewCmd::Perspective),
+        Command::View(ViewCmd::ToggleOrtho),
+        Command::View(ViewCmd::RestoreView(1)),
+        Command::View(ViewCmd::RestoreView(2)),
+        Command::View(ViewCmd::RestoreView(3)),
+        Command::View(ViewCmd::RestoreView(4)),
+        Command::View(ViewCmd::RestoreView(5)),
+        Command::View(ViewCmd::RestoreView(6)),
+        Command::View(ViewCmd::RestoreView(7)),
+        Command::View(ViewCmd::RestoreView(8)),
+        Command::View(ViewCmd::RestoreView(9)),
+        Command::View(ViewCmd::SaveView(1)),
+        Command::View(ViewCmd::SaveView(2)),
+        Command::View(ViewCmd::SaveView(3)),
+        Command::View(ViewCmd::SaveView(4)),
+        Command::View(ViewCmd::SaveView(5)),
+        Command::View(ViewCmd::SaveView(6)),
+        Command::View(ViewCmd::SaveView(7)),
+        Command::View(ViewCmd::SaveView(8)),
+        Command::View(ViewCmd::SaveView(9)),
+        Command::View(ViewCmd::Ruler),
+        Command::View(ViewCmd::Dimensions),
+        Command::View(ViewCmd::Palette),
+        Command::View(ViewCmd::PlaceActive),
+        Command::View(ViewCmd::GridUp),
+        Command::View(ViewCmd::GridDown),
+        Command::View(ViewCmd::GridToSelection),
         Command::ToggleStats,
         Command::ToggleGameUi,
         Command::ToggleNavMesh,
@@ -340,6 +379,7 @@ impl Command {
             Command::Replace => "Replace in Script…",
             Command::FindInFiles => "Find in Files…",
             Command::FindUsages => "Find Usages of Selected Asset",
+            Command::View(v) => v.label(),
             Command::CloseTab => "Close Script Tab",
             Command::GettingStarted => "Getting Started Tutorial",
         }
@@ -415,6 +455,7 @@ impl Command {
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
             Command::Replace => icons::ARROWS_LEFT_RIGHT,
             Command::FindUsages => icons::LINK,
+            Command::View(v) => v.icon(),
             Command::CloseTab => icons::X,
             Command::GettingStarted => icons::BOOK_OPEN,
         }
@@ -472,6 +513,7 @@ impl Command {
             Command::Find => k(c, Key::F),
             Command::Replace => k(c, Key::H),
             Command::FindInFiles => k(cs, Key::F),
+            Command::View(v) => v.shortcut(),
             Command::CloseTab => k(c, Key::W),
             _ => None,
         }
@@ -559,9 +601,37 @@ impl Command {
             | Command::SnapStepDouble
             | Command::ToggleSurfaceSnap
             | Command::UiNativeSize
-            | Command::UiAnchorPreset(..) => CommandScope::Scene,
+            | Command::UiAnchorPreset(..)
+            // Camera views, bookmarks, ruler, placement, grid height.
+            | Command::View(_) => CommandScope::Scene,
             _ => CommandScope::Global,
         }
+    }
+
+    /// Commands that change the scene (and record an undo step): they wait
+    /// while another edit is open (a drag in progress).
+    pub fn edits_scene(self) -> bool {
+        matches!(
+            self,
+            Command::Undo
+                | Command::Redo
+                | Command::Cut
+                | Command::Paste
+                | Command::PasteAsChild
+                | Command::Duplicate
+                | Command::DuplicateArray
+                | Command::Delete
+                | Command::Group
+                | Command::AlignX
+                | Command::AlignY
+                | Command::AlignZ
+                | Command::DistributeX
+                | Command::DistributeZ
+                | Command::DropToFloor
+                | Command::PlayToggle
+                | Command::PlayFromHere
+                | Command::View(ViewCmd::PlaceActive)
+        )
     }
 
     /// Debugger commands: their function keys also work while a text field
@@ -614,6 +684,7 @@ impl Command {
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
             Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
             Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
+            Command::View(v) => v.enabled(core),
             _ => true,
         }
     }
@@ -788,6 +859,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             Some(path) => super::search_panel::show_usages(core, ui, &path),
             None => ui.status("Select an asset in the Assets panel first"),
         },
+        Command::View(v) => v.run(core, ui),
         Command::CloseTab => match active_script(ui) {
             Some(path) => super::script_editor::request_close(ui, &path),
             None => ui.status("No script tab is active"),
@@ -863,6 +935,11 @@ pub fn handle_shortcuts(
             {
                 continue;
             }
+            // A gizmo, handle or field drag has its undo step open: a
+            // second edit inside it would be recorded twice.
+            if core.is_editing() && cmd.edits_scene() {
+                continue;
+            }
             if cmd.scope() == CommandScope::Scene && !scene_ok {
                 // Swallow the key so nothing else acts on it, and explain
                 // chords (a stray letter needs no message).
@@ -887,6 +964,9 @@ pub fn handle_shortcuts(
                 }
                 if cmd.scope() == CommandScope::Scene && !scene_ok {
                     refused = Some((cmd, op.chords()[0]));
+                    continue;
+                }
+                if core.is_editing() && cmd.edits_scene() {
                     continue;
                 }
                 // A paste event carries the system clipboard: entities
@@ -950,6 +1030,9 @@ pub fn blocked_by_text(cmd: Command, shortcut: &KeyboardShortcut) -> bool {
                 | Command::Duplicate
                 | Command::DuplicateArray
                 | Command::ToggleMaximize
+                // Alt+J types a character on macOS; Ctrl+1 in a field
+                // must not overwrite a saved view.
+                | Command::View(_)
         )
 }
 
@@ -1404,21 +1487,80 @@ pub fn set_visible(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], vi
     ui.report(r, |_| String::new());
 }
 
-/// Where new objects appear: on the ground (y = 0) under the centre of the
-/// view, or a few metres in front of the camera when the view does not
-/// look at the ground.
+/// The point the camera looks at on the grid (see [`spawn_point_snapped`]),
+/// not rounded to a snap step.
 pub fn spawn_point(core: &EditorCore) -> Vec3 {
+    spawn_point_snapped(core, 0.0)
+}
+
+/// Where new objects appear: on the grid (at the grid height) under the
+/// centre of the view (within 60 m), else in front of the camera at the
+/// focus distance clamped to 2..12 m (orthographic views: the middle of
+/// the view); moved clear of other objects ([`free_spot`]) and rounded to
+/// the move snap step `step` so new objects line up with the snap grid.
+pub fn spawn_point_snapped(core: &EditorCore, step: f32) -> Vec3 {
     let cam = &core.editor_camera;
-    let eye = cam.position();
+    let eye = cam.eye();
     let fwd = cam.forward();
-    let mut p = eye + fwd * cam.distance.clamp(2.0, 12.0);
-    if fwd.y < -0.05 {
-        let t = -eye.y / fwd.y;
+    let ground = core.grid_height();
+    let mut p = if cam.ortho {
+        // Orthographic views: the middle of the view, on the grid when
+        // looking down at it.
+        let mut f = cam.focus;
+        if fwd.y < -0.05 {
+            f.y = ground;
+        }
+        f
+    } else {
+        cam.position() + fwd * cam.distance.clamp(2.0, 12.0)
+    };
+    if !cam.ortho && fwd.y < -0.05 {
+        let t = (ground - eye.y) / fwd.y;
         if t > 0.0 && t < 60.0 {
             p = eye + fwd * t;
         }
     }
-    free_spot(core, p)
+    let p = free_spot(core, p);
+    snap_xz(p, step)
+}
+
+/// `p` with X and Z rounded to `step` (unchanged for an invalid step).
+pub fn snap_xz(p: Vec3, step: f32) -> Vec3 {
+    if !(step.is_finite() && step > 0.0) {
+        return p;
+    }
+    Vec3::new(
+        (p.x / step).round() * step,
+        p.y,
+        (p.z / step).round() * step,
+    )
+}
+
+/// The yaw (about +Y) that turns a piece's local +Z away from the camera,
+/// snapped to 90°: ramps and stairs then rise away from the viewer, the
+/// way one would walk up them. Looking (almost) straight down, "away" is
+/// the top of the screen.
+pub fn facing_yaw(cam: &crate::camera::EditorCamera) -> f32 {
+    let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+    let fwd = cam.forward();
+    let f = if flat(fwd).length() > 0.1 {
+        flat(fwd)
+    } else {
+        flat(cam.up())
+    };
+    if f.length_squared() < 1e-8 {
+        return 0.0;
+    }
+    let yaw = f.x.atan2(f.z);
+    let q = (yaw / std::f32::consts::FRAC_PI_2).round() * std::f32::consts::FRAC_PI_2;
+    // -0.0 and ±π are the same orientation; keep results canonical.
+    if q <= -std::f32::consts::PI + 1e-4 {
+        std::f32::consts::PI
+    } else if q == 0.0 {
+        0.0
+    } else {
+        q
+    }
 }
 
 /// Nudges `p` sideways (along the camera's right, alternating sides) until
@@ -1494,6 +1636,7 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Directional Light", icons::SUN),
             ("Point Light", icons::LIGHTBULB),
+            ("Spot Light", icons::FLASHLIGHT),
         ],
     ),
     (
@@ -1507,11 +1650,23 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
 
 /// The "create entity" menu body.
 pub fn create_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, parent: Option<EntityId>) {
+    create_menu_at(m, core, ui, parent, None);
+}
+
+/// The "create entity" menu body creating at `at` (the scene view's
+/// right-clicked spot) instead of the spawn point.
+pub fn create_menu_at(
+    m: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+) {
     for (group, items) in PRESETS {
         if group.is_empty() {
             for (name, icon) in *items {
                 if m.button(format!("{icon}  {name}")).clicked() {
-                    create_preset(core, ui, name, parent);
+                    create_preset_at(core, ui, name, parent, at);
                     m.close();
                 }
             }
@@ -1525,7 +1680,7 @@ pub fn create_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, parent: 
         );
         for (name, icon) in *items {
             if m.button(format!("{icon}  {name}")).clicked() {
-                create_preset(core, ui, name, parent);
+                create_preset_at(core, ui, name, parent, at);
                 m.close();
             }
         }
@@ -1587,11 +1742,36 @@ pub fn create_preset(
     preset: &str,
     parent: Option<EntityId>,
 ) {
-    if matches!(preset, "Wall" | "Platform" | "Ramp" | "Stairs" | "Pillar") {
-        create_blockout(core, ui, preset, parent);
-        return;
+    create_preset_at(core, ui, preset, parent, None);
+}
+
+/// Whether a Create preset is a blockout piece (always stands upright).
+pub fn is_blockout_preset(preset: &str) -> bool {
+    matches!(preset, "Wall" | "Platform" | "Ramp" | "Stairs" | "Pillar")
+}
+
+/// Creates a preset entity standing at `at` (the placement palette), or
+/// at the spawn point; selects it and returns it.
+pub fn create_preset_at(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    preset: &str,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+) -> Option<EntityId> {
+    let at = at.unwrap_or_else(|| {
+        Placement::upright(
+            spawn_point_snapped(core, ui.prefs.snap_translate),
+            facing_yaw(&core.editor_camera),
+        )
+    });
+    if is_blockout_preset(preset) {
+        return create_blockout(core, ui, preset, parent, at);
     }
-    let ground = spawn_point(core);
+    let ground = at.ground;
+    // Objects stand off the surface along its normal (on a wall, against
+    // the wall), lights a little further out.
+    let up = at.up();
     let prim = primitive_of(preset);
     // Rest primitives on the ground instead of half inside it.
     let lift = match prim {
@@ -1604,9 +1784,11 @@ pub fn create_preset(
     let pos = if matches!(preset, "Directional Light") {
         ground + Vec3::new(0.0, 6.0, 0.0)
     } else if matches!(preset, "Point Light") {
-        ground + Vec3::new(0.0, 2.0, 0.0)
+        ground + up * 2.0
+    } else if matches!(preset, "Spot Light") {
+        ground + up * 3.0
     } else {
-        ground + Vec3::Y * lift
+        ground + up * lift
     };
     let display = match preset {
         "Physics Cube" => "Crate",
@@ -1624,11 +1806,16 @@ pub fn create_preset(
         }
         if preset == "Trigger Zone" {
             t.scale = Vec3::splat(2.0);
-            t.translation.y = ground.y + 1.0;
+            t.translation = ground + up;
         }
         if preset == "Directional Light" {
             t = Transform::from_translation(pos)
                 .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
+        }
+        if preset == "Spot Light" {
+            // Shining back onto the spot it was placed at (straight down on
+            // a floor); a spot light shines along its -Z.
+            t.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, -up);
         }
         w.insert(id, t)
             .map_err(|e| EditorError::Invalid(e.to_string()))?;
@@ -1696,6 +1883,9 @@ pub fn create_preset(
             "Point Light" => {
                 let _ = w.insert(id, PointLight::default());
             }
+            "Spot Light" => {
+                let _ = w.insert(id, SpotLight::default());
+            }
             "Directional Light" => {
                 let _ = w.insert(id, DirectionalLight::default());
             }
@@ -1723,10 +1913,10 @@ pub fn create_preset(
         }
         Ok(id)
     });
-    if let Some(id) = ui.report(result, |_| format!("Created {display}")) {
-        core.selection.set(Some(id));
-        super::hierarchy::reveal(core.active_world(), ui, id);
-    }
+    let id = ui.report(result, |_| format!("Created {display}"))?;
+    core.selection.set(Some(id));
+    super::hierarchy::reveal(core.active_world(), ui, id);
+    Some(id)
 }
 
 /// Level blockout pieces: static, collidable, sized in whole metres and
@@ -1739,13 +1929,11 @@ pub fn create_blockout(
     ui: &mut UiState,
     preset: &str,
     parent: Option<EntityId>,
-) {
-    let ground = spawn_point(core);
-    // Face the camera's horizontal direction, snapped to 90°.
-    let fwd = core.editor_camera.forward();
-    let yaw = (-fwd.x).atan2(-fwd.z);
-    let yaw = (yaw / std::f32::consts::FRAC_PI_2).round() * std::f32::consts::FRAC_PI_2;
-    let facing = Quat::from_rotation_y(yaw);
+    at: Placement,
+) -> Option<EntityId> {
+    let ground = at.ground;
+    // Ramps and stairs rise along local +Z: away from the camera.
+    let facing = Quat::from_rotation_y(at.yaw);
     let grey = |v: f32| {
         let mut m = Material::color(Vec3::splat(v));
         m.roughness = 0.9;
@@ -1772,11 +1960,10 @@ pub fn create_blockout(
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
         let r = core.create_blockout(shape, parent, t);
-        if let Some(id) = ui.report(r, |_| format!("Created {preset}")) {
-            core.selection.set(Some(id));
-            super::hierarchy::reveal(core.active_world(), ui, id);
-        }
-        return;
+        let id = ui.report(r, |_| format!("Created {preset} — the arrow points uphill"))?;
+        core.selection.set(Some(id));
+        super::hierarchy::reveal(core.active_world(), ui, id);
+        return Some(id);
     }
     let r = core.edit(&format!("Create {preset}"), |w, _| {
         let root = w.spawn_named(preset);
@@ -1811,10 +1998,10 @@ pub fn create_blockout(
         }
         Ok(root)
     });
-    if let Some(id) = ui.report(r, |_| format!("Created {preset}")) {
-        core.selection.set(Some(id));
-        super::hierarchy::reveal(core.active_world(), ui, id);
-    }
+    let id = ui.report(r, |_| format!("Created {preset}"))?;
+    core.selection.set(Some(id));
+    super::hierarchy::reveal(core.active_world(), ui, id);
+    Some(id)
 }
 
 /// Sets an entity's world position (keeping rotation/scale), converting
@@ -1930,7 +2117,7 @@ pub fn drop_asset(
         let pos = if onto.is_some() {
             None
         } else {
-            Some(at.unwrap_or_else(|| spawn_point(core)))
+            Some(at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)))
         };
         // Dropped instances get distinct names ("Crate", "Crate (2)", ...).
         let r = core.instantiate_prefab_named(path, onto, pos, true);
@@ -1940,7 +2127,7 @@ pub fn drop_asset(
     } else if lower.ends_with(".glb") || lower.ends_with(".gltf") {
         ui.actions.push(Action::ImportModel(
             path.to_string(),
-            at.or_else(|| Some(spawn_point(core))),
+            at.or_else(|| Some(spawn_point_snapped(core, ui.prefs.snap_translate))),
         ));
     } else if lower.ends_with(".spk") {
         let Some(target) = onto.or(core.selection.primary()) else {
@@ -1969,7 +2156,8 @@ pub fn drop_asset(
     {
         let p = path.to_string();
         let target = onto;
-        let pos = at.unwrap_or_else(|| spawn_point(core)) + Vec3::Y;
+        let pos =
+            at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)) + Vec3::Y;
         let name = crate::core::unique_instance_name(core.active_world(), &file_title(path));
         let r = core.edit("Add sound", move |w, _| {
             let id = match target {
@@ -2799,5 +2987,63 @@ mod tests {
                 .windows(2)
                 .all(|w| count(&w[0].1.modifiers) >= count(&w[1].1.modifiers))
         );
+    }
+
+    #[test]
+    fn scene_shortcuts_wait_for_open_edits_and_view_keys_for_typing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let id = core.create_entity("Box", None, None).unwrap();
+        core.selection.set(Some(id));
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let edit_id = egui::Id::unique("field");
+        let frame = |core: &mut EditorCore, ui: &mut UiState, events, focus: bool| {
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |root| {
+                if focus {
+                    root.memory_mut(|m| m.request_focus(edit_id));
+                }
+                handle_shortcuts(root.ctx(), core, ui, false);
+            });
+            out.textures_delta.clear();
+        };
+        // Delete during an open drag edit does nothing; afterwards it works.
+        core.begin_edit("Move");
+        frame(
+            &mut core,
+            &mut ui,
+            vec![key(Key::Delete, Modifiers::NONE)],
+            false,
+        );
+        assert!(core.world.contains(id), "not deleted inside the drag");
+        core.end_edit();
+        // Ctrl+1 while typing does not save a view; without focus it does.
+        let save = vec![key(Key::Num1, Modifiers::COMMAND)];
+        frame(&mut core, &mut ui, vec![], true);
+        frame(&mut core, &mut ui, save.clone(), true);
+        assert!(core.viewport_state().bookmarks[0].is_none(), "typing");
+        ctx.memory_mut(|m| m.surrender_focus(edit_id));
+        frame(&mut core, &mut ui, save, false);
+        assert!(core.viewport_state().bookmarks[0].is_some());
+        frame(
+            &mut core,
+            &mut ui,
+            vec![key(Key::Delete, Modifiers::NONE)],
+            false,
+        );
+        assert!(!core.world.contains(id));
+        assert!(Command::View(ViewCmd::PlaceActive).edits_scene());
+        assert!(!Command::Save.edits_scene());
     }
 }

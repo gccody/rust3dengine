@@ -80,7 +80,7 @@ pub const BODY_SIZE: f32 = 13.5;
 /// Height of a standard interactive row.
 pub const ROW_HEIGHT: f32 = 22.0;
 /// Width of the label column in property grids.
-pub const LABEL_WIDTH: f32 = 112.0;
+pub const LABEL_WIDTH: f32 = 150.0;
 
 /// Text style for panel/section headings.
 pub fn heading_style() -> TextStyle {

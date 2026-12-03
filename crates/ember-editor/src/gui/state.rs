@@ -274,6 +274,11 @@ pub struct Prefs {
     pub surface_align: bool,
     /// Clear the console when entering play mode.
     pub clear_console_on_play: bool,
+    /// Orbiting turns around the selection (when it is in view) instead
+    /// of the point the camera looks at.
+    pub orbit_selection: bool,
+    /// What a middle-button drag does in the scene view.
+    pub middle_drag: super::view_tools::MiddleDrag,
     /// Recently opened projects (most recent first).
     pub recent_projects: Vec<PathBuf>,
     /// The export target chosen last (`linux`, `windows` or `macos`).
@@ -305,6 +310,8 @@ impl Default for Prefs {
             surface_snap: false,
             surface_align: false,
             clear_console_on_play: false,
+            orbit_selection: true,
+            middle_drag: super::view_tools::MiddleDrag::Pan,
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),
@@ -356,6 +363,8 @@ pub struct ProjectSession {
     pub layout: Option<DockState<Tab>>,
     /// Editor camera.
     pub camera: Option<[f32; 6]>,
+    /// The editor camera uses an orthographic projection.
+    pub camera_ortho: bool,
     /// Viewport overlay toggles.
     pub view: ViewOptions,
     /// Expanded asset folders.
@@ -387,6 +396,8 @@ pub struct ViewOptions {
     /// Always draw the navmesh (it is also shown while a navigation component is
     /// selected).
     pub navmesh: bool,
+    /// Label the selection's width, height and depth in the view.
+    pub dimensions: bool,
 }
 
 impl Default for ViewOptions {
@@ -401,8 +412,24 @@ impl Default for ViewOptions {
             game_ui: true,
             fade_game_ui: true,
             navmesh: false,
+            dimensions: true,
         }
     }
+}
+
+/// Folds one frame's part durations into the smoothed statistics (an
+/// exponential average, so the overlay is readable while it updates).
+pub fn smooth_frame_parts(old: [f32; 3], new: [std::time::Duration; 3]) -> [f32; 3] {
+    let mut out = old;
+    for (o, n) in out.iter_mut().zip(new) {
+        let ms = n.as_secs_f32() * 1000.0;
+        *o = if *o == 0.0 || !o.is_finite() {
+            ms
+        } else {
+            *o * 0.9 + ms * 0.1
+        };
+    }
+    out
 }
 
 /// A transient notification ("toast") shown in the corner of the viewport.
@@ -490,6 +517,11 @@ pub struct UiState {
     pub palette: Option<PaletteState>,
     /// Smoothed frame time in milliseconds (viewport statistics).
     pub frame_ms: f32,
+    /// Smoothed CPU time of the frame's three parts in milliseconds:
+    /// editor work up to the scene draw (selection bounds, panels, the UI
+    /// layout), drawing the scene, and drawing the UI and presenting (see
+    /// [`smooth_frame_parts`]).
+    pub frame_parts: [f32; 3],
     /// Asset path being dragged (from the asset browser).
     pub dragging_asset: Option<String>,
     /// Last known pointer position over the viewport (drop target).
@@ -525,6 +557,9 @@ pub struct UiState {
     pub search: super::search_panel::SearchPanelState,
     /// Changed-on-disk banner, autosave errors (see `gui::data_safety`).
     pub safety: super::data_safety::SafetyUi,
+    /// Scene-view navigation and level-design aids (ruler, palette,
+    /// orbit pivot, blockout handles).
+    pub view_tools: super::view_tools::ViewToolsState,
     /// Which panel owns the keyboard.
     pub focus: super::focus::FocusState,
     /// The effective keymap of the preferences.
@@ -658,6 +693,7 @@ impl Default for UiState {
             prefs_save_now: false,
             palette: None,
             frame_ms: 0.0,
+            frame_parts: [0.0; 3],
             dragging_asset: None,
             viewport_hover: None,
             renaming: None,
@@ -675,6 +711,7 @@ impl Default for UiState {
             level: Default::default(),
             search: Default::default(),
             safety: Default::default(),
+            view_tools: Default::default(),
             focus: Default::default(),
             keymap: Default::default(),
             keymap_edit: Default::default(),
@@ -903,6 +940,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_parts_start_exact_then_smooth() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let first = smooth_frame_parts([0.0; 3], [ms(2), ms(8), ms(20)]);
+        assert_eq!(first, [2.0, 8.0, 20.0]);
+        let next = smooth_frame_parts(first, [ms(12), ms(8), ms(20)]);
+        assert!((next[0] - 3.0).abs() < 1e-4 && next[1] == 8.0, "{next:?}");
+        let healed = smooth_frame_parts([f32::NAN, 1.0, 1.0], [ms(5), ms(1), ms(1)]);
+        assert_eq!(healed[0], 5.0, "a broken value restarts from the sample");
+    }
+
+    #[test]
     fn default_layout_has_every_panel() {
         let ui = UiState::default();
         for t in [
@@ -1039,6 +1088,7 @@ mod tests {
         let s = ProjectSession {
             layout: Some(default_layout()),
             camera: Some([1.0, 2.0, 3.0, 0.5, 0.2, 10.0]),
+            camera_ortho: true,
             view: ViewOptions::default(),
             asset_dir: "scripts".into(),
         };
@@ -1046,5 +1096,9 @@ mod tests {
         let back: ProjectSession = ron::from_str(&text).unwrap();
         assert_eq!(back.asset_dir, "scripts");
         assert!(back.layout.is_some());
+        assert!(back.camera_ortho);
+        // Sessions saved before orthographic views existed still load.
+        let old: ProjectSession = ron::from_str("(asset_dir: \"a\")").unwrap();
+        assert!(!old.camera_ortho && old.view.dimensions);
     }
 }

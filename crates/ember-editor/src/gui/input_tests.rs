@@ -627,3 +627,62 @@ fn hierarchy_keys_follow_the_keymap() {
     h.key(Key::F4, Modifiers::NONE);
     assert!(h.ui.renaming.is_some(), "the remapped key renames");
 }
+
+#[test]
+fn view_keys_follow_the_keymap_and_the_scene_scope() {
+    use super::view_tools::ViewCmd;
+    use crate::camera::AxisView;
+    let mut h = harness_with_entities();
+    let saved = |h: &Harness| h.core.viewport_state().bookmarks[0].is_some();
+    // The inspector has the keyboard: camera keys leave the scene alone.
+    let spot = empty_spot(&h, &Tab::Inspector);
+    h.click(spot);
+    h.key(Key::Num1, Modifiers::COMMAND);
+    h.key(Key::J, Modifiers::ALT);
+    assert!(!saved(&h), "Ctrl+1 from the inspector saved a view");
+    assert!(!h.core.editor_camera.ortho, "Alt+J from the inspector");
+    assert!(
+        status(&h).contains("Scene view or the Hierarchy"),
+        "{}",
+        status(&h)
+    );
+    // Over the scene view they work.
+    let centre = h.panel(&Tab::Scene).center();
+    h.hover(centre);
+    h.key(Key::Num1, Modifiers::COMMAND);
+    assert!(saved(&h), "Ctrl+1 saves view 1");
+    h.key(Key::J, Modifiers::ALT);
+    assert_eq!(h.core.editor_camera.axis_view(), Some(AxisView::Top));
+    h.key(Key::G, Modifiers::ALT);
+    assert!(!h.core.editor_camera.ortho, "Alt+G back to perspective");
+    // Remapped: the old key is free, the new one works, and the binding is
+    // stored under the command's own id.
+    let top = Command::View(ViewCmd::Axis(AxisView::Top));
+    let key = parse_binding("Ctrl+Alt+U").unwrap();
+    h.ui.prefs.keymap.set(top, &[key]);
+    h.idle();
+    h.key(Key::J, Modifiers::ALT);
+    assert!(!h.core.editor_camera.ortho, "the old Alt+J still works");
+    h.key(Key::U, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(h.core.editor_camera.axis_view(), Some(AxisView::Top));
+    let json = serde_json::to_string(&h.ui.prefs.keymap).unwrap();
+    assert!(json.contains("\"view_top\""), "{json}");
+    assert!(!json.contains("\"view\""), "{json}");
+}
+
+#[test]
+fn a_rebound_deselect_key_ends_the_ruler() {
+    let mut h = harness_with_entities();
+    let centre = h.panel(&Tab::Scene).center();
+    h.hover(centre);
+    h.key(Key::M, Modifiers::NONE);
+    assert!(h.ui.view_tools.ruler_on, "M starts the ruler");
+    let q = parse_binding("Ctrl+Alt+Q").unwrap();
+    h.ui.prefs.keymap.set(Command::Deselect, &[q]);
+    h.idle();
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.ui.view_tools.ruler_on, "Escape is no longer Deselect");
+    h.key(Key::Q, Modifiers::COMMAND | Modifiers::ALT);
+    assert!(!h.ui.view_tools.ruler_on, "the Deselect key ends the ruler");
+    assert_eq!(h.core.selection.len(), 1, "the selection survives");
+}

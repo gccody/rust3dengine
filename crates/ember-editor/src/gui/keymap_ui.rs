@@ -353,8 +353,12 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
                 .show(u, |u| {
                     for (k, v) in [
                         ("Right mouse + drag", "Look around (WASD / Q E to fly, Shift faster, scroll = speed)"),
-                        ("Middle mouse + drag", "Pan"),
-                        ("Alt + left drag", "Orbit around the focus"),
+                        ("Middle mouse + drag", "Pan (Shift: orbit, Ctrl: zoom; swap in Preferences → Middle drag)"),
+                        ("Alt + left drag", "Orbit around the selection"),
+                        ("Right drag (orthographic view)", "Pan"),
+                        ("Hold V (move tool)", "Vertex snap: drag a vertex onto another"),
+                        ("Hold S while moving", "Drop onto the surface under the cursor"),
+                        ("Right click (ruler)", "End the measurement"),
                         ("Mouse wheel", "Zoom"),
                         ("Double-click (hierarchy)", "Frame the entity"),
                         ("Ctrl / Shift + click", "Add to selection"),

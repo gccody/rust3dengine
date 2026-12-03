@@ -472,6 +472,28 @@ rotation (`snapping::turned_local_rotation`) instead of rebuilding it from
 a decomposed world matrix, so mirrored objects and children of
 non-uniformly scaled parents keep their orientation.
 
+**Scene view.** The editor camera (`ember_editor::camera`) is perspective
+or orthographic; orthographic axis views keep the eye at the orbit
+position (shadow distance, LOD selection, fog and light importance all
+measure from it) and clip behind it with a negative near plane, which the
+renderer accepts for orthographic cameras, so nothing in front of the
+focus is cut off; the orbit distance sizes the view. What the
+scene view and automation share lives in `ember_editor::core::viewport`:
+axis views, saved views and the grid height (per project in
+`.ember/viewport.ron`, written atomically), what a click or a box selects
+(`pick_target`: the top group first, then one level down per click; a box
+takes a group only when all its parts are inside), grid-snapped
+placement points and prefab placement resting on a surface, selection
+bounds and measurements; the `camera.*`, `viewport.grid`, `selection.box`
+and `level.place*`/`bounds`/`measure` RPC methods call these functions.
+The GUI-only parts are `gui::view_tools` (axis/saved-view commands, mouse
+schemes and the orbit pivot, ortho-aware grid, ruler, dimension labels,
+selection sync with the hierarchy and inspector), `gui::place_palette`
+(the placement hotbar) and `gui::blockout_handles` (length/width/height
+handles and uphill arrows of ramps and stairs, which edit the `blockout`
+parameters rather than the scale); their math is in plain tested
+functions and every operation is a `gui::commands` command.
+
 **Import and materials.** `EditorCore::import_files` (File → Import, files
 dropped on the window, `asset.import`) copies outside files into the
 project; a `.gltf` brings the buffers and images it references (unsafe URIs

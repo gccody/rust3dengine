@@ -370,6 +370,28 @@ fn entity_corners(
         .collect()
 }
 
+/// World-space distinct vertices of the visible, active meshes in the
+/// subtree of `root` in any `world` (also scratch worlds used to measure a
+/// prefab before placing it).
+pub(super) fn subtree_corners(world: &World, geo: &mut LevelGeometry, root: EntityId) -> Vec<Vec3> {
+    let set = with_descendants(world, &[root]);
+    let inactive = world.inactive_entities();
+    let mut out = Vec::new();
+    for id in set {
+        if inactive.contains(&id) {
+            continue;
+        }
+        if let Some(source) = world
+            .get::<MeshRenderer>(id)
+            .filter(|m| m.visible)
+            .map(|m| m.mesh.clone())
+        {
+            out.extend(entity_corners(world, geo, id, &source));
+        }
+    }
+    out
+}
+
 /// Screen-space rectangle of a mesh's bounding box (`None` if any corner is
 /// behind the camera, which means "maybe under the cursor").
 fn screen_rect(

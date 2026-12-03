@@ -258,8 +258,12 @@ impl KeymapPrefs {
 }
 
 /// The stable id of a command in the preferences (`SaveAs` → `"save_as"`).
-/// Derived from the variant name, so new commands get one automatically.
+/// Derived from the variant name, so new commands get one automatically;
+/// scene-view commands carry their own ([`super::view_tools::ViewCmd::id`]).
 pub fn command_id(cmd: Command) -> String {
+    if let Command::View(v) = cmd {
+        return v.id();
+    }
     let name = format!("{cmd:?}");
     let name = name.split('(').next().unwrap_or(&name);
     let mut out = String::with_capacity(name.len() + 4);
@@ -504,6 +508,16 @@ pub fn clipboard_chord(s: &KeyboardShortcut) -> Option<ClipboardOp> {
 /// Keys with a fixed meaning in a panel, outside the keymap: binding a
 /// command to one of them would make one key press do two things.
 pub const FIXED_KEYS: &[(Modifiers, Key, &str)] = &[
+    (
+        Modifiers::NONE,
+        Key::V,
+        "Scene view: hold to snap to vertices",
+    ),
+    (
+        Modifiers::NONE,
+        Key::S,
+        "Scene view: hold while moving to drop onto surfaces",
+    ),
     (Modifiers::NONE, Key::ArrowUp, "Hierarchy: previous entity"),
     (Modifiers::NONE, Key::ArrowDown, "Hierarchy: next entity"),
     (

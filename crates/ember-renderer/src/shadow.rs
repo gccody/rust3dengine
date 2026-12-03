@@ -36,7 +36,9 @@ pub struct CascadeParams {
     pub fov_y: f32,
     /// Viewport aspect ratio (width / height).
     pub aspect: f32,
-    /// Camera near plane distance.
+    /// Camera near plane distance. Orthographic cameras may pass a negative
+    /// near plane: the first cascade then also covers what lies behind the
+    /// eye, up to `shadow_far` back.
     pub near: f32,
     /// Distance at which shadows end (`min(camera far, max shadow distance)`).
     pub shadow_far: f32,
@@ -114,7 +116,11 @@ pub fn compute_cascades(p: &CascadeParams) -> Vec<Cascade> {
     let splits = compute_splits(p.near, p.shadow_far, count, p.split_lambda);
 
     let mut cascades = Vec::with_capacity(count as usize);
-    let mut slice_near = p.near.max(1e-4);
+    let mut slice_near = if p.ortho_half_height.is_some() && p.near < 0.0 {
+        p.near.max(-p.shadow_far.abs())
+    } else {
+        p.near.max(1e-4)
+    };
     for &split_far in &splits {
         let (c, radius) = match p.ortho_half_height {
             Some(h) => {
@@ -372,6 +378,24 @@ mod tests {
         p.caster_min_depth = Some(-1.0e9);
         let bounded = compute_cascades(&p);
         assert!(bounded[0].depth_range < MAX_CASTER_EXTENSION + 200.0);
+    }
+
+    #[test]
+    fn orthographic_cascades_reach_behind_the_eye() {
+        let view =
+            glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO, Vec3::Z);
+        let mut p = params(view);
+        p.ortho_half_height = Some(6.0);
+        p.near = -40.0;
+        let cascades = compute_cascades(&p);
+        let ws = view.inverse().transform_point3(Vec3::new(2.0, 1.0, 30.0));
+        let clip = cascades[0].view_proj.project_point3(ws);
+        assert!(clip.x.abs() <= 1.0 && clip.y.abs() <= 1.0, "{clip}");
+        // The behind-the-eye reach is bounded by the shadow distance.
+        p.near = -1.0e6;
+        let far = compute_cascades(&p);
+        assert!(far[0].texel_world_size.is_finite());
+        assert!(far[0].texel_world_size < cascades[0].texel_world_size * 10.0);
     }
 
     #[test]

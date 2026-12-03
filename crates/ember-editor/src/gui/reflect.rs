@@ -156,13 +156,17 @@ pub fn asset_field(
         _ => (icons::CIRCLE, "None".to_string(), PALETTE.text_faint),
     };
     let painter = ui.painter_at(rect.shrink(1.0));
-    painter.text(
-        rect.left_center() + egui::vec2(8.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        format!("{icon}  {text}"),
+    // Long names end in "…" before the caret (the tooltip has the path).
+    let galley = widgets::clipped_galley(
+        &painter,
+        &format!("{icon}  {text}"),
         egui::FontId::proportional(12.5),
         color,
+        rect.width() - 30.0,
+        1,
     );
+    let pos = rect.left_center() + egui::vec2(8.0, -galley.size().y / 2.0);
+    painter.galley(pos, galley, color);
     painter.text(
         rect.right_center() - egui::vec2(8.0, 0.0),
         egui::Align2::RIGHT_CENTER,

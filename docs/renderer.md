@@ -58,7 +58,9 @@ strip parsing).
 - Right-handed world, +Y up, counter-clockwise front faces, camera looks down -Z (glTF
   conventions).
 - Reversed-Z perspective projection: near maps to depth 1, far maps to 0. The depth buffer is
-  `Depth32Float`, cleared to 0, and tested with `Greater`/`GreaterEqual`.
+  `Depth32Float`, cleared to 0, and tested with `Greater`/`GreaterEqual`. Orthographic cameras
+  may use a negative near plane (the editor's ortho views keep the eye at the orbit position and
+  draw what lies behind it); the first shadow cascade then reaches back to the shadow distance.
 - UV origin is the top-left. `tangent.w` is the bitangent sign, and the bitangent points toward
   image-up (OpenGL/glTF normal maps).
 - All colors in `MaterialParams`, lights and settings are linear. `srgb_to_linear` converts UI

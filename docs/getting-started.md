@@ -34,7 +34,7 @@ game, as in the launcher.)
 | Panel | What it is for |
 |-------|----------------|
 | **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another. |
-| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, the wheel zooms, **F** frames the selection. |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. |
 | **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
 | **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. |
@@ -61,8 +61,11 @@ preset keeps its own changes, so trying another one loses nothing. Your
 changes are saved with your preferences and every menu shows the keys you
 chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be
 recorded (they run whatever is bound to them, Copy, Cut and Paste by
-default); the hierarchy's arrow keys and the script editor's Ctrl+Space and
-Ctrl+/ are fixed. The **Help** menu also opens this tutorial and the other guides in a
+default); the hierarchy's arrow keys, the scene view's held V (vertex snap)
+and S (drop onto a surface) and the script editor's Ctrl+Space and Ctrl+/ are
+fixed. The camera views (Alt+J/H/K, Alt+G), saved views (Ctrl+1..9, 1..9),
+the ruler (M), placing again (B) and the grid height (Page Up / Page Down)
+are scene commands like the others and can be changed the same way. The **Help** menu also opens this tutorial and the other guides in a
 documentation window inside the editor.
 
 The panel you last clicked owns the keyboard, and an undocked panel is no

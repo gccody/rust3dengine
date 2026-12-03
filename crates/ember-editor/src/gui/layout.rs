@@ -590,8 +590,14 @@ pub fn status_hint(ctx: &egui::Context, core: &EditorCore, ui: &UiState) -> Stri
             .into_iter()
             .filter_map(key)
             .collect();
+        let middle = match ui.prefs.middle_drag {
+            super::view_tools::MiddleDrag::Pan => "Middle-drag: pan (Shift: orbit)",
+            super::view_tools::MiddleDrag::Orbit => "Middle-drag: orbit (Shift: pan)",
+        };
         join(vec![
-            Some("Right-drag: look + WASD fly · Middle-drag: pan · Wheel: zoom".into()),
+            Some(format!(
+                "Right-drag: look + WASD fly · {middle} · Wheel: zoom"
+            )),
             key(Command::Frame).map(|k| format!("{k}: frame")),
             (tools.len() == 3).then(|| format!("{}: move/rotate/scale", tools.join("/"))),
             key(Command::Palette).map(|k| format!("{k}: commands")),

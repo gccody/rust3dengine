@@ -28,9 +28,7 @@ pub fn row_with_tip<R>(
     tip: Option<&str>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    // The label column shrinks on narrow panels (small screens) so the
-    // values keep room; it never grows past LABEL_WIDTH.
-    let lw = (ui.available_width() * 0.32).clamp(64.0, LABEL_WIDTH);
+    let lw = label_width(ui.available_width());
     let r = ui.horizontal(|ui| {
         ui.set_min_height(ROW_HEIGHT);
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(lw, ROW_HEIGHT), Sense::hover());
@@ -65,6 +63,41 @@ pub fn row_with_tip<R>(
             .inner
     });
     r.inner
+}
+
+/// Room the value side of a row needs: three compact XYZ fields.
+pub const VALUE_MIN_WIDTH: f32 = 182.0;
+
+/// Width of the label column of a property row in a panel `available`
+/// points wide: up to 48 % of the row while the values keep
+/// [`VALUE_MIN_WIDTH`], at least 72 and at most [`LABEL_WIDTH`], so labels
+/// such as "Linear damping" or "Chromatic aberration" fit in an inspector
+/// at 1366×768 without pushing the XYZ fields out of the panel.
+pub fn label_width(available: f32) -> f32 {
+    if available.is_finite() {
+        (available * 0.48)
+            .min(available - VALUE_MIN_WIDTH)
+            .clamp(72.0, LABEL_WIDTH)
+    } else {
+        LABEL_WIDTH
+    }
+}
+
+/// `text` laid out in at most `rows` rows of `width` points, ending in "…"
+/// when it does not fit (file names in tiles and asset fields).
+pub fn clipped_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+    rows: usize,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, width.max(8.0));
+    job.wrap.max_rows = rows.max(1);
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
 }
 
 fn ellipsize(text: &str, width: f32, ui: &Ui) -> String {
@@ -728,6 +761,48 @@ mod tests {
 
     fn hex_of(c: Vec3) -> String {
         hex_in(c, ColorSpace::Linear)
+    }
+
+    #[test]
+    fn labels_fit_at_small_widths_and_long_names_end_in_an_ellipsis() {
+        // A 1366×768 inspector is about 318 points wide.
+        let lw = label_width(318.0);
+        assert!(lw >= 130.0, "{lw}");
+        assert!(318.0 - lw >= VALUE_MIN_WIDTH, "values keep their room");
+        assert_eq!(label_width(2000.0), LABEL_WIDTH);
+        assert_eq!(label_width(10.0), 72.0);
+        assert_eq!(label_width(f32::NAN), LABEL_WIDTH);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut checked = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+            egui::CentralPanel::default().show(root, |u| {
+                let font = egui::FontId::proportional(theme::BODY_SIZE - 0.5);
+                // The inspector's longest common labels fit the column.
+                for label in ["Linear damping", "Chromatic aberration", "Field of view"] {
+                    let w = u
+                        .painter()
+                        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    assert!(w <= lw - 6.0, "{label}: {w} > {}", lw - 6.0);
+                }
+                let g = clipped_galley(
+                    u.painter(),
+                    "a_really_long_texture_name_that_never_fits.png",
+                    egui::FontId::proportional(12.5),
+                    Color32::WHITE,
+                    80.0,
+                    1,
+                );
+                assert_eq!(g.rows.len(), 1);
+                assert!(g.text().ends_with('…') || g.rows[0].text().ends_with('…'));
+                assert!(g.size().x <= 80.5);
+                checked = true;
+            });
+        });
+        out.textures_delta.clear();
+        assert!(checked);
     }
 
     #[test]

@@ -269,14 +269,27 @@ impl Gizmo {
         viewport: Vec2,
     ) -> Self {
         let dist = (camera.position - origin).length().max(1e-3);
-        let world_per_pixel = 2.0 * dist * (camera.fov_y_radians * 0.5).tan() / viewport.y.max(1.0);
+        // An orthographic view has the same scale everywhere, and its "eye"
+        // for view-facing handles is straight back along the view direction
+        // (the renderer's eye is far behind the scene).
+        let (world_per_pixel, eye) = match camera.ortho_half_extent() {
+            Some(half) => {
+                let back = camera.view.inverse().transform_vector3(Vec3::Z);
+                let back = back.normalize_or(Vec3::Z);
+                (2.0 * half / viewport.y.max(1.0), origin + back * dist)
+            }
+            None => (
+                2.0 * dist * (camera.fov_y_radians * 0.5).tan() / viewport.y.max(1.0),
+                camera.position,
+            ),
+        };
         Self {
             mode,
             space,
             origin,
             rotation: rotation.normalize(),
             length: GIZMO_PIXELS * world_per_pixel,
-            eye: camera.position,
+            eye,
             bounds: None,
         }
     }
@@ -767,6 +780,7 @@ mod tests {
             pitch: 0.3,
             distance: 10.0,
             fov_y_degrees: 60.0,
+            ortho: false,
         }
         .desc();
         let size = Vec2::new(800.0, 600.0);
@@ -1034,6 +1048,7 @@ mod tests {
             pitch: 0.0,
             distance: 10.0,
             fov_y_degrees: 60.0,
+            ortho: false,
         }
         .desc();
         let size = Vec2::new(800.0, 600.0);
@@ -1045,6 +1060,30 @@ mod tests {
             Axis::X
         };
         assert!(!axes.contains(&view_axis), "{axes:?}");
+    }
+
+    #[test]
+    fn orthographic_views_size_the_gizmo_by_zoom_not_eye_distance() {
+        let mut ec = EditorCamera::default();
+        ec.set_axis_view(crate::camera::AxisView::Top, true);
+        let cam = ec.desc();
+        let size = Vec2::new(800.0, 600.0);
+        let g = Gizmo::new(GizmoMode::Translate, Vec3::ZERO, Quat::IDENTITY, &cam, size);
+        let expected = GIZMO_PIXELS * ec.world_per_pixel(size.y);
+        assert!(
+            (g.length - expected).abs() < 1e-4,
+            "{} vs {expected}",
+            g.length
+        );
+        // View-facing handles face straight up out of a top view.
+        assert!((g.eye - g.origin).normalize().abs_diff_eq(Vec3::Y, 1e-4));
+        // The X axis of a top view is drawn and draggable.
+        let axes: Vec<Axis> = g.handles(&cam, size).iter().map(|h| h.axis).collect();
+        assert!(
+            axes.contains(&Axis::X) && axes.contains(&Axis::Z),
+            "{axes:?}"
+        );
+        assert!(!axes.contains(&Axis::Y), "Y points at the viewer: {axes:?}");
     }
 
     #[test]

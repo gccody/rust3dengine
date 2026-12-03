@@ -1,0 +1,499 @@
+//! JSON-RPC methods for the scene view: the editor camera (axis and
+//! orthographic views, framing, saved views), the grid height, box
+//! selection, grid-snapped placement, selection bounds and measuring.
+//! They call the same [`crate::core::viewport`] functions as the viewport
+//! tools (Alt+J/H/K views, Ctrl+1..9 bookmarks, the placement palette, the
+//! ruler), so automation clients see and build what a designer would.
+//! Kept in their own table like [`super::level`]; `rpc.methods` and
+//! `docs/rpc.md` list it.
+
+use ember_runtime::core::EntityId;
+use ember_runtime::core::glam::{Vec2, Vec3};
+use serde_json::{Value, json};
+
+use super::methods::{MethodDoc, finite_param, from_editor, id_list, opt_bool, param, vec3_param};
+use super::server::RpcError;
+use crate::camera::{AxisView, CameraBookmark, EditorCamera};
+use crate::core::viewport::{BOOKMARK_SLOTS, box_select_targets, measure};
+use crate::core::{EditorCore, SurfaceHit};
+
+/// The scene-view methods, in documentation order.
+pub const METHODS: &[MethodDoc] = &[
+    MethodDoc {
+        name: "camera.get",
+        params: "",
+        doc: "The editor camera: {focus, yaw_degrees, pitch_degrees, distance, fov_degrees, ortho, ortho_half_height, view (\"Top\", \"Front\", ..., \"Perspective\" or \"Orthographic\"), position}.",
+    },
+    MethodDoc {
+        name: "camera.set",
+        params: "focus?: [x,y,z], yaw_degrees?: float, pitch_degrees?: float (-90..=90), distance?: float (0.05..=5000), fov_degrees?: float (20..=120), ortho?: bool",
+        doc: "Move the editor camera (only the given fields change; the distance is also the orthographic zoom). Returns camera.get.",
+    },
+    MethodDoc {
+        name: "camera.view",
+        params: "view: \"top\"|\"bottom\"|\"front\"|\"back\"|\"right\"|\"left\"|\"perspective\", ortho?: bool (true for axis views)",
+        doc: "Look at the focus from an axis side (orthographic unless `ortho: false`) like Alt+J/H/K in the scene view, or `perspective` to return to a perspective projection keeping the angle. Returns camera.get.",
+    },
+    MethodDoc {
+        name: "camera.frame",
+        params: "ids?: [int] (default: the selection)",
+        doc: "Frame the objects (their meshes' bounds, or their origins) like F in the scene view. Returns camera.get.",
+    },
+    MethodDoc {
+        name: "camera.bookmark_save",
+        params: "slot: int (1..=9)",
+        doc: "Save the current editor view in a bookmark slot (Ctrl+1..9 in the scene view). Saved per project in .ember/viewport.ron. Returns the bookmark {focus, yaw, pitch, distance, ortho}.",
+    },
+    MethodDoc {
+        name: "camera.bookmark_restore",
+        params: "slot: int (1..=9)",
+        doc: "Move the editor camera to a saved view (1..9 in the scene view). Fails for an empty slot. Returns camera.get.",
+    },
+    MethodDoc {
+        name: "camera.bookmark_clear",
+        params: "slot: int (1..=9)",
+        doc: "Forget a saved view. Returns {cleared: bool}.",
+    },
+    MethodDoc {
+        name: "camera.bookmarks",
+        params: "",
+        doc: "Every bookmark slot: {bookmarks: [null | {slot, focus, yaw, pitch, distance, ortho}]} (index 0 is slot 1).",
+    },
+    MethodDoc {
+        name: "viewport.grid",
+        params: "height?: float (±10000)",
+        doc: "Get or set the height of the editor grid, which is also the plane objects are placed on when nothing is under the cursor. Saved per project. Returns {height}.",
+    },
+    MethodDoc {
+        name: "selection.box",
+        params: "min: [x,y], max: [x,y] (viewport pixels), viewport: [w,h], additive?: bool",
+        doc: "Box selection through the editor camera: selects every visible object whose origin projects into the rectangle, as a click would given the current selection (an imported model, blockout piece or level folder is selected as a whole only when all of its visible parts are inside; with a group selected the box drills one level into it). `additive` keeps the current selection. Returns selection.get.",
+    },
+    MethodDoc {
+        name: "level.placement_point",
+        params: "origin: [x,y,z], direction: [x,y,z], snap?: float (grid step), exclude?: [int]",
+        doc: "Where the placement palette would put something along the ray: the nearest visible mesh surface, else the grid plane, else 10 m along the ray; `snap` rounds the point to the grid within the surface (the height on a floor is kept). Returns {entity, point, normal, distance}.",
+    },
+    MethodDoc {
+        name: "level.place_prefab",
+        params: "path: string, origin: [x,y,z], direction: [x,y,z], snap?: float",
+        doc: "Placement palette for prefabs: instantiate a linked prefab with its lowest point resting on level.placement_point, uniquely named. One undo step. Returns {id, point}.",
+    },
+    MethodDoc {
+        name: "level.bounds",
+        params: "ids?: [int] (default: the selection)",
+        doc: "World-space bounding box of the objects' visible meshes and descendants (objects without meshes count with their origin), as the scene view's dimension labels show it: {min, max, size, center}.",
+    },
+    MethodDoc {
+        name: "level.measure",
+        params: "from: [x,y,z], to: [x,y,z]",
+        doc: "Distance between two points, like the scene view's ruler: {distance, horizontal, delta}.",
+    },
+];
+
+fn req_vec3(p: &Value, name: &str) -> Result<Vec3, RpcError> {
+    let v = vec3_param(p, name)?
+        .ok_or_else(|| RpcError::invalid_params(format!("missing `{name}` ([x, y, z])")))?;
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(RpcError::invalid_params(format!("`{name}` must be finite")))
+    }
+}
+
+fn req_vec2(p: &Value, name: &str) -> Result<Vec2, RpcError> {
+    let bad = || RpcError::invalid_params(format!("`{name}` must be [x, y] (finite numbers)"));
+    let arr = param(p, name).and_then(Value::as_array).ok_or_else(bad)?;
+    if arr.len() != 2 {
+        return Err(bad());
+    }
+    let x = arr[0].as_f64().ok_or_else(bad)? as f32;
+    let y = arr[1].as_f64().ok_or_else(bad)? as f32;
+    let v = Vec2::new(x, y);
+    if v.is_finite() { Ok(v) } else { Err(bad()) }
+}
+
+fn slot(p: &Value) -> Result<usize, RpcError> {
+    let s = param(p, "slot")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| RpcError::invalid_params("missing integer `slot` (1..=9)"))?;
+    usize::try_from(s).map_err(|_| RpcError::invalid_params("`slot` is too large"))
+}
+
+fn ids_or_selection(core: &EditorCore, p: &Value) -> Result<Vec<EntityId>, RpcError> {
+    if param(p, "ids").is_some() {
+        id_list(p, "ids")
+    } else {
+        Ok(core.selection.ids().to_vec())
+    }
+}
+
+/// The editor camera as JSON (`camera.get`).
+pub fn camera_json(c: &EditorCamera) -> Value {
+    json!({
+        "focus": c.focus.to_array(),
+        "yaw_degrees": c.yaw.to_degrees(),
+        "pitch_degrees": c.pitch.to_degrees(),
+        "distance": c.distance,
+        "fov_degrees": c.fov_y_degrees,
+        "ortho": c.ortho,
+        "ortho_half_height": c.ortho_half_height(),
+        "view": c.view_name(),
+        "position": c.position().to_array(),
+    })
+}
+
+fn bookmark_json(slot: usize, b: &CameraBookmark) -> Value {
+    json!({
+        "slot": slot,
+        "focus": b.focus,
+        "yaw": b.yaw,
+        "pitch": b.pitch,
+        "distance": b.distance,
+        "ortho": b.ortho,
+    })
+}
+
+fn hit_json(h: &SurfaceHit) -> Value {
+    json!({
+        "entity": h.entity.map(|e| e.0),
+        "point": h.point.to_array(),
+        "normal": h.normal.to_array(),
+        "distance": h.distance,
+    })
+}
+
+fn opt_snap(p: &Value) -> Result<Option<f32>, RpcError> {
+    match finite_param(p, "snap")? {
+        Some(s) if s <= 0.0 => Err(RpcError::invalid_params("`snap` must be positive")),
+        other => Ok(other),
+    }
+}
+
+/// Handles a scene-view method; `None` when `method` is not one.
+pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
+    let result = match method {
+        "camera.get" => Ok(camera_json(&core.editor_camera)),
+        "camera.set" => (|| {
+            let mut c = core.editor_camera;
+            if let Some(f) = vec3_param(p, "focus")? {
+                if !f.is_finite() {
+                    return Err(RpcError::invalid_params("`focus` must be finite"));
+                }
+                c.focus = f;
+            }
+            if let Some(y) = finite_param(p, "yaw_degrees")? {
+                c.yaw = y.to_radians();
+            }
+            if let Some(v) = finite_param(p, "pitch_degrees")? {
+                if !(-90.0..=90.0).contains(&v) {
+                    return Err(RpcError::invalid_params(
+                        "`pitch_degrees` must be in -90..=90",
+                    ));
+                }
+                c.pitch = v.to_radians();
+            }
+            if let Some(d) = finite_param(p, "distance")? {
+                if !(0.05..=5000.0).contains(&d) {
+                    return Err(RpcError::invalid_params(
+                        "`distance` must be in 0.05..=5000",
+                    ));
+                }
+                c.distance = d;
+            }
+            if let Some(f) = finite_param(p, "fov_degrees")? {
+                if !(20.0..=120.0).contains(&f) {
+                    return Err(RpcError::invalid_params(
+                        "`fov_degrees` must be in 20..=120",
+                    ));
+                }
+                c.fov_y_degrees = f;
+            }
+            if let Some(o) = opt_bool(p, "ortho")? {
+                c.ortho = o;
+            }
+            core.editor_camera = c;
+            Ok(camera_json(&core.editor_camera))
+        })(),
+        "camera.view" => (|| {
+            let name = param(p, "view")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("missing string parameter `view`"))?;
+            if name.eq_ignore_ascii_case("perspective") {
+                core.editor_camera.ortho = false;
+            } else {
+                let view = AxisView::from_name(name).ok_or_else(|| {
+                    RpcError::invalid_params(format!(
+                        "unknown view `{name}`; expected top, bottom, front, back, right, left or perspective"
+                    ))
+                })?;
+                let ortho = opt_bool(p, "ortho")?.unwrap_or(true);
+                core.set_axis_view(view, ortho);
+            }
+            Ok(camera_json(&core.editor_camera))
+        })(),
+        "camera.frame" => (|| {
+            let ids = ids_or_selection(core, p)?;
+            if ids.is_empty() {
+                return Err(RpcError::invalid_params(
+                    "nothing to frame (no ids, empty selection)",
+                ));
+            }
+            let (lo, hi) = core
+                .world_bounds(&ids)
+                .ok_or_else(|| RpcError::invalid_params("none of the entities exist"))?;
+            let radius = ((hi - lo).length() * 0.5).max(0.25);
+            core.editor_camera.frame((lo + hi) * 0.5, radius);
+            Ok(camera_json(&core.editor_camera))
+        })(),
+        "camera.bookmark_save" => (|| {
+            let s = slot(p)?;
+            let b = core.save_bookmark(s).map_err(from_editor)?;
+            Ok(bookmark_json(s, &b))
+        })(),
+        "camera.bookmark_restore" => (|| {
+            let s = slot(p)?;
+            core.restore_bookmark(s).map_err(from_editor)?;
+            Ok(camera_json(&core.editor_camera))
+        })(),
+        "camera.bookmark_clear" => (|| {
+            let s = slot(p)?;
+            let cleared = core.clear_bookmark(s).map_err(from_editor)?;
+            Ok(json!({ "cleared": cleared }))
+        })(),
+        "camera.bookmarks" => {
+            let list: Vec<Value> = core
+                .viewport_state()
+                .bookmarks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| match b {
+                    Some(b) => bookmark_json(i + 1, b),
+                    None => Value::Null,
+                })
+                .collect();
+            debug_assert_eq!(list.len(), BOOKMARK_SLOTS);
+            Ok(json!({ "bookmarks": list }))
+        }
+        "viewport.grid" => (|| {
+            if let Some(h) = finite_param(p, "height")? {
+                core.set_grid_height(h).map_err(from_editor)?;
+            } else if param(p, "height").is_some() {
+                return Err(RpcError::invalid_params("`height` must be a finite number"));
+            }
+            Ok(json!({ "height": core.grid_height() }))
+        })(),
+        "selection.box" => (|| {
+            let min = req_vec2(p, "min")?;
+            let max = req_vec2(p, "max")?;
+            let size = req_vec2(p, "viewport")?;
+            if !(1.0..=16384.0).contains(&size.x) || !(1.0..=16384.0).contains(&size.y) {
+                return Err(RpcError::invalid_params(
+                    "`viewport` must be within 1..=16384",
+                ));
+            }
+            let additive = opt_bool(p, "additive")?.unwrap_or(false);
+            let cam = core.editor_camera.desc();
+            let hits = box_select_targets(
+                core.active_world(),
+                &cam,
+                size,
+                min,
+                max,
+                core.selection.ids(),
+            );
+            if !additive {
+                core.selection.clear();
+            }
+            for h in hits {
+                core.selection.add(h);
+            }
+            Ok(json!({
+                "id": core.selection.primary().map(|s| s.0),
+                "ids": core.selection.ids().iter().map(|s| s.0).collect::<Vec<_>>(),
+            }))
+        })(),
+        "level.placement_point" => (|| {
+            let origin = req_vec3(p, "origin")?;
+            let dir = req_vec3(p, "direction")?;
+            let snap = opt_snap(p)?;
+            let exclude = if param(p, "exclude").is_some() {
+                id_list(p, "exclude")?
+            } else {
+                Vec::new()
+            };
+            let hit = core
+                .placement_point(origin, dir, snap, &exclude)
+                .map_err(from_editor)?;
+            Ok(hit_json(&hit))
+        })(),
+        "level.place_prefab" => (|| {
+            let path = param(p, "path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("missing string parameter `path`"))?
+                .to_string();
+            let origin = req_vec3(p, "origin")?;
+            let dir = req_vec3(p, "direction")?;
+            let snap = opt_snap(p)?;
+            let hit = core
+                .placement_point(origin, dir, snap, &[])
+                .map_err(from_editor)?;
+            let id = core
+                .place_prefab(&path, hit.point, hit.normal)
+                .map_err(from_editor)?;
+            Ok(json!({ "id": id.0, "point": hit.point.to_array() }))
+        })(),
+        "level.bounds" => (|| {
+            let ids = ids_or_selection(core, p)?;
+            let (lo, hi) = core
+                .world_bounds(&ids)
+                .ok_or_else(|| RpcError::invalid_params("none of the entities exist"))?;
+            Ok(json!({
+                "min": lo.to_array(),
+                "max": hi.to_array(),
+                "size": (hi - lo).to_array(),
+                "center": ((lo + hi) * 0.5).to_array(),
+            }))
+        })(),
+        "level.measure" => (|| {
+            let m = measure(req_vec3(p, "from")?, req_vec3(p, "to")?);
+            Ok(json!({
+                "distance": m.distance,
+                "horizontal": m.horizontal,
+                "delta": m.delta.to_array(),
+            }))
+        })(),
+        _ => return None,
+    };
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, EditorCore) {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        (dir, core)
+    }
+
+    fn call(core: &mut EditorCore, method: &str, p: Value) -> Result<Value, RpcError> {
+        dispatch(core, method, &p).expect("known method")
+    }
+
+    #[test]
+    fn camera_views_and_bookmarks_round_trip() {
+        let (_d, mut core) = project();
+        let v = call(&mut core, "camera.view", json!({"view": "top"})).unwrap();
+        assert_eq!(v["view"], "Top");
+        assert_eq!(v["ortho"], true);
+        let v = call(
+            &mut core,
+            "camera.view",
+            json!({"view": "Front", "ortho": false}),
+        )
+        .unwrap();
+        assert_eq!(v["view"], "Perspective");
+        assert_eq!(v["ortho"], false);
+        assert!(call(&mut core, "camera.view", json!({"view": "sideways"})).is_err());
+        assert!(call(&mut core, "camera.view", json!({})).is_err());
+        let v = call(
+            &mut core,
+            "camera.set",
+            json!({"focus": [1, 2, 3], "distance": 20, "ortho": true, "pitch_degrees": 90, "yaw_degrees": 0}),
+        )
+        .unwrap();
+        assert_eq!(v["view"], "Top");
+        assert_eq!(v["focus"], json!([1.0, 2.0, 3.0]));
+        for bad in [
+            json!({"distance": 0}),
+            json!({"pitch_degrees": 91}),
+            json!({"fov_degrees": 5}),
+            json!({"focus": [1, 2]}),
+        ] {
+            assert!(call(&mut core, "camera.set", bad.clone()).is_err(), "{bad}");
+        }
+        let b = call(&mut core, "camera.bookmark_save", json!({"slot": 2})).unwrap();
+        assert_eq!(b["slot"], 2);
+        call(&mut core, "camera.view", json!({"view": "perspective"})).unwrap();
+        let v = call(&mut core, "camera.bookmark_restore", json!({"slot": 2})).unwrap();
+        assert_eq!(v["view"], "Top");
+        let list = call(&mut core, "camera.bookmarks", json!({})).unwrap();
+        assert_eq!(list["bookmarks"].as_array().unwrap().len(), BOOKMARK_SLOTS);
+        assert!(list["bookmarks"][0].is_null());
+        assert_eq!(list["bookmarks"][1]["slot"], 2);
+        assert!(call(&mut core, "camera.bookmark_restore", json!({"slot": 5})).is_err());
+        assert!(call(&mut core, "camera.bookmark_save", json!({"slot": 0})).is_err());
+        assert!(call(&mut core, "camera.bookmark_save", json!({})).is_err());
+        let c = call(&mut core, "camera.bookmark_clear", json!({"slot": 2})).unwrap();
+        assert_eq!(c["cleared"], true);
+    }
+
+    #[test]
+    fn grid_box_selection_placement_and_measuring() {
+        let (_d, mut core) = project();
+        let g = call(&mut core, "viewport.grid", json!({"height": 1.5})).unwrap();
+        assert_eq!(g["height"], 1.5);
+        assert!(call(&mut core, "viewport.grid", json!({"height": "high"})).is_err());
+        assert_eq!(
+            call(&mut core, "viewport.grid", json!({})).unwrap()["height"],
+            1.5
+        );
+        let hit = call(
+            &mut core,
+            "level.placement_point",
+            json!({"origin": [0.3, 10, 0.2], "direction": [0, -1, 0], "snap": 1}),
+        )
+        .unwrap();
+        assert_eq!(hit["point"], json!([0.0, 1.5, 0.0]));
+        assert!(
+            call(
+                &mut core,
+                "level.placement_point",
+                json!({"origin": [0, 1, 0], "direction": [0, -1, 0], "snap": -1}),
+            )
+            .is_err()
+        );
+        // Box selection through the editor camera picks the scene objects.
+        let all = call(
+            &mut core,
+            "selection.box",
+            json!({"min": [0, 0], "max": [800, 600], "viewport": [800, 600]}),
+        )
+        .unwrap();
+        let n = all["ids"].as_array().unwrap().len();
+        assert!(n > 0, "the default scene has objects in view: {all}");
+        assert!(
+            call(
+                &mut core,
+                "selection.box",
+                json!({"min": [0, 0], "max": [8, 6], "viewport": [0, 600]}),
+            )
+            .is_err()
+        );
+        let b = call(&mut core, "level.bounds", json!({})).unwrap();
+        assert_eq!(b["size"].as_array().unwrap().len(), 3);
+        assert!(call(&mut core, "level.bounds", json!({"ids": [999999]})).is_err());
+        let f = call(&mut core, "camera.frame", json!({})).unwrap();
+        assert!(f["distance"].as_f64().unwrap() > 0.0);
+        core.selection.clear();
+        assert!(call(&mut core, "camera.frame", json!({})).is_err());
+        let m = call(
+            &mut core,
+            "level.measure",
+            json!({"from": [0, 0, 0], "to": [3, 0, 4]}),
+        )
+        .unwrap();
+        assert_eq!(m["distance"], 5.0);
+        assert!(call(&mut core, "level.measure", json!({"from": [0, 0, 0]})).is_err());
+        assert!(
+            call(
+                &mut core,
+                "level.place_prefab",
+                json!({"path": "nope.prefab.ron", "origin": [0, 5, 0], "direction": [0, -1, 0]}),
+            )
+            .is_err()
+        );
+    }
+}

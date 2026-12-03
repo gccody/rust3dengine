@@ -756,11 +756,14 @@ fn tile_widget(
         );
     }
     let name = file_name(path);
-    let galley = p.layout(
-        name.to_string(),
+    // Two rows at most; longer names end in "…" (the tooltip has the path).
+    let galley = widgets::clipped_galley(
+        &p,
+        name,
         FontId::proportional(11.5),
         PALETTE.text,
         tile - 4.0,
+        2,
     );
     let text_pos = egui::pos2(
         rect.center().x - galley.size().x.min(tile - 4.0) / 2.0,
