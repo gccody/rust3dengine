@@ -866,6 +866,28 @@ fn every_ui_preset_builds_a_laid_out_element() {
         texts.contains(&"\u{2039}Score\u{203a}".to_string()),
         "{texts:?}"
     );
+    // Screenshots show the UI as the game draws it: no placeholder.
+    let game_texts: Vec<String> = core
+        .ui_game_commands(screen, 1.0)
+        .iter()
+        .filter_map(|c| match c {
+            ember_runtime::hud::UiCommand::TextBox(t) => Some(t.style.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !game_texts.iter().any(|t| t.contains('\u{2039}')),
+        "{game_texts:?}"
+    );
+    // ... and clicking that placeholder in the scene view selects the text.
+    let layout = core.ui_layout(screen, 1.0);
+    let r = layout.node(score).unwrap().rect;
+    let centre = (r.min + r.max) * 0.5;
+    assert_eq!(
+        crate::gui::ui_tools::pick(&core.world, &layout, centre, &[]),
+        Some(score),
+        "an empty text can be picked"
+    );
     // A non-UI parent falls back to the canvas.
     let cube = core.create_entity("Cube", None, None).unwrap();
     let text = core.create_ui(UiPreset::Text, Some(cube)).unwrap();

@@ -148,6 +148,8 @@ pub enum Action {
         pos: Vec2,
         /// Toggle into the selection instead of replacing it.
         add: bool,
+        /// Select this (a game-UI element under the pointer) when no 3D object is hit.
+        fallback: Option<EntityId>,
     },
     /// Right-click in the viewport: select what is under the cursor for
     /// the context menu (keeping a multi-selection that contains it;

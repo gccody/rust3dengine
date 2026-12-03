@@ -11,7 +11,7 @@ use ember_core::{
     BodyType, CharacterController, Collider, ColliderShape, EntityId, RigidBody, Transform,
     Velocity, World,
 };
-use ember_physics::{Physics, PhysicsError};
+use ember_physics::{ContactEvent, Physics, PhysicsError};
 
 /// Capsule half height + radius: the centre's height above the ground.
 const STAND: f32 = 0.82;
@@ -643,4 +643,190 @@ fn scripts_can_set_the_velocity() {
     // Garbage is ignored.
     p2.set_character_velocity(c2, Vec3::Y, Vec3::splat(f32::NAN));
     assert_eq!(p2.character_velocity(c2, Vec3::Y), Vec3::ZERO);
+}
+
+/// Ground steeper than `max_slope_degrees` is not ground: jumping again and
+/// again against a steep slope must not climb it (a grounded report there
+/// used to refresh the jump on every touch).
+#[test]
+fn jumping_does_not_climb_slopes_steeper_than_the_limit() {
+    for degrees in [50.0, 60.0, 70.0, 80.0] {
+        let (mut w, mut p) = world_with_floor();
+        let top = ramp(&mut w, 1.0, degrees, 12.0);
+        let c = character(&mut w, Vec3::ZERO, CharacterController::default());
+        step(&mut p, &mut w, 1);
+        let mut peak = f32::MIN;
+        let mut grounded_on_slope = 0;
+        for i in 0..600 {
+            if i % 3 == 0 {
+                p.jump_character(c);
+            }
+            p.walk_character(&mut w, c, Vec3::new(4.0, 0.0, 0.0), DT)
+                .unwrap();
+            step(&mut p, &mut w, 1);
+            let at = pos(&w, c);
+            peak = peak.max(at.y);
+            if p.is_grounded(c) && at.y > STAND + 0.3 {
+                grounded_on_slope += 1;
+            }
+        }
+        // One jump from the floor reaches about 1.2 m (plus a little the
+        // slope gives the capsule's rim); repeated jumps must not add up.
+        assert!(
+            peak < STAND + 1.2 + 0.6,
+            "{degrees}°: climbed to {peak} (top {top})"
+        );
+        assert_eq!(grounded_on_slope, 0, "{degrees}°: grounded on the slope");
+    }
+}
+
+/// Walks with `wish` for `steps` steps and returns the collision events.
+fn walk_events(
+    p: &mut Physics,
+    w: &mut World,
+    c: EntityId,
+    wish: Vec3,
+    steps: usize,
+) -> Vec<ContactEvent> {
+    let mut events = Vec::new();
+    for _ in 0..steps {
+        p.walk_character(w, c, wish, DT).unwrap();
+        events.extend(step(p, w, 1));
+    }
+    events
+}
+
+/// How many `started` (or ended) events between `a` and `b`.
+fn touches(events: &[ContactEvent], a: EntityId, b: EntityId, started: bool) -> usize {
+    events
+        .iter()
+        .filter(|e| {
+            e.started == started
+                && ((e.collider_a == a && e.collider_b == b)
+                    || (e.collider_a == b && e.collider_b == a))
+        })
+        .count()
+}
+
+/// The controller keeps a gap to solid objects, so rapier sees no contact:
+/// the motor reports what a character touches as collision events, once per
+/// touch (standing on the floor or pressing against a wall does not
+/// flicker), and the end once it moves away.
+#[test]
+fn touching_solid_objects_reports_collision_events() {
+    let (mut w, mut p) = world_with_floor();
+    let floor_id = w.find_by_name("Floor").unwrap();
+    let wall = fixed_box(&mut w, Vec3::new(2.0, 1.0, 0.0), Vec3::new(0.25, 1.0, 2.0));
+    let c = character(&mut w, Vec3::ZERO, CharacterController::default());
+    step(&mut p, &mut w, 1);
+    // Walk into the wall and keep pushing.
+    let events = walk_events(&mut p, &mut w, c, Vec3::new(3.0, 0.0, 0.0), 120);
+    assert_eq!(touches(&events, c, floor_id, true), 1, "{events:#?}");
+    assert_eq!(touches(&events, c, floor_id, false), 0, "{events:#?}");
+    assert_eq!(touches(&events, c, wall, true), 1, "{events:#?}");
+    assert_eq!(touches(&events, c, wall, false), 0, "{events:#?}");
+    // Walk away: the wall touch ends, once; the floor stays.
+    let events = walk_events(&mut p, &mut w, c, Vec3::new(-3.0, 0.0, 0.0), 60);
+    assert_eq!(touches(&events, c, wall, false), 1, "{events:#?}");
+    assert_eq!(touches(&events, c, wall, true), 0, "{events:#?}");
+    assert_eq!(touches(&events, c, floor_id, false), 0, "{events:#?}");
+    // A jump leaves the floor and lands again.
+    p.jump_character(c);
+    let events = walk_events(&mut p, &mut w, c, Vec3::ZERO, 90);
+    assert_eq!(touches(&events, c, floor_id, false), 1, "{events:#?}");
+    assert_eq!(touches(&events, c, floor_id, true), 1, "{events:#?}");
+    assert!(events.iter().all(|e| !e.sensor));
+}
+
+/// A character moved by something else (a respawn) has no ground until it
+/// finds some: no jump in mid-air from the old floor's coyote time.
+#[test]
+fn teleporting_forgets_the_old_ground() {
+    let (mut w, mut p) = world_with_floor();
+    let c = character(&mut w, Vec3::ZERO, CharacterController::default());
+    step(&mut p, &mut w, 1);
+    walk(&mut p, &mut w, c, Vec3::ZERO, 10);
+    assert!(p.is_grounded(c));
+    // Teleport 5 m up and try to jump right away.
+    w.get_mut::<Transform>(c).unwrap().translation.y += 5.0;
+    p.jump_character(c);
+    let r = p.walk_character(&mut w, c, Vec3::ZERO, DT).unwrap();
+    step(&mut p, &mut w, 1);
+    assert!(!r.grounded);
+    assert!(!p.character_jumped(c), "jumped in mid-air after a teleport");
+    assert!(p.character_velocity(c, Vec3::Y).y <= 0.0);
+    // It falls and lands normally (the landing is reported).
+    let mut landed = 0;
+    for _ in 0..120 {
+        let r = p.walk_character(&mut w, c, Vec3::ZERO, DT).unwrap();
+        step(&mut p, &mut w, 1);
+        landed += usize::from(r.landed);
+    }
+    assert_eq!(landed, 1);
+    assert!((pos(&w, c).y - STAND).abs() < 0.05);
+
+    // Launched by a script (a jump pad): no coyote-time jump on top.
+    p.set_character_velocity(c, Vec3::Y, Vec3::new(0.0, 3.0, 0.0));
+    assert!(!p.is_grounded(c));
+    walk(&mut p, &mut w, c, Vec3::ZERO, 3);
+    p.jump_character(c);
+    walk(&mut p, &mut w, c, Vec3::ZERO, 1);
+    assert!(!p.character_jumped(c), "jumped again in the air");
+}
+
+/// Spawned standing on the ground, the first move does not "land".
+#[test]
+fn no_landing_on_the_first_move() {
+    let (mut w, mut p) = world_with_floor();
+    let c = character(&mut w, Vec3::ZERO, CharacterController::default());
+    step(&mut p, &mut w, 1);
+    let r = p.walk_character(&mut w, c, Vec3::ZERO, DT).unwrap();
+    assert!(r.grounded);
+    assert!(!r.landed);
+    assert!(!p.character_landed(c));
+}
+
+/// Pushing a dynamic crate keeps (most of) the walking pace; the crate is
+/// not a wall that resets the speed every step.
+#[test]
+fn pushes_dynamic_bodies_at_walking_pace() {
+    let (mut w, mut p) = world_with_floor();
+    let crate_id = body_box(
+        &mut w,
+        BodyType::Dynamic,
+        Vec3::new(1.0, 0.4, 0.0),
+        Quat::IDENTITY,
+        Vec3::splat(0.4),
+    );
+    let c = character(&mut w, Vec3::ZERO, CharacterController::default());
+    step(&mut p, &mut w, 20);
+    let before = pos(&w, crate_id).x;
+    walk(&mut p, &mut w, c, Vec3::new(4.0, 0.0, 0.0), 120);
+    let pushed = pos(&w, crate_id).x - before;
+    // Two seconds at 4 m/s, minus the approach: well over the ~1 m/s the
+    // clamped push used to reach.
+    assert!(pushed > 4.0, "pushed the crate only {pushed} m in 2 s");
+    assert!(pos(&w, c).x < pos(&w, crate_id).x, "still behind the crate");
+}
+
+/// Inactive characters do not move.
+#[test]
+fn inactive_characters_do_not_move() {
+    let (mut w, mut p) = world_with_floor();
+    let c = character(&mut w, Vec3::ZERO, CharacterController::default());
+    step(&mut p, &mut w, 1);
+    w.set_active(c, false).unwrap();
+    let before = pos(&w, c);
+    for _ in 0..30 {
+        let r = p
+            .walk_character(&mut w, c, Vec3::new(4.0, 0.0, 0.0), DT)
+            .unwrap();
+        assert_eq!(r.translation, Vec3::ZERO);
+        let r = p
+            .move_character(&mut w, c, Vec3::new(4.0, -5.0, 0.0), DT)
+            .unwrap();
+        assert_eq!(r.translation, Vec3::ZERO);
+        step(&mut p, &mut w, 1);
+    }
+    assert_eq!(pos(&w, c), before);
 }

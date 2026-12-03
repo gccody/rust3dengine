@@ -534,7 +534,7 @@ impl App {
         for action in std::mem::take(&mut self.ui.actions) {
             match action {
                 Action::Quit => {}
-                Action::Pick { pos, add } => {
+                Action::Pick { pos, add, fallback } => {
                     let Some(gpu) = &mut self.gpu else { continue };
                     let rect = self.ui.viewport_rect;
                     let size = Vec2::new(rect.width(), rect.height());
@@ -544,7 +544,7 @@ impl App {
                     // Prefer selecting the model root over one of its parts
                     // unless the root is already selected (click again to
                     // drill down), like Unity.
-                    let hit = hit.map(|id| self.prefab_root_for_pick(id));
+                    let hit = hit.map(|id| self.prefab_root_for_pick(id)).or(fallback);
                     match (hit, add) {
                         (Some(id), true) => self.core.selection.toggle(id),
                         (Some(id), false) => self.core.selection.set(Some(id)),

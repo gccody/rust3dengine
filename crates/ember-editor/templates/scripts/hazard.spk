@@ -3,7 +3,7 @@
 // controller and Health templates receive it in on_message. While the
 // target stays in contact it is hurt again every `repeat_every` seconds.
 // Works as a trigger (tick Is trigger on the collider: the player walks
-// into it) or as a solid object (the player bumps into it).
+// into it) or as a solid object (the player bumps into it or stands on it).
 export var damage: float = 1.0
 export var target_tag: str = "player"
 export var repeat_every: float = 1.0
@@ -36,11 +36,19 @@ fn on_collision_end(other: entity) {
 }
 
 fn on_update(dt: float) {
-    for i in 0..touching.len() {
-        timers[i] -= dt
-        if timers[i] <= 0.0 and touching[i].valid() {
-            timers[i] = repeat_every
-            hurt(touching[i])
+    var i = 0
+    while i < touching.len() {
+        if not touching[i].valid() {
+            // Destroyed while touching: forget it.
+            touching.remove(i)
+            timers.remove(i)
+        } else {
+            timers[i] -= dt
+            if timers[i] <= 0.0 {
+                timers[i] = repeat_every
+                hurt(touching[i])
+            }
+            i += 1
         }
     }
 }

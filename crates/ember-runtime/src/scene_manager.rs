@@ -635,6 +635,9 @@ pub struct SceneState {
     pub(crate) additive: BTreeMap<u32, AdditiveScene>,
     next_handle: u32,
     pub(crate) job: Option<SceneJob>,
+    /// In-memory contents used instead of the file when the game loads one
+    /// of these scenes (see `Simulation::set_scene_override`), by path.
+    pub(crate) overrides: BTreeMap<String, SceneFile>,
 }
 
 impl SceneState {
@@ -651,6 +654,12 @@ impl SceneState {
     /// Path of the scene being loaded asynchronously.
     pub fn loading(&self) -> Option<&str> {
         self.job.as_ref().map(|j| j.path.as_str())
+    }
+
+    /// The in-memory contents that replace the scene file at `path`, if any.
+    pub(crate) fn override_for(&self, path: &str) -> Option<&SceneFile> {
+        let path = normalize_path(path).ok()?;
+        self.overrides.get(&path)
     }
 }
 
@@ -773,6 +782,13 @@ impl GameState {
     /// keeps that load.
     pub fn load_scene_async(&mut self, path: &str) -> Result<(), String> {
         let path = normalize_path(path).map_err(|e| e.to_string())?;
+        if self.scenes.overrides.contains_key(&path) {
+            // Already in memory: nothing to read or decode, switch at the
+            // end of the frame like `scene.load`.
+            self.cancel_scene_load();
+            self.requested_scene = Some(path);
+            return Ok(());
+        }
         if self.scenes.job.as_ref().is_some_and(|j| j.path == path) {
             return Ok(());
         }

@@ -1212,10 +1212,17 @@ impl EditorCore {
             Audio::silent()
         };
         let assets: Arc<dyn AssetSource> = self.assets.clone();
-        let mut sim = Simulation::new(&self.scene_file(), assets, audio, &self.manifest.simulation)
+        let scene = self.scene_file();
+        let mut sim = Simulation::new(&scene, assets, audio, &self.manifest.simulation)
             .map_err(EditorError::State)?;
-        // `scene.current()` names the edited scene's file, as in the player.
+        // `scene.current()` names the edited scene's file, as in the player,
+        // and loading it (a restart) loads the scene being played, with its
+        // unsaved edits, not the file on disk.
         sim.set_scene_path(&self.scene_path);
+        if !self.scene_path.is_empty() {
+            sim.set_scene_override(&self.scene_path, scene)
+                .map_err(EditorError::State)?;
+        }
         self.log.info("editor", "play mode started");
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);

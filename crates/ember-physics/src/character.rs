@@ -11,6 +11,8 @@
 //! pose is read from the ECS, not from rapier, so several moves in one frame
 //! compose correctly.
 
+use std::collections::BTreeSet;
+
 use ember_core::glam::{Quat, Vec3};
 use ember_core::{CharacterController, Collider, EntityId, MeshCollider, Transform, World};
 use rapier3d::control::{
@@ -77,6 +79,12 @@ pub(crate) struct CharacterState {
     pub(crate) platform: Option<EntityId>,
     /// World point where the character touches the platform.
     pub(crate) contact: Vec3,
+    /// Touched a wall that stopped the move (not a dynamic body it pushes).
+    pub(crate) blocked: bool,
+    /// The entity's local translation after the move: a different one at
+    /// the next move means something else moved the character (a teleport,
+    /// a respawn), and nothing remembered about its ground holds any more.
+    pub(crate) local: Vec3,
 }
 
 /// Checks a controller's settings and converts them to rapier's.
@@ -114,6 +122,13 @@ fn controller(c: &CharacterController) -> Result<KinematicCharacterController, P
             .then_some(CharacterLength::Absolute(c.snap_to_ground)),
         ..KinematicCharacterController::default()
     })
+}
+
+/// Is ground with this normal steeper than `max_slope_degrees` (but not a
+/// vertical wall, which the controller handles as a wall)?
+fn too_steep(normal: Vec3, up: Vec3, max_slope_degrees: f32) -> bool {
+    let slope = normal.angle_between(up).to_degrees();
+    slope > max_slope_degrees.clamp(0.0, 90.0) + 0.5 && slope < 89.0
 }
 
 /// Outcome of [`resolve_move`].
@@ -292,6 +307,20 @@ impl Physics {
             .get::<CharacterController>(id)
             .map(|c| *c)
             .ok_or(PhysicsError::MissingComponent(id, "character_controller"))?;
+        if !world.is_active(id) {
+            // Inactive entities take no part in the simulation.
+            return Ok(MoveDetails {
+                result: CharacterMove {
+                    translation: Vec3::ZERO,
+                    grounded: false,
+                    sliding: false,
+                    on_wall: false,
+                    on_ceiling: false,
+                    landed: false,
+                },
+                carried: Vec3::ZERO,
+            });
+        }
         let collider = world
             .get::<Collider>(id)
             .map(|c| *c)
@@ -327,7 +356,8 @@ impl Physics {
 
         // Ride the platform: the motion of the ground point.
         let desired = velocity * dt;
-        let previous = self.characters.get(&id).copied().unwrap_or_default();
+        let known = self.ground_state(world, id);
+        let previous = known.unwrap_or_default();
         let carry = if settings.ride_platforms
             && previous.grounded
             && let Some(platform) = previous.platform
@@ -403,6 +433,44 @@ impl Physics {
             )
         };
         movement.translation += carried;
+        if movement.grounded {
+            // rapier also reports "grounded" while resting against ground
+            // steeper than the climbable slope (where it slides). That is
+            // not ground: a jump from it would climb any slope one hop at a
+            // time. The surface the shape rests on decides; when that is
+            // steep (or there is none within the skin, as when pressed
+            // against a slope by the rim), ground right under the centre (a
+            // step's top, with the step's edge under the capsule's rim)
+            // still counts.
+            let at = start_pose.translation + to_rp(movement.translation - carried);
+            let skin = settings.offset.max(1e-4);
+            let rests_on = self
+                .cast_shared_shape(
+                    &shape,
+                    &rp::Pose::from_parts(at, start_pose.rotation),
+                    -up,
+                    skin * 2.0 + 0.05,
+                    filter,
+                )
+                .map(|hit| hit.normal);
+            let walkable = rests_on.is_some_and(|n| !too_steep(n, up, settings.max_slope_degrees));
+            if !walkable {
+                // Just below the shape's bottom.
+                let reach =
+                    0.5 * shape.compute_local_aabb().extents().dot(kcc.up.abs()) + skin + 0.1;
+                let ray = rp::Ray::new(at, -kcc.up);
+                let ground_under_centre = self
+                    .world
+                    .query_pipeline_with_filter(filter)
+                    .cast_ray_and_get_normal(&ray, reach, true)
+                    .is_some_and(|(_, hit)| {
+                        !too_steep(from_rp(hit.normal), up, settings.max_slope_degrees)
+                    });
+                if !ground_under_centre {
+                    movement.grounded = false;
+                }
+            }
+        }
         if settings.push_dynamic && !collisions.is_empty() && settings.mass > 0.0 {
             let rp::PhysicsWorld {
                 broad_phase,
@@ -458,16 +526,32 @@ impl Physics {
             sliding: false,
             on_wall: false,
             on_ceiling: false,
-            landed: movement.grounded && !previous.grounded,
+            // A first move (or the first after a teleport) that finds the
+            // ground did not land: the character was standing there.
+            landed: movement.grounded && known.is_some() && !previous.grounded,
             platform: None,
             contact: end,
+            blocked: false,
+            local: world
+                .get::<Transform>(id)
+                .map_or(Vec3::ZERO, |t| t.translation),
         };
+        // What the move touched, for collision events (see
+        // `character_touch`): the sweeps' hits and the ground underneath.
+        let mut touched: BTreeSet<EntityId> = collisions
+            .iter()
+            .chain(&contacts)
+            .filter_map(|c| self.collider_entities.get(&c.handle).copied())
+            .collect();
         let probe = settings.offset.max(1e-4) * 2.0 + settings.snap_to_ground.max(0.0) + 0.05;
         if let Some(hit) =
             self.cast_shared_shape(&shape, &pose(end, shape_rotation), -up, probe, filter)
         {
             let slope = hit.normal.angle_between(up).to_degrees();
             state.sliding = slope > settings.min_slide_degrees.clamp(0.0, 90.0) && slope < 89.0;
+            if movement.grounded {
+                touched.insert(hit.entity);
+            }
             if movement.grounded
                 && self
                     .bodies
@@ -484,14 +568,25 @@ impl Physics {
             .clamp(0.0, 90.0)
             .to_radians()
             .cos();
+        let pushes = settings.push_dynamic && settings.mass > 0.0;
         for c in collisions.iter().chain(&contacts) {
             let along_up = from_rp(c.hit.normal1).normalize_or_zero().dot(up);
             if along_up < -0.7 {
                 state.on_ceiling = true;
             } else if along_up < wall_cos - 1e-3 {
                 state.on_wall = true;
+                let pushed = pushes
+                    && self
+                        .world
+                        .colliders
+                        .get(c.handle)
+                        .and_then(|col| col.parent())
+                        .and_then(|b| self.world.bodies.get(b))
+                        .is_some_and(|b| b.is_dynamic());
+                state.blocked |= !pushed;
             }
         }
+        self.record_character_touches(id, &touched);
 
         // The character's weight rests on a dynamic body it stands on.
         if settings.push_dynamic
@@ -524,6 +619,15 @@ impl Physics {
                 carried
             },
         })
+    }
+
+    /// The ground state remembered from the character's last move, unless it
+    /// never moved as a character or was moved by something else since (its
+    /// local translation changed: a teleport, a respawn).
+    pub(crate) fn ground_state(&self, world: &World, id: EntityId) -> Option<CharacterState> {
+        let state = self.characters.get(&id)?;
+        let local = world.get::<Transform>(id)?.translation;
+        (local.distance_squared(state.local) <= 1e-10).then_some(*state)
     }
 
     /// How far the point `point` of a platform moves in `dt` at its current

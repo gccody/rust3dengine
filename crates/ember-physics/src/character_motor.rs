@@ -12,8 +12,9 @@
 //! off. [`Physics::walk_character`] does all of that from one wished
 //! horizontal velocity per step, with the tuning in the
 //! [`CharacterController`] component, so the same few lines of script make a
-//! character that walks up 0.2 m steps and 35° ramps, jumps reliably and
-//! rides platforms.
+//! character that walks up steps (`step_height`, 0.3 m by default) and
+//! slopes (`max_slope_degrees`, 45° by default), jumps reliably and rides
+//! platforms.
 //!
 //! The motor's state (velocities, timers, the pending jump) lives here, per
 //! entity, next to the controller's ground contact; it is runtime state, not
@@ -159,8 +160,32 @@ impl Physics {
             ));
         }
 
+        if !world.is_active(id) {
+            // Inactive entities take no part in the simulation.
+            return Ok(CharacterMove {
+                translation: Vec3::ZERO,
+                grounded: false,
+                sliding: false,
+                on_wall: false,
+                on_ceiling: false,
+                landed: false,
+            });
+        }
         let mut m = self.motors.get(&id).copied().unwrap_or_default();
-        let ground = self.characters.get(&id).copied().unwrap_or_default();
+        let ground = match self.ground_state(world, id) {
+            Some(g) => g,
+            None => {
+                // First walk, or the character was moved by something else
+                // (a teleport, a respawn): its speeds and ground timers
+                // belong to where it was. Only a pending jump request is
+                // kept (it still needs ground to start).
+                m = MotorState {
+                    jump_request: m.jump_request,
+                    ..MotorState::default()
+                };
+                Default::default()
+            }
+        };
         let grounded = ground.grounded;
         m.jumped = false;
 
@@ -234,11 +259,13 @@ impl Physics {
             m.momentum += platform_velocity - up * platform_velocity.dot(up);
         }
         let own = result.translation - details.carried;
-        if result.on_wall && own.dot(up) < 1e-3 {
+        let blocked = self.characters.get(&id).is_some_and(|s| s.blocked);
+        if blocked && own.dot(up) < 1e-3 {
             // Do not store speed against a wall: the motion that was blocked
             // is gone (otherwise sliding off the wall's end would shoot the
             // character forward). A step's riser also counts as a wall
-            // touch, but climbing it (rising) keeps the speed.
+            // touch, but climbing it (rising) keeps the speed. A dynamic
+            // body being pushed is not a wall: the push keeps its pace.
             let lateral = own - up * own.dot(up);
             let speed = lateral.length() / dt;
             if speed < m.horizontal.length() {
@@ -284,7 +311,8 @@ impl Physics {
 
     /// Replaces a walking character's velocity. The part along `up` becomes
     /// its vertical speed. With a positive one the character is launched
-    /// (a jump pad, a knockback): no ground snapping, and the horizontal
+    /// (a jump pad, a knockback): off the ground at once (no coyote-time
+    /// jump), no ground snapping, and the horizontal
     /// part is kept as momentum until it lands, like jumping off a moving
     /// platform, so air control steers on top of it instead of braking it.
     /// Otherwise the horizontal part becomes its walking velocity (which
@@ -303,6 +331,12 @@ impl Physics {
         if m.jumping {
             m.horizontal = Vec3::ZERO;
             m.momentum = horizontal;
+            // Launched: off the ground, and no coyote-time jump from it.
+            m.airborne_for = f32::INFINITY;
+            if let Some(s) = self.characters.get_mut(&id) {
+                s.grounded = false;
+                s.platform = None;
+            }
         } else {
             m.horizontal = horizontal;
             m.momentum = Vec3::ZERO;

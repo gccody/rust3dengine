@@ -371,8 +371,9 @@ pub fn widget_interactable(world: &World, e: EntityId) -> Option<bool> {
 }
 
 /// Lays out and draws `world`'s UI without any interaction state (the editor's edit-mode
-/// preview and screenshots). Empty texts show a faint placeholder naming their entity
-/// (see [`draw::VisualState::placeholders`]), since the game usually fills them at runtime.
+/// preview and screenshots). With `placeholders`, empty texts show a faint placeholder
+/// naming their entity (see [`draw::VisualState::placeholders`]), since the game usually
+/// fills them at runtime; without, the UI looks exactly as the game draws it.
 pub fn preview(
     world: &World,
     assets: &dyn AssetSource,
@@ -380,6 +381,7 @@ pub fn preview(
     screen: Vec2,
     dpi: f32,
     camera: &CameraDesc,
+    placeholders: bool,
 ) -> (ComputedLayout, Vec<UiCommand>) {
     let layout = layout::compute_layout(
         world,
@@ -397,7 +399,7 @@ pub fn preview(
         resources,
         &layout,
         &draw::VisualState {
-            placeholders: true,
+            placeholders,
             ..draw::VisualState::default()
         },
     );

@@ -316,6 +316,45 @@ fn hazards_hurt_and_knock_back_the_player_until_it_stops() {
     assert_no_errors(&sim);
 }
 
+/// A solid hazard (spikes the player bumps into, no trigger) hurts too: the
+/// character controller reports its touches as collisions. Standing on a
+/// solid hazard hurts again every `repeat_every` seconds.
+#[test]
+fn solid_hazards_hurt_the_player_on_touch() {
+    let mut p = EntityId::INVALID;
+    let mut spikes = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::ZERO, &[]);
+        spikes = solid(
+            w,
+            "Spikes",
+            Vec3::new(0.0, 0.25, -2.5),
+            Quat::IDENTITY,
+            Vec3::new(2.0, 0.25, 0.5),
+        );
+        w.insert(spikes, script("scripts/hazard.spk", &[])).unwrap();
+    });
+    sim.step_frames(10, DT);
+    assert_eq!(float(&sim, p, "health"), 3.0);
+    // Walk into the spikes: hurt once and thrown back.
+    hold(&mut sim, Key::W, 40);
+    sim.step_frames(5, DT);
+    assert_eq!(float(&sim, p, "health"), 2.0, "one hit from a solid hazard");
+    sim.step_frames(60, DT);
+    assert!(pos(&sim, p).z > -1.5, "knocked back: {}", pos(&sim, p));
+    assert_eq!(float(&sim, p, "health"), 2.0, "no damage away from it");
+
+    // Standing on top of it (no knockback): hurt every second until dead.
+    sim.state
+        .set_script_export(spikes, "knockback", Value::Float(0.0))
+        .unwrap();
+    sim.state.world.get_mut::<Transform>(p).unwrap().translation = Vec3::new(0.0, 1.6, -2.5);
+    sim.step_frames(200, DT);
+    assert_eq!(float(&sim, p, "health"), 0.0, "hurt while standing on it");
+    assert_no_errors(&sim);
+}
+
 #[test]
 fn health_destroys_what_hazards_hurt_enough() {
     let mut target = EntityId::INVALID;

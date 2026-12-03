@@ -186,13 +186,13 @@ fn the_tutorial_game_ends_in_the_lava_and_restarts() {
     add_trigger(&mut core, lava);
     attach_suggested(&mut core, &mut ui, lava, "Hazard");
 
-    // 9. The finished game script, saved with the scene (R loads the saved scene).
+    // 9. The finished game script. The scene is not saved: R restarts the scene being
+    // played, unsaved edits included (the file on disk is still the empty project's).
     let finished = scripts.last().unwrap();
     assert!(finished.contains("The lava got you!"), "{finished}");
     core.write_script("scripts/game.spk", finished, true)
         .unwrap();
     attach_script(&mut core, &mut ui, canvas, "scripts/game.spk");
-    core.save_scene(None).unwrap();
 
     core.start_play().unwrap();
     core.step(10, DT).unwrap();

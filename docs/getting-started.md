@@ -342,10 +342,10 @@ if input.key_pressed("R") {
 2. Tell the player about it: in `show_message`, change the first line to
    `ui.set_text(message, text + "\nPress R to play again")` (`\n` starts a
    new line).
-3. `scene.load` loads the scene *file*, so save the scene first: click the
-   **Scene** tab and press **Ctrl+S** (the title bar shows `●` while there
-   are unsaved changes). Then press **Play**. Win or lose, press **R**, and
-   the game starts over with every coin back and full health.
+3. Press **Ctrl+S** and **Play**. Win or lose, press **R**, and the game
+   starts over with every coin back and full health. (In the editor, R
+   restarts the scene as it was when you pressed Play, even with unsaved
+   changes.)
 
 The finished script:
 

@@ -191,7 +191,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // previewed in it (see `ui_preview`).
     let area = u.available_rect_before_wrap();
     let area = Rect::from_min_size(area.min, area.size().max(EVec2::splat(16.0)));
-    let (bar, image) = ui_preview::split_toolbar(area);
+    let toolbar = !(core.is_playing() && ui.view.game_camera);
+    let (bar, image) = ui_preview::split_toolbar(area, toolbar);
     u.painter()
         .rect_filled(bar, CornerRadius::ZERO, PALETTE.bg_panel);
     let avail = image.size().max(EVec2::splat(16.0));
@@ -630,18 +631,27 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         } else {
             None
         };
-        if let Some(id) = hovered_icon.or(ui_hit) {
-            if modifiers.command || modifiers.shift {
-                core.selection.toggle(id);
-            } else {
-                core.selection.set(Some(id));
+        let faded = ui_preview::preview_alpha(
+            core.active_world(),
+            core.selection.primary(),
+            ui.view.fade_game_ui,
+        ) < 1.0;
+        match ui_preview::click_target(hovered_icon, ui_hit, faded) {
+            ui_preview::ClickTarget::Select(id) => {
+                if modifiers.command || modifiers.shift {
+                    core.selection.toggle(id);
+                } else {
+                    core.selection.set(Some(id));
+                }
+                super::hierarchy::reveal(core.active_world(), ui, id);
             }
-            super::hierarchy::reveal(core.active_world(), ui, id);
-        } else {
-            ui.actions.push(Action::Pick {
-                pos: to_local(p),
-                add: modifiers.command || modifiers.shift,
-            });
+            ui_preview::ClickTarget::Pick3d { fallback } => {
+                ui.actions.push(Action::Pick {
+                    pos: to_local(p),
+                    add: modifiers.command || modifiers.shift,
+                    fallback,
+                });
+            }
         }
         ui.hierarchy.focused = false;
     }

@@ -19,7 +19,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_start()` | Once, before the entity's first update (also for entities spawned at runtime). |
 | `fn on_update(dt: float)` | Every rendered frame. `dt` is the scaled frame time in seconds. |
 | `fn on_fixed_update(dt: float)` | Before every fixed physics step (default 60 Hz). Forces, kinematic moves and `move_and_slide` here are simulated in that step, and the bodies are then drawn smoothly between steps. Collision hooks of the step follow it. |
-| `fn on_collision(other: entity)` | A collider of this entity started touching `other` (also sensors). |
+| `fn on_collision(other: entity)` | A collider of this entity started touching `other` (also sensors). A character with a Character Controller (and what it touches) gets it for what it walks into, bumps or stands on, although the controller keeps a small gap; such a touch ends 0.1 s after the character was last seen touching. |
 | `fn on_collision_end(other: entity)` | Contact with `other` ended. |
 | `fn on_contact(other: entity, point: vec3, normal: vec3, impulse: float)` | An impact: the contact force between a collider of this entity and `other` rose above the pair's `contact_force_threshold` (default 0: every new impact). `point` is the world-space contact point, `normal` the unit contact normal pointing from `other` towards this entity (the direction this entity is pushed), `impulse` the total impulse of the contact during that step (N·s, ≥ 0) — use it to scale impact sounds or damage. A steady resting contact does not repeat it, but a contact whose force drops to zero and rises again (a jittering stack) reports again — raise the collider's `contact_force_threshold` (`set_contact_threshold`) to hear only real impacts. Sensors never produce it. |
 | `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
@@ -1343,6 +1343,9 @@ fn apply_settings(mode: str, fps: int, music: float) {
   switch is atomic: if the file is missing or invalid the current scene keeps
   running and the error is logged. Every script that goes away gets
   `on_destroy` once; entities marked `persistent` survive (see below).
+  In the editor's play mode, loading the scene being played
+  (`scene.load(scene.current())`, a restart) loads it as it was when Play
+  was pressed, unsaved edits included, not the file on disk.
 * `game.quit()` — request exit (the player closes; the editor stops play).
 * `debug.line(a: vec3, b: vec3, color: vec3)` — draw a line this frame.
 * `debug.warn(message: str)` — log a warning. (`print(...)` logs info.)

@@ -28,11 +28,6 @@ file.
   Wine on the Xvfb test desktop shows a black window, so its picture has
   only been checked on Linux; check it on real Windows. macOS exports are
   tested with fake Mach-O players only.
-* **Restart in play mode** (round-5 tutorial run): `scene.load(scene.current())`
-  in editor play mode loads the scene *file*, so a "press R to play again"
-  key brings back the last saved scene and drops unsaved edits (the lava
-  just added is gone). The tutorial tells users to save first; loading the
-  scene the play session started from would remove the trap.
 * **Game UI tools:** handles inside rotated parents or on tilted
   world-space canvases (today those elements are edited in the inspector);
   the navmesh fill overlay is drawn without depth and tints walls in front

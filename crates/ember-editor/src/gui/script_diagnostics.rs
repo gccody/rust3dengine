@@ -156,7 +156,8 @@ pub fn summary(diags: &[ScriptDiagnostic]) -> String {
 /// Applies a diagnostic's quick fix to `text`: the underlined name becomes
 /// the suggestion. Returns the new text and the 1-based line and column
 /// (in characters) just past the replacement, where the cursor goes; `None`
-/// when the diagnostic has no suggestion or no longer matches the text.
+/// when the diagnostic has no suggestion or no longer matches the text (the
+/// region no longer holds the text the fix was made for).
 #[must_use]
 pub fn apply_fix(text: &str, d: &ScriptDiagnostic) -> Option<(String, (usize, usize))> {
     let fix = d.suggestion.as_deref()?;
@@ -174,6 +175,9 @@ pub fn apply_fix(text: &str, d: &ScriptDiagnostic) -> Option<(String, (usize, us
             .map_or(text.len(), |(i, _)| i)
     };
     let (ba, bb) = (byte(a), byte(b));
+    if d.replaces.as_deref().is_some_and(|r| r != &text[ba..bb]) {
+        return None;
+    }
     let mut out = String::with_capacity(text.len() + fix.len());
     out.push_str(&text[..ba]);
     out.push_str(fix);
@@ -196,6 +200,7 @@ mod tests {
             message: "unknown variable `sped`".into(),
             help: vec!["did you mean `speed`?".into()],
             suggestion: Some("speed".into()),
+            replaces: Some("sped".into()),
             rendered: String::new(),
         }
     }
@@ -310,6 +315,7 @@ mod tests {
         let src = "let s = \"é\" + nme\n";
         let mut d = diag(1, 15, 18, ScriptSeverity::Error);
         d.suggestion = Some("name".into());
+        d.replaces = Some("nme".into());
         assert_eq!(apply_fix(src, &d).unwrap().0, "let s = \"é\" + name\n");
     }
 
@@ -321,6 +327,8 @@ mod tests {
         // The line got shorter since the check: the span no longer fits.
         let d = diag(2, 11, 15, ScriptSeverity::Error);
         assert!(apply_fix("fn f() {\n    p(sp)\n}\n", &d).is_none());
+        // Same length, but other text there now (edited since the check).
+        assert!(apply_fix("fn f() {\n    print(spud)\n}\n", &d).is_none());
         // Empty spans are never replaced.
         let d = diag(2, 11, 11, ScriptSeverity::Error);
         assert!(apply_fix(SRC, &d).is_none());
@@ -333,6 +341,7 @@ mod tests {
         let src = "fn on_start() {\n    let speed = 1.0\n    print(sped)\n}\n";
         let diags = core.lint_script_source("scripts/t.spk", src);
         assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].replaces.as_deref(), Some("sped"));
         let (fixed, _) = apply_fix(src, &diags[0]).unwrap();
         assert!(core.lint_script_source("scripts/t.spk", &fixed).is_empty());
         // A hook typo is a warning, shown live although the script compiles.

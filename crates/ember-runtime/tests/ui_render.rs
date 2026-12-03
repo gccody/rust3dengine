@@ -85,6 +85,7 @@ fn render(g: &mut Gpu, world: &World, assets: &dyn AssetSource, w: u32, h: u32) 
         Vec2::new(w as f32, h as f32),
         1.0,
         &camera,
+        false,
     );
     assert!(res.take_errors().is_empty());
     let empty = World::new();

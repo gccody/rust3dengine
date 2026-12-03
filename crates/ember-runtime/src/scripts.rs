@@ -66,6 +66,10 @@ pub struct ScriptDiagnostic {
     /// problem (the closest known name for a misspelt one), offered by the
     /// editor as a quick fix.
     pub suggestion: Option<String>,
+    /// The text the `suggestion` replaces (the region's text when the script
+    /// was checked), so an editor applies the fix only while the code still
+    /// says it. `None` without a suggestion.
+    pub replaces: Option<String>,
     /// Rustc-style rendering with source excerpt.
     pub rendered: String,
 }
@@ -251,6 +255,11 @@ fn diagnostics_of(path: &str, source: &str, diags: &[spark::Diagnostic]) -> Vec<
                 .map(|n| n.strip_prefix("help: ").unwrap_or(n).to_string())
                 .collect(),
             suggestion: d.suggestion.clone(),
+            replaces: d.suggestion.as_ref().and_then(|_| {
+                source
+                    .get(d.span.start as usize..d.span.end as usize)
+                    .map(str::to_string)
+            }),
             rendered: d.render(source, path),
         })
         .collect()
@@ -439,6 +448,7 @@ impl ScriptRuntime {
                     message: e.to_string(),
                     help: Vec::new(),
                     suggestion: None,
+                    replaces: None,
                     rendered: e.to_string(),
                 }),
             }
@@ -477,7 +487,9 @@ impl ScriptRuntime {
         self.modules.get(path).and_then(|c| c.module.clone())
     }
 
-    /// Diagnostics of the last compilation of `path`.
+    /// Diagnostics of the last compilation of `path`: its errors when it
+    /// failed to compile, or its warnings (misspelt hooks, unused results...)
+    /// when it compiled.
     pub fn diagnostics(&self, path: &str) -> &[ScriptDiagnostic] {
         self.modules
             .get(path)
