@@ -2,8 +2,81 @@
 //! events, see [`super::harness`]): the console's details pane, dialogs
 //! taking the keyboard, the hierarchy following viewport picks.
 
+use egui::{Key, Modifiers};
+
 use super::harness::Harness;
-use super::state::Tab;
+use super::state::{Dialog, Tab};
+
+#[test]
+fn the_rename_dialog_takes_the_keyboard_with_the_name_selected() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/old_name.spk", "fn on_start() {\n}\n", false)
+        .unwrap();
+    // Focus is somewhere else first: the hierarchy's search field.
+    let search = h.find("Search").expect("hierarchy search hint");
+    h.click(search.center());
+    h.ui.dialog = Some(Dialog::RenameAsset {
+        from: "scripts/old_name.spk".into(),
+        to: "old_name.spk".into(),
+    });
+    h.idle();
+    // Typing replaces the name and keeps the extension; Enter confirms.
+    h.type_text("fresh");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.ui.dialog.is_none(), "Enter confirmed");
+    assert!(h.core.project_dir.join("scripts/fresh.spk").is_file());
+    assert!(!h.core.project_dir.join("scripts/old_name.spk").exists());
+    assert_eq!(h.ui.hierarchy.filter, "", "nothing typed behind the dialog");
+}
+
+#[test]
+fn every_name_dialog_types_into_its_field_at_once() {
+    let dialogs = [
+        Dialog::NewFolder {
+            parent: String::new(),
+            name: "New Folder".into(),
+        },
+        Dialog::NewScene {
+            name: "Level".into(),
+        },
+        Dialog::NewMaterial {
+            dir: "materials".into(),
+            name: "Material".into(),
+        },
+        Dialog::NewScript {
+            name: "player".into(),
+            template: 0,
+            attach_to: None,
+        },
+    ];
+    for dialog in dialogs {
+        let mut h = Harness::new();
+        h.ui.dialog = Some(dialog);
+        h.idle();
+        h.type_text("stuff");
+        h.idle();
+        let name = match h.ui.dialog.as_ref().expect("still open") {
+            Dialog::NewFolder { name, .. }
+            | Dialog::NewScene { name }
+            | Dialog::NewMaterial { name, .. }
+            | Dialog::NewScript { name, .. } => name.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(name, "stuff");
+    }
+}
+
+#[test]
+fn name_selection_keeps_extensions() {
+    use super::dialogs::name_selection;
+    assert_eq!(name_selection("player.spk", true), 0..6);
+    assert_eq!(name_selection("scenes/a.scene.ron", true), 7..8);
+    assert_eq!(name_selection(".hidden", true), 0..7);
+    assert_eq!(name_selection("noext", true), 0..5);
+    assert_eq!(name_selection("héllo.spk", true), 0..5);
+    assert_eq!(name_selection("anything.x", false), 0..10);
+}
 
 #[test]
 fn a_cut_off_console_line_shows_in_full_in_the_details_pane() {

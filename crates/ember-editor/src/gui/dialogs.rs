@@ -50,6 +50,60 @@ pub(super) fn modal<R>(
     (resp.inner, escaped)
 }
 
+/// Gives a dialog's first input the keyboard when the dialog opens, and
+/// again whenever nothing inside the dialog has it (focus left behind on
+/// a panel under the dialog), so typing, Ctrl+A and Enter work at once
+/// without a click. For a text field, the characters in `select` are
+/// selected when it takes the focus (the whole name, or the name without
+/// its extension in Rename), so typing replaces them. Every dialog with an
+/// input calls this for its first one.
+pub(super) fn autofocus(u: &Ui, resp: &egui::Response, select: Option<std::ops::Range<usize>>) {
+    let ctx = u.ctx();
+    let inside = ctx
+        .memory(|m| m.focused())
+        .and_then(|f| ctx.read_response(f))
+        .is_some_and(|r| r.layer_id == u.layer_id());
+    if inside {
+        return;
+    }
+    resp.request_focus();
+    if let Some(range) = select {
+        use egui::text::{CCursor, CCursorRange};
+        let mut st = egui::TextEdit::load_state(ctx, resp.id).unwrap_or_default();
+        st.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(range.start),
+            CCursor::new(range.end),
+        )));
+        egui::TextEdit::store_state(ctx, resp.id, st);
+    }
+}
+
+/// Characters of `text` to select so typing replaces the name: all of it,
+/// or (with `keep_extension`) up to the first `.` of the file name, like a
+/// file manager's rename.
+pub fn name_selection(text: &str, keep_extension: bool) -> std::ops::Range<usize> {
+    let total = text.chars().count();
+    if !keep_extension {
+        return 0..total;
+    }
+    let start = text.rfind('/').map_or(0, |i| text[..=i].chars().count());
+    let name: String = text.chars().skip(start).collect();
+    let stem = match name.find('.') {
+        Some(0) | None => name.chars().count(),
+        Some(i) => name[..i].chars().count(),
+    };
+    start..start + stem
+}
+
+/// A dialog's single-line name or path field, taking the keyboard on open
+/// (see [`autofocus`]).
+fn name_field(u: &mut Ui, text: &mut String, keep_extension: bool) -> egui::Response {
+    let select = name_selection(text, keep_extension);
+    let r = u.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+    autofocus(u, &r, Some(select));
+    r
+}
+
 /// A full-width row of buttons laid out right to left, with a fixed
 /// height: a right-to-left layout given the whole remaining height would
 /// claim it, and a modal sized from its last frame would then never shrink
@@ -242,10 +296,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             let exists = core.project_dir.join(&path).exists();
             let ((ok, cancel), esc) =
                 modal(ctx, "newscene", "New Scene", icons::FILE_PLUS, 380.0, |u| {
-                    widgets::row(u, "Name", |u| {
-                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
-                            .request_focus()
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
                     widgets::row(u, "File", |u| {
                         u.label(RichText::new(&path).monospace().color(PALETTE.text_dim))
                     });
@@ -288,9 +339,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::FLOPPY_DISK,
                 420.0,
                 |u| {
-                    widgets::row(u, "Path", |u| {
-                        u.add(egui::TextEdit::singleline(&mut path).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Path", |u| name_field(u, &mut path, true));
                     if let Some(e) = &err {
                         u.label(RichText::new(e).color(PALETTE.error).small());
                     } else if replaces {
@@ -331,14 +380,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::FILE_CODE,
                 460.0,
                 |u| {
-                    widgets::row(u, "Name", |u| {
-                        let r = u.add(
-                            egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY),
-                        );
-                        if u.memory(|m| m.focused().is_none()) {
-                            r.request_focus();
-                        }
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
                     widgets::row(u, "File", |u| {
                         u.label(RichText::new(&path).monospace().color(PALETTE.text_dim))
                     });
@@ -437,9 +479,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::PALETTE,
                 380.0,
                 |u| {
-                    widgets::row(u, "Name", |u| {
-                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
                     match (&err, &path) {
                         (Some(e), _) => {
                             u.label(RichText::new(e).color(PALETTE.error).small());
@@ -480,9 +520,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::PACKAGE,
                 420.0,
                 |u| {
-                    widgets::row(u, "Path", |u| {
-                        u.add(egui::TextEdit::singleline(&mut path).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Path", |u| name_field(u, &mut path, true));
                     if let Some(e) = &err {
                         u.label(RichText::new(e).color(PALETTE.error).small());
                     }
@@ -531,9 +569,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 || to.starts_with('.');
             let ((ok, cancel), esc) =
                 modal(ctx, "rename", "Rename", icons::PENCIL_SIMPLE, 400.0, |u| {
-                    widgets::row(u, "Name", |u| {
-                        u.add(egui::TextEdit::singleline(&mut to).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut to, true));
                     widgets::hint(u, "References in the open scene are updated automatically.");
                     buttons(u, "Rename", !invalid && target != from)
                 });
@@ -562,10 +598,12 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 380.0,
                 |u| {
                     widgets::row(u, "Copies", |u| {
-                        u.add(
+                        let r = u.add(
                             egui::DragValue::new(&mut count)
                                 .range(1..=crate::core::MAX_ARRAY_COPIES),
-                        )
+                        );
+                        autofocus(u, &r, None);
+                        r
                     });
                     widgets::row(u, "Offset", |u| {
                         let mut v = Vec3::from_array(offset);
@@ -625,9 +663,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::FOLDER_PLUS,
                 360.0,
                 |u| {
-                    widgets::row(u, "Name", |u| {
-                        u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
-                    });
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
                     buttons(u, "Create", !name.trim().is_empty() && !name.contains('/'))
                 },
             );

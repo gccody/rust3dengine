@@ -730,11 +730,12 @@ pub fn relink_dialog(
     let ((ok, cancel), esc) = modal(ctx, "relink", "Relink prefab", icons::LINK, 460.0, |u| {
         u.label(format!("{} is missing. Link to:", state.path));
         u.add_space(4.0);
-        u.add(
+        let r = u.add(
             egui::TextEdit::singleline(&mut state.filter)
                 .hint_text("Filter")
                 .desired_width(f32::INFINITY),
         );
+        super::dialogs::autofocus(u, &r, None);
         u.add_space(4.0);
         let rows = filtered(&state)
             .into_iter()
