@@ -174,35 +174,47 @@ impl ColorSpace {
 /// What the name of a texture says it contains when it is a data map (`"normal map"`,
 /// `"roughness"`, ...), from the words of its file name (`rock_Normal.png`, `wall-nrm.jpg`,
 /// `brick_ORM.png`). `None` for anything else, including plain colour textures.
+///
+/// Only the *last meaningful word* of the file stem decides: texture sets name the map
+/// last (`metal_plate_diff_2k`, `rock_nor_gl_4k`, `bump_map_color`), while earlier words
+/// usually describe the material (`rough_plasterbrick_diff`, `height_fog_gradient`) and
+/// must not turn a colour texture linear. Resolution tokens (`2k`), numbers (`02`), API
+/// qualifiers (`gl`, `dx`) and a trailing `map` are skipped first; a colour word
+/// (`diff`, `albedo`, `color`, ...) in that position always means colour.
 #[must_use]
 pub fn data_map_kind(path: &str) -> Option<&'static str> {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let stem = file.split('.').next().unwrap_or(file).to_ascii_lowercase();
     let words: Vec<&str> = stem
         .split(['_', '-', ' ', '.'])
-        .filter(|w| !w.is_empty())
+        .filter(|w| !w.is_empty() && !is_filler_word(w))
         .collect();
-    let last = words.len().saturating_sub(1);
-    for (i, w) in words.iter().enumerate() {
-        let kind = match *w {
-            "normal" | "normals" | "normalmap" | "nrm" | "nor" | "norm" | "normalgl"
-            | "normaldx" => Some("normal map"),
-            // A lone `n` only as the last word (`rock_n.png`), never `n_rocks`.
-            "n" if i == last && i > 0 => Some("normal map"),
-            "rough" | "roughness" | "rgh" => Some("roughness"),
-            "metal" | "metallic" | "metalness" => Some("metalness"),
-            "ao" | "occlusion" | "ambientocclusion" => Some("ambient occlusion"),
-            "orm" | "arm" | "mr" | "metallicroughness" | "occlusionroughnessmetallic" => {
-                Some("packed data")
-            }
-            "height" | "displacement" | "disp" | "bump" | "mask" => Some("data"),
-            _ => None,
-        };
-        if kind.is_some() {
-            return kind;
+    let (&last, rest) = words.split_last()?;
+    match last {
+        "normal" | "normals" | "normalmap" | "nrm" | "nor" | "norm" | "normalgl" | "normaldx" => {
+            Some("normal map")
         }
+        // A lone `n` only after other words (`rock_n.png`), never on its own.
+        "n" if !rest.is_empty() => Some("normal map"),
+        "rough" | "roughness" | "rgh" => Some("roughness"),
+        "metal" | "metallic" | "metalness" => Some("metalness"),
+        "ao" | "occlusion" | "ambientocclusion" => Some("ambient occlusion"),
+        "orm" | "arm" | "mr" | "metallicroughness" | "occlusionroughnessmetallic" => {
+            Some("packed data")
+        }
+        "height" | "displacement" | "disp" | "bump" | "mask" => Some("data"),
+        // Colour words (`diff`, `diffuse`, `albedo`, `basecolor`, `color`, `col`) and
+        // everything else.
+        _ => None,
     }
-    None
+}
+
+/// Words of a texture name that say nothing about its content: resolutions (`2k`),
+/// numbers (`02`), normal-map conventions (`gl`, `dx`) and a trailing `map`.
+fn is_filler_word(word: &str) -> bool {
+    let digits = word.strip_suffix('k').unwrap_or(word);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        || matches!(word, "gl" | "dx" | "ogl" | "opengl" | "directx" | "map")
 }
 
 /// Import settings of a texture image (see the module docs).
@@ -532,13 +544,40 @@ mod tests {
             ("rock_n.png", Some("normal map")),
             ("n_rocks.png", None),
             ("brick_ORM.png", Some("packed data")),
-            ("metal_rough.png", Some("metalness")),
+            ("metal_rough.png", Some("roughness")),
+            ("rock_nor_gl_4k.png", Some("normal map")),
+            ("aerial_rocks_02_arm_2k.jpg", Some("packed data")),
+            ("ground_normal_map.png", Some("normal map")),
+            ("ground_disp_1k.png", Some("data")),
             ("wood_roughness.jpg", Some("roughness")),
             ("crate_ao.png", Some("ambient occlusion")),
             ("crate_albedo.png", None),
             ("normality.png", None),
+            ("n.png", None),
+            ("2k.png", None),
         ] {
             assert_eq!(data_map_kind(p), kind, "{p}");
+        }
+    }
+
+    /// Material words early in a colour texture's name (`rough`, `metal`, `bump`, `mask`,
+    /// `height`) do not make it a data map: the last meaningful word decides.
+    #[test]
+    fn colour_textures_named_after_materials_stay_srgb() {
+        let auto = TextureImportSettings::default();
+        for p in [
+            "textures/metal_plate_diff_2k.jpg",
+            "rusty_metal_02_diff_1k.png",
+            "rough_plasterbrick_diff.jpg",
+            "metal_albedo.png",
+            "bump_map_color.png",
+            "ui/health_mask_color.png",
+            "height_fog_gradient.png",
+            "brick_basecolor_4k.png",
+            "wood-col-8k.jpg",
+        ] {
+            assert_eq!(data_map_kind(p), None, "{p}");
+            assert!(auto.srgb(p, true), "{p} is a colour texture");
         }
     }
 

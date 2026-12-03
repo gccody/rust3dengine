@@ -62,7 +62,8 @@ The CPU building blocks are public and usable without a GPU: `mesh` (generators,
 normal generation, `Aabb`, skin and morph-target data), `gltf_import::parse_gltf` /
 `parse_gltf_with_options` (skip texture decoding for CPU-only consumers; `ParseOptions::processing`
 applies `mesh_process`), `mesh_process` (crease-angle normals, mesh optimisation, simplification
-and generated levels of detail), `texture_options` (texture size fitting), `image_data`
+and generated levels of detail), `geometry_cache` (keyed binary entries of processed geometry,
+no I/O), `texture_options` (texture size fitting), `image_data`
 (PNG/JPEG/HDR decoding, `ProceduralSky`), `shadow` (cascade math), `math::Frustum`,
 `glb::GlbBuilder` (a small glTF writer with skins, morph targets and animations), `samples`
 (procedural sample assets, including the rigged arm, the morph cube, the `_LOD<n>` rock and a
@@ -568,14 +569,17 @@ over RPC `texture.import_settings` / `texture.set_import_settings`):
 
 | Setting | Values | Effect |
 |---|---|---|
-| `color_space` | `Auto` (default), `Srgb`, `Linear` | `Auto` follows the use: base colour and emissive slots sample sRGB, normal/metallic-roughness/occlusion slots linear, and an image whose name says it is a data map (`rock_normal.png`, `metal_rough.png`, `_nrm`, `_ao`, `_orm`, `_mask`, ...) is linear even in a colour slot. `Srgb`/`Linear` force it |
-| `max_size` | `None` (default) or 32–8192 (powers of two) | Images with a longer edge are downscaled on load, keeping the aspect ratio (colour in linear light with premultiplied alpha, data on its stored values) |
+| `color_space` | `Auto` (default), `Srgb`, `Linear` | `Auto` follows the use: base colour and emissive slots sample sRGB, normal/metallic-roughness/occlusion slots linear, and an image whose name ends in a data-map word (`rock_normal.png`, `metal_rough.png`, `_nrm`, `_ao`, `_orm`, `_mask`, ...) is linear even in a colour slot. Only the last word counts, after resolution tokens (`_2k`), numbers, `gl`/`dx` and `map`: `rough_plaster_diff_2k.jpg` and `health_mask_color.png` stay sRGB, `rock_nor_gl_4k.png` is a normal map. `Srgb`/`Linear` force it |
+| `max_size` | `None` (default) or 32–8192 (powers of two) | Images with a longer edge are downscaled on load, keeping the aspect ratio (colour in linear light with premultiplied alpha, data on its stored values). Big reductions first average whole blocks of texels down to twice the target, so an 8K image loaded at 1K needs a 64 MiB working copy, not 1 GiB |
 | `mipmaps` | `true` (default) | Off: one level (pixel art, UI images shown at their size) |
 
 Not implemented: GPU block compression (BC7/ASTC would need an encoder and per-platform
 format selection; textures stay RGBA8, which `max_size` keeps in check), and per-texture
 filter and wrap modes (the sampler is chosen per material, `MaterialParams::sampler`).
-Textures embedded in a glTF model follow the model, not these settings.
+Textures embedded in a glTF model (GLB buffers, `data:` URIs) follow the model's material
+slots. Image files referenced by an external `.gltf` are assets of their own: when one has an
+`.import.ron`, its `color_space` and `max_size` apply inside the model too (model textures always
+get mipmaps), and editing it reloads the model.
 
 **Models** (`.glb`/`.gltf`; the *Import settings…* dialog of the asset's context menu, over RPC
 `model.import_settings` / `model.set_import_settings`). Placement settings are applied when the
@@ -589,13 +593,26 @@ except skinned ones). Geometry settings are applied by the glTF importer on ever
 | `normals: Import \| Smooth \| Flat`, `smoothing_angle` | Smooth: angle-weighted vertex normals where faces meeting at more than the angle (default 60°) keep a hard edge; texture seams keep their own vertices. Flat: faceted. Both regenerate tangents |
 | `tangents: Import \| Generate` | Regenerate tangents from normals and UVs (files with wrong tangents) |
 | `optimize` | Merge exactly identical vertices (skin and morph data included), drop degenerate triangles, reorder triangles for a 32-entry vertex cache (Forsyth) and number vertices in first-use order |
-| `lod_count` (0–4), `lod_reduction` (0.1–0.9) | Generated levels of detail: each level keeps `lod_reduction` of the previous level's triangles (quadric-error edge collapse onto existing vertices, so every attribute, skin weight and morph delta is kept; borders and UV/normal seams only collapse along themselves; collapses that flip a triangle or pinch the surface are refused). They become sibling nodes `<node>_LOD1`... appended after the file's nodes (node indices stay valid), which `instantiate_model` groups into a `Lod` like hand-made levels. Nodes that already have `_LOD<n>` siblings keep theirs; meshes above 1,000,000 triangles are not simplified (warning) |
+| `lod_count` (0–4), `lod_reduction` (0.1–0.9) | Generated levels of detail: each level keeps `lod_reduction` of the previous level's triangles (quadric-error edge collapse onto existing vertices, so every attribute, skin weight and morph delta is kept; borders and UV/normal seams only collapse along themselves; collapses that flip a triangle or pinch the surface are refused). They become sibling nodes `<node>_LOD1`... appended after the file's nodes (node indices stay valid), level by level (every node's `_LOD1`, then every `_LOD2`, ...), so a level's node index does not depend on the level count; `instantiate_model` groups them into a `Lod` like hand-made levels (same-named siblings pair up in document order). Nodes that already have `_LOD<n>` siblings keep theirs; the levels of meshes above 1,000,000 triangles reuse the full mesh (warning), so the node layout never depends on triangle counts |
 
 Consumers that only need a model's structure (layouts for placement, clip libraries, physics
 mesh colliders) parse with `ModelDetail::Layout`: the same nodes, generated levels pointing at
-the original meshes, no processing work. Generating levels costs about half a second per
-100,000 triangles in a debug build on every load of the model; levels added after a model was
-placed need the model placed again to get their `Lod` entries.
+the original meshes, no processing work.
+
+Processing is cached: the first load after an import or a settings change processes the
+geometry (about 1 s for 125,000 triangles and 11 s for a million with optimisation and four
+levels) and stores the result in `<project>/.ember/cache/geometry/` (one entry per model,
+written atomically; `ember_renderer::geometry_cache`). Later loads (scene opens, play, previews,
+the player run from a project folder) read it back while the model's geometry, node structure
+and settings are unchanged; the key is a hash of exactly that input, so stale entries are never
+used, and a damaged entry is processed again. Packed bundles (exported games) have no cache
+directory and process on every load.
+
+Placed instances store their levels in a `Lod` component by node index. Saving a model's
+settings in the editor rewrites the `Lod` of its instances in the open scene (one undo step),
+keeping their tuned screen sizes and culling; a `Lod` that also lists other meshes is left
+alone. In scenes that were not open, a level whose node no longer exists draws the next finer
+level until the instance is placed again or the settings are saved with the scene open.
 
 ### Image-based lighting (computed on the GPU at load)
 

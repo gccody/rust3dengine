@@ -24,6 +24,7 @@ pub mod custom_shader;
 pub mod effects;
 pub mod error;
 pub mod frame;
+pub mod geometry_cache;
 pub mod glb;
 pub mod gltf_import;
 mod gpu_util;

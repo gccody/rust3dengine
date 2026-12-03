@@ -726,6 +726,15 @@ impl Default for UiState {
 }
 
 impl UiState {
+    /// An entity was clicked in the hierarchy or the viewport. An image opened from the
+    /// Assets panel gives way to the entity inspector, also when the clicked entity was
+    /// already selected and the selection did not change.
+    pub fn entity_clicked(&mut self) {
+        if let Some(view) = &mut self.texture_asset {
+            view.dismiss();
+        }
+    }
+
     /// Shows a status bar message.
     pub fn status(&mut self, msg: impl Into<String>) {
         self.status = Some((msg.into(), false, Instant::now()));

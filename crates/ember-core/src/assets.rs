@@ -123,6 +123,23 @@ pub trait AssetSource: Send + Sync + fmt::Debug {
             .map(|m| m.len())
     }
 
+    /// Reads at most the first `max` bytes of an asset (file headers: image dimensions,
+    /// format checks) without loading the rest when the source can avoid it. By default
+    /// the whole asset is read and truncated.
+    fn read_prefix(&self, path: &str, max: usize) -> Result<Vec<u8>, AssetError> {
+        let mut bytes = self.read(path)?;
+        bytes.truncate(max);
+        Ok(bytes)
+    }
+
+    /// A local directory where derived data (processed model geometry, see
+    /// `ember_runtime::asset_import`) may be stored between runs, or `None` when the
+    /// source cannot keep any (packed bundles of exported games). It is hidden tool
+    /// state: never listed as an asset, never exported.
+    fn cache_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Reads an asset as UTF-8 text.
     fn read_string(&self, path: &str) -> Result<String, AssetError> {
         let bytes = self.read(path)?;
@@ -235,6 +252,29 @@ impl AssetSource for FsAssetSource {
     fn file_path(&self, path: &str) -> Option<PathBuf> {
         self.full_path(path).ok().filter(|p| p.is_file())
     }
+
+    fn read_prefix(&self, path: &str, max: usize) -> Result<Vec<u8>, AssetError> {
+        use std::io::Read as _;
+        let full = self.full_path(path)?;
+        let io = |e: std::io::Error| AssetError::Io {
+            path: path.to_string(),
+            message: e.to_string(),
+        };
+        let file = std::fs::File::open(&full).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AssetError::NotFound(path.to_string())
+            } else {
+                io(e)
+            }
+        })?;
+        let mut bytes = Vec::new();
+        file.take(max as u64).read_to_end(&mut bytes).map_err(io)?;
+        Ok(bytes)
+    }
+
+    fn cache_dir(&self) -> Option<PathBuf> {
+        Some(self.root.join(".ember").join("cache"))
+    }
 }
 
 #[cfg(test)]
@@ -331,6 +371,26 @@ mod tests {
                 .as_deref(),
             Some("scripts/a.spk")
         );
+    }
+
+    #[test]
+    fn prefixes_and_cache_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big.bin"), vec![7u8; 10_000]).unwrap();
+        let src = FsAssetSource::new(dir.path());
+        assert_eq!(src.read_prefix("big.bin", 16).unwrap(), vec![7u8; 16]);
+        assert_eq!(src.read_prefix("big.bin", 1 << 20).unwrap().len(), 10_000);
+        assert!(matches!(
+            src.read_prefix("missing.bin", 4),
+            Err(AssetError::NotFound(_))
+        ));
+        assert!(src.read_prefix("../x", 4).is_err());
+        let cache = src.cache_dir().unwrap();
+        assert_eq!(cache, dir.path().join(".ember/cache"));
+        // Hidden tool state is never an asset.
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("entry.geom"), b"x").unwrap();
+        assert_eq!(src.list(), vec!["big.bin".to_string()]);
     }
 
     #[test]

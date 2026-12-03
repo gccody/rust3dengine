@@ -705,6 +705,9 @@ impl App {
                     // unless the root is already selected (click again to
                     // drill down), like Unity.
                     let hit = hit.map(|id| self.prefab_root_for_pick(id)).or(fallback);
+                    if hit.is_some() {
+                        self.ui.entity_clicked();
+                    }
                     match (hit, add) {
                         (Some(id), true) => self.core.selection.toggle(id),
                         (Some(id), false) => self.core.selection.set(Some(id)),

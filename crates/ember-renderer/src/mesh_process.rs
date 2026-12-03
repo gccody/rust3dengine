@@ -20,6 +20,12 @@
 //!   pinch the surface are refused, so the silhouette and texture layout survive.
 //! * Generated levels become sibling nodes named `<node>_LOD<n>` after the original nodes
 //!   (whose indices never change), which the runtime groups like hand-made LOD meshes.
+//!   They are appended *level by level* (every node's `_LOD1`, then every node's `_LOD2`,
+//!   ...), so the index of a node's level `k` does not depend on how many levels are
+//!   generated: placed instances store LOD levels by node index, and changing the level
+//!   count must only add or drop levels at the end, never move the others. The layout
+//!   depends only on the node structure (never on triangle counts), so a layout-only
+//!   parse ([`MeshProcessing::layout_only`]) and a full parse always agree.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -29,9 +35,9 @@ use glam::{DMat4, DVec3, DVec4, Vec3};
 use crate::gltf_import::{GltfNode, GltfPrimitive, GltfScene};
 use crate::mesh::{MeshData, SkinVertex, Vertex};
 
-/// Largest triangle count a mesh may have for levels of detail to be generated (bigger
-/// meshes keep their full detail and a warning is reported; simplification time grows with
-/// the triangle count and runs on every load).
+/// Largest triangle count a mesh may have for levels of detail to be simplified (the
+/// levels of bigger meshes reuse the full mesh and a warning is reported; simplification
+/// time grows with the triangle count).
 pub const MAX_SIMPLIFY_TRIANGLES: usize = 1_000_000;
 /// Most generated levels of detail per mesh.
 pub const MAX_LOD_LEVELS: u32 = 4;
@@ -134,8 +140,14 @@ fn has_lod_suffix(name: &str) -> bool {
 /// Applies `p` to every mesh of `scene` and appends the generated level-of-detail meshes
 /// and nodes. Problems that do not stop the import are added to `scene.warnings`.
 pub fn process_scene(scene: &mut GltfScene, p: &MeshProcessing) {
+    let _ = process_scene_traced(scene, p);
+}
+
+/// [`process_scene`], returning the source node of every appended node (in order), for
+/// the geometry cache ([`crate::geometry_cache`]).
+pub(crate) fn process_scene_traced(scene: &mut GltfScene, p: &MeshProcessing) -> Vec<usize> {
     if p.is_identity() {
-        return;
+        return Vec::new();
     }
     if p.build_geometry {
         for prims in &mut scene.meshes {
@@ -144,10 +156,87 @@ pub fn process_scene(scene: &mut GltfScene, p: &MeshProcessing) {
             }
         }
     }
-    let levels = p.lod_count_clamped();
+    let levels = p.lod_count_clamped() as usize;
     if levels == 0 {
-        return;
+        return Vec::new();
     }
+    let sources = lod_sources(scene);
+    // Generated meshes per original mesh index (a mesh shared by several nodes is
+    // simplified once).
+    let mut generated: HashMap<usize, Vec<usize>> = HashMap::new();
+    let reduction = p.reduction_clamped();
+    for &i in &sources {
+        let Some(mesh) = scene.nodes[i].mesh else {
+            continue;
+        };
+        if generated.contains_key(&mesh) {
+            continue;
+        }
+        let list = if p.build_geometry {
+            let source = scene.meshes[mesh].clone();
+            let triangles: usize = source.iter().map(|g| g.mesh.triangle_count()).sum();
+            if triangles > MAX_SIMPLIFY_TRIANGLES {
+                scene.warnings.push(format!(
+                    "mesh of node '{}' has {triangles} triangles; levels of detail are simplified for meshes up to {MAX_SIMPLIFY_TRIANGLES}, its levels reuse the full mesh",
+                    scene.nodes[i].name
+                ));
+                vec![mesh; levels]
+            } else {
+                let mut out = Vec::with_capacity(levels);
+                let mut previous = source;
+                for _ in 0..levels {
+                    let level: Vec<GltfPrimitive> = previous
+                        .iter()
+                        .map(|g| {
+                            let target = ((g.mesh.triangle_count() as f32 * reduction).round()
+                                as usize)
+                                .max(1);
+                            let mut mesh = simplify(&g.mesh, target);
+                            if p.optimize {
+                                optimize(&mut mesh);
+                            }
+                            GltfPrimitive {
+                                mesh,
+                                material: g.material,
+                            }
+                        })
+                        .collect();
+                    scene.meshes.push(level.clone());
+                    out.push(scene.meshes.len() - 1);
+                    previous = level;
+                }
+                out
+            }
+        } else {
+            vec![mesh; levels]
+        };
+        generated.insert(mesh, list);
+    }
+    // Level-major: the node of source `s` at level `k` (1-based) is always
+    // `original + (k - 1) * sources.len() + s`, whatever the level count.
+    let mut appended = Vec::with_capacity(levels * sources.len());
+    for level in 0..levels {
+        for &i in &sources {
+            let node = &scene.nodes[i];
+            let Some(&mesh) = node.mesh.and_then(|m| generated.get(&m)?.get(level)) else {
+                continue;
+            };
+            let lod = GltfNode {
+                name: format!("{}_LOD{}", node.name, level + 1),
+                mesh: Some(mesh),
+                ..node.clone()
+            };
+            scene.nodes.push(lod);
+            appended.push(i);
+        }
+    }
+    appended
+}
+
+/// Nodes that get generated levels of detail, in document order: nodes with a mesh that
+/// are not hand-made LOD levels and whose siblings do not already form a LOD group with
+/// their name. Depends only on the node structure, never on the processing settings.
+fn lod_sources(scene: &GltfScene) -> Vec<usize> {
     // Siblings that already form LOD groups keep their hand-made levels.
     let mut taken: std::collections::HashSet<(Option<usize>, String)> =
         std::collections::HashSet::new();
@@ -158,74 +247,18 @@ pub fn process_scene(scene: &mut GltfScene, p: &MeshProcessing) {
             taken.insert((n.parent, n.name[..idx].to_ascii_lowercase()));
         }
     }
-    let original = scene.nodes.len();
-    // Generated meshes per original mesh index (a mesh shared by several nodes is
-    // simplified once).
-    let mut generated: HashMap<usize, Vec<usize>> = HashMap::new();
-    let reduction = p.reduction_clamped();
-    for i in 0..original {
-        let node = scene.nodes[i].clone();
-        let Some(mesh) = node.mesh else { continue };
-        if scene.meshes.get(mesh).is_none_or(Vec::is_empty)
-            || has_lod_suffix(&node.name)
-            || taken.contains(&(node.parent, node.name.to_ascii_lowercase()))
-        {
-            continue;
-        }
-        let meshes = match generated.get(&mesh) {
-            Some(m) => m.clone(),
-            None => {
-                let list: Vec<usize> = if p.build_geometry {
-                    let source = scene.meshes[mesh].clone();
-                    let triangles: usize = source.iter().map(|g| g.mesh.triangle_count()).sum();
-                    if triangles > MAX_SIMPLIFY_TRIANGLES {
-                        scene.warnings.push(format!(
-                            "mesh of node '{}' has {triangles} triangles; levels of detail are generated for meshes up to {MAX_SIMPLIFY_TRIANGLES}",
-                            node.name
-                        ));
-                        Vec::new()
-                    } else {
-                        let mut out = Vec::new();
-                        let mut previous = source;
-                        for _ in 0..levels {
-                            let level: Vec<GltfPrimitive> = previous
-                                .iter()
-                                .map(|g| {
-                                    let target = ((g.mesh.triangle_count() as f32 * reduction)
-                                        .round()
-                                        as usize)
-                                        .max(1);
-                                    let mut mesh = simplify(&g.mesh, target);
-                                    if p.optimize {
-                                        optimize(&mut mesh);
-                                    }
-                                    GltfPrimitive {
-                                        mesh,
-                                        material: g.material,
-                                    }
-                                })
-                                .collect();
-                            scene.meshes.push(level.clone());
-                            out.push(scene.meshes.len() - 1);
-                            previous = level;
-                        }
-                        out
-                    }
-                } else {
-                    vec![mesh; levels as usize]
-                };
-                generated.insert(mesh, list.clone());
-                list
-            }
-        };
-        for (level, m) in meshes.into_iter().enumerate() {
-            scene.nodes.push(GltfNode {
-                name: format!("{}_LOD{}", node.name, level + 1),
-                mesh: Some(m),
-                ..node.clone()
-            });
-        }
-    }
+    scene
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            node.mesh
+                .is_some_and(|m| scene.meshes.get(m).is_some_and(|p| !p.is_empty()))
+                && !has_lod_suffix(&node.name)
+                && !taken.contains(&(node.parent, node.name.to_ascii_lowercase()))
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Normals, tangents and optimisation of one mesh (no levels of detail).
@@ -1212,8 +1245,8 @@ mod tests {
                 "Rock",
                 "Rock2",
                 "Rock_LOD1",
-                "Rock_LOD2",
                 "Rock2_LOD1",
+                "Rock_LOD2",
                 "Rock2_LOD2"
             ]
         );
@@ -1222,8 +1255,9 @@ mod tests {
         let tris = |m: usize| scene.meshes[m][0].mesh.triangle_count();
         assert!(tris(1) < tris(0) && tris(2) < tris(1));
         assert_eq!(scene.nodes[2].mesh, Some(1));
-        assert_eq!(scene.nodes[4].mesh, Some(1));
-        assert_eq!(scene.nodes[3].translation, scene.nodes[0].translation);
+        assert_eq!(scene.nodes[3].mesh, Some(1));
+        assert_eq!(scene.nodes[5].mesh, Some(2));
+        assert_eq!(scene.nodes[4].translation, scene.nodes[0].translation);
         assert_eq!(scene.meshes[1][0].material, Some(0));
         // The layout-only pass builds the same nodes without geometry.
         process_scene(&mut layout, &p.layout_only());
@@ -1244,6 +1278,148 @@ mod tests {
         );
         let names: Vec<&str> = scene.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["Crate", "Crate_LOD1", "Barrel_LOD0"]);
+    }
+
+    fn names(scene: &GltfScene) -> Vec<String> {
+        scene.nodes.iter().map(|n| n.name.clone()).collect()
+    }
+
+    fn lods(count: u32) -> MeshProcessing {
+        MeshProcessing {
+            lod_count: count,
+            ..MeshProcessing::default()
+        }
+    }
+
+    /// Placed instances store generated levels by node index: changing the level count
+    /// may only add or drop levels at the end, never move the remaining ones.
+    #[test]
+    fn generated_node_indices_do_not_depend_on_the_level_count() {
+        let mut base = scene_with(MeshData::uv_sphere(1.0, 12, 8), &["A", "B"]);
+        base.meshes.push(base.meshes[0].clone());
+        base.nodes[1].mesh = Some(1);
+        let layouts: Vec<Vec<String>> = (0..=MAX_LOD_LEVELS)
+            .map(|count| {
+                let mut s = base.clone();
+                process_scene(&mut s, &lods(count));
+                names(&s)
+            })
+            .collect();
+        let longest = &layouts[MAX_LOD_LEVELS as usize];
+        for layout in &layouts {
+            assert_eq!(
+                layout[..],
+                longest[..layout.len()],
+                "a prefix of the longest"
+            );
+        }
+        assert_eq!(layouts[1], ["A", "B", "A_LOD1", "B_LOD1"]);
+        assert_eq!(layouts[2][4..], ["A_LOD2", "B_LOD2"]);
+    }
+
+    /// A layout-only parse (entities, clips, physics) and a full parse (the GPU model)
+    /// produce the same nodes for every option combination, including meshes too big to
+    /// simplify.
+    #[test]
+    fn layout_and_full_parses_agree() {
+        let shape = |s: &GltfScene| {
+            s.nodes
+                .iter()
+                .map(|n| (n.name.clone(), n.parent, n.mesh.is_some()))
+                .collect::<Vec<_>>()
+        };
+        let mut small = scene_with(MeshData::uv_sphere(1.0, 12, 8), &["Rock", "Crate", "Rock"]);
+        small.nodes.push(GltfNode {
+            name: "Crate_LOD1".into(),
+            ..small.nodes[1].clone()
+        });
+        let normals = [
+            NormalGeneration::Keep,
+            NormalGeneration::Smooth { angle: 60.0 },
+            NormalGeneration::Flat,
+        ];
+        for count in 0..=MAX_LOD_LEVELS + 1 {
+            for optimize in [false, true] {
+                for generate_tangents in [false, true] {
+                    for normals in normals {
+                        let p = MeshProcessing {
+                            normals,
+                            generate_tangents,
+                            optimize,
+                            lod_count: count,
+                            lod_reduction: 0.3,
+                            build_geometry: true,
+                        };
+                        let mut full = small.clone();
+                        process_scene(&mut full, &p);
+                        let mut layout = small.clone();
+                        process_scene(&mut layout, &p.layout_only());
+                        assert_eq!(shape(&full), shape(&layout), "{p:?}");
+                        let levels = count.min(MAX_LOD_LEVELS) as usize;
+                        // Crate has hand-made levels; both Rocks get generated ones.
+                        assert_eq!(full.nodes.len(), 4 + 2 * levels, "{p:?}");
+                    }
+                }
+            }
+        }
+
+        let n = ((MAX_SIMPLIFY_TRIANGLES / 2) as f32).sqrt().ceil() as u32 + 1;
+        let big = MeshData::plane(Vec2::splat(2.0), n);
+        assert!(big.triangle_count() > MAX_SIMPLIFY_TRIANGLES);
+        let mut base = scene_with(MeshData::plane(Vec2::splat(2.0), 6), &["Rock"]);
+        base.meshes.push(vec![GltfPrimitive {
+            mesh: big,
+            material: None,
+        }]);
+        base.nodes.insert(
+            0,
+            GltfNode {
+                name: "Terrain".into(),
+                mesh: Some(1),
+                ..base.nodes[0].clone()
+            },
+        );
+        for count in [1, 3] {
+            let mut full = base.clone();
+            process_scene(&mut full, &lods(count));
+            let mut layout = base.clone();
+            process_scene(&mut layout, &lods(count).layout_only());
+            assert_eq!(shape(&full), shape(&layout));
+            assert_eq!(full.nodes.len(), 2 + 2 * count as usize);
+            assert!(
+                full.warnings.iter().any(|w| w.contains("Terrain")),
+                "the big mesh is reported: {:?}",
+                full.warnings
+            );
+            // The big mesh's levels reuse it; the small one's are simplified.
+            assert_eq!(full.nodes[2].name, "Terrain_LOD1");
+            assert_eq!(full.nodes[2].mesh, Some(1));
+            assert_eq!(full.meshes.len(), 2 + count as usize);
+        }
+    }
+
+    /// Siblings with the same name get levels in the same order, so the runtime can pair
+    /// the k-th `Crate` with the k-th `Crate_LOD1`.
+    #[test]
+    fn same_named_siblings_get_levels_in_document_order() {
+        let mut s = scene_with(MeshData::cube(1.0), &["Crate", "Crate"]);
+        s.meshes.push(vec![GltfPrimitive {
+            mesh: MeshData::uv_sphere(1.0, 12, 8),
+            material: None,
+        }]);
+        s.nodes[1].mesh = Some(1);
+        process_scene(&mut s, &lods(1));
+        assert_eq!(names(&s), ["Crate", "Crate", "Crate_LOD1", "Crate_LOD1"]);
+        let tris = |node: usize| {
+            s.meshes[s.nodes[node].mesh.unwrap()][0]
+                .mesh
+                .triangle_count()
+        };
+        assert!(tris(2) <= MeshData::cube(1.0).triangle_count());
+        assert!(
+            tris(3) > MeshData::cube(1.0).triangle_count(),
+            "the sphere's level"
+        );
     }
 
     #[test]
