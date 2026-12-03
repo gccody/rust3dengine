@@ -295,6 +295,9 @@ pub struct Prefs {
     pub save_blocked: bool,
     /// Light intensities are typed in lux / candela instead of Ember units.
     pub physical_light_units: bool,
+    /// Placed pieces rise away from the camera instead of arriving
+    /// world-aligned (see `place_palette::placement_yaw`).
+    pub place_facing_camera: bool,
 }
 
 impl Default for Prefs {
@@ -319,6 +322,7 @@ impl Default for Prefs {
             external_editor: Default::default(),
             save_blocked: false,
             physical_light_units: false,
+            place_facing_camera: false,
         }
     }
 }
@@ -398,6 +402,9 @@ pub struct ViewOptions {
     pub navmesh: bool,
     /// Label the selection's width, height and depth in the view.
     pub dimensions: bool,
+    /// While playing, show the editor camera riding along with the player
+    /// instead of the game camera (see `gui::play_follow`).
+    pub follow_player: bool,
 }
 
 impl Default for ViewOptions {
@@ -413,6 +420,7 @@ impl Default for ViewOptions {
             fade_game_ui: true,
             navmesh: false,
             dimensions: true,
+            follow_player: false,
         }
     }
 }

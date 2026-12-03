@@ -132,7 +132,7 @@ pub fn has_nav_component(world: &World, id: EntityId) -> bool {
 /// navigation component is selected (the way other editors show the navmesh while you work
 /// on navigation), never through the game camera.
 pub fn overlay_visible(core: &EditorCore, ui: &UiState) -> bool {
-    if core.is_playing() && ui.view.game_camera {
+    if super::play_follow::through_game_camera(core, ui) {
         return false;
     }
     if ui.view.navmesh {

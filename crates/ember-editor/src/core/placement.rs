@@ -1,0 +1,303 @@
+//! Where new pieces go in the hierarchy, and placing prefabs and blockout
+//! pieces there.
+//!
+//! A level designer working on a big level has the piece they are building
+//! next to selected. Appending every new wall at the bottom of an
+//! 85-entity root list, all called "Cube", made them hunt for it after
+//! every click. So placement *nests* a new piece: into the selected group,
+//! or right after the selection among its siblings (inside the group the
+//! selection belongs to), under a numbered name. The rules are plain
+//! functions over the world ([`nest_for`]) so the GUI (Place bar, Create
+//! menus, B) and automation (`level.place_prefab`) share them.
+
+use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::prefab::membership_of;
+use ember_runtime::core::{BlockoutShape, ComponentKind, EntityId, Transform, World, WorldError};
+
+use super::{EditorCore, EditorResult, invalid};
+use crate::snapping::surface_placement;
+
+/// Where a new object goes in the hierarchy: under `parent` (the root list
+/// when `None`), at sibling position `index` (the end when `None`). The
+/// object keeps its world placement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Nest {
+    /// The new object's parent.
+    pub parent: Option<EntityId>,
+    /// Its position among the parent's children.
+    pub index: Option<usize>,
+}
+
+impl Nest {
+    /// The end of the root list.
+    pub const ROOT: Nest = Nest {
+        parent: None,
+        index: None,
+    };
+}
+
+/// Components a plain container (a group, a "Level" folder) may have.
+const GROUP_KINDS: &[&str] = &[
+    "name",
+    "tags",
+    "transform",
+    "parent",
+    "inactive",
+    "sibling_order",
+    "persistent",
+];
+
+/// Is `id` a plain group new pieces may go into: nothing but a name, tags
+/// and an unscaled transform (children of a scaled object would stretch),
+/// and not part of a linked prefab instance (adding to an instance would
+/// be an override of its structure).
+pub fn is_group(world: &World, id: EntityId) -> bool {
+    if !world.contains(id) || membership_of(world, id).is_some() {
+        return false;
+    }
+    let plain = world.component_kinds(id).is_ok_and(|kinds| {
+        kinds
+            .iter()
+            .all(|k: &ComponentKind| GROUP_KINDS.contains(&k.name()))
+    });
+    let unscaled = world
+        .global_transform(id)
+        .to_transform()
+        .scale
+        .abs_diff_eq(Vec3::ONE, 1e-3);
+    plain && unscaled
+}
+
+/// Where a piece placed while `anchor` is selected goes: into `anchor`
+/// when it is a group ([`is_group`]); otherwise right after it (or after
+/// its outermost ancestor that is not a group, e.g. the stairs a selected
+/// step belongs to) among the children of the group it is in; the end of
+/// the root list with nothing selected.
+pub fn nest_for(world: &World, anchor: Option<EntityId>) -> Nest {
+    let Some(anchor) = anchor.filter(|a| world.contains(*a)) else {
+        return Nest::ROOT;
+    };
+    if is_group(world, anchor) {
+        return Nest {
+            parent: Some(anchor),
+            index: None,
+        };
+    }
+    let mut after = anchor;
+    let mut parent = world.parent(anchor);
+    while let Some(p) = parent {
+        if is_group(world, p) {
+            break;
+        }
+        after = p;
+        parent = world.parent(p);
+    }
+    let siblings = match parent {
+        Some(p) => world.children_ordered(p),
+        None => world.roots_ordered(),
+    };
+    Nest {
+        parent,
+        index: siblings.iter().position(|s| *s == after).map(|i| i + 1),
+    }
+}
+
+/// Puts the freshly created `id` (a root) where `nest` says, keeping its
+/// world placement.
+pub fn apply_nest(world: &mut World, id: EntityId, nest: Nest) -> Result<(), WorldError> {
+    if let Some(p) = nest.parent
+        && world.contains(p)
+    {
+        world.set_parent_keep_world(id, Some(p))?;
+    }
+    if let Some(i) = nest.index {
+        let parent = world.parent(id);
+        world.move_sibling(id, parent, i)?;
+    }
+    world.refresh_global_transform(id);
+    Ok(())
+}
+
+impl EditorCore {
+    /// Where a piece placed now goes ([`nest_for`] of the primary
+    /// selection).
+    pub fn placement_nest(&self) -> Nest {
+        nest_for(self.active_world(), self.selection.primary())
+    }
+
+    /// Places a linked instance of the prefab at `path` resting on the
+    /// surface at `point` (normal `normal`), turned by `yaw` radians about
+    /// +Y from the prefab's own orientation, nested at `nest` and named
+    /// uniquely (`Crate (2)`). One undo step. Returns the instance root.
+    pub fn place_prefab_in(
+        &mut self,
+        path: &str,
+        point: Vec3,
+        normal: Vec3,
+        yaw: f32,
+        nest: Nest,
+    ) -> EditorResult<EntityId> {
+        if !point.is_finite() || !normal.is_finite() || !yaw.is_finite() {
+            return Err(invalid(
+                "the placement point, normal and yaw must be finite",
+            ));
+        }
+        self.check_nest(nest)?;
+        let (path, start, points) = self.prefab_points(path)?;
+        let turn = Quat::from_rotation_y(yaw);
+        let rotation = (turn * start.rotation).normalize();
+        let points: Vec<Vec3> = points.iter().map(|p| turn * *p).collect();
+        let (pos, _) = surface_placement(point, normal, rotation, false, &points);
+        let mut t = start;
+        t.translation = pos;
+        t.rotation = rotation;
+        self.instantiate_prefab_placed(&path, t, nest)
+    }
+
+    /// Creates a parametric blockout piece at the world placement
+    /// `transform`, nested at `nest`, named uniquely (`Stairs (2)`). One
+    /// undo step. Returns the piece.
+    pub fn create_blockout_in(
+        &mut self,
+        shape: BlockoutShape,
+        transform: Transform,
+        nest: Nest,
+    ) -> EditorResult<EntityId> {
+        self.check_nest(nest)?;
+        let id = self.create_blockout_with(shape, None, transform, Some(nest))?;
+        Ok(id)
+    }
+
+    /// Fails for a nest whose parent does not exist.
+    pub(crate) fn check_nest(&self, nest: Nest) -> EditorResult<()> {
+        match nest.parent {
+            Some(p) if !self.active_world().contains(p) => {
+                Err(invalid(format!("entity {p} does not exist")))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_runtime::core::{Blockout, MeshRenderer, Primitive};
+
+    fn world() -> World {
+        World::new()
+    }
+
+    #[test]
+    fn groups_are_plain_unscaled_containers() {
+        let mut w = world();
+        let group = w.spawn_named("Level");
+        w.insert(group, Transform::from_translation(Vec3::X))
+            .unwrap();
+        assert!(is_group(&w, group));
+        let cube = w.spawn_named("Cube");
+        w.insert(
+            cube,
+            MeshRenderer::primitive(Primitive::Cube, Default::default()),
+        )
+        .unwrap();
+        assert!(!is_group(&w, cube), "a mesh is not a group");
+        let scaled = w.spawn_named("Scaled");
+        let mut t = Transform::default();
+        t.scale = Vec3::new(2.0, 1.0, 1.0);
+        w.insert(scaled, t).unwrap();
+        w.update_global_transforms();
+        assert!(!is_group(&w, scaled), "children of a scaled object stretch");
+        let stairs = w.spawn_named("Stairs");
+        w.insert(stairs, Blockout::default()).unwrap();
+        assert!(!is_group(&w, stairs));
+        assert!(!is_group(&w, EntityId(999)));
+    }
+
+    #[test]
+    fn pieces_nest_into_groups_and_next_to_the_selection() {
+        let mut w = world();
+        let a = w.spawn_named("A");
+        let level = w.spawn_named("Level");
+        let wall = w.spawn_named("Wall");
+        w.insert(
+            wall,
+            MeshRenderer::primitive(Primitive::Cube, Default::default()),
+        )
+        .unwrap();
+        w.set_parent(wall, Some(level)).unwrap();
+        let wall2 = w.spawn_named("Wall 2");
+        w.insert(
+            wall2,
+            MeshRenderer::primitive(Primitive::Cube, Default::default()),
+        )
+        .unwrap();
+        w.set_parent(wall2, Some(level)).unwrap();
+        let b = w.spawn_named("B");
+        w.insert(
+            b,
+            MeshRenderer::primitive(Primitive::Cube, Default::default()),
+        )
+        .unwrap();
+        w.update_global_transforms();
+        assert_eq!(nest_for(&w, None), Nest::ROOT);
+        // A selected group: inside it, at the end.
+        assert_eq!(
+            nest_for(&w, Some(level)),
+            Nest {
+                parent: Some(level),
+                index: None
+            }
+        );
+        // A selected piece in a group: right after it, in that group.
+        assert_eq!(
+            nest_for(&w, Some(wall)),
+            Nest {
+                parent: Some(level),
+                index: Some(1)
+            }
+        );
+        // A piece at the root: right after it in the root list.
+        let roots = w.roots_ordered();
+        let at = roots.iter().position(|r| *r == b).unwrap();
+        assert_eq!(
+            nest_for(&w, Some(b)),
+            Nest {
+                parent: None,
+                index: Some(at + 1)
+            }
+        );
+        // A part of a piece (a step of stairs): after the piece.
+        let step = w.spawn_named("Step");
+        w.insert(
+            step,
+            MeshRenderer::primitive(Primitive::Cube, Default::default()),
+        )
+        .unwrap();
+        w.set_parent(step, Some(wall2)).unwrap();
+        assert_eq!(
+            nest_for(&w, Some(step)),
+            Nest {
+                parent: Some(level),
+                index: Some(2)
+            }
+        );
+        // Applying a nest keeps the world placement and the order.
+        let new = w.spawn_named("New");
+        w.insert(new, Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)))
+            .unwrap();
+        w.insert(level, Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)))
+            .unwrap();
+        w.update_global_transforms();
+        let nest = nest_for(&w, Some(wall));
+        apply_nest(&mut w, new, nest).unwrap();
+        assert_eq!(w.parent(new), Some(level));
+        assert_eq!(w.children_ordered(level), vec![wall, new, wall2]);
+        assert!(
+            w.compute_global_transform(new)
+                .translation()
+                .abs_diff_eq(Vec3::new(3.0, 0.0, 0.0), 1e-5)
+        );
+        let _ = a;
+    }
+}

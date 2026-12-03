@@ -9,7 +9,7 @@
 
 use egui::{Color32, RichText, Ui};
 use ember_runtime::core::prefab::{OverrideInfo, OverrideKind, PrefabMembership};
-use ember_runtime::core::{ComponentKind, EntityId, glam};
+use ember_runtime::core::{ComponentKind, EntityId};
 
 use super::commands;
 use super::icons;
@@ -68,7 +68,8 @@ pub enum PrefabAction {
         /// Component.
         component: Option<ComponentKind>,
     },
-    /// Apply every visible override (see [`visible_overrides`]).
+    /// Apply every visible override (see
+    /// [`crate::core::visible_overrides`]).
     ApplyAll(EntityId),
     /// Revert every visible override.
     RevertAll(EntityId),
@@ -103,49 +104,13 @@ pub fn overrides(
     {
         return c.overrides.clone();
     }
-    let list = core.prefab_overrides(root).unwrap_or_default();
-    let list = visible_overrides(list, root, core.active_world());
+    let list = core.prefab_visible_overrides(root).unwrap_or_default();
     ui.prefab.cache = Some(OverrideCache {
         root,
         time: now,
         overrides: list.clone(),
     });
     list
-}
-
-/// Where an instance is placed (its root's position and rotation) is
-/// naturally different for every instance, so — as in other engines — it is
-/// not presented as an override, and "apply/revert all" leave it alone.
-pub fn visible_overrides(
-    list: Vec<OverrideInfo>,
-    root: EntityId,
-    world: &ember_runtime::core::World,
-) -> Vec<OverrideInfo> {
-    list.into_iter()
-        .filter_map(|mut o| {
-            if o.entity != Some(root) || o.component.as_deref() != Some("transform") {
-                return Some(o);
-            }
-            match &mut o.kind {
-                // The prefab root has no transform of its own: only a
-                // non-unit scale is a real change.
-                OverrideKind::Added => world
-                    .get::<ember_runtime::core::Transform>(root)
-                    .filter(|t| t.scale != glam::Vec3::ONE)
-                    .map(|_| OverrideInfo {
-                        kind: OverrideKind::Modified {
-                            fields: vec!["scale".to_string()],
-                        },
-                        ..o
-                    }),
-                OverrideKind::Modified { fields } => {
-                    fields.retain(|f| f != "translation" && f != "rotation");
-                    (!fields.is_empty()).then_some(o)
-                }
-                _ => Some(o),
-            }
-        })
-        .collect()
 }
 
 /// File name of a prefab path, for compact labels.
@@ -459,7 +424,7 @@ fn all_overrides(core: &mut EditorCore, ui: &mut UiState, id: EntityId, apply: b
         return;
     };
     let all = core.prefab_overrides(m.root).unwrap_or_default();
-    let visible = visible_overrides(all.clone(), m.root, core.active_world());
+    let visible = core.prefab_visible_overrides(m.root).unwrap_or_default();
     let run = |core: &mut EditorCore, key: Option<&str>, component: Option<ComponentKind>| {
         if apply {
             core.apply_prefab_overrides(id, key, component)

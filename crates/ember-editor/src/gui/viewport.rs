@@ -30,7 +30,7 @@ use super::ui_preview;
 use super::ui_tools;
 use super::view_tools::{self, NavMode, ViewCmd};
 use super::widgets;
-use super::{blockout_handles, icons, place_palette};
+use super::{blockout_handles, icons, place_palette, play_follow};
 use crate::camera::{AxisView, screen_ray, world_to_screen};
 use crate::core::EditorCore;
 use crate::gizmo::{Axis, Gizmo, GizmoBounds, GizmoDrag, GizmoMode, GizmoSpace, Snap};
@@ -225,10 +225,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // previewed in it (see `ui_preview`).
     let area = u.available_rect_before_wrap();
     let area = Rect::from_min_size(area.min, area.size().max(EVec2::splat(16.0)));
-    let toolbar = !(core.is_playing() && ui.view.game_camera);
+    let toolbar = !play_follow::through_game_camera(core, ui);
     let (bar, image) = ui_preview::split_toolbar(area, toolbar);
+    // The placement strip has a band of its own below the image.
+    let band_h = place_palette::strip_height(ui.view_tools.palette_open, core.is_playing())
+        .min((image.height() - 16.0).max(0.0));
+    let band = Rect::from_min_max(egui::pos2(image.min.x, image.max.y - band_h), image.max);
+    let image = Rect::from_min_max(image.min, egui::pos2(image.max.x, image.max.y - band_h));
+    ui.view_tools.place_band = (band_h > 0.0).then_some(band);
     u.painter()
         .rect_filled(bar, CornerRadius::ZERO, PALETTE.bg_panel);
+    if band_h > 0.0 {
+        u.painter()
+            .rect_filled(band, CornerRadius::ZERO, PALETTE.bg_panel);
+    }
     let avail = image.size().max(EVec2::splat(16.0));
     let ppp = u.ctx().pixels_per_point();
     ui.viewport_pixels = (
@@ -286,7 +296,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         overlays(u, core, ui, rect, bar);
         return;
     }
-    if playing && ui.view.game_camera && press_ok && captures_on_press(&ctx, &response) {
+    if play_follow::game_owns_view(core, ui) && press_ok && captures_on_press(&ctx, &response) {
         // The press that hands input over is also the game's first click:
         // forwarding this frame's events lets it press a menu button at
         // once instead of needing a second click.
@@ -909,13 +919,22 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.menu_button(format!("{}  Create here", icons::PLUS), |m| {
             commands::create_menu_at(m, core, ui, None, at)
         });
+        if let Some(at) = at
+            && Command::PlayFromHere.enabled(core)
+            && m.button(format!("{}  Play from here", icons::PERSON_SIMPLE_RUN))
+                .on_hover_text("Start the game with the player standing on this spot")
+                .clicked()
+        {
+            commands::play_from_spot(core, ui, at.ground);
+            m.close();
+        }
         if let Some(id) = core.selection.primary() {
             m.separator();
             super::hierarchy::context_menu(m, core, ui, id);
         }
     });
 
-    if playing && !ui.game_input && ui.view.game_camera {
+    if playing && !ui.game_input && play_follow::game_owns_view(core, ui) {
         badge(
             &painter,
             rect,
@@ -1156,7 +1175,7 @@ fn box_select(
 fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar: Rect) {
     let ctx = u.ctx().clone();
     // Looking through the game camera: the game's own HUD owns the view.
-    if core.is_playing() && ui.view.game_camera {
+    if play_follow::through_game_camera(core, ui) {
         stats_overlay(&ctx, core, ui, rect);
         return;
     }
@@ -1322,6 +1341,10 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                         );
                         m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
                         m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
+                        m.checkbox(
+                            &mut ui.view.follow_player,
+                            "Editor camera follows the player",
+                        );
                         view_tools::view_menu_rows(m, core, ui);
                         m.separator();
                         m.label(
@@ -1388,7 +1411,9 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     // Orientation widget (click an axis to look along it).
     let center = egui::pos2(rect.max.x - 52.0, rect.min.y + 52.0);
     orientation_widget(u, core, ui, center);
-    place_palette::strip(&ctx, core, ui, rect);
+    if let Some(band) = ui.view_tools.place_band {
+        place_palette::strip(&ctx, core, ui, band);
+    }
     stats_overlay(&ctx, core, ui, rect);
 }
 
@@ -1571,8 +1596,7 @@ pub fn overlay_lines(
     bounds: &dyn Fn(EntityId) -> Option<(Vec3, Vec3)>,
 ) -> Vec<DebugLine> {
     let mut lines = Vec::new();
-    let playing = core.is_playing();
-    let game_view = playing && ui.view.game_camera;
+    let game_view = play_follow::through_game_camera(core, ui);
     if ui.view.grid && !game_view {
         view_tools::grid_lines(
             &mut lines,

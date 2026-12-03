@@ -40,6 +40,7 @@ pub mod material_ui;
 pub mod nav_tools;
 pub mod palette;
 pub mod place_palette;
+pub mod play_follow;
 pub mod prefab_ui;
 pub mod previews;
 pub mod recent_projects;
@@ -1077,7 +1078,9 @@ impl App {
                 ),
                 None => (&self.core.world, &self.core.settings, &[][..]),
             };
-            let game_view = self.core.is_playing() && self.ui.view.game_camera;
+            let game_view = play_follow::through_game_camera(&self.core, &self.ui);
+            // The game's HUD is also drawn over the view that follows the player.
+            let hud = play_follow::game_owns_view(&self.core, &self.ui);
             let camera = if game_view {
                 game_camera(world)
             } else {
@@ -1085,7 +1088,7 @@ impl App {
             };
             // HUD commands are in logical pixels; scale them to the view.
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
-                match (&self.core.play, game_view) {
+                match (&self.core.play, hud) {
                     (Some(p), true) => std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
                         p.sim.hud_commands(),
                         p.sim.state.screen_size,

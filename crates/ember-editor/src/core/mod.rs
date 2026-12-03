@@ -19,6 +19,7 @@ use crate::camera::EditorCamera;
 use crate::history::{Change, History, Snapshot};
 use crate::selection::Selection;
 
+pub mod arrange;
 pub mod blockout;
 mod clipboard;
 pub mod debugger;
@@ -27,10 +28,13 @@ mod gameplay;
 mod level;
 mod log_groups;
 mod organize;
+pub mod placement;
+pub mod playtest;
 pub use disk_sync::DiskDiff;
 mod prefab_health;
 pub use prefab_health::PrefabProblem;
 mod prefabs;
+pub use prefabs::{is_numbered_copy, visible_overrides};
 mod preview;
 pub mod recovery;
 mod search;
@@ -1404,6 +1408,13 @@ impl EditorCore {
 
     /// Enters play mode with a copy of the edited scene.
     pub fn start_play(&mut self) -> EditorResult<()> {
+        self.start_play_with(|_| {})
+    }
+
+    /// [`EditorCore::start_play`], calling `prepare` on the game's copy of
+    /// the scene before any script's `on_start` runs (Play From Here moves
+    /// the player there). Does nothing when already playing.
+    pub fn start_play_with(&mut self, prepare: impl FnOnce(&mut World)) -> EditorResult<()> {
         if self.play.is_some() {
             return Ok(());
         }
@@ -1438,6 +1449,7 @@ impl EditorCore {
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);
         self.configure_debugger(&mut sim);
+        prepare(&mut sim.state.world);
         sim.start();
         self.play_log_seq = 0;
         self.play = Some(PlayState { sim, paused: false });

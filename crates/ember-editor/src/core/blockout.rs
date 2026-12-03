@@ -327,6 +327,19 @@ impl EditorCore {
         parent: Option<EntityId>,
         transform: Transform,
     ) -> EditorResult<EntityId> {
+        self.create_blockout_with(shape, parent, transform, None)
+    }
+
+    /// [`EditorCore::create_blockout`]; with `nest` the piece is placed
+    /// there instead of under `parent` and gets a unique name
+    /// (`Stairs (2)`).
+    pub(crate) fn create_blockout_with(
+        &mut self,
+        shape: BlockoutShape,
+        parent: Option<EntityId>,
+        transform: Transform,
+        nest: Option<super::placement::Nest>,
+    ) -> EditorResult<EntityId> {
         validate(&shape).map_err(invalid)?;
         if !(transform.translation.is_finite()
             && transform.rotation.is_finite()
@@ -341,7 +354,10 @@ impl EditorCore {
         }
         let name = piece_name(&shape);
         self.edit(&format!("Create {name}"), |w, _| {
-            let root = w.spawn_named(name);
+            let root = match nest {
+                Some(_) => w.spawn_named(super::unique_instance_name(w, name)),
+                None => w.spawn_named(name),
+            };
             let fail = |e: ember_runtime::core::WorldError| invalid(e.to_string());
             w.insert(root, transform).map_err(fail)?;
             w.insert(root, Blockout { shape }).map_err(fail)?;
@@ -356,6 +372,9 @@ impl EditorCore {
             regenerate(w, root).map_err(invalid)?;
             if let Some(p) = parent {
                 w.set_parent_keep_world(root, Some(p)).map_err(fail)?;
+            }
+            if let Some(n) = nest {
+                super::placement::apply_nest(w, root, n).map_err(fail)?;
             }
             Ok(root)
         })

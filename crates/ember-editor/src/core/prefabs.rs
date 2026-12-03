@@ -175,6 +175,63 @@ fn name_uniquely(world: &mut World, root: EntityId) -> EditorResult<()> {
     Ok(())
 }
 
+/// Is `name` the prefab root's own name `base` with a copy number
+/// (`Crate (2)`), as placing a second instance names it?
+pub fn is_numbered_copy(name: &str, base: &str) -> bool {
+    !base.is_empty()
+        && name
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix(" ("))
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n >= 2))
+}
+
+/// Filters out what every placed instance differs in, so a freshly placed
+/// instance shows no overrides: where it stands (its root's position and
+/// rotation; a root transform the prefab does not have is only a change
+/// when it scales) and the numbered name placement gives it when the
+/// prefab's root name is taken (`Crate (2)` for prefab root `Crate`, see
+/// [`is_numbered_copy`]). A name the user typed stays an override. As in
+/// other engines, "apply/revert all" leave these alone.
+pub fn visible_overrides(
+    list: Vec<OverrideInfo>,
+    root: EntityId,
+    world: &World,
+    base_name: &str,
+) -> Vec<OverrideInfo> {
+    use ember_runtime::core::prefab::OverrideKind;
+    list.into_iter()
+        .filter_map(|mut o| {
+            if o.entity != Some(root) {
+                return Some(o);
+            }
+            match o.component.as_deref() {
+                Some("name") if is_numbered_copy(&world.name(root), base_name) => return None,
+                Some("transform") => {}
+                _ => return Some(o),
+            }
+            match &mut o.kind {
+                // The prefab root has no transform of its own: only a
+                // non-unit scale is a real change.
+                OverrideKind::Added => world
+                    .get::<ember_runtime::core::Transform>(root)
+                    .filter(|t| t.scale != Vec3::ONE)
+                    .map(|_| OverrideInfo {
+                        kind: OverrideKind::Modified {
+                            fields: vec!["scale".to_string()],
+                        },
+                        ..o
+                    }),
+                OverrideKind::Modified { fields } => {
+                    fields.retain(|f| f != "translation" && f != "rotation");
+                    (!fields.is_empty()).then_some(o)
+                }
+                _ => Some(o),
+            }
+        })
+        .collect()
+}
+
 impl EditorCore {
     /// The prefab cache (documents, expansions) used by the editor.
     pub fn prefab_cache(&mut self) -> &mut PrefabCache {
@@ -383,6 +440,53 @@ impl EditorCore {
         self.instantiate_prefab_named(path, parent, position, false)
     }
 
+    /// Instantiates the prefab at `path` with its root at the world
+    /// placement `transform`, nested at `nest` (see
+    /// [`super::placement::Nest`]) and named uniquely: what the Place bar
+    /// does. One undo step (a plain copy in play mode). Returns the root.
+    pub fn instantiate_prefab_placed(
+        &mut self,
+        path: &str,
+        transform: ember_runtime::core::Transform,
+        nest: super::placement::Nest,
+    ) -> EditorResult<EntityId> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        if !(transform.translation.is_finite()
+            && transform.rotation.is_finite()
+            && transform.scale.is_finite())
+        {
+            return Err(invalid("the placement must be finite"));
+        }
+        if !self.assets.exists(&path) {
+            return Err(EditorError::Io(format!("asset `{path}` not found")));
+        }
+        self.check_nest(nest)?;
+        let exp = self.prefabs.expand(&path).map_err(prefab_error)?;
+        for w in &exp.warnings {
+            self.log.warn("editor", format!("{path}: {w}"));
+        }
+        let place = |w: &mut World, root: EntityId| -> EditorResult<()> {
+            name_uniquely(w, root)?;
+            super::placement::apply_nest(w, root, nest).map_err(|e| invalid(e.to_string()))
+        };
+        if let Some(play) = &mut self.play {
+            let world = &mut play.sim.state.world;
+            let root = self
+                .prefabs
+                .instantiate(world, &path, None, Some(transform), false)
+                .map_err(prefab_error)?;
+            place(world, root)?;
+            return Ok(root);
+        }
+        self.edit_assets(&format!("Place {path}"), |w, prefabs, _| {
+            let root = prefabs
+                .instantiate(w, &path, None, Some(transform), true)
+                .map_err(prefab_error)?;
+            place(w, root)?;
+            Ok(root)
+        })
+    }
+
     /// Like [`EditorCore::instantiate_prefab`]; with `unique_name` the
     /// instance is renamed `Name (2)`, `Name (3)`, ... when another entity
     /// already has the prefab root's name (same undo step).
@@ -447,6 +551,24 @@ impl EditorCore {
         self.prefabs
             .list_overrides(&mut self.world, root)
             .map_err(prefab_error)
+    }
+
+    /// The overrides of the instance `id` belongs to as the user sees them:
+    /// without what merely placing the instance changes (see
+    /// [`visible_overrides`]). The inspector's count, "Apply all" and the
+    /// RPC listing use this.
+    pub fn prefab_visible_overrides(&mut self, id: EntityId) -> EditorResult<Vec<OverrideInfo>> {
+        let root = self.instance_root(id)?;
+        let list = self
+            .prefabs
+            .list_overrides(&mut self.world, root)
+            .map_err(prefab_error)?;
+        let base_name = membership_of(&self.world, root)
+            .and_then(|m| self.prefabs.expand(&m.path).ok())
+            .and_then(|exp| exp.root().and_then(|r| r.record.name.clone()))
+            .map(|n| n.0)
+            .unwrap_or_default();
+        Ok(visible_overrides(list, root, &self.world, &base_name))
     }
 
     /// Writes overrides of the instance `id` belongs to into its prefab (all

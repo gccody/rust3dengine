@@ -158,6 +158,8 @@ pub enum ViewCmd {
     GridDown,
     /// Put the grid at the bottom of the selection.
     GridToSelection,
+    /// Turn the pieces placed next a quarter turn about +Y.
+    PlaceRotate,
 }
 
 const SAVE_LABELS: [&str; BOOKMARK_SLOTS] = [
@@ -262,6 +264,7 @@ impl ViewCmd {
             ViewCmd::GridUp => "Raise Grid",
             ViewCmd::GridDown => "Lower Grid",
             ViewCmd::GridToSelection => "Grid to Selection Bottom",
+            ViewCmd::PlaceRotate => "Rotate Placement 90°",
         }
     }
 
@@ -282,6 +285,7 @@ impl ViewCmd {
             ViewCmd::GridUp => "grid_up".into(),
             ViewCmd::GridDown => "grid_down".into(),
             ViewCmd::GridToSelection => "grid_to_selection".into(),
+            ViewCmd::PlaceRotate => "place_rotate".into(),
         }
     }
 
@@ -298,12 +302,14 @@ impl ViewCmd {
             ViewCmd::GridUp => icons::ARROW_UP,
             ViewCmd::GridDown => icons::ARROW_DOWN,
             ViewCmd::GridToSelection => icons::GRID_FOUR,
+            ViewCmd::PlaceRotate => icons::ARROWS_CLOCKWISE,
         }
     }
 
     /// Keyboard shortcut: Alt+J/H/K top/front/right (Unreal), with Shift
     /// for the opposite sides, Alt+G perspective, Ctrl+1..9 / 1..9 saved
-    /// views, M ruler, B place, Page Up / Page Down grid height.
+    /// views, M ruler, B place, `.` turns placed pieces, Page Up / Page
+    /// Down grid height.
     pub fn shortcut(self) -> Option<KeyboardShortcut> {
         let alt = Modifiers::ALT;
         let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
@@ -323,6 +329,7 @@ impl ViewCmd {
             ViewCmd::PlaceActive => k(Modifiers::NONE, Key::B),
             ViewCmd::GridUp => k(Modifiers::NONE, Key::PageUp),
             ViewCmd::GridDown => k(Modifiers::NONE, Key::PageDown),
+            ViewCmd::PlaceRotate => k(Modifiers::NONE, Key::Period),
             ViewCmd::ToggleOrtho
             | ViewCmd::Palette
             | ViewCmd::Dimensions
@@ -398,6 +405,7 @@ impl ViewCmd {
                 }
             }
             ViewCmd::PlaceActive => super::place_palette::place_under_cursor(core, ui),
+            ViewCmd::PlaceRotate => super::place_palette::rotate_placement(ui),
             ViewCmd::Dimensions => ui.view.dimensions = !ui.view.dimensions,
             ViewCmd::GridUp | ViewCmd::GridDown => {
                 let step = ui.prefs.snap_translate.max(0.01);
@@ -553,11 +561,19 @@ pub struct ViewToolsState {
     pub last_primary: Option<EntityId>,
     /// The centre-handle hint was shown this session.
     pub surface_hint_shown: bool,
+    /// The band below the scene image the placement strip is drawn in
+    /// (`None` while the strip is hidden).
+    pub place_band: Option<Rect>,
+    /// Quarter turns about +Y of the pieces placed next, in radians (0:
+    /// world-aligned; see [`super::place_palette::placement_yaw`]).
+    pub place_yaw: f32,
     /// The blockout handle being dragged.
     pub handle_drag: Option<super::blockout_handles::HandleDrag>,
     /// Where the scene view's context menu creates objects (the surface
     /// point that was right-clicked).
     pub menu_point: Option<super::place_palette::Placement>,
+    /// "Editor camera follows the player" between frames.
+    pub follow: super::play_follow::FollowState,
 }
 
 // ------------------------------------------------------------------ selection sync
@@ -1355,7 +1371,7 @@ mod tests {
             let id = core.selection.primary().unwrap();
             assert!(!core.off_grid(id, 0.5), "{preset} is off the grid");
         }
-        // The last ramp-like piece rises away from the camera.
+        // Pieces are world-aligned, from whatever angle the view looks.
         let stairs = core
             .active_world()
             .entities()
@@ -1363,8 +1379,7 @@ mod tests {
             .find(|e| core.active_world().name(*e) == "Stairs")
             .unwrap();
         let rot = core.world.global_transform(stairs).to_transform().rotation;
-        let fwd = core.editor_camera.forward();
-        assert!((rot * Vec3::Z).dot(Vec3::new(fwd.x, 0.0, fwd.z)) > 0.5);
+        assert!(rot.abs_diff_eq(glam::Quat::IDENTITY, 1e-5), "{rot}");
         // A spot light points down onto the spot.
         let spot = core.selection.primary().unwrap();
         let down = core.world.global_transform(spot).to_transform().rotation * Vec3::NEG_Z;

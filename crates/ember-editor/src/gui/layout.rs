@@ -345,10 +345,13 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.menu_button(format!("{}  Arrange", icons::ARROWS_LEFT_RIGHT), |m| {
                 for c in [
                     Command::DropToFloor,
+                    Command::AlignToSurface,
+                    Command::SnapToGrid,
                     Command::AlignX,
                     Command::AlignY,
                     Command::AlignZ,
                     Command::DistributeX,
+                    Command::DistributeY,
                     Command::DistributeZ,
                 ] {
                     commands::menu_item(m, c, core, ui);
@@ -412,6 +415,11 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            m.checkbox(&mut ui.view.follow_player, "Editor camera follows the player")
+                .on_hover_text(
+                    "While playing, show the editor's camera riding along with the player \
+                     (orbit and zoom freely) instead of the game camera",
+                );
             m.separator();
             for c in [
                 Command::DebugContinue,
@@ -711,6 +719,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     // Hand the keyboard to the panel pressed in (before panels draw).
     super::focus::begin_frame(&ctx, ui);
     debugger::frame_update(core, ui);
+    super::play_follow::update(core, ui);
     // Keep the project file list fresh even when the Assets tab is hidden
     // (pickers and the palette use it).
     assets::refresh(core, ui, false);
