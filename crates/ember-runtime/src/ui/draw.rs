@@ -35,6 +35,35 @@ pub struct VisualState {
     pub focused: Option<EntityId>,
     /// The text field being edited.
     pub field: Option<FieldVisual>,
+    /// Draw empty texts as a faint placeholder naming their entity (the editor's
+    /// edit-mode preview: a text the game fills at runtime stays visible and pickable
+    /// without a stand-in string that would look like real content). Never set in games.
+    pub placeholders: bool,
+}
+
+/// Opacity of an empty text's placeholder relative to the text's color.
+pub const PLACEHOLDER_ALPHA: f32 = 0.4;
+
+/// The stand-in drawn for an empty text in the editor preview (see
+/// [`VisualState::placeholders`]): the entity's name in angle quotes (`‹Score›`), faint,
+/// with a thin translucent dark outline (readable on light and dark backgrounds) and no
+/// shadow.
+pub fn placeholder_text(world: &World, e: EntityId, text: &UiText) -> UiText {
+    let name = world.name(e);
+    let label = if name.trim().is_empty() {
+        "Text".to_string()
+    } else {
+        name
+    };
+    UiText {
+        text: format!("\u{2039}{label}\u{203a}"),
+        color: with_alpha(text.color, PLACEHOLDER_ALPHA),
+        rich_text: false,
+        outline_width: 1.5,
+        outline_color: Vec4::new(0.0, 0.0, 0.0, 0.5 * PLACEHOLDER_ALPHA),
+        shadow_offset: Vec2::ZERO,
+        ..text.clone()
+    }
 }
 
 /// Caret and selection of the focused text field.
@@ -316,6 +345,17 @@ impl Drawer<'_> {
         let layout = self.layout;
         let node = &layout.nodes[i];
         let e = node.entity;
+        // Text fields draw their own placeholder; other empty texts get the editor's.
+        let placeholder;
+        let text = if self.vs.placeholders
+            && text.text.trim().is_empty()
+            && !layout.drives.text.contains_key(&e)
+        {
+            placeholder = placeholder_text(self.world, e, text);
+            &placeholder
+        } else {
+            text
+        };
         let canvas = &layout.canvases[node.canvas];
         // Text is laid out at its final *physical* size (wrap points, ellipses and shrink
         // must match what the host rasterizes) and converted to logical pixels when pushed.
@@ -629,5 +669,94 @@ mod tests {
         );
         assert_eq!(transition_look(&t, WidgetState::Hover), (t.hover, None));
         assert_eq!(transition_look(&t, WidgetState::Disabled).0, t.disabled);
+    }
+
+    /// The texts drawn by the edit-mode preview and by the game, with their alpha.
+    fn drawn_texts(world: &World, placeholders: bool) -> Vec<(String, f32)> {
+        use ember_core::glam::Vec3;
+        use ember_core::pak::{PakAssetSource, PakWriter};
+        use ember_renderer::CameraDesc;
+        let assets = PakAssetSource::from_bytes(PakWriter::new().to_bytes()).unwrap();
+        let mut res = UiResources::default();
+        let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 1.0, 0.1, 50.0);
+        let layout = super::super::layout::compute_layout(
+            world,
+            &assets,
+            &mut res,
+            &super::super::layout::LayoutParams {
+                screen: Vec2::new(1280.0, 720.0),
+                dpi: 1.0,
+                camera: &camera,
+            },
+        );
+        let vs = VisualState {
+            placeholders,
+            ..VisualState::default()
+        };
+        let out = draw(world, &assets, &mut res, &layout, &vs);
+        out.above
+            .iter()
+            .filter_map(|c| match c {
+                UiCommand::TextBox(t) => Some((
+                    t.style.text(),
+                    t.style.sections.first().map_or(0.0, |s| s.color.w),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_texts_show_a_faint_placeholder_only_in_the_editor() {
+        use ember_core::ui::{UiCanvas, UiRect};
+        let mut w = World::new();
+        let canvas = w.spawn_named("Canvas");
+        w.insert(canvas, UiCanvas::default()).unwrap();
+        let mut text = |name: &str, s: &str| {
+            let e = w.spawn_named(name);
+            w.set_parent(e, Some(canvas)).unwrap();
+            w.insert(e, UiRect::stretch()).unwrap();
+            w.insert(
+                e,
+                UiText {
+                    text: s.into(),
+                    outline_width: 2.0,
+                    ..UiText::default()
+                },
+            )
+            .unwrap();
+            e
+        };
+        text("Score", "");
+        text("Title", "Hello");
+        let unnamed = text("", " ");
+        w.insert(unnamed, ember_core::Name(String::new())).unwrap();
+        let mut editor = drawn_texts(&w, true);
+        editor.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            editor,
+            vec![
+                ("Hello".to_string(), 1.0),
+                ("\u{2039}Score\u{203a}".to_string(), PLACEHOLDER_ALPHA),
+                ("\u{2039}Text\u{203a}".to_string(), PLACEHOLDER_ALPHA),
+            ]
+        );
+        // The game draws only the real texts (a blank one stays blank).
+        assert_eq!(
+            drawn_texts(&w, false),
+            vec![("Hello".to_string(), 1.0), (" ".to_string(), 1.0)]
+        );
+        // Placeholders replace the text's outline with a faint one and drop its shadow.
+        let p = placeholder_text(
+            &w,
+            EntityId(1),
+            &UiText {
+                outline_width: 6.0,
+                shadow_offset: Vec2::ONE,
+                ..UiText::default()
+            },
+        );
+        assert_eq!((p.outline_width, p.shadow_offset), (1.5, Vec2::ZERO));
+        assert!(p.outline_color.w < 0.5);
     }
 }

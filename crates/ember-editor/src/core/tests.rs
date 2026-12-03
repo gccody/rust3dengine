@@ -843,6 +843,29 @@ fn every_ui_preset_builds_a_laid_out_element() {
         core.ui_set_rect(b1, r1.rect, screen, 1.0).is_err(),
         "layout-controlled"
     );
+    // A new text starts empty (the game usually fills it) and the edit-mode preview
+    // shows a faint placeholder naming it instead of stand-in content.
+    let score = core.create_ui(UiPreset::Text, None).unwrap();
+    assert_eq!(
+        core.world
+            .get::<ember_runtime::core::ui::UiText>(score)
+            .unwrap()
+            .text,
+        ""
+    );
+    core.world.insert(score, Name("Score".into())).unwrap();
+    let texts: Vec<String> = core
+        .ui_preview_commands(screen, 1.0)
+        .iter()
+        .filter_map(|c| match c {
+            ember_runtime::hud::UiCommand::TextBox(t) => Some(t.style.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"\u{2039}Score\u{203a}".to_string()),
+        "{texts:?}"
+    );
     // A non-UI parent falls back to the canvas.
     let cube = core.create_entity("Cube", None, None).unwrap();
     let text = core.create_ui(UiPreset::Text, Some(cube)).unwrap();

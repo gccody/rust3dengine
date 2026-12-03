@@ -60,21 +60,21 @@ pub fn char_range(text: &str, d: &ScriptDiagnostic) -> Option<(usize, usize)> {
     }
 }
 
-/// The diagnostic whose underlined text contains character index `at`
-/// (errors before warnings when they overlap), for the hover tooltip.
+/// The diagnostic whose underline `marks` (its text's rect in the view)
+/// contains the pointer `p` (errors before warnings when they overlap), for
+/// the hover tooltip.
 #[must_use]
-pub fn diagnostic_at<'a>(
-    text: &str,
-    diags: &'a [ScriptDiagnostic],
-    at: usize,
+pub fn hovered<'a>(
+    marks: &[(egui::Rect, &'a ScriptDiagnostic)],
+    p: egui::Pos2,
 ) -> Option<&'a ScriptDiagnostic> {
-    let hit =
-        |d: &&ScriptDiagnostic| char_range(text, d).is_some_and(|(a, b)| (a..b).contains(&at));
-    diags
+    let hit = |(r, _): &&(egui::Rect, &ScriptDiagnostic)| r.contains(p);
+    marks
         .iter()
-        .filter(|d| d.is_error())
+        .filter(|(_, d)| d.is_error())
         .find(hit)
-        .or_else(|| diags.iter().find(hit))
+        .or_else(|| marks.iter().find(hit))
+        .map(|(_, d)| *d)
 }
 
 /// The most serious diagnostic on each line (errors win, then the first
@@ -154,11 +154,11 @@ pub fn summary(diags: &[ScriptDiagnostic]) -> String {
 }
 
 /// Applies a diagnostic's quick fix to `text`: the underlined name becomes
-/// the suggestion. Returns the new text and the character index just past
-/// the replacement (where the cursor goes), or `None` when the diagnostic
-/// has no suggestion or no longer matches the text.
+/// the suggestion. Returns the new text and the 1-based line and column
+/// (in characters) just past the replacement, where the cursor goes; `None`
+/// when the diagnostic has no suggestion or no longer matches the text.
 #[must_use]
-pub fn apply_fix(text: &str, d: &ScriptDiagnostic) -> Option<(String, usize)> {
+pub fn apply_fix(text: &str, d: &ScriptDiagnostic) -> Option<(String, (usize, usize))> {
     let fix = d.suggestion.as_deref()?;
     // Only an exact span (not the widened mark of an empty one) is replaced.
     if d.end_col <= d.col {
@@ -178,7 +178,7 @@ pub fn apply_fix(text: &str, d: &ScriptDiagnostic) -> Option<(String, usize)> {
     out.push_str(&text[..ba]);
     out.push_str(fix);
     out.push_str(&text[bb..]);
-    Some((out, a + fix.chars().count()))
+    Some((out, (d.line as usize, d.col as usize + fix.chars().count())))
 }
 
 #[cfg(test)]
@@ -243,17 +243,18 @@ mod tests {
 
     #[test]
     fn hovering_finds_the_diagnostic_under_the_pointer() {
-        let diags = vec![
-            diag(2, 5, 16, ScriptSeverity::Warning),
-            diag(2, 11, 15, ScriptSeverity::Error),
-        ];
-        let (a, _) = char_range(SRC, &diags[1]).unwrap();
+        let warning = diag(2, 5, 16, ScriptSeverity::Warning);
+        let error = diag(2, 11, 15, ScriptSeverity::Error);
+        let r =
+            |x0: f32, x1: f32| egui::Rect::from_min_max(egui::pos2(x0, 10.0), egui::pos2(x1, 24.0));
+        let marks = vec![(r(0.0, 100.0), &warning), (r(40.0, 70.0), &error)];
         // Inside both: the error wins.
-        assert!(diagnostic_at(SRC, &diags, a + 1).unwrap().is_error());
+        assert!(hovered(&marks, egui::pos2(50.0, 15.0)).unwrap().is_error());
         // Only inside the warning.
-        assert!(!diagnostic_at(SRC, &diags, a - 3).unwrap().is_error());
-        // Outside both.
-        assert!(diagnostic_at(SRC, &diags, 0).is_none());
+        assert!(!hovered(&marks, egui::pos2(10.0, 15.0)).unwrap().is_error());
+        // Past the end of the underlined text, or on another row: nothing.
+        assert!(hovered(&marks, egui::pos2(150.0, 15.0)).is_none());
+        assert!(hovered(&marks, egui::pos2(50.0, 40.0)).is_none());
     }
 
     #[test]
@@ -302,7 +303,9 @@ mod tests {
         let d = diag(2, 11, 15, ScriptSeverity::Error);
         let (fixed, cursor) = apply_fix(SRC, &d).unwrap();
         assert_eq!(fixed, "fn f() {\n    print(speed)\n}\n");
-        assert_eq!(fixed.chars().nth(cursor), Some(')'));
+        // Line 2, just past `speed`: the `)`.
+        assert_eq!(cursor, (2, 16));
+        assert_eq!(fixed.lines().nth(1).unwrap().chars().nth(15), Some(')'));
         // Unicode before the name.
         let src = "let s = \"é\" + nme\n";
         let mut d = diag(1, 15, 18, ScriptSeverity::Error);

@@ -202,8 +202,10 @@ fn build(w: &mut World, preset: UiPreset, parent: EntityId) -> EditorResult<Enti
             e
         }
         UiPreset::Text => {
+            // Empty: most texts are filled by the game (scores, messages); the editor
+            // previews an empty text as a faint `‹Text›` until one is typed.
             let e = spawn(w, "Text", parent, fixed(Vec2::new(300.0, 60.0)))?;
-            put(w, e, label_text("New Text", 32.0, UiHAlign::Center))?;
+            put(w, e, label_text("", 32.0, UiHAlign::Center))?;
             e
         }
         UiPreset::Image => {

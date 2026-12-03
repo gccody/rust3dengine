@@ -1,9 +1,9 @@
 # Getting started: your first game in Ember
 
 This tutorial takes you from nothing to a small game you can play and share:
-a ball you roll around a platform to collect coins, with a score on screen,
-a way to win, a way to lose and a key to play again. No prior engine
-experience is needed. It takes about 30 minutes.
+a character you walk around a platform to collect coins, with a score on
+screen, a lava pit to stay out of, a way to win, ways to lose and a key to
+play again. No prior engine experience is needed. It takes about 30 minutes.
 
 Coming from Roblox, LÖVE or another Lua engine? Keep
 [spark/coming-from-lua.md](spark/coming-from-lua.md) open next to this page.
@@ -49,41 +49,52 @@ Every command is in the menus and in the command palette (**Ctrl+K**), which
 also finds files, entities and components to add to the selection.
 **Help → Keyboard Shortcuts** lists all shortcuts.
 
-## 3. Make the player ball
+## 3. Make the player
 
-1. Open the **Create** menu and click **Physics Sphere** (in the *Physics*
-   group). A ball appears on the ground in front of the camera, already
-   with a **Rigid Body** (it falls and rolls) and a matching sphere
-   **Collider** (it bumps into things).
-2. In the hierarchy press **F2** and rename it to `Player`.
-3. In the inspector, in the header, type `player` into **+ add tag** and press
-   Enter. Tags let scripts recognise objects.
-4. Press **Play** (or **Ctrl+P** / **F5**). The ball drops onto the floor.
-   Press **Play** again (it shows a stop square while playing) to stop —
-   everything goes back to how it was.
+1. Open the **Create** menu and click **Player Character** (in the
+   *Physics* group). A blue capsule named `Player` appears on the ground in
+   front of the camera. It already has everything a walking character
+   needs: a **Character Controller** (walks up steps and slopes, sticks to
+   the ground going down them, rides moving platforms), a kinematic **Rigid
+   Body** and a capsule **Collider** (it bumps into things).
+2. Look at the inspector header: the capsule is tagged `player`. Tags let
+   scripts recognise objects (type into **+ add tag** and press Enter to add
+   one).
+3. Press **Play** (or **Ctrl+P** / **F5**). The capsule stands on the floor;
+   it does not move yet. Press **Play** again (it shows a stop square while
+   playing) to stop — everything goes back to how it was.
 
 ## 4. Make it move with a script
 
 1. Right-click `Player` in the hierarchy → **Attach new script…**
 2. The name is already `player` and the editor suggests the **Player
-   controller** template for a moving body; keep it and
-   click **Create**. The script opens in its own tab and is attached to the
-   ball.
-3. Read the script: `export var speed` values show up in the inspector, so
-   you can tune them without editing code. `on_fixed_update` runs every
-   physics step and sets the ball's velocity from the keyboard.
-4. In the inspector, scroll to **Rigid Body** and tick **Lock rotation** so
-   the ball slides instead of tumbling (untick it later for a rolling ball).
-5. Press **Play**, then **click the Scene view** so the game receives the
-   keyboard. Move with **W A S D**, jump with **Space**. Press
-   **Shift+Esc** to give the mouse and keyboard back to the editor.
+   controller** template for a character; keep it and click **Create**. The
+   script opens in its own tab and is attached to the capsule.
+3. Read the script: `export var speed` and `export var health` show up in
+   the inspector, so you can tune them without editing code.
+   `on_fixed_update` runs every physics step: it turns the keys into a
+   direction and calls `self.walk(...)`, and **Space** calls `self.jump()`.
+   The Character Controller does the rest: gravity, steps, slopes and
+   jumps.
+4. Press **Play**, then **click the Scene view** so the game receives the
+   keyboard. Walk with **W A S D** (or the arrow keys), jump with **Space**.
+   Press **Shift+Esc** to give the mouse and keyboard back to the editor.
 
 Change `speed` in the inspector while playing — the change applies
 immediately. Edit the script and press **Ctrl+S** while playing: it reloads
-without restarting the game.
+without restarting the game. The inspector's **Character Controller**
+section tunes how the character moves: **Step height** (0.3 m: it walks up
+stairs and kerbs that high), **Max slope degrees** (45: steeper ramps are
+walls), **Jump height** and more. Try **Create → Stairs** and **Create →
+Ramp** and walk up them.
 
-If you make a mistake in a script, the line turns red with a wavy underline
-and the problem is listed below the code. Click it to jump there.
+If you make a mistake in a script, the code is underlined with a red wavy
+line and the problem is listed below the code; click it to jump there.
+Hover the underlined code to read the message. Misspell a name — say
+`self.positon` — and Spark suggests the one you meant ("did you mean
+`position`?"): click **Change to position** under the code to fix it. Yellow
+underlines are warnings: the script still runs, but something looks wrong,
+such as a hook named `on_fixed_updat` that the engine would never call.
 
 To see what a script does while it runs, click a line number in the script
 editor (or press **F9** on a line): a red dot marks a breakpoint. Press
@@ -129,7 +140,10 @@ Game UI (menus, scores, health bars) is made of UI entities under a
 everything it can do.
 
 1. **Create → Game UI → Text.** This adds a `Canvas` with a `Text` inside
-   it. Rename the text to `Score`.
+   it. Rename the text to `Score`. A new text is empty — the script below
+   fills it — so the Scene view shows its name as a faint placeholder,
+   `‹Score›`, in the middle of the view. The placeholder is only drawn in
+   the editor; the game shows nothing until the script sets the text.
 2. Pin it to the top-left corner. In **UI Rect**, open **Anchors, pivot &
    rotation** and set **Anchor min** and **Anchor max** to `0`, `0` (the
    top-left of the screen) and **Pivot** to `0`, `0` (the text's own
@@ -137,10 +151,13 @@ everything it can do.
    1920×1080 screen). The anchor grid at the top of **UI Rect** does the
    same in one click: Shift+click its top-left square to set the pivot too.
 3. In **UI Text**, set **Align** to `Left`, **Outline width** to `2` (easy
-   to read on any background), **Size** to `48` and **Text** to `Coins: 0`.
-4. The text appears in the top-left corner of the Scene view, which
-   previews the game UI (**View → Game UI** toggles it), and of the game
-   when you press **Play**.
+   to read on any background) and **Size** to `48`. Leave **Text** empty.
+4. `‹Score›` now sits in the top-left corner of the Scene view, where the
+   game will show the score. The Scene view previews the game UI: the
+   **Game UI** button in the view's toolbar (the four squares) hides and
+   shows it, and it fades while a 3D object is selected so the level shows
+   through (**View → Fade game UI while editing 3D objects** turns that
+   off).
 
 Now make it count. Right-click `Canvas` → **Attach new script…**, name it
 `game`, choose the **Empty** template, click **Create** and replace the
@@ -169,10 +186,11 @@ into a string. Collect a coin: the score goes up.
 ## 7. Win and lose
 
 The game needs an ending: you win when every coin is collected and lose when
-you roll off the floor.
+you walk off the floor.
 
 1. Select `Canvas` and click **Create → Game UI → Text** again. Rename the
-   new text to `Message`. It stays in the middle of the screen.
+   new text to `Message`. It stays in the middle of the screen and, like
+   `Score`, stays empty: the script writes the message.
 2. In **UI Rect**, set **Size** to `1000`, `200` so a long message fits. In
    **UI Text**, set **Outline width** to `3` and **Size** to `72`.
 3. Replace the code of `game.spk` with:
@@ -218,14 +236,94 @@ fn show_message(text: str) {
 ```
 
 4. Press **Ctrl+S** and **Play**. Collect every coin: **You win!** appears.
-   Play again and roll off the edge of the floor: **You fell off!**
+   Play again and walk off the edge of the floor: **You fell off!**
 
 `won` and `lost` are `export var`s, so you can watch them change in the
 inspector while the game runs (select `Canvas`). Once the game has ended,
 `on_update` returns early and nothing changes any more — until the player
 restarts.
 
-## 8. Play again
+## 8. Avoid the lava
+
+A game gets interesting when something can go wrong. Add a lava pit that
+hurts the player: touch it three times and you lose.
+
+1. Click the **Scene** tab, then **Create → Cube**. Rename it `Lava`. In
+   **Transform**, set **Position** to `4`, `0.05`, `0` and **Scale** to `3`,
+   `0.1`, `3`: a flat slab on the floor, a few metres to the right of the
+   cube the project started with.
+2. In **Mesh Renderer → Material**, set **Base color** to `#FF4A1C` and
+   **Emissive** to `#FF3300` so it glows.
+3. **Add Component → Collider** (a box that fits the cube) and tick **Is
+   trigger**: the player walks into the lava instead of onto it.
+4. Right-click `Lava` → **Attach new script…**. The editor suggests the
+   **Hazard** template; keep it and click **Create**. A hazard sends
+   `damage` to whatever tagged `player` touches it, again every
+   `repeat_every` seconds while it stays, and throws it back (`knockback`).
+   All three are `export var`s: tune them on the `Lava` in the inspector.
+5. Press **Play**, click the view and walk into the lava. The player is
+   thrown back and blinks for a moment (it cannot be hurt again while it
+   blinks), and the console shows `ouch! health 2.0`: the Player controller
+   from step 4 has `health` 3 and loses one point per hit. At 0 it stops
+   moving.
+
+Now make the game notice. `get_float` reads another entity's `export var`,
+so the game script can read the player's health, show it next to the coins
+and end the game at 0. Replace the code of `game.spk` with:
+
+```spark
+// The rules: collect every coin to win; don't fall off the floor or walk
+// into the lava. Lives on the Canvas and keeps the texts up to date.
+export var won: bool = false
+export var lost: bool = false
+
+var score: entity
+var message: entity
+var player: entity
+var total = 0
+
+fn on_start() {
+    score = world.find("Score")
+    message = world.find("Message")
+    player = world.find("Player")
+    total = world.find_all("coin").len()
+    ui.set_visible(message, false)
+}
+
+fn on_update(dt: float) {
+    if won or lost {
+        return
+    }
+    let left = world.find_all("coin").len()
+    let health = player.get_float("health")
+    ui.set_text(score, f"Coins: {total - left} / {total}   Health: {int(health)}")
+    if left == 0 {
+        won = true
+        show_message("You win!")
+    } else if player.world_position.y < -5.0 {
+        lost = true
+        show_message("You fell off!")
+    } else if health <= 0.0 {
+        lost = true
+        show_message("The lava got you!")
+    }
+}
+
+fn show_message(text: str) {
+    ui.set_text(message, text)
+    ui.set_visible(message, true)
+}
+```
+
+Press **Ctrl+S** and **Play**. The score line shows the health; walk into
+the lava three times and **The lava got you!** appears.
+
+Other gameplay templates work the same way: **Moving platform** (attach it
+to a cube with a **Rigid Body** set to *Kinematic Position*; the player
+rides it), **Timer** (a countdown that sets `time_up` at zero) and **Health**
+(health for enemies and props, destroyed at 0).
+
+## 9. Play again
 
 Loading the running scene again resets everything: the player, the coins and
 the script state.
@@ -244,14 +342,17 @@ if input.key_pressed("R") {
 2. Tell the player about it: in `show_message`, change the first line to
    `ui.set_text(message, text + "\nPress R to play again")` (`\n` starts a
    new line).
-3. Press **Ctrl+S** and **Play**. Win or fall off, press **R**, and the
-   game starts over with every coin back.
+3. `scene.load` loads the scene *file*, so save the scene first: click the
+   **Scene** tab and press **Ctrl+S** (the title bar shows `●` while there
+   are unsaved changes). Then press **Play**. Win or lose, press **R**, and
+   the game starts over with every coin back and full health.
 
 The finished script:
 
 ```spark
-// The rules: collect every coin to win, don't fall off the floor.
-// Lives on the Canvas and keeps the texts up to date. R restarts.
+// The rules: collect every coin to win; don't fall off the floor or walk
+// into the lava. Lives on the Canvas and keeps the texts up to date.
+// R restarts.
 export var won: bool = false
 export var lost: bool = false
 
@@ -278,13 +379,17 @@ fn on_update(dt: float) {
         return
     }
     let left = world.find_all("coin").len()
-    ui.set_text(score, f"Coins: {total - left} / {total}")
+    let health = player.get_float("health")
+    ui.set_text(score, f"Coins: {total - left} / {total}   Health: {int(health)}")
     if left == 0 {
         won = true
         show_message("You win!")
     } else if player.world_position.y < -5.0 {
         lost = true
         show_message("You fell off!")
+    } else if health <= 0.0 {
+        lost = true
+        show_message("The lava got you!")
     }
 }
 
@@ -295,10 +400,11 @@ fn show_message(text: str) {
 ```
 
 The **Starter game** template is the same game, grown a little: an island
-with props, a follow camera, bobbing coins and a jump with a ground check.
-Create a project from it and read its `scripts/` folder next.
+with props, a follow camera, bobbing coins and a character that climbs
+steps and ramps. Create a project from it and read its `scripts/` folder
+next.
 
-## 9. Save and share
+## 10. Save and share
 
 * **Ctrl+S** saves the scene (and, in a script tab, the script). The editor
   asks before closing if you have unsaved changes.

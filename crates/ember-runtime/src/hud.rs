@@ -278,6 +278,35 @@ pub fn scale_commands(commands: &[UiCommand], from: Vec2, to: Vec2) -> Vec<UiCom
         .collect()
 }
 
+/// Multiplies the opacity of every color in `commands` by `alpha` (0..1; the editor fades
+/// its game-UI preview while a 3D object is being edited). Non-finite values leave the
+/// commands unchanged.
+pub fn fade_commands(commands: &mut [UiCommand], alpha: f32) {
+    if !alpha.is_finite() {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let fade = |c: &mut Vec4| c.w *= a;
+    for c in commands {
+        match c {
+            UiCommand::Text { color, .. }
+            | UiCommand::Rect { color, .. }
+            | UiCommand::Line { color, .. }
+            | UiCommand::Circle { color, .. } => fade(color),
+            UiCommand::Mesh(m) => m.vertices.iter_mut().for_each(|v| fade(&mut v.color)),
+            UiCommand::TextBox(t) => {
+                t.style.sections.iter_mut().for_each(|s| fade(&mut s.color));
+                if let Some((_, c)) = &mut t.outline {
+                    fade(c);
+                }
+                if let Some((_, c)) = &mut t.shadow {
+                    fade(c);
+                }
+            }
+        }
+    }
+}
+
 fn pos2(v: Vec2) -> egui::Pos2 {
     egui::pos2(v.x, v.y)
 }
@@ -699,6 +728,61 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(scale_commands(&[], Vec2::ZERO, Vec2::ONE), vec![]);
+    }
+
+    #[test]
+    fn fading_commands() {
+        let half = Vec4::new(1.0, 1.0, 1.0, 0.5);
+        let mut cmds = vec![
+            UiCommand::Rect {
+                pos: Vec2::ZERO,
+                size: Vec2::ONE,
+                color: Vec4::ONE,
+            },
+            UiCommand::Line {
+                a: Vec2::ZERO,
+                b: Vec2::ONE,
+                width: 1.0,
+                color: half,
+            },
+            UiCommand::Mesh(Box::new(quad(0.0, None))),
+            UiCommand::TextBox(Box::new(UiTextBox {
+                style: TextStyle::plain("x", 10.0, Vec4::ONE),
+                origin: Vec2::ZERO,
+                size: Vec2::ONE,
+                angle: 0.0,
+                valign: UiVAlign::Top,
+                scroll_x: 0.0,
+                outline: Some((1.0, Vec4::ONE)),
+                shadow: Some((Vec2::ONE, Vec4::ONE)),
+                clip: None,
+            })),
+        ];
+        let before = cmds.clone();
+        fade_commands(&mut cmds, f32::NAN);
+        assert_eq!(cmds, before, "non-finite alpha is ignored");
+        fade_commands(&mut cmds, 0.25);
+        let alphas: Vec<f32> = cmds
+            .iter()
+            .flat_map(|c| match c {
+                UiCommand::Rect { color, .. } | UiCommand::Line { color, .. } => vec![color.w],
+                UiCommand::Mesh(m) => m.vertices.iter().map(|v| v.color.w).collect(),
+                UiCommand::TextBox(t) => vec![
+                    t.style.sections[0].color.w,
+                    t.outline.unwrap().1.w,
+                    t.shadow.unwrap().1.w,
+                ],
+                _ => vec![],
+            })
+            .collect();
+        assert_eq!(alphas[..2], [0.25, 0.125]);
+        assert!(alphas[2..].iter().all(|a| *a == 0.25), "{alphas:?}");
+        // Colors other than alpha are kept; alpha is clamped to 0..1.
+        fade_commands(&mut cmds, 7.0);
+        match &cmds[0] {
+            UiCommand::Rect { color, .. } => assert_eq!(*color, Vec4::new(1.0, 1.0, 1.0, 0.25)),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn quad(x: f32, texture: Option<UiTexture>) -> UiMesh {

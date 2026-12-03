@@ -31,6 +31,9 @@ pub mod script_editor;
 pub mod search_panel;
 pub mod state;
 pub mod theme;
+#[cfg(test)]
+mod tutorial_tests;
+pub mod ui_preview;
 pub mod ui_tools;
 pub mod viewport;
 pub mod widgets;
@@ -918,8 +921,16 @@ impl App {
                             self.ui.game_scale,
                         );
                         let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
-                        let (layout, cmds) =
+                        let (layout, mut cmds) =
                             self.core.ui_preview_with(map.screen, map.dpi, &camera);
+                        let alpha = ui_preview::preview_alpha(
+                            &self.core.world,
+                            self.core.selection.primary(),
+                            self.ui.view.fade_game_ui,
+                        );
+                        if alpha < 1.0 {
+                            ember_runtime::hud::fade_commands(&mut cmds, alpha);
+                        }
                         // The next frame's handles, picking and inspector reuse this layout.
                         self.ui.ui_tools.view = Some(ui_tools::ViewLayout {
                             layout,

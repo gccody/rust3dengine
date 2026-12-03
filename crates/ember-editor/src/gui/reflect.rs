@@ -623,6 +623,10 @@ fn edit_hinted(
     }
 }
 
+/// Shown in an empty text box: an empty UI text is how a text the game fills at runtime
+/// starts (the scene view previews it as a faint `‹name›`).
+pub const EMPTY_TEXT_HINT: &str = "Empty: a script fills it (ui.set_text)";
+
 /// A multi-line text edit that applies when it loses focus (Enter inserts a line break).
 pub fn commit_multiline(ui: &mut Ui, id: &str, value: &mut String) -> bool {
     let buf_id = ui.make_persistent_id(("commit_ml", id));
@@ -632,7 +636,8 @@ pub fn commit_multiline(ui: &mut Ui, id: &str, value: &mut String) -> bool {
     let r = ui.add(
         egui::TextEdit::multiline(&mut buf)
             .desired_rows(2)
-            .desired_width(f32::INFINITY),
+            .desired_width(f32::INFINITY)
+            .hint_text(EMPTY_TEXT_HINT),
     );
     let mut changed = false;
     if r.has_focus() {

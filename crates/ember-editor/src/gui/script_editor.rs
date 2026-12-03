@@ -923,7 +923,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         painter.circle_filled(mid, 3.0, diag::color(d));
                     }
                 }
-                // Squiggles under exactly the text each diagnostic is about.
+                // Squiggles under exactly the text each diagnostic is about;
+                // hovering the squiggled text shows its message and help.
+                let origin = out.galley_pos.to_vec2();
+                let mut marks = Vec::new();
                 for d in &diagnostics {
                     let Some((a, b)) = diag::char_range(&doc.text, d) else {
                         continue;
@@ -940,26 +943,28 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             .find(|r| (r.rect().min.y - ra.min.y).abs() < 1.0)
                             .map_or(ra.max.x, |r| r.rect().max.x)
                     };
-                    let origin = out.galley_pos.to_vec2();
+                    let mark = egui::Rect::from_min_max(
+                        ra.min + origin,
+                        egui::pos2(
+                            (x1 + origin.x).max(ra.min.x + origin.x + 6.0),
+                            ra.max.y + origin.y,
+                        ),
+                    );
                     squiggle(
                         u.painter(),
-                        ra.min.x + origin.x,
-                        (x1 + origin.x).max(ra.min.x + origin.x + 6.0),
-                        ra.max.y + origin.y - 1.0,
+                        mark.min.x,
+                        mark.max.x,
+                        mark.max.y - 1.0,
                         diag::color(d),
                     );
+                    marks.push((mark, d));
                 }
-                // Hover the squiggled text for its message and help.
-                if let Some(p) = out.response.hover_pos() {
-                    let at = out.galley.cursor_from_pos(p - out.galley_pos);
-                    // The cursor lands between characters: test the one on
-                    // either side of the pointer.
-                    let left = at.index.0.saturating_sub(1);
-                    if let Some(d) = diag::diagnostic_at(&doc.text, &diagnostics, at.index.0)
-                        .or_else(|| diag::diagnostic_at(&doc.text, &diagnostics, left))
-                    {
-                        diagnostic_tooltip(u, "code_diag_tip", d);
-                    }
+                // (Not over an open completion list.)
+                if doc.completion.is_none()
+                    && let Some(p) = out.response.hover_pos()
+                    && let Some(d) = diag::hovered(&marks, p)
+                {
+                    diagnostic_tooltip(u, "code_diag_tip", d);
                 }
                 // Hover a gutter error dot / line number for its message.
                 if let Some(p) = u.ctx().pointer_hover_pos()
@@ -1170,8 +1175,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         && let Some((text, cursor)) = diag::apply_fix(&doc.text, &d)
     {
         doc.text = text;
-        let b = byte_index(&doc.text, cursor);
-        doc.select = Some((b, b));
+        // Back to the code, typing on right after the fixed name.
+        doc.goto = Some(cursor);
         status_after = Some(format!(
             "Changed to `{}`",
             d.suggestion.as_deref().unwrap_or_default()

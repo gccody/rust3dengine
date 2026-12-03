@@ -342,8 +342,10 @@ mod tests {
         assert!(bad(|c| c.acceleration = f32::INFINITY));
         assert!(bad(|c| c.max_fall_speed = 1e9));
         // A negative gravity scale (walking on the ceiling) is allowed.
-        let mut c = CharacterController::default();
-        c.gravity_scale = -1.0;
+        let c = CharacterController {
+            gravity_scale: -1.0,
+            ..CharacterController::default()
+        };
         assert!(validate(&c).is_ok());
     }
 }

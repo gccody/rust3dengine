@@ -119,7 +119,8 @@ physics.layer("enemy") mask("player|enemy")  self.collision_layers / collision_m
 physics.raycast_masked/raycast_all(o, d, dist, mask) sphere_cast/box_cast/capsule_cast  overlap_box/overlap_capsule
 physics.hit_count() hit_entity_at(i) hit_point_at(i) ...   self.render_position (smooth follow cameras)
 self.add_hinge_joint(other, world_anchor, axis) add_ball/fixed/slider/distance/spring_joint  set_joint_limits/motor
-self.add_character_controller()  self.move_and_slide(velocity, dt) -> vec3  self.is_grounded
+self.add_character_controller()  self.walk(wish_velocity, dt)  self.jump()  self.is_grounded  self.just_landed
+self.character_velocity (set: knockback / jump pad)  self.move_and_slide(velocity, dt) -> vec3 (no motor)
 self.add_mesh_collider("convex"|"trimesh")  self.lock_translation(x, y, z)  self.set_mass(kg)
 audio.play("assets/audio/x.wav")  audio.play_at(path, pos)  self.play_sound()  self.play_clip(path)
 audio.play_on(path, "ui")  audio.play_music(path)  audio.crossfade_music(path, 2.0)  audio.stop_fade(v, 0.5)
@@ -169,9 +170,16 @@ scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
   `scripts/lib/*.spk` and `import` them; never copy-paste helpers between
   scripts.
 * **Ground check:** `physics.raycast_from(self, self.world_position, vec3(0, -1, 0), half_height + 0.1)`.
-* **Platformer / FPS character:** `add_character_controller()` once, then
-  every `on_fixed_update` call `self.move_and_slide(input_dir * speed + vec3(0, vy, 0), dt)`
-  and integrate gravity into `vy` yourself (reset it while `self.is_grounded`).
+* **Platformer / FPS character:** `add_character_controller()` once (or
+  Create > Physics > Player Character), then every `on_fixed_update` call
+  `self.walk(input_dir * speed, dt)` and `self.jump()` on a jump press. The
+  motor handles gravity, steps (0.3 m), slopes (45 degrees), ground snapping,
+  coyote time, jump buffering and moving platforms; see the Player controller
+  template (`crates/ember-editor/templates/scripts/player_controller.spk`).
+  Knockback: set `other.character_velocity` with an upward part.
+* **Compile errors:** misspelt names get a "did you mean" note and an exact
+  replacement (`Diagnostic.suggestion`, `script.check`'s `suggestion`);
+  warnings (e.g. a misspelt hook such as `on_updat`) do not stop the script.
 * **Layers:** name them in `ember.project.ron` (`simulation.collision_layers`)
   and use `physics.layer`/`physics.mask`; Spark has no bitwise operators,
   but adding distinct layer bits works.
