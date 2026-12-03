@@ -214,6 +214,31 @@ play mode the viewport's pointer and keys drive the UI, and `ui.state`,
 `ui.focus` and `input.text` let tests inspect and drive it. See
 [rpc.md](rpc.md).
 
+In the GUI editor:
+
+* **Preview.** The scene view draws the game UI in edit mode (View › Game
+  UI): screen canvases at the view's resolution, world-space canvases
+  through the editor camera.
+* **Selecting.** Clicking a UI element selects it. A click on a widget's
+  part (a button's label, a slider's handle) selects the widget first, and a
+  second click selects the part. Selected elements show their rect, the
+  parent rect (dashed), anchor markers and the pivot.
+* **Handles.** Drag inside the rect to move it, or drag an edge or corner to
+  resize it. Hold Shift to keep the aspect ratio, or Alt (once the drag has
+  started, since Alt+drag orbits the camera) to resize around the center.
+  The snap toggle rounds to 10 px. The size is shown
+  while dragging and one drag is one undo step. Elements placed by a layout
+  group, or inside a rotated parent, have no handles; hovering them says
+  why.
+* **Anchor presets.** The scene view's floating UI bar and the inspector's
+  UI Rect section open a 4×4 preset grid (Shift also sets the pivot, Alt
+  also moves the element). The bar also has Set Native Size for images.
+* **Inspector.** Each widget component has its own title and icon. Enum
+  fields are drop-downs; images and fonts use asset pickers; widget parts
+  (a slider's fill and handle, a toggle's graphic, a scroll view's content,
+  navigation targets) use entity pickers; texts are edited in a multi-line
+  box.
+
 ## Rendering notes
 
 UI is drawn after the 3D frame through egui's tessellator and wgpu

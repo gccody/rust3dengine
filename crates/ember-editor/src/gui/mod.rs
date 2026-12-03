@@ -8,16 +8,20 @@ pub mod commands;
 pub mod completion;
 pub mod console;
 pub mod dialogs;
+pub mod field_hints;
 pub mod hierarchy;
 pub mod icons;
 pub mod inspector;
 pub mod launcher;
 pub mod layout;
+pub mod nav_tools;
 pub mod prefab_ui;
 pub mod reflect;
+pub mod render_tools;
 pub mod script_editor;
 pub mod state;
 pub mod theme;
+pub mod ui_tools;
 pub mod viewport;
 pub mod widgets;
 pub mod world_panel;
@@ -832,7 +836,7 @@ impl App {
         gpu.window.set_title(&title);
 
         // Overlay lines need renderer bounds.
-        let overlay = {
+        let mut overlay = {
             let gpu = self.gpu.as_mut().expect("gpu initialized");
             let core = &self.core;
             let scene = std::cell::RefCell::new(&mut gpu.scene);
@@ -845,6 +849,7 @@ impl App {
             };
             viewport::overlay_lines(core, &self.ui, &bounds)
         };
+        overlay.extend(nav_tools::overlay_lines(&self.core, &mut self.ui));
         let gpu = self.gpu.as_mut().expect("gpu initialized");
 
         // Scene into the viewport texture (only when the Scene tab is visible).
@@ -886,14 +891,21 @@ impl App {
                         p.sim.state.screen_size,
                         Vec2::new(wanted.0 as f32, wanted.1 as f32),
                     )),
-                    // Edit mode through the game camera: the scene's retained UI as the
-                    // game will lay it out at this view's logical size.
-                    (None, true) => {
-                        let scale = self.ui.game_scale.max(0.25);
+                    // Edit mode: the scene's retained UI as the game will lay it out at
+                    // this view's logical size, world-space canvases seen through the
+                    // editor camera (the same layout the UI handles use).
+                    (None, _) if self.ui.view.game_ui => {
+                        let map = ui_tools::ViewMap::new(
+                            self.ui.viewport_rect,
+                            wanted,
+                            self.ui.game_scale,
+                        );
                         let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
                         std::borrow::Cow::Owned(ember_runtime::hud::scale_commands(
-                            &self.core.ui_preview_commands(view / scale, scale),
-                            view / scale,
+                            &self
+                                .core
+                                .ui_preview_commands_with(map.screen, map.dpi, &camera),
+                            map.screen,
                             view,
                         ))
                     }

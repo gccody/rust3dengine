@@ -103,6 +103,16 @@ pub enum Command {
     ToggleGrid,
     /// Toggle viewport statistics.
     ToggleStats,
+    /// Toggle the game UI preview in the edit view.
+    ToggleGameUi,
+    /// Toggle the navmesh overlay.
+    ToggleNavMesh,
+    /// Bake the scene's navmesh.
+    NavBake,
+    /// Delete the scene's baked navmesh.
+    NavClear,
+    /// Size the selected UI image to its texture.
+    UiNativeSize,
     /// Show the scene viewport.
     ShowScene,
     /// Show the hierarchy.
@@ -157,6 +167,11 @@ impl Command {
         Command::ToggleSnap,
         Command::ToggleGrid,
         Command::ToggleStats,
+        Command::ToggleGameUi,
+        Command::ToggleNavMesh,
+        Command::NavBake,
+        Command::NavClear,
+        Command::UiNativeSize,
         Command::ShowScene,
         Command::ShowHierarchy,
         Command::ShowInspector,
@@ -215,6 +230,11 @@ impl Command {
             Command::Shortcuts => "Keyboard Shortcuts…",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
+            Command::ToggleGameUi => "Toggle Game UI in Scene View",
+            Command::ToggleNavMesh => "Toggle Navigation Mesh",
+            Command::NavBake => "Bake Navigation Mesh",
+            Command::NavClear => "Clear Baked Navigation Mesh",
+            Command::UiNativeSize => "Set UI Image to Native Size",
             Command::ShowScene => "Show Scene View",
             Command::ShowHierarchy => "Show Hierarchy",
             Command::ShowInspector => "Show Inspector",
@@ -263,6 +283,11 @@ impl Command {
             Command::Shortcuts => icons::KEYBOARD,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
+            Command::ToggleGameUi => icons::SQUARES_FOUR,
+            Command::ToggleNavMesh => icons::MOUNTAINS,
+            Command::NavBake => icons::FIRE,
+            Command::NavClear => icons::TRASH,
+            Command::UiNativeSize => icons::FRAME_CORNERS,
             Command::ShowScene => icons::CUBE,
             Command::ShowHierarchy => icons::TREE_STRUCTURE,
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
@@ -370,6 +395,8 @@ impl Command {
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
             Command::NewScene => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
+            Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
+            Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
             _ => true,
         }
     }
@@ -476,6 +503,11 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,
+        Command::ToggleGameUi => ui.view.game_ui = !ui.view.game_ui,
+        Command::ToggleNavMesh => ui.view.navmesh = !ui.view.navmesh,
+        Command::NavBake => super::nav_tools::bake(core, ui),
+        Command::NavClear => super::nav_tools::clear(core, ui),
+        Command::UiNativeSize => super::ui_tools::set_native_size(core, ui),
         Command::ShowScene => ui.focus_tab(Tab::Scene),
         Command::ShowHierarchy => ui.focus_tab(Tab::Hierarchy),
         Command::ShowInspector => ui.focus_tab(Tab::Inspector),

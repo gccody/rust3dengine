@@ -156,7 +156,9 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Physics",
             "Collision from a model's triangles, its convex hull, or a heightfield.",
         ),
-        _ => ("", icons::PUZZLE_PIECE, "Other", ""),
+        other => super::ui_tools::component_info(other)
+            .or_else(|| super::nav_tools::component_info(other))
+            .unwrap_or(("", icons::PUZZLE_PIECE, "Other", "")),
     };
     ComponentInfo {
         title: if title.is_empty() {
@@ -456,6 +458,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             InspectorAction::OpenScript(_)
                 | InspectorAction::NewScript
                 | InspectorAction::LookThrough
+                | InspectorAction::Command(_)
         ) {
             continue;
         }
@@ -597,6 +600,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let g = core.active_world().global_transform(id).to_transform();
                 core.editor_camera.look_from(g.translation, g.rotation);
             }
+            InspectorAction::Command(cmd) => {
+                // Close the inspector's own edit first so the command's undo step stands
+                // on its own.
+                if ui.inspector.editing {
+                    core.end_edit();
+                    ui.inspector.editing = false;
+                }
+                let ctx = u.ctx().clone();
+                commands::run(cmd, &ctx, core, ui);
+            }
             _ => {}
         }
     }
@@ -698,6 +711,8 @@ enum InspectorAction {
     AlignWithView(Transform),
     PreviewAnimation(Option<String>, f32),
     LookThrough,
+    /// A helper button of a component (bake, native size) that runs an editor command.
+    Command(commands::Command),
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -854,6 +869,7 @@ fn component_body(
                 u.label(
                     RichText::new(format!("{}  Material", icons::PALETTE)).color(PALETTE.text_dim),
                 );
+                c |= super::render_tools::material_asset_row(u, id, mr, ctx);
                 if is_model {
                     c |= row_with_tip(
                         u,
@@ -1191,9 +1207,18 @@ fn component_body(
             }
         }
         _ => {
+            if let Some(changed) = super::ui_tools::component_body(u, core, id, kind.name(), rec) {
+                return changed;
+            }
             if let Some(j) = json.get_mut(&kind) {
                 c |= reflect::edit_object(u, kind.name(), j, ctx);
             }
+            let mut cmds = Vec::new();
+            super::ui_tools::extra_rows(u, core, id, kind.name(), &mut cmds);
+            if kind.name() == "nav_mesh_surface" {
+                super::nav_tools::surface_rows(u, core, &mut cmds);
+            }
+            actions.extend(cmds.into_iter().map(InspectorAction::Command));
         }
     }
     c
@@ -1598,6 +1623,7 @@ fn material_ui(u: &mut Ui, id: EntityId, m: &mut Material, ctx: &mut FieldCtx<'_
             "t_e",
             ctx,
         );
+        c |= super::render_tools::sampler_rows(u, id, m);
     });
     c |= widgets::bool_row(u, "Double sided", &mut m.double_sided);
     // Alpha mode.

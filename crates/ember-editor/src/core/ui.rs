@@ -16,6 +16,7 @@ use ember_runtime::core::ui::{
 use ember_runtime::core::{EntityId, Transform, World};
 use ember_runtime::hud::UiCommand;
 use ember_runtime::render::game_camera;
+use ember_runtime::renderer::CameraDesc;
 use ember_runtime::ui::layout::{
     AnchorPreset, ComputedLayout, LayoutParams, Rect2, apply_anchor_preset, compute_layout,
     solve_position_size,
@@ -391,6 +392,16 @@ fn unreachable_preset(preset: UiPreset) -> EditorResult<EntityId> {
     )))
 }
 
+/// Gives `rect` the native `size` on the axes where it does not stretch (stretched axes
+/// follow their parent and keep their margins).
+pub fn apply_native_size(rect: &mut UiRect, size: Vec2) {
+    for axis in 0..2 {
+        if rect.anchor_min[axis] == rect.anchor_max[axis] {
+            rect.size[axis] = size[axis];
+        }
+    }
+}
+
 fn rect_json(r: Rect2) -> Value {
     json!([r.min.x, r.min.y, r.size().x, r.size().y])
 }
@@ -471,35 +482,49 @@ impl EditorCore {
         }
     }
 
-    /// Lays out the active world's UI for a `screen`-pixel game view at DPI scale `dpi`.
+    /// Lays out the active world's UI for a `screen`-pixel game view at DPI scale `dpi`, as
+    /// the game camera sees it.
     pub fn ui_layout(&self, screen: Vec2, dpi: f32) -> ComputedLayout {
-        let world = self.active_world();
-        let camera = game_camera(world);
+        self.ui_layout_with(screen, dpi, &game_camera(self.active_world()))
+    }
+
+    /// Like [`EditorCore::ui_layout`], with world-space canvases projected by `camera` (the
+    /// scene view lays the UI out for the editor camera so handles sit on what it draws).
+    pub fn ui_layout_with(&self, screen: Vec2, dpi: f32, camera: &CameraDesc) -> ComputedLayout {
         compute_layout(
-            world,
+            self.active_world(),
             self.assets.as_ref(),
             &mut self.ui_resources.borrow_mut(),
             &LayoutParams {
                 screen: screen.max(Vec2::ONE),
                 dpi,
-                camera: &camera,
+                camera,
             },
         )
     }
 
     /// HUD commands drawing the active world's UI without interaction state (the GUI's
-    /// edit-mode preview and screenshots).
+    /// edit-mode preview and screenshots), as the game camera sees it.
     pub fn ui_preview_commands(&self, screen: Vec2, dpi: f32) -> Vec<UiCommand> {
-        let world = self.active_world();
-        let camera = game_camera(world);
+        self.ui_preview_commands_with(screen, dpi, &game_camera(self.active_world()))
+    }
+
+    /// Like [`EditorCore::ui_preview_commands`], with world-space canvases projected by
+    /// `camera` (the scene view's edit-mode preview through the editor camera).
+    pub fn ui_preview_commands_with(
+        &self,
+        screen: Vec2,
+        dpi: f32,
+        camera: &CameraDesc,
+    ) -> Vec<UiCommand> {
         let mut res = self.ui_resources.borrow_mut();
         let (_, cmds) = ember_runtime::ui::preview(
-            world,
+            self.active_world(),
             self.assets.as_ref(),
             &mut res,
             screen.max(Vec2::ONE),
             dpi,
-            &camera,
+            camera,
         );
         cmds
     }
@@ -580,7 +605,12 @@ impl EditorCore {
     /// The topmost UI element under screen pixel `p` (any element with a rect, or only ones
     /// that receive pointer hits with `interactive`), and its ancestors.
     pub fn ui_hit(&self, p: Vec2, screen: Vec2, dpi: f32, interactive: bool) -> Vec<EntityId> {
-        let l = self.ui_layout(screen, dpi);
+        self.ui_hit_in(&self.ui_layout(screen, dpi), p, interactive)
+    }
+
+    /// [`EditorCore::ui_hit`] on a layout the caller already computed (in the same screen
+    /// space as `p`).
+    pub fn ui_hit_in(&self, l: &ComputedLayout, p: Vec2, interactive: bool) -> Vec<EntityId> {
         let world = self.active_world();
         let hit = l.hit_test(p, |n| {
             !interactive
@@ -608,10 +638,22 @@ impl EditorCore {
         screen: Vec2,
         dpi: f32,
     ) -> EditorResult<()> {
+        let rect = self.ui_rect_for(&self.ui_layout(screen, dpi), id, target)?;
+        self.edit("Move UI element", |w, _| put(w, id, rect))
+    }
+
+    /// The `ui_rect` that makes `id`'s unrotated rect cover `target` (screen pixels of the
+    /// view `l` was computed for), keeping its anchors and pivot. Nothing is changed: the GUI
+    /// applies the result while a handle drag lasts and records one undo step at the end.
+    pub fn ui_rect_for(
+        &self,
+        l: &ComputedLayout,
+        id: EntityId,
+        target: Rect2,
+    ) -> EditorResult<UiRect> {
         if !(target.min.is_finite() && target.max.is_finite()) {
             return Err(invalid("rect must be finite"));
         }
-        let l = self.ui_layout(screen, dpi);
         let i = l
             .index_of(id)
             .ok_or_else(|| invalid(format!("entity {id} is not a visible UI element")))?;
@@ -635,17 +677,18 @@ impl EditorCore {
             min: a.min(b),
             max: a.max(b),
         };
-        let parent_rect = n.parent_rect;
-        self.edit("Move UI element", |w, _| {
-            let mut rect = w
-                .get::<UiRect>(id)
-                .map(|r| (*r).clone())
-                .ok_or_else(|| invalid(format!("entity {id} has no ui_rect")))?;
-            let (position, size) = solve_position_size(parent_rect, &rect, local);
-            rect.position = position;
-            rect.size = size;
-            put(w, id, rect)
-        })
+        let mut rect = self
+            .active_world()
+            .get::<UiRect>(id)
+            .map(|r| (*r).clone())
+            .ok_or_else(|| invalid(format!("entity {id} has no ui_rect")))?;
+        let (position, size) = solve_position_size(n.parent_rect, &rect, local);
+        if !(position.is_finite() && size.is_finite()) {
+            return Err(invalid("the rect cannot be represented on this canvas"));
+        }
+        rect.position = position;
+        rect.size = size;
+        Ok(rect)
     }
 
     /// Applies an anchor preset (keeping the on-screen rect unless `snap`; `set_pivot` moves
@@ -659,23 +702,56 @@ impl EditorCore {
         screen: Vec2,
         dpi: f32,
     ) -> EditorResult<()> {
-        let l = self.ui_layout(screen, dpi);
+        let out =
+            self.ui_anchor_preset_rect(&self.ui_layout(screen, dpi), id, preset, set_pivot, snap)?;
+        self.edit("Anchor preset", |w, _| put(w, id, out))
+    }
+
+    /// The `ui_rect` [`EditorCore::ui_anchor_preset`] would store, computed on layout `l`
+    /// without changing anything (the inspector applies it as part of its own edit).
+    pub fn ui_anchor_preset_rect(
+        &self,
+        l: &ComputedLayout,
+        id: EntityId,
+        preset: AnchorPreset,
+        set_pivot: bool,
+        snap: bool,
+    ) -> EditorResult<UiRect> {
         let n = l
             .node(id)
             .ok_or_else(|| invalid(format!("entity {id} is not a visible UI element")))?;
-        let (parent, current) = (n.parent_rect, n.rect);
-        self.edit("Anchor preset", |w, _| {
-            let rect = w
-                .get::<UiRect>(id)
-                .map(|r| (*r).clone())
-                .ok_or_else(|| invalid(format!("entity {id} has no ui_rect")))?;
-            let out = apply_anchor_preset(&rect, preset, parent, current, set_pivot, snap);
-            put(w, id, out)
-        })
+        let rect = self
+            .active_world()
+            .get::<UiRect>(id)
+            .map(|r| (*r).clone())
+            .ok_or_else(|| invalid(format!("entity {id} has no ui_rect")))?;
+        Ok(apply_anchor_preset(
+            &rect,
+            preset,
+            n.parent_rect,
+            n.rect,
+            set_pivot,
+            snap,
+        ))
     }
 
     /// Sets an image element's size to its texture's size (times its UV rect). Undoable.
     pub fn ui_native_size(&mut self, id: EntityId) -> EditorResult<Vec2> {
+        let size = self.ui_native_size_of(id)?;
+        self.edit("Set native size", |w, _| {
+            let mut rect = w
+                .get::<UiRect>(id)
+                .map(|r| (*r).clone())
+                .unwrap_or_default();
+            apply_native_size(&mut rect, size);
+            put(w, id, rect)
+        })?;
+        Ok(size)
+    }
+
+    /// The native size of an image element: its texture's size times its UV rect. Nothing
+    /// is changed (see [`apply_native_size`]).
+    pub fn ui_native_size_of(&self, id: EntityId) -> EditorResult<Vec2> {
         let world = self.active_world();
         let img = world
             .get::<UiImage>(id)
@@ -691,20 +767,7 @@ impl EditorCore {
             t.ok_or_else(|| invalid(errors.join("; ")))?
         };
         let uv = Vec2::new(img.uv_rect.z, img.uv_rect.w).abs();
-        let size = tex.size() * uv;
-        self.edit("Set native size", |w, _| {
-            let mut rect = w
-                .get::<UiRect>(id)
-                .map(|r| (*r).clone())
-                .unwrap_or_default();
-            for axis in 0..2 {
-                if rect.anchor_min[axis] == rect.anchor_max[axis] {
-                    rect.size[axis] = size[axis];
-                }
-            }
-            put(w, id, rect)
-        })?;
-        Ok(size)
+        Ok(tex.size() * uv)
     }
 
     /// Play mode: the UI's interaction state (focus, hover, pointer capture, this frame's

@@ -70,6 +70,10 @@ pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
         icons::ATOM
     } else if world.has::<Script>(id) {
         icons::CODE
+    } else if let Some(icon) =
+        super::ui_tools::entity_icon(world, id).or_else(|| super::nav_tools::entity_icon(world, id))
+    {
+        icon
     } else {
         icons::CROSSHAIR
     }

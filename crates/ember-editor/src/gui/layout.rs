@@ -331,6 +331,11 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     commands::menu_item(m, c, core, ui);
                 }
             });
+            m.menu_button(format!("{}  Navigation", icons::MOUNTAINS), |m| {
+                for c in [Command::NavBake, Command::NavClear, Command::ToggleNavMesh] {
+                    commands::menu_item(m, c, core, ui);
+                }
+            });
         });
         m.menu_button("Create", |m| {
             let parent = None;
@@ -352,6 +357,8 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.checkbox(&mut ui.view.icons, "Scene icons");
             m.checkbox(&mut ui.view.colliders, "Colliders");
             m.checkbox(&mut ui.view.stats, "Statistics");
+            m.checkbox(&mut ui.view.game_ui, "Game UI");
+            m.checkbox(&mut ui.view.navmesh, "Navigation mesh");
             m.separator();
             commands::menu_item(m, Command::ToggleMaximize, core, ui);
             commands::menu_item(m, Command::ResetLayout, core, ui);

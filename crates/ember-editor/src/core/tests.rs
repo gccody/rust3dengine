@@ -990,3 +990,107 @@ fn play_mode_reports_the_edited_scene_file() {
     assert_eq!(core.play.as_ref().unwrap().sim.state.scene_path(), path);
     core.stop_play();
 }
+
+#[test]
+fn ui_layout_helpers_compute_without_editing() {
+    use ember_runtime::core::glam::Vec2;
+    use ember_runtime::core::ui::{UiImage, UiRect};
+    use ember_runtime::ui::layout::{AnchorPreset, Rect2};
+    let (dir, mut core) = project();
+    let screen = Vec2::new(1280.0, 720.0);
+    let panel = core.create_ui(UiPreset::Panel, None).unwrap();
+    let undo = core.history.undo_len();
+    let layout = core.ui_layout(screen, 1.0);
+    let target = Rect2::from_min_size(Vec2::new(40.0, 30.0), Vec2::new(200.0, 100.0));
+    // Pure: the solved rect is returned, nothing is recorded.
+    let solved = core.ui_rect_for(&layout, panel, target).unwrap();
+    assert_eq!(core.history.undo_len(), undo);
+    assert_ne!(*core.world.get::<UiRect>(panel).unwrap(), solved);
+    core.world.insert(panel, solved).unwrap();
+    let r = core.ui_layout(screen, 1.0);
+    let sr = r.screen_rect(r.index_of(panel).unwrap());
+    assert!((sr.min - target.min).length() < 0.01 && (sr.max - target.max).length() < 0.01);
+    assert!(core.ui_rect_for(&layout, EntityId(999), target).is_err());
+    assert!(
+        core.ui_rect_for(
+            &layout,
+            panel,
+            Rect2 {
+                min: Vec2::splat(f32::INFINITY),
+                max: Vec2::ONE
+            }
+        )
+        .is_err()
+    );
+    // The anchor preset rect matches the undoable operation.
+    let layout = core.ui_layout(screen, 1.0);
+    let preview = core
+        .ui_anchor_preset_rect(&layout, panel, AnchorPreset::TopRight, true, false)
+        .unwrap();
+    assert_eq!(core.history.undo_len(), undo);
+    core.ui_anchor_preset(panel, AnchorPreset::TopRight, true, false, screen, 1.0)
+        .unwrap();
+    assert_eq!(*core.world.get::<UiRect>(panel).unwrap(), preview);
+    assert_eq!(core.history.undo_label(), Some("Anchor preset"));
+    // Hits on a precomputed layout equal the convenience method.
+    let layout = core.ui_layout(screen, 1.0);
+    let p = Vec2::new(100.0, 60.0);
+    assert_eq!(
+        core.ui_hit_in(&layout, p, false),
+        core.ui_hit(p, screen, 1.0, false)
+    );
+    assert_eq!(core.ui_hit_in(&layout, p, false), vec![panel]);
+    // Native size: computed without editing, applied only to fixed axes.
+    image::RgbaImage::from_pixel(48, 24, image::Rgba([255, 255, 255, 255]))
+        .save(dir.path().join("tile.png"))
+        .unwrap();
+    let img = core.create_ui(UiPreset::Image, None).unwrap();
+    core.edit("texture", |w, _| {
+        let mut i = w.get_mut::<UiImage>(img).unwrap();
+        i.image = "tile.png".into();
+        i.uv_rect.z = 0.5;
+        Ok(())
+    })
+    .unwrap();
+    let undo = core.history.undo_len();
+    assert_eq!(core.ui_native_size_of(img).unwrap(), Vec2::new(24.0, 24.0));
+    assert_eq!(core.history.undo_len(), undo);
+    let mut rect = UiRect {
+        anchor_min: Vec2::new(0.0, 0.5),
+        anchor_max: Vec2::new(1.0, 0.5),
+        size: Vec2::new(-10.0, 5.0),
+        ..UiRect::default()
+    };
+    apply_native_size(&mut rect, Vec2::new(24.0, 24.0));
+    assert_eq!(
+        rect.size,
+        Vec2::new(-10.0, 24.0),
+        "stretched x keeps its margins"
+    );
+    assert!(core.ui_native_size_of(panel).is_err(), "no ui_image");
+}
+
+#[test]
+fn world_canvas_layout_follows_the_given_camera() {
+    use ember_runtime::core::glam::{Mat4, Vec2};
+    use ember_runtime::renderer::CameraDesc;
+    let (_dir, mut core) = project();
+    let canvas = core.create_ui(UiPreset::WorldCanvas, None).unwrap();
+    let screen = Vec2::new(800.0, 600.0);
+    let panel = core.world.children(canvas)[0];
+    let base = core.editor_camera.desc();
+    let camera_at = |eye: Vec3| CameraDesc {
+        view: Mat4::from_translation(eye).inverse(),
+        position: eye,
+        ..base
+    };
+    let width_from = |eye: Vec3| {
+        let l = core.ui_layout_with(screen, 1.0, &camera_at(eye));
+        l.index_of(panel).map(|i| l.screen_rect(i).size().x)
+    };
+    let near = width_from(Vec3::new(0.0, 2.0, 3.0)).expect("visible");
+    let far = width_from(Vec3::new(0.0, 2.0, 12.0)).expect("visible");
+    assert!(near > far * 2.0, "closer looks bigger: {near} vs {far}");
+    let cmds = core.ui_preview_commands_with(screen, 1.0, &camera_at(Vec3::new(0.0, 2.0, 3.0)));
+    assert!(!cmds.is_empty(), "the world panel is drawn");
+}

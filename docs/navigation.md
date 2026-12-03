@@ -82,6 +82,16 @@ Triangle meshes and heightfields are surfaces.
   results and `set_destination` returns `false`.
 * `.navmesh` files ship with exported games like any other asset.
 
+In the GUI editor, the NavMesh Surface inspector shows the bake summary
+("Baked: N polygons in M tiles") with Bake and Clear buttons, also found
+under Edit › Navigation and in the command palette. The scene view overlays
+the baked navmesh (polygon outlines and an area-coloured fill, links,
+obstacles) while a navigation component is selected, or always with View ›
+Navigation mesh. The overlay is rebuilt only when `nav_revision` changes or
+obstacles and links move. Every navigation component has its own inspector
+title and icon. `nav_obstacle.shape` switches between box and cylinder, and
+`nav_area.volume` is an optional box size.
+
 ## The pipeline
 
 Baking follows Recast. Per tile (with a border of padding cells borrowed from
