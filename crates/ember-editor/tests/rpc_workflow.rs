@@ -1554,6 +1554,44 @@ fn agent_searches_finds_usages_and_groups() {
                 .is_err()
         );
 
+        // Replace in files: only the kept files, one undo step.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/other.spk", "source": src}),
+        );
+        let replaced = call(
+            &mut c,
+            "script.replace",
+            json!({"query": "hp", "replacement": "health", "whole_word": true,
+                   "paths": ["scripts/hero.spk"]}),
+        );
+        assert_eq!(replaced["replaced"], json!(2));
+        assert_eq!(replaced["files"][0]["path"], json!("scripts/hero.spk"));
+        assert_eq!(replaced["files"][0]["errors"], json!(false));
+        let read = |c: &mut RpcClient, path: &str| {
+            call(c, "asset.read", json!({"path": path}))["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(read(&mut c, "scripts/hero.spk").contains("let health = [1, 2]"));
+        assert_eq!(read(&mut c, "scripts/other.spk"), src, "left out");
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(read(&mut c, "scripts/hero.spk"), src);
+        for bad in [
+            json!({"query": "", "replacement": "x"}),
+            json!({"query": "hp"}),
+            json!({"query": "hp", "replacement": "x", "paths": "scripts/hero.spk"}),
+            json!({"query": "hp", "replacement": "x", "paths": ["../hero.spk"]}),
+            json!({"query": "hp", "replacement": "x", "paths": [1]}),
+        ] {
+            assert!(
+                c.call("script.replace", bad.clone()).unwrap().is_err(),
+                "{bad}"
+            );
+        }
+
         // Usages of a prefab, and unique instance names.
         let crate_id = id(&call(&mut c, "entity.create", json!({"name": "Crate"})));
         call(

@@ -33,6 +33,7 @@ pub use prefab_health::PrefabProblem;
 mod prefabs;
 mod preview;
 pub mod recovery;
+mod replace;
 mod search;
 pub mod trash;
 mod usages;
@@ -48,6 +49,7 @@ pub use level::{
 pub use log_groups::{LogGroup, entity_prefix, group_entries};
 pub use organize::{selection_center, unique_instance_name};
 pub use preview::{AUDIO_EXTENSIONS, MAX_PREVIEW_BYTES, PreviewState, is_audio_path};
+pub use replace::{MAX_REPLACE_FILES, ReplaceReport, ReplacedFile};
 pub use search::{
     MAX_FIND_RESULTS, MAX_QUERY_LEN, ScriptMatch, SearchOptions, find_matches, line_col,
     replace_all,
@@ -651,7 +653,8 @@ impl EditorCore {
                 continue;
             }
             let result = match &f.contents {
-                Some(bytes) => write_project_file(&self.assets, &f.path, bytes),
+                Some(bytes) => write_project_file(&self.assets, &f.path, bytes)
+                    .map(|()| self.script_restored(&f.path, current.as_deref(), bytes)),
                 None => remove_project_file(&self.assets, &f.path),
             };
             if let Err(e) = result {

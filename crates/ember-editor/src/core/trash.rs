@@ -171,7 +171,9 @@ fn purge_older_than(root: &Path, keep: Duration, now: SystemTime) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::import::settings_path;
     use super::*;
+    use ember_runtime::core::assets::AssetSource;
 
     fn core() -> (tempfile::TempDir, EditorCore) {
         let dir = tempfile::tempdir().unwrap();

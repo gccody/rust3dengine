@@ -1,5 +1,5 @@
 //! JSON-RPC methods behind the editor's workflow tools: find usages of an
-//! asset, sound preview, find in files, type-aware script completion,
+//! asset, sound preview, find and replace in files, type-aware script completion,
 //! grouped console messages and grouping entities. Each mirrors a GUI
 //! feature (asset browser, script editor, console, hierarchy) so agents and
 //! tests can use them without a window. Kept separate from
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::methods::MethodDoc;
 use super::server::RpcError;
-use crate::core::{EditorCore, EditorError, MAX_FIND_RESULTS, SearchOptions};
+use crate::core::{EditorCore, EditorError, MAX_FIND_RESULTS, MAX_REPLACE_FILES, SearchOptions};
 
 /// The workflow methods, in documentation order.
 pub const METHODS: &[MethodDoc] = &[
@@ -40,6 +40,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "script.find",
         params: "query: string, case_sensitive?: bool (false), whole_word?: bool (false), limit?: int (1000, 1 to 5000)",
         doc: "Find text in every script of the project. Returns {matches: [{path, line, col, len, text, text_col}], truncated}.",
+    },
+    MethodDoc {
+        name: "script.replace",
+        params: "query: string, replacement: string, case_sensitive?: bool (false), whole_word?: bool (false), paths?: [string] (every script)",
+        doc: "Replace every match of `query` (as `script.find` finds them) in the scripts `paths` (the files kept from a `script.find` preview), or in every script. Files are saved like `script.write` with force (also when they no longer compile) and the whole replacement is one undo step (`history.undo`; a file edited since is kept). Returns {replaced, files: [{path, count, errors}], unchanged: [path]} (`unchanged`: named files without a match).",
     },
     MethodDoc {
         name: "script.members",
@@ -148,6 +153,39 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .find_in_scripts(query, opts, &BTreeMap::new(), limit)
                 .map_err(from_editor)?;
             Ok(json!({"matches": matches, "truncated": truncated}))
+        })(),
+        "script.replace" => (|| {
+            let query = req_str(p, "query")?;
+            let replacement = req_str(p, "replacement")?;
+            let opts = SearchOptions {
+                case_sensitive: opt_bool(p, "case_sensitive")?,
+                whole_word: opt_bool(p, "whole_word")?,
+            };
+            let paths = match param(p, "paths") {
+                None => None,
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        RpcError::invalid_params("`paths` must be an array of strings")
+                    })?;
+                    if arr.len() > MAX_REPLACE_FILES {
+                        return Err(RpcError::invalid_params(format!(
+                            "`paths` lists more than {MAX_REPLACE_FILES} files"
+                        )));
+                    }
+                    let list = arr
+                        .iter()
+                        .map(|s| s.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| {
+                            RpcError::invalid_params("`paths` must be an array of strings")
+                        })?;
+                    Some(list)
+                }
+            };
+            let report = core
+                .replace_in_scripts(query, replacement, opts, paths.as_deref())
+                .map_err(from_editor)?;
+            Ok(json!(report))
         })(),
         "script.members" => (|| {
             let path = req_str(p, "path")?;

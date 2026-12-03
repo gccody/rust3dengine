@@ -1,6 +1,7 @@
 //! End-to-end tests of editor workflows (the whole layout with real egui
 //! events, see [`super::harness`]): the console's details pane, dialogs
-//! taking the keyboard, the hierarchy following viewport picks.
+//! taking the keyboard, the hierarchy following viewport picks, replace in
+//! files.
 
 use egui::{Key, Modifiers};
 
@@ -162,4 +163,44 @@ fn a_cut_off_console_line_shows_in_full_in_the_details_pane() {
     h.idle();
     let row = h.find_containing("invalid entity").unwrap();
     assert!(row.height() > 24.0, "wrapped over several lines: {row:?}");
+}
+
+#[test]
+fn replace_in_files_previews_skips_unticked_files_and_undoes() {
+    let mut h = Harness::new();
+    let src = "fn on_start() {\n    print(\"zork_hp\")\n}\n";
+    for p in ["scripts/one.spk", "scripts/two.spk"] {
+        h.core.write_script(p, src, false).unwrap();
+    }
+    // Ctrl+Shift+H opens the panel with the find field focused.
+    h.key(Key::H, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.idle();
+    assert!(h.ui.search.replace.open);
+    h.type_text("zork_hp");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.ui.search.results.len(), 2);
+    let field = h.find("Replace with").expect("replacement field");
+    h.click(field.center());
+    h.type_text("zork_health");
+    h.idle();
+    // The preview shows the replacement next to the struck-out match.
+    assert!(
+        h.texts_containing("zork_hpzork_health").len() == 2,
+        "{:?}",
+        h.texts_containing("zork_h")
+    );
+    // Untick the second file: its checkbox sits before its name.
+    let name = h.find_containing("scripts/two.spk").expect("file header");
+    h.click(egui::pos2(name.min.x - 10.0, name.center().y));
+    h.idle();
+    assert!(h.ui.search.replace.excluded.contains("scripts/two.spk"));
+    let button = h.find("Replace in 1 file").expect("replace button");
+    h.click(button.center());
+    h.idle();
+    let read = |h: &Harness, p: &str| std::fs::read_to_string(h.core.project_dir.join(p)).unwrap();
+    assert!(read(&h, "scripts/one.spk").contains("\"zork_health\""));
+    assert_eq!(read(&h, "scripts/two.spk"), src, "left out");
+    h.core.undo().unwrap();
+    assert_eq!(read(&h, "scripts/one.spk"), src);
 }

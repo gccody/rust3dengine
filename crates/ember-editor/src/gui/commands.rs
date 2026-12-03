@@ -180,6 +180,8 @@ pub enum Command {
     Replace,
     /// Find in every project script.
     FindInFiles,
+    /// Replace in every project script, with a preview.
+    ReplaceInFiles,
     /// List where the selected asset is used.
     FindUsages,
     /// A scene-view command (axis views, saved views, ruler, placement
@@ -293,6 +295,7 @@ impl Command {
         Command::Find,
         Command::Replace,
         Command::FindInFiles,
+        Command::ReplaceInFiles,
         Command::FindUsages,
         Command::CloseTab,
         Command::ResetLayout,
@@ -382,6 +385,7 @@ impl Command {
             Command::Find => "Find in Script…",
             Command::Replace => "Replace in Script…",
             Command::FindInFiles => "Find in Files…",
+            Command::ReplaceInFiles => "Replace in Files…",
             Command::FindUsages => "Find Usages of Selected Asset",
             Command::View(v) => v.label(),
             Command::CloseTab => "Close Script Tab",
@@ -458,7 +462,7 @@ impl Command {
             Command::DebugToggleBreakpoint => icons::RECORD,
             Command::ShowDebug => icons::BUG,
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
-            Command::Replace => icons::ARROWS_LEFT_RIGHT,
+            Command::Replace | Command::ReplaceInFiles => icons::ARROWS_LEFT_RIGHT,
             Command::FindUsages => icons::LINK,
             Command::View(v) => v.icon(),
             Command::CloseTab => icons::X,
@@ -518,6 +522,7 @@ impl Command {
             Command::Find => k(c, Key::F),
             Command::Replace => k(c, Key::H),
             Command::FindInFiles => k(cs, Key::F),
+            Command::ReplaceInFiles => k(cs, Key::H),
             Command::View(v) => v.shortcut(),
             Command::CloseTab => k(c, Key::W),
             _ => None,
@@ -865,6 +870,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             super::search_panel::request_find(ui, super::find::FindRequest::Replace)
         }
         Command::FindInFiles => super::search_panel::open_find_in_files(ctx, core, ui),
+        Command::ReplaceInFiles => {
+            super::replace_files::open_replace_in_files(ctx, core, ui);
+        }
         Command::FindUsages => match ui.assets.selected.clone() {
             Some(path) => super::search_panel::show_usages(core, ui, &path),
             None => ui.status("Select an asset in the Assets panel first"),

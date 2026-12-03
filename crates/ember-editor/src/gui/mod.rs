@@ -46,6 +46,7 @@ pub mod previews;
 pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
+pub mod replace_files;
 pub mod script_diagnostics;
 pub mod script_editor;
 pub mod search_panel;
