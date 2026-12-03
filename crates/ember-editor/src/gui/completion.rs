@@ -313,6 +313,51 @@ pub fn member_items(list: &spark::MemberList, partial: &str) -> Vec<Item> {
     rank(items, partial)
 }
 
+/// The last member probe of a document. Probing parses and type-checks
+/// the script (and resolves its imports), far too much for every keystroke;
+/// while the user types a member name after the same dot, only the name
+/// changes, so the result is reused as long as the text before the name
+/// and after the cursor are unchanged.
+#[derive(Debug, Default)]
+pub struct ProbeCache {
+    key: Option<(usize, String, String)>,
+    list: Option<spark::MemberList>,
+    computed: usize,
+}
+
+impl ProbeCache {
+    /// The members for the member name starting at byte `start` of `text`
+    /// (the cursor at byte `cursor`), from the cache or from `probe`.
+    pub fn get(
+        &mut self,
+        text: &str,
+        start: usize,
+        cursor: usize,
+        probe: impl FnOnce() -> Option<spark::MemberList>,
+    ) -> Option<spark::MemberList> {
+        let start = start.min(text.len());
+        let cursor = cursor.clamp(start, text.len());
+        let (Some(before), Some(after)) = (text.get(..start), text.get(cursor..)) else {
+            return probe();
+        };
+        let fresh = self
+            .key
+            .as_ref()
+            .is_some_and(|(s, b, a)| *s == start && b == before && a == after);
+        if !fresh {
+            self.list = probe();
+            self.key = Some((start, before.to_string(), after.to_string()));
+            self.computed += 1;
+        }
+        self.list.clone()
+    }
+
+    /// How many probes actually ran (for tests).
+    pub fn computed(&self) -> usize {
+        self.computed
+    }
+}
+
 /// Like [`complete`], but after a dot asks `probe` (given the byte offset
 /// where the member name starts) for the receiver's members first; the
 /// catalog is the fallback when `probe` returns `None`.
@@ -473,7 +518,7 @@ mod tests {
             let cursor = src.find('|').unwrap();
             let text = format!("{}{}", &src[..cursor], &src[cursor + 1..]);
             let items = complete_typed(&text, cursor, false, |at| {
-                core.script_members_at("scripts/t.spk", &text, at)
+                core.script_members_at("scripts/t.spk", &text, at, &Default::default())
                     .ok()
                     .flatten()
             });
@@ -496,7 +541,7 @@ mod tests {
         let text = "fn on_update(dt: float) {\n    self.pos\n}\n";
         let at = text.find("pos").unwrap() + 3;
         let items = complete_typed(text, at, false, |o| {
-            core.script_members_at("scripts/t.spk", text, o)
+            core.script_members_at("scripts/t.spk", text, o, &Default::default())
                 .ok()
                 .flatten()
         });
@@ -527,5 +572,35 @@ mod tests {
         });
         let ins: Vec<&str> = x.iter().map(|i| i.insert.as_str()).collect();
         assert!(ins.contains(&"x") && ins.contains(&"length("), "{ins:?}");
+    }
+
+    #[test]
+    fn member_probes_are_reused_while_typing_the_name() {
+        let list = |name: &str| spark::MemberList {
+            receiver_name: name.into(),
+            receiver: None,
+            members: Vec::new(),
+        };
+        let mut cache = ProbeCache::default();
+        // Typing `len` after `items.` one letter at a time.
+        let mut text = String::from("let n = items.\nnext()");
+        let start = "let n = items.".len();
+        for (i, c) in "len".chars().enumerate() {
+            text.insert(start + i, c);
+            let cur = start + i + 1;
+            let got = cache.get(&text, start, cur, || Some(list("[int]")));
+            assert_eq!(got.unwrap().receiver_name, "[int]");
+        }
+        assert_eq!(cache.computed(), 1, "one probe for the whole name");
+        // Another dot, or an edit elsewhere, probes again.
+        text.insert_str(0, "var a = 1\n");
+        let start = start + 10;
+        cache.get(&text, start, start + 3, || Some(list("[int]")));
+        assert_eq!(cache.computed(), 2);
+        let none = cache.get(&text, 4, 5, || None);
+        assert!(none.is_none());
+        assert_eq!(cache.computed(), 3);
+        // Out-of-range offsets never panic.
+        assert!(cache.get("é", 1, 1, || None).is_none());
     }
 }

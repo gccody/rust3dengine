@@ -6,6 +6,8 @@
 //! here works on byte offsets of the document text and is unit tested; the
 //! script editor only draws the bar and moves the cursor.
 
+use std::sync::Arc;
+
 use crate::core::{SearchOptions, find_matches, replace_all};
 
 /// The find bar of one script document.
@@ -24,6 +26,44 @@ pub struct FindState {
     /// The match the user moved to last (byte range), highlighted more
     /// strongly and replaced by "Replace".
     pub current: Option<(usize, usize)>,
+}
+
+/// The matches of the last query, kept between frames: the find bar, the
+/// highlighter and the match counter all need them every frame, and
+/// searching a long script that often is wasted work. Recomputed only when
+/// the query, its options or the text change (comparing the text is a
+/// memcmp, far cheaper than searching it).
+#[derive(Clone, Debug, Default)]
+pub struct MatchCache {
+    key: Option<(String, SearchOptions)>,
+    text: String,
+    matches: Arc<[(usize, usize)]>,
+    computed: usize,
+}
+
+impl MatchCache {
+    /// The matches of `state`'s query in `text` (sorted, disjoint byte
+    /// ranges), computed only if something changed since the last call.
+    pub fn get(&mut self, state: &FindState, text: &str) -> Arc<[(usize, usize)]> {
+        let fresh = self
+            .key
+            .as_ref()
+            .is_some_and(|(q, o)| *q == state.query && *o == state.options())
+            && self.text == text;
+        if !fresh {
+            self.matches = state.matches(text).into();
+            self.key = Some((state.query.clone(), state.options()));
+            self.text.clear();
+            self.text.push_str(text);
+            self.computed += 1;
+        }
+        Arc::clone(&self.matches)
+    }
+
+    /// How many times the matches were actually computed (for tests).
+    pub fn computed(&self) -> usize {
+        self.computed
+    }
 }
 
 /// What opened the find bar.
@@ -52,7 +92,7 @@ impl FindState {
     /// Index of [`FindState::current`] among `matches`.
     pub fn current_index(&self, matches: &[(usize, usize)]) -> Option<usize> {
         let cur = self.current?;
-        matches.iter().position(|m| *m == cur)
+        matches.binary_search(&cur).ok()
     }
 
     /// Opens the bar for `request`, pre-filling the query with `selection`
@@ -217,5 +257,27 @@ mod tests {
         };
         assert_eq!(st.current_index(&[(1, 2), (5, 7)]), Some(1));
         assert_eq!(st.current_index(&[(1, 2)]), None);
+    }
+
+    #[test]
+    fn matches_are_computed_once_per_change() {
+        let mut cache = MatchCache::default();
+        let mut st = state("ab");
+        let text = "ab ab";
+        for _ in 0..5 {
+            assert_eq!(&*cache.get(&st, text), &[(0, 2), (3, 5)]);
+        }
+        assert_eq!(cache.computed(), 1);
+        assert_eq!(&*cache.get(&st, "ab"), &[(0, 2)]);
+        assert_eq!(cache.computed(), 2, "text changed");
+        st.query = "b".into();
+        assert_eq!(&*cache.get(&st, "ab"), &[(1, 2)]);
+        st.case_sensitive = true;
+        cache.get(&st, "ab");
+        assert_eq!(cache.computed(), 4, "query and options are part of the key");
+        // Moving between matches is not a change.
+        st.current = Some((1, 2));
+        cache.get(&st, "ab");
+        assert_eq!(cache.computed(), 4);
     }
 }

@@ -7,8 +7,14 @@
 //! (or play mode) stops it. With audio disabled (headless editor, tests)
 //! the silent backend still tracks the voice, so the behaviour is the same
 //! everywhere, just inaudible.
+//!
+//! Memory stays bounded: the file is capped at [`MAX_PREVIEW_BYTES`] and
+//! always *streamed* (decoded a little at a time while it plays), never
+//! decoded whole — a long compressed clip can decode to gigabytes. The clip
+//! is unloaded as soon as no voice uses it any more (after it finished,
+//! was stopped, or its stop fade ended).
 
-use ember_runtime::audio::{Audio, PlayParams, VoiceId};
+use ember_runtime::audio::{Audio, ClipSource, LoadMode, PlayParams, VoiceId};
 use ember_runtime::core::assets::{AssetSource, normalize_path};
 use serde::Serialize;
 
@@ -26,6 +32,30 @@ pub(crate) struct SoundPreview {
     audio: Option<Audio>,
     /// The clip playing and its voice.
     voice: Option<(String, VoiceId)>,
+    /// The clip the preview loaded and has not unloaded yet (a stopped
+    /// voice may still be fading out and hold it for a moment).
+    loaded: Option<String>,
+}
+
+impl SoundPreview {
+    /// Unloads the preview's clip once no voice plays it any more.
+    fn release(&mut self) {
+        if let Some(audio) = &mut self.audio {
+            release_clip(audio, &mut self.loaded);
+        }
+    }
+}
+
+/// Unloads `loaded` from `audio` if no voice (not even one fading out)
+/// plays it any more.
+fn release_clip(audio: &mut Audio, loaded: &mut Option<String>) {
+    if let Some(path) = loaded.as_deref()
+        && audio.clip_voice_count(path) == 0
+    {
+        // Not loaded any more is fine too.
+        let _ = audio.unload_clip(path);
+        *loaded = None;
+    }
 }
 
 impl std::fmt::Debug for SoundPreview {
@@ -94,14 +124,15 @@ impl EditorCore {
                 Audio::silent()
             }
         });
-        // Stop and unload the previous clip: only one clip stays decoded,
-        // and a file changed on disk is decoded again.
+        // Stop and unload the previous clip: only one clip stays loaded,
+        // and a file changed on disk is loaded again.
         audio.stop_all();
-        audio.unload_unused_clips();
         preview.voice = None;
+        release_clip(audio, &mut preview.loaded);
         audio
-            .load_clip(&path, bytes)
+            .load_clip_from(&path, ClipSource::Bytes(bytes), LoadMode::Stream)
             .map_err(|e| invalid(format!("cannot decode `{path}`: {e}")))?;
+        preview.loaded = Some(path.clone());
         let duration = audio.clip_duration(&path).map_or(0.0, |d| d.as_secs_f64());
         let voice = audio
             .play(
@@ -118,17 +149,19 @@ impl EditorCore {
 
     /// Stops the sound preview. Returns `true` if something was playing.
     pub fn stop_sound_preview(&mut self) -> bool {
-        let was = self.sound_preview.voice.take().is_some();
-        if let Some(audio) = &mut self.sound_preview.audio {
+        let preview = &mut self.sound_preview;
+        let was = preview.voice.take().is_some();
+        if let Some(audio) = &mut preview.audio {
             audio.stop_all();
-            audio.unload_unused_clips();
         }
+        preview.release();
         was
     }
 
     /// Advances the preview by `dt` seconds ([`EditorCore::tick`] calls this
     /// every frame, in the GUI and headless); a clip that finished stops
-    /// being reported as playing and is unloaded.
+    /// being reported as playing and is unloaded once no voice (not even a
+    /// fading one) uses it.
     pub fn update_sound_preview(&mut self, dt: f64) {
         let preview = &mut self.sound_preview;
         let Some(audio) = &mut preview.audio else {
@@ -139,6 +172,9 @@ impl EditorCore {
             && !audio.is_playing(*voice)
         {
             preview.voice = None;
+        }
+        if preview.voice.is_none() {
+            preview.release();
         }
     }
 
@@ -196,16 +232,44 @@ mod tests {
         // Another clip replaces the first.
         core.preview_sound("audio/b.wav").unwrap();
         assert_eq!(core.sound_preview_state().unwrap().path, "audio/b.wav");
+        let loaded = |core: &EditorCore, p: &str| {
+            core.sound_preview
+                .audio
+                .as_ref()
+                .is_some_and(|a| a.has_clip(p))
+        };
+        assert!(
+            !loaded(&core, "audio/a.wav"),
+            "the replaced clip is unloaded"
+        );
+        // Streamed, never decoded whole.
+        let audio = core.sound_preview.audio.as_ref().unwrap();
+        assert_eq!(audio.is_clip_streamed("audio/b.wav"), Some(true));
         assert!(core.stop_sound_preview());
         assert!(core.sound_preview_state().is_none());
+        assert!(!loaded(&core, "audio/b.wav"), "stopping unloads");
         assert!(!core.stop_sound_preview());
 
-        // Playing to the end clears the state.
+        // Playing to the end clears the state and unloads the clip.
         core.preview_sound("audio/b.wav").unwrap();
         for _ in 0..20 {
             core.update_sound_preview(0.1);
         }
         assert!(core.sound_preview_state().is_none());
+        assert!(!loaded(&core, "audio/b.wav"), "a finished clip is unloaded");
+
+        // A voice still fading out keeps the clip until the fade ends.
+        core.preview_sound("audio/a.wav").unwrap();
+        let (_, voice) = core.sound_preview.voice.clone().unwrap();
+        let audio = core.sound_preview.audio.as_mut().unwrap();
+        audio.stop_with_fade(voice, 0.5).unwrap();
+        core.update_sound_preview(0.0);
+        assert!(core.sound_preview_state().is_none());
+        assert!(loaded(&core, "audio/a.wav"), "still fading out");
+        for _ in 0..10 {
+            core.update_sound_preview(0.1);
+        }
+        assert!(!loaded(&core, "audio/a.wav"), "unloaded after the fade");
 
         assert!(core.preview_sound("audio/bad.wav").is_err());
         assert!(core.preview_sound("audio/missing.wav").is_err());

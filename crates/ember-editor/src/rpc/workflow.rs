@@ -5,10 +5,9 @@
 //! tests can use them without a window. Kept separate from
 //! [`super::methods`] so each area owns its table.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ember_runtime::core::EntityId;
-use ember_runtime::core::assets::{AssetSource, normalize_path};
 use serde_json::{Value, json};
 
 use super::methods::MethodDoc;
@@ -39,7 +38,7 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "script.find",
-        params: "query: string, case_sensitive?: bool (false), whole_word?: bool (false), limit?: int (1000, at most 5000)",
+        params: "query: string, case_sensitive?: bool (false), whole_word?: bool (false), limit?: int (1000, 1 to 5000)",
         doc: "Find text in every script of the project. Returns {matches: [{path, line, col, len, text, text_col}], truncated}.",
     },
     MethodDoc {
@@ -140,7 +139,11 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 case_sensitive: opt_bool(p, "case_sensitive")?,
                 whole_word: opt_bool(p, "whole_word")?,
             };
-            let limit = opt_uint(p, "limit", 1000)?.min(MAX_FIND_RESULTS as u64) as usize;
+            let limit = opt_uint(p, "limit", 1000)?;
+            if limit == 0 {
+                return Err(RpcError::invalid_params("`limit` must be at least 1"));
+            }
+            let limit = limit.min(MAX_FIND_RESULTS as u64) as usize;
             let (matches, truncated) = core
                 .find_in_scripts(query, opts, &BTreeMap::new(), limit)
                 .map_err(from_editor)?;
@@ -156,18 +159,12 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                     .as_str()
                     .ok_or_else(|| RpcError::invalid_params("`source` must be a string"))?
                     .to_string(),
-                None => {
-                    let path = normalize_path(path)
-                        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-                    core.assets
-                        .read_string(&path)
-                        .map_err(|e| RpcError::app(format!("{path}: {e}")))?
-                }
+                None => core.read_script_bounded(path).map_err(from_editor)?,
             };
             let offset = usize::try_from(offset)
                 .map_err(|_| RpcError::invalid_params("`offset` is out of range"))?;
             let list = core
-                .script_members_at(path, &source, offset)
+                .script_members_at(path, &source, offset, &HashMap::new())
                 .map_err(from_editor)?;
             Ok(match list {
                 Some(l) => json!({

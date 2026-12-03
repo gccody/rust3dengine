@@ -527,7 +527,25 @@ fn agent_organises_the_hierarchy_and_assets() {
                 .unwrap()
                 .is_err()
         );
-        call(&mut c, "asset.delete", json!({"path": "scripts/ai"}));
+        // The folder holds a script the scene still uses: deleting it needs
+        // `force`, and the result lists the references now broken.
+        let refused = c
+            .call("asset.delete", json!({"path": "scripts/ai"}))
+            .unwrap()
+            .unwrap_err();
+        assert!(refused.message.contains("force"), "{}", refused.message);
+        assert!(
+            refused.message.contains("still used in"),
+            "{}",
+            refused.message
+        );
+        let deleted = call(
+            &mut c,
+            "asset.delete",
+            json!({"path": "scripts/ai", "force": true}),
+        );
+        assert_eq!(deleted["deleted"], json!("scripts/ai"));
+        assert!(!deleted["usages"].as_array().unwrap().is_empty());
         assert!(
             !call(&mut c, "asset.dirs", json!({}))["dirs"]
                 .as_array()
@@ -1254,6 +1272,15 @@ fn agent_searches_finds_usages_and_groups() {
                 .unwrap()
                 .is_err()
         );
+        // A limit of 0 is an error, not "one result".
+        assert!(
+            c.call("script.find", json!({"query": "hp", "limit": 0}))
+                .unwrap()
+                .is_err()
+        );
+        let one = call(&mut c, "script.find", json!({"query": "hp", "limit": 1}));
+        assert_eq!(one["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(one["truncated"], json!(true));
         let offset = src.find("hp.len").unwrap() + 3;
         let members = call(
             &mut c,

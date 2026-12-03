@@ -5,7 +5,9 @@
 //! burying everything else. Grouping strips that per-entity prefix, so the
 //! console shows the error once with a count and the list of entities it
 //! came from (each still selectable). Messages are grouped across the whole
-//! log, not only consecutive runs, in order of first appearance.
+//! log, not only consecutive runs, and ordered by their *latest* entry, so
+//! an error that keeps repeating stays at the bottom where new output
+//! appears instead of hiding at its first occurrence.
 
 use ember_runtime::core::EntityId;
 use ember_runtime::{LogEntry, LogLevel};
@@ -68,8 +70,8 @@ fn normalized(message: &str) -> (Option<EntityId>, String) {
     (Some(id), out)
 }
 
-/// Groups log entries by level, source and normalized message, in order of
-/// first appearance.
+/// Groups log entries by level, source and normalized message, ordered by
+/// each group's latest entry (`last_seq`).
 pub fn group_entries<'a>(entries: impl IntoIterator<Item = &'a LogEntry>) -> Vec<LogGroup> {
     let mut groups: Vec<LogGroup> = Vec::new();
     let mut index: std::collections::HashMap<(LogLevel, String, String), usize> =
@@ -106,6 +108,8 @@ pub fn group_entries<'a>(entries: impl IntoIterator<Item = &'a LogEntry>) -> Vec
             }
         }
     }
+    // Sequence numbers are unique, so the order is total.
+    groups.sort_by_key(|g| g.last_seq);
     groups
 }
 
@@ -199,11 +203,12 @@ mod tests {
             summary,
             vec![
                 (LogLevel::Error, "scripts/a.spk", 3, vec![7, 12]),
-                (LogLevel::Info, "editor", 2, vec![]),
                 // A different source, level or message stays separate.
                 (LogLevel::Error, "scripts/b.spk", 1, vec![7]),
                 (LogLevel::Warn, "scripts/a.spk", 1, vec![7]),
                 (LogLevel::Error, "scripts/a.spk", 1, vec![1]),
+                // Ordered by the latest entry: "saved" repeated last.
+                (LogLevel::Info, "editor", 2, vec![]),
             ]
         );
         assert_eq!(

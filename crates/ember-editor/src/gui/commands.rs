@@ -591,6 +591,17 @@ pub fn intercept_text_shortcuts(ctx: &egui::Context, core: &mut EditorCore, ui: 
     if ui.game_input || ui.dialog.is_some() || ui.palette.is_some() {
         return;
     }
+    // Only inside a script editor: elsewhere Ctrl+H stays the text field's
+    // own (or, with nothing focused, the normal shortcut pass handles it).
+    let focused = ctx.memory(|m| m.focused());
+    let in_script = focused.is_some_and(|f| {
+        ui.scripts
+            .keys()
+            .any(|p| super::script_editor::owns_focus(p, f))
+    });
+    if !in_script {
+        return;
+    }
     let cmd = Command::Replace;
     if let Some(s) = cmd.shortcut()
         && ctx.input_mut(|i| i.consume_shortcut(&s))
@@ -613,7 +624,8 @@ pub fn shortcut_order() -> Vec<(Command, Modifiers, Key, bool)> {
             out.push((cmd, m, k, true));
         }
     }
-    let weight = |m: &Modifiers| u8::from(m.shift) + u8::from(m.alt);
+    let weight =
+        |m: &Modifiers| u8::from(m.ctrl || m.command) + u8::from(m.shift) + u8::from(m.alt);
     out.sort_by_key(|(_, m, _, _)| std::cmp::Reverse(weight(m)));
     out
 }
@@ -1978,5 +1990,63 @@ mod tests {
         if core.editor_camera.forward().y < -0.05 {
             assert!(p.y.abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn ctrl_h_opens_replace_only_inside_a_script_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/a.spk";
+        core.write_script(path, "let hp = 1\n", false).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        super::super::script_editor::open(&mut core, &mut ui, path);
+        ui.apply_tab_requests();
+        // Returns whether the Ctrl+H press was consumed.
+        let mut press = |focus: egui::Id, ui: &mut UiState| {
+            ctx.memory_mut(|m| m.request_focus(focus));
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::H,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            };
+            let mut consumed = false;
+            let mut out = ctx.run_ui(input, |root| {
+                // Focus requests apply when the widget is seen; keep the
+                // id alive like a drawn widget would.
+                root.memory_mut(|m| m.request_focus(focus));
+                intercept_text_shortcuts(root.ctx(), &mut core, ui);
+                consumed = root.input(|i| i.events.is_empty());
+            });
+            out.textures_delta.clear();
+            consumed
+        };
+        // Another text field (e.g. an inspector name): left alone.
+        let other = egui::Id::NULL.with("inspector_name");
+        assert!(!press(other, &mut ui));
+        assert_eq!(ui.scripts[path].find_request, None);
+        // The script's code editor and its find field: Replace opens.
+        let editor = super::super::script_editor::editor_id(path);
+        assert!(press(editor, &mut ui));
+        assert_eq!(
+            ui.scripts[path].find_request,
+            Some(super::super::find::FindRequest::Replace)
+        );
+        ui.scripts.get_mut(path).unwrap().find_request = None;
+        assert!(press(editor.with("find_field"), &mut ui));
+        assert_eq!(
+            ui.scripts[path].find_request,
+            Some(super::super::find::FindRequest::Replace)
+        );
+        // Weights count Ctrl too: the order is most modifiers first.
+        let order = shortcut_order();
+        let count =
+            |m: &Modifiers| u8::from(m.ctrl || m.command) + u8::from(m.shift) + u8::from(m.alt);
+        assert!(order.windows(2).all(|w| count(&w[0].1) >= count(&w[1].1)));
     }
 }

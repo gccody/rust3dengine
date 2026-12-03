@@ -301,11 +301,21 @@ impl ScriptRuntime {
         source: &str,
         offset: usize,
     ) -> Option<spark::MemberList> {
-        let overrides = HashMap::new();
-        let mut resolver = AssetResolver {
-            assets,
-            overrides: &overrides,
-        };
+        self.members_at_with(assets, &HashMap::new(), path, source, offset)
+    }
+
+    /// [`ScriptRuntime::members_at`] with `overrides` (script path → text)
+    /// replacing files on disk when imports are resolved, so completion sees
+    /// the editor's unsaved buffers of imported modules.
+    pub fn members_at_with(
+        &self,
+        assets: &dyn AssetSource,
+        overrides: &HashMap<String, String>,
+        path: &str,
+        source: &str,
+        offset: usize,
+    ) -> Option<spark::MemberList> {
+        let mut resolver = AssetResolver { assets, overrides };
         spark::members_at(source, path, &self.registry, &mut resolver, offset)
     }
 

@@ -18,6 +18,11 @@ use crate::core::{AssetUsage, EditorCore, is_audio_path};
 /// Usages listed in the delete dialog before "and N more".
 pub const DIALOG_USAGES: usize = 8;
 
+/// The limit of "find usages", stated in the delete dialog: only paths
+/// written out literally are found.
+pub const RUNTIME_PATHS_NOTE: &str =
+    "Paths that scripts build at run time (e.g. \"audio/\" + name) cannot be detected.";
+
 /// Asks to delete `path`: computes where it is used and opens the
 /// confirmation dialog (which warns when the list is not empty).
 pub fn request_delete(core: &mut EditorCore, ui: &mut UiState, path: &str) {
@@ -164,6 +169,7 @@ pub fn delete_dialog_body(u: &mut Ui, path: &str, usages: &[AssetUsage]) -> bool
             show = true;
         }
     }
+    u.label(RichText::new(RUNTIME_PATHS_NOTE).color(PALETTE.text_faint));
     u.label(RichText::new("This cannot be undone.").color(PALETTE.error));
     show
 }

@@ -932,8 +932,20 @@ impl EditorCore {
     /// changes made (for undo).
     fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<FileChange> {
         let mut changed = Vec::new();
-        let exact = (format!("\"{from}\""), format!("\"{to}\""));
-        let prefix = (format!("\"{from}/"), format!("\"{to}/"));
+        // Plain and escaped spellings (RON escapes `'`, `"` and `\`), like
+        // "find usages" (`usages::find_references`).
+        let mut pairs = Vec::new();
+        let (from_e, to_e) = (usages::escape_quoted(from), usages::escape_quoted(to));
+        for (f, t) in [(from, to), (from_e.as_str(), to_e.as_str())] {
+            for pair in [
+                (format!("\"{f}\""), format!("\"{t}\"")),
+                (format!("\"{f}/"), format!("\"{t}/")),
+            ] {
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+        }
         for file in self.assets.list() {
             let is_ref_file = file.ends_with(".scene.ron")
                 || file.ends_with(".prefab.ron")
@@ -947,12 +959,12 @@ impl EditorCore {
             let Ok(text) = self.assets.read_string(&file) else {
                 continue;
             };
-            if !text.contains(&exact.0) && !text.contains(&prefix.0) {
+            if !pairs.iter().any(|(f, _)| text.contains(f.as_str())) {
                 continue;
             }
-            let new = text
-                .replace(&exact.0, &exact.1)
-                .replace(&prefix.0, &prefix.1);
+            let new = pairs
+                .iter()
+                .fold(text.clone(), |acc, (f, t)| acc.replace(f.as_str(), t));
             match self.write_asset_text(&file, &new) {
                 Ok(()) => {
                     self.prefabs.invalidate(&file);

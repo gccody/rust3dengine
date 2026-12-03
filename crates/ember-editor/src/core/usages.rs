@@ -91,39 +91,79 @@ fn is_reference_file(path: &str) -> bool {
         .any(|e| path.ends_with(e))
 }
 
-/// Quoted references to `asset` (a file, or a folder when `folder`) in
-/// `text`: (byte offset of the path, the referenced path).
-pub fn find_references(text: &str, asset: &str, folder: bool) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let needle = if folder {
-        format!("\"{asset}/")
-    } else {
-        format!("\"{asset}")
-    };
-    let mut from = 0;
-    while let Some(i) = text[from..].find(&needle) {
-        let start = from + i + 1;
-        from = start;
-        let rest = &text[start..];
-        let Some(close) = rest.find(['"', '\n']) else {
-            break;
-        };
-        if !rest[close..].starts_with('"') {
-            continue;
+/// `path` as it appears inside a quoted string of a file the engine wrote:
+/// RON puts a backslash before backslashes, `"` and `'`
+/// (`audio/bob\'s.wav`).
+/// Searches and renames look for this form as well as the plain one.
+pub fn escape_quoted(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '\\' | '"' | '\'') {
+            out.push('\\');
         }
-        let quoted = &rest[..close];
-        // `"models/a.glb#mesh"` names a part of the asset.
-        let path = quoted.split('#').next().unwrap_or(quoted);
-        let hit = if folder {
-            path.len() > asset.len() + 1
-        } else {
-            path == asset
-        };
-        if hit {
-            out.push((start, path.to_string()));
-        }
+        out.push(c);
     }
     out
+}
+
+/// The text of a quoted string starting right after its opening quote, with
+/// backslash escapes resolved (`\'` → `'`, `\\` → `\`; other escapes keep
+/// the escaped character, which is all paths need). `None` when the string
+/// does not close on the same line.
+fn quoted_string(rest: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\n' => return None,
+            '\\' => match chars.next()? {
+                '\n' => return None,
+                e => out.push(e),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Quoted references to `asset` (a file, or a folder when `folder`) in
+/// `text`: (byte offset of the path, the referenced path), by offset. Both
+/// the plain and the escaped spelling ([`escape_quoted`]) are found.
+pub fn find_references(text: &str, asset: &str, folder: bool) -> Vec<(usize, String)> {
+    let mut found = std::collections::BTreeMap::new();
+    let escaped = escape_quoted(asset);
+    let spellings: &[&str] = if escaped == asset {
+        &[asset]
+    } else {
+        &[asset, &escaped]
+    };
+    for spelling in spellings {
+        let needle = if folder {
+            format!("\"{spelling}/")
+        } else {
+            format!("\"{spelling}")
+        };
+        let mut from = 0;
+        while let Some(i) = text[from..].find(&needle) {
+            let start = from + i + 1;
+            from = start;
+            let Some(quoted) = quoted_string(&text[start..]) else {
+                continue;
+            };
+            // `"models/a.glb#mesh"` names a part of the asset.
+            let path = quoted.split('#').next().unwrap_or(&quoted);
+            let hit = if folder {
+                path.len() > asset.len() + 1
+            } else {
+                path == asset
+            };
+            if hit {
+                found.insert(start, path.to_string());
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 impl EditorCore {
@@ -289,5 +329,59 @@ m: "models/crate.glb#Mesh0", e: "sfx/hit.wav"#;
         assert!(core.asset_usages("scripts/other.spk").unwrap().is_empty());
         assert!(core.asset_usages("../escape").is_err());
         assert!(core.asset_usages("").is_err());
+    }
+
+    #[test]
+    fn escaped_paths_are_found() {
+        assert_eq!(escape_quoted("audio/bob's.wav"), "audio/bob\\'s.wav");
+        assert_eq!(escape_quoted("a\\b\"c"), "a\\\\b\\\"c");
+        let t = "a: \"audio/bob\\'s.wav\", b: \"audio/bob's.wav\", c: \"audio/bob\\'s.wavy\"";
+        let r = find_references(t, "audio/bob's.wav", false);
+        let paths: Vec<&str> = r.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(paths, vec!["audio/bob's.wav", "audio/bob's.wav"], "{r:?}");
+        let f = find_references(t, "audio", true);
+        assert_eq!(f.len(), 3);
+        let b = find_references("x: \"dir\\\\a.wav\"", "dir\\a.wav", false);
+        assert_eq!(b.len(), 1, "backslashes are escaped too");
+        // An escaped quote does not end the string early.
+        assert!(find_references("\"a.wav\\\"x\"", "a.wav", false).is_empty());
+    }
+
+    #[test]
+    fn paths_with_quotes_are_found_in_saved_ron_and_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        std::fs::create_dir_all(dir.path().join("audio")).unwrap();
+        std::fs::write(dir.path().join("audio/bob's.wav"), b"RIFF").unwrap();
+        let id = core.create_entity("Speaker", None, None).unwrap();
+        core.edit("sound", |w, _| {
+            w.insert(
+                id,
+                AudioSource {
+                    path: "audio/bob's.wav".into(),
+                    ..AudioSource::default()
+                },
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        core.create_prefab(id, "prefabs/speaker.prefab.ron")
+            .unwrap();
+        let saved = std::fs::read_to_string(dir.path().join("prefabs/speaker.prefab.ron")).unwrap();
+        let u = core.asset_usages("audio/bob's.wav").unwrap();
+        assert!(
+            u.iter().any(|u| u.file == "prefabs/speaker.prefab.ron"),
+            "{u:?}\n{saved}"
+        );
+        // Renaming rewrites the escaped spelling too.
+        core.rename_asset("audio/bob's.wav", "audio/bobs.wav")
+            .unwrap();
+        let after = std::fs::read_to_string(dir.path().join("prefabs/speaker.prefab.ron")).unwrap();
+        assert!(after.contains("\"audio/bobs.wav\""), "{after}");
+        assert!(
+            !after.contains("bob\\'s") && !after.contains("bob's"),
+            "{after}"
+        );
     }
 }

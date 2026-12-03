@@ -424,3 +424,37 @@ fn save_all_saves_the_prefab_and_the_waiting_scene() {
             .contains("Unsaved")
     );
 }
+
+#[test]
+fn unique_instance_names_stay_out_of_the_prefab() {
+    let (dir, mut core) = project();
+    // A prefab whose child shares the root's name.
+    let root = core.create_entity("Crate", None, None).unwrap();
+    core.create_entity("Crate", Some(root), None).unwrap();
+    core.create_prefab(root, "prefabs/crate.prefab.ron")
+        .unwrap();
+    core.delete_entities(&[root]).unwrap();
+    // The first drop keeps the name: its own child does not count.
+    let a = core
+        .instantiate_prefab_named("prefabs/crate.prefab.ron", None, None, true)
+        .unwrap();
+    assert_eq!(core.world.name(a), "Crate");
+    let b = core
+        .instantiate_prefab_named("prefabs/crate.prefab.ron", None, None, true)
+        .unwrap();
+    assert_eq!(core.world.name(b), "Crate (2)");
+    // Apply all on the renamed instance with another change.
+    core.edit("Add mesh", |w, _| {
+        w.insert(b, MeshRenderer::default())
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(())
+    })
+    .unwrap();
+    core.apply_prefab_overrides(b, None, None).unwrap();
+    let text = read(dir.path(), "prefabs/crate.prefab.ron").unwrap();
+    assert!(!text.contains("Crate (2)"), "{text}");
+    assert!(text.contains("mesh_renderer"), "{text}");
+    assert_eq!(core.world.name(a), "Crate");
+    assert_eq!(core.world.name(b), "Crate (2)");
+    assert!(core.world.get::<MeshRenderer>(a).is_some());
+}

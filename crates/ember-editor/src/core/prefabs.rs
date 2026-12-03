@@ -139,15 +139,20 @@ pub(crate) fn sync_touched(
     }
 }
 
-/// Renames `root` to `Name (2)`, `Name (3)`, ... if another entity already
-/// has its name.
+/// Renames `root` to `Name (2)`, `Name (3)`, ... if an entity outside the
+/// new instance already has its name (members of the instance sharing the
+/// root's name do not count). The new name is a root-name override, which
+/// applying never writes into the prefab.
 fn name_uniquely(world: &mut World, root: EntityId) -> EditorResult<()> {
     let name = world.name(root);
+    let own: BTreeSet<EntityId> = std::iter::once(root)
+        .chain(world.descendants(root))
+        .collect();
     let clash = !name.is_empty()
         && world
             .entities()
             .into_iter()
-            .any(|e| e != root && world.name(e) == name);
+            .any(|e| !own.contains(&e) && world.name(e) == name);
     if clash {
         let renamed = super::unique_copy_name(world, &name);
         world

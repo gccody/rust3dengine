@@ -4,11 +4,12 @@
 //! The matcher lives in the core (not the GUI) so the editor's find bar,
 //! find-in-files and the `script.find` RPC method agree on what a match is:
 //! a literal, non-overlapping occurrence, optionally case-sensitive and
-//! optionally a whole word (not touching letters, digits or `_`). Case
-//! folding compares characters one by one, so byte offsets always refer to
-//! the original text even where lower-casing would change lengths.
+//! optionally a whole word (not touching letters, digits, `_` or combining
+//! marks). Case-insensitive search lower-cases text and query once and maps
+//! positions back, so byte offsets always refer to the original text even
+//! where lower-casing changes lengths, and search stays linear.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ember_runtime::core::assets::{AssetSource, normalize_path};
 use serde::Serialize;
@@ -32,80 +33,132 @@ pub struct SearchOptions {
     pub whole_word: bool,
 }
 
+/// Letters, digits, `_` and combining marks (so `é` written as `e` +
+/// U+0301 is one word, not a word boundary after the `e`).
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_' || is_combining_mark(c)
 }
 
-fn chars_eq(a: char, b: char, case_sensitive: bool) -> bool {
-    a == b || (!case_sensitive && a.to_lowercase().eq(b.to_lowercase()))
+/// Combining marks (Unicode categories Mn and Mc) of the blocks scripts are
+/// likely to contain. `char` has no category query without a Unicode table
+/// crate; these ranges cover the combining diacritics of Latin, Greek,
+/// Cyrillic, Hebrew, Arabic and the Indic scripts, and the variation
+/// selectors.
+fn is_combining_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'   // combining diacritical marks
+        | '\u{0483}'..='\u{0489}' // Cyrillic
+        | '\u{0591}'..='\u{05BD}' | '\u{05BF}' | '\u{05C1}'..='\u{05C2}'
+        | '\u{05C4}'..='\u{05C5}' | '\u{05C7}' // Hebrew points
+        | '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}' | '\u{0670}'
+        | '\u{06D6}'..='\u{06DC}' | '\u{06DF}'..='\u{06E4}' | '\u{06E7}'..='\u{06E8}'
+        | '\u{06EA}'..='\u{06ED}' // Arabic marks
+        | '\u{0900}'..='\u{0903}' | '\u{093A}'..='\u{094F}' | '\u{0951}'..='\u{0957}'
+        | '\u{0962}'..='\u{0963}' // Devanagari
+        | '\u{0981}'..='\u{0983}' | '\u{09BC}'..='\u{09D7}' // Bengali
+        | '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}' // Thai
+        | '\u{1AB0}'..='\u{1AFF}' // combining diacritical marks extended
+        | '\u{1DC0}'..='\u{1DFF}' // combining diacritical marks supplement
+        | '\u{200C}'..='\u{200D}' // zero-width (non-)joiner, inside words
+        | '\u{20D0}'..='\u{20FF}' // combining marks for symbols
+        | '\u{3099}'..='\u{309A}' // kana voicing marks
+        | '\u{FE00}'..='\u{FE0F}' // variation selectors
+        | '\u{FE20}'..='\u{FE2F}' // combining half marks
+    )
+}
+
+/// `text` lower-cased once for case-insensitive search, with the way back
+/// to the original's byte offsets. Lower-casing can change lengths (`İ` is
+/// two characters lower-cased), so `bounds` lists (folded offset, original
+/// offset) at every character boundary; pure ASCII text keeps its offsets
+/// and needs no table.
+struct Folded {
+    text: String,
+    bounds: Option<Vec<(usize, usize)>>,
+}
+
+impl Folded {
+    fn new(text: &str) -> Self {
+        if text.is_ascii() {
+            return Self {
+                text: text.to_ascii_lowercase(),
+                bounds: None,
+            };
+        }
+        let mut folded = String::with_capacity(text.len());
+        let mut bounds = Vec::with_capacity(text.len() + 1);
+        for (i, c) in text.char_indices() {
+            bounds.push((folded.len(), i));
+            folded.extend(c.to_lowercase());
+        }
+        bounds.push((folded.len(), text.len()));
+        Self {
+            text: folded,
+            bounds: Some(bounds),
+        }
+    }
+
+    /// The original offset of folded offset `at`, if `at` is the start of
+    /// an original character (or the end of the text).
+    fn original(&self, at: usize) -> Option<usize> {
+        match &self.bounds {
+            None => Some(at),
+            Some(b) => b
+                .binary_search_by_key(&at, |&(f, _)| f)
+                .ok()
+                .map(|i| b[i].1),
+        }
+    }
 }
 
 /// Byte ranges of the non-overlapping matches of `query` in `text`, in
 /// order. An empty query matches nothing.
+///
+/// Linear in the text: case-insensitive search lower-cases the text and the
+/// query once and runs the standard substring search over the result, then
+/// maps match positions back to the original text.
 pub fn find_matches(text: &str, query: &str, opts: SearchOptions) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     if query.is_empty() || query.len() > MAX_QUERY_LEN {
         return out;
     }
-    let q: Vec<char> = query.chars().collect();
-    let ascii = text.is_ascii() && query.is_ascii();
+    let whole_word_ok = |start: usize, end: usize| {
+        !opts.whole_word
+            || (!text[..start].chars().next_back().is_some_and(is_word)
+                && !text[end..].chars().next().is_some_and(is_word))
+    };
+    if opts.case_sensitive {
+        let mut from = 0usize;
+        while let Some(i) = text[from..].find(query) {
+            let (start, end) = (from + i, from + i + query.len());
+            if whole_word_ok(start, end) {
+                out.push((start, end));
+                from = end;
+            } else {
+                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        return out;
+    }
+    let folded = Folded::new(text);
+    // Character by character, exactly like the text (`str::to_lowercase`
+    // would treat a final `Σ` differently).
+    let q: String = query.chars().flat_map(char::to_lowercase).collect();
+    let hay = folded.text.as_str();
     let mut from = 0usize;
-    while from < text.len() {
-        // Find the next candidate start quickly for exact ASCII queries.
-        let Some((start, end)) = (if opts.case_sensitive {
-            text[from..]
-                .find(query)
-                .map(|i| (from + i, from + i + query.len()))
-        } else if ascii {
-            find_ascii_ci(text.as_bytes(), query.as_bytes(), from).map(|i| (i, i + query.len()))
-        } else {
-            find_folded(text, &q, from)
-        }) else {
-            break;
-        };
-        let before_ok = !opts.whole_word || !text[..start].chars().next_back().is_some_and(is_word);
-        let after_ok = !opts.whole_word || !text[end..].chars().next().is_some_and(is_word);
-        if before_ok && after_ok {
-            out.push((start, end));
-            from = end;
-        } else {
-            // Retry one character further.
-            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+    while let Some(i) = hay[from..].find(q.as_str()) {
+        let (fs, fe) = (from + i, from + i + q.len());
+        // A match must start and end on whole original characters.
+        let range = folded.original(fs).zip(folded.original(fe));
+        match range {
+            Some((start, end)) if whole_word_ok(start, end) => {
+                out.push((start, end));
+                from = fe;
+            }
+            _ => from = fs + hay[fs..].chars().next().map_or(1, char::len_utf8),
         }
     }
     out
-}
-
-/// Case-insensitive ASCII search from byte `from`.
-fn find_ascii_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.len() > hay.len() {
-        return None;
-    }
-    (from..=hay.len() - needle.len())
-        .find(|&i| hay[i..i + needle.len()].eq_ignore_ascii_case(needle))
-}
-
-/// Case-folded search over characters from byte `from`.
-fn find_folded(text: &str, q: &[char], from: usize) -> Option<(usize, usize)> {
-    for (i, _) in text[from..].char_indices() {
-        let start = from + i;
-        let mut end = start;
-        let mut chars = text[start..].chars();
-        let mut ok = true;
-        for &qc in q {
-            match chars.next() {
-                Some(tc) if chars_eq(tc, qc, false) => end += tc.len_utf8(),
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            return Some((start, end));
-        }
-    }
-    None
 }
 
 /// Replaces every match of `query` by `replacement`. Returns the new text
@@ -258,7 +311,7 @@ impl EditorCore {
             let text = match overrides.get(&path) {
                 Some(t) => t.as_str(),
                 None => {
-                    match self.assets.read_string(&path) {
+                    match self.read_script_bounded(&path) {
                         Ok(t) => disk = t,
                         Err(_) => continue,
                     }
@@ -288,15 +341,45 @@ impl EditorCore {
         Ok((out, false))
     }
 
+    /// The text of the script at `path` (project-relative) on disk,
+    /// refusing files over [`spark::MAX_SOURCE_LEN`] before reading them.
+    pub fn read_script_bounded(&self, path: &str) -> EditorResult<String> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        let too_large = || {
+            invalid(format!(
+                "{path} is too large (at most {} bytes)",
+                spark::MAX_SOURCE_LEN
+            ))
+        };
+        if self
+            .assets
+            .size(&path)
+            .is_some_and(|n| n > spark::MAX_SOURCE_LEN as u64)
+        {
+            return Err(too_large());
+        }
+        let text = self
+            .assets
+            .read_string(&path)
+            .map_err(|e| invalid(format!("{path}: {e}")))?;
+        if text.len() > spark::MAX_SOURCE_LEN {
+            return Err(too_large());
+        }
+        Ok(text)
+    }
+
     /// The members available after the `.` that ends right before byte
     /// `offset` of `source` (the text of the script at `path`, possibly
-    /// unsaved), as the type checker sees them. `None` when the receiver's
-    /// type is unknown (or `offset` is not right after a dot).
+    /// unsaved), as the type checker sees them. `overrides` maps script
+    /// paths to unsaved editor text used instead of the file when an
+    /// `import` is resolved. `None` when the receiver's type is unknown (or
+    /// `offset` is not right after a dot).
     pub fn script_members_at(
         &self,
         path: &str,
         source: &str,
         offset: usize,
+        overrides: &HashMap<String, String>,
     ) -> EditorResult<Option<spark::MemberList>> {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
         if source.len() > spark::MAX_SOURCE_LEN {
@@ -309,7 +392,7 @@ impl EditorCore {
         }
         Ok(self
             .checker
-            .members_at(self.assets.as_ref(), &path, source, offset))
+            .members_at_with(self.assets.as_ref(), overrides, &path, source, offset))
     }
 }
 
@@ -473,7 +556,7 @@ mod tests {
         let src = "fn on_update(dt: float) {\n    let targets = [self]\n    targets.\n}\n";
         let at = src.find("targets.\n").unwrap() + "targets.".len();
         let m = core
-            .script_members_at("scripts/t.spk", src, at)
+            .script_members_at("scripts/t.spk", src, at, &HashMap::new())
             .unwrap()
             .unwrap();
         assert_eq!(m.receiver_name, "[entity]");
@@ -481,13 +564,93 @@ mod tests {
         let src2 = "fn on_update(dt: float) {\n    self.\n}\n";
         let at = src2.find("self.").unwrap() + 5;
         let m = core
-            .script_members_at("scripts/t.spk", src2, at)
+            .script_members_at("scripts/t.spk", src2, at, &HashMap::new())
             .unwrap()
             .unwrap();
         // The engine API: entity properties and methods.
         assert!(m.members.iter().any(|m| m.name == "position"));
         assert!(m.members.iter().any(|m| m.name == "look_at"));
-        assert!(core.script_members_at("scripts/t.spk", "é", 1).is_err());
-        assert!(core.script_members_at("../x.spk", "a.", 2).is_err());
+        let none = HashMap::new();
+        assert!(
+            core.script_members_at("scripts/t.spk", "é", 1, &none)
+                .is_err()
+        );
+        assert!(core.script_members_at("../x.spk", "a.", 2, &none).is_err());
+    }
+
+    #[test]
+    fn imports_resolve_against_unsaved_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::write(dir.path().join("scripts/util.spk"), "const OLD = 1\n").unwrap();
+        let src = "import \"scripts/util.spk\"\nfn on_start() {\n    print(util.)\n}\n";
+        let at = src.find("util.)").unwrap() + 5;
+        let names = |o: &HashMap<String, String>| -> Vec<String> {
+            let m = core
+                .script_members_at("scripts/main.spk", src, at, o)
+                .unwrap()
+                .unwrap();
+            m.members.into_iter().map(|m| m.name).collect()
+        };
+        assert_eq!(names(&HashMap::new()), vec!["OLD"]);
+        let mut unsaved = HashMap::new();
+        unsaved.insert(
+            "scripts/util.spk".to_string(),
+            "const OLD = 1\nfn fresh() {\n}\n".to_string(),
+        );
+        assert_eq!(names(&unsaved), vec!["OLD", "fresh"]);
+    }
+
+    #[test]
+    fn case_folding_is_per_character_and_maps_back() {
+        // A final sigma folds like any other sigma, in text and query.
+        let t = "ΟΔΟΣ οδοσ";
+        let m = find_matches(t, "ΟΔΟΣ", CI);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert_eq!(&t[m[1].0..m[1].1], "οδοσ");
+        // A match cannot start inside the folding of one character: "i̇"
+        // is how 'İ' lower-cases, and "\u{307}" alone is half of it.
+        let t = "İ x\u{307}";
+        assert_eq!(find_matches(t, "\u{307}", CI), vec![(4, 6)]);
+        // Long texts: matches are found everywhere, offsets stay right.
+        let long = "é_Speed ".repeat(20_000);
+        let m = find_matches(&long, "SPEED", CI);
+        assert_eq!(m.len(), 20_000);
+        assert!(m.iter().all(|&(s, e)| &long[s..e] == "Speed"));
+        let ascii = "x_Speed ".repeat(20_000);
+        assert_eq!(find_matches(&ascii, "sPeEd", CI).len(), 20_000);
+    }
+
+    #[test]
+    fn combining_marks_are_part_of_words() {
+        let ww = SearchOptions {
+            whole_word: true,
+            ..CI
+        };
+        // "café" spelled with a combining acute accent is one word.
+        assert_eq!(find_matches("cafe\u{301} cafe", "cafe", ww), vec![(7, 11)]);
+        assert!(find_matches("a\u{301}", "a", ww).is_empty());
+        assert!(is_word('\u{301}') && is_word('\u{93F}') && !is_word('-'));
+    }
+
+    #[test]
+    fn oversized_scripts_are_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::write(dir.path().join("scripts/a.spk"), "hp\n").unwrap();
+        let big = std::fs::File::create(dir.path().join("scripts/big.spk")).unwrap();
+        big.set_len(spark::MAX_SOURCE_LEN as u64 + 1).unwrap();
+        let err = core.read_script_bounded("scripts/big.spk").unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        assert_eq!(core.read_script_bounded("scripts/a.spk").unwrap(), "hp\n");
+        assert!(core.read_script_bounded("../x.spk").is_err());
+        // Find in files skips it (the zeros would not match anyway; the
+        // point is that it is not read).
+        let (m, _) = core
+            .find_in_scripts("hp", CI, &BTreeMap::new(), 10)
+            .unwrap();
+        assert_eq!(m.len(), 1);
     }
 }

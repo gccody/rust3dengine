@@ -385,6 +385,33 @@ fn stale_overrides_are_skipped_with_a_warning() {
 }
 
 #[test]
+fn applying_never_writes_the_root_name() {
+    let (assets, mut cache) = setup();
+    let path = write_lamp(&assets, &mut cache);
+    let mut w = World::new();
+    let a = cache.instantiate(&mut w, &path, None, None, true).unwrap();
+    let b = cache.instantiate(&mut w, &path, None, None, true).unwrap();
+    w.insert(a, Name("Lamp (2)".into())).unwrap();
+    w.get_mut::<MeshRenderer>(a).unwrap().material.base_color = Vec4::new(0.0, 0.0, 1.0, 1.0);
+    let bulb = member(&w, a, "2");
+    w.insert(bulb, Name("Big Bulb".into())).unwrap();
+    cache.sync_instance(&mut w, a).unwrap();
+    let applied = cache
+        .apply_to_prefab(&mut w, a, &OverrideFilter::all())
+        .unwrap();
+    // The color and the child's name are applied, the root name is not.
+    assert_eq!(applied.applied, 2);
+    assets.write(&applied.path, &applied.text);
+    cache.finish_apply(&mut w, a, &applied).unwrap();
+    assert_eq!(w.name(b), "Lamp");
+    assert_eq!(w.name(member(&w, b, "2")), "Big Bulb");
+    assert_eq!(color(&w, b), Vec4::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(w.name(a), "Lamp (2)");
+    cache.sync_instance(&mut w, a).unwrap();
+    assert!(inst_of(&w, a).overrides["1"].set.contains_key("name"));
+}
+
+#[test]
 fn apply_and_revert_per_component() {
     let (assets, mut cache) = setup();
     let path = write_lamp(&assets, &mut cache);

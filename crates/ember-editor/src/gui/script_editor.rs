@@ -8,6 +8,7 @@
 //! loses work: files changed on disk reload automatically when there are no
 //! local edits and raise a conflict banner when there are.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -70,9 +71,12 @@ pub fn highlight(
         {
             return;
         }
-        // Split around find marks.
+        // Split around find marks (sorted and disjoint): only the marks
+        // overlapping `from..to` are visited, so highlighting stays linear
+        // in tokens + matches.
         let mut cur = from;
-        for &(ms, me) in marks {
+        let first = marks.partition_point(|&(_, me)| me <= from);
+        for &(ms, me) in marks[first..].iter().take_while(|&&(ms, _)| ms < to) {
             let (s, e) = (ms.max(cur), me.min(to));
             if s >= e || !source.is_char_boundary(s) || !source.is_char_boundary(e) {
                 continue;
@@ -516,7 +520,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if has_focus && ctrl_s {
         do_save = true;
     }
-    let doc = ui.scripts.get_mut(path).expect("document loaded");
+    // This document, and the others' text (unsaved buffers stand in for
+    // their files when completion resolves an `import`).
+    let mut this = None;
+    let mut others: Vec<(&str, &str)> = Vec::new();
+    for (p, d) in ui.scripts.iter_mut() {
+        if p == path {
+            this = Some(d);
+        } else {
+            others.push((p.as_str(), d.text.as_str()));
+        }
+    }
+    let doc = this.expect("document loaded");
     let cursor_state = egui::TextEdit::load_state(u.ctx(), editor_id)
         .and_then(|s| s.cursor.char_range())
         .map(|r| {
@@ -540,7 +555,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     {
         doc.find = None;
     }
-    let bar = find_bar(u, doc, cursor_state.map_or(0, |c| c.2));
+    let bar = find_bar(u, doc, editor_id, cursor_state.map_or(0, |c| c.2));
     if let Some(msg) = bar.message {
         status_after = Some(msg);
     }
@@ -807,8 +822,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             last.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
                         let items = if word_char || force_complete {
                             let text = &doc.text;
+                            let cache = &mut doc.member_probe;
                             super::completion::complete_typed(text, cur, force_complete, |at| {
-                                core.script_members_at(path, text, at).ok().flatten()
+                                // Parsing and checking runs once per dot,
+                                // not on every letter of the member name.
+                                cache.get(text, at, cur, || {
+                                    let overrides: HashMap<String, String> = others
+                                        .iter()
+                                        .map(|&(p, t)| (p.to_string(), t.to_string()))
+                                        .collect();
+                                    core.script_members_at(path, text, at, &overrides)
+                                        .ok()
+                                        .flatten()
+                                })
                             })
                         } else {
                             Vec::new()
@@ -983,11 +1009,24 @@ pub fn editor_id(path: &str) -> egui::Id {
     egui::Id::unique(("script_editor", path))
 }
 
+/// Widget ids of the find and replace fields of the script whose editor
+/// is `editor`.
+fn find_field_ids(editor: egui::Id) -> [egui::Id; 2] {
+    [editor.with("find_field"), editor.with("replace_field")]
+}
+
+/// Is `focused` (a widget id) part of the script editor of `path`: the code
+/// editor or its find and replace fields?
+pub fn owns_focus(path: &str, focused: egui::Id) -> bool {
+    let editor = editor_id(path);
+    focused == editor || find_field_ids(editor).contains(&focused)
+}
+
 /// What the find bar produced this frame.
 #[derive(Debug, Default)]
 struct FindBarOutcome {
     /// Matches to highlight.
-    marks: Vec<(usize, usize)>,
+    marks: Arc<[(usize, usize)]>,
     /// The current match.
     current: Option<(usize, usize)>,
     /// Status bar message (e.g. after Replace All).
@@ -995,15 +1034,14 @@ struct FindBarOutcome {
 }
 
 /// Draws the find & replace bar of `doc` and applies what the user did
-/// (moving between matches, replacing). `cursor` is the editor's cursor
-/// (byte offset).
-fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, cursor: usize) -> FindBarOutcome {
+/// (moving between matches, replacing). `editor` is the code editor's
+/// widget id, `cursor` its cursor (byte offset).
+fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) -> FindBarOutcome {
     let focus = std::mem::take(&mut doc.focus_find);
     let Some(st) = doc.find.as_mut() else {
         return FindBarOutcome::default();
     };
-    let field_id = u.make_persistent_id("find_field");
-    let replace_id = u.make_persistent_id("replace_field");
+    let [field_id, replace_id] = find_field_ids(editor);
     // Tab / Shift+Tab switch between the find and replace fields (instead
     // of walking through the toggle buttons).
     let tab_to = u.memory(|m| m.focused()).and_then(|f| match () {
@@ -1026,8 +1064,8 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, cursor: usize) -> FindBarOutcome {
     let mut replace_every = false;
     let mut close = false;
     let before = st.clone();
-    let marks = st.matches(&doc.text);
-    if st.current.is_some_and(|c| !marks.contains(&c)) {
+    let marks = doc.find_matches.get(st, &doc.text);
+    if st.current.is_some_and(|c| marks.binary_search(&c).is_err()) {
         st.current = None;
     }
     let (enter, shift, esc, f3) = u.input(|i| {
@@ -1171,7 +1209,7 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, cursor: usize) -> FindBarOutcome {
     if query_changed {
         let anchor = before.current.map_or(cursor, |(a, _)| a);
         st.current = None;
-        let marks = st.matches(&doc.text);
+        let marks = doc.find_matches.get(st, &doc.text);
         if let Some(m) = find::step(&marks, anchor, None, true) {
             st.current = Some(m);
             doc.select = Some(m);
@@ -1180,6 +1218,7 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, cursor: usize) -> FindBarOutcome {
     if replace_every {
         let (text, n) = find::replace_every(&doc.text, st);
         if n > 0 {
+            record_undo_point(u.ctx(), editor, &doc.text);
             doc.text = text;
             st.current = None;
             message = Some(format!(
@@ -1193,6 +1232,7 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, cursor: usize) -> FindBarOutcome {
             .and_then(|c| find::replace_current(&doc.text, st, c))
         {
             Some((text, next)) => {
+                record_undo_point(u.ctx(), editor, &doc.text);
                 doc.text = text;
                 st.current = next;
                 doc.select = next;
@@ -1201,17 +1241,43 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, cursor: usize) -> FindBarOutcome {
         }
     }
     if let Some(forward) = nav {
-        let marks = st.matches(&doc.text);
+        let marks = doc.find_matches.get(st, &doc.text);
         if let Some(m) = find::step(&marks, cursor, st.current, forward) {
             st.current = Some(m);
             doc.select = Some(m);
         }
     }
     FindBarOutcome {
-        marks: st.matches(&doc.text),
+        marks: doc.find_matches.get(st, &doc.text),
         current: st.current,
         message,
     }
+}
+
+/// Makes a programmatic edit (Replace / Replace All, made from the find
+/// bar while the code editor is not focused, so egui's undoer never sees
+/// it) one step of the editor's own Ctrl+Z history. Call it with the text
+/// *before* the edit: that state becomes an undo point (committing any
+/// typing still in flux). No point is pushed for the text after the edit:
+/// egui adds it itself once the editor shows the new text, and a point
+/// pushed here would carry a cursor the user then moves, making the first
+/// Ctrl+Z restore only the cursor.
+fn record_undo_point(ctx: &egui::Context, editor: egui::Id, before: &str) {
+    let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
+    let n = before.chars().count();
+    let cursor = state.cursor.char_range().map_or_else(
+        || CCursorRange::one(CCursor::new(n)),
+        |r| {
+            CCursorRange::two(
+                CCursor::new(r.secondary.index.0.min(n)),
+                CCursor::new(r.primary.index.0.min(n)),
+            )
+        },
+    );
+    let mut undoer = state.undoer();
+    undoer.add_undo(&(cursor, before.to_owned()));
+    state.set_undoer(undoer);
+    state.store(ctx, editor);
 }
 
 /// Tab title for a script ("player.spk ●" when dirty).
@@ -1350,6 +1416,25 @@ mod tests {
     }
 
     #[test]
+    fn many_marks_and_marks_spanning_tokens_are_all_drawn() {
+        // 20k matches: every one is marked exactly once, the text is kept,
+        // and a match spanning several tokens is split across them.
+        let src = "x = y\n".repeat(10_000);
+        let marks: Vec<(usize, usize)> = (0..10_000)
+            .flat_map(|i| [(i * 6, i * 6 + 1), (i * 6 + 2, i * 6 + 5)])
+            .collect();
+        let job = highlight(&src, FontId::monospace(13.0), &marks, None);
+        assert_eq!(job.text, src);
+        let marked: String = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background == MATCH_BG)
+            .map(|s| &src[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(marked, "x= y".repeat(10_000));
+    }
+
+    #[test]
     fn auto_indent_and_dedent() {
         let before = "fn f() {";
         let mut t = "fn f() {\n".to_string();
@@ -1431,5 +1516,80 @@ mod tests {
         assert!(ui.scripts["scripts/b.spk"].conflict);
         assert!(ui.scripts["scripts/b.spk"].text.contains("// mine"));
         assert_eq!(dirty_scripts(&ui), vec!["scripts/b.spk".to_string()]);
+    }
+
+    #[test]
+    fn find_bar_replacements_are_single_undo_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/a.spk";
+        let original = "var hp = 1\nfn f() {\n    hp = hp + 2\n}\n";
+        core.write_script(path, original, false).unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut frame = |events: Vec<egui::Event>, time: f64, ui: &mut UiState| {
+            ctx.memory_mut(|m| m.request_focus(editor_id(path)));
+            let input = egui::RawInput {
+                events,
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |root| show(root, &mut core, ui, path));
+            out.textures_delta.clear();
+        };
+        frame(vec![], 0.0, &mut ui);
+        frame(vec![], 0.1, &mut ui);
+        // Replace one, then Replace All, as the find bar does them.
+        let st = FindState {
+            query: "hp".into(),
+            replacement: "health".into(),
+            ..Default::default()
+        };
+        let doc = ui.scripts.get_mut(path).unwrap();
+        let (one, _) = find::replace_current(&doc.text, &st, (4, 6)).unwrap();
+        record_undo_point(&ctx, editor_id(path), &doc.text);
+        doc.text = one.clone();
+        frame(vec![], 0.2, &mut ui);
+        let doc = ui.scripts.get_mut(path).unwrap();
+        let (all, n) = find::replace_every(&doc.text, &st);
+        assert_eq!(n, 2);
+        record_undo_point(&ctx, editor_id(path), &doc.text);
+        doc.text = all.clone();
+        frame(vec![], 0.3, &mut ui);
+        let text = |ui: &UiState| ui.scripts[path].text.clone();
+        assert_eq!(
+            text(&ui),
+            "var health = 1\nfn f() {\n    health = health + 2\n}\n"
+        );
+        // Each Ctrl+Z undoes exactly one replacement; redo brings it back.
+        frame(
+            vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+            0.4,
+            &mut ui,
+        );
+        assert_eq!(text(&ui), one);
+        frame(
+            vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+            0.5,
+            &mut ui,
+        );
+        assert_eq!(text(&ui), original);
+        frame(
+            vec![key(
+                egui::Key::Z,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            )],
+            0.6,
+            &mut ui,
+        );
+        assert_eq!(text(&ui), one);
     }
 }

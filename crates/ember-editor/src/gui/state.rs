@@ -183,6 +183,9 @@ pub struct ScriptDoc {
     pub goto: Option<(usize, usize)>,
     /// Find & replace bar (None when hidden).
     pub find: Option<super::find::FindState>,
+    /// Matches of the find query, recomputed only when it or the text
+    /// changes.
+    pub find_matches: super::find::MatchCache,
     /// Open the find bar on the next frame (Ctrl+F / Ctrl+H).
     pub find_request: Option<super::find::FindRequest>,
     /// Move keyboard focus to the find field on the next frame.
@@ -191,6 +194,9 @@ pub struct ScriptDoc {
     pub select: Option<(usize, usize)>,
     /// Open completion list: candidates and the highlighted index.
     pub completion: Option<(Vec<super::completion::Item>, usize)>,
+    /// The last type-aware member probe, reused while the member name after
+    /// the same dot is typed.
+    pub member_probe: super::completion::ProbeCache,
     /// The user moved through the completion list with the arrow keys, so
     /// Enter accepts the highlighted item (otherwise Enter is a newline).
     pub completion_nav: bool,

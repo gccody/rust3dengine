@@ -474,6 +474,21 @@ mod tests {
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0].message, "entity #3: boom");
         assert!(rows(&lines, &st.expanded).len() == 5);
+        // A group that repeats moves to the bottom, where new output is.
+        st.collapse = true;
+        let mut log = log.to_vec();
+        log.push(entry(
+            6,
+            LogLevel::Error,
+            "scripts/e.spk",
+            "entity #9: boom",
+        ));
+        let lines = console_lines(&st, &log);
+        let order: Vec<(&str, usize)> = lines
+            .iter()
+            .map(|g| (g.message.as_str(), g.count))
+            .collect();
+        assert_eq!(order, vec![("hello", 2), ("boom", 4)]);
     }
 
     #[test]
