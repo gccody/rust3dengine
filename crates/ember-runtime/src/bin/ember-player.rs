@@ -552,6 +552,8 @@ impl ApplicationHandler for Player {
                     input.set_mouse_position(p);
                 }
             }
+            // Re-entering elsewhere must not count as a jump of the cursor.
+            WindowEvent::CursorLeft { .. } => input.forget_mouse_position(),
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(b) = map_mouse_button(button) {
                     match state {

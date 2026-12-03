@@ -115,6 +115,9 @@ fn forward_game_input(
             } else {
                 input.set_mouse_position(pos);
             }
+        } else {
+            // The pointer left the window: re-entering elsewhere is not motion.
+            input.forget_mouse_position();
         }
     });
 }

@@ -52,6 +52,18 @@ fn sandbox_scene_passes_api_test() {
     )
     .unwrap();
     sim.configure_audio(&manifest.audio);
+    // The API test is switched off in the scene so newcomers pressing Play
+    // see the sandbox without test output; the test switches it on.
+    let api = sim
+        .state
+        .world
+        .find_by_name("API Test")
+        .expect("API Test entity");
+    assert!(
+        !sim.state.world.is_active(api),
+        "the API test must be inactive in the shipped scene"
+    );
+    sim.state.world.set_active(api, true).unwrap();
     sim.start();
     sim.step_frames(150, 1.0 / 60.0);
 
@@ -70,11 +82,6 @@ fn sandbox_scene_passes_api_test() {
         prints.join("\n")
     );
 
-    let api = sim
-        .state
-        .world
-        .find_by_name("API Test")
-        .expect("API Test entity");
     let export = |name: &str| sim.state.script_export(api, name);
     assert_eq!(
         export("completed"),
@@ -102,6 +109,52 @@ fn sandbox_scene_passes_api_test() {
     assert!(
         !sim.state.ui.is_empty(),
         "the API test draws a HUD every frame"
+    );
+}
+
+/// Pressing Play in the sandbox shows the scene, not the API test: no test
+/// output in the console, no test HUD, no errors.
+#[test]
+fn sandbox_plays_without_test_output() {
+    let dir = sandbox_dir();
+    let manifest = ProjectManifest::load(&dir).unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(&dir));
+    let mut sim = Simulation::from_scene_path(
+        &manifest.startup_scene,
+        assets,
+        Audio::silent(),
+        &manifest.simulation,
+    )
+    .unwrap();
+    sim.configure_audio(&manifest.audio);
+    sim.start();
+    sim.step_frames(90, 1.0 / 60.0);
+    let log: Vec<String> = sim
+        .state
+        .log
+        .entries()
+        .map(|e| format!("[{}] {:?} {}", e.source, e.level, e.message))
+        .collect();
+    assert!(
+        !log.iter().any(|l| l.contains("api_test") || l.contains("FAIL")),
+        "{log:#?}"
+    );
+    assert!(
+        !sim
+            .state
+            .log
+            .entries()
+            .any(|e| e.level == LogLevel::Error),
+        "{log:#?}"
+    );
+    let api = sim.state.world.find_by_name("API Test").unwrap();
+    assert!(
+        !matches!(sim.state.script_export(api, "checks"), Some(Value::Int(n)) if n > 0),
+        "the API test did not run"
+    );
+    assert!(
+        sim.state.world.find_by_name("Probe Button").is_none(),
+        "the API test's UI probe is not on screen"
     );
 }
 
