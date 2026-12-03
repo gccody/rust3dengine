@@ -80,6 +80,17 @@ pub enum Dialog {
     },
     /// Export a standalone build.
     Export(Box<super::export_dialog::ExportDialog>),
+    /// Import files from outside the project (File → Import, dropped files).
+    Import(Box<super::import_dialog::ImportDialog>),
+    /// Edit a model's import settings.
+    ImportSettings(Box<super::import_dialog::ImportSettingsDialog>),
+    /// Create a material asset.
+    NewMaterial {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Material name (the file name is derived from it).
+        name: String,
+    },
     /// Save an entity subtree as a prefab.
     CreatePrefab(EntityId, String),
     /// Ask before discarding unsaved scene changes.
@@ -268,6 +279,8 @@ pub struct Prefs {
     /// saving would destroy it, so nothing is saved this session.
     #[serde(skip)]
     pub save_blocked: bool,
+    /// Light intensities are typed in lux / candela instead of Ember units.
+    pub physical_light_units: bool,
 }
 
 impl Default for Prefs {
@@ -289,6 +302,7 @@ impl Default for Prefs {
             keymap: Default::default(),
             external_editor: Default::default(),
             save_blocked: false,
+            physical_light_units: false,
         }
     }
 }
@@ -504,6 +518,10 @@ pub struct UiState {
     pub keymap_edit: super::keymap_ui::KeymapEditState,
     /// The documentation viewer window, when open.
     pub doc_viewer: Option<super::doc_viewer::DocViewer>,
+    /// Rendered previews of materials, models and skies (thumbnails, material inspector).
+    pub previews: super::previews::Previews,
+    /// The material asset the inspector shows instead of the entity selection.
+    pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
 }
 
 /// Console filters.
@@ -645,6 +663,8 @@ impl Default for UiState {
             keymap: Default::default(),
             keymap_edit: Default::default(),
             doc_viewer: None,
+            previews: Default::default(),
+            material_asset: None,
         }
     }
 }

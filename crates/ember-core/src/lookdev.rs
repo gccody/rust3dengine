@@ -17,6 +17,44 @@ use crate::components::Material;
 /// Default color temperature of lights in Kelvin (close to white).
 pub const DEFAULT_TEMPERATURE: f32 = 6500.0;
 
+/// Camera EV100 that a scene exposure of 0 EV stands for: a sunny day ("sunny 16").
+///
+/// Ember's light units are physical units scaled to this reference, so scenes keep small,
+/// readable numbers (a sun of 3) while every value has a physical meaning: at exposure 0 the
+/// renderer applies the photographic exposure `1 / (1.2 × 2^15)` to physical lux and candela,
+/// which is the same as applying exposure 1 to Ember units of [`PHYSICAL_PER_UNIT`] lux or
+/// candela each.
+pub const REFERENCE_EV100: f32 = 15.0;
+
+/// Lux (directional lights: illuminance) or candela (point and spot lights: luminous
+/// intensity) per unit of Ember light intensity: `1.2 × 2^15`. The default sun of 3 units is
+/// about 118,000 lux, a bright summer sun.
+pub const PHYSICAL_PER_UNIT: f32 = 39_321.6;
+
+/// Largest exposure magnitude in stops accepted for scenes and scripts.
+pub const MAX_EXPOSURE_EV: f32 = 16.0;
+
+/// The physical value (lux or candela) of an Ember light intensity.
+pub fn physical_from_intensity(intensity: f32) -> f32 {
+    intensity * PHYSICAL_PER_UNIT
+}
+
+/// The Ember light intensity of a physical value (lux or candela).
+pub fn intensity_from_physical(physical: f32) -> f32 {
+    physical / PHYSICAL_PER_UNIT
+}
+
+/// The camera EV100 a scene exposure (in stops, brighter when positive) corresponds to:
+/// exposure 0 is EV100 15, +8 (an interior) is EV100 7.
+pub fn ev100_of_exposure(exposure_ev: f32) -> f32 {
+    REFERENCE_EV100 - exposure_ev
+}
+
+/// The scene exposure (stops) of a camera EV100.
+pub fn exposure_of_ev100(ev100: f32) -> f32 {
+    REFERENCE_EV100 - ev100
+}
+
 /// Cone-shaped light shining along the entity's forward (-Z) axis.
 ///
 /// `intensity` is a luminous intensity (like [`crate::PointLight`]): the illuminance at
@@ -296,6 +334,111 @@ impl Default for AutoExposureSettings {
     }
 }
 
+/// Per-parameter overrides layered on top of a mesh renderer's material, whichever it is (a
+/// `.material.ron` asset, a glTF model's own material or the inline one).
+///
+/// Artists tweak one value of an extracted or imported material (a little more roughness,
+/// a stronger glow) without replacing it, so its textures stay. Each `Some` field replaces
+/// that parameter of the base material; texture factors keep multiplying their textures as
+/// in glTF (a roughness override of 0.8 with a roughness map scales the map). Every field
+/// defaults to `None`, so scenes written before overrides existed load unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaterialOverrides {
+    /// Metalness factor in `[0, 1]`.
+    pub metallic: Option<f32>,
+    /// Perceptual roughness factor in `[0, 1]`.
+    pub roughness: Option<f32>,
+    /// Linear emissive color.
+    pub emissive: Option<Vec3>,
+    /// Emissive multiplier (HDR).
+    pub emissive_strength: Option<f32>,
+    /// Normal map strength.
+    pub normal_scale: Option<f32>,
+    /// Occlusion texture strength (0–1).
+    pub occlusion_strength: Option<f32>,
+    /// Material-wide UV tiling, offset and rotation.
+    pub uv_transform: Option<UvTransform>,
+}
+
+impl MaterialOverrides {
+    /// Whether no parameter is overridden.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Number of overridden parameters.
+    pub fn count(&self) -> usize {
+        [
+            self.metallic.is_some(),
+            self.roughness.is_some(),
+            self.emissive.is_some(),
+            self.emissive_strength.is_some(),
+            self.normal_scale.is_some(),
+            self.occlusion_strength.is_some(),
+            self.uv_transform.is_some(),
+        ]
+        .into_iter()
+        .filter(|x| *x)
+        .count()
+    }
+
+    /// Replaces the overridden parameters of `m` (textures are kept). Non-finite values are
+    /// ignored and factors are clamped to their valid ranges.
+    pub fn apply(&self, m: &mut Material) {
+        let unit = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0));
+        let positive = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.max(0.0));
+        if let Some(v) = unit(self.metallic) {
+            m.metallic = v;
+        }
+        if let Some(v) = unit(self.roughness) {
+            m.roughness = v;
+        }
+        if let Some(v) = self.emissive.filter(|e| e.is_finite()) {
+            m.emissive = v.max(Vec3::ZERO);
+        }
+        if let Some(v) = positive(self.emissive_strength) {
+            m.emissive_strength = v;
+        }
+        if let Some(v) = self.normal_scale.filter(|x| x.is_finite()) {
+            m.normal_scale = v;
+        }
+        if let Some(v) = unit(self.occlusion_strength) {
+            m.occlusion_strength = v;
+        }
+        if let Some(t) = self
+            .uv_transform
+            .filter(|t| t.scale.is_finite() && t.offset.is_finite() && t.rotation.is_finite())
+        {
+            m.uv_transform = t;
+        }
+    }
+}
+
+/// The material an entity renders with when its base material is not its inline one (a
+/// material asset or a glTF model's own material): the base with `overrides` applied, then
+/// tinted by the inline material (`base_color` multiplies, `emissive × emissive_strength` is
+/// added, a non-opaque `alpha_mode` replaces the base's so a model can be faded out).
+///
+/// The emissive result is premultiplied (`emissive_strength` 1) so the inline emissive is
+/// never scaled by the base's strength. The runtime renders exactly this, and the editor
+/// shows it as the effective values.
+pub fn layer_material(
+    base: &Material,
+    inline: &Material,
+    overrides: &MaterialOverrides,
+) -> Material {
+    let mut m = base.clone();
+    overrides.apply(&mut m);
+    m.base_color *= inline.base_color;
+    m.emissive = m.emissive * m.emissive_strength + inline.emissive * inline.emissive_strength;
+    m.emissive_strength = 1.0;
+    if inline.alpha_mode != crate::components::AlphaMode::Opaque {
+        m.alpha_mode = inline.alpha_mode;
+    }
+    m
+}
+
 /// File suffix of material assets.
 pub const MATERIAL_EXTENSION: &str = ".material.ron";
 /// Largest material asset accepted (bytes).
@@ -400,6 +543,114 @@ mod tests {
         let m = rot.matrix();
         assert!((m[0][1] - 1.0).abs() < 1e-6 && (m[1][0] + 1.0).abs() < 1e-6);
         assert_eq!(TextureTransforms::default().slots(), [id; 5]);
+    }
+
+    #[test]
+    fn overrides_replace_parameters_and_keep_textures() {
+        let base = Material {
+            roughness: 0.9,
+            metallic: 1.0,
+            base_color_texture: Some("t/albedo.png".into()),
+            metallic_roughness_texture: Some("t/mr.png".into()),
+            emissive: Vec3::new(1.0, 0.5, 0.0),
+            emissive_strength: 2.0,
+            ..Material::default()
+        };
+        let o = MaterialOverrides {
+            roughness: Some(0.25),
+            emissive_strength: Some(5.0),
+            uv_transform: Some(UvTransform {
+                scale: Vec2::splat(4.0),
+                ..UvTransform::default()
+            }),
+            ..MaterialOverrides::default()
+        };
+        assert_eq!(o.count(), 3);
+        let mut m = base.clone();
+        o.apply(&mut m);
+        assert_eq!(m.roughness, 0.25);
+        assert_eq!(m.metallic, 1.0, "not overridden");
+        assert_eq!(m.emissive_strength, 5.0);
+        assert_eq!(m.uv_transform.scale, Vec2::splat(4.0));
+        assert_eq!(
+            m.base_color_texture, base.base_color_texture,
+            "textures kept"
+        );
+        assert_eq!(
+            m.metallic_roughness_texture,
+            base.metallic_roughness_texture
+        );
+        // Bad values are ignored or clamped.
+        let bad = MaterialOverrides {
+            roughness: Some(f32::NAN),
+            metallic: Some(7.0),
+            emissive: Some(Vec3::splat(f32::INFINITY)),
+            emissive_strength: Some(-1.0),
+            ..MaterialOverrides::default()
+        };
+        let mut m = base.clone();
+        bad.apply(&mut m);
+        assert_eq!(m.roughness, 0.9);
+        assert_eq!(m.metallic, 1.0);
+        assert_eq!(m.emissive, base.emissive);
+        assert_eq!(m.emissive_strength, 0.0);
+        assert!(MaterialOverrides::default().is_empty());
+        // Old documents without the field and partial ones load.
+        let o: MaterialOverrides = ron::from_str("(roughness: Some(0.5))").unwrap();
+        assert_eq!(o.roughness, Some(0.5));
+        assert_eq!(o.metallic, None);
+    }
+
+    #[test]
+    fn layering_overrides_then_tints() {
+        let base = Material {
+            base_color: glam::Vec4::new(0.5, 0.5, 0.5, 1.0),
+            emissive: Vec3::new(1.0, 0.0, 0.0),
+            emissive_strength: 3.0,
+            roughness: 0.8,
+            normal_texture: Some("n.png".into()),
+            ..Material::default()
+        };
+        let inline = Material {
+            base_color: glam::Vec4::new(1.0, 0.5, 1.0, 1.0),
+            emissive: Vec3::new(0.0, 1.0, 0.0),
+            emissive_strength: 2.0,
+            alpha_mode: crate::components::AlphaMode::Blend,
+            roughness: 0.1, // ignored: only tint fields apply
+            ..Material::default()
+        };
+        let o = MaterialOverrides {
+            emissive_strength: Some(1.0),
+            ..MaterialOverrides::default()
+        };
+        let m = layer_material(&base, &inline, &o);
+        assert_eq!(m.base_color, glam::Vec4::new(0.5, 0.25, 0.5, 1.0));
+        assert_eq!(
+            m.emissive,
+            Vec3::new(1.0, 2.0, 0.0),
+            "override, then inline added"
+        );
+        assert_eq!(m.emissive_strength, 1.0);
+        assert_eq!(m.roughness, 0.8);
+        assert_eq!(m.alpha_mode, crate::components::AlphaMode::Blend);
+        assert_eq!(m.normal_texture.as_deref(), Some("n.png"));
+    }
+
+    #[test]
+    fn light_units_match_the_photographic_exposure() {
+        // Exposure 0 EV (Ember units, multiplier 1) must equal physical units at EV100 15
+        // with the standard saturation-based exposure 1 / (1.2 * 2^EV100).
+        let photographic = 1.0 / (1.2 * 2f32.powf(REFERENCE_EV100));
+        let lux = 100_000.0;
+        let ember = intensity_from_physical(lux);
+        assert!((ember - lux * photographic).abs() < 1e-5, "{ember}");
+        assert!((physical_from_intensity(ember) - lux).abs() < 0.1);
+        // The default sun is a bright summer sun.
+        let sun = physical_from_intensity(crate::DirectionalLight::default().intensity);
+        assert!((100_000.0..130_000.0).contains(&sun), "{sun}");
+        assert_eq!(ev100_of_exposure(0.0), 15.0);
+        assert_eq!(ev100_of_exposure(8.0), 7.0);
+        assert_eq!(exposure_of_ev100(ev100_of_exposure(-2.5)), -2.5);
     }
 
     #[test]

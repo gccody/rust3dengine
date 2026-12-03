@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::field_hints::{self, FieldHint};
 use super::icons;
 use super::theme::{PALETTE, ROW_HEIGHT};
-use super::widgets;
+use super::widgets::{self, ColorSpace};
 
 /// What a reference field may need from the rest of the editor.
 #[derive(Debug)]
@@ -443,7 +443,7 @@ pub fn edit_value(
                     || lower.contains("colour")
                     || lower.contains("emissive")
                 {
-                    widgets::color3_row(ui, &label, &mut vec)
+                    widgets::color3_row_in(ui, &label, &mut vec, ColorSpace::of_field(path))
                 } else {
                     widgets::vec3_row(ui, &label, &mut vec, 0.01)
                 };
@@ -457,7 +457,7 @@ pub fn edit_value(
                     || lower.contains("colour")
                     || lower.contains("tint")
                 {
-                    widgets::color4_row(ui, &label, &mut c)
+                    widgets::color4_row_in(ui, &label, &mut c, ColorSpace::of_field(path))
                 } else {
                     widgets::row(ui, &label, |ui| {
                         let mut arr = c.to_array();
@@ -616,6 +616,14 @@ fn edit_hinted(
                     set_f32s(v, &vec.to_array());
                     changed = true;
                 }
+            }
+            Some(changed)
+        }
+        (FieldHint::LightIntensity(quantity), Value::Number(n)) => {
+            let mut x = n.as_f64().unwrap_or(0.0) as f32;
+            let changed = super::light_units::intensity_row(ui, quantity, &mut x);
+            if changed && x.is_finite() {
+                *v = Value::from(f64::from(x));
             }
             Some(changed)
         }

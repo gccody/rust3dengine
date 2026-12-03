@@ -298,7 +298,7 @@ pub fn apply_style(style: &mut egui::Style) {
 
 /// Linear `[r, g, b]` in 0..1 to an sRGB egui colour.
 pub fn linear_rgb(c: [f32; 3]) -> Color32 {
-    let to = |x: f32| (x.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    let to = egui::ecolor::gamma_u8_from_linear_f32;
     Color32::from_rgb(to(c[0]), to(c[1]), to(c[2]))
 }
 

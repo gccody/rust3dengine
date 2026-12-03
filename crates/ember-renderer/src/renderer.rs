@@ -66,6 +66,10 @@ pub struct ImportedNode {
     pub scale: Vec3,
     /// Meshes drawn at this node with their materials (one entry per glTF primitive).
     pub primitives: Vec<(MeshHandle, MaterialParams)>,
+    /// The glTF material index of each entry of [`Self::primitives`] (`None`: the glTF
+    /// default material), so callers can tell which primitives of different nodes share a
+    /// material (e.g. the levels of a LOD group).
+    pub primitive_materials: Vec<Option<usize>>,
     /// Index into [`ImportedModel::skins`] when the node's mesh is skinned (with a valid
     /// skin).
     pub skin: Option<usize>,
@@ -930,18 +934,20 @@ impl Renderer {
             .map(|m| to_params(m, &model.textures))
             .collect();
         let mut mesh_primitives: Vec<Vec<(MeshHandle, MaterialParams)>> = Vec::new();
+        let mut mesh_materials: Vec<Vec<Option<usize>>> = Vec::new();
         for primitives in &scene.meshes {
             let mut list = Vec::new();
+            let mut indices = Vec::new();
             for p in primitives {
                 let handle = self.try_create_mesh(ctx, &p.mesh)?;
                 model.meshes.push(handle);
-                let material = p
-                    .material
-                    .and_then(|i| materials.get(i).copied())
-                    .unwrap_or(default_material);
+                let index = p.material.filter(|i| *i < materials.len());
+                let material = index.map_or(default_material, |i| materials[i]);
                 list.push((handle, material));
+                indices.push(index);
             }
             mesh_primitives.push(list);
+            mesh_materials.push(indices);
         }
         model.nodes = scene
             .nodes
@@ -955,6 +961,10 @@ impl Renderer {
                 primitives: n
                     .mesh
                     .and_then(|m| mesh_primitives.get(m).cloned())
+                    .unwrap_or_default(),
+                primitive_materials: n
+                    .mesh
+                    .and_then(|m| mesh_materials.get(m).cloned())
                     .unwrap_or_default(),
                 skin: n.skin,
                 weights: n.weights.clone(),
@@ -1480,6 +1490,7 @@ mod tests {
             rotation: Quat::IDENTITY,
             scale: Vec3::ONE,
             primitives: vec![],
+            primitive_materials: vec![],
             skin: None,
             weights: vec![],
         };
@@ -1521,6 +1532,7 @@ mod tests {
                     rotation: Quat::IDENTITY,
                     scale: Vec3::ONE,
                     primitives: vec![],
+                    primitive_materials: vec![],
                     skin: None,
                     weights: vec![],
                 })

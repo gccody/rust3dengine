@@ -274,7 +274,9 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             commands::menu_item(m, Command::CloseTab, core, ui);
             m.separator();
             commands::menu_item(m, Command::NewScript, core, ui);
+            commands::menu_item(m, Command::NewMaterial, core, ui);
             m.separator();
+            commands::menu_item(m, Command::Import, core, ui);
             commands::menu_item(m, Command::Export, core, ui);
             m.separator();
             commands::menu_item(m, Command::Preferences, core, ui);

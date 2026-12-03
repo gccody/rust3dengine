@@ -21,6 +21,7 @@ pub mod focus;
 mod harness;
 pub mod hierarchy;
 pub mod icons;
+pub mod import_dialog;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;
@@ -30,9 +31,12 @@ pub mod keymap_ui;
 pub mod launcher;
 pub mod layout;
 pub mod level_tools;
+pub mod light_units;
+pub mod material_ui;
 pub mod nav_tools;
 pub mod palette;
 pub mod prefab_ui;
+pub mod previews;
 pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
@@ -84,11 +88,18 @@ struct Gpu {
     egui_state: egui_winit::State,
     scene: SceneRenderer,
     viewport: Option<ViewportTarget>,
+    /// Offscreen renderer of material and model previews (created on first use, see
+    /// `previews`).
+    previews: Option<SceneRenderer>,
+    /// Offscreen renderer of HDRI previews: its own, so material and model previews (which
+    /// use the procedural sky) never make it filter an HDRI's lighting again.
+    hdri_previews: Option<SceneRenderer>,
 }
 
 struct GuiCapture<'a> {
     ctx: &'a GpuContext,
     scene: &'a mut SceneRenderer,
+    previews: &'a mut Option<SceneRenderer>,
 }
 
 impl FrameCapture for GuiCapture<'_> {
@@ -111,6 +122,14 @@ impl FrameCapture for GuiCapture<'_> {
         view: ember_runtime::renderer::DebugView,
     ) -> Result<Vec<u8>, String> {
         capture_view_with(self.ctx, self.scene, core, width, height, camera, view)
+    }
+
+    fn preview(
+        &mut self,
+        core: &EditorCore,
+        job: &crate::asset_preview::PreviewJob,
+    ) -> Result<Vec<u8>, String> {
+        crate::host::preview_with(self.ctx, self.previews, core, job)
     }
 }
 
@@ -136,6 +155,8 @@ struct App {
     focused: bool,
     /// Gamepads for play mode (opened on first play).
     gamepads: Option<ember_runtime::gamepad::GamepadBackend>,
+    /// Files dropped onto the window since the last frame (see `import_dialog`).
+    dropped: Vec<PathBuf>,
 }
 
 // ---------------------------------------------------------------- persistence
@@ -360,64 +381,6 @@ fn save_session(core: &EditorCore, ui: &UiState) {
     }
 }
 
-/// Copies an external file into the project (keeping its name, adding a
-/// number on collision). Returns the new project-relative path.
-pub fn import_external_file(core: &EditorCore, src: &Path, dir: &str) -> Result<String, String> {
-    let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a file", src.display()));
-    }
-    if meta.len() > 2 * 1024 * 1024 * 1024 {
-        return Err("file is larger than 2 GB".into());
-    }
-    let name = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("file name is not valid UTF-8")?;
-    if name.starts_with('.') {
-        return Err("hidden files cannot be imported".into());
-    }
-    let lower = name.to_lowercase();
-    let folder = if !dir.is_empty() {
-        dir.to_string()
-    } else if lower.ends_with(".spk") {
-        "scripts".into()
-    } else if lower.ends_with(".glb") || lower.ends_with(".gltf") {
-        "assets/models".into()
-    } else if [".png", ".jpg", ".jpeg"].iter().any(|e| lower.ends_with(e)) {
-        "assets/textures".into()
-    } else if lower.ends_with(".hdr") {
-        "assets/hdri".into()
-    } else if [".wav", ".ogg", ".mp3", ".flac"]
-        .iter()
-        .any(|e| lower.ends_with(e))
-    {
-        "assets/audio".into()
-    } else {
-        "assets".into()
-    };
-    let (stem, ext) = match name.split_once('.') {
-        Some((s, e)) => (s.to_string(), format!(".{e}")),
-        None => (name.to_string(), String::new()),
-    };
-    let mut rel = format!("{folder}/{name}");
-    let mut n = 2;
-    while core.project_dir.join(&rel).exists() {
-        rel = format!("{folder}/{stem} ({n}){ext}");
-        n += 1;
-        if n > 10_000 {
-            return Err("too many files with this name".into());
-        }
-    }
-    let rel = ember_runtime::core::assets::normalize_path(&rel).map_err(|e| e.to_string())?;
-    let dest = core.project_dir.join(&rel);
-    if let Some(d) = dest.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
-    Ok(rel)
-}
-
 // ---------------------------------------------------------------- GPU helpers
 
 fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
@@ -530,6 +493,8 @@ impl App {
             egui_renderer,
             egui_state,
             scene,
+            previews: None,
+            hdri_previews: None,
             viewport: None,
         });
         Ok(())
@@ -880,6 +845,29 @@ impl App {
         }
     }
 
+    /// Renders one queued asset preview (thumbnails, material inspector) per frame.
+    /// Hands queued previews to the decoding worker and draws at most one whose files
+    /// are decoded (only the GPU upload and the render happen on this thread).
+    fn render_preview(&mut self) {
+        let Some(gpu) = &mut self.gpu else { return };
+        self.ui.previews.dispatch(&self.core, &self.egui_ctx);
+        let Some((task, prepared)) = self.ui.previews.take_prepared() else {
+            return;
+        };
+        let slot = if task.job.kind == previews::PreviewKind::Hdri {
+            &mut gpu.hdri_previews
+        } else {
+            &mut gpu.previews
+        };
+        let result = prepared.and_then(|p| {
+            crate::host::render_prepared_with(&gpu.ctx, slot, &self.core, &task.job, p)
+        });
+        self.ui.previews.finish(&self.egui_ctx, task, result);
+        // The new texture reaches the screen with the next frame; keep going while
+        // previews are queued or decoding.
+        self.egui_ctx.request_repaint();
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         // Ages the cached scene-view UI layout (see `ui_tools::ViewLayout`).
@@ -928,6 +916,7 @@ impl App {
             let mut capture = self.gpu.as_mut().map(|g| GuiCapture {
                 ctx: &g.ctx,
                 scene: &mut g.scene,
+                previews: &mut g.previews,
             });
             pump_requests(
                 &mut self.core,
@@ -1003,6 +992,9 @@ impl App {
             return;
         }
         self.handle_actions();
+        let dropped = std::mem::take(&mut self.dropped);
+        import_dialog::import_dropped(&mut self.core, &mut self.ui, dropped);
+        self.render_preview();
         let title = self.title();
         let gpu = self.gpu.as_mut().expect("gpu initialized");
         gpu.window.set_title(&title);
@@ -1287,20 +1279,13 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => self.request_close(event_loop),
             WindowEvent::Resized(size) => gpu.surface.resize(&gpu.ctx, size.width, size.height),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
+            // Files dropped together arrive as one event each; they are imported together
+            // on the next frame (one dialog for several models).
             WindowEvent::DroppedFile(path) => {
-                let dir = self.ui.assets.dir.clone();
-                match import_external_file(&self.core, &path, &dir) {
-                    Ok(rel) => {
-                        self.ui
-                            .toast(ember_runtime::LogLevel::Info, format!("Imported {rel}"));
-                        assets::refresh(&self.core, &mut self.ui, true);
-                        self.ui.assets.selected = Some(rel);
-                        self.ui.focus_tab(state::Tab::Assets);
-                    }
-                    Err(e) => self
-                        .ui
-                        .error(format!("Cannot import {}: {e}", path.display())),
+                if self.dropped.len() < crate::core::MAX_IMPORT_FILES {
+                    self.dropped.push(path);
                 }
+                gpu.window.request_redraw();
             }
             WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
@@ -1364,6 +1349,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         warned_scene_disk: false,
         focused: true,
         gamepads: None,
+        dropped: Vec::new(),
     };
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     save_session(&app.core, &app.ui);
@@ -1483,28 +1469,6 @@ mod tests {
         assert!(!s.view.grid);
         assert!(s.layout.is_some());
         assert!(s.camera.is_some());
-    }
-
-    #[test]
-    fn external_import_picks_folder_and_avoids_collisions() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = EditorCore::open(dir.path(), true).unwrap();
-        let src_dir = tempfile::tempdir().unwrap();
-        let src = src_dir.path().join("Hit Sound.wav");
-        std::fs::write(&src, b"RIFF").unwrap();
-        let a = import_external_file(&core, &src, "").unwrap();
-        assert_eq!(a, "assets/audio/Hit Sound.wav");
-        let b = import_external_file(&core, &src, "").unwrap();
-        assert_eq!(b, "assets/audio/Hit Sound (2).wav");
-        let c = import_external_file(&core, &src, "sfx").unwrap();
-        assert_eq!(c, "sfx/Hit Sound.wav");
-        assert!(
-            import_external_file(&core, src_dir.path(), "").is_err(),
-            "directories are rejected"
-        );
-        let hidden = src_dir.path().join(".secret");
-        std::fs::write(&hidden, b"x").unwrap();
-        assert!(import_external_file(&core, &hidden, "").is_err());
     }
 
     #[test]

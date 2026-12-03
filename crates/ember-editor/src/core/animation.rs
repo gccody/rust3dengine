@@ -75,10 +75,61 @@ impl EditorCore {
             return Err(invalid(format!("entity {p} does not exist")));
         }
         let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        // Import settings: scale and up axis for the root, extracted materials for the
+        // primitives (a broken settings file is reported and ignored).
+        let settings = match self.model_import_settings(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                self.log.warn("editor", e.to_string());
+                Default::default()
+            }
+        };
+        let slots: Vec<Vec<Option<String>>> = if settings.materials.is_empty() {
+            Vec::new()
+        } else {
+            match self.model_materials(&path) {
+                Ok(info) => info
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        n.iter()
+                            .map(|m| m.and_then(|i| settings.materials.get(i).cloned().flatten()))
+                            .collect()
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
+        };
         self.edit(&format!("Import {name}"), |w, _| {
             let root = instantiate_model(w, &layout, &path, &name);
-            if let Some(t) = transform {
+            if settings.changes_transform() || transform.is_some() {
+                let base = transform
+                    .or_else(|| w.get::<Transform>(root).map(|t| *t))
+                    .unwrap_or_default();
+                let t = EditorCore::imported_root_transform(&settings, base);
                 w.insert(root, t).map_err(|e| invalid(e.to_string()))?;
+            }
+            if !slots.is_empty() {
+                // Only the new instance (descendants of its root).
+                let mut ids = Vec::new();
+                let mut stack = vec![root];
+                while let Some(e) = stack.pop() {
+                    ids.push(e);
+                    stack.extend(w.children(e));
+                }
+                ids.sort();
+                for id in ids {
+                    let Some(mut mr) = w.get_mut::<ember_runtime::core::MeshRenderer>(id) else {
+                        continue;
+                    };
+                    if let ember_runtime::core::MeshSource::Gltf { path: p, node } = &mr.mesh
+                        && *p == path
+                        && mr.material_slots.is_empty()
+                        && let Some(s) = slots.get(*node)
+                    {
+                        mr.material_slots = s.clone();
+                    }
+                }
             }
             if let Some(p) = parent {
                 w.set_parent(root, Some(p))

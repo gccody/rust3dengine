@@ -471,7 +471,7 @@ SETTINGS = """  settings: (
     gravity: (0.0, -18.0, 0.0),
     environment: (
       hdri: "assets/hdri/kloofendal_48d_partly_cloudy_puresky_1k.hdr",
-      exposure: 1.25,
+      exposure_ev: 0.3219,
       tonemapping: Aces,
       ibl_intensity: 0.45,
       show_skybox: false,

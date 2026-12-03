@@ -57,6 +57,25 @@ file.
   removed in another editor's launcher comes back when the first editor
   saves (the launcher itself now writes only the recent list).
 
+## Materials and import (r5)
+
+* Import copies glTF/GLB, images, HDRIs, audio and scripts; there is no
+  FBX/OBJ conversion, and the Import dialog uses its own file browser (no
+  native file dialog). Dropping a folder on the window opens the dialog on
+  it instead of importing it recursively.
+* Material slots address a node's primitives by index; a model whose
+  primitive order changes on re-export keeps the old assignment.
+* LOD levels use the slot of the finest level's primitive with the same
+  glTF material; a level with materials of its own (e.g. `lod_rock.glb`,
+  one material per level) keeps the model's materials, not the extracted
+  assets of those materials.
+* An HDRI preview is still filtered for image-based lighting on the UI
+  thread (a GPU pass, after the worker decoded the file); previewing many
+  different HDRIs in a row filters each one once.
+* Asset previews render with the procedural sky and a fixed key light; a
+  file changed outside the editor gets a new thumbnail on the next repaint
+  (within about a second of activity), not while the editor is idle.
+
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:
