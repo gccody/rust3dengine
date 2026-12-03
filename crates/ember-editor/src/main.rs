@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
-//! ember-editor new <dir> [--name <name>]
+//! ember-editor new <dir> [--name <name>] [--template empty|starter]
 //! ember-editor check [--project <dir>]
 //! ember-editor export [--project <dir>] --out <dir> [--player <path>]
 //! ```
@@ -20,6 +20,7 @@ use ember_editor::core::EditorCore;
 use ember_editor::gui::launcher::{is_project, run_launcher};
 use ember_editor::gui::run_gui;
 use ember_editor::host::run_headless;
+use ember_editor::templates::{ProjectTemplate, TemplateError, apply_template};
 use ember_runtime::core::project::create_project;
 use ember_runtime::display;
 use ember_runtime::export::default_player_binary;
@@ -29,7 +30,7 @@ Ember Editor
 
 usage:
   ember-editor [--project <dir>] [--new] [--headless] [--launcher] [--port <n>] [--no-auth] [--no-gpu]
-  ember-editor new <dir> [--name <name>]
+  ember-editor new <dir> [--name <name>] [--template empty|starter]
   ember-editor check [--project <dir>]
   ember-editor export [--project <dir>] --out <dir> [--player <path>]
 
@@ -42,6 +43,8 @@ options:
   --port <n>       RPC port on 127.0.0.1 (default: 0 = any free port)
   --no-auth        do not require the session token
   --no-gpu         headless: disable GPU screenshots
+  --template <t>   new: `empty` (default; camera, sun, floor, cube) or
+                   `starter` (a small finished game to learn from)
 ";
 
 #[derive(Debug, Default)]
@@ -52,6 +55,7 @@ struct Args {
     name: Option<String>,
     out: Option<PathBuf>,
     player: Option<PathBuf>,
+    template: Option<String>,
     port: u16,
     new: bool,
     headless: bool,
@@ -70,6 +74,7 @@ fn parse() -> Result<Args, String> {
             "--name" => a.name = Some(value("--name")?),
             "--out" | "-o" => a.out = Some(PathBuf::from(value("--out")?)),
             "--player" => a.player = Some(PathBuf::from(value("--player")?)),
+            "--template" => a.template = Some(value("--template")?),
             "--port" => {
                 let v = value("--port")?;
                 a.port = v.parse().map_err(|_| format!("invalid port `{v}`"))?;
@@ -104,8 +109,18 @@ fn run(a: Args) -> Result<(), String> {
                 .clone()
                 .or_else(|| dir.file_name().and_then(|n| n.to_str()).map(String::from))
                 .unwrap_or_else(|| "New Game".into());
+            let template = match &a.template {
+                Some(t) => ProjectTemplate::from_name(t)
+                    .ok_or_else(|| TemplateError::Unknown(t.clone()).to_string())?,
+                None => ProjectTemplate::Empty,
+            };
             create_project(&dir, &name).map_err(|e| e.to_string())?;
-            println!("created project `{name}` in {}", dir.display());
+            apply_template(&dir, template).map_err(|e| e.to_string())?;
+            println!(
+                "created project `{name}` ({}) in {}",
+                template.label(),
+                dir.display()
+            );
             Ok(())
         }
         Some("check") => {

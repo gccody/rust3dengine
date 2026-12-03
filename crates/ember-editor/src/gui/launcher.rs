@@ -10,12 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
-use ember_runtime::core::glam::{Quat, Vec3};
-use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest, create_project};
-use ember_runtime::core::{
-    BodyType, Camera, Collider, ColliderShape, Material, MeshRenderer, Primitive, RigidBody,
-    Script, Tags, Transform,
-};
+use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest};
 use ember_runtime::renderer::{GpuContext, WindowSurface, wgpu};
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
@@ -24,22 +19,11 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
-use super::commands::file_stem;
-use super::dialogs::SCRIPT_TEMPLATES;
 use super::icons;
 use super::state::Prefs;
 use super::theme::{self, PALETTE};
 use super::widgets;
-use crate::core::EditorCore;
-
-/// Project templates offered for new projects: (name, description).
-pub const TEMPLATES: &[(&str, &str)] = &[
-    ("Empty 3D", "A camera, a sun, a floor and a cube."),
-    (
-        "Starter game",
-        "A player you can move with WASD, a follow camera and coins to collect — a working game to learn from.",
-    ),
-];
+use crate::templates::{ProjectTemplate, create_from_template, folder_name};
 
 /// One entry of the folder browser.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,179 +70,6 @@ pub fn list_dirs(dir: &Path) -> Vec<DirEntry> {
     out
 }
 
-/// Creates a project named `name` in a new folder under `location` from a
-/// template. Returns the project folder.
-pub fn create_from_template(
-    location: &Path,
-    name: &str,
-    template: usize,
-) -> Result<PathBuf, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("enter a project name".into());
-    }
-    if name.len() > 120 {
-        return Err("the project name is too long".into());
-    }
-    let dir = location.join(file_stem(name));
-    if dir.exists()
-        && std::fs::read_dir(&dir)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(true)
-    {
-        return Err(format!("{} already exists and is not empty", dir.display()));
-    }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    create_project(&dir, name).map_err(|e| e.to_string())?;
-    if template == 1 {
-        starter_game(&dir)?;
-    }
-    Ok(dir)
-}
-
-/// Turns a fresh project into a small working game.
-fn starter_game(dir: &Path) -> Result<(), String> {
-    let mut core = EditorCore::open(dir, false).map_err(|e| e.to_string())?;
-    let script = |name: &str| {
-        SCRIPT_TEMPLATES
-            .iter()
-            .find(|t| t.0 == name)
-            .map(|t| t.2)
-            .unwrap_or_default()
-    };
-    core.write_script("scripts/player.spk", script("Player controller"), false)
-        .map_err(|e| e.to_string())?;
-    core.write_script("scripts/follow_camera.spk", script("Follow camera"), false)
-        .map_err(|e| e.to_string())?;
-    core.write_script("scripts/coin.spk", script("Collectible"), false)
-        .map_err(|e| e.to_string())?;
-    let r = core.edit("Starter game", |w, _| {
-        // The template's cube becomes the player.
-        let player = w
-            .find_by_name("Cube")
-            .unwrap_or_else(|| w.spawn_named("Player"));
-        let _ = w.insert(player, ember_runtime::core::Name("Player".into()));
-        let _ = w.insert(
-            player,
-            Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
-        );
-        let _ = w.insert(
-            player,
-            MeshRenderer::primitive(
-                Primitive::Capsule,
-                Material::color(Vec3::new(0.25, 0.55, 0.95)),
-            ),
-        );
-        let _ = w.insert(
-            player,
-            RigidBody {
-                lock_rotations: true,
-                ..RigidBody::default()
-            },
-        );
-        let _ = w.insert(
-            player,
-            Collider {
-                shape: ColliderShape::Capsule {
-                    half_height: 0.5,
-                    radius: 0.5,
-                },
-                ..Collider::default()
-            },
-        );
-        let _ = w.insert(player, Tags(vec!["player".into()]));
-        let _ = w.insert(
-            player,
-            Script {
-                path: "scripts/player.spk".into(),
-                ..Script::default()
-            },
-        );
-        if let Some(t) = w.get_mut::<Transform>(player).map(|t| *t) {
-            let mut t = t;
-            t.translation.y = 1.0;
-            let _ = w.insert(player, t);
-        }
-        // Follow camera.
-        let cams: Vec<_> = w
-            .entities()
-            .into_iter()
-            .filter(|&e| w.has::<Camera>(e))
-            .collect();
-        if let Some(&cam) = cams.first() {
-            let mut s = Script {
-                path: "scripts/follow_camera.spk".into(),
-                ..Script::default()
-            };
-            s.fields.insert(
-                "target".into(),
-                ember_runtime::core::FieldValue::Entity(player),
-            );
-            let _ = w.insert(cam, s);
-        }
-        // Coins in a ring.
-        for i in 0..6 {
-            let a = i as f32 / 6.0 * std::f32::consts::TAU;
-            let coin = w.spawn_named(format!("Coin {}", i + 1));
-            let mut t = Transform::from_translation(Vec3::new(a.cos() * 4.0, 0.8, a.sin() * 4.0));
-            t.scale = Vec3::new(0.6, 0.12, 0.6);
-            t.rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
-            let _ = w.insert(coin, t);
-            let mut m = Material::color(Vec3::new(1.0, 0.8, 0.2));
-            m.metallic = 1.0;
-            m.roughness = 0.3;
-            m.emissive = Vec3::new(1.0, 0.7, 0.1);
-            m.emissive_strength = 0.6;
-            let _ = w.insert(coin, MeshRenderer::primitive(Primitive::Cylinder, m));
-            let _ = w.insert(
-                coin,
-                Collider {
-                    shape: ColliderShape::Cylinder {
-                        half_height: 0.5,
-                        radius: 0.5,
-                    },
-                    is_sensor: true,
-                    ..Collider::default()
-                },
-            );
-            let _ = w.insert(
-                coin,
-                Script {
-                    path: "scripts/coin.spk".into(),
-                    ..Script::default()
-                },
-            );
-        }
-        // A few obstacles.
-        for (i, (x, z)) in [(2.5, -2.0), (-3.0, 1.5), (0.5, 3.5)]
-            .into_iter()
-            .enumerate()
-        {
-            let b = w.spawn_named(format!("Crate {}", i + 1));
-            let _ = w.insert(b, Transform::from_translation(Vec3::new(x, 0.5, z)));
-            let _ = w.insert(
-                b,
-                MeshRenderer::primitive(
-                    Primitive::Cube,
-                    Material::color(Vec3::new(0.65, 0.45, 0.3)),
-                ),
-            );
-            let _ = w.insert(
-                b,
-                RigidBody {
-                    body_type: BodyType::Fixed,
-                    ..RigidBody::default()
-                },
-            );
-            let _ = w.insert(b, Collider::default());
-        }
-        Ok(())
-    });
-    r.map_err(|e| e.to_string())?;
-    core.save_scene(None).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 /// Default folder for new projects.
 pub fn default_location() -> PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -281,7 +92,7 @@ pub struct Launcher {
     prefs: Prefs,
     new_name: String,
     new_location: String,
-    template: usize,
+    template: ProjectTemplate,
     browse_dir: PathBuf,
     browse_entries: Vec<DirEntry>,
     browse_path_text: String,
@@ -299,7 +110,7 @@ impl Launcher {
             prefs,
             new_name: "My Game".into(),
             new_location: default_location().display().to_string(),
-            template: 1,
+            template: ProjectTemplate::default(),
             browse_dir: start_dir.clone(),
             browse_entries: Vec::new(),
             browse_path_text: start_dir.display().to_string(),
@@ -429,7 +240,7 @@ impl Launcher {
         widgets::row(u, "Location", |u| {
             u.add(egui::TextEdit::singleline(&mut self.new_location).desired_width(f32::INFINITY));
         });
-        let folder = PathBuf::from(self.new_location.trim()).join(file_stem(&self.new_name));
+        let folder = PathBuf::from(self.new_location.trim()).join(folder_name(&self.new_name));
         widgets::row(u, "Folder", |u| {
             u.label(
                 RichText::new(folder.display().to_string())
@@ -439,11 +250,18 @@ impl Launcher {
         });
         u.add_space(6.0);
         u.label(RichText::new("Template").color(PALETTE.text_dim));
-        for (i, (name, desc)) in TEMPLATES.iter().enumerate() {
-            u.radio_value(&mut self.template, i, RichText::new(*name).strong());
+        for t in ProjectTemplate::ALL {
+            u.radio_value(&mut self.template, t, RichText::new(t.label()).strong());
             u.horizontal(|u| {
                 u.add_space(24.0);
-                u.label(RichText::new(*desc).small().color(PALETTE.text_faint));
+                u.add(
+                    egui::Label::new(
+                        RichText::new(t.description())
+                            .small()
+                            .color(PALETTE.text_faint),
+                    )
+                    .wrap(),
+                );
             });
         }
         u.add_space(10.0);
@@ -459,7 +277,7 @@ impl Launcher {
                     self.template,
                 ) {
                     Ok(dir) => self.chosen = Some(dir),
-                    Err(e) => self.error = Some(e),
+                    Err(e) => self.error = Some(e.to_string()),
                 }
             }
         });
@@ -733,6 +551,8 @@ pub fn run_launcher(start_dir: PathBuf) -> Result<Option<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::EditorCore;
+    use ember_runtime::core::project::create_project;
 
     #[test]
     fn lists_folders_with_projects_first() {
@@ -750,36 +570,9 @@ mod tests {
     }
 
     #[test]
-    fn creates_projects_from_templates() {
-        let dir = tempfile::tempdir().unwrap();
-        let empty = create_from_template(dir.path(), "Empty One", 0).unwrap();
-        assert!(is_project(&empty));
-        assert_eq!(empty.file_name().unwrap(), "empty_one");
-        let starter = create_from_template(dir.path(), "Starter", 1).unwrap();
-        let core = EditorCore::open(&starter, false).unwrap();
-        let player = core.world.find_by_name("Player").expect("player");
-        assert!(core.world.has::<Script>(player));
-        assert!(
-            core.check_all_scripts().is_empty(),
-            "starter scripts compile"
-        );
-        assert!(
-            core.world
-                .entities()
-                .iter()
-                .filter(|&&e| core.world.name(e).starts_with("Coin"))
-                .count()
-                == 6
-        );
-        // Refuses to overwrite and validates names.
-        assert!(create_from_template(dir.path(), "Starter", 0).is_err());
-        assert!(create_from_template(dir.path(), "   ", 0).is_err());
-    }
-
-    #[test]
     fn starter_game_runs_without_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let p = create_from_template(dir.path(), "Play Test", 1).unwrap();
+        let p = create_from_template(dir.path(), "Play Test", ProjectTemplate::Starter).unwrap();
         let mut core = EditorCore::open(&p, false).unwrap();
         core.set_audio_enabled(false);
         core.start_play().unwrap();

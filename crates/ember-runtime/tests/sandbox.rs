@@ -136,15 +136,12 @@ fn sandbox_plays_without_test_output() {
         .map(|e| format!("[{}] {:?} {}", e.source, e.level, e.message))
         .collect();
     assert!(
-        !log.iter().any(|l| l.contains("api_test") || l.contains("FAIL")),
+        !log.iter()
+            .any(|l| l.contains("api_test") || l.contains("FAIL")),
         "{log:#?}"
     );
     assert!(
-        !sim
-            .state
-            .log
-            .entries()
-            .any(|e| e.level == LogLevel::Error),
+        !sim.state.log.entries().any(|e| e.level == LogLevel::Error),
         "{log:#?}"
     );
     let api = sim.state.world.find_by_name("API Test").unwrap();

@@ -1,0 +1,25 @@
+// A coin: spins, bobs, and disappears when the player touches it.
+// Its collider is a trigger ("Is trigger"), so it never blocks the player.
+export var spin: float = 2.5
+export var bob_height: float = 0.15
+
+var base = vec3(0, 0, 0)
+var t = 0.0
+
+fn on_start() {
+    base = self.position
+    // Start each coin at a different point of the bob.
+    t = base.x + base.z
+}
+
+fn on_update(dt: float) {
+    t += dt
+    self.rotate(quat.from_euler(0, spin * dt, 0))
+    self.position = base + vec3(0, math.sin(t * 2.0) * bob_height, 0)
+}
+
+fn on_collision(other: entity) {
+    if other.has_tag("player") {
+        world.destroy(self)
+    }
+}
