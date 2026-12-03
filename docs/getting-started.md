@@ -307,19 +307,47 @@ Create a project from it and read its `scripts/` folder next.
   `.app` bundle). Choose the **Target** — Windows, macOS or Linux — and an
   output folder, then click **Export**.
 
-Every target needs an `ember-player` built for that system. The dialog shows
-the player it will ship, or exactly how to get one on your computer:
+Every target needs an `ember-player` built for that system. Editors
+downloaded as a package (built with `tools/build_dist.py`) bring players
+for Linux and Windows in their `players/` folder, and the dialog finds them
+automatically: choose a target and click **Export** — no Rust toolchain
+needed. The dialog shows the player it will ship, what kind of build it is
+and how big the game will be, or exactly how to get a player on your
+computer:
 
 | Target | Player |
 |--------|--------|
-| The system the editor runs on | Found next to the editor (`cargo build --release -p ember-runtime --bin ember-player` in the Ember source folder builds it). |
-| Windows, from Linux or macOS | Cross-compiled: `rustup target add x86_64-pc-windows-gnu`, install MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64`, `brew install mingw-w64`, …), then `cargo build --release -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu`. The dialog finds the result and can copy the command for you. |
+| Any target the editor package includes | Found in `players/<target>/` next to the editor. |
+| The system the editor runs on, from the Ember sources | Found in cargo's target folder (`cargo build --profile dist -p ember-runtime --bin ember-player` builds it). |
+| Windows, from Linux or macOS, from the Ember sources | Cross-compiled: `rustup target add x86_64-pc-windows-gnu`, install MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64`, `brew install mingw-w64`, …), then `cargo build --profile dist -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu`. The dialog finds the result and can copy the command for you. |
 | macOS, from another system | Needs Apple's SDK, so build `ember-player` on a Mac and choose it in the **Player** field. |
 | Any target | A prebuilt `ember-player` for that system, chosen in the **Player** field. The editor remembers it per target and refuses a player built for another system. |
 
-The dialog warns when the player is a large, slow debug build; ship a
-release build. From the command line:
+**Game size.** A release player (cargo's `dist` profile: whole-program
+optimisation, no debug information, stripped) is about 25 MB; a debug build
+of the same player is about 233 MB and much slower. Every player records
+how it was built, and the dialog (like `ember-editor export` and the
+`export.game` RPC) warns before shipping a debug player, says how big it
+is and where to get a release one. It also records which engine sources it
+was built from: when several players are around, the one built from the
+same sources as the editor wins, and a stale one (say, an old
+`target/release` build) gets a warning.
+
+When the export is done the dialog shows where the game is, its size and
+anything left to do, with **Open Folder** and, for the system the editor
+runs on, **Play**. From the command line:
 `ember-editor export --project my_game --out dist/my_game --target windows`.
+
+**Escape in your game.** Exported games pause on Escape with a small
+Resume / Quit menu, so players can always leave, unless your scripts use
+Escape themselves (for example `input.key_pressed("escape")` for your own
+pause menu); then Escape is yours. The export result says which it is and
+why (for example "left to the game because scripts/pause.spk line 12 calls
+`input.key_pressed("escape")`"). Only literal key names are detected: if
+your script builds the name at run time, decide yourself by adding
+`player: (escape_menu: Off)` (Escape always goes to your scripts) or
+`player: (escape_menu: Always)` to `ember.project.ron`. Quitting from the
+menu takes two steps (select **Quit game**, then Enter or a click).
 
 After exporting, the editor's console lists anything left to do before you
 share the game:

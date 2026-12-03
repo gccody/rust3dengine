@@ -302,6 +302,21 @@ Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`
 `Equals`, `Comma`, `Period`, `Slash`, `Backslash`, `Semicolon`, `Quote`,
 `LeftBracket`, `RightBracket`, `Grave` (case-insensitive).
 
+**Escape in exported games.** The player opens a small built-in pause menu
+(Resume / Quit; the game is paused while it shows) when Escape is pressed,
+unless the game uses Escape itself: a script passes the key's name to an
+`input.*` function (`input.key_pressed("escape")`), uses a binding string
+with Escape (`"key:Escape"`, e.g. for `input.add_binding`) or defines
+`on_ui_cancel`, or an action in `input.ron` is bound to Escape. Then Escape
+reaches the game as usual. Only literal strings count: a key name kept in a
+variable or built at run time is not seen. The export report names the
+script line that decided it. Choose explicitly in `ember.project.ron` with
+`player: (escape_menu: Off)` (never the built-in menu) or `Always` (always
+the built-in menu; scripts see Escape only while a UI text field is being
+edited, where it cancels the edit). `ember-player --project` re-checks
+after hot reload changes a script or `input.ron`. Editor play mode is
+unaffected.
+
 | Function | Returns |
 |----------|---------|
 | `input.key_down(key: str)` | `bool` — held |

@@ -23,11 +23,17 @@ file.
 
 ## Editor (from round-3 user tests)
 
-* **Export:** the Windows player cross-built with MinGW starts under Wine
-  (finds the `.pak`, creates the Vulkan device and the window) but
-  Wine on the Xvfb test desktop shows a black window, so its picture has
-  only been checked on Linux; check it on real Windows. macOS exports are
-  tested with fake Mach-O players only.
+* **Export:** the Windows player of a `tools/build_dist.py` package runs
+  under Wine on the vdesk test desktop (renders the starter game, built-in
+  pause menu, quits) but has not been run on real Windows. macOS exports are
+  tested with fake Mach-O players only; packages carry no macOS player
+  unless built on a Mac. Packages are built for the host OS only (no
+  Windows-hosted editor package cross-built from Linux). Stripped `dist`
+  players have no symbol names, so crash-report backtraces show addresses
+  (the panic message and source location remain). `ember-player --version`
+  prints nothing on Windows release builds (GUI subsystem, no console;
+  attaching to the parent console needs unsafe Win32 calls); the log file
+  and the export dialog show the build instead.
 * **Game UI tools:** handles inside rotated parents or on tilted
   world-space canvases (today those elements are edited in the inspector);
   the navmesh fill overlay is drawn without depth and tints walls in front

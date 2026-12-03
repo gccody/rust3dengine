@@ -1446,22 +1446,9 @@ impl EditorCore {
             // The export wrote it into the manifest on disk; keep the
             // in-memory copy in sync so a later save does not drop it.
             self.manifest.identifier = id.clone();
-            self.log.info(
-                "editor",
-                format!(
-                    "save identifier set to `{id}` in the project manifest; it keeps players' saves when the game is renamed"
-                ),
-            );
+            self.log.info("editor", identifier_message(id));
         }
-        self.log.info(
-            "editor",
-            format!(
-                "exported {} for {} ({} assets)",
-                report.package.display(),
-                target.label(),
-                report.asset_count
-            ),
-        );
+        self.log.info("editor", export_summary(&report));
         for note in &report.notes {
             self.log.warn("export", note.clone());
         }
@@ -1470,6 +1457,8 @@ impl EditorCore {
 }
 
 mod animation;
+mod export_text;
+pub use export_text::{export_summary, identifier_message};
 mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path};
 mod materials;

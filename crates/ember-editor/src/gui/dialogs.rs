@@ -97,12 +97,22 @@ pub(super) fn modal<R>(
     (resp.inner, escaped)
 }
 
+/// A full-width row of buttons laid out right to left, with a fixed
+/// height: a right-to-left layout given the whole remaining height would
+/// claim it, and a modal sized from its last frame would then never shrink
+/// (it kept its tall size after its content got shorter). Every dialog's
+/// button row goes through here.
+pub(super) fn button_row<R>(u: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let row = egui::vec2(u.available_width(), 28.0);
+    u.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), add)
+}
+
 /// The OK / Cancel row (Enter confirms when OK is enabled); returns
 /// (ok, cancel).
 pub(super) fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     let mut out = (false, false);
     u.add_space(10.0);
-    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+    button_row(u, |u| {
         let okb = u.add_enabled(
             ok_enabled,
             egui::Button::new(RichText::new(ok).color(Color32::WHITE))
@@ -175,7 +185,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     u.label(RichText::new("Save them before continuing?").color(PALETTE.text_dim));
                     u.add_space(12.0);
                     let mut r = (false, false, false);
-                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    button_row(u, |u| {
                         if widgets::primary_button(u, "Save").clicked() {
                             r.0 = true;
                         }
@@ -585,7 +595,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     u.label(format!("Save changes to {path} before closing?"));
                     u.add_space(12.0);
                     let mut r = (false, false, false);
-                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    button_row(u, |u| {
                         if widgets::primary_button(u, "Save").clicked() {
                             r.0 = true;
                         }
@@ -721,10 +731,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     ui.prefs_dirty = true;
                 }
                 u.add_space(10.0);
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    widgets::primary_button(u, "Done").clicked()
-                })
-                .inner
+                button_row(u, |u| widgets::primary_button(u, "Done").clicked()).inner
             });
             if ok || esc {
                 ui.dialog = None;
@@ -769,10 +776,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     });
                 });
                     u.add_space(8.0);
-                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                        widgets::primary_button(u, "Close").clicked()
-                    })
-                    .inner
+                    button_row(u, |u| widgets::primary_button(u, "Close").clicked()).inner
                 },
             );
             if done || esc {
@@ -793,10 +797,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         .color(PALETTE.text_faint),
                 );
                 u.add_space(8.0);
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    widgets::primary_button(u, "Close").clicked()
-                })
-                .inner
+                button_row(u, |u| widgets::primary_button(u, "Close").clicked()).inner
             });
             if done || esc {
                 ui.dialog = None;
@@ -980,6 +981,67 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The height of a modal with `lines` rows above the OK / Cancel row,
+    /// after a few frames (egui sizes areas from the previous frame).
+    fn modal_height(ctx: &egui::Context, lines: usize) -> f32 {
+        modal_height_with(ctx, lines, &|u| {
+            buttons(u, "OK", true);
+        })
+    }
+
+    /// The height of a modal with `lines` labels and then `row`.
+    fn modal_height_with(ctx: &egui::Context, lines: usize, row: &dyn Fn(&mut Ui)) -> f32 {
+        let mut height = 0.0;
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                modal(&ctx, "height-test", "Test", icons::EXPORT, 400.0, |u| {
+                    for i in 0..lines {
+                        u.label(format!("line {i}"));
+                    }
+                    row(u);
+                    height = u.min_rect().height();
+                });
+            });
+            out.textures_delta.clear();
+        }
+        height
+    }
+
+    #[test]
+    fn modals_shrink_when_their_content_does() {
+        // Testers saw the Export dialog keep its tall size after switching
+        // to a target with less text.
+        let ctx = egui::Context::default();
+        let short = modal_height(&ctx, 2);
+        let tall = modal_height(&ctx, 20);
+        assert!(tall > short + 100.0, "{tall} vs {short}");
+        let again = modal_height(&ctx, 2);
+        assert!((again - short).abs() < 1.0, "{again} vs {short}");
+        // The other dialogs' rows (Preferences, Shortcuts, About, unsaved
+        // changes) use the same fixed-height row.
+        let ctx = egui::Context::default();
+        let row = |u: &mut Ui| {
+            button_row(u, |u| {
+                let _ = widgets::primary_button(u, "Close");
+                let _ = u.button("Don't save");
+            });
+        };
+        let short = modal_height_with(&ctx, 2, &row);
+        let tall = modal_height_with(&ctx, 20, &row);
+        let again = modal_height_with(&ctx, 2, &row);
+        assert!(short < 120.0, "{short}");
+        assert!(tall > short + 100.0, "{tall} vs {short}");
+        assert!((again - short).abs() < 1.0, "{again} vs {short}");
+    }
 
     #[test]
     fn script_templates_compile() {
