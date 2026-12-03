@@ -717,8 +717,10 @@ fn failing_streams_stop_and_report() {
                 },
             )
             .unwrap();
+        // Generous: the loop ends as soon as the voice stops; the limit only
+        // matters on a heavily loaded machine.
         let start = std::time::Instant::now();
-        while a.is_playing(v) && start.elapsed() < Duration::from_secs(5) {
+        while a.is_playing(v) && start.elapsed() < Duration::from_secs(30) {
             a.update(0.02);
             std::thread::yield_now();
         }

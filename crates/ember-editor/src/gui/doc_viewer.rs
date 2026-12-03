@@ -996,7 +996,7 @@ mod tests {
         }
         let mut v = DocViewer::open("getting-started.md").unwrap();
         assert!(v.title().starts_with("Getting started"));
-        assert!(v.find_anchor("#9-save-and-share").is_some());
+        assert!(v.find_anchor("#10-save-and-share").is_some());
         assert_eq!(v.follow("spark/coming-from-lua.md"), Ok(None));
         assert_eq!(v.page, "spark/coming-from-lua.md");
         assert_eq!(v.history, vec!["getting-started.md".to_string()]);
