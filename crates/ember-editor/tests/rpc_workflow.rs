@@ -332,6 +332,11 @@ fn agent_builds_and_plays_a_game() {
         let screenshot_ok = shot.is_ok();
         if let Ok(v) = &shot {
             assert!(std::path::Path::new(v["path"].as_str().unwrap()).is_file());
+            // What that frame cost.
+            let stats = call(&mut c, "render.stats", json!({}));
+            assert!(stats["draw_calls"].as_u64().unwrap() > 0, "{stats}");
+            assert!(stats["triangles"].as_u64().unwrap() > 0, "{stats}");
+            assert!(stats["gpu_passes"].is_null() || stats["gpu_passes"].is_array());
             // Every debug view renders through the headless host.
             let views = call(&mut c, "render.debug_views", json!({}));
             for view in views["views"].as_array().unwrap() {
@@ -2328,6 +2333,92 @@ fn agent_authors_stylized_rendering_probes_and_grading() {
             )
             .unwrap()
             .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR);
+    });
+}
+
+#[test]
+fn agent_validates_scene_settings_and_assigns_materials() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Enum-like numbers only take the values the renderer supports.
+        for bad in [
+            json!({"environment": {"msaa_samples": 3}}),
+            json!({"environment": {"shadows": {"cascades": 9}}}),
+            json!({"environment": {"shadows": {"resolution": 100}}}),
+        ] {
+            let err = c
+                .call("scene.set_settings", json!({"patch": bad}))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        let s = call(
+            &mut c,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"msaa_samples": 4, "tonemapping": "HuePreserving"}}}),
+        );
+        assert_eq!(s["environment"]["msaa_samples"], 4);
+        assert_eq!(s["environment"]["tonemapping"], "HuePreserving");
+
+        // A dropped (assigned) material replaces the old inline tint in one step.
+        call(
+            &mut c,
+            "material.create",
+            json!({"path": "assets/materials/moss.material.ron", "material": {"roughness": 0.9}}),
+        );
+        let rock = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Rock", "components": {
+                "transform": {},
+                "mesh_renderer": {"mesh": {"Primitive": "Sphere"}, "material": {
+                    "base_color": [1.0, 0.25, 0.25, 1.0], "emissive": [0.5, 0.0, 0.0]
+                }},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let r = call(
+            &mut c,
+            "material.assign",
+            json!({"id": rock, "path": "assets/materials/moss.material.ron"}),
+        );
+        assert_eq!(r["replaced_slots"], 0);
+        let mr = call(
+            &mut c,
+            "component.get",
+            json!({"id": rock, "component": "mesh_renderer"}),
+        );
+        assert_eq!(mr["material_asset"], "assets/materials/moss.material.ron");
+        assert_eq!(mr["material"]["base_color"], json!([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(mr["material"]["emissive"], json!([0.0, 0.0, 0.0]));
+        let undone = call(&mut c, "history.undo", json!({}));
+        assert_eq!(undone["undone"], "Assign material", "{undone}");
+        let mr = call(
+            &mut c,
+            "component.get",
+            json!({"id": rock, "component": "mesh_renderer"}),
+        );
+        assert!(mr["material_asset"].is_null());
+        assert_eq!(mr["material"]["base_color"], json!([1.0, 0.25, 0.25, 1.0]));
+        // Bad input.
+        for bad in [
+            json!({"id": rock, "path": "../outside.material.ron"}),
+            json!({"id": 99999, "path": "assets/materials/moss.material.ron"}),
+        ] {
+            assert!(
+                c.call("material.assign", bad.clone()).unwrap().is_err(),
+                "{bad}"
+            );
+        }
+
+        // Statistics need a renderer.
+        let err = c.call("render.stats", json!({})).unwrap().unwrap_err();
         assert_eq!(err.code, codes::APP_ERROR);
     });
 }

@@ -111,9 +111,11 @@ impl GpuContext {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ember device"),
             // Adapter-specific format features unlock MSAA sample counts besides 4 (2x, 8x)
-            // where the hardware supports them; everything else stays WebGPU-portable.
+            // where the hardware supports them; timestamp queries (where available) time
+            // the passes for the statistics overlay. Everything else stays WebGPU-portable.
             required_features: adapter.features()
-                & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+                & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | crate::renderer::TIMING_FEATURES),
             required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,

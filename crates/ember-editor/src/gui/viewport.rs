@@ -4,8 +4,9 @@
 //! Navigation follows the conventions people bring from other editors:
 //! hold the right mouse button to look around and fly with WASD/QE (scroll
 //! while flying changes speed), middle-drag to pan, Shift+middle-drag or
-//! Alt+left-drag to orbit around the selection (Shift+middle works when the
-//! window manager takes Alt+drag; the middle button can also orbit Blender
+//! Alt+left-drag to orbit around the selection (Alt+middle and Shift+middle
+//! work when the window manager takes Alt+left drag; a hint says so while
+//! Alt is held; the middle button can also orbit Blender
 //! style), scroll to zoom, F to frame; orthographic axis
 //! views, saved views, the ruler, the placement palette and blockout
 //! handles come from [`super::view_tools`], [`super::place_palette`] and
@@ -330,6 +331,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if nav != NavMode::Orbit {
         ui.view_tools.orbit_pivot = None;
     }
+    // Alt held without a drag: the window manager may be about to take
+    // Alt+left drag; name the bindings that always work.
+    if modifiers.alt
+        && nav == NavMode::None
+        && response.hovered()
+        && !(primary || secondary || middle)
+    {
+        badge(
+            u.painter(),
+            rect,
+            ui.view.stats,
+            view_tools::ALT_ORBIT_HINT,
+            PALETTE.accent,
+        );
+    }
     match nav {
         NavMode::Fly => {
             core.editor_camera
@@ -434,7 +450,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     id,
                     Gizmo::with_space(
                         ui.gizmo_mode,
-                        ui.gizmo_space,
+                        // Lights turn in local space so the pitch ring
+                        // changes elevation alone.
+                        super::inspector_lights::effective_gizmo_space(
+                            &core.world,
+                            id,
+                            ui.gizmo_mode,
+                            ui.gizmo_space,
+                            true,
+                        ),
                         g.translation,
                         g.rotation,
                         &cam,
@@ -936,7 +960,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 
 /// Width and height kept free for the statistics box in the bottom-left
 /// corner of the scene view (see `stats_overlay`).
-const STATS_BOX: egui::Vec2 = egui::vec2(268.0, 72.0);
+const STATS_BOX: egui::Vec2 = egui::vec2(268.0, 176.0);
 
 /// Where a hint badge of `size` goes: centred along the bottom of the
 /// view, nudged right past the statistics box when that is shown, or
@@ -1192,11 +1216,21 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                         GizmoSpace::Local => (icons::CUBE, "Local space"),
                     };
                     let keys = Command::ToggleSpace.shortcut_text(&ctx);
-                    let tip = if keys.is_empty() {
+                    let mut tip = if keys.is_empty() {
                         space.to_owned()
                     } else {
                         format!("{space} ({keys} to toggle)")
                     };
+                    if ui.gizmo_mode == GizmoMode::Rotate
+                        && ui.gizmo_space == GizmoSpace::World
+                        && core.selection.primary().is_some_and(|id| {
+                            super::inspector_lights::is_aimed_light(&core.world, id)
+                        })
+                    {
+                        tip.push_str(
+                            "\nLights always rotate in local space, so the red ring changes only their elevation.",
+                        );
+                    }
                     if widgets::icon_toggle(a, ui.gizmo_space == GizmoSpace::Local, icon, &tip)
                         .clicked()
                     {
@@ -1418,20 +1452,61 @@ fn snap_step_field(a: &mut Ui, ui: &mut UiState) {
     }
 }
 
+/// "12.3k" style counts for the statistics overlay.
+pub fn compact_count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+/// The text of the statistics overlay: frame time and its parts, what the
+/// renderer drew (draw calls, triangles) and GPU time per pass group.
+pub fn stats_text(
+    frame_ms: f32,
+    parts: [f32; 3],
+    entities: usize,
+    selected: usize,
+    render: Option<&ember_runtime::renderer::FrameStats>,
+) -> String {
+    let [ui_ms, scene_ms, present_ms] = parts;
+    let fps = if frame_ms > 0.0 {
+        1000.0 / frame_ms
+    } else {
+        0.0
+    };
+    let mut text = format!(
+        "{frame_ms:.1} ms  ({fps:.0} fps)\nUI {ui_ms:.1} · scene {scene_ms:.1} · present {present_ms:.1}\n{entities} entities · {selected} selected"
+    );
+    if let Some(r) = render {
+        text.push_str(&format!(
+            "\n{} draw calls · {} triangles",
+            r.draw_calls,
+            compact_count(r.triangles)
+        ));
+        match (&r.gpu_passes, r.gpu_total_ms()) {
+            (Some(passes), Some(total)) => {
+                text.push_str(&format!("\nGPU {total:.2} ms"));
+                for p in passes {
+                    text.push_str(&format!("\n  {:<28}{:>6.2}", p.name, p.ms));
+                }
+            }
+            _ => text.push_str("\nGPU pass timing: not supported by this GPU"),
+        }
+    }
+    text
+}
+
 fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rect) {
     if ui.view.stats {
         let world = core.active_world();
-        let [ui_ms, scene_ms, present_ms] = ui.frame_parts;
-        let text = format!(
-            "{:.1} ms  ({:.0} fps)\nUI {ui_ms:.1} · scene {scene_ms:.1} · present {present_ms:.1}\n{} entities\n{} selected",
+        let text = stats_text(
             ui.frame_ms,
-            if ui.frame_ms > 0.0 {
-                1000.0 / ui.frame_ms
-            } else {
-                0.0
-            },
+            ui.frame_parts,
             world.len(),
-            core.selection.len()
+            core.selection.len(),
+            ui.render_stats.as_ref(),
         );
         egui::Area::new(egui::Id::unique("viewport_stats"))
             .order(egui::Order::Middle)

@@ -95,6 +95,12 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Rendering",
             "Light radiating from a point up to a range.",
         ),
+        "spot_light" => (
+            "Spot Light",
+            icons::FLASHLIGHT,
+            "Rendering",
+            "A cone of light (a torch, a stage light) along the entity's forward axis.",
+        ),
         "rigid_body" => (
             "Rigid Body",
             icons::ATOM,
@@ -181,13 +187,13 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
         ),
         "reflection_probe" => (
             "Reflection Probe",
-            icons::SPHERE,
+            icons::PLANET,
             "Rendering",
             "Captures the surroundings for accurate reflections and ambient light inside its box.",
         ),
         "post_process_volume" => (
             "Post-process Volume",
-            icons::PALETTE,
+            icons::FILM_STRIP,
             "Rendering",
             "Color grading that blends in as the camera enters its box (or everywhere when global).",
         ),
@@ -522,6 +528,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::LodPreview(_)
                 | InspectorAction::Material(_)
                 | InspectorAction::Grading(_)
+                // Previews manage their own (replacing) undo step; wrapping
+                // them in an inspector edit stacked "Inspector edit" steps.
+                | InspectorAction::PreviewAnimation(..)
         ) {
             continue;
         }
@@ -818,6 +827,7 @@ fn rec_kind_known(k: ComponentKind) -> bool {
             | "mesh_renderer"
             | "directional_light"
             | "point_light"
+            | "spot_light"
             | "rigid_body"
             | "velocity"
             | "collider"
@@ -1008,34 +1018,32 @@ fn component_body(
             }
         }
         "directional_light" => {
-            if let Some(l) = &mut rec.directional_light {
-                c |= widgets::color3_row(u, "Color", &mut l.color);
-                c |= super::light_units::intensity_row(
-                    u,
-                    super::light_units::LightQuantity::Illuminance,
-                    &mut l.intensity,
-                );
-                c |= widgets::bool_row(u, "Cast shadows", &mut l.cast_shadows);
-                widgets::hint(
-                    u,
-                    "The light shines along the entity's forward (-Z) axis; rotate it to aim.",
-                );
+            let parent = super::inspector_lights::parent_rotation(core.active_world(), id);
+            if let EntityRecord {
+                directional_light: Some(l),
+                transform,
+                ..
+            } = rec
+            {
+                c |= super::inspector_lights::directional_ui(u, l, transform.as_mut(), parent);
+                super::inspector_lights::aim_hint(u);
             }
         }
         "point_light" => {
             if let Some(l) = &mut rec.point_light {
-                c |= widgets::color3_row(u, "Color", &mut l.color);
-                c |= super::light_units::intensity_row(
-                    u,
-                    super::light_units::LightQuantity::LuminousIntensity,
-                    &mut l.intensity,
-                );
-                c |= row_with_tip(
-                    u,
-                    "Range",
-                    Some("Distance in metres at which the light fades to zero."),
-                    |u| widgets::drag_f32(u, &mut l.range, 0.1, 0.01..=1e4).changed(),
-                );
+                c |= super::inspector_lights::point_ui(u, l);
+            }
+        }
+        "spot_light" => {
+            let parent = super::inspector_lights::parent_rotation(core.active_world(), id);
+            if let EntityRecord {
+                spot_light: Some(l),
+                transform,
+                ..
+            } = rec
+            {
+                c |= super::inspector_lights::spot_ui(u, l, transform.as_mut(), parent);
+                super::inspector_lights::aim_hint(u);
             }
         }
         "rigid_body" => {

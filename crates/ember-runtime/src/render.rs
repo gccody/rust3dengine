@@ -1232,6 +1232,12 @@ impl SceneRenderer {
         self.renderer.drawn_particle_count()
     }
 
+    /// Draw calls, triangles and GPU pass timings of the last frame (see
+    /// [`ember_renderer::FrameStats`]).
+    pub fn frame_stats(&self) -> ember_renderer::FrameStats {
+        self.renderer.frame_stats()
+    }
+
     /// The skinning palette and morph weights of a glTF mesh entity, appended to the frame
     /// buffers. `None` for rigid meshes.
     fn deformation(

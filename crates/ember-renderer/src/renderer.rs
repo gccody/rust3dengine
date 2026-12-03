@@ -11,7 +11,13 @@
 mod particles;
 mod passes;
 mod probes;
+mod stats;
 mod wire;
+
+pub use stats::{FrameStats, GPU_PASS_GROUPS, PassTiming};
+
+/// Device features the renderer uses for GPU pass timing when the adapter has them.
+pub(crate) const TIMING_FEATURES: wgpu::Features = stats::GpuTimer::FEATURES;
 
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -403,6 +409,12 @@ pub struct Renderer {
     probe_atlas: probes::ProbeAtlas,
     /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
     capturing: bool,
+    /// Draw calls and triangles of the frame being encoded.
+    draw_counter: stats::DrawCounter,
+    /// Draw calls and triangles of the last finished frame.
+    last_counts: (u32, u64),
+    /// GPU pass timing (`None` without timestamp query support).
+    gpu_timer: Option<stats::GpuTimer>,
 }
 
 /// The loaded color LUT.
@@ -584,6 +596,9 @@ impl Renderer {
             probe_envs: Pool::default(),
             probe_atlas: probes::ProbeAtlas::placeholder(device),
             capturing: false,
+            draw_counter: stats::DrawCounter::default(),
+            last_counts: (0, 0),
+            gpu_timer: stats::GpuTimer::new(ctx),
             pipelines: {
                 // Pre-create the pipelines for the primary output and readback formats.
                 pipelines.output(device, output_format);
@@ -1105,6 +1120,25 @@ impl Renderer {
             });
         self.encode_frame(ctx, &mut encoder, frame, target, format, width, height);
         ctx.queue.submit([encoder.finish()]);
+        self.after_submit();
+    }
+
+    /// What the last rendered frame cost: draw calls, triangles and (where
+    /// the GPU supports timestamp queries) GPU time per pass group of a
+    /// recent frame. Probe captures are not counted.
+    pub fn frame_stats(&self) -> FrameStats {
+        FrameStats {
+            draw_calls: self.last_counts.0,
+            triangles: self.last_counts.1,
+            gpu_passes: self.gpu_timer.as_ref().and_then(stats::GpuTimer::latest),
+        }
+    }
+
+    /// Hands a submitted frame's timing buffers to the GPU for readback.
+    fn after_submit(&mut self) {
+        if let Some(t) = &mut self.gpu_timer {
+            t.after_submit();
+        }
     }
 
     /// Renders offscreen and reads the result back as tightly packed sRGB-encoded RGBA8
@@ -1187,6 +1221,7 @@ impl Renderer {
             },
         );
         ctx.queue.submit([encoder.finish()]);
+        self.after_submit();
         let result = Self::read_buffer(ctx, &readback);
         self.readback = Some(readback);
         result

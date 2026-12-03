@@ -274,6 +274,10 @@ impl FrameCapture for HeadlessCapture {
     ) -> Result<Vec<u8>, String> {
         preview_with(&self.ctx, &mut self.previews, core, job)
     }
+
+    fn frame_stats(&self) -> Option<ember_runtime::renderer::FrameStats> {
+        Some(self.renderer.frame_stats())
+    }
 }
 
 /// Runs the editor without a window until `editor.quit` is called (or the

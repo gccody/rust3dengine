@@ -64,7 +64,12 @@ pub fn direction_of(rot: Quat) -> (f32, f32) {
         let r = rot * Vec3::X;
         (-r.z).atan2(r.x)
     };
-    (elevation, azimuth.to_degrees().rem_euclid(360.0))
+    let mut azimuth = azimuth.to_degrees().rem_euclid(360.0);
+    if azimuth >= 360.0 {
+        azimuth = 0.0;
+    }
+    // `+ 0.0` turns a negative zero into 0 (no "-0°" in the inspector).
+    (elevation + 0.0, azimuth + 0.0)
 }
 
 /// The roll-free world rotation of a light coming from `azimuth` at

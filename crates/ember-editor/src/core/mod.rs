@@ -1691,10 +1691,12 @@ pub use navigation::{NavBakeReport, default_navmesh_path};
 mod import;
 pub use import::{
     IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelImportSettings, UpAxis,
-    gltf_dependencies, is_import_settings, is_model_path,
+    default_import_dir, gltf_dependencies, is_import_settings, is_model_path,
 };
 mod materials;
-pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials};
+pub use materials::{
+    EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials, reset_asset_tint,
+};
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};
 mod vfx;

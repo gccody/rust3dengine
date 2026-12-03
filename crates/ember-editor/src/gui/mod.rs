@@ -149,6 +149,10 @@ impl FrameCapture for GuiCapture<'_> {
     ) -> Result<Vec<u8>, String> {
         crate::host::preview_with(self.ctx, self.previews, core, job)
     }
+
+    fn frame_stats(&self) -> Option<ember_runtime::renderer::FrameStats> {
+        Some(self.scene.frame_stats())
+    }
 }
 
 struct App {
@@ -818,12 +822,9 @@ impl App {
                         (None, Some(g)) if (g - o).length() < 500.0 => g,
                         _ => o + d * 10.0,
                     };
-                    let lower = path.to_lowercase();
-                    let onto = if lower.ends_with(".spk")
-                        || [".wav", ".ogg", ".mp3", ".flac"]
-                            .iter()
-                            .any(|e| lower.ends_with(e))
-                    {
+                    // Scripts, sounds and materials go onto the mesh under
+                    // the cursor (for a model, the part that was hit).
+                    let onto = if commands::drop_applies_to_hit(&path) {
                         hit.map(|(id, _)| id)
                     } else {
                         None
@@ -1160,6 +1161,9 @@ impl App {
             );
             for e in gpu.scene.take_errors() {
                 self.core.log.error("assets", e);
+            }
+            if self.ui.view.stats {
+                self.ui.render_stats = Some(gpu.scene.frame_stats());
             }
             // The inspector's LOD section shows what the viewport drew.
             if let Some(sel) = self.core.selection.primary() {
