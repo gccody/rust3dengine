@@ -32,6 +32,7 @@ pub mod crash;
 pub mod display;
 pub mod export;
 pub mod export_targets;
+pub mod export_zip;
 pub mod frame_pacing;
 pub mod gamepad;
 pub mod hud;

@@ -604,3 +604,40 @@ fn unique_instance_names_stay_out_of_the_prefab() {
     assert_eq!(core.world.name(b), "Crate (2)");
     assert!(core.world.get::<MeshRenderer>(a).is_some());
 }
+
+#[test]
+fn closing_a_prefab_returns_to_the_scene_camera() {
+    let (_dir, mut core) = project();
+    let (_cube, path) = lamp(&mut core);
+    let scene_view = EditorCamera {
+        focus: Vec3::new(40.0, 2.0, -12.0),
+        distance: 33.0,
+        ortho: true,
+        ..Default::default()
+    };
+    core.editor_camera = scene_view;
+    assert!(!core.has_prefab_view(&path));
+    core.open_prefab(&path).unwrap();
+    // The prefab is framed (the GUI moves the camera onto it).
+    let prefab_view = EditorCamera {
+        focus: Vec3::new(0.0, 0.5, 0.0),
+        distance: 3.0,
+        ..Default::default()
+    };
+    core.editor_camera = prefab_view;
+    core.close_prefab(false).unwrap();
+    assert_eq!(core.editor_camera, scene_view, "the scene's view is back");
+    // Reopening shows the prefab as it was left; closing again restores
+    // the scene's view once more.
+    assert!(core.has_prefab_view(&path));
+    assert!(core.has_prefab_view(&format!("./{path}")));
+    core.open_prefab(&path).unwrap();
+    assert_eq!(core.editor_camera, prefab_view);
+    core.close_prefab(true).unwrap();
+    assert_eq!(core.editor_camera, scene_view);
+    // Leaving through a scene switch restores it too.
+    core.open_prefab(&path).unwrap();
+    core.editor_camera = EditorCamera::default();
+    core.open_scene("scenes/main.scene.ron").unwrap();
+    assert_eq!(core.editor_camera, scene_view);
+}

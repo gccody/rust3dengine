@@ -8,7 +8,11 @@
 //! a prefab opened for editing replaces the scene in the viewport while the
 //! scene waits, with its own undo history, until the prefab is closed.
 //! Saving the prefab propagates the change to the waiting scene's instances
-//! as an undoable step of that scene.
+//! as an undoable step of that scene. The viewport camera is part of what
+//! waits: closing the prefab returns to the scene exactly as it was framed
+//! (opening one frames the prefab, and testers lost their place in the level
+//! every time they came back), and a prefab reopened in the same session
+//! shows the view it was left with.
 
 use std::collections::BTreeSet;
 
@@ -23,6 +27,7 @@ use ember_runtime::core::{ComponentKind, EntityId, World};
 use super::{
     EditorCore, EditorError, EditorResult, invalid, remove_project_file, write_project_file,
 };
+use crate::camera::EditorCamera;
 use crate::history::{Change, FileChange, History, Snapshot};
 use crate::selection::Selection;
 
@@ -66,6 +71,8 @@ struct StashedScene {
     dirty: bool,
     /// Content hash of the scene file when the editor last saw it.
     hash: Option<u64>,
+    /// The viewport camera looking at the scene.
+    camera: EditorCamera,
 }
 
 /// Records the files an edit writes so that the edit can be undone (and
@@ -781,7 +788,11 @@ impl EditorCore {
             history: std::mem::replace(&mut self.history, History::new(256)),
             dirty: std::mem::replace(&mut self.dirty, false),
             hash: self.scene_hash.take(),
+            camera: self.editor_camera,
         };
+        if let Some(view) = self.prefab_views.get(&path) {
+            self.editor_camera = *view;
+        }
         self.selection.set(Some(root));
         self.prefab_mode = Some(PrefabMode {
             path: path.clone(),
@@ -796,6 +807,12 @@ impl EditorCore {
         self.refresh_prefab_problems();
         self.log.info("editor", format!("editing prefab {path}"));
         Ok(root)
+    }
+
+    /// Was `path` open for editing earlier in this session (reopening it
+    /// shows the view it was left with instead of framing it)?
+    pub fn has_prefab_view(&self, path: &str) -> bool {
+        normalize_path(path).is_ok_and(|p| self.prefab_views.contains_key(&p))
     }
 
     /// Saves the prefab open for editing and updates the instances of the
@@ -872,6 +889,9 @@ impl EditorCore {
             return Ok(());
         };
         let s = mode.scene;
+        self.prefab_views
+            .insert(mode.path.clone(), self.editor_camera);
+        self.editor_camera = s.camera;
         self.reset_lod_previews();
         self.world = s.world;
         self.settings = s.settings;

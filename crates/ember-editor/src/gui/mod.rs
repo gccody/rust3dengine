@@ -7,6 +7,7 @@ pub mod asset_tools;
 pub mod assets;
 pub mod blockout_handles;
 pub mod blockout_ui;
+pub mod code_input;
 pub mod commands;
 pub mod completion;
 pub mod console;
@@ -47,6 +48,8 @@ pub mod reflect;
 pub mod render_tools;
 pub mod script_diagnostics;
 pub mod script_editor;
+#[cfg(test)]
+mod script_typing_tests;
 pub mod search_panel;
 pub mod state;
 pub mod theme;
