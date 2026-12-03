@@ -134,6 +134,8 @@ pub enum Command {
     Palette,
     /// Reset the dock layout.
     ResetLayout,
+    /// Switch to the compact (laptop) layout.
+    CompactLayout,
     /// Preferences window.
     Preferences,
     /// Shortcut list.
@@ -318,6 +320,7 @@ impl Command {
         Command::FindUsages,
         Command::CloseTab,
         Command::ResetLayout,
+        Command::CompactLayout,
         Command::Preferences,
         Command::Shortcuts,
         Command::GettingStarted,
@@ -381,7 +384,8 @@ impl Command {
             Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
-            Command::ResetLayout => "Reset Layout",
+            Command::ResetLayout => "Default Layout",
+            Command::CompactLayout => "Compact Layout (Laptop)",
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
             Command::ToggleGrid => "Toggle Grid",
@@ -465,6 +469,7 @@ impl Command {
             Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
+            Command::CompactLayout => icons::FRAME_CORNERS,
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
             Command::ToggleGrid => icons::GRID_FOUR,
@@ -887,7 +892,11 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::DuplicateArray => super::level_tools::open_array_dialog(core, ui),
         Command::Palette => ui.palette = Some(Default::default()),
-        Command::ResetLayout => ui.reset_layout(),
+        Command::ResetLayout => {
+            ui.reset_layout();
+            ui.view.orientation = true;
+        }
+        Command::CompactLayout => super::layouts::apply(ui, super::layouts::LayoutPreset::Compact),
         Command::Preferences => ui.dialog = Some(Dialog::Preferences),
         Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,

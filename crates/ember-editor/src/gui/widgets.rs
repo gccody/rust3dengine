@@ -129,6 +129,27 @@ pub fn decimals(speed: f64) -> usize {
     }
 }
 
+/// The most decimals (at most `wanted`) with which `v` fits a number
+/// field `width` points wide in `ui`'s button font.
+pub fn fit_decimals(ui: &Ui, v: f32, wanted: usize, width: f32) -> usize {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let room = width - 2.0 * ui.spacing().button_padding.x;
+    let mut d = wanted;
+    while d > 0 {
+        let text = format!("{v:.d$}");
+        let w = ui
+            .painter()
+            .layout_no_wrap(text, font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= room {
+            break;
+        }
+        d -= 1;
+    }
+    d
+}
+
 /// A float drag value with consistent formatting. The range limits what the user enters;
 /// a stored value outside it is shown as it is and never rewritten just by being displayed
 /// (egui would clamp it and report a change, saving an edit nobody made).
@@ -224,7 +245,9 @@ fn axis_field(
     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let _ = resp;
     ui.add_space(-4.0);
-    let d = decimals(speed);
+    // In a narrow panel drop decimals until the number fits its field
+    // instead of running past the panel's edge.
+    let d = fit_decimals(ui, *v, decimals(speed), width);
     changed |= ui
         .add_sized(
             [width, ROW_HEIGHT - 2.0],
@@ -250,7 +273,9 @@ pub fn vec3_fields(ui: &mut Ui, v: &mut Vec3, speed: f64) -> bool {
     // Each axis is a 14 pt badge overlapping its field by 4 pt; five item
     // gaps separate the six widgets.
     let gap = ui.spacing().item_spacing.x;
-    let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(28.0, 120.0);
+    // Never wider than the room left, so the Z field cannot run past the
+    // panel's right edge.
+    let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(16.0, 120.0);
     let mut c = false;
     c |= axis_field(ui, "X", PALETTE.axis_x, &mut v.x, speed, w);
     c |= axis_field(ui, "Y", PALETTE.axis_y, &mut v.y, speed, w);
@@ -803,6 +828,37 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(checked);
+    }
+
+    #[test]
+    fn vector_fields_stay_inside_a_narrow_panel() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for width in [200.0f32, 240.0, 318.0] {
+            let mut right = 0.0f32;
+            let mut panel_right = 0.0f32;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+                egui::CentralPanel::default().show(root, |u| {
+                    u.set_max_width(width);
+                    panel_right = u.max_rect().max.x;
+                    let mut v = Vec3::new(-123.456, 7.5, -1000.25);
+                    vec3_row(u, "Collider size", &mut v, 0.01);
+                    right = u.min_rect().max.x;
+                });
+            });
+            out.textures_delta.clear();
+            assert!(
+                right <= panel_right + 0.5,
+                "{width}: {right} > {panel_right}"
+            );
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+            egui::CentralPanel::default().show(root, |u| {
+                assert_eq!(fit_decimals(u, 1.5, 3, 200.0), 3);
+                assert!(fit_decimals(u, -1000.125, 3, 34.0) < 3);
+            });
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

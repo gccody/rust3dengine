@@ -559,7 +559,8 @@ pub struct ViewToolsState {
     pub palette_free: bool,
     /// The primary selection seen last frame (selection changes reveal it).
     pub last_primary: Option<EntityId>,
-    /// The centre-handle hint was shown this session.
+    /// The user has dropped a selection with S or V: the centre handle's
+    /// hint no longer shows.
     pub surface_hint_shown: bool,
     /// The band below the scene image the placement strip is drawn in
     /// (`None` while the strip is hidden).
@@ -579,6 +580,8 @@ pub struct ViewToolsState {
     pub press_pos: Option<Pos2>,
     /// Snapping of the gizmo drag on the last frame the button was down.
     pub drag_snap: bool,
+    /// The maximized view's mini-inspector has an undo step open.
+    pub mini_editing: bool,
     /// The modal grab / rotate / scale in progress.
     pub modal: Option<super::modal_transform::ModalTransform>,
     /// The mouse button that ended a modal is still held (it must not
@@ -1072,7 +1075,10 @@ pub fn view_menu_rows(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ViewCmd::GridToSelection.run(core, ui);
         }
     });
-    m.separator();
+}
+
+/// The mouse options of the View menu: orbit pivot and middle drag.
+pub fn mouse_rows(m: &mut Ui, ui: &mut UiState) {
     m.label(
         egui::RichText::new("Mouse")
             .small()
@@ -1099,6 +1105,19 @@ pub fn view_menu_rows(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
     });
+}
+
+/// Fly speed in metres per second: 6 m/s at the default orbit distance
+/// (14 m) times the user's multiplier, slower when the view is close to
+/// what it looks at (framed on a crate: about 1 m/s) and faster far out,
+/// three times faster with Shift.
+pub fn fly_speed(multiplier: f32, distance: f32, shift: bool) -> f32 {
+    let near = if distance.is_finite() {
+        (distance / 14.0).clamp(0.15, 3.0)
+    } else {
+        1.0
+    };
+    6.0 * multiplier * near * if shift { 3.0 } else { 1.0 }
 }
 
 /// The hint for the orbit pivot while orbiting: a small cross.

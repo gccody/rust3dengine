@@ -36,9 +36,11 @@ pub mod keymap_ui;
 mod laptop_tests;
 pub mod launcher;
 pub mod layout;
+pub mod layouts;
 pub mod level_tools;
 pub mod light_units;
 pub mod material_ui;
+pub mod mini_inspector;
 pub mod modal_transform;
 pub mod nav_tools;
 pub mod palette;
@@ -58,6 +60,7 @@ pub mod theme;
 mod tutorial_tests;
 pub mod ui_preview;
 pub mod ui_tools;
+pub mod view_menu;
 pub mod view_tools;
 pub mod viewport;
 pub mod widgets;
@@ -1388,7 +1391,13 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         // Only accept layouts that still contain the scene view.
         if layout.iter_all_tabs().any(|(_, t)| *t == state::Tab::Scene) {
             ui.dock = layout;
+        } else {
+            ui.layout_auto = true;
         }
+    } else {
+        // First time on this project: the first frame picks the layout
+        // for the screen (compact on a laptop).
+        ui.layout_auto = true;
     }
     if let Some(c) = session.camera {
         core.editor_camera.set_from_array(c);

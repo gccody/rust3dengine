@@ -75,5 +75,170 @@ fn a_bigger_handle_size_grabs_from_further_away() {
     h.hover(off);
     h.hover(off);
     assert!(h.ui.hovered_axis.is_some(), "the bigger gizmo reaches it");
-    let _ = Tab::Scene;
+}
+
+/// The console's tab title (in the tab bar above its panel).
+fn console_title(h: &Harness) -> egui::Rect {
+    let panel = h.panel(&Tab::Console);
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(panel.min.x, panel.min.y - 2.0),
+        egui::pos2(panel.max.x, panel.min.y + 34.0),
+    );
+    let title = format!("{}  Console", super::icons::TERMINAL_WINDOW);
+    h.find_in(&title, bar).expect("console tab title")
+}
+
+/// Double-clicks the console's tab title.
+fn double_click_console_title(h: &mut Harness) {
+    let title = console_title(h).center();
+    h.hover(title);
+    let ev = |pressed| Event::PointerButton {
+        pos: title,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..2 {
+        h.frame(vec![ev(true)]);
+        h.frame(vec![ev(false)]);
+    }
+    h.idle();
+}
+
+#[test]
+fn double_clicking_a_tab_title_maximizes_its_panel() {
+    let mut h = Harness::with_screen(LAPTOP);
+    double_click_console_title(&mut h);
+    assert!(h.ui.maximized.is_some(), "double-click maximizes");
+    assert!(h.ui.has_tab(&Tab::Console) && !h.ui.has_tab(&Tab::Hierarchy));
+    // (The harness clock does not run, so a second double-click here
+    // would count as a triple click: restore in a fresh window.)
+    let mut h = Harness::with_screen(LAPTOP);
+    h.ui.toggle_maximize_tab(Tab::Console);
+    h.idle();
+    double_click_console_title(&mut h);
+    assert!(h.ui.maximized.is_none(), "and again restores");
+    assert!(h.ui.has_tab(&Tab::Hierarchy));
+}
+
+#[test]
+fn the_surface_tip_shows_on_the_centre_handle_before_first_use() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("Crate", None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let (centre, _) = x_arrow(&h, Vec3::ZERO, 0.0);
+    h.hover(centre);
+    assert_eq!(h.ui.hovered_axis, Some(crate::gizmo::Axis::Center));
+    assert!(
+        h.find_containing("hold S to drop").is_some(),
+        "the tip shows before the first drag"
+    );
+    assert!(h.ui.toasts.is_empty(), "never as a toast");
+    h.ui.view_tools.surface_hint_shown = true;
+    h.hover(centre);
+    assert!(h.find_containing("hold S to drop").is_none());
+}
+
+#[test]
+fn flying_is_slower_close_up() {
+    use super::view_tools::fly_speed;
+    assert_eq!(fly_speed(1.0, 14.0, false), 6.0);
+    assert!(fly_speed(1.0, 2.0, false) < 1.0);
+    assert_eq!(fly_speed(1.0, 2.0, true), 3.0 * fly_speed(1.0, 2.0, false));
+    assert!(fly_speed(1.0, 1000.0, false) <= 18.0);
+    assert_eq!(fly_speed(1.0, f32::NAN, false), 6.0);
+}
+
+/// A harness on a laptop screen whose first frame chose the layout, as a
+/// project opened for the first time does.
+fn laptop() -> Harness {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.ui.layout_auto = true;
+    h.idle();
+    h.idle();
+    h
+}
+
+#[test]
+fn a_laptop_gets_the_compact_layout_with_a_big_scene_view() {
+    let mut h = laptop();
+    let view = h.ui.viewport_rect;
+    assert!(
+        view.width() >= LAPTOP.x * 0.7,
+        "scene view {view:?} is at least 70 % of the width"
+    );
+    assert!(
+        view.area() >= LAPTOP.x * LAPTOP.y * 0.55,
+        "scene image {view:?} covers most of the screen"
+    );
+    // The inspector is narrow but its rows fit.
+    let inspector = h.panel(&Tab::Inspector);
+    assert!(inspector.width() >= 300.0, "{inspector:?}");
+    // Every panel is still one click away.
+    for t in [Tab::Hierarchy, Tab::Assets, Tab::Console, Tab::World] {
+        assert!(h.ui.has_tab(&t), "{t:?}");
+    }
+    // The placement strip has its own band below the image.
+    h.ui.view_tools.palette_open = true;
+    h.idle();
+    h.idle();
+    let band = h.ui.view_tools.place_band.expect("strip band");
+    assert!(band.min.y >= h.ui.viewport_rect.max.y - 0.5, "{band:?}");
+    // No orientation widget over the image in the compact layout.
+    assert!(!h.ui.view.orientation);
+    // A big screen keeps the default layout.
+    let mut big = Harness::with_screen(Vec2::new(1920.0, 1080.0));
+    big.ui.layout_auto = true;
+    big.idle();
+    big.idle();
+    assert!(big.ui.view.orientation);
+    assert!(big.panel(&Tab::Hierarchy).max.x <= big.ui.viewport_rect.min.x + 1.0);
+}
+
+#[test]
+fn the_view_menu_fits_on_a_laptop_screen() {
+    let mut h = laptop();
+    let view = h.find_containing("  View").expect("View menu");
+    h.click(view.center());
+    h.idle();
+    let grid = h.find("Grid").expect("menu open");
+    assert!(grid.max.y < LAPTOP.y);
+    for label in ["Render mode", "Camera and mouse", "Game UI and play"] {
+        let r = h
+            .find_containing(label)
+            .unwrap_or_else(|| panic!("{label}"));
+        assert!(r.max.y <= LAPTOP.y - 20.0, "{label} at {r:?}");
+    }
+}
+
+#[test]
+fn the_maximized_view_floats_a_mini_inspector() {
+    let mut h = laptop();
+    let id = h
+        .core
+        .create_blockout(
+            ember_runtime::core::BlockoutShape::default(),
+            None,
+            ember_runtime::core::Transform::default(),
+        )
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    assert!(h.find("Rise").is_some(), "the inspector shows the stairs");
+    let centre = h.ui.viewport_rect.center();
+    h.hover(centre);
+    h.key(egui::Key::Space, Modifiers::SHIFT);
+    h.idle();
+    assert!(h.ui.maximized.is_some());
+    assert!(!h.ui.has_tab(&Tab::Inspector));
+    let rise = h
+        .find("Rise")
+        .expect("the mini-inspector shows the parameters");
+    assert!(h.ui.viewport_rect.contains(rise.center()));
+    assert!(h.find("Position").is_some());
+    h.key(egui::Key::Space, Modifiers::SHIFT);
+    assert!(h.ui.maximized.is_none());
 }

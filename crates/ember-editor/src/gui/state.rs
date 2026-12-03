@@ -411,6 +411,8 @@ pub struct ViewOptions {
     /// While playing, show the editor camera riding along with the player
     /// instead of the game camera (see `gui::play_follow`).
     pub follow_player: bool,
+    /// The axis widget in the view's corner.
+    pub orientation: bool,
 }
 
 impl Default for ViewOptions {
@@ -427,6 +429,7 @@ impl Default for ViewOptions {
             navmesh: false,
             dimensions: true,
             follow_player: false,
+            orientation: true,
         }
     }
 }
@@ -559,6 +562,12 @@ pub struct UiState {
     pub tab_close_requests: Vec<Tab>,
     /// The full layout while the scene view is maximized.
     pub maximized: Option<DockState<Tab>>,
+    /// A dock tab title was double-clicked: maximize that panel (or restore)
+    /// once the dock is drawn.
+    pub maximize_request: Option<Tab>,
+    /// No layout was saved for this project: the first frame chooses one
+    /// for the screen size (see `gui::layouts::auto_choose`).
+    pub layout_auto: bool,
     /// Script debugger panel state.
     pub debug: super::debugger::DebugUi,
     /// Game UI handles in the scene view.
@@ -719,6 +728,8 @@ impl Default for UiState {
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
             maximized: None,
+            layout_auto: false,
+            maximize_request: None,
             debug: Default::default(),
             ui_tools: Default::default(),
             nav_tools: Default::default(),
@@ -862,7 +873,7 @@ impl UiState {
 
     /// Opens a tab in a sensible place: scripts next to the scene view,
     /// panels in the leaf that hosts the most similar panel.
-    fn open_tab_now(&mut self, tab: Tab) {
+    pub(crate) fn open_tab_now(&mut self, tab: Tab) {
         if self.dock.iter_all_tabs().any(|(_, t)| *t == tab) {
             self.focus_tab_now(tab);
             return;
@@ -918,12 +929,19 @@ impl UiState {
     /// Maximizes the scene view (hiding every other panel) or restores the
     /// previous layout.
     pub fn toggle_maximize(&mut self) {
+        self.toggle_maximize_tab(Tab::Scene);
+    }
+
+    /// Maximizes `tab` (double-clicking its title does this) or, while a
+    /// panel is maximized, restores the previous layout.
+    pub fn toggle_maximize_tab(&mut self, tab: Tab) {
         match self.maximized.take() {
             Some(layout) => self.dock = layout,
-            None => {
-                let full = std::mem::replace(&mut self.dock, DockState::new(vec![Tab::Scene]));
+            None if self.has_tab(&tab) => {
+                let full = std::mem::replace(&mut self.dock, DockState::new(vec![tab]));
                 self.maximized = Some(full);
             }
+            None => {}
         }
         super::focus::validate_scope(self);
     }

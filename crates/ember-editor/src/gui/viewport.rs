@@ -368,8 +368,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             });
             if fly != Vec3::ZERO {
-                let speed =
-                    6.0 * ui.prefs.camera_speed * dt * if modifiers.shift { 3.0 } else { 1.0 };
+                let speed = view_tools::fly_speed(
+                    ui.prefs.camera_speed,
+                    core.editor_camera.distance,
+                    modifiers.shift,
+                ) * dt;
                 core.editor_camera.fly(fly.normalize(), speed);
             }
             u.ctx().request_repaint();
@@ -625,20 +628,6 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             };
             core.begin_edit(label);
             ui.view_tools.drag_snap = snap;
-            if axis == Axis::Center
-                && ui.gizmo_mode == GizmoMode::Translate
-                && !vertex_grab
-                && !ui.prefs.surface_snap
-                && !ui.view_tools.surface_hint_shown
-            {
-                ui.view_tools.surface_hint_shown = true;
-                ui.toast(
-                    ember_runtime::LogLevel::Info,
-                    "Tip: hold S while dragging to drop the selection onto the surface under \
-                     the cursor (the stack button in the toolbar keeps surface snapping on; \
-                     hold V to snap vertex to vertex).",
-                );
-            }
             let dragged: Vec<EntityId> = drags.iter().map(|(_, id)| *id).collect();
             if vertex_grab {
                 level_tools::begin_vertex_drag(core, ui, &dragged, &cam, size, lp);
@@ -757,6 +746,30 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if !primary && ui.drag.is_none() {
         ui.press_axis = None;
+    }
+    // The S / V tip shows on the move tool's centre handle until the user
+    // has dropped something with S or V (never after, never as a toast
+    // over other panels).
+    if ui.drag.is_some() && (ui.level.surface_hold || vertex_key) {
+        ui.view_tools.surface_hint_shown = true;
+    }
+    if !flying
+        && ui.drag.is_none()
+        && ui.hovered_axis == Some(Axis::Center)
+        && ui.gizmo_mode == GizmoMode::Translate
+        && !ui.prefs.surface_snap
+        && !ui.view_tools.surface_hint_shown
+    {
+        badge(
+            &painter,
+            rect,
+            ui.view.stats,
+            &format!(
+                "{}  Drag the centre · hold S to drop it onto the surface · hold V to snap vertex to vertex",
+                icons::LIGHTBULB
+            ),
+            PALETTE.accent,
+        );
     }
 
     // ---- Selection: icons, click, box.
@@ -1367,65 +1380,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                 a.horizontal(|a| {
                     view_tools::view_picker(a, core, ui);
                     a.menu_button(RichText::new(format!("{}  View", icons::EYE)), |m| {
-                        m.checkbox(&mut ui.view.grid, "Grid");
-                        m.checkbox(&mut ui.view.icons, "Light, camera and sound icons");
-                        m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
-                        m.checkbox(&mut ui.view.stats, "Statistics");
-                        m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
-                        m.checkbox(
-                            &mut ui.view.fade_game_ui,
-                            "Fade game UI while editing 3D objects",
-                        );
-                        m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
-                        m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
-                        m.checkbox(
-                            &mut ui.view.follow_player,
-                            "Editor camera follows the player",
-                        );
-                        view_tools::view_menu_rows(m, core, ui);
-                        m.separator();
-                        m.label(
-                            RichText::new("Render mode")
-                                .small()
-                                .color(PALETTE.text_faint),
-                        );
-                        for (i, v) in ember_runtime::renderer::DebugView::ALL.iter().enumerate() {
-                            let selected = usize::from(ui.view.debug_view) == i;
-                            if m.add(egui::Button::new(debug_view_label(*v)).selected(selected))
-                                .clicked()
-                            {
-                                ui.view.debug_view = i as u8;
-                                m.close();
-                            }
-                        }
-                        m.separator();
-                        m.label(RichText::new("Camera").small().color(PALETTE.text_faint));
-                        let mut changed = false;
-                        changed |= widgets::f32_row(
-                            m,
-                            "Fly speed",
-                            &mut ui.prefs.camera_speed,
-                            0.05,
-                            0.05..=50.0,
-                        );
-                        changed |= widgets::f32_row(
-                            m,
-                            "Look sensitivity",
-                            &mut ui.prefs.look_sensitivity,
-                            0.05,
-                            0.1..=5.0,
-                        );
-                        changed |= widgets::bool_row(m, "Invert Y", &mut ui.prefs.invert_y);
-                        changed |= widgets::f32_row(
-                            m,
-                            "Field of view",
-                            &mut core.editor_camera.fov_y_degrees,
-                            0.5,
-                            20.0..=120.0,
-                        );
-                        if changed {
-                            ui.prefs_dirty = true;
-                        }
+                        super::view_menu::contents(m, core, ui);
                     });
                     let game_ui_tip = "Game UI preview: show the scene's menus and HUD in the \
                         view (they fade while a 3D object is selected; see View)";
@@ -1445,9 +1400,14 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
             });
         });
     super::focus::record_scene_overlay(ui, overlay.response.layer_id);
-    // Orientation widget (click an axis to look along it).
-    let center = egui::pos2(rect.max.x - 52.0, rect.min.y + 52.0);
-    orientation_widget(u, core, ui, center);
+    // Orientation widget (click an axis to look along it): smaller in a
+    // small view, and hidden by View › Orientation widget.
+    if ui.view.orientation {
+        let radius = orientation_radius(rect);
+        let center = egui::pos2(rect.max.x - radius - 22.0, rect.min.y + radius + 22.0);
+        orientation_widget(u, core, ui, center, radius);
+    }
+    super::mini_inspector::show(&ctx, core, ui, rect);
     if let Some(band) = ui.view_tools.place_band {
         place_palette::strip(&ctx, core, ui, band);
     }
@@ -1535,8 +1495,23 @@ pub(super) fn overlay_frame() -> egui::Frame {
 /// side in an orthographic view (the camera ends up on the clicked axis'
 /// side), click the centre to switch between perspective and
 /// orthographic.
-fn orientation_widget(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, center: Pos2) {
-    let radius = 30.0;
+/// Radius of the orientation widget in a view of `rect`: 30 points, 20 in
+/// a laptop-sized view.
+pub fn orientation_radius(rect: Rect) -> f32 {
+    if rect.width() < 1100.0 || rect.height() < 600.0 {
+        20.0
+    } else {
+        30.0
+    }
+}
+
+fn orientation_widget(
+    u: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    center: Pos2,
+    radius: f32,
+) {
     let rot = core.editor_camera.rotation().inverse();
     // Painted in the view's own layer (like its hit areas), so floating
     // windows such as the documentation viewer cover it.
@@ -1560,7 +1535,7 @@ fn orientation_widget(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, cente
         if positive {
             painter.line_segment([center, p], Stroke::new(2.0, color));
         }
-        let r = if positive { 8.0 } else { 6.0 };
+        let r = if positive { 8.0 } else { 6.0 } * (radius / 30.0).max(0.8);
         let hit = Rect::from_center_size(p, EVec2::splat(r * 2.0));
         let resp = u.interact(
             hit,
