@@ -20,6 +20,7 @@
 
 pub mod color;
 mod context;
+pub mod custom_shader;
 pub mod effects;
 pub mod error;
 pub mod frame;
@@ -53,6 +54,10 @@ pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, M
 /// Re-export of the wgpu version the renderer is built against.
 pub use wgpu;
 
+pub use custom_shader::{
+    CompiledShader, CustomShaderError, CustomShaderHandle, CustomShaderInfo, CustomShading,
+    ParamKind, ShaderDiagnostic, ShaderParam,
+};
 pub use effects::{ProbeHandle, ReflectionProbeDesc, StylizedShading};
 pub use error::RenderError;
 pub use frame::{

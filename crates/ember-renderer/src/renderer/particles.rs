@@ -204,8 +204,8 @@ impl ParticleRenderer {
                 device,
                 "particle shader",
                 &[
-                    src::COMMON,
-                    src::MESH,
+                    // The mesh module brings the lighting functions of lit particles.
+                    &crate::custom_shader::builtin_mesh_source(),
                     if msaa {
                         SCENE_DEPTH_MSAA
                     } else {

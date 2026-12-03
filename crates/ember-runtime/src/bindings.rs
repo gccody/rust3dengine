@@ -359,6 +359,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_audio::register(&mut r)?;
     crate::bindings_nav::register(&mut r)?;
     crate::bindings_particles::register(&mut r)?;
+    crate::bindings_shaders::register(&mut r)?;
     crate::messages::register(&mut r)?;
     crate::bindings_ui::register(&mut r)?;
     crate::bindings_scene::register(&mut r)?;

@@ -52,6 +52,9 @@ serde_ignored = "0.1.14"
 
 # Graphics / windowing / UI
 wgpu = "30"
+# The WGSL front end and validator wgpu uses (same version): custom material shaders are
+# parsed and validated before they reach the GPU.
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 winit = "0.30"
 egui = { version = "0.37", features = ["default_fonts"] }
 egui-wgpu = { version = "0.37", features = ["winit"] }

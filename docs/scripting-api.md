@@ -1212,6 +1212,43 @@ fn on_update(dt: float) {
 }
 ```
 
+## Custom material shaders
+
+A material can name a custom shader: one of the built-in presets
+(`builtin:ramp`, `builtin:triplanar`, `builtin:vertex_blend`, `builtin:wind`,
+`builtin:dissolve`) or a project `.wgsl` file (see
+[custom-shaders.md](custom-shaders.md) for writing one). Scripts choose the
+shader of an entity's material and animate the parameters the shader declares
+with `// @param` lines. Values are stored on the entity's own material and win
+over a material asset's values, so animating one entity never changes the
+shared asset. These require a live entity with a `mesh_renderer`:
+
+| Method / property | Returns | Description |
+|-------------------|---------|-------------|
+| `shader` | `str` | The inline material's shader (`""` = none). Must be `builtin:<name>` of an existing preset or an existing project `.wgsl` path. A material asset's shader wins over it. |
+| `set_shader_param(name: str, value: float)` | | Sets a parameter (every component to `value`). The name must be declared by the entity's shader; the value must be finite (clamped to ±1000000). |
+| `set_shader_vector(name: str, value: vec3)` | | Sets a vector or colour parameter (`x, y, z`; a fourth component is 1). |
+| `shader_param(name: str)` | `float` | The parameter's value (its first component): the entity's own value, else the shader's declared default. |
+| `shader_vector(name: str)` | `vec3` | The parameter's first three components. |
+
+```spark
+var t: float = 0.0
+
+fn on_start() {
+    self.shader = "builtin:dissolve"
+}
+
+fn on_update(dt: float) {
+    // Burn away over two seconds, then remove the entity.
+    t = t + dt
+    self.set_shader_param("amount", t / 2.0)
+    self.set_shader_vector("edge_color", vec3(0.3, 0.8, 1.0))
+    if t > 2.0 {
+        world.destroy(self)
+    }
+}
+```
+
 ## `tween`
 
 Easing curves for script-driven motion (UI, doors, cameras). `t` is clamped

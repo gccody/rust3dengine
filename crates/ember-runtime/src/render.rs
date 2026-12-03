@@ -374,7 +374,16 @@ pub struct SceneRenderer {
     hud: HudRenderer,
     /// Reflection probe captures (see [`crate::render_effects::ProbeCache`]).
     probes: crate::render_effects::ProbeCache,
+    /// Custom material shaders (see [`crate::material_shaders`]).
+    shaders: crate::material_shaders::ShaderCache,
+    /// Seconds of rendering, the clock of animated custom shaders (`input.time`); wraps at
+    /// [`SHADER_TIME_WRAP`] to keep its precision.
+    time: f32,
 }
+
+/// Period of the custom-shader clock (seconds): long enough that a wrap is rare, short
+/// enough that `f32` keeps sub-millisecond precision.
+pub const SHADER_TIME_WRAP: f32 = 4096.0;
 
 /// Level of detail drawn per entity by a view's last frame (hysteresis), and this frame's.
 #[derive(Debug, Default)]
@@ -446,6 +455,8 @@ impl SceneRenderer {
             particle_textures: HashMap::new(),
             hud: HudRenderer::new(),
             probes: crate::render_effects::ProbeCache::default(),
+            shaders: crate::material_shaders::ShaderCache::default(),
+            time: 0.0,
         })
     }
 
@@ -473,6 +484,7 @@ impl SceneRenderer {
         self.environment = None;
         self.material_assets.clear();
         self.lut = None;
+        self.shaders.clear(&mut self.renderer);
     }
 
     fn drop_model(&mut self, path: &str) {
@@ -659,6 +671,7 @@ impl SceneRenderer {
             changed.extend(self.environment_files.iter().map(|(p, _)| p.clone()));
         }
         changed.extend(self.stale_materials(assets));
+        changed.extend(self.shaders.reload_changed(&mut self.renderer, assets));
         if self.lut.is_some() && files_changed(assets, &self.lut_files) {
             self.lut = None;
             changed.extend(self.lut_files.iter().map(|(p, _)| p.clone()));
@@ -936,7 +949,7 @@ impl SceneRenderer {
         let mut tex = |p: &Option<String>, srgb: bool| {
             p.as_ref().and_then(|p| self.texture(ctx, assets, p, srgb))
         };
-        MaterialParams {
+        let mut params = MaterialParams {
             base_color: m.base_color,
             metallic: m.metallic.clamp(0.0, 1.0),
             roughness: m.roughness.clamp(0.0, 1.0),
@@ -955,7 +968,27 @@ impl SceneRenderer {
             uv_transform: uv_transform(&m.uv_transform),
             sampler: sampler_options(m),
             stylized: crate::render_effects::stylized(&m.stylized),
-        }
+            custom: None,
+        };
+        self.shaders.apply(
+            ctx,
+            &mut self.renderer,
+            assets,
+            m,
+            &mut params,
+            &mut self.errors,
+        );
+        params
+    }
+
+    /// The state of a custom shader this renderer used: its declarations, or the error
+    /// that made its materials render with the error material. `None` when no drawn
+    /// material used `reference` yet.
+    pub fn shader_status(
+        &self,
+        reference: &str,
+    ) -> Option<Result<&ember_renderer::CustomShaderInfo, &str>> {
+        self.shaders.status(reference)
     }
 
     /// The material an entity renders with: its material asset (with the overrides and the
@@ -1171,7 +1204,20 @@ impl SceneRenderer {
                     let material = match (slot, &override_material) {
                         (Some(m), _) => self.material(ctx, assets, &m),
                         (None, Some(m)) => *m,
-                        (None, None) => layer_params(*asset_material, mr),
+                        (None, None) => {
+                            // The entity's shader applies to the model's own materials
+                            // too (wind on an imported tree).
+                            let mut params = layer_params(*asset_material, mr);
+                            self.shaders.apply(
+                                ctx,
+                                &mut self.renderer,
+                                assets,
+                                &mr.material,
+                                &mut params,
+                                &mut self.errors,
+                            );
+                            params
+                        }
                     };
                     self.draws.push(DrawItem {
                         mesh: *mesh,
@@ -1312,6 +1358,7 @@ impl SceneRenderer {
             .last_render
             .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.25));
         self.last_render = Some(now);
+        self.time = (self.time + delta_time) % SHADER_TIME_WRAP;
         let frame = FrameDesc {
             camera,
             sun,
@@ -1328,6 +1375,7 @@ impl SceneRenderer {
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
             reflection_probes: self.probes.descs(),
+            time: self.time,
         };
         self.renderer.render(ctx, &frame, target, width, height);
         let format = self.renderer.output_format();
@@ -1380,6 +1428,7 @@ impl SceneRenderer {
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
             reflection_probes: self.probes.descs(),
+            time: self.time,
         };
         let hud = &mut self.hud;
         self.renderer.render_to_rgba_with_overlay(
@@ -1411,6 +1460,7 @@ impl SceneRenderer {
             draws: &self.draws,
             joint_matrices: &self.joint_matrices,
             morph_weights: &self.morph_weights,
+            time: self.time,
             ..FrameDesc::new(camera, settings)
         };
         self.probes

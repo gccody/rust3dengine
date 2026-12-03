@@ -81,6 +81,16 @@ pub(crate) struct ForwardPipelines {
     pub outline: [wgpu::RenderPipeline; 2],
 }
 
+/// The mesh module of one custom material shader and its pipelines (created on first use
+/// per vertex flavour and sample count, like the built-in ones).
+#[derive(Debug)]
+struct CustomPipelines {
+    module: wgpu::ShaderModule,
+    /// `[rigid, deformed]`.
+    shadow: [Option<ShadowPipelines>; 2],
+    forward: HashMap<(bool, u32), ForwardPipelines>,
+}
+
 /// Pipeline layouts of one vertex flavour.
 #[derive(Debug)]
 struct MeshLayoutSet {
@@ -112,6 +122,8 @@ pub(crate) struct Pipelines {
     pub particle_depth_ms_layout: wgpu::BindGroupLayout,
 
     mesh_module: wgpu::ShaderModule,
+    /// Custom material shaders by [`crate::uniforms::Batch::shader`] key.
+    custom: HashMap<u32, CustomPipelines>,
     /// `[rigid, deformed]`.
     mesh_layouts: [MeshLayoutSet; 2],
     shadow: [Option<ShadowPipelines>; 2],
@@ -228,6 +240,7 @@ fn storage_rw_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindG
 /// Everything needed to build one mesh pipeline.
 struct MeshPipelineDesc<'a> {
     label: &'a str,
+    module: &'a wgpu::ShaderModule,
     layout: &'a wgpu::PipelineLayout,
     fragment: Option<MeshFragment<'a>>,
     depth: wgpu::DepthStencilState,
@@ -302,7 +315,7 @@ impl Pipelines {
             label: Some(d.label),
             layout: Some(d.layout),
             vertex: wgpu::VertexState {
-                module: &self.mesh_module,
+                module: d.module,
                 entry_point: Some(vs),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers,
@@ -319,7 +332,7 @@ impl Pipelines {
                 ..Default::default()
             },
             fragment: d.fragment.map(|f| wgpu::FragmentState {
-                module: &self.mesh_module,
+                module: d.module,
                 entry_point: Some(f.entry),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: f.constants,
@@ -540,7 +553,11 @@ impl Pipelines {
             ],
         });
 
-        let mesh_module = shader(device, "mesh", &[src::COMMON, src::MESH]);
+        let mesh_module = shader(
+            device,
+            "mesh",
+            &[&crate::custom_shader::builtin_mesh_source()],
+        );
         let group_layouts = [
             &view_layout,
             &material_layout,
@@ -712,6 +729,7 @@ impl Pipelines {
             particle_depth_layout,
             particle_depth_ms_layout,
             mesh_module,
+            custom: HashMap::new(),
             mesh_layouts,
             shadow: [None, None],
             forward: HashMap::new(),
@@ -749,55 +767,11 @@ impl Pipelines {
     pub(crate) fn ensure_mesh(&mut self, device: &wgpu::Device, deformed: bool, samples: u32) {
         let flavour = usize::from(deformed);
         if self.shadow[flavour].is_none() {
-            let mut shadow_depth = depth_state(true, wgpu::CompareFunction::LessEqual);
-            shadow_depth.bias = wgpu::DepthBiasState {
-                constant: 0,
-                slope_scale: 1.5,
-                clamp: 0.0,
-            };
-            let layouts = &self.mesh_layouts[flavour];
-            // Shadow casters are rendered without culling, so the winding of mirrored
-            // transforms is irrelevant here.
-            let shadow = self.mesh_pipeline(
-                device,
-                &MeshPipelineDesc {
-                    label: "shadow pipeline",
-                    layout: &layouts.depth_only,
-                    fragment: None,
-                    depth: shadow_depth.clone(),
-                    raster: (None, wgpu::FrontFace::Ccw),
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    deformed,
-                    vertex: VertexStage::Shadow,
-                    samples: 1,
-                },
-            );
-            let shadow_mask = self.mesh_pipeline(
-                device,
-                &MeshPipelineDesc {
-                    label: "masked shadow pipeline",
-                    layout: &layouts.masked,
-                    fragment: Some(MeshFragment {
-                        entry: "fs_shadow_mask",
-                        format: None,
-                        blend: None,
-                        constants: &[],
-                    }),
-                    depth: shadow_depth,
-                    raster: (None, wgpu::FrontFace::Ccw),
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    deformed,
-                    vertex: VertexStage::Main,
-                    samples: 1,
-                },
-            );
-            self.shadow[flavour] = Some(ShadowPipelines {
-                shadow,
-                shadow_mask,
-            });
+            let shadow = self.build_shadow(device, &self.mesh_module, deformed, false);
+            self.shadow[flavour] = Some(shadow);
         }
         if !self.forward.contains_key(&(deformed, samples)) {
-            let forward = self.build_forward(device, deformed, samples);
+            let forward = self.build_forward(device, &self.mesh_module, deformed, samples, false);
             self.forward.insert((deformed, samples), forward);
         }
         if !self.sky.contains_key(&samples) {
@@ -819,11 +793,134 @@ impl Pipelines {
         }
     }
 
+    /// Registers the mesh module of a custom shader under `key` (its pipelines are created
+    /// by [`Self::ensure_custom`]).
+    pub(crate) fn add_custom(&mut self, key: u32, module: wgpu::ShaderModule) {
+        self.custom.insert(
+            key,
+            CustomPipelines {
+                module,
+                shadow: [None, None],
+                forward: HashMap::new(),
+            },
+        );
+    }
+
+    /// Drops a custom shader's module and pipelines.
+    pub(crate) fn remove_custom(&mut self, key: u32) {
+        self.custom.remove(&key);
+    }
+
+    /// Creates a custom shader's shadow and forward pipelines for a flavour and sample count
+    /// if they do not exist yet (the caller wraps this in a wgpu error scope). Returns
+    /// whether the shader is registered.
+    pub(crate) fn ensure_custom(
+        &mut self,
+        device: &wgpu::Device,
+        key: u32,
+        deformed: bool,
+        samples: u32,
+    ) -> bool {
+        let flavour = usize::from(deformed);
+        let Some(set) = self.custom.get(&key) else {
+            return false;
+        };
+        let shadow = set.shadow[flavour]
+            .is_none()
+            .then(|| self.build_shadow(device, &set.module, deformed, true));
+        let forward = (!set.forward.contains_key(&(deformed, samples)))
+            .then(|| self.build_forward(device, &set.module, deformed, samples, true));
+        let Some(set) = self.custom.get_mut(&key) else {
+            return false;
+        };
+        if let Some(shadow) = shadow {
+            set.shadow[flavour] = Some(shadow);
+        }
+        if let Some(forward) = forward {
+            set.forward.insert((deformed, samples), forward);
+        }
+        true
+    }
+
+    /// Whether a custom shader's pipelines for a flavour and sample count exist.
+    pub(crate) fn has_custom(&self, key: u32, deformed: bool, samples: u32) -> bool {
+        self.custom.get(&key).is_some_and(|set| {
+            set.shadow[usize::from(deformed)].is_some()
+                && set.forward.contains_key(&(deformed, samples))
+        })
+    }
+
+    /// Shadow-caster pipelines of one vertex flavour. Custom shaders (`custom`) read the
+    /// material group in every pass (their functions may sample the material's textures),
+    /// so their depth-only pipelines use the masked layout.
+    fn build_shadow(
+        &self,
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        deformed: bool,
+        custom: bool,
+    ) -> ShadowPipelines {
+        let mut shadow_depth = depth_state(true, wgpu::CompareFunction::LessEqual);
+        shadow_depth.bias = wgpu::DepthBiasState {
+            constant: 0,
+            slope_scale: 1.5,
+            clamp: 0.0,
+        };
+        let layouts = &self.mesh_layouts[usize::from(deformed)];
+        // Shadow casters are rendered without culling, so the winding of mirrored
+        // transforms is irrelevant here.
+        let shadow = self.mesh_pipeline(
+            device,
+            &MeshPipelineDesc {
+                label: "shadow pipeline",
+                module,
+                layout: if custom {
+                    &layouts.masked
+                } else {
+                    &layouts.depth_only
+                },
+                fragment: None,
+                depth: shadow_depth.clone(),
+                raster: (None, wgpu::FrontFace::Ccw),
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                deformed,
+                vertex: VertexStage::Shadow,
+                samples: 1,
+            },
+        );
+        let shadow_mask = self.mesh_pipeline(
+            device,
+            &MeshPipelineDesc {
+                label: "masked shadow pipeline",
+                module,
+                layout: &layouts.masked,
+                fragment: Some(MeshFragment {
+                    entry: "fs_shadow_mask",
+                    format: None,
+                    blend: None,
+                    constants: &[],
+                }),
+                depth: shadow_depth,
+                raster: (None, wgpu::FrontFace::Ccw),
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                deformed,
+                vertex: VertexStage::Main,
+                samples: 1,
+            },
+        );
+        ShadowPipelines {
+            shadow,
+            shadow_mask,
+        }
+    }
+
     fn build_forward(
         &self,
         device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
         deformed: bool,
         samples: u32,
+        custom: bool,
     ) -> ForwardPipelines {
         let layouts = &self.mesh_layouts[usize::from(deformed)];
         let reversed_write = depth_state(true, wgpu::CompareFunction::Greater);
@@ -839,6 +936,7 @@ impl Pipelines {
                     device,
                     &MeshPipelineDesc {
                         label,
+                        module,
                         layout: pl,
                         fragment: Some(MeshFragment {
                             entry,
@@ -859,7 +957,11 @@ impl Pipelines {
         ForwardPipelines {
             prepass: build(
                 "prepass pipeline",
-                &layouts.depth_only,
+                if custom {
+                    &layouts.masked
+                } else {
+                    &layouts.depth_only
+                },
                 "fs_prepass",
                 NORMAL_FORMAT,
                 None,
@@ -897,6 +999,7 @@ impl Pipelines {
                     device,
                     &MeshPipelineDesc {
                         label: "outline pipeline",
+                        module,
                         layout: &layouts.main,
                         fragment: Some(MeshFragment {
                             entry: "fs_outline",
@@ -926,6 +1029,28 @@ impl Pipelines {
         self.forward.get(&(deformed, samples))
     }
 
+    /// Forward pipelines of a batch's shader (see [`crate::uniforms::Batch::shader`]):
+    /// the custom shader's when they exist, else the built-in ones.
+    pub(crate) fn forward_for(
+        &self,
+        shader: u32,
+        deformed: bool,
+        samples: u32,
+    ) -> Option<&ForwardPipelines> {
+        self.custom
+            .get(&shader)
+            .and_then(|set| set.forward.get(&(deformed, samples)))
+            .or_else(|| self.forward(deformed, samples))
+    }
+
+    /// Shadow pipelines of a batch's shader (custom when they exist, else built-in).
+    pub(crate) fn shadow_for(&self, shader: u32, deformed: bool) -> Option<&ShadowPipelines> {
+        self.custom
+            .get(&shader)
+            .and_then(|set| set.shadow[usize::from(deformed)].as_ref())
+            .or_else(|| self.shadow(deformed))
+    }
+
     /// Sky pipeline for a sample count (created by [`Self::ensure_mesh`]).
     pub(crate) fn sky(&self, samples: u32) -> Option<&wgpu::RenderPipeline> {
         self.sky.get(&samples)
@@ -943,6 +1068,7 @@ impl Pipelines {
                 device,
                 &MeshPipelineDesc {
                     label: "overdraw pipeline",
+                    module: &self.mesh_module,
                     layout,
                     fragment: Some(MeshFragment {
                         entry: "fs_overdraw",
@@ -988,6 +1114,7 @@ impl Pipelines {
             device,
             &MeshPipelineDesc {
                 label: "wireframe pipeline",
+                module: &self.mesh_module,
                 layout: &self.mesh_layouts[usize::from(deformed)].depth_only,
                 fragment: Some(MeshFragment {
                     entry: "fs_wire",

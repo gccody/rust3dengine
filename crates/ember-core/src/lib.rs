@@ -56,6 +56,7 @@ pub mod input;
 pub mod input_labels;
 pub mod lod;
 pub mod lookdev;
+pub mod material_shader;
 pub mod navigation;
 pub mod pak;
 pub mod particles;

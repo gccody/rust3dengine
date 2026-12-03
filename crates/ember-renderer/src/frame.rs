@@ -203,6 +203,9 @@ pub struct MaterialParams {
     pub sampler: SamplerOptions,
     /// Toon bands, rim light and outline (plain PBR by default).
     pub stylized: StylizedShading,
+    /// A custom material shader and its parameters (`None`: the built-in shading). A
+    /// destroyed or failed shader falls back to the built-in shading.
+    pub custom: Option<crate::custom_shader::CustomShading>,
 }
 
 impl Default for MaterialParams {
@@ -227,6 +230,7 @@ impl Default for MaterialParams {
             uv_transform: UvTransform::IDENTITY,
             sampler: SamplerOptions::default(),
             stylized: StylizedShading::default(),
+            custom: None,
         }
     }
 }
@@ -711,6 +715,9 @@ pub struct FrameDesc<'a> {
     /// Reflection probe volumes (the most relevant [`crate::effects::MAX_FRAME_PROBES`]
     /// are shaded; outside every volume the sky lights the scene).
     pub reflection_probes: &'a [ReflectionProbeDesc],
+    /// Seconds since the game (or preview) started, read by custom material shaders
+    /// (`VertexInput::time`): wind, pulses, scrolling. Non-finite values read as 0.
+    pub time: f32,
 }
 
 impl<'a> FrameDesc<'a> {
@@ -733,6 +740,7 @@ impl<'a> FrameDesc<'a> {
             particle_batches: &[],
             particles: &[],
             reflection_probes: &[],
+            time: 0.0,
         }
     }
 }

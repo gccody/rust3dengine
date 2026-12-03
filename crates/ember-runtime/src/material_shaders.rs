@@ -1,0 +1,439 @@
+//! Custom material shaders in scenes: loading the shader a [`Material`] names, compiling it
+//! through the renderer's validation, caching it per reference, hot-reloading `.wgsl` files
+//! when they change on disk, and turning a material's parameter table into the packed
+//! values the renderer reads.
+//!
+//! Shader code is untrusted (a scene from the internet can carry one), so every failure is
+//! a reported error, never a panic: a material whose shader cannot be read, compiled or
+//! created on the GPU renders with an unmistakable magenta *error material* and the error
+//! (with the line in the user's file) is reported once through the scene renderer's
+//! errors, which the editor shows in its console. Fixing and saving the file reloads it.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::time::SystemTime;
+
+use ember_core::Material;
+use ember_core::assets::AssetSource;
+use ember_core::glam::{Vec3, Vec4};
+use ember_core::material_shader::{ShaderRef, parse_shader_ref};
+use ember_renderer::custom_shader::{self, CompiledShader, CustomShaderError, MAX_SOURCE_BYTES};
+use ember_renderer::{
+    AlphaMode, CustomShaderHandle, CustomShaderInfo, CustomShading, GpuContext, MaterialParams,
+    Renderer,
+};
+
+/// The colour of the error material (emitted, so it shows in any lighting).
+pub const ERROR_COLOR: Vec3 = Vec3::new(1.0, 0.0, 1.0);
+
+/// The source text of a shader reference (a preset's built-in text or the file's).
+///
+/// # Errors
+///
+/// A readable message for unknown presets, missing, oversized or non-UTF-8 files.
+pub fn shader_source(
+    assets: &dyn AssetSource,
+    reference: &ShaderRef,
+) -> Result<Cow<'static, str>, String> {
+    match reference {
+        ShaderRef::Builtin(id) => custom_shader::preset(id)
+            .map(|p| Cow::Borrowed(p.source))
+            .ok_or_else(|| {
+                let known: Vec<&str> = custom_shader::PRESETS.iter().map(|p| p.id).collect();
+                format!(
+                    "unknown built-in shader `{id}` (known: {})",
+                    known.join(", ")
+                )
+            }),
+        ShaderRef::Asset(path) => {
+            if assets
+                .size(path)
+                .is_some_and(|n| n > MAX_SOURCE_BYTES as u64)
+            {
+                return Err(format!(
+                    "the shader is larger than {MAX_SOURCE_BYTES} bytes"
+                ));
+            }
+            let bytes = assets.read(path).map_err(|e| e.to_string())?;
+            String::from_utf8(bytes)
+                .map(Cow::Owned)
+                .map_err(|_| "the shader is not UTF-8 text".to_string())
+        }
+    }
+}
+
+/// Reads and compiles (validates) the shader `reference` names, without a GPU.
+///
+/// # Errors
+///
+/// A one-line message naming the file and, where known, the line of the problem.
+pub fn compile_reference(
+    assets: &dyn AssetSource,
+    reference: &str,
+) -> Result<CompiledShader, String> {
+    let parsed = parse_shader_ref(reference).map_err(|e| e.to_string())?;
+    let source = shader_source(assets, &parsed)?;
+    custom_shader::compile(&source).map_err(|e| describe(reference, &e))
+}
+
+/// `"<reference>:<line>: <message>"` (or without the line when the error has none).
+pub fn describe(reference: &str, error: &CustomShaderError) -> String {
+    match error.line() {
+        Some(line) => {
+            let message = error
+                .diagnostic()
+                .map_or_else(|| error.to_string(), |d| d.message.clone());
+            format!("{reference}:{line}: {message}")
+        }
+        None => format!("{reference}: {error}"),
+    }
+}
+
+/// Packs a material's parameter values for `info` (missing or non-finite ones take the
+/// shader's defaults).
+pub fn pack_params(info: &CustomShaderInfo, params: &BTreeMap<String, Vec4>) -> [Vec4; 4] {
+    info.pack(|p| params.get(&p.name).copied())
+}
+
+/// Turns `params` into the error material (keeps only double-sidedness).
+pub fn error_material(params: &mut MaterialParams) {
+    *params = MaterialParams {
+        base_color: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        metallic: 0.0,
+        roughness: 1.0,
+        emissive: ERROR_COLOR,
+        emissive_strength: 1.0,
+        double_sided: params.double_sided,
+        ..MaterialParams::default()
+    };
+}
+
+/// A shader the cache created on the GPU.
+#[derive(Debug, Clone)]
+pub struct LoadedShader {
+    /// The renderer's handle.
+    pub handle: CustomShaderHandle,
+    /// What the shader declares.
+    pub info: CustomShaderInfo,
+}
+
+#[derive(Debug)]
+struct CachedShader {
+    result: Result<LoadedShader, String>,
+    /// File the shader was read from and its time then (`None` for presets).
+    file: Option<(String, Option<SystemTime>)>,
+    /// A GPU failure of the loaded shader was already reported.
+    gpu_reported: bool,
+}
+
+/// Compiled shaders by reference, with hot reload. Owned by the scene renderer; the GPU
+/// shaders it creates are destroyed when entries are dropped through its methods.
+#[derive(Debug, Default)]
+pub struct ShaderCache {
+    entries: HashMap<String, CachedShader>,
+}
+
+impl ShaderCache {
+    /// Number of cached references (failed ones included).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether nothing is cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The loaded shader of `reference`, loading it on first use. A failure is pushed to
+    /// `errors` once (until the file changes) and gives `Err(())`.
+    fn get(
+        &mut self,
+        ctx: &GpuContext,
+        renderer: &mut Renderer,
+        assets: &dyn AssetSource,
+        reference: &str,
+        errors: &mut Vec<String>,
+    ) -> Result<&mut CachedShader, ()> {
+        if !self.entries.contains_key(reference) {
+            let parsed = parse_shader_ref(reference);
+            let file = match &parsed {
+                Ok(ShaderRef::Asset(path)) => Some((path.clone(), assets.modified(path))),
+                _ => None,
+            };
+            let result = compile_reference(assets, reference).and_then(|compiled| {
+                renderer
+                    .create_custom_shader(ctx, &compiled)
+                    .map(|handle| LoadedShader {
+                        handle,
+                        info: compiled.info().clone(),
+                    })
+                    .map_err(|e| describe(reference, &e))
+            });
+            if let Err(e) = &result {
+                errors.push(e.clone());
+            }
+            self.entries.insert(
+                reference.to_string(),
+                CachedShader {
+                    result,
+                    file,
+                    gpu_reported: false,
+                },
+            );
+        }
+        self.entries.get_mut(reference).ok_or(())
+    }
+
+    /// Sets `params.custom` from the material's shader, or turns `params` into the error
+    /// material when the shader failed. Materials without a shader are left alone.
+    pub fn apply(
+        &mut self,
+        ctx: &GpuContext,
+        renderer: &mut Renderer,
+        assets: &dyn AssetSource,
+        material: &Material,
+        params: &mut MaterialParams,
+        errors: &mut Vec<String>,
+    ) {
+        let Some(reference) = material.shader.as_deref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Ok(entry) = self.get(ctx, renderer, assets, reference, errors) else {
+            error_material(params);
+            return;
+        };
+        let loaded = match &entry.result {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                error_material(params);
+                return;
+            }
+        };
+        if let Some(gpu) = renderer.custom_shader_error(loaded.handle) {
+            if !entry.gpu_reported {
+                entry.gpu_reported = true;
+                errors.push(format!("{reference}: the GPU rejected the shader: {gpu}"));
+            }
+            error_material(params);
+            return;
+        }
+        params.custom = Some(CustomShading {
+            shader: loaded.handle,
+            params: pack_params(&loaded.info, &material.shader_params),
+        });
+        if loaded.info.alpha_clip && params.alpha_mode == AlphaMode::Opaque {
+            params.alpha_mode = AlphaMode::Mask(0.5);
+        }
+    }
+
+    /// The cached state of a reference, if it was used: its declarations or its error.
+    pub fn status(&self, reference: &str) -> Option<Result<&CustomShaderInfo, &str>> {
+        self.entries.get(reference).map(|e| match &e.result {
+            Ok(loaded) => Ok(&loaded.info),
+            Err(message) => Err(message.as_str()),
+        })
+    }
+
+    /// Drops shaders whose file changed (or appeared or disappeared) so they are compiled
+    /// again on next use; returns their paths.
+    pub fn reload_changed(
+        &mut self,
+        renderer: &mut Renderer,
+        assets: &dyn AssetSource,
+    ) -> Vec<String> {
+        let stale: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.file
+                    .as_ref()
+                    .is_some_and(|(path, time)| assets.modified(path) != *time)
+            })
+            .map(|(reference, _)| reference.clone())
+            .collect();
+        let mut paths = Vec::with_capacity(stale.len());
+        for reference in stale {
+            if let Some(entry) = self.entries.remove(&reference) {
+                if let Ok(loaded) = entry.result {
+                    renderer.destroy_custom_shader(loaded.handle);
+                }
+                if let Some((path, _)) = entry.file {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
+
+    /// Drops every shader.
+    pub fn clear(&mut self, renderer: &mut Renderer) {
+        for (_, entry) in self.entries.drain() {
+            if let Ok(loaded) = entry.result {
+                renderer.destroy_custom_shader(loaded.handle);
+            }
+        }
+    }
+}
+
+/// Most shaders [`InfoCache`] remembers (it starts over beyond that).
+const MAX_CACHED_INFOS: usize = 64;
+
+/// The parameter declarations of shaders by reference, re-read when the file changes:
+/// what scripts check parameter names against without compiling the shader.
+#[derive(Debug, Default)]
+pub struct InfoCache {
+    entries: HashMap<String, (Option<SystemTime>, Result<CustomShaderInfo, String>)>,
+    /// The shader reference of material assets by path (`None`: no shader or unreadable).
+    assets: HashMap<String, (Option<SystemTime>, Option<String>)>,
+}
+
+impl InfoCache {
+    /// The shader a mesh renderer draws with: the material asset's, else the inline
+    /// material's (see [`ember_core::lookdev::layer_material`]).
+    pub fn effective_shader(
+        &mut self,
+        assets: &dyn AssetSource,
+        mr: &ember_core::MeshRenderer,
+    ) -> Option<String> {
+        let from_asset = mr
+            .material_asset
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .and_then(|path| {
+                let path = ember_core::lookdev::material_path(path).ok()?;
+                let modified = assets.modified(&path);
+                let fresh = self
+                    .assets
+                    .get(&path)
+                    .is_some_and(|(time, _)| *time == modified);
+                if !fresh {
+                    if self.assets.len() >= MAX_CACHED_INFOS {
+                        self.assets.clear();
+                    }
+                    let shader = assets
+                        .read(&path)
+                        .ok()
+                        .filter(|b| b.len() <= ember_core::lookdev::MAX_MATERIAL_BYTES)
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .and_then(|t| ember_core::lookdev::parse_material(&t).ok())
+                        .and_then(|m| m.shader);
+                    self.assets.insert(path.clone(), (modified, shader));
+                }
+                self.assets.get(&path).and_then(|(_, s)| s.clone())
+            });
+        from_asset.or_else(|| mr.material.shader.clone().filter(|s| !s.is_empty()))
+    }
+
+    /// The declarations of the shader `reference` names.
+    ///
+    /// # Errors
+    ///
+    /// Why the shader cannot be read or its header is malformed.
+    pub fn info(
+        &mut self,
+        assets: &dyn AssetSource,
+        reference: &str,
+    ) -> Result<&CustomShaderInfo, String> {
+        let parsed = parse_shader_ref(reference).map_err(|e| e.to_string())?;
+        let modified = match &parsed {
+            ShaderRef::Asset(path) => assets.modified(path),
+            ShaderRef::Builtin(_) => None,
+        };
+        let fresh = self
+            .entries
+            .get(reference)
+            .is_some_and(|(time, _)| *time == modified);
+        if !fresh {
+            if self.entries.len() >= MAX_CACHED_INFOS {
+                self.entries.clear();
+            }
+            let info = shader_source(assets, &parsed).and_then(|source| {
+                custom_shader::parse_info(&source).map_err(|e| describe(reference, &e))
+            });
+            self.entries.insert(reference.to_string(), (modified, info));
+        }
+        match self.entries.get(reference) {
+            Some((_, Ok(info))) => Ok(info),
+            Some((_, Err(e))) => Err(e.clone()),
+            None => Err(format!("{reference}: not loaded")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_core::assets::FsAssetSource;
+
+    #[test]
+    fn presets_and_files_compile_and_errors_name_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("shaders")).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.path().join("shaders").join(name), bytes).unwrap();
+        };
+        write(
+            "red.wgsl",
+            b"fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.base_color = vec3<f32>(1.0, 0.0, 0.0);\n    return o;\n}\n",
+        );
+        write(
+            "broken.wgsl",
+            b"fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    return 1.0;\n}\n",
+        );
+        write("binary.wgsl", &[0xff, 0xfe, 0x00]);
+        let assets = FsAssetSource::new(dir.path());
+        for preset in custom_shader::PRESETS {
+            let reference = format!("builtin:{}", preset.id);
+            assert!(
+                compile_reference(&assets, &reference).is_ok(),
+                "{reference}"
+            );
+        }
+        assert!(compile_reference(&assets, "shaders/red.wgsl").is_ok());
+        let err = compile_reference(&assets, "shaders/broken.wgsl").unwrap_err();
+        assert!(err.starts_with("shaders/broken.wgsl:2:"), "{err}");
+        assert!(
+            compile_reference(&assets, "shaders/binary.wgsl")
+                .unwrap_err()
+                .contains("UTF-8")
+        );
+        assert!(
+            compile_reference(&assets, "builtin:nope")
+                .unwrap_err()
+                .contains("dissolve")
+        );
+        assert!(compile_reference(&assets, "../escape.wgsl").is_err());
+        assert!(compile_reference(&assets, "shaders/missing.wgsl").is_err());
+    }
+
+    #[test]
+    fn params_pack_with_defaults() {
+        let compiled = custom_shader::compile(
+            custom_shader::preset("dissolve")
+                .map(|p| p.source)
+                .unwrap_or_default(),
+        )
+        .unwrap();
+        let info = compiled.info();
+        let mut params = BTreeMap::new();
+        params.insert("amount".to_string(), Vec4::splat(0.75));
+        let packed = pack_params(info, &params);
+        let amount = info.param("amount").unwrap();
+        let scale = info.param("scale").unwrap();
+        let get = |offset: usize| packed[offset / 4][offset % 4];
+        assert_eq!(get(amount.offset), 0.75);
+        assert_eq!(get(scale.offset), scale.default[0]);
+    }
+
+    #[test]
+    fn error_material_is_emissive_magenta() {
+        let mut params = MaterialParams {
+            double_sided: true,
+            ..MaterialParams::default()
+        };
+        error_material(&mut params);
+        assert_eq!(params.emissive, ERROR_COLOR);
+        assert!(params.double_sided);
+        assert!(params.custom.is_none());
+    }
+}

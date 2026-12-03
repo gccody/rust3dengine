@@ -8,6 +8,7 @@
 //! This file owns the GPU resources (meshes, textures, environment, color LUT, targets and
 //! bind groups); the per-frame CPU preparation and pass encoding live in [`passes`].
 
+mod custom;
 mod particles;
 mod passes;
 mod probes;
@@ -349,6 +350,8 @@ pub struct Renderer {
 
     meshes: Pool<GpuMesh>,
     textures: Pool<GpuTexture>,
+    /// Custom material shaders (their modules and pipelines live in `pipelines`).
+    custom_shaders: Pool<custom::CustomShaderEntry>,
     white: GpuTexture,
     flat_normal: GpuTexture,
     black_view: wgpu::TextureView,
@@ -530,6 +533,7 @@ impl Renderer {
             ibl,
             environment,
             meshes: Pool::default(),
+            custom_shaders: Pool::default(),
             textures: Pool::default(),
             white,
             flat_normal,
@@ -956,6 +960,7 @@ impl Renderer {
             uv_transform: crate::frame::UvTransform::IDENTITY,
             sampler: crate::frame::SamplerOptions::default(),
             stylized: crate::effects::StylizedShading::default(),
+            custom: None,
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);
         let materials: Vec<MaterialParams> = scene

@@ -436,6 +436,18 @@ pub fn layer_material(
     if inline.alpha_mode != crate::components::AlphaMode::Opaque {
         m.alpha_mode = inline.alpha_mode;
     }
+    // The base's shader, else the inline one; the inline parameter values win (scripts
+    // animate them on the entity).
+    if m.shader.is_none() {
+        m.shader.clone_from(&inline.shader);
+    }
+    for (name, value) in &inline.shader_params {
+        if m.shader_params.contains_key(name)
+            || m.shader_params.len() < crate::material_shader::MAX_SHADER_PARAMS
+        {
+            m.shader_params.insert(name.clone(), *value);
+        }
+    }
     m
 }
 
@@ -461,6 +473,9 @@ pub enum MaterialAssetError {
     /// A texture path inside the material is invalid.
     #[error("invalid texture path `{0}` in material asset")]
     BadTexture(String),
+    /// The shader reference inside the material is invalid.
+    #[error("invalid shader `{0}` in material asset (expected builtin:<name> or a .wgsl path)")]
+    BadShader(String),
 }
 
 /// Validates and normalizes a material asset path.
@@ -496,6 +511,12 @@ pub fn parse_material(text: &str) -> Result<Material, MaterialAssetError> {
             *p = normalize_path(p).map_err(|_| MaterialAssetError::BadTexture(p.clone()))?;
         }
     }
+    if let Some(shader) = material.shader.as_mut() {
+        *shader = crate::material_shader::parse_shader_ref(shader)
+            .map_err(|_| MaterialAssetError::BadShader(shader.clone()))?
+            .to_reference();
+    }
+    crate::material_shader::sanitize_params(&mut material.shader_params);
     Ok(material)
 }
 
@@ -681,6 +702,41 @@ mod tests {
         ] {
             assert!(material_path(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn material_assets_carry_shaders_and_layering_merges_parameters() {
+        let mut m = Material {
+            shader: Some("builtin:dissolve".into()),
+            ..Material::default()
+        };
+        m.shader_params
+            .insert("amount".into(), glam::Vec4::new(0.25, 0.0, 0.0, 0.0));
+        let text = material_to_ron(&m).unwrap();
+        assert_eq!(parse_material(&text).unwrap(), m);
+        let parsed = parse_material(
+            "(shader: \"shaders/./water.wgsl\", shader_params: {\"speed\": (1.0, 2.0, 3.0, 4.0), \"bad name\": (1.0, 1.0, 1.0, 1.0)})",
+        )
+        .unwrap();
+        assert_eq!(parsed.shader.as_deref(), Some("shaders/water.wgsl"));
+        assert_eq!(parsed.shader_params.len(), 1, "invalid names are dropped");
+        assert!(matches!(
+            parse_material("(shader: \"../escape.wgsl\")"),
+            Err(MaterialAssetError::BadShader(_))
+        ));
+
+        // The asset's shader with the entity's parameter values on top.
+        let mut inline = Material::default();
+        inline
+            .shader_params
+            .insert("amount".into(), glam::Vec4::splat(0.75));
+        let layered = layer_material(&m, &inline, &MaterialOverrides::default());
+        assert_eq!(layered.shader.as_deref(), Some("builtin:dissolve"));
+        assert_eq!(layered.shader_params["amount"], glam::Vec4::splat(0.75));
+        // A base without a shader takes the entity's.
+        inline.shader = Some("builtin:wind".into());
+        let layered = layer_material(&Material::default(), &inline, &MaterialOverrides::default());
+        assert_eq!(layered.shader.as_deref(), Some("builtin:wind"));
     }
 
     #[test]
