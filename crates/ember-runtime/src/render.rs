@@ -107,6 +107,7 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
             Tonemapping::Aces => Tonemapper::Aces,
             Tonemapping::AgX => Tonemapper::AgX,
             Tonemapping::None => Tonemapper::None,
+            Tonemapping::HuePreserving => Tonemapper::HuePreserving,
         },
         ibl_intensity: env.ibl_intensity,
         show_skybox: env.show_skybox,
@@ -1229,6 +1230,24 @@ impl SceneRenderer {
     /// Particles drawn by the last frame (after culling).
     pub fn drawn_particle_count(&self) -> usize {
         self.renderer.drawn_particle_count()
+    }
+
+    /// Draw calls, triangles and GPU pass timings of the last frame (see
+    /// [`ember_renderer::FrameStats`]).
+    pub fn frame_stats(&self) -> ember_renderer::FrameStats {
+        self.renderer.frame_stats()
+    }
+
+    /// Turns GPU pass timing on or off (off by default; see
+    /// [`ember_renderer::Renderer::set_gpu_timing`]).
+    pub fn set_gpu_timing(&mut self, timing: ember_renderer::GpuTiming) {
+        self.renderer.set_gpu_timing(timing);
+    }
+
+    /// Keeps GPU pass timing on for the next frames (see
+    /// [`ember_renderer::Renderer::request_gpu_timing`]).
+    pub fn request_gpu_timing(&mut self) {
+        self.renderer.request_gpu_timing();
     }
 
     /// The skinning palette and morph weights of a glTF mesh entity, appended to the frame

@@ -34,7 +34,7 @@ game, as in the launcher.)
 | Panel | What it is for |
 |-------|----------------|
 | **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another. |
-| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. |
 | **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
 | **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. |

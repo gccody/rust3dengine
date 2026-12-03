@@ -10,7 +10,7 @@
 //! silently writing a value the engine rejects.
 
 use egui::Ui;
-use ember_runtime::core::glam::{Vec3, Vec4};
+use ember_runtime::core::glam::{Mat4, Vec3, Vec4};
 use ember_runtime::core::lookdev::{TextureFilter, TextureWrap};
 use ember_runtime::core::render_features::{PostProcessVolume, ReflectionProbe};
 use ember_runtime::core::{EntityId, Material, MeshRenderer, World};
@@ -112,12 +112,26 @@ pub const PROBE_HELPER_COLOR: Vec4 = Vec4::new(0.45, 0.9, 1.0, 0.9);
 /// Colour of a post-process volume's helper boxes.
 pub const VOLUME_HELPER_COLOR: Vec4 = Vec4::new(0.95, 0.5, 1.0, 0.9);
 
+/// One helper box of a probe or volume, in the entity's local space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HelperBox {
+    /// Minimum corner.
+    pub min: Vec3,
+    /// Maximum corner.
+    pub max: Vec3,
+    /// Line colour.
+    pub color: Vec4,
+    /// Drawn dashed: the blend band, so it never reads as a doubled outline
+    /// of the box itself.
+    pub dashed: bool,
+}
+
 /// Wire boxes the scene view draws around a selected reflection probe or post-process
-/// volume, as `(min, max, color)` in the entity's local space (`scale` is its world scale,
-/// to turn world-unit blend distances into local ones). A probe shows its box and, inside
-/// it, where the fade-in ends; a volume shows its box and, outside it, where the fade-in
+/// volume, in the entity's local space (`scale` is its world scale, to turn world-unit
+/// blend distances into local ones). A probe shows its box (solid) and, inside it, where
+/// the fade-in ends (dashed); a volume shows its box and, outside it, where the fade-in
 /// starts (nothing for a global volume, which has no extent).
-pub fn volume_boxes(world: &World, id: EntityId, scale: Vec3) -> Vec<(Vec3, Vec3, Vec4)> {
+pub fn volume_boxes(world: &World, id: EntityId, scale: Vec3) -> Vec<HelperBox> {
     let scale = Vec3::from_array(
         scale
             .abs()
@@ -125,31 +139,78 @@ pub fn volume_boxes(world: &World, id: EntityId, scale: Vec3) -> Vec<(Vec3, Vec3
             .map(|c| if c.is_finite() && c > 1e-6 { c } else { 1.0 }),
     );
     let blend_local = |d: f32| Vec3::splat(if d.is_finite() { d.max(0.0) } else { 0.0 }) / scale;
+    let solid = |min, max, color| HelperBox {
+        min,
+        max,
+        color,
+        dashed: false,
+    };
+    let band = |min, max, color: Vec4| HelperBox {
+        min,
+        max,
+        color: color * Vec4::new(1.0, 1.0, 1.0, 0.6),
+        dashed: true,
+    };
     let mut out = Vec::new();
     if let Some(p) = world.get::<ReflectionProbe>(id).map(|p| *p) {
         let half = p.size_clamped() * 0.5;
-        out.push((-half, half, PROBE_HELPER_COLOR));
+        out.push(solid(-half, half, PROBE_HELPER_COLOR));
         let inner = (half - blend_local(p.blend_distance)).max(Vec3::ZERO);
         if inner != half {
-            out.push((
-                -inner,
-                inner,
-                PROBE_HELPER_COLOR * Vec4::new(1.0, 1.0, 1.0, 0.45),
-            ));
+            out.push(band(-inner, inner, PROBE_HELPER_COLOR));
         }
     }
     if let Some(v) = world.get::<PostProcessVolume>(id).map(|v| *v)
         && !v.global
     {
         let half = v.size_clamped() * 0.5;
-        out.push((-half, half, VOLUME_HELPER_COLOR));
+        out.push(solid(-half, half, VOLUME_HELPER_COLOR));
         let outer = half + blend_local(v.blend_distance);
         if outer != half {
-            out.push((
-                -outer,
-                outer,
-                VOLUME_HELPER_COLOR * Vec4::new(1.0, 1.0, 1.0, 0.45),
-            ));
+            out.push(band(-outer, outer, VOLUME_HELPER_COLOR));
+        }
+    }
+    out
+}
+
+/// World length of one dash period of a dashed helper box edge.
+pub const DASH_PERIOD: f32 = 0.3;
+
+/// The line segments of a box's twelve edges after the transform `m`;
+/// a dashed box cuts each edge into dashes of [`DASH_PERIOD`] (60 % drawn),
+/// between 2 and 64 per edge.
+pub fn box_segments(m: Mat4, min: Vec3, max: Vec3, dashed: bool) -> Vec<(Vec3, Vec3)> {
+    let corner = |x: bool, y: bool, z: bool| {
+        m.transform_point3(Vec3::new(
+            if x { max.x } else { min.x },
+            if y { max.y } else { min.y },
+            if z { max.z } else { min.z },
+        ))
+    };
+    let mut edges = Vec::with_capacity(12);
+    for (y, z) in [(false, false), (true, false), (false, true), (true, true)] {
+        edges.push((corner(false, y, z), corner(true, y, z)));
+    }
+    for (x, z) in [(false, false), (true, false), (false, true), (true, true)] {
+        edges.push((corner(x, false, z), corner(x, true, z)));
+    }
+    for (x, y) in [(false, false), (true, false), (false, true), (true, true)] {
+        edges.push((corner(x, y, false), corner(x, y, true)));
+    }
+    if !dashed {
+        return edges;
+    }
+    let mut out = Vec::new();
+    for (a, b) in edges {
+        let len = (b - a).length();
+        if !len.is_finite() {
+            continue;
+        }
+        let n = ((len / DASH_PERIOD).round() as usize).clamp(2, 64);
+        for i in 0..n {
+            let t0 = i as f32 / n as f32;
+            let t1 = (i as f32 + 0.6) / n as f32;
+            out.push((a.lerp(b, t0), a.lerp(b, t1)));
         }
     }
     out
@@ -175,11 +236,12 @@ mod tests {
             .unwrap();
         let boxes = volume_boxes(&world, probe, Vec3::ONE);
         assert_eq!(boxes.len(), 2);
-        assert_eq!(boxes[0].1, Vec3::new(2.0, 1.0, 3.0));
-        assert_eq!(boxes[1].1, Vec3::new(1.5, 0.5, 2.5), "fade ends inside");
+        assert_eq!(boxes[0].max, Vec3::new(2.0, 1.0, 3.0));
+        assert!(!boxes[0].dashed && boxes[1].dashed, "the band is dashed");
+        assert_eq!(boxes[1].max, Vec3::new(1.5, 0.5, 2.5), "fade ends inside");
         // A scaled entity: blend distances are world units.
         let scaled = volume_boxes(&world, probe, Vec3::new(2.0, 1.0, 1.0));
-        assert_eq!(scaled[1].1, Vec3::new(1.75, 0.5, 2.5));
+        assert_eq!(scaled[1].max, Vec3::new(1.75, 0.5, 2.5));
 
         let volume = world.spawn();
         world
@@ -193,7 +255,7 @@ mod tests {
             )
             .unwrap();
         let boxes = volume_boxes(&world, volume, Vec3::ONE);
-        assert_eq!(boxes[1].1, Vec3::splat(2.0), "fade starts outside");
+        assert_eq!(boxes[1].max, Vec3::splat(2.0), "fade starts outside");
         world.get_mut::<PostProcessVolume>(volume).unwrap().global = true;
         assert!(volume_boxes(&world, volume, Vec3::ONE).is_empty());
         // No blend: just the box; nothing for other entities.
@@ -204,6 +266,33 @@ mod tests {
         assert_eq!(volume_boxes(&world, probe, Vec3::ONE).len(), 1);
         let plain = world.spawn();
         assert!(volume_boxes(&world, plain, Vec3::ONE).is_empty());
+    }
+
+    #[test]
+    fn dashed_boxes_cut_their_edges() {
+        let solid = box_segments(Mat4::IDENTITY, Vec3::ZERO, Vec3::splat(3.0), false);
+        assert_eq!(solid.len(), 12);
+        let total: f32 = solid.iter().map(|(a, b)| (*b - *a).length()).sum();
+        assert!((total - 36.0).abs() < 1e-4, "every edge once");
+        let dashed = box_segments(Mat4::IDENTITY, Vec3::ZERO, Vec3::splat(3.0), true);
+        assert_eq!(dashed.len(), 12 * 10, "3 m edges in 0.3 m periods");
+        let drawn: f32 = dashed.iter().map(|(a, b)| (*b - *a).length()).sum();
+        assert!((drawn - 36.0 * 0.6).abs() < 1e-3);
+        // Tiny and huge boxes stay bounded.
+        assert_eq!(
+            box_segments(Mat4::IDENTITY, Vec3::ZERO, Vec3::splat(0.01), true).len(),
+            24
+        );
+        assert_eq!(
+            box_segments(
+                Mat4::from_scale(Vec3::splat(1e4)),
+                Vec3::ZERO,
+                Vec3::ONE,
+                true
+            )
+            .len(),
+            12 * 64
+        );
     }
 
     #[test]

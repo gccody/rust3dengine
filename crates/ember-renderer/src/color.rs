@@ -72,6 +72,63 @@ pub fn kelvin_to_linear_rgb(kelvin: f32) -> Vec3 {
     }
 }
 
+/// Stephen Hill's fitted ACES (RRT + ODT) curve on linear Rec.709, the CPU twin of the
+/// tonemap shader's `aces_fitted` (used to document and test the shader's curves).
+#[must_use]
+pub fn aces_fitted(color: Vec3) -> Vec3 {
+    let input = Mat3::from_cols(
+        Vec3::new(0.59719, 0.07600, 0.02840),
+        Vec3::new(0.35458, 0.90834, 0.13383),
+        Vec3::new(0.04823, 0.01566, 0.83777),
+    );
+    let output = Mat3::from_cols(
+        Vec3::new(1.60475, -0.10208, -0.00327),
+        Vec3::new(-0.53108, 1.10813, -0.07276),
+        Vec3::new(-0.07367, -0.00605, 1.07602),
+    );
+    let v = input * color;
+    let a = v * (v + 0.024_578_6) - 0.000_090_537;
+    let b = v * (0.983_729 * v + 0.432_951) + 0.238_081;
+    (output * (a / b)).clamp(Vec3::ZERO, Vec3::ONE)
+}
+
+/// Peak brightness (in exposed scene units) where the hue-preserving tonemapper starts to
+/// blend towards white.
+pub const HUE_PRESERVING_WHITE_START: f32 = 4.0;
+
+/// The largest half-float value; the tone-map shader clamps scene colour to it.
+const MAX_HALF: f32 = 65504.0;
+
+/// The hue-preserving tonemapper (CPU twin of the shader's `hue_preserving`): the ACES curve
+/// applied to the brightest channel and the colour scaled with it, so the ratio between the
+/// channels (hue and saturation) survives. ACES and AgX map each channel on its own, which
+/// pushes bright saturated colours (an orange emissive of 20) towards yellow and white; this
+/// keeps them orange. Far beyond the display range (peak above
+/// [`HUE_PRESERVING_WHITE_START`]) the colour blends gently towards white (at most half way),
+/// so extreme highlights still read as bright.
+#[must_use]
+pub fn hue_preserving_tonemap(color: Vec3) -> Vec3 {
+    // The tone-map shader clamps its input to the half-float range first
+    // (`clamp(c, 0, 65504)`), so an infinite channel is very bright, not
+    // black. NaN counts as 0.
+    let c = Vec3::from_array(color.to_array().map(|v| {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(0.0, MAX_HALF)
+        }
+    }));
+    let peak = c.max_element();
+    if peak <= 1e-6 {
+        return Vec3::ZERO;
+    }
+    let mapped = aces_fitted(Vec3::splat(peak)).y;
+    let ratio = c / peak;
+    let white = 1.0 - (-(peak - HUE_PRESERVING_WHITE_START).max(0.0) / 64.0).exp();
+    let ratio = ratio.lerp(Vec3::ONE, white * 0.5);
+    (ratio * mapped).clamp(Vec3::ZERO, Vec3::ONE)
+}
+
 // Linear Rec.709 <-> LMS (the CAT matrices used by Unity's white balance).
 const LIN_TO_LMS: [[f32; 3]; 3] = [
     [3.904_05e-1, 5.499_41e-1, 8.926_32e-3],
@@ -160,6 +217,42 @@ pub fn exposure_from_ev100(ev100: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hue_preserving_tonemap_keeps_bright_colours_saturated() {
+        let orange = Vec3::new(20.0, 5.0, 0.5);
+        let aces = aces_fitted(orange);
+        let hue = hue_preserving_tonemap(orange);
+        // ACES pushes a bright orange towards yellow-white: green catches up with red.
+        assert!(aces.y / aces.x > 0.85, "{aces}");
+        // Hue-preserving keeps the channel ratio close to the input's 0.25.
+        assert!(hue.y / hue.x < 0.4, "{hue}");
+        assert!(
+            hue.x > 0.95,
+            "the brightest channel still reaches the top: {hue}"
+        );
+        // Grey maps exactly like ACES; black and garbage are black.
+        let grey = Vec3::splat(0.18);
+        assert!((hue_preserving_tonemap(grey) - aces_fitted(grey)).length() < 1e-5);
+        assert_eq!(hue_preserving_tonemap(Vec3::ZERO), Vec3::ZERO);
+        assert_eq!(hue_preserving_tonemap(Vec3::splat(f32::NAN)), Vec3::ZERO);
+        // Like the shader (which clamps to the half-float range first), an
+        // infinite channel is as bright as 65504, not black.
+        let inf = hue_preserving_tonemap(Vec3::new(f32::INFINITY, 0.0, 0.0));
+        assert_eq!(inf, hue_preserving_tonemap(Vec3::new(65504.0, 0.0, 0.0)));
+        assert!(inf.x > 0.95, "{inf}");
+        assert_eq!(
+            hue_preserving_tonemap(Vec3::new(-1.0, -2.0, 0.0)),
+            Vec3::ZERO
+        );
+        // Monotonic in brightness.
+        let mut last = 0.0;
+        for i in 1..200 {
+            let v = hue_preserving_tonemap(Vec3::new(1.0, 0.3, 0.1) * i as f32 * 0.25).x;
+            assert!(v >= last - 1e-6, "{i}");
+            last = v;
+        }
+    }
 
     #[test]
     fn kelvin_matches_known_colors() {

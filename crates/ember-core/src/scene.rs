@@ -264,6 +264,15 @@ pub enum SceneError {
     /// The document is larger than [`MAX_SCENE_BYTES`].
     #[error("the document is {0} bytes; scenes are limited to {MAX_SCENE_BYTES} bytes")]
     TooLarge(usize),
+    /// A scene setting has a value the engine does not support (see
+    /// [`SceneSettings::validate`]).
+    #[error("invalid scene setting `{field}`: {message}")]
+    InvalidSetting {
+        /// Dotted path of the setting (`environment.msaa_samples`).
+        field: String,
+        /// What is wrong and what is allowed.
+        message: String,
+    },
 }
 
 impl From<ron::error::SpannedError> for SceneError {
@@ -294,6 +303,10 @@ pub enum Tonemapping {
     AgX,
     /// Clamp only.
     None,
+    /// The ACES curve applied to each pixel's brightest channel with the
+    /// colour scaled along: saturated highlights (emissive, neon, fire) keep
+    /// their hue instead of turning white.
+    HuePreserving,
 }
 
 /// Bloom post-process settings.
@@ -539,6 +552,12 @@ impl EnvironmentSettings {
     }
 }
 
+/// Whether `n` is an MSAA sample count the renderer supports (1 = off, 2, 4
+/// or 8).
+pub fn is_valid_msaa(n: u32) -> bool {
+    matches!(n, 1 | 2 | 4 | 8)
+}
+
 /// Per-scene settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -547,6 +566,230 @@ pub struct SceneSettings {
     pub gravity: Vec3,
     /// Rendering environment.
     pub environment: EnvironmentSettings,
+}
+
+impl SceneSettings {
+    /// Every setting the engine does not support: values outside a fixed
+    /// set or range the renderer supports (sample counts, cascade counts,
+    /// shadow map sizes) and every number that is not finite (JSON cannot
+    /// carry infinity or NaN, so one would make the settings unreadable over
+    /// RPC). Empty when everything is valid.
+    pub fn problems(&self) -> Vec<SettingProblem> {
+        let mut out = Vec::new();
+        let mut bad = |field: &str, message: String| {
+            out.push(SettingProblem {
+                field: field.to_string(),
+                message,
+            });
+        };
+        for path in crate::finite::non_finite_paths(self) {
+            bad(&path, "must be a finite number".into());
+        }
+        let env = &self.environment;
+        let sh = &env.shadows;
+        if !is_valid_msaa(env.msaa_samples) {
+            bad(
+                "environment.msaa_samples",
+                format!("must be 1 (off), 2, 4 or 8, got {}", env.msaa_samples),
+            );
+        }
+        if !(1..=4).contains(&sh.cascades) {
+            bad(
+                "environment.shadows.cascades",
+                format!("must be 1 to 4, got {}", sh.cascades),
+            );
+        }
+        if !(256..=8192).contains(&sh.resolution) {
+            bad(
+                "environment.shadows.resolution",
+                format!("must be 256 to 8192 texels, got {}", sh.resolution),
+            );
+        }
+        if sh.max_local_shadows > MAX_LOCAL_SHADOWS {
+            bad(
+                "environment.shadows.max_local_shadows",
+                format!(
+                    "must be 0 to {MAX_LOCAL_SHADOWS}, got {}",
+                    sh.max_local_shadows
+                ),
+            );
+        }
+        if !(512..=8192).contains(&sh.local_atlas_resolution) {
+            bad(
+                "environment.shadows.local_atlas_resolution",
+                format!(
+                    "must be 512 to 8192 texels, got {}",
+                    sh.local_atlas_resolution
+                ),
+            );
+        }
+        if !(64..=sh.local_atlas_resolution.max(64)).contains(&sh.local_tile_resolution) {
+            bad(
+                "environment.shadows.local_tile_resolution",
+                format!(
+                    "must be 64 texels up to the atlas size ({}), got {}",
+                    sh.local_atlas_resolution, sh.local_tile_resolution
+                ),
+            );
+        }
+        out
+    }
+
+    /// Checks that every setting is supported (see [`Self::problems`]).
+    /// Renderers clamp out-of-range values and scene loads repair them
+    /// ([`Self::sanitize`]); editors and the RPC API validate what users
+    /// type, so a value that would silently change (MSAA 3 becoming 2) is
+    /// refused with an explanation instead.
+    pub fn validate(&self) -> Result<(), SceneError> {
+        match self.problems().into_iter().next() {
+            Some(p) => Err(p.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks an edit from `before` to `self`: refuses only problems the
+    /// edit introduced (a new invalid value, or a changed one that is still
+    /// invalid). A setting that was already unsupported and that the edit
+    /// left alone never blocks an unrelated change.
+    pub fn validate_change(&self, before: &SceneSettings) -> Result<(), SceneError> {
+        let old = before.problems();
+        match self.problems().into_iter().find(|p| !old.contains(p)) {
+            Some(p) => Err(p.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Repairs unsupported settings in place, returning one note per
+    /// repair: a non-finite number takes its default, a sample count the
+    /// nearest supported one below it, counts and sizes are clamped into
+    /// their range, and a shadow tile never exceeds its atlas. Scene loads
+    /// call this, so stored settings are always valid.
+    pub fn sanitize(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let non_finite = crate::finite::non_finite_paths(self);
+        if !non_finite.is_empty() {
+            match replace_non_finite(self) {
+                Some(fixed) => {
+                    *self = fixed;
+                    for p in non_finite {
+                        notes.push(format!(
+                            "setting `{p}` was not a finite number; reset to its default"
+                        ));
+                    }
+                }
+                None => {
+                    // The value could not be rebuilt (should not happen for
+                    // plain settings): fall back to the defaults entirely.
+                    *self = SceneSettings::default();
+                    notes.push("scene settings held invalid numbers; reset to the defaults".into());
+                }
+            }
+        }
+        let env = &mut self.environment;
+        let mut fix_u32 = |field: &str, v: &mut u32, fixed: u32| {
+            if *v != fixed {
+                notes.push(format!(
+                    "setting `{field}`: {} is not supported; using {fixed}",
+                    *v
+                ));
+                *v = fixed;
+            }
+        };
+        let msaa = [8, 4, 2, 1]
+            .into_iter()
+            .find(|n| *n <= env.msaa_samples)
+            .unwrap_or(1);
+        fix_u32("environment.msaa_samples", &mut env.msaa_samples, msaa);
+        let sh = &mut env.shadows;
+        let cascades = sh.cascades.clamp(1, 4);
+        fix_u32("environment.shadows.cascades", &mut sh.cascades, cascades);
+        let resolution = sh.resolution.clamp(256, 8192);
+        fix_u32(
+            "environment.shadows.resolution",
+            &mut sh.resolution,
+            resolution,
+        );
+        let max_local = sh.max_local_shadows.min(MAX_LOCAL_SHADOWS);
+        fix_u32(
+            "environment.shadows.max_local_shadows",
+            &mut sh.max_local_shadows,
+            max_local,
+        );
+        let atlas = sh.local_atlas_resolution.clamp(512, 8192);
+        fix_u32(
+            "environment.shadows.local_atlas_resolution",
+            &mut sh.local_atlas_resolution,
+            atlas,
+        );
+        let tile = sh.local_tile_resolution.clamp(64, atlas);
+        fix_u32(
+            "environment.shadows.local_tile_resolution",
+            &mut sh.local_tile_resolution,
+            tile,
+        );
+        notes
+    }
+}
+
+/// The most point and spot lights shadowed per frame.
+pub const MAX_LOCAL_SHADOWS: u32 = 32;
+
+/// One unsupported scene setting (see [`SceneSettings::problems`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingProblem {
+    /// Dotted path of the setting (`environment.msaa_samples`,
+    /// `environment.sky_tint[1]`).
+    pub field: String,
+    /// What is wrong and what is allowed.
+    pub message: String,
+}
+
+impl From<SettingProblem> for SceneError {
+    fn from(p: SettingProblem) -> Self {
+        SceneError::InvalidSetting {
+            field: p.field,
+            message: p.message,
+        }
+    }
+}
+
+/// `settings` with every non-finite number replaced by its default: JSON
+/// writes non-finite floats as `null`, and each `null` where the defaults
+/// hold a value takes that value. `None` when the result does not load.
+fn replace_non_finite(settings: &SceneSettings) -> Option<SceneSettings> {
+    fn fill(v: &mut serde_json::Value, d: &serde_json::Value) {
+        use serde_json::Value;
+        match (v, d) {
+            (Value::Object(m), Value::Object(dm)) => {
+                for (k, x) in m.iter_mut() {
+                    if let Some(dx) = dm.get(k) {
+                        if x.is_null() && !dx.is_null() {
+                            *x = dx.clone();
+                        } else {
+                            fill(x, dx);
+                        }
+                    }
+                }
+            }
+            (Value::Array(a), Value::Array(da)) => {
+                for (x, dx) in a.iter_mut().zip(da) {
+                    if x.is_null() && !dx.is_null() {
+                        *x = dx.clone();
+                    } else {
+                        fill(x, dx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(settings).ok()?;
+    let d = serde_json::to_value(SceneSettings::default()).ok()?;
+    fill(&mut v, &d);
+    let fixed: SceneSettings = serde_json::from_value(v).ok()?;
+    crate::finite::first_non_finite(&fixed)
+        .is_none()
+        .then_some(fixed)
 }
 
 impl Default for SceneSettings {
@@ -665,6 +908,10 @@ impl SceneFile {
             Some(ExposureMigration::LegacyIgnored(note)) => warnings.push(note),
             None => {}
         }
+        // Renderers clamp unsupported settings anyway; repairing them here
+        // keeps the stored settings valid, so an edit (or RPC patch) is
+        // never refused over a value it did not touch.
+        warnings.extend(scene.settings.sanitize());
         scene.version = FORMAT_VERSION;
         scene.header = leading_comments(text);
         validate_ids(&scene.entities)?;
@@ -864,6 +1111,111 @@ impl Prefab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_validation_refuses_unsupported_values() {
+        assert!(SceneSettings::default().validate().is_ok());
+        let mut s = SceneSettings::default();
+        s.environment.msaa_samples = 3;
+        let e = s.validate().unwrap_err();
+        assert!(e.to_string().contains("msaa_samples"), "{e}");
+        for n in [1, 2, 4, 8] {
+            s.environment.msaa_samples = n;
+            assert!(s.validate().is_ok());
+        }
+        s.environment.shadows.cascades = 0;
+        assert!(s.validate().is_err());
+        s.environment.shadows.cascades = 4;
+        s.environment.shadows.local_tile_resolution = 8192;
+        s.environment.shadows.local_atlas_resolution = 4096;
+        assert!(s.validate().is_err(), "a tile larger than the atlas");
+        s.environment.shadows.local_tile_resolution = 512;
+        s.gravity.y = f32::NAN;
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn every_non_finite_number_is_a_problem() {
+        let mut s = SceneSettings::default();
+        s.environment.fog.max_opacity = f32::INFINITY;
+        s.environment.grading.lift.y = f32::NAN;
+        s.environment.auto_exposure.min_ev = f32::NEG_INFINITY;
+        s.environment.ssao.direct_lighting = f32::INFINITY;
+        let fields: Vec<String> = s.problems().into_iter().map(|p| p.field).collect();
+        for f in [
+            "environment.fog.max_opacity",
+            "environment.grading.lift[1]",
+            "environment.auto_exposure.min_ev",
+            "environment.ssao.direct_lighting",
+        ] {
+            assert!(fields.iter().any(|x| x == f), "{f} in {fields:?}");
+        }
+        let e = s.validate().unwrap_err().to_string();
+        assert!(e.contains("finite"), "{e}");
+    }
+
+    #[test]
+    fn only_problems_an_edit_introduces_are_refused() {
+        let mut stored = SceneSettings::default();
+        stored.environment.shadows.local_atlas_resolution = 512;
+        stored.environment.shadows.local_tile_resolution = 1024;
+        assert!(stored.validate().is_err());
+        // An unrelated edit passes.
+        let mut next = stored.clone();
+        next.gravity.y = -1.62;
+        next.validate_change(&stored).unwrap();
+        // A new problem does not.
+        next.environment.msaa_samples = 3;
+        assert!(next.validate_change(&stored).is_err());
+        // Changing the bad value to another bad one is refused, fixing it
+        // passes.
+        let mut next = stored.clone();
+        next.environment.shadows.local_tile_resolution = 2048;
+        assert!(next.validate_change(&stored).is_err());
+        next.environment.shadows.local_tile_resolution = 256;
+        next.validate_change(&stored).unwrap();
+    }
+
+    #[test]
+    fn sanitize_repairs_what_the_renderer_does_not_support() {
+        let mut s = SceneSettings::default();
+        s.environment.msaa_samples = 6;
+        s.environment.shadows.cascades = 9;
+        s.environment.shadows.resolution = 64;
+        s.environment.shadows.max_local_shadows = 40;
+        s.environment.shadows.local_atlas_resolution = 512;
+        s.environment.shadows.local_tile_resolution = 1024;
+        s.environment.fog.max_opacity = f32::INFINITY;
+        s.environment.sky_tint.y = f32::NAN;
+        s.environment.fog.density = 0.5;
+        let notes = s.sanitize();
+        assert_eq!(notes.len(), 7, "{notes:?}");
+        assert!(s.validate().is_ok(), "{:?}", s.problems());
+        let d = SceneSettings::default();
+        assert_eq!(s.environment.msaa_samples, 4);
+        assert_eq!(s.environment.shadows.cascades, 4);
+        assert_eq!(s.environment.shadows.resolution, 256);
+        assert_eq!(s.environment.shadows.max_local_shadows, 32);
+        assert_eq!(s.environment.shadows.local_tile_resolution, 512);
+        assert_eq!(s.environment.fog.max_opacity, d.environment.fog.max_opacity);
+        assert_eq!(s.environment.sky_tint, d.environment.sky_tint);
+        assert_eq!(s.environment.fog.density, 0.5, "valid values are kept");
+        assert!(s.sanitize().is_empty(), "nothing left to repair");
+    }
+
+    #[test]
+    fn scene_loads_repair_unsupported_settings_with_a_warning() {
+        let text = "(version: 2, settings: (environment: (msaa_samples: 3, fog: (max_opacity: inf), shadows: (local_atlas_resolution: 512, local_tile_resolution: 1024))), entities: [])";
+        let (scene, warnings) = SceneFile::from_ron_with_warnings(text).unwrap();
+        assert!(scene.settings.validate().is_ok());
+        assert_eq!(scene.settings.environment.msaa_samples, 2);
+        assert_eq!(
+            scene.settings.environment.shadows.local_tile_resolution,
+            512
+        );
+        assert!(scene.settings.environment.fog.max_opacity.is_finite());
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+    }
 
     #[test]
     fn legacy_exposure_multiplier_migrates_to_ev() {

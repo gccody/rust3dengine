@@ -8,6 +8,8 @@ pub mod assets;
 pub mod blockout_handles;
 pub mod blockout_ui;
 pub mod code_input;
+pub mod color_field;
+pub mod color_wheels;
 pub mod commands;
 pub mod completion;
 pub mod console;
@@ -21,6 +23,7 @@ pub mod external_editor;
 pub mod field_hints;
 pub mod find;
 pub mod focus;
+pub mod grading_ui;
 #[cfg(test)]
 mod harness;
 pub mod hierarchy;
@@ -29,6 +32,7 @@ pub mod import_dialog;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;
+pub mod inspector_lights;
 pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod keymap;
@@ -37,20 +41,25 @@ pub mod launcher;
 pub mod layout;
 pub mod level_tools;
 pub mod light_units;
+#[cfg(test)]
+mod lookdev_tests;
 pub mod material_ui;
 pub mod nav_tools;
 pub mod palette;
 pub mod place_palette;
 pub mod prefab_ui;
 pub mod previews;
+pub mod prop_rows;
 pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
+pub mod scene_settings;
 pub mod script_diagnostics;
 pub mod script_editor;
 #[cfg(test)]
 mod script_typing_tests;
 pub mod search_panel;
+pub mod stable_ids;
 pub mod state;
 pub mod theme;
 #[cfg(test)]
@@ -60,7 +69,6 @@ pub mod ui_tools;
 pub mod view_tools;
 pub mod viewport;
 pub mod widgets;
-pub mod world_panel;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -143,6 +151,11 @@ impl FrameCapture for GuiCapture<'_> {
         job: &crate::asset_preview::PreviewJob,
     ) -> Result<Vec<u8>, String> {
         crate::host::preview_with(self.ctx, self.previews, core, job)
+    }
+
+    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
+        self.scene.request_gpu_timing();
+        Some(self.scene.frame_stats())
     }
 }
 
@@ -813,12 +826,9 @@ impl App {
                         (None, Some(g)) if (g - o).length() < 500.0 => g,
                         _ => o + d * 10.0,
                     };
-                    let lower = path.to_lowercase();
-                    let onto = if lower.ends_with(".spk")
-                        || [".wav", ".ogg", ".mp3", ".flac"]
-                            .iter()
-                            .any(|e| lower.ends_with(e))
-                    {
+                    // Scripts, sounds and materials go onto the mesh under
+                    // the cursor (for a model, the part that was hit).
+                    let onto = if commands::drop_applies_to_hit(&path) {
                         hit.map(|(id, _)| id)
                     } else {
                         None
@@ -1137,6 +1147,11 @@ impl App {
                     .unwrap_or_default()
             };
             gpu.scene.set_debug_view(view);
+            // GPU timing costs queries and readbacks every frame: only
+            // while the statistics overlay shows it (render.stats asks for
+            // a while on its own).
+            gpu.scene
+                .set_gpu_timing(viewport::stats_timing(self.ui.view.stats));
             gpu.scene.set_lod_overrides(self.core.lod_previews());
             gpu.scene
                 .sync_probe_bakes(self.core.probe_bake_generation());
@@ -1155,6 +1170,9 @@ impl App {
             );
             for e in gpu.scene.take_errors() {
                 self.core.log.error("assets", e);
+            }
+            if self.ui.view.stats {
+                self.ui.render_stats = Some(gpu.scene.frame_stats());
             }
             // The inspector's LOD section shows what the viewport drew.
             if let Some(sel) = self.core.selection.primary() {

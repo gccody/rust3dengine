@@ -332,6 +332,11 @@ fn agent_builds_and_plays_a_game() {
         let screenshot_ok = shot.is_ok();
         if let Ok(v) = &shot {
             assert!(std::path::Path::new(v["path"].as_str().unwrap()).is_file());
+            // What that frame cost.
+            let stats = call(&mut c, "render.stats", json!({}));
+            assert!(stats["draw_calls"].as_u64().unwrap() > 0, "{stats}");
+            assert!(stats["triangles"].as_u64().unwrap() > 0, "{stats}");
+            assert!(stats["gpu_passes"].is_null() || stats["gpu_passes"].is_array());
             // Every debug view renders through the headless host.
             let views = call(&mut c, "render.debug_views", json!({}));
             for view in views["views"].as_array().unwrap() {
@@ -2356,4 +2361,252 @@ fn agent_authors_stylized_rendering_probes_and_grading() {
             .unwrap_err();
         assert_eq!(err.code, codes::APP_ERROR);
     });
+}
+
+#[test]
+fn agent_validates_scene_settings_and_assigns_materials() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Enum-like numbers only take the values the renderer supports.
+        for bad in [
+            json!({"environment": {"msaa_samples": 3}}),
+            json!({"environment": {"shadows": {"cascades": 9}}}),
+            json!({"environment": {"shadows": {"resolution": 100}}}),
+        ] {
+            let err = c
+                .call("scene.set_settings", json!({"patch": bad}))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        let s = call(
+            &mut c,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"msaa_samples": 4, "tonemapping": "HuePreserving"}}}),
+        );
+        assert_eq!(s["environment"]["msaa_samples"], 4);
+        assert_eq!(s["environment"]["tonemapping"], "HuePreserving");
+
+        // A dropped (assigned) material replaces the old inline tint in one step.
+        call(
+            &mut c,
+            "material.create",
+            json!({"path": "assets/materials/moss.material.ron", "material": {"roughness": 0.9}}),
+        );
+        let rock = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Rock", "components": {
+                "transform": {},
+                "mesh_renderer": {"mesh": {"Primitive": "Sphere"}, "material": {
+                    "base_color": [1.0, 0.25, 0.25, 1.0], "emissive": [0.5, 0.0, 0.0]
+                }},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let r = call(
+            &mut c,
+            "material.assign",
+            json!({"id": rock, "path": "assets/materials/moss.material.ron"}),
+        );
+        assert_eq!(r["replaced_slots"], 0);
+        let mr = call(
+            &mut c,
+            "component.get",
+            json!({"id": rock, "component": "mesh_renderer"}),
+        );
+        assert_eq!(mr["material_asset"], "assets/materials/moss.material.ron");
+        assert_eq!(mr["material"]["base_color"], json!([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(mr["material"]["emissive"], json!([0.0, 0.0, 0.0]));
+        let undone = call(&mut c, "history.undo", json!({}));
+        assert_eq!(undone["undone"], "Assign material", "{undone}");
+        let mr = call(
+            &mut c,
+            "component.get",
+            json!({"id": rock, "component": "mesh_renderer"}),
+        );
+        assert!(mr["material_asset"].is_null());
+        assert_eq!(mr["material"]["base_color"], json!([1.0, 0.25, 0.25, 1.0]));
+        // Bad input.
+        for bad in [
+            json!({"id": rock, "path": "../outside.material.ron"}),
+            json!({"id": 99999, "path": "assets/materials/moss.material.ron"}),
+        ] {
+            assert!(
+                c.call("material.assign", bad.clone()).unwrap().is_err(),
+                "{bad}"
+            );
+        }
+
+        // Statistics need a renderer.
+        let err = c.call("render.stats", json!({})).unwrap().unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR);
+    });
+}
+
+/// Calls one RPC method directly (no server), as the reviewer's probes do.
+fn dispatch(core: &mut EditorCore, method: &str, params: Value) -> Result<Value, String> {
+    let mut fx = ember_editor::rpc::methods::Effects::default();
+    ember_editor::rpc::methods::dispatch(core, None, method, &params, &mut fx)
+        .map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn scene_settings_refuse_every_non_finite_number_and_only_check_what_a_patch_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    // Numbers that overflow f32 (infinity) anywhere in the settings, not
+    // only in a hand-picked list of fields.
+    for patch in [
+        json!({"environment": {"fog": {"max_opacity": 1e300}}}),
+        json!({"environment": {"fog": {"height_density": -1e300}}}),
+        json!({"environment": {"grading": {"contrast": 1e300}}}),
+        json!({"environment": {"grading": {"lift": [0.0, 1e300, 0.0]}}}),
+        json!({"environment": {"auto_exposure": {"min_ev": 1e300}}}),
+        json!({"environment": {"ssao": {"direct_lighting": 1e300}}}),
+        json!({"environment": {"sky_tint": [1e300, 1.0, 1.0]}}),
+    ] {
+        let r = dispatch(&mut core, "scene.set_settings", json!({"patch": patch}));
+        assert!(r.is_err(), "{patch} was accepted");
+    }
+    assert!(core.settings.environment.fog.max_opacity.is_finite());
+    assert!(core.settings.validate().is_ok());
+    // The settings stay patchable.
+    let s = dispatch(
+        &mut core,
+        "scene.set_settings",
+        json!({"patch": {"environment": {"fog": {"max_opacity": 0.5}}}}),
+    )
+    .unwrap();
+    assert_eq!(s["environment"]["fog"]["max_opacity"], 0.5);
+
+    // A stored unsupported value (here a tile larger than its atlas) does
+    // not block a patch that leaves it alone, but a patch may not add a new
+    // unsupported value.
+    core.settings.environment.shadows.local_atlas_resolution = 512;
+    core.settings.environment.shadows.local_tile_resolution = 1024;
+    dispatch(
+        &mut core,
+        "scene.set_settings",
+        json!({"patch": {"gravity": [0.0, -1.62, 0.0]}}),
+    )
+    .unwrap();
+    assert_eq!(core.settings.gravity.y, -1.62);
+    assert!(
+        dispatch(
+            &mut core,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"msaa_samples": 3}}}),
+        )
+        .is_err()
+    );
+    assert!(
+        dispatch(
+            &mut core,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"shadows": {"local_tile_resolution": 2048}}}}),
+        )
+        .is_err(),
+        "a changed value that is still invalid is refused"
+    );
+    dispatch(
+        &mut core,
+        "scene.set_settings",
+        json!({"patch": {"environment": {"shadows": {"local_tile_resolution": 256}}}}),
+    )
+    .unwrap();
+    assert!(core.settings.validate().is_ok());
+}
+
+#[test]
+fn assigning_a_missing_material_changes_nothing_and_a_real_one_resets_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let id = dispatch(
+        &mut core,
+        "entity.create",
+        json!({"name": "Rock", "components": {"transform": {}, "mesh_renderer": {
+            "mesh": {"Primitive": "Sphere"},
+            "material": {"base_color": [1.0, 0.25, 0.25, 1.0]},
+            "material_overrides": {"roughness": 0.25},
+        }}}),
+    )
+    .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let depth = core.history.undo_len();
+    for path in [
+        "assets/materials/typo.material.ron",
+        "assets/materials/not_a_material.txt",
+    ] {
+        let r = dispatch(
+            &mut core,
+            "material.assign",
+            json!({"id": id, "path": path}),
+        );
+        assert!(r.is_err(), "{path}: {r:?}");
+    }
+    // A file that exists but is not a material is refused too.
+    std::fs::create_dir_all(dir.path().join("assets/materials")).unwrap();
+    std::fs::write(
+        dir.path().join("assets/materials/broken.material.ron"),
+        "not ron (",
+    )
+    .unwrap();
+    assert!(
+        dispatch(
+            &mut core,
+            "material.assign",
+            json!({"id": id, "path": "assets/materials/broken.material.ron"}),
+        )
+        .is_err()
+    );
+    assert_eq!(core.history.undo_len(), depth, "nothing was recorded");
+    let mr = dispatch(
+        &mut core,
+        "component.get",
+        json!({"id": id, "component": "mesh_renderer"}),
+    )
+    .unwrap();
+    assert_eq!(mr["material"]["base_color"], json!([1.0, 0.25, 0.25, 1.0]));
+    assert!(mr["material_asset"].is_null());
+
+    dispatch(
+        &mut core,
+        "material.create",
+        json!({"path": "assets/materials/moss.material.ron", "material": {"roughness": 0.9}}),
+    )
+    .unwrap();
+    dispatch(
+        &mut core,
+        "material.assign",
+        json!({"id": id, "path": "assets/materials/moss.material.ron"}),
+    )
+    .unwrap();
+    let mr = dispatch(
+        &mut core,
+        "component.get",
+        json!({"id": id, "component": "mesh_renderer"}),
+    )
+    .unwrap();
+    assert!(
+        mr["material_overrides"]["roughness"].is_null(),
+        "overrides reset: {mr}"
+    );
+    assert_eq!(mr["material"]["base_color"], json!([1.0, 1.0, 1.0, 1.0]));
+    // Both resets are the one undo step.
+    core.undo().unwrap();
+    let mr = dispatch(
+        &mut core,
+        "component.get",
+        json!({"id": id, "component": "mesh_renderer"}),
+    )
+    .unwrap();
+    assert_eq!(mr["material_overrides"]["roughness"], 0.25);
+    assert_eq!(mr["material"]["base_color"], json!([1.0, 0.25, 0.25, 1.0]));
 }

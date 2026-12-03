@@ -48,7 +48,10 @@ pub use glam;
 pub use ibl::EnvironmentOptions;
 pub use image_data::ProceduralSky;
 pub use lut::ColorLut;
-pub use renderer::{ImportedModel, ImportedNode, Renderer, srgb_to_linear};
+pub use renderer::{
+    FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming, ImportedModel, ImportedNode,
+    PassTiming, Renderer, srgb_to_linear,
+};
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
 /// Re-export of the wgpu version the renderer is built against.
 pub use wgpu;

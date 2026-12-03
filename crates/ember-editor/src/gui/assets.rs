@@ -260,7 +260,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
             }
             if m.button(format!("{}  Material…", icons::PALETTE)).clicked() {
                 ui.dialog = Some(Dialog::NewMaterial {
-                    dir: base.clone(),
+                    dir: super::dialogs::default_material_dir(&base),
                     name: "New Material".into(),
                 });
                 m.close();

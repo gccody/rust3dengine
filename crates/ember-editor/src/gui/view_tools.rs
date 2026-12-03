@@ -43,7 +43,9 @@ impl MiddleDrag {
     /// Display name for menus.
     pub fn label(self) -> &'static str {
         match self {
-            MiddleDrag::Pan => "Pan (Unity/Godot; Shift+middle or Alt+left drag orbits)",
+            MiddleDrag::Pan => {
+                "Pan (Unity/Godot; Shift+middle, Alt+middle or Alt+left drag orbits)"
+            }
             MiddleDrag::Orbit => "Orbit (Blender; Shift pans, Ctrl zooms)",
         }
     }
@@ -84,11 +86,13 @@ pub struct NavInput {
 /// The camera action for the buttons held: right drag flies (pans in an
 /// orthographic view, where looking around would leave it), Alt+left
 /// orbits, Alt+right zooms, and the middle button follows `scheme`.
+/// Alt+middle orbits in every scheme: many Linux window managers take
+/// Alt+left drag to move windows but leave Alt+middle alone.
 pub fn nav_mode(scheme: MiddleDrag, b: NavInput, ortho: bool) -> NavMode {
     if b.secondary && !b.alt {
         return if ortho { NavMode::Pan } else { NavMode::Fly };
     }
-    if b.alt && b.primary {
+    if b.alt && (b.primary || b.middle) {
         return NavMode::Orbit;
     }
     if b.alt && b.secondary {
@@ -106,6 +110,13 @@ pub fn nav_mode(scheme: MiddleDrag, b: NavInput, ortho: bool) -> NavMode {
     }
     NavMode::None
 }
+
+/// The hint shown while Alt is held over the scene view without a drag:
+/// on Linux desktops the window manager often takes Alt+left drag (the
+/// window moves instead of the camera), so it names the bindings that
+/// always reach the editor.
+pub const ALT_ORBIT_HINT: &str =
+    "Alt+drag orbits · if the window moves instead, use Alt+middle or Shift+middle drag";
 
 /// The point an orbit turns around: the centre of the selection's bounds
 /// when orbiting around the selection is on and that centre is in view,
@@ -1144,6 +1155,13 @@ mod tests {
             b.secondary = true;
         });
         assert_eq!(nav_mode(MiddleDrag::Pan, alt_right, false), NavMode::Zoom);
+        // Alt+middle orbits in both schemes (window managers rarely take it).
+        let alt_mid = held(|b| {
+            b.alt = true;
+            b.middle = true;
+        });
+        assert_eq!(nav_mode(MiddleDrag::Pan, alt_mid, false), NavMode::Orbit);
+        assert_eq!(nav_mode(MiddleDrag::Orbit, alt_mid, false), NavMode::Orbit);
         let mid = held(|b| b.middle = true);
         assert_eq!(nav_mode(MiddleDrag::Pan, mid, false), NavMode::Pan);
         // Blender scheme: works without Alt.

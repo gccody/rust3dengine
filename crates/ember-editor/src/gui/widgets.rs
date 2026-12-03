@@ -29,6 +29,10 @@ pub fn row_with_tip<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let lw = label_width(ui.available_width());
+    // Widgets in the row get ids from the row's label, not from their
+    // position, so rows appearing above never hand focus or typed text to
+    // another field (see `stable_ids`).
+    let scope = super::stable_ids::row_scope(ui, label);
     let r = ui.horizontal(|ui| {
         ui.set_min_height(ROW_HEIGHT);
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(lw, ROW_HEIGHT), Sense::hover());
@@ -59,8 +63,13 @@ pub fn row_with_tip<R>(
             }
             _ => {}
         }
-        ui.with_layout(Layout::left_to_right(Align::Center), add)
-            .inner
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .scope_id(scope)
+                .layout(Layout::left_to_right(Align::Center)),
+            add,
+        )
+        .inner
     });
     r.inner
 }
@@ -270,78 +279,18 @@ pub fn vec3_row(ui: &mut Ui, label: &str, v: &mut Vec3, speed: f64) -> bool {
     changed
 }
 
-/// How a colour field's numbers relate to what is shown on screen.
-///
-/// Scene lighting works in linear light (materials, lights, fog), so those
-/// colours are stored linear and the hex field converts with the sRGB
-/// transfer curve. Game-UI colours are display-space (sRGB) values that the
-/// HUD draws exactly as authored, so their hex and picker show the stored
-/// numbers unchanged. Editing a display colour as if it were linear made a
-/// typed `#E07020` render darker and redder in the game.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColorSpace {
-    /// Linear-light values (materials, lights, environment).
-    Linear,
-    /// Display-space sRGB values (game UI).
-    Display,
-}
-
-impl ColorSpace {
-    /// The colour space of a reflected field: game-UI components
-    /// (`ui_*` kinds) store display-space colours, everything else linear.
-    pub fn of_field(path: &str) -> Self {
-        if path.starts_with("ui_") {
-            Self::Display
-        } else {
-            Self::Linear
-        }
-    }
-
-    /// Stored value in 0..1 to an 8-bit sRGB channel.
-    pub fn to_srgb_u8(self, v: f32) -> u8 {
-        match self {
-            Self::Linear => egui::ecolor::gamma_u8_from_linear_f32(v),
-            Self::Display => (v.clamp(0.0, 1.0) * 255.0).round() as u8,
-        }
-    }
-
-    /// An 8-bit sRGB channel to a stored value.
-    pub fn from_srgb_u8(self, b: u8) -> f32 {
-        match self {
-            Self::Linear => egui::ecolor::linear_f32_from_gamma_u8(b),
-            Self::Display => f32::from(b) / 255.0,
-        }
-    }
-}
+pub use super::color_field::{ColorSpace, hex_in, parse_hex, parse_hex_in};
 
 /// A linear-RGB colour row.
 pub fn color3_row(ui: &mut Ui, label: &str, c: &mut Vec3) -> bool {
     color3_row_in(ui, label, c, ColorSpace::Linear)
 }
 
-/// An RGB colour row in the given colour space.
+/// An RGB colour row in the given colour space (the shared colour field of
+/// [`super::color_field`]: swatch, picker and a hex field that commits).
 pub fn color3_row_in(ui: &mut Ui, label: &str, c: &mut Vec3, space: ColorSpace) -> bool {
     row(ui, label, |ui| {
-        let mut changed = match space {
-            ColorSpace::Linear => {
-                let mut rgb = [c.x, c.y, c.z];
-                let changed = egui::color_picker::color_edit_button_rgb(ui, &mut rgb).changed();
-                if changed {
-                    *c = Vec3::from_array(rgb);
-                }
-                changed
-            }
-            ColorSpace::Display => {
-                let mut srgb = display_srgb(*c);
-                let changed = egui::color_picker::color_edit_button_srgb(ui, &mut srgb).changed();
-                if changed {
-                    *c = Vec3::from_array(srgb.map(|b| f32::from(b) / 255.0));
-                }
-                changed
-            }
-        };
-        changed |= hex_edit(ui, label, c, space);
-        changed
+        super::color_field::color3(ui, label, c, space)
     })
 }
 
@@ -353,125 +302,8 @@ pub fn color4_row(ui: &mut Ui, label: &str, c: &mut Vec4) -> bool {
 /// An RGBA colour row (straight alpha) in the given colour space.
 pub fn color4_row_in(ui: &mut Ui, label: &str, c: &mut Vec4, space: ColorSpace) -> bool {
     row(ui, label, |ui| {
-        let mut changed = match space {
-            ColorSpace::Linear => linear_rgba_picker(ui, c),
-            ColorSpace::Display => {
-                let [r, g, b] = display_srgb(c.truncate());
-                let a = (c.w.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let mut color = Color32::from_rgba_unmultiplied(r, g, b, a);
-                let changed = egui::color_picker::color_edit_button_srgba(
-                    ui,
-                    &mut color,
-                    egui::color_picker::Alpha::OnlyBlend,
-                )
-                .changed();
-                if changed {
-                    let [r, g, b, a] = color.to_srgba_unmultiplied();
-                    // At alpha 0 the colour is unrecoverable from egui's
-                    // premultiplied storage: keep the previous RGB.
-                    *c = if a == 0 {
-                        Vec4::new(c.x, c.y, c.z, 0.0)
-                    } else {
-                        Vec4::new(f32::from(r), f32::from(g), f32::from(b), f32::from(a)) / 255.0
-                    };
-                }
-                changed
-            }
-        };
-        let mut rgb = c.truncate();
-        if hex_edit(ui, label, &mut rgb, space) {
-            *c = rgb.extend(c.w);
-            changed = true;
-        }
-        changed
+        super::color_field::color4(ui, label, c, space)
     })
-}
-
-/// The linear RGBA picker of [`color4_row`]. Returns true when it changed.
-fn linear_rgba_picker(ui: &mut Ui, c: &mut Vec4) -> bool {
-    let mut rgba = egui::Rgba::from_rgba_unmultiplied(c.x, c.y, c.z, c.w);
-    let changed = egui::color_picker::color_edit_button_rgba(
-        ui,
-        &mut rgba,
-        egui::color_picker::Alpha::OnlyBlend,
-    )
-    .changed();
-    if changed {
-        // egui's `Rgba` is premultiplied; materials store straight
-        // (unmultiplied) colour, so lowering alpha must not darken it.
-        let [r, g, b, a] = rgba.to_rgba_unmultiplied();
-        let next = Vec4::new(r, g, b, a);
-        if next.is_finite() {
-            // At alpha 0 the colour is unrecoverable from premultiplied
-            // values: keep the previous RGB.
-            *c = if a <= 1e-6 {
-                Vec4::new(c.x, c.y, c.z, 0.0)
-            } else {
-                next
-            };
-        }
-    }
-    changed
-}
-
-/// A display-space colour as 8-bit sRGB channels.
-fn display_srgb(c: Vec3) -> [u8; 3] {
-    c.to_array().map(|v| ColorSpace::Display.to_srgb_u8(v))
-}
-
-/// An editable `#RRGGBB` (sRGB) field for a colour stored in `space`;
-/// applies on Enter or when focus leaves.
-fn hex_edit(ui: &mut Ui, salt: &str, c: &mut Vec3, space: ColorSpace) -> bool {
-    let id = ui.make_persistent_id(("hex", salt));
-    let mut text: String = ui
-        .data_mut(|d| d.get_temp::<String>(id))
-        .unwrap_or_else(|| hex_in(*c, space));
-    let r = ui.add(
-        egui::TextEdit::singleline(&mut text)
-            .font(egui::TextStyle::Monospace)
-            .desired_width(74.0)
-            .text_color(PALETTE.text_dim),
-    );
-    let mut changed = false;
-    if r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(id, text));
-    } else {
-        if r.lost_focus()
-            && let Some(v) = parse_hex_in(&text, space)
-            && v != *c
-        {
-            *c = v;
-            changed = true;
-        }
-        ui.data_mut(|d| d.remove::<String>(id));
-    }
-    r.on_hover_text("Hex colour (sRGB, as on screen). Type a value and press Enter.");
-    changed
-}
-
-/// Parses `#RRGGBB` / `RRGGBB` / `#RGB` (sRGB) into a linear colour.
-pub fn parse_hex(s: &str) -> Option<Vec3> {
-    parse_hex_in(s, ColorSpace::Linear)
-}
-
-/// Parses `#RRGGBB` / `RRGGBB` / `#RGB` (sRGB) into a colour stored in `space`.
-pub fn parse_hex_in(s: &str, space: ColorSpace) -> Option<Vec3> {
-    let h = s.trim().trim_start_matches('#');
-    let expand: String = match h.len() {
-        3 => h.chars().flat_map(|c| [c, c]).collect(),
-        6 => h.to_string(),
-        _ => return None,
-    };
-    let v = u32::from_str_radix(&expand, 16).ok()?;
-    let channel = |shift: u32| space.from_srgb_u8(((v >> shift) & 0xff) as u8);
-    Some(Vec3::new(channel(16), channel(8), channel(0)))
-}
-
-/// The `#RRGGBB` text of a colour stored in `space`; the same numbers the
-/// colour picker shows.
-pub fn hex_in(c: Vec3, space: ColorSpace) -> String {
-    let [r, g, b] = c.to_array().map(|v| space.to_srgb_u8(v));
-    format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 /// A combo box row choosing among `options` by index.

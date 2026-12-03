@@ -732,14 +732,16 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 attach_to,
             })
         }
+        // Imports default to a folder per type (assets/models,
+        // assets/materials, ...), not to whatever folder the browser shows.
         Command::Import => {
             ui.dialog = Some(Dialog::Import(Box::new(
-                super::import_dialog::ImportDialog::new(Vec::new(), &ui.assets.dir),
+                super::import_dialog::ImportDialog::new(Vec::new(), ""),
             )))
         }
         Command::NewMaterial => {
             ui.dialog = Some(Dialog::NewMaterial {
-                dir: ui.assets.dir.clone(),
+                dir: super::dialogs::default_material_dir(&ui.assets.dir),
                 name: "New Material".into(),
             })
         }
@@ -2140,13 +2142,17 @@ pub fn drop_asset(
             at.or_else(|| Some(spawn_point_snapped(core, ui.prefs.snap_translate))),
         ));
     } else if lower.ends_with(".spk") {
-        let Some(target) = onto.or(core.selection.primary()) else {
+        // Only the entity the asset was dropped on: a drop on empty space
+        // never falls back to the selection (the user may not even see it).
+        // The inspector's script and material fields are the explicit way
+        // to set them on the selection.
+        let Some(target) = onto else {
             ui.error("Drop the script onto an entity to attach it");
             return;
         };
         attach_script(core, ui, target, path);
     } else if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
-        let Some(target) = onto.or(core.selection.primary()) else {
+        let Some(target) = onto else {
             ui.error("Drop the material onto a mesh to use it");
             return;
         };
@@ -2200,29 +2206,23 @@ pub fn drop_asset(
 /// material slots (from "Extract materials") would win over it, so they are cleared in the
 /// same undo step: the dropped material is what the mesh shows.
 pub fn assign_material(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
-    let Some(slots) = core
-        .active_world()
-        .get::<MeshRenderer>(id)
-        .map(|mr| mr.material_slots.iter().flatten().count())
-    else {
-        ui.error(format!(
-            "{} has no mesh to put a material on",
-            core.active_world().name(id)
-        ));
-        return;
-    };
-    let p = path.to_string();
-    let r = core.edit("Assign material", move |w, _| {
-        if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
-            mr.material_asset = Some(p);
-            mr.material_slots.clear();
-        }
-        Ok(())
-    });
-    ui.report(r, |_| match slots {
+    let r = core.assign_material(id, path);
+    ui.report(r, |slots| match slots {
         0 => format!("{path} assigned"),
         n => format!("{path} assigned (replaces {n} material slot(s))"),
     });
+}
+
+/// Whether a dropped asset of this path applies to the object under the
+/// cursor (scripts, materials and sounds) rather than being placed at the
+/// drop point.
+pub fn drop_applies_to_hit(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.ends_with(".spk")
+        || lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
+        || [".wav", ".ogg", ".mp3", ".flac"]
+            .iter()
+            .any(|e| lower.ends_with(e))
 }
 
 /// Attaches (or replaces) the script of an entity.
@@ -2351,6 +2351,26 @@ mod tests {
     }
 
     #[test]
+    fn materials_scripts_and_sounds_drop_onto_the_mesh_under_the_cursor() {
+        for p in [
+            "assets/materials/Moss.material.ron",
+            "a/b.MATERIAL.RON",
+            "scripts/p.spk",
+            "sfx/hit.wav",
+        ] {
+            assert!(drop_applies_to_hit(p), "{p}");
+        }
+        for p in [
+            "m/rock.glb",
+            "p/crate.prefab.ron",
+            "sky.hdr",
+            "main.scene.ron",
+        ] {
+            assert!(!drop_applies_to_hit(p), "{p}");
+        }
+    }
+
+    #[test]
     fn import_and_new_material_open_their_dialogs_and_materials_drop_onto_meshes() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -2359,10 +2379,14 @@ mod tests {
         ui.assets.dir = "art".into();
         run(Command::Import, &ctx, &mut core, &mut ui);
         assert!(
-            matches!(&ui.dialog, Some(Dialog::Import(d)) if d.dest_dir == "art" && d.files.is_empty())
+            matches!(&ui.dialog, Some(Dialog::Import(d)) if d.dest_dir.is_empty() && d.files.is_empty()),
+            "imports go to a folder per type by default"
         );
         run(Command::NewMaterial, &ctx, &mut core, &mut ui);
-        assert!(matches!(&ui.dialog, Some(Dialog::NewMaterial { dir, .. }) if dir == "art"));
+        assert!(
+            matches!(&ui.dialog, Some(Dialog::NewMaterial { dir, .. }) if dir == "assets/materials"),
+            "new materials default to the materials folder"
+        );
         assert!(Command::ALL.contains(&Command::Import));
         assert!(Command::ALL.contains(&Command::NewMaterial));
 
@@ -2403,6 +2427,41 @@ mod tests {
             core.world.get::<MeshRenderer>(empty).is_none(),
             "no mesh: nothing is added"
         );
+        // A drop on empty space never assigns to the selection.
+        core.create_material("art/blue.material.ron", None, false)
+            .unwrap();
+        core.selection.set(Some(cube));
+        let depth = core.history.undo_len();
+        drop_asset(&mut core, &mut ui, "art/blue.material.ron", None, None);
+        assert_eq!(
+            core.world
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some("art/red.material.ron"),
+            "the selection keeps its material"
+        );
+        assert_eq!(core.history.undo_len(), depth);
+        drop_asset(&mut core, &mut ui, "scripts/x.spk", None, None);
+        assert_eq!(core.history.undo_len(), depth, "nor a script");
+        // A typo'd material is refused without touching the mesh.
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "art/typo.material.ron",
+            None,
+            Some(cube),
+        );
+        assert_eq!(
+            core.world
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some("art/red.material.ron")
+        );
+        assert_eq!(core.history.undo_len(), depth);
         // Slots would win over the dropped material: they go, in the same undo step.
         core.edit("slots", |w, _| {
             if let Some(mut mr) = w.get_mut::<MeshRenderer>(cube) {

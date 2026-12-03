@@ -11,8 +11,8 @@ use super::icons;
 use super::state::{Action, Dialog, PendingAction, Tab, UiState};
 use super::theme::PALETTE;
 use super::{
-    console, debugger, dialogs, hierarchy, inspector, script_editor, search_panel, viewport,
-    widgets, world_panel,
+    console, debugger, dialogs, hierarchy, inspector, scene_settings, script_editor, search_panel,
+    viewport, widgets,
 };
 use crate::core::EditorCore;
 
@@ -91,7 +91,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Scene => viewport::show(u, self.core, self.ui),
             Tab::Hierarchy => hierarchy::show(u, self.core, self.ui),
             Tab::Inspector => inspector::show(u, self.core, self.ui),
-            Tab::World => world_panel::show(u, self.core, self.ui),
+            Tab::World => scene_settings::show(u, self.core, self.ui),
             Tab::Assets => assets::show(u, self.core, self.ui, self.thumbs),
             Tab::Console => console::show(u, self.core, self.ui),
             Tab::Debug => debugger::show(u, self.core, self.ui),

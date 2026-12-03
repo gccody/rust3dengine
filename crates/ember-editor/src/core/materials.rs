@@ -273,6 +273,19 @@ fn labelled_material(m: &GltfMaterial, slots: TextureSlots) -> Material {
     out
 }
 
+/// Resets the parts of an inline material that layer over a material asset
+/// (see [`MeshRenderer::material_asset`]): the base colour tint, the added
+/// emission and a non-opaque alpha mode. The rest of the inline material is
+/// kept (it is the fallback when the asset cannot be loaded).
+pub fn reset_asset_tint(m: &mut Material) {
+    let d = Material::default();
+    m.base_color = d.base_color;
+    m.emissive = d.emissive;
+    m.emissive_strength = d.emissive_strength;
+    m.alpha_mode = d.alpha_mode;
+    m.override_asset = d.override_asset;
+}
+
 impl EditorCore {
     /// The materials of a glTF model and which primitives use them (cached until the file
     /// changes). The model's textures are not decoded (the inspector asks for this when a
@@ -662,6 +675,41 @@ impl EditorCore {
         Ok(path)
     }
 
+    /// Makes a material asset the material of an entity's mesh renderer, as
+    /// one undo step. The inline material's tint (base colour, emissive and
+    /// a fading alpha mode, which layer over an asset) and the per-parameter
+    /// overrides are reset so the object looks like the asset, and
+    /// per-primitive slots (which would win over it) are cleared. A missing
+    /// or unreadable material is refused before anything changes (a typo
+    /// must not wipe the tint). Returns how many slots were replaced.
+    pub fn assign_material(&mut self, id: EntityId, path: &str) -> EditorResult<usize> {
+        let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
+        self.read_material(&path)?;
+        let world = self.active_world();
+        if !world.contains(id) {
+            return Err(invalid(format!("entity {} does not exist", id.0)));
+        }
+        let Some(slots) = world
+            .get::<MeshRenderer>(id)
+            .map(|mr| mr.material_slots.iter().flatten().count())
+        else {
+            return Err(invalid(format!(
+                "{} has no mesh to put a material on",
+                world.name(id)
+            )));
+        };
+        self.edit("Assign material", move |w, _| {
+            if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
+                mr.material_asset = Some(path);
+                mr.material_slots.clear();
+                reset_asset_tint(&mut mr.material);
+                mr.material_overrides = lookdev::MaterialOverrides::default();
+            }
+            Ok(())
+        })?;
+        Ok(slots)
+    }
+
     /// Reads and parses a material asset.
     pub fn read_material(&self, path: &str) -> EditorResult<Material> {
         let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
@@ -815,6 +863,27 @@ impl EditorCore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn assigning_an_asset_resets_only_the_tint() {
+        let mut m = Material {
+            base_color: glam::Vec4::new(1.0, 0.2, 0.2, 0.5),
+            emissive: glam::Vec3::X,
+            emissive_strength: 4.0,
+            alpha_mode: AlphaMode::Blend,
+            override_asset: true,
+            roughness: 0.9,
+            ..Material::default()
+        };
+        reset_asset_tint(&mut m);
+        let d = Material::default();
+        assert_eq!(m.base_color, d.base_color);
+        assert_eq!(m.emissive, d.emissive);
+        assert_eq!(m.emissive_strength, d.emissive_strength);
+        assert_eq!(m.alpha_mode, AlphaMode::Opaque);
+        assert!(!m.override_asset);
+        assert_eq!(m.roughness, 0.9, "the fallback material is kept");
+    }
 
     #[test]
     fn material_json_is_validated() {

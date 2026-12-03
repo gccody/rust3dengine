@@ -69,6 +69,29 @@ pub trait FrameCapture {
     ) -> Result<Vec<u8>, String> {
         Err("this editor host cannot render asset previews".into())
     }
+
+    /// Draw calls, triangles and GPU pass timings of the host's last rendered
+    /// frame (the viewport, or the last `render.screenshot`). `None` for
+    /// hosts without a renderer. GPU timing is off until statistics are
+    /// asked for, so hosts turn it on for the next frames here (see
+    /// `SceneRenderer::request_gpu_timing`): the first call may report no
+    /// timings yet.
+    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
+        None
+    }
+}
+
+/// The JSON of `render.stats`.
+pub fn frame_stats_json(stats: &ember_runtime::renderer::FrameStats) -> Value {
+    json!({
+        "draw_calls": stats.draw_calls,
+        "triangles": stats.triangles,
+        "gpu_ms": stats.gpu_total_ms(),
+        "gpu_passes": stats.gpu_passes.as_ref().map(|p| p
+            .iter()
+            .map(|t| json!({"name": t.name, "ms": t.ms}))
+            .collect::<Vec<_>>()),
+    })
 }
 
 /// Side effects a method can request from the host loop.
@@ -174,7 +197,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "scene.set_settings",
         params: "patch: object",
-        doc: "Merge a partial SceneSettings object (gravity, environment...).",
+        doc: "Merge a partial SceneSettings object (gravity, environment...); unsupported values (MSAA 3, 5 cascades, non-finite numbers) are refused.",
     },
     MethodDoc {
         name: "physics.layers",
@@ -547,6 +570,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Render the active world to a PNG (absolute or project-relative path), optionally in a debug view (see render.debug_views). Returns {path}.",
     },
     MethodDoc {
+        name: "render.stats",
+        params: "",
+        doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support}.",
+    },
+    MethodDoc {
         name: "render.debug_views",
         params: "",
         doc: "Names of the debug views accepted by render.screenshot `view` (lit, unlit, normals, ...).",
@@ -565,6 +593,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "material.write",
         params: "path: string, material: object",
         doc: "Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}.",
+    },
+    MethodDoc {
+        name: "material.assign",
+        params: "id: int, path: string",
+        doc: "Make a material asset the material of an entity's mesh renderer (one undo step): per-primitive slots are cleared and the inline tint (base colour, emissive, fading alpha mode) is reset so the object looks like the asset. Returns {path, replaced_slots}.",
     },
     MethodDoc {
         name: "material.extract_gltf",
@@ -1049,6 +1082,11 @@ pub fn dispatch(
             let mut settings: SceneSettings = serde_json::from_value(value)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             settings.environment.migrate_legacy_exposure();
+            // Only what the patch changed is checked: a stored value the
+            // patch leaves alone never blocks it.
+            settings
+                .validate_change(&current)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             if let Some(play) = &mut core.play {
                 play.sim.state.physics.set_gravity(settings.gravity);
             }
@@ -1927,6 +1965,14 @@ pub fn dispatch(
             };
             Ok(json!({"path": path.display().to_string(), "width": job.size, "height": job.size}))
         }
+        "render.stats" => {
+            let capture =
+                capture.ok_or_else(|| RpcError::app("no GPU renderer available for statistics"))?;
+            let stats = capture
+                .frame_stats()
+                .ok_or_else(|| RpcError::app("this editor host has no renderer statistics"))?;
+            Ok(frame_stats_json(&stats))
+        }
         "render.debug_views" => Ok(json!({
             "views": DebugView::ALL.iter().map(|v| v.name()).collect::<Vec<_>>()
         })),
@@ -1939,6 +1985,12 @@ pub fn dispatch(
                 .create_material(req_str(p, "path")?, material, overwrite)
                 .map_err(from_editor)?;
             Ok(json!({"path": path}))
+        }
+        "material.assign" => {
+            let id = req_id(p, "id")?;
+            let path = req_str(p, "path")?;
+            let replaced = core.assign_material(id, path).map_err(from_editor)?;
+            Ok(json!({"path": path, "replaced_slots": replaced}))
         }
         "material.read" => {
             let path = req_str(p, "path")?;

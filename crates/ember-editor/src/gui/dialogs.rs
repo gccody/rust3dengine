@@ -94,6 +94,59 @@ pub(super) fn save_as_replaces(core: &EditorCore, path: &str) -> bool {
         .is_ok_and(|p| p != core.scene_path && core.assets.exists(&p))
 }
 
+/// The folder a new material goes into by default: the folder the asset
+/// browser shows when it is a materials folder, else the project's
+/// materials folder (`assets/materials`), so materials do not end up among
+/// models or textures just because that folder was open.
+pub fn default_material_dir(browser_dir: &str) -> String {
+    let last = browser_dir.rsplit('/').next().unwrap_or("").to_lowercase();
+    if last.contains("material") {
+        browser_dir.to_string()
+    } else {
+        crate::core::default_import_dir(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
+            .to_string()
+    }
+}
+
+/// A project-folder row: a text field with a menu of the project's
+/// folders. `dirs` lists them (called only when the menu opens). An empty
+/// value means `empty_meaning` (shown as the field's hint).
+pub fn folder_row(
+    u: &mut Ui,
+    label: &str,
+    tip: &str,
+    dir: &mut String,
+    empty_meaning: &str,
+    dirs: impl FnOnce() -> Vec<String>,
+) -> bool {
+    let mut changed = false;
+    widgets::row_with_tip(u, label, Some(tip), |u| {
+        let w = (u.available_width() - 30.0).max(40.0);
+        changed |= u
+            .add(
+                egui::TextEdit::singleline(dir)
+                    .hint_text(empty_meaning)
+                    .desired_width(w),
+            )
+            .changed();
+        u.menu_button(icons::FOLDER_OPEN, |m| {
+            m.set_max_height(300.0);
+            let mut all = dirs();
+            all.sort();
+            for d in all {
+                if m.selectable_label(*dir == d, &d).clicked() {
+                    *dir = d;
+                    changed = true;
+                    m.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Pick a project folder");
+    });
+    changed
+}
+
 /// The file of a new material named `name` in `dir` (spaces become underscores).
 pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
     let stem = name.trim().replace(' ', "_");
@@ -107,6 +160,7 @@ pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
         .strip_suffix(ember_runtime::core::lookdev::MATERIAL_EXTENSION)
         .unwrap_or(&stem);
     let file = format!("{stem}{}", ember_runtime::core::lookdev::MATERIAL_EXTENSION);
+    let dir = dir.trim().trim_end_matches('/');
     let path = if dir.is_empty() {
         file
     } else {
@@ -424,7 +478,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         Dialog::Export(d) => super::export_dialog::show(ctx, core, ui, *d),
         Dialog::Import(d) => super::import_dialog::show(ctx, core, ui, *d),
         Dialog::ImportSettings(d) => super::import_dialog::show_settings(ctx, core, ui, *d),
-        Dialog::NewMaterial { dir, mut name } => {
+        Dialog::NewMaterial { mut dir, mut name } => {
             let path = new_material_path(&dir, &name);
             let err = path.as_ref().err().cloned();
             let exists = path
@@ -440,6 +494,14 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     widgets::row(u, "Name", |u| {
                         u.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
                     });
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new material (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
                     match (&err, &path) {
                         (Some(e), _) => {
                             u.label(RichText::new(e).color(PALETTE.error).small());
@@ -1098,6 +1160,18 @@ mod tests {
         assert!(short < 120.0, "{short}");
         assert!(tall > short + 100.0, "{tall} vs {short}");
         assert!((again - short).abs() < 1.0, "{again} vs {short}");
+    }
+
+    #[test]
+    fn new_materials_default_to_the_materials_folder() {
+        assert_eq!(default_material_dir("assets/models"), "assets/materials");
+        assert_eq!(default_material_dir(""), "assets/materials");
+        assert_eq!(default_material_dir("art/Materials"), "art/Materials");
+        assert_eq!(
+            new_material_path(" assets/materials/ ", "Moss").unwrap(),
+            "assets/materials/Moss.material.ron"
+        );
+        assert!(new_material_path("../outside", "Moss").is_err());
     }
 
     #[test]

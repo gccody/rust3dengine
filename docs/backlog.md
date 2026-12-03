@@ -76,6 +76,19 @@ file.
   file changed outside the editor gets a new thumbnail on the next repaint
   (within about a second of activity), not while the editor is idle.
 
+## Look-dev UI (r6)
+
+* A material dropped on a model in the viewport goes onto the mesh entity
+  under the cursor (all of its primitives); assigning one primitive's slot
+  still goes through the inspector's material slots.
+* Scene Settings "Paste settings" reads the editor's own clipboard (what
+  "Copy settings" put there in this session); the copy also goes to the
+  system clipboard, but text copied elsewhere is not read.
+* GPU pass timings are per pass group (seven groups), not per draw or per
+  shadow cascade; draw calls count mesh draws only. The marker-pass
+  fallback for devices without timestamps inside encoders (Metal) is
+  exercised on Vulkan by forcing it; it has not been run on a Mac.
+
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:
