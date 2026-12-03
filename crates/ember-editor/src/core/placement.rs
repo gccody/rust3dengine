@@ -203,8 +203,7 @@ mod tests {
         .unwrap();
         assert!(!is_group(&w, cube), "a mesh is not a group");
         let scaled = w.spawn_named("Scaled");
-        let mut t = Transform::default();
-        t.scale = Vec3::new(2.0, 1.0, 1.0);
+        let t = Transform::default().with_scale(Vec3::new(2.0, 1.0, 1.0));
         w.insert(scaled, t).unwrap();
         w.update_global_transforms();
         assert!(!is_group(&w, scaled), "children of a scaled object stretch");

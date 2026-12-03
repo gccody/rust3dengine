@@ -41,6 +41,35 @@ game, as in the launcher.)
 | **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line. **Collapse** shows an error reported by many entities once, with a count; expand it to see (and select) the entities. |
 | **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. |
 
+On a small screen (a 1366×768 laptop) the editor opens in the **compact
+layout**: a big Scene view, with the Inspector and the other panels in a
+narrow column on the right (**View → Layout** switches between it and the
+default layout). Double-click any panel's tab, or press **Shift+Space** over
+the Scene view, to maximize it; a maximized Scene view floats a small
+inspector with the selection's position, rotation, scale and blockout
+parameters. While flying, the mouse wheel changes the fly speed, and flying
+slows down close to what you look at.
+
+**Building a level.** The **Place** strip under the Scene view (toolbar
+button, **B** places again) puts walls, walls with a door or window,
+platforms, ramps, stairs and lights where you click. Pieces arrive
+world-aligned; **.** (period) turns the next ones a quarter turn, and **Face
+camera** on the strip makes them rise away from you instead. A new piece goes
+into the selected group (or next to the selected object) with a numbered
+name (`Wall (2)`) and the Hierarchy scrolls to it. For exact moves press
+**G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
+view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
+axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
+confirm; **Escape** or a right-click cancels. Hold **Ctrl** to toggle
+snapping. These keys can be changed like every other. **Edit → Arrange**
+lines up, distributes (also along Y), snaps pivots to the grid and sets
+objects' bottoms down on the surface below. **File → Preferences → Handle
+size** makes the gizmo and the blockout handles bigger. To try a jump you
+just built, right-click the spot in the Scene view and choose **Play from
+here** (or press **Ctrl+Shift+F5** with the mouse over it): the player
+starts there. **Play → Editor camera follows the player** keeps the Scene
+view on the player while you play.
+
 In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the
 tab; typing `.` after a value lists what that value has (`len` on arrays,
 `get` on maps, the fields of your structs, …). In the suggestion list
@@ -116,7 +145,9 @@ without restarting the game. The inspector's **Character Controller**
 section tunes how the character moves: **Step height** (0.3 m: it walks up
 stairs and kerbs that high), **Max slope degrees** (45: steeper ramps are
 walls), **Jump height** and more. Try **Create → Stairs** and **Create →
-Ramp** and walk up them.
+Ramp** and walk up them, or **Create → Wall with Door** and walk through it
+(the inspector sizes and moves the opening; a sill height above 0 makes it a
+window).
 
 If you make a mistake in a script, the code is underlined with a red wavy
 line and the problem is listed below the code; click it to jump there.

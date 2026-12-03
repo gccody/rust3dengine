@@ -477,9 +477,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         ctx.memory(|m| m.focused().is_none()) && super::focus::scene_keys_active(&ctx, ui);
     let tool_busy = if modal_transform::input(&ctx, core, ui, &painter, &cam, size, rect, pointer)
         || modal_transform::owns_pointer(&ctx, ui)
+        || (!playing && view_tools::cancel_tools(&ctx, ui))
     {
-        true
-    } else if !playing && view_tools::cancel_tools(&ctx, ui) {
         true
     } else if ui.view_tools.handle_drag.is_some() {
         blockout_handles::input(

@@ -479,7 +479,9 @@ viewport. The math (ray–triangle tests, screen-space vertex picking,
 surface placement, rigid group moves, step halving) lives in
 `ember_editor::snapping` as pure functions. Parametric blockout pieces are
 a root with the `blockout` component whose children tagged `blockout_part`
-are generated from its parameters (`ember_editor::core::blockout`);
+are generated from its parameters (`ember_editor::core::blockout`: stairs,
+ramps and walls whose door or window opening is cut by splitting the wall
+into plain boxes, so every part keeps a box collider);
 regenerating reuses the parts, so their materials, colliders and ids
 survive a parameter change, and things parented to a part that goes away
 move to the piece. Every edit that adds or changes a `blockout` component
@@ -510,7 +512,18 @@ selection sync with the hierarchy and inspector), `gui::place_palette`
 (the placement hotbar) and `gui::blockout_handles` (length/width/height
 handles and uphill arrows of ramps and stairs, which edit the `blockout`
 parameters rather than the scale); their math is in plain tested
-functions and every operation is a `gui::commands` command.
+functions and every operation is a `gui::commands` command. Where a new
+piece goes (into the selected group or next to the selection, numbered)
+is `core::placement`; Edit → Arrange is `core::arrange` (`level.arrange`).
+The modal grab/rotate/scale (`gui::modal_transform`) is a keymap command
+that opens one long edit and then owns the viewport's keys and pointer
+until it is confirmed or cancelled, so it records one undo step and
+restores the selection exactly on Escape. Play From Here
+(`core::playtest`, `play.from_here`) moves the player in the play world
+before `on_start` runs, so the edited scene never changes;
+`gui::play_follow` moves the editor camera with the player while playing.
+On small screens the first frame picks the compact dock layout
+(`gui::layouts`); the maximized scene view floats `gui::mini_inspector`.
 
 **Import and materials.** `EditorCore::import_files` (File → Import, files
 dropped on the window, `asset.import`) copies outside files into the

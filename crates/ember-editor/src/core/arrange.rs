@@ -104,7 +104,7 @@ impl EditorCore {
     /// Returns how many objects moved.
     pub fn arrange(&mut self, ids: &[EntityId], op: Arrange) -> EditorResult<usize> {
         if let Arrange::SnapToGrid(step) = op
-            && !(step.is_finite() && step >= crate::snapping::MIN_SNAP_STEP && step <= 1e4)
+            && !(crate::snapping::MIN_SNAP_STEP..=1e4).contains(&step)
         {
             return Err(invalid(format!(
                 "the grid step must be within {}..=10000 (got {step})",

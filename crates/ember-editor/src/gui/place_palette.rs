@@ -147,6 +147,8 @@ pub fn rotate_placement(ui: &mut UiState) {
 /// The presets on the strip: (name, icon, footprint X × Z in metres).
 pub const PIECES: &[(&str, &str, [f32; 2])] = &[
     ("Wall", icons::SQUARE, [4.0, 0.25]),
+    ("Wall with Door", icons::HOUSE, [4.0, 0.2]),
+    ("Wall with Window", icons::FRAME_CORNERS, [4.0, 0.2]),
     ("Platform", icons::SQUARES_FOUR, [4.0, 4.0]),
     ("Ramp", icons::TRIANGLE, [2.0, 4.0]),
     ("Stairs", icons::STACK, [2.0, 2.4]),
@@ -464,7 +466,14 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, band:
     }
     super::assets::refresh(core, ui, false);
     let prefabs = prefabs(&ui.assets.files);
-    let area = egui::Area::new(egui::Id::unique("placement_palette"))
+    let id = egui::Id::unique("placement_palette");
+    // An area's first frame only measures it (drawn invisibly): draw again
+    // at once so the strip appears without waiting for the next input.
+    let layer = egui::LayerId::new(egui::Order::Middle, id);
+    if !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+        ctx.request_repaint();
+    }
+    let area = egui::Area::new(id)
         .order(egui::Order::Middle)
         .fixed_pos(band.min)
         .constrain_to(band)

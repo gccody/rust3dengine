@@ -1710,6 +1710,8 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         "Level blockout",
         &[
             ("Wall", icons::SQUARE),
+            ("Wall with Door", icons::HOUSE),
+            ("Wall with Window", icons::FRAME_CORNERS),
             ("Platform", icons::SQUARES_FOUR),
             ("Ramp", icons::TRIANGLE),
             ("Stairs", icons::STACK),
@@ -1832,7 +1834,10 @@ pub fn create_preset(
 
 /// Whether a Create preset is a blockout piece (always stands upright).
 pub fn is_blockout_preset(preset: &str) -> bool {
-    matches!(preset, "Wall" | "Platform" | "Ramp" | "Stairs" | "Pillar")
+    matches!(
+        preset,
+        "Wall" | "Wall with Door" | "Wall with Window" | "Platform" | "Ramp" | "Stairs" | "Pillar"
+    )
 }
 
 /// Creates a preset entity standing at `at` (the placement palette), or
@@ -2062,11 +2067,13 @@ pub fn create_blockout(
         );
         let _ = w.insert(id, Collider::default());
     };
-    // Stairs and ramps are parametric pieces (regenerated from the
-    // inspector when a parameter changes).
+    // Stairs, ramps and walls with an opening are parametric pieces
+    // (regenerated from the inspector when a parameter changes).
     let parametric = match preset {
         "Stairs" => Some(BlockoutShape::DEFAULT_STAIRS),
         "Ramp" => Some(BlockoutShape::DEFAULT_RAMP),
+        "Wall with Door" => Some(BlockoutShape::DEFAULT_DOOR_WALL),
+        "Wall with Window" => Some(BlockoutShape::DEFAULT_WINDOW_WALL),
         _ => None,
     };
     if let Some(shape) = parametric {
@@ -2076,7 +2083,12 @@ pub fn create_blockout(
             Some(n) => core.create_blockout_in(shape, t, n),
             None => core.create_blockout(shape, parent, t),
         };
-        let id = ui.report(r, |_| format!("Created {preset} — the arrow points uphill"))?;
+        let id = ui.report(r, |_| match shape {
+            BlockoutShape::Wall { .. } => {
+                format!("Created {preset} — size the opening in the inspector")
+            }
+            _ => format!("Created {preset} — the arrow points uphill"),
+        })?;
         core.selection.set(Some(id));
         super::hierarchy::reveal(core.active_world(), ui, id);
         return Some(id);
@@ -2863,6 +2875,9 @@ mod tests {
                 let expected = match *name {
                     "Stairs" => 9,
                     "Ramp" => 2,
+                    // Root, wall either side, lintel (and a sill).
+                    "Wall with Door" => 4,
+                    "Wall with Window" => 5,
                     _ => 1,
                 };
                 assert_eq!(core.world.len(), before + expected, "{name}");

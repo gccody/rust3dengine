@@ -1,4 +1,5 @@
-//! Parametric level-blockout pieces (stairs, ramps).
+//! Parametric level-blockout pieces (stairs, ramps, walls with a door or
+//! window opening).
 //!
 //! Greyboxing a level means trying many step heights and slopes. A
 //! [`Blockout`] component remembers the parameters a piece was generated
@@ -41,6 +42,28 @@ pub enum BlockoutShape {
         /// Slab thickness, measured perpendicular to the slope.
         thickness: f32,
     },
+    /// A straight wall along local X (thickness along Z), centred on the
+    /// entity and standing on its local XZ plane, with an optional
+    /// rectangular opening for a door (`sill` 0) or a window. A zero
+    /// opening width or height makes a solid wall.
+    Wall {
+        /// Length of the wall (local X).
+        length: f32,
+        /// Height of the wall.
+        height: f32,
+        /// Thickness (local Z).
+        thickness: f32,
+        /// Width of the opening (0: no opening).
+        opening_width: f32,
+        /// Height of the opening (0: no opening).
+        opening_height: f32,
+        /// Height of the opening's bottom edge above the ground (0 for a
+        /// door).
+        sill: f32,
+        /// Horizontal offset of the opening's centre from the wall's
+        /// centre (local X).
+        offset: f32,
+    },
 }
 
 impl BlockoutShape {
@@ -59,11 +82,34 @@ impl BlockoutShape {
         thickness: 0.2,
     };
 
-    /// Short lowercase name (`"stairs"`, `"ramp"`).
+    /// A 4 m × 3 m wall, 20 cm thick, with a centred 1 m × 2.1 m doorway.
+    pub const DEFAULT_DOOR_WALL: BlockoutShape = BlockoutShape::Wall {
+        length: 4.0,
+        height: 3.0,
+        thickness: 0.2,
+        opening_width: 1.0,
+        opening_height: 2.1,
+        sill: 0.0,
+        offset: 0.0,
+    };
+    /// A 4 m × 3 m wall, 20 cm thick, with a centred 1.2 m × 1 m window
+    /// whose sill is 1 m above the ground.
+    pub const DEFAULT_WINDOW_WALL: BlockoutShape = BlockoutShape::Wall {
+        length: 4.0,
+        height: 3.0,
+        thickness: 0.2,
+        opening_width: 1.2,
+        opening_height: 1.0,
+        sill: 1.0,
+        offset: 0.0,
+    };
+
+    /// Short lowercase name (`"stairs"`, `"ramp"`, `"wall"`).
     pub fn name(&self) -> &'static str {
         match self {
             BlockoutShape::Stairs { .. } => "stairs",
             BlockoutShape::Ramp { .. } => "ramp",
+            BlockoutShape::Wall { .. } => "wall",
         }
     }
 }
@@ -89,7 +135,12 @@ mod tests {
 
     #[test]
     fn round_trips_through_ron_and_json() {
-        for shape in [BlockoutShape::DEFAULT_STAIRS, BlockoutShape::DEFAULT_RAMP] {
+        for shape in [
+            BlockoutShape::DEFAULT_STAIRS,
+            BlockoutShape::DEFAULT_RAMP,
+            BlockoutShape::DEFAULT_DOOR_WALL,
+            BlockoutShape::DEFAULT_WINDOW_WALL,
+        ] {
             let b = Blockout { shape };
             let ron = ron::to_string(&b).unwrap();
             assert_eq!(ron::from_str::<Blockout>(&ron).unwrap(), b);
@@ -103,5 +154,6 @@ mod tests {
         );
         assert_eq!(BlockoutShape::DEFAULT_RAMP.name(), "ramp");
         assert_eq!(BlockoutShape::default().name(), "stairs");
+        assert_eq!(BlockoutShape::DEFAULT_WINDOW_WALL.name(), "wall");
     }
 }

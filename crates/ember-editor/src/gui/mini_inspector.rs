@@ -100,7 +100,14 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
     let mut after = before;
     let name = core.world.name(id);
     let max_h = (rect.height() - 16.0).max(80.0);
-    let area = egui::Area::new(egui::Id::unique("mini_inspector"))
+    let area_id = egui::Id::unique("mini_inspector");
+    // The first frame only measures the panel (drawn invisibly): draw
+    // again at once instead of waiting for the next input.
+    let layer = egui::LayerId::new(egui::Order::Middle, area_id);
+    if !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+        ctx.request_repaint();
+    }
+    let area = egui::Area::new(area_id)
         .order(egui::Order::Middle)
         .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
         .show(ctx, |a| {

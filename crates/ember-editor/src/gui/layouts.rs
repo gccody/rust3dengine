@@ -150,8 +150,10 @@ mod tests {
 
     #[test]
     fn only_the_first_frame_of_a_new_session_chooses() {
-        let mut ui = UiState::default();
-        ui.screen = Vec2::new(1366.0, 768.0);
+        let mut ui = UiState {
+            screen: Vec2::new(1366.0, 768.0),
+            ..UiState::default()
+        };
         assert!(is_compact(&compact_layout()) && !is_compact(&default_layout()));
         auto_choose(&mut ui);
         assert!(!is_compact(&ui.dock), "not asked to");
@@ -160,9 +162,11 @@ mod tests {
         assert!(is_compact(&ui.dock));
         assert!(!ui.layout_auto);
         // A big screen keeps the default.
-        let mut big = UiState::default();
-        big.screen = Vec2::new(1920.0, 1080.0);
-        big.layout_auto = true;
+        let mut big = UiState {
+            screen: Vec2::new(1920.0, 1080.0),
+            layout_auto: true,
+            ..UiState::default()
+        };
         auto_choose(&mut big);
         assert!(!is_compact(&big.dock));
     }

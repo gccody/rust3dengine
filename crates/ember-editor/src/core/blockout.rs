@@ -1,4 +1,5 @@
-//! Parametric blockout pieces: generating stairs and ramps from a
+//! Parametric blockout pieces: generating stairs, ramps and walls with an
+//! opening from a
 //! [`Blockout`] component, and regenerating them when a parameter changes.
 //!
 //! A piece is a root entity (placement, static rigid body, the component)
@@ -74,7 +75,95 @@ pub fn validate(shape: &BlockoutShape) -> Result<(), String> {
             check("width", width, 0.01, 1000.0)?;
             check("thickness", thickness, 0.01, 10.0)
         }
+        BlockoutShape::Wall {
+            length,
+            height,
+            thickness,
+            opening_width,
+            opening_height,
+            sill,
+            offset,
+        } => {
+            check("length", length, 0.1, 1000.0)?;
+            check("height", height, 0.1, 100.0)?;
+            check("thickness", thickness, 0.01, 10.0)?;
+            check("opening_width", opening_width, 0.0, length)?;
+            check("opening_height", opening_height, 0.0, height)?;
+            check("sill", sill, 0.0, height)?;
+            check("offset", offset, -length, length)?;
+            if opening_width > 0.0 && opening_height > 0.0 {
+                if sill + opening_height > height + FIT_EPSILON {
+                    return Err(format!(
+                        "the opening ({sill} + {opening_height} high) must fit in the wall's height {height}"
+                    ));
+                }
+                if offset.abs() + opening_width * 0.5 > length * 0.5 + FIT_EPSILON {
+                    return Err(format!(
+                        "the opening ({opening_width} wide at offset {offset}) must fit in the wall's length {length}"
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+/// A wall with its opening slid (and, only when it is bigger than the
+/// wall, shrunk) so it fits inside the wall; other shapes unchanged. What
+/// the inspector and the resize handles apply after every change, so a
+/// smaller wall never becomes unbuildable: the opening keeps its size and
+/// moves down or sideways first (raising the sill of a tall window stops
+/// at the top of the wall instead of eating the window).
+pub fn fit_opening(shape: BlockoutShape) -> BlockoutShape {
+    match shape {
+        BlockoutShape::Wall {
+            length,
+            height,
+            thickness,
+            opening_width,
+            opening_height,
+            sill,
+            offset,
+        } => {
+            let length = length.max(0.0);
+            let height = height.max(0.0);
+            let opening_width = opening_width.clamp(0.0, length);
+            let opening_height = opening_height.clamp(0.0, height);
+            let sill = sill.clamp(0.0, height - opening_height);
+            let room = (length - opening_width) * 0.5;
+            BlockoutShape::Wall {
+                length,
+                height,
+                thickness,
+                opening_width,
+                opening_height,
+                sill,
+                offset: offset.clamp(-room, room),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Slack for "the opening fits in the wall" (rounding of typed values).
+const FIT_EPSILON: f32 = 1e-4;
+
+/// Parts thinner than this are left out (an opening at the wall's end has
+/// no wall beside it).
+const MIN_PART: f32 = 1e-3;
+
+/// One box of a wall: `name`, spanning `x0..x1` and `y0..y1`, `thickness`
+/// deep and centred on z = 0; `None` when it is too thin to exist.
+fn wall_box(name: &str, x0: f32, x1: f32, y0: f32, y1: f32, thickness: f32) -> Option<PartSpec> {
+    if x1 - x0 < MIN_PART || y1 - y0 < MIN_PART {
+        return None;
+    }
+    let mut t = Transform::from_translation(Vec3::new((x0 + x1) * 0.5, (y0 + y1) * 0.5, 0.0));
+    t.scale = Vec3::new(x1 - x0, y1 - y0, thickness);
+    Some(PartSpec {
+        name: name.into(),
+        transform: t,
+    })
 }
 
 /// The parts a shape consists of, in the piece's local space (centred on X
@@ -130,6 +219,36 @@ pub fn part_specs(shape: &BlockoutShape) -> Result<Vec<PartSpec>, String> {
                 transform: t,
             }]
         }
+        BlockoutShape::Wall {
+            length,
+            height,
+            thickness,
+            opening_width,
+            opening_height,
+            sill,
+            offset,
+        } => {
+            let (l, r) = (-length * 0.5, length * 0.5);
+            if opening_width < MIN_PART || opening_height < MIN_PART {
+                return Ok(wall_box("Wall", l, r, 0.0, height, thickness)
+                    .into_iter()
+                    .collect());
+            }
+            // Full-height pieces either side of the opening, the lintel
+            // above it and (for a window) the wall below it: plain boxes,
+            // so each is a simple collider and the opening is walkable.
+            let (o0, o1) = (offset - opening_width * 0.5, offset + opening_width * 0.5);
+            let top = (sill + opening_height).min(height);
+            [
+                wall_box("Wall Left", l, o0, 0.0, height, thickness),
+                wall_box("Wall Right", o1, r, 0.0, height, thickness),
+                wall_box("Lintel", o0, o1, top, height, thickness),
+                wall_box("Sill", o0, o1, 0.0, sill, thickness),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        }
     })
 }
 
@@ -138,6 +257,7 @@ pub fn piece_name(shape: &BlockoutShape) -> &'static str {
     match shape {
         BlockoutShape::Stairs { .. } => "Stairs",
         BlockoutShape::Ramp { .. } => "Ramp",
+        BlockoutShape::Wall { .. } => "Wall",
     }
 }
 
@@ -469,6 +589,133 @@ mod tests {
         let msg = part_specs(&ramp(f32::INFINITY)).unwrap_err();
         assert!(msg.contains("angle_degrees"), "{msg}");
         assert!(part_specs(&BlockoutShape::DEFAULT_RAMP).is_ok());
+    }
+
+    fn wall(ow: f32, oh: f32, sill: f32, offset: f32) -> BlockoutShape {
+        BlockoutShape::Wall {
+            length: 4.0,
+            height: 3.0,
+            thickness: 0.2,
+            opening_width: ow,
+            opening_height: oh,
+            sill,
+            offset,
+        }
+    }
+
+    /// (min, max) corners of a part's box.
+    fn bounds(s: &PartSpec) -> (Vec3, Vec3) {
+        let t = s.transform;
+        (t.translation - t.scale * 0.5, t.translation + t.scale * 0.5)
+    }
+
+    #[test]
+    fn a_door_wall_leaves_a_walkable_opening() {
+        let specs = part_specs(&BlockoutShape::DEFAULT_DOOR_WALL).unwrap();
+        let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Wall Left", "Wall Right", "Lintel"], "no sill");
+        let (lmin, lmax) = bounds(&specs[0]);
+        assert!(lmin.abs_diff_eq(Vec3::new(-2.0, 0.0, -0.1), 1e-5), "{lmin}");
+        assert!(lmax.abs_diff_eq(Vec3::new(-0.5, 3.0, 0.1), 1e-5), "{lmax}");
+        let (rmin, _) = bounds(&specs[1]);
+        assert!((rmin.x - 0.5).abs() < 1e-5);
+        let (tmin, tmax) = bounds(&specs[2]);
+        assert!(tmin.abs_diff_eq(Vec3::new(-0.5, 2.1, -0.1), 1e-5), "{tmin}");
+        assert!(tmax.abs_diff_eq(Vec3::new(0.5, 3.0, 0.1), 1e-5), "{tmax}");
+        // The doorway itself is empty.
+        let door = Vec3::new(0.0, 1.0, 0.0);
+        assert!(specs.iter().all(|s| {
+            let (a, b) = bounds(s);
+            !(door.cmpge(a).all() && door.cmple(b).all())
+        }));
+    }
+
+    #[test]
+    fn a_window_wall_has_a_sill_and_openings_can_move() {
+        let specs = part_specs(&BlockoutShape::DEFAULT_WINDOW_WALL).unwrap();
+        assert_eq!(specs.len(), 4);
+        let sill = specs.iter().find(|s| s.name == "Sill").unwrap();
+        let (a, b) = bounds(sill);
+        assert!(a.y.abs() < 1e-5 && (b.y - 1.0).abs() < 1e-5);
+        assert!((b.x - a.x - 1.2).abs() < 1e-5);
+        // An opening against the wall's end has no wall beside it.
+        let end = part_specs(&wall(1.0, 2.0, 0.0, 1.5)).unwrap();
+        assert!(end.iter().all(|s| s.name != "Wall Right"), "{end:?}");
+        // A full-height opening has no lintel; no opening is one solid box.
+        let tall = part_specs(&wall(1.0, 3.0, 0.0, 0.0)).unwrap();
+        assert!(tall.iter().all(|s| s.name != "Lintel"));
+        let solid = part_specs(&wall(0.0, 2.0, 0.0, 0.0)).unwrap();
+        assert_eq!(solid.len(), 1);
+        assert_eq!(solid[0].name, "Wall");
+        assert!(
+            solid[0]
+                .transform
+                .scale
+                .abs_diff_eq(Vec3::new(4.0, 3.0, 0.2), 1e-6)
+        );
+    }
+
+    #[test]
+    fn fitting_moves_the_opening_back_inside() {
+        let fitted = fit_opening(BlockoutShape::Wall {
+            length: 2.0,
+            height: 2.0,
+            thickness: 0.2,
+            opening_width: 3.0,
+            opening_height: 2.5,
+            sill: 0.5,
+            offset: 1.0,
+        });
+        assert!(part_specs(&fitted).is_ok(), "{fitted:?}");
+        assert_eq!(
+            fitted,
+            BlockoutShape::Wall {
+                length: 2.0,
+                height: 2.0,
+                thickness: 0.2,
+                opening_width: 2.0,
+                opening_height: 2.0,
+                sill: 0.0,
+                offset: 0.0,
+            }
+        );
+        // A window raised too far stops at the top of the wall.
+        let raised = fit_opening(BlockoutShape::Wall {
+            length: 4.0,
+            height: 3.0,
+            thickness: 0.2,
+            opening_width: 1.2,
+            opening_height: 1.0,
+            sill: 2.6,
+            offset: 0.0,
+        });
+        assert!(
+            matches!(raised, BlockoutShape::Wall { opening_height, sill, .. } if opening_height == 1.0 && sill == 2.0),
+            "{raised:?}"
+        );
+        assert_eq!(
+            fit_opening(BlockoutShape::DEFAULT_RAMP),
+            BlockoutShape::DEFAULT_RAMP
+        );
+        assert_eq!(
+            fit_opening(BlockoutShape::DEFAULT_DOOR_WALL),
+            BlockoutShape::DEFAULT_DOOR_WALL
+        );
+    }
+
+    #[test]
+    fn openings_must_fit_in_the_wall() {
+        assert!(part_specs(&wall(1.0, 2.5, 1.0, 0.0)).is_err(), "too high");
+        assert!(
+            part_specs(&wall(1.0, 2.0, 0.0, 1.6)).is_err(),
+            "past the end"
+        );
+        assert!(part_specs(&wall(5.0, 2.0, 0.0, 0.0)).is_err(), "too wide");
+        assert!(part_specs(&wall(1.0, 2.0, -0.5, 0.0)).is_err());
+        assert!(part_specs(&wall(f32::NAN, 2.0, 0.0, 0.0)).is_err());
+        assert!(part_specs(&wall(1.0, 2.0, 0.0, 1.5)).is_ok(), "flush");
+        let msg = part_specs(&wall(1.0, 2.5, 1.0, 0.0)).unwrap_err();
+        assert!(msg.contains("height"), "{msg}");
     }
 
     #[test]

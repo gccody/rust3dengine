@@ -218,6 +218,19 @@ fn open_view_menu(h: &mut Harness) {
     assert!(egui::Popup::is_any_open(&h.ctx), "View menu open");
 }
 
+/// Opens the View menu's Render mode submenu.
+fn open_render_modes(h: &mut Harness) {
+    open_view_menu(h);
+    if h.find("Normals").is_none() {
+        let sub = h
+            .find_containing("Render mode")
+            .expect("Render mode submenu");
+        h.hover(sub.center());
+        h.click(sub.center());
+        h.idle();
+    }
+}
+
 fn picks(h: &Harness) -> usize {
     h.ui.actions
         .iter()
@@ -235,7 +248,7 @@ fn a_click_in_the_view_menu_does_not_reach_the_scene() {
     assert_eq!(picks(&h), 1, "a scene click picks");
     h.ui.actions.clear();
 
-    open_view_menu(&mut h);
+    open_render_modes(&mut h);
     let normals = h
         .find("Normals")
         .unwrap_or_else(|| panic!("render modes listed: {:?}", h.texts_containing("i")));
@@ -256,7 +269,7 @@ fn a_click_in_the_view_menu_does_not_reach_the_scene() {
     assert_ne!(h.ui.view.grid, was);
     assert_eq!(picks(&h), 0, "the checkbox click did not reach the scene");
     // A fast click (press and release in one frame) on an item neither.
-    open_view_menu(&mut h);
+    open_render_modes(&mut h);
     let wire = h.find("Wireframe").expect("render modes listed");
     h.quick_click(wire.center());
     h.idle();
