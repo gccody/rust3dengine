@@ -176,6 +176,23 @@ struct App {
     dropped: Vec<PathBuf>,
 }
 
+/// What a click in the scene view on the object `id` selects. By default
+/// the group root first, then the part (the rule box selection uses too,
+/// see [`crate::core::viewport::pick_target`]); with the "click selects
+/// objects directly" preference (`direct`, as in Godot) the object itself.
+pub fn click_target(
+    world: &ember_runtime::core::World,
+    id: EntityId,
+    selected: &[EntityId],
+    direct: bool,
+) -> EntityId {
+    if direct {
+        id
+    } else {
+        crate::core::viewport::pick_target(world, id, selected)
+    }
+}
+
 // ---------------------------------------------------------------- persistence
 
 /// Per-user configuration directory for the editor.
@@ -837,11 +854,14 @@ impl App {
         }
     }
 
-    /// What a click on `id` selects (the group root first, then the part;
-    /// the same rule box selection uses, see
-    /// [`crate::core::viewport::pick_target`]).
+    /// What a click on `id` selects (see [`click_target`]).
     fn prefab_root_for_pick(&self, id: EntityId) -> EntityId {
-        crate::core::viewport::pick_target(self.core.active_world(), id, self.core.selection.ids())
+        click_target(
+            self.core.active_world(),
+            id,
+            self.core.selection.ids(),
+            self.ui.prefs.direct_pick,
+        )
     }
 
     fn check_disk(&mut self) {

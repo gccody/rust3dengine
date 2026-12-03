@@ -204,3 +204,25 @@ fn replace_in_files_previews_skips_unticked_files_and_undoes() {
     h.core.undo().unwrap();
     assert_eq!(read(&h, "scripts/one.spk"), src);
 }
+
+#[test]
+fn the_direct_pick_preference_selects_the_part_itself() {
+    let mut h = Harness::new();
+    // An empty group (like an imported model's root) with a mesh part.
+    let group = h.core.create_entity("Model", None, None).unwrap();
+    let part = h.core.create_entity("Wheel", Some(group), None).unwrap();
+    h.core
+        .edit("mesh", |w, _| {
+            w.insert(part, ember_runtime::core::MeshRenderer::default())
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    let world = h.core.active_world();
+    assert_eq!(super::click_target(world, part, &[], false), group);
+    assert_eq!(super::click_target(world, part, &[group], false), part);
+    assert_eq!(super::click_target(world, part, &[], true), part);
+    // The preference is saved with the others and old files load without it.
+    assert!(!super::state::Prefs::default().direct_pick);
+    let (prefs, _) = super::parse_prefs("{\"direct_pick\": true}");
+    assert!(prefs.direct_pick);
+}

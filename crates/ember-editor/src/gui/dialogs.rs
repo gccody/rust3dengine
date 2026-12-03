@@ -826,6 +826,22 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         },
                     );
                     c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
+                    c |= widgets::row_with_tip(
+                        u,
+                        "Click selects",
+                        Some(
+                            "Group first: a click on a part of a model, blockout or level folder selects the whole group; click again to drill down (Unity). Object: a click selects exactly the object under the cursor (Godot). Box selection selects whole groups in both.",
+                        ),
+                        |u| {
+                            let mut changed = false;
+                            for (direct, name) in [(false, "Group first"), (true, "Object")] {
+                                changed |= u
+                                    .radio_value(&mut ui.prefs.direct_pick, direct, name)
+                                    .changed();
+                            }
+                            changed
+                        },
+                    );
                     u.add_space(6.0);
                     u.label(RichText::new("Snapping").color(PALETTE.text_dim));
                     c |= widgets::f32_row(

@@ -277,6 +277,10 @@ pub struct Prefs {
     /// Orbiting turns around the selection (when it is in view) instead
     /// of the point the camera looks at.
     pub orbit_selection: bool,
+    /// A click in the scene view selects the object under the cursor
+    /// itself (Godot) instead of its group first (Unity; click again to
+    /// drill down).
+    pub direct_pick: bool,
     /// What a middle-button drag does in the scene view.
     pub middle_drag: super::view_tools::MiddleDrag,
     /// Recently opened projects (most recent first).
@@ -311,6 +315,7 @@ impl Default for Prefs {
             surface_align: false,
             clear_console_on_play: false,
             orbit_selection: true,
+            direct_pick: false,
             middle_drag: super::view_tools::MiddleDrag::Pan,
             recent_projects: Vec::new(),
             export_target: None,
